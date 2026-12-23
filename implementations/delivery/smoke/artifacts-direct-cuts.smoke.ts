@@ -62,7 +62,7 @@ import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 41;
+const EXPECTED_CELLS = 42;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -139,11 +139,13 @@ try {
     chat.set(++chatSeq, { subject: { kind: "chat", owner: c.owner, actor: c.actor, sender: principalKey(c.owner, c.actor).key, rest: channel }, artifactDigests: digests });
     return chatSeq;
   };
+  /** No cell here shares a file with one agent. */
+  const noPeer = { liveLifecycle: async () => undefined };
   const verbs = new ArtifactVerbs({
     space, stores: () => ({ index, objects }), locks,
     fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }),
     mayReadChannel: async (c, channel) => { if (revoked.has(`${c.actor}/${channel}`)) throw new EpEnvelopeError("permission-denied", "fetch-chunk: not authorized for that channel", undefined, "not-executed"); },
-    readChatEntry: async (seq) => chat.get(seq),
+    readChatEntry: async (seq) => chat.get(seq), ...noPeer,
     direct: () => direct,
     now,
   });
@@ -792,6 +794,18 @@ try {
     check("a failed daily proof refuses new links for that store, and serveState reports proofFailed true; the next passing proof clears both",
       failedNow && state.proofFailedFor === undefined && reportedFailed.proofFailed === true && reportedCleared.proofFailed === false,
       { failedNow, after: state.proofFailedFor, reportedFailed, reportedCleared });
+  }
+
+  {
+    // The proof fails while the upload waits for the storage limit.
+    let proofFailed = false, fails = true;
+    const waiting = new ArtifactVerbs({ space, stores: () => ({ index, objects }), locks, fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }),
+      mayReadChannel: async () => {}, readChatEntry: async () => undefined, ...noPeer, direct: () => ({ ...direct, proofFailed: () => proofFailed }), now,
+      admit: async (_c, _d, _size, begin) => { proofFailed = fails; return begin(); } });
+    const one = () => { const bytes = randomBytes(900); return refusal(waiting.putBegin(s)(ctx(carol, { name: "f.bin", mediaType: "x/y", size: bytes.byteLength, digest: sha(bytes), accept: ["link"] }))); };
+    const refused = await one();
+    fails = false;
+    check("an upload that waits for the storage limit while the daily proof fails gets no link; once the proof passes it does", /unavailable/.test(refused) && refused !== "ok" && await one() === "ok", { refused });
   }
 
   // ---- two spaces on one store ----

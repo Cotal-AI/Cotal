@@ -18,12 +18,26 @@ if (existsSync(join(dest, nativeFile(platform))) || existsSync(join(dest, "build
   process.exit(0);
 }
 if (platform === "win32") assert(process.env.VCToolsVersion && process.env.WindowsSDKVersion && process.env.WindowsSdkDir, "build Windows identity in the matching MSVC Developer Command Prompt");
+// Only a download that got no answer is tried again: a refused or failed connection, or a timeout. A
+// server's answer and a checksum mismatch fail at once.
+const ATTEMPTS = 3;
+const RETRY_WAIT_MS = 2_000;
+const noAnswer = (error) => error?.name === "TimeoutError" || (error instanceof TypeError && error.message === "fetch failed");
 const temp = mkdtempSync(join(tmpdir(), `cotal-${platform}-native-`));
 try {
   const download = async (path, expected, output) => {
-    const response = await fetch(`https://nodejs.org/dist/v${sdk.version}/${path}`, { signal: AbortSignal.timeout(60_000) });
-    assert(response.ok, `Node SDK download failed: ${response.status}`);
-    const bytes = Buffer.from(await response.arrayBuffer());
+    let bytes;
+    for (let attempt = 1; !bytes; attempt++) {
+      try {
+        const response = await fetch(`https://nodejs.org/dist/v${sdk.version}/${path}`, { signal: AbortSignal.timeout(60_000) });
+        assert(response.ok, `Node SDK download failed: ${response.status}`);
+        bytes = Buffer.from(await response.arrayBuffer());
+      } catch (error) {
+        if (!noAnswer(error)) throw error;
+        if (attempt === ATTEMPTS) throw new Error(`Node SDK download failed after ${ATTEMPTS} attempts: ${path}`, { cause: error });
+        await new Promise((resolve) => setTimeout(resolve, RETRY_WAIT_MS));
+      }
+    }
     assert.equal(sha256(bytes), expected, `Node SDK checksum mismatch: ${path}`);
     writeFileSync(output, bytes, { flag: "wx" });
   };

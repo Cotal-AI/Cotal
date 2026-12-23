@@ -310,8 +310,8 @@ or `cotal_invoke`.
 
 A connection is offered the tools its grant can use: `cotal_spawn`, `cotal_persona`,
 `cotal_personas` and `cotal_despawn` with `spawn`, and `cotal_run`,
-`cotal_turn_participate` and `cotal_yield` with `run`, `cotal_artifact_send` and
-`cotal_artifact_fetch` with `artifacts`, plus `cotal_reconnect` and
+`cotal_turn_participate` and `cotal_yield` with `run`, `cotal_artifact_send`,
+`cotal_artifact_fetch` and `cotal_artifact_unshare` with `artifacts`, plus `cotal_reconnect` and
 `cotal_turn_images`, which returns the images of a turn its owner sent this conversation.
 Its manager calls exchange the conversation's own secret for a manager-call view, so they carry only
 its grant and name the manager instance when more than one could answer. A conversation is not a
@@ -341,6 +341,10 @@ caller is authenticated ([a linked conversation's permissions](#linked-permissio
 A signed-in identity keeps its request and secret in private local recovery state. A lost create
 response retries the same request without rotating its secret or allocating another identity.
 A permanent HTTP request failure stops automatic approval polling but keeps that recovery state.
+The exception is a JSON HTTP 400 answer to the initial send of a new request. The client removes that
+request and says what it asked for, and the same conversation can connect again with a shorter name
+or fewer permissions. The same answer to a later send keeps the request, since the client does not
+know what became of the earlier one. A new conversation can then ask again.
 The native host reports a policy refusal separately from a person's denial, then serves its saved
 explanation through the same name and `approval_id` without another provision call.
 

@@ -164,12 +164,12 @@ export class ServedEndpoints {
     return this.binder(endpoint).serveState();
   }
 
-  /** delivery-admin `artifactHolders`: answered by the endpoint itself, only while this daemon holds
-   *  the lease, so a daemon that lost it never answers for the index. */
-  async holders(endpoint: string): Promise<unknown> {
+  /** delivery-admin `artifactHolders` and `artifactUsage`: answered by the endpoint itself, only while this
+   *  daemon holds the lease, so a daemon that lost it never answers for the index. */
+  async indexRead(endpoint: string, read: "holders" | "usage"): Promise<unknown> {
     const binder = this.binder(endpoint);
     if (!binder.leaseIsHeld()) throw new Error(`${endpoint}: this daemon does not hold the space's lease; it cannot say what the index holds`);
-    return binder.holders();
+    return binder.indexRead(read);
   }
 
   /** The startup line: what was asked for and what is bound. */

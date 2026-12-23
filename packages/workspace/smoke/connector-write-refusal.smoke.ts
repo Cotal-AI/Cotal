@@ -36,11 +36,24 @@ const set=dirname(original), holders=join(set,'holders');
 const selected=()=>JSON.parse(fs.readFileSync(join(set,'selection.json'),'utf8')).root;
 const copies=()=>fs.readdirSync(set).filter(name=>/^cotal(-[a-f0-9]{16})?$/.test(name)).sort().join();
 const before={selected:selected(),copies:copies()};
-// Holder storage refuses every write while this is on.
-const write=fs.writeFileSync;
+// Every holder write stops part way and leaves what it wrote, as on a full disk.
+const open=fs.openSync, write=fs.writeFileSync;
 const refuseHolders=on=>{
+  const opened=new Set();
+  fs.openSync=on?(path,flags,...args)=>{
+    const fd=open(path,flags,...args);
+    if(typeof path==='string'&&dirname(path)===holders&&flags==='wx')opened.add(fd);
+    return fd;
+  }:open;
   fs.writeFileSync=on?(path,...args)=>{
-    if(typeof path==='string'&&dirname(path)===holders)throw Object.assign(new Error('EACCES: holder storage refused the write'),{code:'EACCES'});
+    if(opened.delete(path)) {
+      write(path,'{');
+      throw Object.assign(new Error('EACCES: holder storage refused the write'),{code:'EACCES'});
+    }
+    if(typeof path==='string'&&dirname(path)===holders) {
+      write(path,'{',...args.slice(1));
+      throw Object.assign(new Error('EACCES: holder storage refused the write'),{code:'EACCES'});
+    }
     return write(path,...args);
   }:write;
   syncBuiltinESMExports();
@@ -54,11 +67,22 @@ const otherWrite=()=>spawnSync(process.execPath,['--import','tsx','--input-type=
 \`],{env:process.env,encoding:'utf8',timeout:30_000});
 `;
 const cells: Record<string, (root: string) => string> = {
+  "refused seat reservation": root => `${setup(root)}
+refuseHolders(true);
+try { await assert.rejects(w.retainConnectorSeat('manager','seat',true),{code:'EACCES'}); }
+finally { refuseHolders(false); }
+assert.deepEqual(fs.readdirSync(holders),[],'a refused reservation leaves no holder');
+const holder=await w.retainConnectorSeat('manager','seat',true);
+assert.equal(holder.active,true);
+holder.ended();
+assert.deepEqual(fs.readdirSync(holders),[],'a successful retry releases its holder');
+console.log('PASS');`,
   // The holder can't be recorded when the write starts.
   "refused start": root => `${setup(root)}
 refuseHolders(true);
 try{assert.throws(()=>w.beginConnectorWrite(),{code:'EACCES'},'a write whose holder cannot be recorded is refused');}
 finally{refuseHolders(false);}
+assert.deepEqual(fs.readdirSync(holders),[],'the failed first write leaves no process holder');
 assert.equal(selected(),before.selected,'the selection did not move');
 assert.ok(fs.existsSync(original),'the selected copy is still on disk');
 assert.equal(copies(),before.copies,'no unpublished copy is left');
@@ -77,6 +101,7 @@ console.log('PASS');`,
 let working;
 await assert.rejects(w.withConnectorWrite(async()=>{working=process.env.COTAL_CONNECTOR_WRITE;refuseHolders(true);throw new Error('the write failed');}),{code:'EACCES'},'the holder refusal is reported');
 refuseHolders(false);
+assert.equal(fs.readdirSync(holders).length,1,'only the holder of the working copy is left');
 assert.equal(selected(),before.selected,'the selection did not move');
 assert.ok(fs.existsSync(original),'the selected copy is still on disk');
 assert.ok(fs.existsSync(working),'the copy this process still holds is kept');

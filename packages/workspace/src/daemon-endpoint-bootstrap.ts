@@ -149,13 +149,13 @@ async function handOver(
   return { epoch: s.epoch, instanceId };
 }
 
-/** Ask the delivery daemon one read-only question about the `artifacts` endpoint (`serveState` or
- *  `artifactHolders`), once, with a short wait: an operator command reports a daemon that does not
+/** Ask the delivery daemon one read-only question about the `artifacts` endpoint (`serveState`,
+ *  `artifactHolders` or `artifactUsage`), once, with a short wait: an operator command reports a daemon that does not
  *  answer rather than waiting for one to start. Throws when the rail is unanswered or the daemon
  *  refuses, with its own text. */
 export async function askArtifactsEndpoint(
   target: { space: string; servers: string; auth: SpaceAuth; tls?: boolean },
-  op: "serveState" | "artifactHolders",
+  op: "serveState" | "artifactHolders" | "artifactUsage",
 ): Promise<unknown> {
   const reply = await withScopedEndpoint({ space: target.space, servers: target.servers, auth: target.auth, tlsRequired: target.tls }, "endpoint-evictor", `artifacts-${op}`,
     (ep) => ep.requestDeliveryAdmin(op, { endpoint: ARTIFACTS_ENDPOINT }, 20_000));

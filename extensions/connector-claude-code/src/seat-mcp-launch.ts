@@ -31,7 +31,7 @@ const NOT_LAUNCHED = "This Claude Code was not launched by Cotal, so it has no s
 /** Why a stored entry was left out of the launch copy. */
 export type LeftOut = "consent" | "ref" | "rules" | "operator";
 export const LEFT_OUT: Record<LeftOut, string> = {
-  consent: "this computer does not allow MCP servers from Cloud (cotal host mcp allow)",
+  consent: "this computer does not allow MCP servers from Cloud (run `cotal host mcp allow` to allow them)",
   ref: "it names a variable this launch does not pass",
   rules: "it no longer meets the rules for a server from Cloud",
   operator: "the agent's launch runs a server of that name instead",

@@ -8,7 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_SHARE_COMMAND,
   CotalEndpoint, createSpaceAuth, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, provisionAgent, serverConfig, setupSpaceStreams,
   type SecretStore,
@@ -168,6 +168,81 @@ async function checkRefusals(sender: MeshAgent, reader: MeshAgent, workspace: st
     digest: unconfirmed.structured?.digest, size: 4 }], "an omitted text produces only the artifact part and uses the defaults");
 }
 
+/** A file for one peer: shared with it, then named in a direct message. */
+async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAgent, workspace: string, readerRoot: string): Promise<void> {
+  const env = { COTAL_WORKSPACE_ROOT: workspace }, readerEnv = { COTAL_WORKSPACE_ROOT: readerRoot };
+  const send = toolFor(sender, env, "cotal_artifact_send"), unshare = toolFor(sender, env, "cotal_artifact_unshare");
+  const fetch = toolFor(reader, readerEnv, "cotal_artifact_fetch"), inbox = toolFor(reader, readerEnv, "cotal_inbox");
+  const bytes = Buffer.from([4, 0, 200, 9, 9]);
+  writeFileSync(join(workspace, "private.bin"), bytes);
+  let puts = 0, lostShares = 0;
+  const invoke = sender.invokeEndpoint.bind(sender);
+  sender.invokeEndpoint = async (endpoint, command, input, opts) => {
+    if (command === ARTIFACTS_PUT_BEGIN_COMMAND) puts++;
+    const answer = await invoke(endpoint, command, input, opts);
+    if (command === ARTIFACTS_SHARE_COMMAND && lostShares > 0) { lostShares--; throw new Error("the answer was lost"); }
+    return answer;
+  };
+  for (let i = 0; i < 50 && sender.resolvePeer("reader") === undefined; i++) await new Promise((r) => setTimeout(r, 100));
+
+  const both = await send({ path: "private.bin", channel, to: "reader" }), neither = await send({ path: "private.bin" });
+  const noPeer = await send({ path: "private.bin", to: "nobody-here" });
+  check("a file goes to a channel or to one peer; for an unknown peer nothing is uploaded",
+    [both, neither, noPeer].every((r) => r.isError === true) && /exactly one of channel and to/.test(both.text) && both.text === neither.text && puts === 0, { both, neither, noPeer, puts });
+
+  const sent = await send({ path: "private.bin", to: "reader", text: "For you." });
+  assert.ok(!sent.isError, sent.text);
+  const { digest, ref } = sent.structured as { digest: string; ref: string };
+  let mail = "";
+  for (let i = 0; i < 50 && !mail.includes(ref); i++) { mail += (await inbox({})).text; await new Promise((r) => setTimeout(r, 100)); }
+  const got = await fetch({ digest, ref });
+  check("the peer reads the text, the digest and the ref in the direct message, and fetches the same bytes with them",
+    mail.includes("For you.") && mail.includes(`${digest} ref ${ref}`) && !got.isError && readFileSync((got.structured as { path: string }).path).equals(bytes), { mail, got });
+  const elsewhere = await toolFor(stranger, readerEnv, "cotal_artifact_fetch")({ digest, ref }), unclear = await fetch({ digest, ref, channel });
+  check("another agent that holds the digest and the ref cannot fetch it, and a fetch names a channel or a ref",
+    elsewhere.isError === true && /nothing is shared with you under that ref/.test(elsewhere.text) && unclear.isError === true && /exactly one of channel and ref/.test(unclear.text), { elsewhere, unclear });
+
+  const unicast = sender.ep.unicastAttributed.bind(sender.ep);
+  sender.ep.unicastAttributed = () => Promise.reject(new Error("the message was not acknowledged"));
+  const unsent = await send({ path: "private.bin", to: "reader" });
+  sender.ep.unicastAttributed = unicast;
+  const left = unsent.structured as { digest: string; ref: string };
+  const stands = await fetch({ digest: left.digest, ref: left.ref }), ended = await unshare({ digest: left.digest, ref: left.ref }), after = await fetch({ digest: left.digest, ref: left.ref }), first = await fetch({ digest, ref });
+  check("when the message has no receipt the reply says the share stands and gives its ref; taking it back ends that share and no other",
+    unsent.isError === true && /The share stands/.test(unsent.text) && unsent.text.includes(left.ref) && !stands.isError && !ended.isError && after.isError === true && /nothing is shared with you/.test(after.text) && !first.isError, { unsent, stands, ended, after });
+
+  // Both answers to the share are lost, though the server made it.
+  lostShares = 2;
+  const unknown = await send({ path: "private.bin", to: "reader", text: "Never sent." }), open = unknown.structured as { digest: string; ref: string };
+  const made = await fetch({ digest, ref: open.ref }), closed = await unshare(open), afterwards = await fetch({ digest, ref: open.ref });
+  const anew = await send({ path: "private.bin", to: "reader" }), anewRef = (anew.structured as { ref: string }).ref, nothing = await unshare({ digest, ref: "5".repeat(32) });
+  check("when the share's answer is lost no message goes out and the reply gives the ref that ends the share; sending the file again makes another share, and a ref that names none says so",
+    unknown.isError === true && /no message was sent, and it is not known whether/.test(unknown.text) && unknown.text.includes(open.ref) && open.digest === digest && !(await inbox({})).text.includes("Never sent.") && !made.isError && !closed.isError && afterwards.isError === true
+      && !anew.isError && anewRef !== open.ref && !(await fetch({ digest, ref: anewRef })).isError && nothing.isError === true && /nothing is shared with you under that ref/.test(nothing.text), { unknown, made, closed, afterwards, anew, nothing });
+
+  // Presence shows another run of the peer once the file is shared.
+  const read = sender.readRoster.bind(sender);
+  let reads = 0;
+  sender.readRoster = async () => {
+    const r = await read();
+    return ++reads === 1 ? r : { ...r, roster: r.roster.map((p) => p.card.name === "reader" ? { ...p, lifecycleUid: mintLifecycleUid() } : p) };
+  };
+  const moved = await send({ path: "private.bin", to: "reader", text: "Not for a later run." });
+  sender.readRoster = read;
+  const later = (await inbox({})).text;
+  check("a peer that was started again before the message goes out gets no message, and the reply says so and gives the share that stands",
+    moved.isError === true && /but no message was sent\. The share stands/.test(moved.text) && !/no receipt/.test(moved.text) && moved.text.includes((moved.structured as { ref: string }).ref) && /was started again in the meantime, so the message was not sent/.test(moved.text) && !later.includes("Not for a later run."), { moved, later });
+
+  // The peer wrote, went away and shows no presence: its running lifecycle is the server's to name.
+  const resolve = sender.resolvePeer.bind(sender);
+  sender.resolvePeer = (target) => { const p = resolve(target); return p && { ...p, lifecycleUid: undefined }; };
+  const away = await send({ path: "private.bin", to: "reader" });
+  sender.resolvePeer = resolve;
+  const { ref: awayRef } = away.structured as { ref: string };
+  check("a peer that shows no lifecycle still gets the file, as it runs when the file is shared", !away.isError && !(await fetch({ digest, ref: awayRef })).isError, away);
+  sender.invokeEndpoint = invoke;
+}
+
 /** An app conversation's own route: a real MCP client calls the gateway, which runs the tool on the
  *  connection it names. The host stands in for the app's, whose folders its own suite checks. */
 async function personalChat(chat: MeshAgent, reader: MeshAgent): Promise<void> {
@@ -251,6 +326,7 @@ try {
   const writer = await startAgent(provisioner, "writer", ["work.files.>"], workspace);
   const reader = await startAgent(provisioner, "reader", [], readerRoot);
   await personalChat(writer, reader);
+  await toOnePeer(writer, reader, await startAgent(provisioner, "stranger", [], readerRoot), workspace, readerRoot);
   await exercise(writer, reader, workspace, readerRoot);
 } catch (error) {
   check("the artifact send flow ran to completion", false, (error as Error).stack ?? String(error));

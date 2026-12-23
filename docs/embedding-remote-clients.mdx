@@ -165,7 +165,7 @@ a connection whose approved grant includes the capability each tool needs, such 
 `AgentConfig.capabilities` from the approved grant, too. Registering the tools does not supply the
 credential or grant permission.
 
-The file tools, `cotal_artifact_send` and `cotal_artifact_fetch`, need one thing more: a
+The file tools, `cotal_artifact_send`, `cotal_artifact_fetch` and `cotal_artifact_unshare`, need one thing more: a
 `GatewayConnection.files` that names the folder to save under and the folder to send from. Set it only
 in a host that runs on the computer the conversation works on. A connection without it is not offered
 the file tools, so a hosted gateway never reads or writes its own disk for a caller.

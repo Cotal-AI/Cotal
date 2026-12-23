@@ -67,6 +67,10 @@ export interface DaemonServedEndpoint {
   /** delivery-admin `artifactHolders`: what the endpoint's artifact index holds, from a fresh scan, and
    *  why its last stage was refused when it was. Read-only. Absent for an endpoint with no index. */
   holders?: () => Promise<unknown>;
+  /** delivery-admin `artifactUsage`: how many bytes of files each owner keeps, from a fresh scan, and has
+   *  begun to upload. `serves` is whether a bound generation serves now: a set can stay installed after its
+   *  generation ended. Read-only. Absent for an endpoint with no index. */
+  usage?: (serves: boolean) => Promise<unknown>;
   /** Fields this endpoint adds to a bound `serveState`, such as a direct store's failed daily proof. */
   serveExtras?: () => Record<string, unknown>;
 }
@@ -442,12 +446,13 @@ export class DaemonEndpointBinder {
     return !this.closed && this.leaseHeld;
   }
 
-  /** The endpoint's own `holders`, or a refusal for an endpoint that keeps no index. */
-  async holders(): Promise<unknown> {
-    const h = this.opts.endpoint.holders;
+  /** The endpoint's own `holders` or `usage`, or a refusal for an endpoint that keeps no index. While nothing
+   *  serves because the last bind was refused, `holders` carries the reason. */
+  async indexRead(read: "holders" | "usage"): Promise<unknown> {
+    const h = this.opts.endpoint[read];
     if (h === undefined) throw new Error(`${this.opts.endpoint.endpoint} keeps no artifact index`);
-    const answer = await h() as Record<string, unknown>;
-    return this.served || this.lastRefusal === undefined ? answer : { ...answer, refused: this.lastRefusal };
+    const answer = await h(this.served !== undefined) as Record<string, unknown>;
+    return read === "usage" || this.served || this.lastRefusal === undefined ? answer : { ...answer, refused: this.lastRefusal };
   }
 
   /** The lease is proven again. Nothing rebinds by itself: the signer holder's next adoption does. */
