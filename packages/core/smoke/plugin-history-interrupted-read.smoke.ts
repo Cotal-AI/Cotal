@@ -200,7 +200,10 @@ async function interruptedRecovery(): Promise<void> {
       card: { kind: "agent", name: "recovery-reader" }, onConnection: (connection) => { wire = connection; } });
     const rowsById = new Map<string, number>();
     const received = capture(reader, fixture.channel, rowsById);
+    const transports: boolean[] = [];
+    reader.on("transport", ({ connected }) => transports.push(connected));
     await Promise.all([reader.start(), writer.start()]);
+    transports.length = 0;
     proxy.block();
     proxy.cut();
     const disconnected = await until(() => !wire.isClosed() && !internal(reader).conn.nativeBound);
@@ -209,11 +212,15 @@ async function interruptedRecovery(): Promise<void> {
     let reconnect: Promise<void> | undefined;
     proxy.arm(rows[2]!.id, () => { reconnect = wire.reconnect(); });
     proxy.unblock();
-    await until(() => reconnect !== undefined);
-    await reconnect;
+    const triggered = await until(() => reconnect !== undefined);
+    if (reconnect) await reconnect;
+    const reconnected = await until(() => transports.includes(true));
     const complete = await untilRecovery(() => received.length === 5 && position(reader, fixture.channel) === 5);
-    check("an interrupted recovery still resumes once in order", disconnected && complete && proxy.dropped() === 1 &&
-      received.map(({ seq }) => seq).join(",") === "1,2,3,4,5", { received, position: position(reader, fixture.channel) });
+    check("an interrupted recovery still resumes once in order", disconnected && triggered && reconnected &&
+      !wire.isClosed() && complete && proxy.dropped() === 1 && transports.includes(false) &&
+      received.map(({ seq }) => seq).join(",") === "1,2,3,4,5",
+    { disconnected, triggered, reconnected, transports, dropped: proxy.dropped(), closed: wire.isClosed(),
+      received, position: position(reader, fixture.channel) });
   } finally { await proxy.close(); await fixture.close(); }
 }
 
