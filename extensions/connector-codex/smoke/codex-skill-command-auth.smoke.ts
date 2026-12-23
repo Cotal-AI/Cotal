@@ -25,7 +25,7 @@
  * with no path or URL, `checkpoints` and an action Codex does not carry out are `unimplemented`, and
  * presence carries the native controls counter.
  *
- * `set-model` (fake only) reads every page of `model/list`, then sends `thread/settings/update` with
+ * The `model` command and `set-model` (fake only) read every page of `model/list`, then send `thread/settings/update` with
  * the model and effort, and answers them. The next turn runs on them, and its `turn/start` names
  * neither. Without a variant it sends the model's default effort, and without a model it keeps the
  * model the thread runs, the switched one. An unlisted model is `not-found` and an unlisted effort
@@ -240,6 +240,10 @@ try {
     const r = await call("command-state", { id });
     return r.ok && r.value.ok ? label((r.value.data as { state: CommandState }).state) : verdict(r);
   };
+  const commandState = async (id: string | undefined): Promise<CommandState | undefined> => {
+    const r = await call("command-state", { id });
+    return r.ok && r.value.ok ? (r.value.data as { state: CommandState }).state : undefined;
+  };
   const settle = async (id: string | undefined, ms = 10_000): Promise<string> => {
     let s = await readState(id);
     for (const end = Date.now() + ms; (s === "queued" || s === "taken") && Date.now() < end; s = await readState(id)) await sleep(25);
@@ -247,7 +251,7 @@ try {
   };
   const run = async (args: Record<string, unknown>) => {
     const q = await queue(args);
-    return { verdict: q.verdict, label: await settle(q.id) };
+    return { ...q, label: await settle(q.id) };
   };
 
   const bearerFile = join(dir, "bearer"), sentinelFile = join(dir, "sentinel.creds");
@@ -292,11 +296,13 @@ try {
   const catalog = listed.ok && listed.value.ok ? (listed.value.data as { supported: boolean; commands?: CommandEntry[] }) : undefined;
   const echo = catalog?.commands?.find((e) => e.name === "smoke-echo");
   const names = catalog?.commands?.map((e) => e.name) ?? [];
-  check("commands lists Codex's compact command first, then its enabled skills as skills, once each, the repo skill first under its name and description, and leaves out the disabled one",
+  const modelCommand = catalog?.commands?.find((e) => e.name === "model");
+  check("commands lists Codex's compact and model commands first, then its enabled skills as skills, once each, the repo skill first under its name and description, and leaves out the disabled one",
     catalog?.supported === true && same(echo, { name: "smoke-echo", target: "skill", description: "Reply with the word PINEAPPLE." })
     && names.filter((n) => n === "smoke-echo").length === 1 && !names.includes("smoke-off") && names.includes("imagegen")
     && catalog.commands![0]?.target === "command" && catalog.commands![0]?.name === "compact"
-    && catalog.commands!.slice(1).every((e) => e.target === "skill"), catalog ?? verdict(listed));
+    && same(modelCommand, { name: "model", target: "command", description: "Switch this Codex thread to a listed model and optional reasoning effort.", inputHint: "<model> [effort]" })
+    && catalog.commands!.slice(2).every((e) => e.target === "skill"), catalog ?? verdict(listed));
   check("the reply carries no skill path", !JSON.stringify(catalog ?? {}).includes("SKILL.md"), catalog);
   check("listing ran nothing", turnCount() === 0, turnCount());
 
@@ -315,11 +321,17 @@ try {
   const before = turnCount();
   const unknown = await run({ target: "skill", name: "nope" });
   const off = await run({ target: "skill", name: "smoke-off" });
-  const command = await run({ target: "command", name: "review" });
+  const unsupported = await Promise.all(["context", "clear", "reload", "mcp", "permissions"].map(async (name) => {
+    const ran = await run({ target: "command", name });
+    return { name, ran, state: await commandState(ran.id) };
+  }));
   const compactArgs = await run({ target: "command", name: "compact", args: "now" });
-  check("an unknown and a disabled skill, a command Codex's app-server does not run, and compact with arguments are accepted and end refused",
-    unknown.label === "refused/not-found" && off.label === "refused/not-found" && command.label === "refused/not-found" && compactArgs.label === "refused/failed-precondition",
-    [unknown, off, command, compactArgs]);
+  check("context, clear, reload, mcp and permissions retain the exact no-native-method refusal",
+    unsupported.every(({ name, ran, state }) => ran.label === "refused/not-found" && state?.kind === "refused"
+      && state.message === `Codex runs no command named "${name}" through its app-server`), unsupported);
+  check("an unknown and a disabled skill, and compact with arguments are accepted and end refused",
+    unknown.label === "refused/not-found" && off.label === "refused/not-found" && compactArgs.label === "refused/failed-precondition",
+    [unknown, off, compactArgs]);
   await sleep(500);
   check("none of them started a turn", turnCount() === before, turnCount() - before);
   if (!live) {
@@ -400,7 +412,7 @@ try {
       JSON.stringify(fakeTurns()[heldAt + 1]?.input ?? []).includes("NOW-WORDS"), fakeTurns().slice(heldAt).map((t) => t.input));
     await settle(waitingSkill.id);
 
-    // set-model: checked against model/list, then thread/settings/update, from the next turn on.
+    // model command and set-model: checked against model/list, then thread/settings/update, from the next turn on.
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
     const updates = () => fakeEntries().filter((e) => e.method === "thread/settings/update").map((e) => e.params);
     const answer = (r: Awaited<ReturnType<typeof call>>) => (r.ok && r.value.ok ? r.value.data : verdict(r));
@@ -411,12 +423,56 @@ try {
       await until(() => find() !== undefined);
       return find() ?? ({ ev: `the turn did not run: ${verdict(r)} ${state}` } as FakeEntry);
     };
+    const commandStart = updates().length;
+    const modelRan = await run({ target: "command", name: "model", args: "fake-next low" });
+    check("the model command reads started and reports the native selection",
+      modelRan.verdict === "ok" && modelRan.label === "started", modelRan);
+    const commandLists = fakeEntries().filter((e) => e.method === "model/list").map((e) => e.params);
+    check("the model command read both model/list pages and sent thread/settings/update for this thread",
+      same(commandLists, [{ includeHidden: true }, { includeHidden: true, cursor: "page-2" }])
+      && same(updates().slice(commandStart), [{ threadId: "t_skills", model: "fake-next", effort: "low" }]), [commandLists, updates().slice(commandStart)]);
+    const switchedCard = webEp.getRoster().find((p) => p.card.id === `${A}.cody`)?.card.meta;
+    check("the model command records its selection on the agent card",
+      switchedCard?.model === "fake-next" && switchedCard.variant === "low"
+      && same(switchedCard["ai.cotal.model-set"], { model: "fake-next", variant: "low" }), switchedCard);
+    const commandTurn = await ownerTurn("AFTER-MODEL-COMMAND");
+    check("the next turn runs on the model command's model and effort",
+      same(commandTurn?.runs, { model: "fake-next", effort: "low", mode: "default" }), commandTurn);
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
+    const beforeStale = updates().length;
+    const stale = await settled(webEp.callPrincipal({ endpoint: AGENT_ENDPOINT, principal: { ...cody!, runtimeId: `${cody!.runtimeId}-stale` }, command: "command", authority: "owner", args: { target: "command", name: "model", args: "fake-model high" }, deadlineMs: 1000 }));
+    check("a model command sent to a stale runtime is unavailable and sends no native write",
+      verdict(stale) === "unavailable/not-executed" && updates().length === beforeStale, [verdict(stale), updates().slice(beforeStale)]);
+    const beforeBadCommand = updates().length;
+    const noModel = await run({ target: "command", name: "model", args: "gpt-nope" });
+    const noEffort = await run({ target: "command", name: "model", args: "fake-next medium" });
+    const badShape = await run({ target: "command", name: "model", args: "" });
+    check("the model command refuses an unlisted model, an unlisted effort and missing input before a native write",
+      noModel.label === "refused/not-found" && noEffort.label === "refused/failed-precondition"
+      && badShape.label === "refused/failed-precondition" && updates().length === beforeBadCommand,
+      [noModel, noEffort, badShape, updates().slice(beforeBadCommand)]);
+
+    await webEp.unicast(`${A}.cody`, "HOLD-OPEN model command");
+    await until(() => fakeTurns().some((t) => JSON.stringify(t.input).includes("HOLD-OPEN model command")));
+    const queuedModel = await queue({ target: "command", name: "model", args: "fake-model high" });
+    await sleep(300);
+    check("a model command sent while a turn runs stays queued and sends no settings update",
+      queuedModel.verdict === "ok" && await readState(queuedModel.id) === "queued" && updates().length === beforeBadCommand,
+      [queuedModel, await readState(queuedModel.id), updates().slice(beforeBadCommand)]);
+    await call("interrupt");
+    const queuedModelState = await settle(queuedModel.id);
+    check("after the turn ends, the queued model command sends its native switch and reads started",
+      queuedModelState === "started" && same(updates().at(-1), { threadId: "t_skills", model: "fake-model", effort: "high" }),
+      [queuedModelState, updates().at(-1)]);
+
+    const setModelStart = updates().length;
+    const listStart = fakeEntries().filter((e) => e.method === "model/list").length;
     const next = await call("set-model", { model: "fake-next", variant: "low" });
     check("set-model to a listed model and effort answers the model and effort Codex runs",
       same(answer(next), { model: "fake-next", variant: "low" }), answer(next));
-    const lists = fakeEntries().filter((e) => e.method === "model/list").map((e) => e.params);
+    const lists = fakeEntries().filter((e) => e.method === "model/list").slice(listStart).map((e) => e.params);
     check("the host read both pages of model/list with hidden models, then sent thread/settings/update with that model and effort",
-      same(lists, [{ includeHidden: true }, { includeHidden: true, cursor: "page-2" }]) && same(updates(), [{ threadId: "t_skills", model: "fake-next", effort: "low" }]), [lists, updates()]);
+      same(lists, [{ includeHidden: true }, { includeHidden: true, cursor: "page-2" }]) && same(updates().slice(setModelStart), [{ threadId: "t_skills", model: "fake-next", effort: "low" }]), [lists, updates().slice(setModelStart)]);
     const switched = await ownerTurn("AFTER-SWITCH");
     check("the next turn runs on fake-next at low effort, and its turn/start names neither, so the thread's setting decides",
       same(switched?.runs, { model: "fake-next", effort: "low", mode: "default" }) && switched?.model === undefined && switched?.effort === undefined, switched);

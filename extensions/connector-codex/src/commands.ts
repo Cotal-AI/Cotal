@@ -2,8 +2,9 @@
  * The Codex agent's skills, owner turns, context use and model on its `agent` endpoint (SPEC 13.22).
  * Codex's app-server lists skills and starts one as a skill in the running thread. Of Codex's
  * built-in slash commands it runs `compact`, through the request Codex's own `/compact` sends (see
- * `AppServerDriver.compactThread`). The app-server has no method that lists or runs the other
- * slash commands or custom prompts, so this dispatcher runs those two kinds only. An owner's turn
+ * `AppServerDriver.compactThread`), and adapts `model` to the same catalog and settings calls as
+ * `set-model`. The app-server has no method that lists or runs the other slash commands or custom
+ * prompts, so this dispatcher runs those native controls and skills only. An owner's turn
  * starts with `turn/start` on the same thread, `usage` answers what Codex last reported in
  * `thread/tokenUsage/updated`, and `set-model` switches the thread with `thread/settings/update`
  * (see model-switch.ts). `steer` hands an owner's words to the running turn
@@ -29,6 +30,18 @@ type ThreadHost = Pick<AppServerDriver, "compactThread" | "listSkills" | "startS
 export const CODEX_COMPACT: CommandEntry = {
   target: "command", name: "compact", description: "Compact the conversation in Codex, as its /compact does. No arguments. Runs while no turn runs.",
 };
+
+/** Switch the loaded thread through Codex's model catalog and thread settings API. */
+export const CODEX_MODEL: CommandEntry = {
+  target: "command", name: "model", description: "Switch this Codex thread to a listed model and optional reasoning effort.", inputHint: "<model> [effort]",
+};
+
+function modelArgs(args: string): { model: string; effort?: string } {
+  const words = args.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 1 || words.length > 2)
+    throw new CommandRefused("failed-precondition", "Codex's model command takes a model and an optional reasoning effort");
+  return { model: words[0]!, ...(words[1] ? { effort: words[1] } : {}) };
+}
 
 /** The native host as `host`, with `tuiAttached` read from the seat. Each member reads the host at
  *  the time it is used, so the driver's getters stay live. */
@@ -66,15 +79,23 @@ async function started<T>(start: () => Promise<T>): Promise<T> {
  *  names why Compact is refused now, such as a Codex TUI attached to the thread, which can start a
  *  turn between the idle check and the request, and Codex's compaction would replace that turn.
  *  `tuiAttached` says whether a Codex TUI is attached to the thread, which shows its `[tui]` settings. */
-export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }, compactBlocked: () => string | undefined = () => undefined, tuiAttached: () => boolean = () => false): CommandDispatcher {
+export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }, compactBlocked: () => string | undefined = () => undefined, tuiAttached: () => boolean = () => false, modelChanged: (model: string, variant?: string) => Promise<void> = async () => {}): CommandDispatcher {
   const skills = async (): Promise<Map<string, CodexSkill>> => enabledSkills(await host().listSkills());
   return {
     targets: new Set(["skill", "command"]),
     async list(): Promise<CommandEntry[]> {
-      return [CODEX_COMPACT, ...codexSkillEntries(await host().listSkills())];
+      return [CODEX_COMPACT, CODEX_MODEL, ...codexSkillEntries(await host().listSkills())];
     },
     async dispatch({ target, name, args }) {
       if (target === "command") {
+        if (name === CODEX_MODEL.name) {
+          if (policy.policed !== undefined)
+            throw new CommandRefused("failed-precondition", `this agent's launch policy modelPolicy.${policy.policed} locks its model`);
+          const selection = modelArgs(args);
+          const switched = await switchModel(host(), selection.model, selection.effort);
+          await modelChanged(switched.model, switched.variant);
+          return { output: `Codex now runs ${switched.model}${switched.variant ? ` at ${switched.variant} effort` : ""}.` };
+        }
         if (name !== CODEX_COMPACT.name) throw new CommandRefused("not-found", `Codex runs no command named "${name}" through its app-server`);
         if (args.trim()) throw new CommandRefused("failed-precondition", "Codex's compact takes no arguments");
         const blocked = compactBlocked();

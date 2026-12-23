@@ -1526,6 +1526,6 @@ export class MeshAgent extends EventEmitter {
   async setActivity(activity: string): Promise<void> { return this.presence.setActivity(activity); }
   async setCondition(condition: PresenceCondition | null): Promise<void> { return this.presence.setCondition(condition); }
   noteActivity(at?: number): void { return this.presence.noteActivity(at); }
-  async setModel(model: string, variant?: string, provider?: string): Promise<void> { return this.presence.setModel(model, variant, provider); }
+  async setModel(model: string, variant?: string, provider?: string, asSwitch = false): Promise<void> { return asSwitch ? this.presence.switchModel(model, variant) : this.presence.setModel(model, variant, provider); }
   async setCwd(cwd: string): Promise<void> { return this.presence.setCwd(cwd); }
 }

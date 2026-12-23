@@ -228,6 +228,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
     { fixed: config.fixedOptions, policed: config.modelPolicy },
     () => (tui.attached ? "a Codex TUI is attached to this thread, and a turn it starts would be replaced by the compaction; use /compact in the TUI" : undefined),
     () => tui.attached,
+    (model, variant) => agent.setModel(model, variant, undefined, true).catch((e: Error) => surface.log(`model command: presence does not show ${model} yet: ${e.message}`)),
   );
   // The mesh endpoint survives app-server replacement. Its steer description may change twice.
   let refreshCommands: (() => void) | undefined;

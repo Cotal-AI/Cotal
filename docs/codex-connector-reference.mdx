@@ -178,8 +178,15 @@ counts because it can start a turn after the host's idle check, and Codex's comp
 running turn. Use `/compact` in the TUI then. When Codex starts no compaction turn within 10 s, or
 the turn it starts ends without the marker, the command reads `unknown`.
 
+The host also lists `model`. Give it a model ID and an optional reasoning effort, separated by a
+space. It reads `model/list`, checks both values, and sends `thread/settings/update` for this thread.
+The command waits in the command queue while a turn runs, then applies from the next turn. A model
+policy locks it. An unlisted model or effort is refused before Codex is asked. The agent card records
+the selection the same way `set-model` does, so a restart reapplies it.
+
 The app-server has no method that lists or runs Codex's other slash commands or custom prompts, so
-any other `command` name is refused as `not-found`.
+any other `command` name is refused as `not-found`. The `model` entry is a bounded native adapter,
+not text sent to Codex's composer.
 
 ## Model reporting
 

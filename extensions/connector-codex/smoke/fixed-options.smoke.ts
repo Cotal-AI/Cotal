@@ -28,6 +28,7 @@ import { AppServerDriver } from "../src/app-server.js";
 import { codexConnector } from "../src/extension.js";
 import { guardWidening, startRefusal, type FixedPolicy } from "../src/fixed-options.js";
 import { codexOptionDispatcher } from "../src/options.js";
+import { codexCommands } from "../src/commands.js";
 
 if (process.platform === "win32") skipSuite("managed Codex agents are POSIX-only");
 
@@ -148,6 +149,13 @@ try {
       const writes = [await refusedWrite(options, "approval-policy", "on-request"), await refusedWrite(options, "sandbox", "workspace-write")];
       check(`with ${label}, approvals and sandbox are locked and every write is refused before Codex is asked`,
         both.every((o) => typeof o?.locked === "string") && writes.every((w) => w.startsWith("failed-precondition")) && updates().length === 0, { both, writes, updates: updates() });
+      if (label === "a model policy") {
+        const modelCommand = codexCommands(() => driver, undefined, undefined, policy);
+        const modelRefusal = await modelCommand.dispatch({ target: "command", name: "model", args: "fake-model low" })
+          .then(() => "", (e: unknown) => (e as Error).message);
+        check("a model policy refuses the model command before Codex is asked",
+          modelRefusal === "this agent's launch policy modelPolicy.reviewer locks its model" && updates().length === 0, { modelRefusal, updates: updates() });
+      }
     } finally {
       await driver.stop();
     }
