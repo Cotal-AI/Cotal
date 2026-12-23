@@ -4713,11 +4713,16 @@ test("Sign out waits for the service's review before allowing confirmation", asy
     await a.click("view-settings");
     await a.click("settings-signout");
     assert.equal(a.node<HTMLButtonElement>("account-confirm").disabled, true, "confirmation must wait for the review");
-    assert.equal(a.node("account-confirm-copy").textContent, "Checking which agents are running…");
-    assert.equal(a.node("account-confirm").getAttribute("aria-describedby"), "account-confirm-copy");
+    const pending = [...a.doc.querySelectorAll('[role="status"][data-action-progress]')];
+    assert.deepEqual(pending.map(node => [node.id, node.textContent, node.hasAttribute("data-progress-spinner")]), [["action-progress", "Checking which agents are running…", true]]);
+    assert.equal(a.node("account-confirm-copy").nextElementSibling, pending[0], "the sentence stands in the question");
+    assert.equal(a.node("account-confirm-copy").textContent, "");
+    assert.equal(a.node("account-confirm").getAttribute("aria-describedby"), "action-progress");
     assert.equal(a.node("account-cancel"), a.dom.window.document.activeElement);
     release(logoutReviewFixture());
     await settle();
+    assert.equal(a.doc.querySelector("[data-action-progress]"), null);
+    assert.notEqual(a.node("account-confirm-copy").textContent, "");
     assert.equal(a.node<HTMLButtonElement>("account-confirm").disabled, false);
     assert.equal(a.node("account-confirm").hasAttribute("aria-describedby"), false);
     assert.equal(a.calls.filter(r => r.op === "logout").length, 0);
@@ -4735,6 +4740,7 @@ for (const cancel of ["Cancel", "Escape"]) test(`Sign out ignores old reviews af
     if (cancel === "Cancel") await a.click("account-cancel");
     else a.node("account-cancel").dispatchEvent(new a.dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     assert.equal(a.node("account-confirmation").hidden, true);
+    assert.equal(a.doc.querySelector("[data-action-progress]"), null, "the sentence goes with the question");
     assert.equal(a.dom.window.document.activeElement, a.node("settings-signout"));
     reads[0]!(logoutReviewFixture());
     await settle();
@@ -4745,6 +4751,7 @@ for (const cancel of ["Cancel", "Escape"]) test(`Sign out ignores old reviews af
     await a.click("settings-signout");
     reads[1]!(logoutReviewFixture());
     await settle();
+    assert.equal(a.doc.querySelectorAll("[data-action-progress]").length, 1, "an old answer leaves the current sentence");
     assert.equal(a.node<HTMLButtonElement>("account-confirm").disabled, true);
     reads[2]!({ ...logoutReviewFixture(), ...(cancel === "Cancel" ? { idp: "https://example.com/api/auth" } : { mode: "local-only" }) });
     await settle();

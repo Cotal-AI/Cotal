@@ -950,9 +950,8 @@ async function confirmLogout(provider = signedInAccountProvider(), localFile?: L
   clearAccountOutcomeState();
   const target: LogoutAction = { kind: "logout", provider, localFile, ...(afterAccess ? { accessFixed: true } : {}) };
   pendingAccountAction = target;
-  const { warning, checking } = openLogoutQuestion(accountHost(provider), !!localFile, !!refused);
+  const warning = openLogoutQuestion(accountHost(provider), !!localFile, !!refused);
   renderSettings(); el(refused ? "account-confirm-title" : "account-cancel").focus();
-  if (!refused?.review) announce(checking, { again: true });
   try {
     const raw = refused?.review ?? await request(logoutReviewRequest(target));
     if (pendingAccountAction !== target) return;
