@@ -130,8 +130,8 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       await write({ ...base, ok: false, error: { code: error.code, message: "The background service could not be confirmed. Nothing was changed." } });
       return;
     }
-    if (attempt && isCommandFailure(error) && error.native?.code === "CANCELLED") {
-      await write({ ...base, ok: false, error: { code: "USAGE_INVALID", message: error.message, detail: { cause: "CANCELLED" } } });
+    if (attempt && isCommandFailure(error) && (error.native?.code === "CANCELLED" || error.native?.code === "TIMED_OUT")) {
+      await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: error.native.code } } });
       return;
     }
     if (req.op === "agent-app-setup" && isCommandFailure(error) && (error.code === "OPERATION_FAILED" || error.code === "TARGET_NOT_FOUND")) {

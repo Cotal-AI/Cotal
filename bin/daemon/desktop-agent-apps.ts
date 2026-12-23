@@ -635,6 +635,8 @@ async function finishCodexReplacement(app: Declared, dir: string, detail: string
 
 /** The sentence for a sign-in a cancel stopped, on the service's reply and the bridge's alike. */
 export const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed in.";
+/** The sentence for a sign-in its time limit stopped, on both replies too. */
+export const SIGN_IN_TIMED_OUT = "The sign-in wasn’t finished within 10 minutes, so Cotal stopped it.";
 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. Through the service, `attempt` names this
  *  sign-in for `agent-app-sign-in-cancel`. A cancel that comes before Cotal has seen the login's exit kills the login, as
@@ -653,7 +655,7 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean, attemp
     attempt?.stoppedByCancel();
     throw new CommandFailure("refused", "USAGE_INVALID", SIGN_IN_CANCELLED, { native: { code: "CANCELLED" } });
   }
-  if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `sign-in did not finish within 10 minutes and was stopped`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
+  if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", SIGN_IN_TIMED_OUT, { native: { code: "TIMED_OUT", detail: ran.tail.join("\n") } });
   if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install!.title} sign-in stopped with exit code ${ran.code}`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
   return await row(app, path);
 }
@@ -707,6 +709,8 @@ export function daemonAppApproval(name: string, line: string): string | undefine
     const claude = ["claude.ai", "platform.claude.com", "console.anthropic.com"];
     if (url.username || url.password || url.hash || url.port || url.pathname !== "/oauth/authorize") return undefined;
     if (!(name === "claude" && claude.includes(url.hostname)) && !(name === "codex" && url.hostname === "auth.openai.com")) return undefined;
+    // Claude Code also prints a short address: one value with no name, which stands for the whole request.
+    if (name === "claude" && url.hostname === "claude.ai" && /^\?z-[A-Za-z0-9_-]{43}$/.test(url.search)) return url.href;
     const keys = [...url.searchParams.keys()];
     if (keys.length !== new Set(keys).size || keys.some(key => ![
       "client_id", "redirect_uri", "response_type", "scope", "code_challenge", "code_challenge_method",

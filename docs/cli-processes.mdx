@@ -1980,7 +1980,8 @@ naming an attempt that isn't running stops nothing: it answers that attempt's re
 or `not-found`. The outcome is remembered only by the service process that ran the attempt; once
 that process is replaced, a cancel for an attempt that ended there answers `not-found`. A cancel
 for an attempt still running in a process that is being replaced still reaches it. A cancelled
-sign-in refuses `USAGE_INVALID` (`CANCELLED`).
+sign-in refuses `USAGE_INVALID` (`CANCELLED`). A sign-in nobody finishes within 10 minutes is
+stopped and fails `OPERATION_FAILED` (`TIMED_OUT`).
 
 An unreadable `idp-sessions.json` or `space-catalogs.json` refuses sign-in with
 `DEPENDENCY_UNAVAILABLE` (`LOCAL-STATE-ERROR`) before contacting the provider or saving a session.
