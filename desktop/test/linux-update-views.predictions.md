@@ -19,8 +19,8 @@ table.
 | failed run, code install, changed nothing | failed, install | Cotal couldn’t install the update. (`failureSentences.install`) | no |
 | legacy failed receipt, reason locked | failed, locked | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | no |
 | refused run, opted-out | failed, opted-out | Automatic updates were off, so Cotal didn’t update. To update now, check for updates, then choose Update. (`failureSentences["opted-out"]`) | no |
-| refused run, held | failed, held | Cotal didn’t update because this computer’s package settings keep the installed version. An administrator has to change that setting before Cotal can update. (`failureSentences.held`) | no |
-| refused run, unresolved, after the earlier install finished | failed, unresolved | The update didn’t start because an earlier update was still finishing. Check for updates to try again. (`failureSentences.unresolved`) | no |
+| refused run, held | failed, held | This computer’s package settings blocked this version of Cotal. An administrator has to change those settings before Cotal can install it. (`failureSentences.held`) | no |
+| refused run, unresolved, after the earlier install finished | failed, unresolved | The update didn’t start because Cotal couldn’t confirm the result of an earlier update. Check for updates to try again. (`failureSentences.unresolved`) | no |
 | refused run, unresolved, behind an unproven install, reads as paused | unconfirmed, unresolved | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | yes |
 | interrupted run | failed, interrupted | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | no |
 | legacy receipt left installing with no job | failed, interrupted | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | no |

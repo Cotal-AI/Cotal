@@ -214,8 +214,8 @@ fn latest_view(run: &Run, current: &str) -> UpdateView {
         (Some("installed"), _) => as_receipt("installed", run.installed_after.as_ref(), None),
         (Some("newer-available"), _) => as_receipt("installing", run.candidate.as_ref(), Some("available")),
         // A refusal sends its own code, which the record closes to opted-out, held and unresolved. An unresolved refusal is read
-        // here only once no install is pending, so the earlier install finished after this run was refused; until then the
-        // window shows the pause.
+        // here only when both pointers read now and no install is pending. That doesn't say why the worker refused: the earlier
+        // install may still have been running, or a pointer may not have read.
         (Some("refused"), code) => return phase_view("failed", None, code),
         (Some("interrupted"), _) => return phase_view("failed", None, Some("interrupted")),
         // A check that recorded its own end before it finished never reached an install, so it says only that it couldn't check.

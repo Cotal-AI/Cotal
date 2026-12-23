@@ -379,8 +379,8 @@ test("Linux says why an update was refused, with no command, no administrator in
   const resolve = await resolveAction();
   const rows: [string, RegExp][] = [
     ["opted-out", /^Automatic updates were off, so Cotal didn’t update\./],
-    ["held", /package settings keep the installed version\. An administrator has to change that setting/],
-    ["unresolved", /because an earlier update was still finishing\./],
+    ["held", /package settings blocked this version of Cotal\. An administrator has to change those settings/],
+    ["unresolved", /because Cotal couldn’t confirm the result of an earlier update\./],
   ];
   for (const [word, says] of rows) {
     assert.ok(resultWords.failureReasons.includes(word), `${word} is in failureReasons`);

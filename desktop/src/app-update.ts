@@ -108,8 +108,8 @@ const LINUX_FAILURE_SENTENCES: Record<string, string> = {
   unsupported: "The update didn’t start.",
   // A refusal changed nothing. These sentences don’t name Check now, because that button can read Check again.
   "opted-out": "Automatic updates were off, so Cotal didn’t update. To update now, check for updates, then choose Update.",
-  held: "Cotal didn’t update because this computer’s package settings keep the installed version. An administrator has to change that setting before Cotal can update.",
-  unresolved: "The update didn’t start because an earlier update was still finishing. Check for updates to try again.",
+  held: "This computer’s package settings blocked this version of Cotal. An administrator has to change those settings before Cotal can install it.",
+  unresolved: "The update didn’t start because Cotal couldn’t confirm the result of an earlier update. Check for updates to try again.",
   locked: LINUX_UNCONFIRMED_FINISH,
   interrupted: LINUX_UNCONFIRMED_FINISH,
   "unreadable-result": "Cotal couldn’t check the updater.",
