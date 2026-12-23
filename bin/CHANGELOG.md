@@ -1,5 +1,63 @@
 # cotal-ai
 
+## 0.224.1
+
+### Patch Changes
+
+- 5717720: A computer on a connection that stalls now and then connects to its spaces sooner. At each start the Manager reads its contracts from the space, and one read that got no answer in time ended the whole start, so the next one began again. It now asks again, and starts no further attempt after a minute. A read that fails for another reason is not asked again.
+- 9560344: A computer on a slow connection no longer drops out of its spaces because its Manager is restarted over and over. The background service stops a start that shows no progress for 90 seconds, but it did not recognise the Manager's progress lines, because each one starts with the time. So it stopped every start after 90 seconds, however far it had come, and the next one began again. It now counts those lines, and a start that keeps making progress is left to finish. A start that shows nothing new for 90 seconds is still stopped.
+- Updated dependencies [5717720]
+- Updated dependencies [9560344]
+  - @cotal-ai/core@0.224.1
+  - @cotal-ai/manager@0.224.1
+  - @cotal-ai/connector-core@0.224.1
+  - @cotal-ai/auth@0.224.1
+  - @cotal-ai/cli@0.224.1
+  - @cotal-ai/delivery@0.224.1
+  - @cotal-ai/registry@0.224.1
+  - @cotal-ai/runtime@0.224.1
+  - @cotal-ai/owner-session@0.224.1
+  - @cotal-ai/workspace@0.224.1
+  - @cotal-ai/seat@0.224.1
+
+## 0.224.0
+
+### Minor Changes
+
+- 7e0bb8b: The `artifacts` endpoint runs a command only for the member that published it, as the broker states it. Each space that serves files gets a second NATS account for the requests. Agents and their credentials do not change. A space that already serves files on a broker started by `cotal up` needs `cotal down`, then `cotal up --serve artifacts`, once after the update: until then files are not served, and everything else is. A standalone broker on the full account resolver takes the account while it runs. **A root that holds no system signing seed, as one created before 0.97 may, stops serving files: registering ends the credentials issued before, which it cannot do.** On a broker with one space, `cotal down`, then `cotal up --rotate-sys --serve artifacts` gives it one. Earlier full backups cannot be restored after that rotation, so take a new `cotal backup`. The broker has to be nats-server 2.12.6 or later. A host that writes the broker's configuration itself calls `requestAccountFor` and preloads the account it returns, and gives `bootstrapDaemonEndpoint` the system signing seed. An earlier release still serves the space, without this check.
+
+### Patch Changes
+
+- Updated dependencies [7e0bb8b]
+  - @cotal-ai/core@0.224.0
+  - @cotal-ai/workspace@0.224.0
+  - @cotal-ai/delivery@0.224.0
+  - @cotal-ai/manager@0.224.0
+  - @cotal-ai/cli@0.224.0
+  - @cotal-ai/connector-core@0.224.0
+  - @cotal-ai/auth@0.224.0
+  - @cotal-ai/registry@0.224.0
+  - @cotal-ai/runtime@0.224.0
+  - @cotal-ai/owner-session@0.224.0
+  - @cotal-ai/seat@0.224.0
+
+## 0.223.1
+
+### Patch Changes
+
+- Updated dependencies [b4603d0]
+  - @cotal-ai/manager@0.223.1
+  - @cotal-ai/connector-core@0.223.1
+  - @cotal-ai/auth@0.223.1
+  - @cotal-ai/cli@0.223.1
+  - @cotal-ai/delivery@0.223.1
+  - @cotal-ai/registry@0.223.1
+  - @cotal-ai/runtime@0.223.1
+  - @cotal-ai/core@0.223.1
+  - @cotal-ai/owner-session@0.223.1
+  - @cotal-ai/seat@0.223.1
+  - @cotal-ai/workspace@0.223.1
+
 ## 0.223.0
 
 ### Patch Changes

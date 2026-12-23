@@ -26,6 +26,8 @@ export const DAEMON_ENDPOINT_INSTANCE_KIND = "instance-id";
 export const DAEMON_ENDPOINT_SERVE_IDENTITY_KIND = "serve-identity.json";
 /** The endpoint's current serve credential, minted behind the issuance fence. */
 export const DAEMON_ENDPOINT_SERVE_CREDS_KIND = "serve.creds";
+/** The credential that reads the endpoint's requests in the space's request account (SPEC 13.2). */
+export const DAEMON_ENDPOINT_REQUEST_CREDS_KIND = "requests.creds";
 /** The artifacts service's request-path store credential (profile `artifact-data`). */
 export const ARTIFACT_DATA_CREDS_KIND = "artifact-data.creds";
 /** The artifacts service's sweep credential (profile `artifact-sweeper`). */

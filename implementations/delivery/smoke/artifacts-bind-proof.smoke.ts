@@ -142,7 +142,7 @@ check("a regained lease does not revive a generation the quiesce ended", refusal
 const adoptWhileQuiesced = new DaemonEndpointBinder({ space, servers: "nats://127.0.0.1:1", tls: false, endpoint: { endpoint: ARTIFACTS_ENDPOINT, cluster, defs: () => [] }, log: () => {} });
 await adoptWhileQuiesced.quiesce("lost the lease");
 let quiescedAdopt: string | undefined;
-try { await adoptWhileQuiesced.adopt({ creds: credsWith0, instanceId, serveId: serve.id, adoptionOpId: "op", jsm: unreachedJsm }); } catch (e) { quiescedAdopt = (e as Error).message; }
+try { await adoptWhileQuiesced.adopt({ creds: credsWith0, requestCreds: credsWith0, instanceId, serveId: serve.id, adoptionOpId: "op", jsm: unreachedJsm }); } catch (e) { quiescedAdopt = (e as Error).message; }
 check("an adoption while the lease is not held binds nothing and says so", quiescedAdopt !== undefined && /stopped serving its shard before the bind started; nothing was bound/.test(quiescedAdopt), quiescedAdopt);
 
 // ---- the key builders (S13) ----

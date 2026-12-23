@@ -36,6 +36,7 @@ import { StorageAdmission } from "../src/artifact-usage.js";
 import { DaemonEndpointBinder } from "../src/endpoint-bind.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
+import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
 const EXPECTED_CELLS = 18;
@@ -64,9 +65,10 @@ const broker = await createBrokerAuth("artifacts-usage");
 const space = `artusage-${Date.now()}`;
 const account = await createSpaceAccountAuth(broker, space);
 const auth = composeSpaceAuth(broker, account);
+const requestAccount = await withRequestAccount(broker, account, auth);
 const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const confPath = join(brokerDir, "server.conf");
-writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js") }));
+writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: requestAccount.extraAccounts }));
 const nats = spawn("nats-server", ["-c", confPath], { stdio: "ignore" });
 const release = teardownOnSignal(nats, brokerDir);
 let handle: DeliveryServiceHandle | undefined;
@@ -87,6 +89,7 @@ try {
   await provisionerEp.start();
 
   const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
+  await requestAccount.save(store);
   const composition = { injected: true as const };
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
   await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));
@@ -133,7 +136,7 @@ try {
 
   // ---- usage, on the default store ----
   const up1 = await start();
-  const ann = "u_ann", ben = "u_ben";
+  const ann = `u_ann${"a".repeat(23)}`, ben = `u_ben${"a".repeat(23)}`;
   const ann1 = await agentOf(ann, "one"), ann2 = await agentOf(ann, "two"), ben1 = await agentOf(ben, "one");
   const shared = randomBytes(30_000), second = randomBytes(10_000);
   const first = await put(ann1, shared);

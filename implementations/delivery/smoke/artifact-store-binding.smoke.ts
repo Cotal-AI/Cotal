@@ -48,6 +48,7 @@ import {
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/delivery.js";
 import { pickFreePort } from "./_free-port.js";
+import { withRequestAccount } from "./_request-account.js";
 
 const EXPECTED_CELLS = 15;
 const { check, finish, passed, failed } = createSuite();
@@ -82,10 +83,11 @@ const broker = await createBrokerAuth("artifact-store-binding");
 const space = `artbind-${Date.now()}`;
 const account = await createSpaceAccountAuth(broker, space);
 const auth = composeSpaceAuth(broker, account);
+const requestAccount = await withRequestAccount(broker, account, auth);
 const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const confPath = join(brokerDir, "server.conf");
 const conf = (maxPayload?: number) =>
-  serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), ...(maxPayload !== undefined ? { maxPayload } : {}) })
+  serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: requestAccount.extraAccounts, ...(maxPayload !== undefined ? { maxPayload } : {}) })
   + `\nhttp: 127.0.0.1:${monitorPort}\n`;
 writeFileSync(confPath, conf());
 let nats = spawn("nats-server", ["-c", confPath], { stdio: "ignore" });
@@ -128,6 +130,7 @@ try {
   /** One hosted context's injected store, holding the material its issuer would write. */
   const material = async (binding?: string): Promise<MemoryStore> => {
     const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}:${mintLifecycleUid()}` });
+    await requestAccount.save(store);
     const composition = { injected: true as const };
     await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
     await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));

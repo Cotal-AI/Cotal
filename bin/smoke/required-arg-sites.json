@@ -284,5 +284,6 @@
   "packages/workspace/src/control-target.ts": 1,
   "packages/workspace/src/control/connection.ts": 1,
   "packages/workspace/src/control/manager.ts": 1,
+  "packages/workspace/src/daemon-endpoint-bootstrap.ts": 1,
   "packages/workspace/src/renewal.ts": 1
 }
