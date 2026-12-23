@@ -394,7 +394,32 @@ try {
     assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
     suggestions = "v1";
   });
-  assert.equal(assertions, 34);
+  suggestions = "absent";
+  await check("a bare request in the session of a pending plain connect is a new request that says nothing", async () => {
+    const plainPending = await ask("same", "session-same", undefined, true);
+    assert("pending" in plainPending);
+    const sent = posts.at(-1)!;
+    const again = await ask("same", "session-same", undefined, true);
+    assert("pending" in again && again.pending.requestId === plainPending.pending.requestId, "an identical request is replayed");
+    assert.deepEqual(posts.at(-1), sent);
+    await baselineRun("same", "session-same");
+    assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
+    assert.notEqual(posts.at(-1)!.requestId, plainPending.pending.requestId);
+  });
+  await check("a bare request never claims a plain connect that was approved and that nobody claimed", async () => {
+    const watched = await provisionUserApp(target, "watched", "session-watched", true, undefined, true, true);
+    assert("pending" in watched);
+    approve(watched.pending.requestId, TEAM_FILES);
+    await provisionUserApp(target, "watched", "session-watched", true, undefined, true, true);
+    assert.equal(savedFor("session-watched")[0]!.remote.material.grant.scope[0], "artifacts-read", "the watcher saved the approval");
+    const before = posts.length;
+    const bare = await baselineRun("watched", "session-watched").catch((e: Error) => ({ ok: false, error: e.message }));
+    assert.equal(bare.ok, false, JSON.stringify(bare).slice(0, 300));
+    assert.match(String(bare.error), /has a saved approval that it would not resume/);
+    assert.equal(posts.length, before, "nothing was requested");
+  });
+  suggestions = "v1";
+  assert.equal(assertions, 36);
   console.log(`conversation-suggest-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

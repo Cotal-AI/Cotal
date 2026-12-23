@@ -124,6 +124,11 @@ function consumerGone(consumer: SavedIdentity["consumer"]): boolean {
 const wireSelection = (record: SavedIdentity): ConversationSelection | undefined =>
   record.selection && record.selectionVersions ? withArtifactsRead(record.selection) : record.selection;
 
+/** A plain connect that said it reads version 2 is not the request of a caller that asks for nothing (`bare`), so
+ *  that caller never replays it. The other way round nothing differs: a request made without the versions, before
+ *  the mesh took them, is replayed as it was. */
+const saidMore = (record: SavedIdentity, bare: boolean): boolean => bare && record.selection === undefined && record.selectionVersions !== undefined;
+
 /** The creation body. A replay sends the same one, so its digest names the same request. */
 function creationBody(record: SavedIdentity) {
   const selection = wireSelection(record);
@@ -306,7 +311,7 @@ export async function provisionUserApp(
 function refuseBaselineOverSavedRecord(session: string, space: string): void {
   const root = identityRoot();
   const settled = (record: SavedIdentity): boolean => record.state === "retiring" ||
-    (record.state === "creating" && !!record.remote && (!record.remote.material || (record.selection === undefined && record.suggested === undefined)));
+    (record.state === "creating" && !!record.remote && (!record.remote.material || (record.selection === undefined && record.suggested === undefined && record.selectionVersions === undefined)));
   const held = !existsSync(root) ? [] : readdirSync(root).filter((entry) => {
     const dir = join(root, entry);
     if (!isUserAppDir(dir) || !existsSync(join(dir, RECORD))) return false;
@@ -414,7 +419,7 @@ async function provisionRequest(
   const root = identityRoot();
   mkSecretDir(root);
   privateDir(root);
-  const expected = { name, session, trust: trust(target), selection, suggested: authority && suggestedFor(authority, suggest) ? CONVERSATION_SUGGESTED : undefined };
+  const expected = { name, session, trust: trust(target), selection, suggested: authority && suggestedFor(authority, suggest) ? CONVERSATION_SUGGESTED : undefined, bare: !selection && !suggest };
   const prepared = await prepareSavedIdentity(dir, expected, authority);
   if (target !== registered && prepared.resumed !== saved?.requestId) throw new Error(RESUME_UNAVAILABLE);
   const chain = await walkReplacementChain({ root, dir, name, session, expected, authority, prepared, saved });
@@ -440,7 +445,7 @@ async function provisionRequest(
       if (resumed !== record.requestId && canonicalJson(record.selection ?? null) !== canonicalJson(selection ?? null))
         throw new Error("this conversation has a saved identity with a different selection; connect with that selection to resume it, then disconnect before choosing another");
       if (resumed !== record.requestId && record.state === "creating" && record.remote?.material && record.replaces === undefined &&
-          canonicalJson(record.suggested ?? null) !== canonicalJson(expected.suggested ?? null))
+          (canonicalJson(record.suggested ?? null) !== canonicalJson(expected.suggested ?? null) || saidMore(record, expected.bare)))
         throw new Error("this conversation has a saved identity with a different suggestion; connect with that suggestion to resume it, then disconnect before choosing another");
       if (record.state === "retiring") throw new Error("this conversation's prior identity is still retiring; retry disconnect before connecting again");
       if (record.consumer.pid !== process.ppid && !consumerGone(record.consumer))
@@ -549,7 +554,7 @@ function restartNotice(record: SavedIdentity): string | undefined {
 type SavedPreparation = { reason?: string; resumed?: string; replacement?: boolean };
 
 async function prepareSavedIdentity(dir: string, expected: {
-  name: string; session: string; trust: string; selection?: ConversationSelection; suggested?: ConversationSuggested;
+  name: string; session: string; trust: string; selection?: ConversationSelection; suggested?: ConversationSuggested; bare: boolean;
 }, authority: ConversationAuthority | undefined): Promise<SavedPreparation> {
   if (!existsSync(join(dir, RECORD))) return {};
   const previous = read(dir);
@@ -581,7 +586,8 @@ async function prepareSavedIdentity(dir: string, expected: {
   }
   if (previous.session !== expected.session || previous.trust !== expected.trust) return {};
   // A replacement request never carries a suggestion, so only an original request can differ in it.
-  const suggestionChanged = previous.replaces === undefined && canonicalJson(previous.suggested ?? null) !== canonicalJson(expected.suggested ?? null);
+  const suggestionChanged = saidMore(previous, expected.bare) ||
+    (previous.replaces === undefined && canonicalJson(previous.suggested ?? null) !== canonicalJson(expected.suggested ?? null));
   // Resolve the old request before replacing it. If approval raced us, retire the exact identity.
   if ((changed || suggestionChanged) && previous.state === "creating" && previous.remote && !previous.remote.material) {
     if (previous.consumer.pid !== process.ppid && !consumerGone(previous.consumer))
