@@ -150,8 +150,9 @@ export const GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_leave",
 ]);
 
-/** The tools that send a file to a channel and fetch one from it. A connection is offered them when its
- *  grant holds `artifacts`, its host lists them and it names its {@link GatewayConnection.files}. */
+/** The tools that send a file to a channel and fetch one from it. A connection is offered both when
+ *  its grant holds `artifacts`, and the one that fetches when it holds `artifacts-read`, where its host
+ *  lists them and it names its {@link GatewayConnection.files}. */
 export const GATEWAY_FILE_TOOLS: ReadonlySet<string> = new Set(["cotal_artifact_fetch", "cotal_artifact_send"]);
 
 /** What an embedder may register beyond {@link GATEWAY_TOOLS}: process, workflow, file and

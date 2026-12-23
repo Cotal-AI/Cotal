@@ -4,9 +4,13 @@
  * proves it bound. The decision is recorded on the mesh entry, so a relaunch without the flag keeps
  * serving: a bare `cotal up` after the daemon was killed starts a new one with `--serve artifacts` and
  * binds it again at a later epoch. Its broker revocations do not pile up: once a superseded serve key's one
- * JWT has expired, the next takeover prunes its entry and does not add it back. On a root that retained no system seed the same bare up still binds it, and
- * logs why its takeover does not revoke at the broker. On a prepared root the controller-owned stack takes the same flag:
+ * JWT has expired, the next takeover prunes its entry and does not add it back. On a root that retained no system
+ * seed nothing can end the request credential issued before, so the same bare up refuses to register it, names
+ * the rotation, and leaves the rest of the mesh up; after that rotation it is served again. On a prepared root the controller-owned stack takes the same flag:
  * its delivery member's saved definition carries it, and up returns only after the endpoint bound.
+ *
+ * On a mesh that is already up without it, the flag fails and names the one restart that the broker needs to
+ * learn of the account the requests come through (SPEC 13.2).
  *
  * Also refused before anything starts: an unknown endpoint name, `--serve` with `--open`, and `--serve`
  * with `-f`.
@@ -17,14 +21,14 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { accountRevocations, ARTIFACTS_ENDPOINT, CotalEndpoint, mintCreds, newIdentity } from "@cotal-ai/core";
+import { accountRevocations, ARTIFACTS_ENDPOINT, CotalEndpoint, isReachable, mintCreds, newIdentity } from "@cotal-ai/core";
 import {
   canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, getSpaceAuth, parsePid, readProcessCommand, REVOCATION_PRUNE_MARGIN_SEC, singleUseKeyKey, systemSigningSeedKey, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 15;
+const EXPECTED = 17;
 const wt = resolve(import.meta.dirname, "../../..");
 const cliEntry = join(wt, "bin/cotal.ts");
 const tsx = import.meta.resolve("tsx");
@@ -88,6 +92,16 @@ try {
   check("--serve with -f is refused, since a manifest launch does not take it",
     manifest.code !== 0 && /--serve cannot be combined with --file/.test(manifest.err) && findMesh(space) === undefined, manifest.err);
 
+  // ---- asked for on a mesh that is already up: its broker never loaded the account the requests come through ----
+  const plain = await cli("plain", ["up", "--detach", "--server", server, "--space", space, "--no-manager"], 180_000);
+  started = true;
+  const late = await cli("late", ["up", "--detach", "--server", server, "--space", space, "--no-manager", "--serve", "artifacts"], 180_000);
+  check("--serve artifacts on a running mesh whose broker does not know the request account fails and names the restart; the broker keeps running",
+    plain.code === 0 && late.code !== 0 && /does not know the request account of space "up-serve"/.test(late.err) && /`cotal down`, then `cotal up`/.test(late.err) && await isReachable(server), { plain: plain.err, late: late.err, code: late.code });
+  assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });
+  logs.downPlain = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["down", "--yes"], 60_000);
+  started = false;
+
   // ---- the shipped start: daemon launched with --serve, endpoint registered and bound ----
   const up = await cli("up", ["up", "--detach", "--server", server, "--space", space, "--no-manager", "--serve", "artifacts"], 180_000);
   started = true;
@@ -130,9 +144,9 @@ try {
     spentUp.code === 0 && afterSpent.bound === true && afterSpent.state!.epoch > second.state!.epoch
       && firstRevoked.every((k) => nowRevoked[k] === undefined) && Object.keys(nowRevoked).length > 0, { err: spentUp.err, firstRevoked, nowRevoked, afterSpent });
 
-  // ---- a root created before system seeds were retained: the takeover still completes, and says why ----
-  // Without a retained seed nothing can sign the broker revocation, so the takeover evicts as it did before
-  // that step existed, and the reason is logged with the rotation open to this one-space root.
+  // ---- a root created before system seeds were retained ----
+  // Without a retained seed nothing can sign the claim that ends the earlier request credential (SPEC 13.2), so
+  // the takeover is refused before it replaces anything, with the rotation open to this one-space root.
   await workspaceSecretStore(mesh).delete(systemSigningSeedKey(space));
   const pid2b = daemonPid()!;
   process.kill(pid2b, "SIGKILL");
@@ -140,10 +154,17 @@ try {
   const unseeded = await cli("unseeded", ["up", "--detach", "--server", server, "--space", space, "--no-manager"], 180_000);
   const third = await serveState();
   const said = `${unseeded.out}\n${unseeded.err}`;
-  check("on a root that retained no system seed a bare up's takeover still binds artifacts at a later epoch, and logs why the broker step is absent",
-    unseeded.code === 0 && third.bound === true && third.state!.epoch > afterSpent.state!.epoch
-      && /do not revoke superseded serve credentials at the broker: no space of this root retained/.test(said) && /cotal up --rotate-sys/.test(said),
-    { err: unseeded.err, third });
+  check("on a root that retained no system seed a bare up does not register artifacts, names the rotation, and leaves the mesh up",
+    unseeded.code !== 0 && third.bound !== true && alive(daemonPid()!) && await isReachable(server)
+      && /cannot end the request credentials issued before, so the endpoint is not registered: no space of this root retained/.test(said) && /`cotal down`, then `cotal up --rotate-sys`/.test(said),
+    { code: unseeded.code, err: unseeded.err, third });
+  assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });
+  logs.downUnseeded = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["down", "--yes"], 60_000);
+  started = false;
+  const rotated = await cli("rotated", ["up", "--detach", "--server", server, "--space", space, "--no-manager", "--rotate-sys", "--serve", "artifacts"], 180_000);
+  started = true;
+  const fourth = await serveState();
+  check("after that rotation artifacts is served again, at a later epoch", rotated.code === 0 && fourth.bound === true && fourth.state!.epoch > afterSpent.state!.epoch, { err: rotated.err, fourth });
   assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });
   logs.downLegacy = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["down", "--yes"], 60_000);
   started = false;
