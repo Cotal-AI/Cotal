@@ -6,8 +6,11 @@
  * `pending` until the begin's row create settles, then `live`. Reconciliation never releases a young
  * pending charge, and releases a live one only when its row is terminal or gone. Deadlines alone
  * release nothing: a `publishing` row stays charged until the commit or the reconciler settles it.
+ *
+ * The bound is on the number of uploads. Their bytes are the store's, and count for the space's storage
+ * limits (`artifact-usage.ts`).
  */
-import { ARTIFACT_MAX_STAGED_BYTES, ARTIFACT_MAX_STAGED_UPLOADS } from "@cotal-ai/core";
+import { ARTIFACT_MAX_STAGED_UPLOADS } from "@cotal-ai/core";
 import type { Caller } from "./artifact-index.js";
 
 interface Charge { caller: Caller; size: number; state: "pending" | "live"; since: number }
@@ -17,12 +20,10 @@ const same = (a: Caller, b: Caller): boolean => a.owner === b.owner && a.actor =
 export class DirectCharges {
   private readonly charges = new Map<string, Charge>();
 
-  /** Why `caller` may not stage `size` more bytes, or undefined after charging them to `uploadId`. */
+  /** Why `caller` may not begin one more upload, or undefined after charging it to `uploadId`. */
   charge(uploadId: string, caller: Caller, size: number, now: number): string | undefined {
-    let uploads = 0, bytes = 0;
-    for (const c of this.charges.values()) if (same(c.caller, caller)) { uploads++; bytes += c.size; }
+    const uploads = this.countOf(caller);
     if (uploads + 1 > ARTIFACT_MAX_STAGED_UPLOADS) return `you already have ${uploads} uploads staged; commit or let one lapse first`;
-    if (bytes + size > ARTIFACT_MAX_STAGED_BYTES) return `staging ${size} more bytes would pass your ${ARTIFACT_MAX_STAGED_BYTES}-byte staging bound`;
     this.charges.set(uploadId, { caller, size, state: "pending", since: now });
     return undefined;
   }
@@ -58,7 +59,7 @@ export class DirectCharges {
     return released;
   }
 
-  /** For tests: how many charges this caller holds. */
+  /** How many charges this caller holds. */
   countOf(caller: Caller): number {
     let n = 0;
     for (const c of this.charges.values()) if (same(c.caller, caller)) n++;

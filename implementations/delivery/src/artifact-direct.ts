@@ -10,7 +10,7 @@
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import {
-  ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_MAX_BYTES, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS, ARTIFACT_STAGE_TTL_MS, ARTIFACTS_ACCEPT_LINK,
+  ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ACCEPT_LINK, artifactUploadTtlMs,
   EpEnvelopeError, type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput, type ArtifactStoreDirect, type ArtifactStoreDirectAt,
   type ArtifactStoreRecord, type ArtifactStoreSpace, type ArtifactStoredObject,
 } from "@cotal-ai/core";
@@ -145,7 +145,7 @@ export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { n
     const ttl = Math.min(deps.objects.direct.linkTtlSeconds, ARTIFACT_LINK_MAX_TTL_SECONDS);
     const row: UploadRow = {
       state: "open", digest: args.digest, owner: caller.owner, actor: caller.actor, uid: caller.uid, size: args.size,
-      name: args.name, mediaType: args.mediaType, linkExpiresAt: now + ttl * 1000, deadline: now + ARTIFACT_STAGE_TTL_MS,
+      name: args.name, mediaType: args.mediaType, linkExpiresAt: now + ttl * 1000, deadline: now + artifactUploadTtlMs(args.size),
       configId: deps.objects.direct.configId, generation: generation!,
     };
     const created = await deps.index.writeUpload(uploadId, { value: undefined, expect: 0 }, row, (w) => { guard(w); rowSent = true; }, "the upload row");
@@ -411,6 +411,3 @@ export async function directFetchChunk(deps: DirectDeps, record: ArtifactStoreRe
   reply("the chunk reply");
   return out;
 }
-
-/** The size bound every direct upload is checked against; the per-artifact cap applies as for every store. */
-export const DIRECT_MAX_BYTES = ARTIFACT_MAX_BYTES;

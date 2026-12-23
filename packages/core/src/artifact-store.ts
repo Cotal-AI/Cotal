@@ -122,6 +122,8 @@ export interface ArtifactStoreDirectAt {
 export interface ArtifactStoreDirect {
   /** The longest a link stays usable for starting a request, in seconds: at most 300. */
   readonly linkTtlSeconds: number;
+  /** The largest object that one upload and one copy can make, in bytes. Absent: 256 MiB (`ARTIFACT_MAX_BYTES`). */
+  readonly maxObjectBytes?: number;
   /** Identifies the bound location. Records carry it. */
   readonly configId: string;
   /** The operations under one storage generation, which the daemon allocates. */

@@ -27,6 +27,8 @@ export const SAFE_METADATA = { contentType: "application/octet-stream", contentD
 
 const BLOCK_BYTES = 1024 * 1024;
 const LINK_TTL_SECONDS = 300;
+/** The largest object the reference takes, above what a store that declares nothing takes. */
+export const REFERENCE_MAX_OBJECT_BYTES = 1024 * 1024 * 1024;
 const PROOF = "=proof";
 
 export interface ReferenceSettings { root: string; port: number }
@@ -91,6 +93,7 @@ const token = (v: string, what: string): string => {
 /** The direct facet over one server and one space. */
 export class ReferenceDirect implements ArtifactStoreDirect {
   readonly linkTtlSeconds = LINK_TTL_SECONDS;
+  readonly maxObjectBytes: number | undefined = REFERENCE_MAX_OBJECT_BYTES;
   readonly configId: string;
   private readonly spaceToken: string;
 

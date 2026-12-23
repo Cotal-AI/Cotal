@@ -106,7 +106,7 @@ const freshRoot = (label: string) => {
   }
 }
 
-// ---- A digest mismatch writes nothing --------------------------------------------------------------
+// ---- A digest mismatch leaves no file ---------------------------------------------------------------
 {
   const root = freshRoot("mismatch");
   const bytes = new TextEncoder().encode("the bytes served");
@@ -114,7 +114,27 @@ const freshRoot = (label: string) => {
   const r = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, agentServing({ bytes, name: "a.txt", mediaType: "text/plain" }), { digest: asked, channel: "general" });
   assert.equal(r.isError, true, "bytes that do not hash to the digest refuse");
   assert.match(r.text, /hash to/);
-  assert.equal(existsSync(join(root, ".cotal")), false, "and nothing is written, not even a folder");
+  assert.deepEqual(readdirSync(join(root, ".cotal", "attachments", hexOf(asked))), [], "and no file is left, neither under its name nor a part of it");
+  // The same digest again, with a file of an earlier fetch in place: that one stays as it was.
+  const path = join(root, ".cotal", "attachments", hexOf(asked), "a.txt");
+  writeFileSync(path, "from before", { mode: 0o600 });
+  await fetchWith({ COTAL_WORKSPACE_ROOT: root }, agentServing({ bytes, name: "a.txt", mediaType: "text/plain" }), { digest: asked, channel: "general" });
+  assert.equal(readFileSync(path, "utf8"), "from before", "a file that is there already is replaced only by verified bytes");
+  assert.deepEqual(readdirSync(join(root, ".cotal", "attachments", hexOf(asked))), ["a.txt"], "and it is the only one there");
+}
+
+// ---- The file has its name only once it is whole ----------------------------------------------------
+{
+  const root = freshRoot("parts");
+  const bytes = new Uint8Array(200 * 1024).fill(7);
+  const digest = digestOf(bytes), dir = join(root, ".cotal", "attachments", hexOf(digest));
+  const seen: string[][] = [];
+  const r = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, agentServing({ bytes, name: "big.bin", mediaType: "application/octet-stream" }, () => { seen.push(readdirSync(dir)); }), { digest, channel: "general" });
+  assert.equal(r.isError, undefined, r.text);
+  assert.ok(seen.length === 4 && seen.every((names) => names.length === 1 && names[0]!.startsWith(".cotal-part.")), "while the bytes arrive there is one part and no file under the name");
+  assert.deepEqual(readdirSync(dir), ["big.bin"], "and then only the file");
+  assert.deepEqual(new Uint8Array(readFileSync(join(dir, "big.bin"))), bytes, "with all bytes");
+  if (process.platform !== "win32") assert.equal(lstatSync(join(dir, "big.bin")).mode & 0o777, 0o600, "private (0600)");
 }
 
 // ---- Links on the way, and at the target, refuse ----------------------------------------------------
@@ -136,8 +156,7 @@ if (process.platform !== "win32") {
     assert.equal(r.isError, true, `a symbolic link at ${label} refuses`);
     assert.deepEqual(readdirSync(elsewhere), [], `and nothing is written through the ${label} link`);
   }
-  // A link swapped in while the bytes are arriving, before the folders are made: ensureDirNoSymlink
-  // refuses it on the way.
+  // A link swapped in while the bytes are arriving: the check before the file gets its name refuses it.
   {
     const root = freshRoot("link-swapped-early");
     const outside = freshRoot("swapped-early-outside");
@@ -145,7 +164,7 @@ if (process.platform !== "win32") {
     const swapping = agentServing({ bytes, name: "f.txt", mediaType: "text/plain" }, () => {
       if (swapped) return;
       swapped = true;
-      mkdirSync(join(root, ".cotal"), { mode: 0o700 });
+      renameSync(join(root, ".cotal", "attachments"), join(root, ".cotal", "attachments-real"));
       symlinkSync(outside, join(root, ".cotal", "attachments"));
     });
     const r = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, swapping, { digest, channel: "general" });

@@ -23,7 +23,9 @@ import {
   renameSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { dirname, join, resolve, toNamespacedPath } from "node:path";
 
@@ -224,6 +226,44 @@ function writeBytes(path: string, data: string | Buffer, exclusive: boolean): vo
     }
     throw e;
   }
+}
+
+/** A private file that is written in pieces and appears under its name only once it is whole. */
+export interface PrivateFileParts {
+  write(bytes: Uint8Array): void;
+  /** Put the file at its name, in place of a private file of this user that is there. Refuses, and leaves the
+   *  name as it was, for anything else {@link writeSecretFile} would refuse. */
+  publish(): void;
+  /** Remove what was written. Does nothing after {@link publish}. */
+  discard(): void;
+}
+
+/** Begin a private file for `path`, too large to hold in memory: {@link openPrivate}'s rule and the win32 ACL on a
+ *  temporary file beside it, then a rename. A process that dies in between leaves the temporary file. */
+export function createPrivateFileParts(path: string): PrivateFileParts {
+  const tmp = join(dirname(path), `.cotal-part.${process.pid}.${randomBytes(8).toString("hex")}`);
+  const fd = openPrivate(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+  let state: "open" | "closed" | "done" = "open";
+  const close = () => { if (state === "open") { state = "closed"; closeSync(fd); } };
+  const discard = () => {
+    if (state === "done") return;
+    try { close(); } catch { /* the file goes either way */ }
+    state = "done";
+    try { unlinkSync(tmp); } catch { /* already gone */ }
+  };
+  const orDiscard = (work: () => void) => { try { work(); } catch (e) { discard(); throw e; } };
+  if (isWin) orDiscard(() => hardenPrivate(tmp, "file"));
+  return {
+    write: (bytes) => { for (let at = 0; at < bytes.byteLength;) at += writeSync(fd, bytes, at); },
+    publish: () => orDiscard(() => {
+      close();
+      try { closeSync(openPrivate(path, constants.O_RDONLY)); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+      renameSync(tmp, path);
+      state = "done";
+    }),
+    discard,
+  };
 }
 
 /** The fail-closed write {@link writeSecretFile} documents, with exclusive create as a parameter so

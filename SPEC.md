@@ -9272,7 +9272,8 @@ refused by name, never served through the server.
 uses neither. The capability token `artifacts` covers both commands. A credential minted before
 revision 4 does not carry their request rows, so the broker refuses them until it is minted again. Until
 then it opens a file shared with its agent, because it holds the fetch rows, and can neither share a file
-nor end a share.
+nor end a share. The schemas of revision 4 bound `size` and `offset` only as integers. How large an artifact
+may be is not part of the contract: the server refuses one it cannot take at `put-begin`.
 
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
 constant: cluster URN `ai.cotal.artifacts`, revision 4, every input schema closed. Every command is
@@ -9427,7 +9428,9 @@ direct store:
   this space's store needs a client that uploads directly; nothing was staged`. With it, the server
   writes the upload's record before it signs, and the reply carries `upload: {url, headers,
   expiresAt}`: one PUT, with the declared SHA-256, the length, create-only and
-  `content-type: application/octet-stream` signed in.
+  `content-type: application/octet-stream` signed in. The per-artifact limit is the store's own, the
+  largest object that one PUT and one copy can make. The bound on the bytes a lifecycle has staged does not
+  apply, because the server holds none of them; the bound on the number of its uploads does.
 - `put-chunk` is refused: `put-chunk: this space's store takes uploads directly; nothing was staged`.
 - `put-commit` asks the store for its own record of the upload and commits only when it holds a
   full-object SHA-256 equal to the declared digest and the declared length. A missing upload while its
@@ -12177,6 +12180,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-23 | **An artifact as large as the store takes (§13.23), additive.** Revision 4 of the `artifacts` cluster bounds `size` and `offset` only as integers. On a store that takes bytes directly, the per-artifact limit is the store's own, and the per-lifecycle bound on staged bytes does not apply. A server that holds an upload itself keeps both of its limits. |
 | 2026-12-23 | **A file for one agent (§5, §13.23), additive, draft names.** The `artifacts` cluster advances to revision 4. `share` gives a file the caller possesses to one agent's exact lifecycle, under a `ref` the caller makes; `fetch-begin` and `fetch-chunk` take that `ref` in place of `channel`, for the recipient's lifecycle and the sharing one only; `unshare` ends the share, for either of the two. The same request again answers the same share. A share lapses after 14 days and outlives the lifecycle that made it. The `artifact` part gains the optional `ref`. The capability token `artifacts` covers both commands; a credential minted before needs a new mint to use them. |
 | 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |
 | 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 18. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, first OpenCode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |

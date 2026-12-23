@@ -34,8 +34,10 @@ export class DirectObjects implements ArtifactStoreSpace {
     return d;
   }
 
+  /** The limit is the store's own: no byte of an upload is held here. */
   admits(size: number): string | undefined {
-    return size > ARTIFACT_MAX_BYTES ? `${size} bytes is over the ${ARTIFACT_MAX_BYTES}-byte artifact limit` : undefined;
+    const max = this.direct.maxObjectBytes ?? ARTIFACT_MAX_BYTES;
+    return size > max ? `${size} bytes is over the ${max}-byte artifact limit` : undefined;
   }
 
   async stat(digest: string): Promise<DirectRecord | undefined> {
@@ -56,7 +58,11 @@ export class DirectObjects implements ArtifactStoreSpace {
   digests(): Promise<never> { return refuse("digests"); }
 
   /** The store's bind proof, run by the stage. */
-  prove(guard?: ArtifactStoreGuard): Promise<void> { return this.inner.prove(guard); }
+  async prove(guard?: ArtifactStoreGuard): Promise<void> {
+    await this.inner.prove(guard);
+    const max = this.direct.maxObjectBytes;
+    if (max !== undefined && !(Number.isSafeInteger(max) && max > 0)) throw new Error("artifacts: the store declares a maxObjectBytes that is not a positive whole number");
+  }
 
   /** Release what the store's proof opened. */
   close(): void { this.inner.close?.(); }
