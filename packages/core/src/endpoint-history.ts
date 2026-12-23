@@ -1335,8 +1335,9 @@ export class EndpointHistory {
       //
       // EVERY FETCHED ROW IS CHECKED AT ITS OWN POSITION, returned or not. The test this replaced
       // read only the returned positions, `seqs`. A discarded row below a returned one, or a window
-      // of discarded rows only, then read as possible loss with nothing lost, and a hole above the
-      // last returned row, below a discarded one, went unreported. Counting every fetched row reads
+      // of discarded rows only, then read as possible loss with nothing lost. A hole above the last
+      // returned row, below a discarded one, went unreported when the returned rows below it ran
+      // from `sinceSeq + 1`; otherwise that test reported it. Counting every fetched row reads
       // a contiguous window holding discarded rows as intact (G1 to G3 in
       // `packages/core/smoke/plugin-channel-recall.smoke.ts`) and reports that hole (G5 there).
       //
