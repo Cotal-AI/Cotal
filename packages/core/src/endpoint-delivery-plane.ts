@@ -753,7 +753,7 @@ export class EndpointDeliveryPlane {
     // Membership inventory and exact session evictions run outside the in-order admin chain.
     this.deliveryAdminServeSub = this.parts.controlPlane.serveControl(CONTROL_DELIVERY_ADMIN, (req) => this.handleDeliveryAdmin(req), {
       boundReply: true,
-      concurrent: (req) => req.op === "lifecycleMemberships" || req.op === "evictSessionConnections",
+      concurrent: (req) => req.op === "lifecycleMemberships" || req.op === "evictSessionConnections" || req.op === "artifactUsage",
     });
   }
 

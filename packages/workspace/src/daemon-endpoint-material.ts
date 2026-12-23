@@ -15,7 +15,7 @@
  */
 import { randomBytes } from "node:crypto";
 import {
-  ARTIFACT_STORE_MATERIAL_KIND, ARTIFACTS_ENDPOINT, artifactMaterialFingerprint, endpointToken, isArtifactStoreMaterialKinds, mintLifecycleUid, newIdentity, assertLifecycleToken,
+  ARTIFACT_STORE_MATERIAL_KIND, ARTIFACTS_ENDPOINT, artifactMaterialFingerprint, endpointToken, isArtifactStoreMaterialKinds, mintLifecycleUid, newIdentity, assertLifecycleToken, assertValidOwnerToken,
   type ArtifactStore, type Identity, type SecretStore,
 } from "@cotal-ai/core";
 import { segmentedKey } from "./space-segmentation.js";
@@ -268,12 +268,14 @@ export async function writeArtifactStorageLimits(store: SecretStore, space: stri
 
 function storageLimits(raw: string, space: string): ArtifactStorageLimits {
   const bytes = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  // A name that no owner can have would limit nobody.
+  const owner = (name: string) => { try { return assertValidOwnerToken(name) === name; } catch { return false; } };
   let o: unknown;
   try { o = JSON.parse(raw); } catch { o = undefined; }
   const l = o as { space?: unknown; each?: unknown; owners?: unknown } | null | undefined;
   const ok = l !== null && typeof l === "object" && !Array.isArray(l) && Object.keys(l).every((k) => k === "space" || k === "each" || k === "owners")
     && (l.space === undefined || bytes(l.space)) && (l.each === undefined || bytes(l.each))
-    && (l.owners === undefined || (l.owners !== null && typeof l.owners === "object" && !Array.isArray(l.owners) && Object.values(l.owners).every(bytes)));
+    && (l.owners === undefined || (l.owners !== null && typeof l.owners === "object" && !Array.isArray(l.owners) && Object.entries(l.owners).every(([name, v]) => owner(name) && bytes(v))));
   if (!ok) throw new Error(`the artifact storage limits of space "${space}" do not parse`);
   return l as ArtifactStorageLimits;
 }

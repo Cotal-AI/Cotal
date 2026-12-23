@@ -109,10 +109,10 @@ A space can limit how many bytes of files it stores: for the whole space, for ea
 owner by name. Without a limit, only the size of one upload and the number of staged uploads are bounded.
 
 An owner's files are counted once each, whichever of its agents uploaded them. A file that two owners
-uploaded counts for both, although the store holds it once. An upload counts from the moment it begins
-until it ends, and its commit is not checked against the limit again. A file its owner already keeps can
-always be uploaded again. Bytes stop counting when the daemon removes the
-file, some time after its last attachment lapsed.
+uploaded counts for both. An upload counts from the moment it begins until it ends, and its commit is not
+checked against the limit again. A file its owner already keeps can always be uploaded again; until that
+upload ends it counts a second time. A file stops counting when the daemon removes the owner's index row
+for it, some time after its last attachment lapsed.
 
 An upload past the limit is refused before anything is sent, with `resource-exhausted`. The refusal
 carries no amount and does not say which limit it was, because an agent that may upload may not

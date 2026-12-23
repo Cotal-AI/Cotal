@@ -55,6 +55,12 @@ export async function usageRows(begun: Begun | undefined, possess: IndexRows): P
 /** The one refusal for a file that does not fit, whichever limit it would pass. */
 export const NO_ROOM = "put-begin: that file does not fit in the storage this space allows; nothing was staged";
 
+/** How long one check may take. The checks of a space wait for each other, so one that got no answer from the
+ *  broker or the secret store is refused, and the next one runs. */
+const CHECK_MS = 10_000;
+
+const refusedNow = (what: string) => new EpEnvelopeError("unavailable", `put-begin: ${what}; nothing was staged, retry`, undefined, "not-executed");
+
 /** Admits uploads under a space's storage limits, one check after another. */
 export class StorageAdmission {
   private last: Promise<unknown> = Promise.resolve();
@@ -65,6 +71,8 @@ export class StorageAdmission {
     possess: () => IndexRows | undefined;
     begun: () => Begun;
     log: (line: string) => void;
+    /** Test seam: how long one check may take. */
+    checkMs?: number;
   }) {}
 
   /** Run `begin`, which charges the upload before it first waits, if `size` more bytes of `digest` fit;
@@ -72,7 +80,9 @@ export class StorageAdmission {
    *  cannot both take the last bytes. */
   async admit<T>(caller: Caller, digest: string, size: number, begin: () => Promise<T>): Promise<T> {
     const started = await this.inTurn(async () => {
-      await this.check(caller, digest, size);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(refusedNow("this space's storage limit could not be checked in time")), this.o.checkMs ?? CHECK_MS); });
+      try { await Promise.race([this.check(caller, digest, size), late]); } finally { clearTimeout(timer); }
       const upload = begin();
       upload.catch(() => {});
       return { upload };
@@ -89,15 +99,21 @@ export class StorageAdmission {
     try { limits = await this.o.limits(); }
     catch (e) {
       this.o.log(`! artifacts: ${(e as Error).message}; uploads are refused until it can be read`);
-      throw new EpEnvelopeError("unavailable", "put-begin: this space's storage limit cannot be read; nothing was staged", undefined, "not-executed");
+      throw refusedNow("this space's storage limit cannot be read");
     }
     const own = limits?.owners !== undefined && Object.hasOwn(limits.owners, caller.owner) ? limits.owners[caller.owner] : limits?.each;
     const space = limits?.space;
     if (own === undefined && space === undefined) return;
     const possess = this.o.possess();
-    if (possess === undefined) throw new EpEnvelopeError("unavailable", "put-begin: the artifacts store connection is not open; retry", undefined, "not-executed");
+    if (possess === undefined) throw refusedNow("the artifacts store connection is not open");
     const begun = this.o.begun();
-    const usage = await ownerUsage(possess, space === undefined ? caller.owner : undefined);
+    let usage: Awaited<ReturnType<typeof ownerUsage>>;
+    // The scan's own error names the bucket and how many rows it holds, which is not the caller's to know.
+    try { usage = await ownerUsage(possess, space === undefined ? caller.owner : undefined); }
+    catch (e) {
+      this.o.log(`! artifacts: the files stored in the space could not be summed for an upload: ${(e as Error).message}`);
+      throw refusedNow("what this space stores cannot be read");
+    }
     const mine = usage.get(caller.owner);
     // Bytes the owner already keeps need no room. The same bytes in another open upload do: which of the
     // two commits, if either, is not known yet.

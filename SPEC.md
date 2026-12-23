@@ -9303,7 +9303,8 @@ owner, or the space, past it (`resource-exhausted`, `not-executed`). That refusa
 does not say which limit it was. An owner's sum is the sizes of the distinct digests its lifecycles
 possess, plus the declared size of each of its uploads that has begun and not ended, whatever digest it
 declares; the space's is the sum over its owners. A file two owners put counts for both, so a sum is not
-the bytes on the store. An upload of a digest its owner already possesses needs no room to begin. A
+the bytes on the store. An upload of a digest its owner already possesses is let in whatever the sums
+are, and it counts like any other until it ends, so a sum can pass its limit for that time. A
 storage limit removes no file, and `put-commit` does not check it; a commit can still fail for any other
 reason.
 A commit writes, in this order, a reservation row, the chunks, the meta record and the caller's

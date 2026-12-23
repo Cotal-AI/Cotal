@@ -10,6 +10,8 @@
  *    has begun counts until it ends, its commit is not checked against the limit, and two that begin
  *    together cannot both take the last bytes. One whose commit lands during the check is counted.
  *  - A limit removes nothing, and a limits record that does not parse refuses uploads and nothing else.
+ *  - A check that gets no answer, or whose scan fails, refuses its own upload without the scan's words and
+ *    holds up nothing behind it. A caller a direct store cannot serve is told that, not that there is no room.
  */
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -35,7 +37,7 @@ import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.j
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 15;
+const EXPECTED_CELLS = 17;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -212,6 +214,23 @@ try {
       (await first) === "ok" && (await read).get(ann) === 10 && (await next) === NO_ROOM, { first: await first, read: [...await read], next: await next });
   }
 
+  {
+    let answer: () => Promise<never[]> = () => new Promise(() => {});
+    const lines: string[] = [];
+    const possess = { scan: () => answer() } as unknown as IndexRows;
+    const admission = new StorageAdmission({ limits: async () => ({ each: 15 }), possess: () => possess, begun: () => new Map(), log: (l) => lines.push(l), checkMs: 100 });
+    const one = () => refusal(admission.admit({ owner: ann, actor: "one", uid: "l" }, sha(randomBytes(6)), 6, async () => "staged"));
+    const [stalled] = [one()];
+    await wait(20);
+    answer = async () => { throw new Error("the scan of KV_secret_bucket stopped at 3 of 9 rows"); };
+    const failed = one();
+    const got = [await stalled, await failed];
+    answer = async () => [];
+    check("a check that gets no answer refuses its upload in bounded time and lets the next one run; a scan that fails is refused without its words, which go to the log",
+      /^unavailable not-executed put-begin: .*not be checked in time/.test(got[0]!) && got[1] === "unavailable not-executed put-begin: what this space stores cannot be read; nothing was staged, retry"
+        && lines.length === 1 && /3 of 9 rows/.test(lines[0]!) && await one() === "ok", { got, lines });
+  }
+
   // ---- a limit for the space ----
   await limit({ space: 95_000 });
   const spaceOver = await refusal(put(ben1, randomBytes(5_001)));
@@ -222,7 +241,7 @@ try {
   // ---- a record that does not parse ----
   {
     const key = daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_LIMITS_KIND);
-    const refusedWrites = await Promise.all([refusal(limit({ each: -1 })), refusal(limit({ owners: { [ann]: 1.5 } })), refusal(limit({ every: 5 } as never))]);
+    const refusedWrites = await Promise.all([refusal(limit({ each: -1 })), refusal(limit({ owners: { [ann]: 1.5 } })), refusal(limit({ every: 5 } as never)), refusal(limit({ owners: { "ann.one": 5 } }))]);
     await store.put(key, "{\"each\":\"lots\"}");
     const broken = await refusal(put(ben1, randomBytes(10)));
     const reads = await refusal(fetchArtifact(ann1, first.digest, channel));
@@ -258,6 +277,9 @@ try {
   check("on a direct store an upload counts from its begin, before any byte is sent, and its file from its commit",
     directSpace === "ok" && over === NO_ROOM && sent === 200 && JSON.stringify(during) === JSON.stringify({ owner: ann, bytes: 0, files: 0, pending: 12_000 }) && committed === "ok" && (await kept(ann))?.bytes === 12_000, { directSpace, over, sent, during, committed });
   check("after the commit the file counts once", (await refusal(put(ann2, d2))) === NO_ROOM && (await refusal(put(ann2, randomBytes(8_000)))) === "ok");
+  await limit({ each: 0 });
+  const noLink = await refusal(raw(ann1, ARTIFACTS_PUT_BEGIN_COMMAND, { name: "n", mediaType: "x/y", size: 10, digest: sha(randomBytes(10)) }));
+  check("on a direct store with no room left, a caller that cannot use a link is told that, not that its file does not fit", /^failed-precondition not-executed put-begin: this space's store needs a client that uploads directly/.test(noLink), noLink);
   await limit({ each: 45_000 });
   await start();
   check("a restart changes nothing", (await refusal(put(ann2, randomBytes(25_001)))) === NO_ROOM && (await refusal(put(ann2, randomBytes(25_000)))) === "ok");

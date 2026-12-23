@@ -35,7 +35,7 @@ import { concreteChannel } from "./artifact-keys.js";
 import type { ChatEntryForConfirm } from "./artifact-chat-read.js";
 import { stagedBlocks, StagingLedger } from "./artifact-staging.js";
 import type { ServeScope } from "./endpoint-bind.js";
-import { directFetchChunk, directPutBegin, directPutCommit, DIRECT, ownedGeneration, type DirectDeps } from "./artifact-direct.js";
+import { directFetchChunk, directPutBegin, directPutChecks, directPutCommit, DIRECT, ownedGeneration, type DirectDeps } from "./artifact-direct.js";
 import type { DirectRecord } from "./artifact-direct-objects.js";
 
 type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precondition" | "not-found" | "resource-exhausted";
@@ -158,11 +158,12 @@ export class ArtifactVerbs {
     const { objects } = this.stores("put-begin");
     const tooSmall = objects.admits(args.size);
     if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${tooSmall}; nothing was staged`);
+    const direct = this.deps.direct?.();
+    if (direct !== undefined) directPutChecks(direct, args, sctx.replyFits !== undefined);
     const begin = async (): Promise<ArtifactsPutBeginOutput> => {
-      const direct = this.deps.direct?.();
       if (direct !== undefined) {
         const fence = writeFence(scope);
-        return directPutBegin(direct, caller, args, fence.guard, fence.reply, sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined);
+        return directPutBegin(direct, caller, args, fence.guard, fence.reply, (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING));
       }
       // The staging bound is checked and charged in one step.
       const over = this.staging.refusal(caller, args.size);
