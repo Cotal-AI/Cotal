@@ -1,0 +1,34 @@
+name: Probe the quick checks of the stacked changes
+on:
+  push:
+    branches: ['lane/probe-window-small']
+permissions:
+  contents: read
+jobs:
+  quick:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 build
+      - run: node scripts/check-changeset-consumed.mjs
+      - if: '!cancelled()'
+        run: node tools/docs-checks/check-docs-voice.mjs
+      - if: '!cancelled()'
+        run: node tools/docs-checks/check-docs-literals.mjs
+      - if: '!cancelled()'
+        run: pnpm --filter @cotal-ai/cli typecheck
+      - if: '!cancelled()'
+        run: pnpm smoke:update-refusal
+      - if: '!cancelled()'
+        run: pnpm smoke:cli-kernel
+      - if: '!cancelled()'
+        run: pnpm --filter @cotal-ai/seat build:native && pnpm --filter cotal-ai seeded-connectors && pnpm --dir desktop prepare:runtime && pnpm --dir desktop check:runtime
