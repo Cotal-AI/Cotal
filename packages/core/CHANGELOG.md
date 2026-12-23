@@ -1,5 +1,17 @@
 # @cotal-ai/core
 
+## 0.222.0
+
+### Minor Changes
+
+- 07c140d: A space can limit how many bytes of files it stores: for the whole space, for each owner, or for one owner. `put-begin` refuses a file past the limit with one sentence that carries no amount. A limit removes no file, and a commit is not checked against it. The delivery-admin read `artifactUsage` tells an operator how many files and bytes each owner keeps, and how many bytes its uploads that have begun and not ended declare.
+
+### Patch Changes
+
+- 34a1a54: Recalling a plugin channel from a saved position no longer reports possible loss only because you posted in that channel yourself. The check now covers the position of every post the read fetches, including your own and others it does not return. `dropped: false` means no gap was observed through the last fetched position and gives no assurance beyond it, so a read that returns no messages can now answer `false`. One case that reported no loss before now reports possible loss: the posts you get back run without a gap from your saved position, and a position is missing between them and a later post that is not returned to you, such as your own. Where the returned posts already had a gap, possible loss was reported before too.
+- 0695e12: A manager on a slow link now switches its busy connections to a renewed credential. Before, a connection that always had a request in flight never took the new credential, logged a line about it every 6 seconds, and was closed by the broker when the old one expired. The manager now holds new requests briefly after a busy try, lets those in flight finish, and then reconnects. A held request keeps its own timeout, and fails unsent if that runs out first. Tries that fail in a row for the same reason log it once, with the connection's duty and, when it is busy, how many requests were in flight. The sweep of elapsed turns also runs one pass at a time, so passes no longer pile up on a slow link.
+- ebaec0a: A host's first start after an update revokes its superseded credential rows with one request for each row. Before, it read every row a second time, although it had just read the whole set, so a host with thousands of old rows took about twice as many requests on a slow link. A row that changes in between is still read again before it is revoked.
+
 ## 0.221.0
 
 No changes in this release.

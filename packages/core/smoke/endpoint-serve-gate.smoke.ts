@@ -377,6 +377,31 @@ try {
       === (fault === "boundary" ? "active" : "revoked"));
   }
 
+  console.log("F3. only the registration barrier names itself when a revocation fails");
+  {
+    const instanceId = mintLifecycleUid();
+    await provisionEndpointGateOpen(kv, { endpoint: "revokewords", instanceId, principal: PRINCIPAL });
+    const row = { ...mkServeRow(`sha256-${"e".repeat(64)}`), endpoint: "revokewords", lifecycleUid: instanceId };
+    await serveIssuanceGateKv(kv, SPACE, { endpoint: "revokewords", instanceId }).stage(row);
+    const key = epcredRowKey("revokewords", instanceId, row.credentialId);
+    const failing = (update: KV["update"]) => new Proxy(kv, {
+      get: (target, field) => field === "update" ? update : (target[field as keyof KV] as () => unknown).bind(target),
+    });
+    const silent = failing(async () => { throw new Error("no answer"); });
+    const outrun = failing(async (k, value, revision) => { await kv.put(k, (await kv.get(k))!.value); return kv.update(k, value, revision); });
+    const says = async (run: () => unknown) => {
+      try { await run(); return "it was revoked"; } catch (e) { return (e as Error).message; }
+    };
+    const barrier = (over: KV) => endpointRegistrationBarrier(over, SPACE, { endpoint: "revokewords", instanceId, opId: mintLifecycleUid() });
+    const [ambiguous, lost] = [`revoking the row ${key} is ambiguous`, `revoking the row ${key} kept losing its pin`];
+    const said = [await says(() => barrier(silent).revoke(row)), await says(() => markLedgerRowRevoked(silent, key)),
+      await says(() => barrier(outrun).revoke(row)), await says(() => markLedgerRowRevoked(outrun, key))];
+    c("a write without an answer: the barrier says it retries, another caller does not",
+      said[0] === `${ambiguous}; the barrier retries (SPEC 13.1): no answer` && said[1] === `${ambiguous} (SPEC 13.1): no answer`, said);
+    c("a lost pin: the barrier says to retry it, another caller does not",
+      said[2] === `${lost}; retry the barrier (SPEC 13.1)` && said[3] === `${lost} (SPEC 13.1)`, said);
+  }
+
   console.log("G. bounded registration revocation drains every started write before eviction or refusal (#6279)");
   for (const fault of ["none", "async", "sync"] as const) {
     const endpoint = `batch${fault}`;

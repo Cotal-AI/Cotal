@@ -23,7 +23,7 @@ import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartToken, writeSecretFileAtomic } from "@cotal-ai/core";
-import { codeSpan, CommandFailure, executionIdentity, homeCotalDir, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, executionIdentity, homeCotalDir, isCommandFailure, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import { checkDir, daemonUnitName, daemonUserServiceEnv, EndpointRefusal, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "./endpoint.js";
 import { ClosedPeerRefusal, isDaemonConnectBusy, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
@@ -521,6 +521,28 @@ export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: stri
 /** The exact recorded unit `uninstall` would remove, refusing a receipt that no longer matches. */
 export function planUninstall(paths: DaemonPaths, daemonHome: string | undefined, missingReceipt?: () => CommandFailure): UninstallPlan {
   return recordedUnit(paths, daemonHome, nativeRun, true, false, missingReceipt).plan;
+}
+
+/** The plan the uninstall command shows, or checks before it changes anything. A folder that was there before and is empty
+ *  stays refused, since nothing proves why it is empty. When the install's own dry run would recover this service from that
+ *  folder, the refusal says how to go on. */
+export function planUninstallCommand(paths: DaemonPaths, daemonHome: string | undefined): UninstallPlan {
+  try { return planUninstall(paths, daemonHome); }
+  catch (error) {
+    if (!isCommandFailure(error) || error.code !== "CONFLICT" || !installRecoversEmptyHome(paths, daemonHome)) throw error;
+    throw new CommandFailure("refused", "CONFLICT", "The daemon folder is empty. Nothing was removed.", {
+      remedy: `Run ${codeSpan(daemonCommandCopy("install", daemonHome))} to rebuild the local state. If it succeeds, run ${codeSpan(daemonCommandCopy("uninstall", daemonHome))} again.`,
+      cause: error,
+    });
+  }
+}
+
+function installRecoversEmptyHome(paths: DaemonPaths, daemonHome: string | undefined): boolean {
+  if (process.platform !== "linux") return false;
+  try {
+    const home = snapshotHome(paths.state);
+    return home.kind === "dir" && home.entries.length === 0 && planInstallFrom(paths, daemonHome, home).recovered === true;
+  } catch { return false; }
 }
 
 /** Update only the PATH field the installer wrote. Windows tasks have no PATH pin. */

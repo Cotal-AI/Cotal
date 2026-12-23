@@ -217,6 +217,7 @@ export {
   pluginChannelFilter,
   pluginChannelStream,
 } from "./plugin-channel-route.js";
+export { withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 export { ChannelRegistryReadRefusedError, PLUGIN_CHANNEL_PROJECTION_KEY } from "./plugin-channel-projection.js";
 export { readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
 export {

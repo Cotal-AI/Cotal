@@ -23,9 +23,9 @@ import {
   serveIssuanceGateKv,
   standaloneConnectOpts,
   type EpServeGrant,
-  type EpIssuanceBarrier,
 } from "@cotal-ai/core";
 import { MANAGER_ENDPOINT, managerAuthorityContractSource, managerClusterArtifacts } from "./manager-service-contract.js";
+import { registrationProgress } from "./registration-progress.js";
 
 function brokerDialFailed(error: unknown, server: string): boolean {
   if (error instanceof TimeoutError) return true;
@@ -105,14 +105,7 @@ export async function registerRemoteManagerAuthority(args: {
   let contentionDeadline: number | undefined;
   const artifactProgress = { verified: 0 };
   const verifiedHolders = new Set<string>();
-  let lastProgressAt = 0;
-  const onRevocationProgress: NonNullable<EpIssuanceBarrier["onRevocationProgress"]> = ({ revoked, total }) => {
-    const now = Date.now();
-    if (total > 0 && (revoked === total || now - lastProgressAt >= 5_000)) {
-      console.error(`manager registration: revoked ${revoked} of ${total} superseded credential rows`);
-      lastProgressAt = now;
-    }
-  };
+  const progress = registrationProgress();
   for (;;) {
     const expiry = credsClaims(prepareCreds).exp;
     const refresh = async () => {
@@ -190,7 +183,7 @@ export async function registerRemoteManagerAuthority(args: {
         instanceId: args.instanceId,
         registrant: { owner: args.owner },
         authority,
-        barrier: { ...barrier, onRevocationProgress },
+        barrier: { ...barrier, ...progress },
         readClusterArtifact,
         // A foreign slot is reclaimed only after its gate provably reopens past the slot stamp.
         observeHolderGeneration: (holderInstanceId) =>
