@@ -25,7 +25,7 @@
  * await (E18).
  */
 import { ARTIFACT_ATTACHMENT_TTL_MS, EpEnvelopeError, isCasLoss } from "@cotal-ai/core";
-import { isStored, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
+import { isStored, type IndexEntry, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
 import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, indexKeyPlace, isIndexKey, parseAttachmentKey, principalDigestKey } from "./artifact-keys.js";
 
 export interface Caller { owner: string; actor: string; uid: string }
@@ -61,27 +61,38 @@ async function live<T>(kv: IndexRows, key: string): Promise<{ value: T; revision
   return e === null || e.operation !== "PUT" ? undefined : { value: e.json<T>(), revision: e.revision };
 }
 
-/** The channel rows that keep bytes, by digest: every attached row, and every refused value in the place of
- *  one. One scan of the bucket, so a row is found whether or not its index row exists. */
-export async function channelHolds(attach: IndexRows): Promise<Map<string, (AttachmentRow | "refused")[]>> {
-  const holds = new Map<string, (AttachmentRow | "refused")[]>();
-  for (const e of (await attach.scan()).filter(isStored)) {
+/** What is stored in the place of each attachment and share, by digest. One scan of the bucket, so a row is found
+ *  whether or not its index row exists. With `anyStore`, a row this service wrote for another store is a row. */
+export async function attachmentsByDigest(attach: IndexRows, opts?: { anyStore?: boolean }): Promise<Map<string, IndexEntry[]>> {
+  const byDigest = new Map<string, IndexEntry[]>();
+  for (const e of (await attach.scan(undefined, opts)).filter(isStored)) {
     if (isIndexKey(e.key)) continue;
     let digest: string;
     try { ({ digest } = parseAttachmentKey(e.key)); } catch { continue; }
-    const row = e.operation === "REFUSED" ? "refused" as const : e.json<AttachmentRow>();
-    if (row !== "refused" && row.state !== "attached") continue;
-    const held = holds.get(digest);
-    if (held === undefined) holds.set(digest, [row]); else held.push(row);
+    const entries = byDigest.get(digest);
+    if (entries === undefined) byDigest.set(digest, [e]); else entries.push(e);
+  }
+  return byDigest;
+}
+
+/** The channel rows that keep bytes, by digest: every attached row, and every refused value in the place of
+ *  one. */
+export async function channelHolds(attach: IndexRows): Promise<Map<string, (AttachmentRow | "refused")[]>> {
+  const holds = new Map<string, (AttachmentRow | "refused")[]>();
+  for (const [digest, entries] of await attachmentsByDigest(attach)) {
+    const held = entries.map((e) => e.operation === "REFUSED" ? "refused" as const : e.json<AttachmentRow>()).filter((row) => row === "refused" || row.state === "attached");
+    if (held.length > 0) holds.set(digest, held);
   }
   return holds;
 }
 
 /** Whether an attachment or a share of `digest`, ended or not, was made from the commit that `reservationId`
- *  belongs to. Undefined when none says so and one of them cannot be read. A row this service wrote for another
- *  store says what it says here too. By scans, as the sweep reads. */
-export async function attachedFrom(attach: IndexRows, digest: string, reservationId: string): Promise<boolean | undefined> {
-  const rows = await attach.scan(digestSharesFilter(digest), { anyStore: true });
+ *  belongs to. Undefined when none says so and one of them fails its tag. `seen` is what an earlier
+ *  {@link attachmentsByDigest} found for the digest, which also holds a row that lost its index row; what was
+ *  made since is read here. A row this service wrote for another store says what it says here too. By scans, as
+ *  the sweep reads. */
+export async function attachedFrom(attach: IndexRows, digest: string, reservationId: string, seen: readonly IndexEntry[]): Promise<boolean | undefined> {
+  const rows = [...seen, ...await attach.scan(digestSharesFilter(digest), { anyStore: true })];
   for (const idx of (await attach.scan(digestIndexFilter(digest))).filter(isStored)) {
     let place: string;
     try { place = indexKeyPlace(digest, idx.key); } catch { continue; }

@@ -40,7 +40,7 @@ import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { ArtifactIndex, type AttachmentRow } from "../src/artifact-index.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
-import { attachmentKey, digestSharesFilter, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestSharesFilter, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
 import { sweepOnce, UNCONFIRMED_COMMIT_EVENT, UNDECIDED_COMMIT_EVENT } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ServeScope } from "../src/endpoint-bind.js";
@@ -396,16 +396,21 @@ async function run(kind: Kind): Promise<void> {
   for (const [ref, d] of [[noShare.o.ref, noShare.d], ["cd".repeat(16), oneOfTwo.d]] as const) await shares.put(attachmentKey(sharePlace(ref), d), "not a row");
   const possessions = await new Kvm(sweeper).open(artifactPossessBucket(space));
   for (const d of [noPossession, shareOnly.d]) await possessions.put(principalDigestKey(d, as(ann)), "not a row");
+  // Attachments whose index row is gone: one that can be read, one beside a possession that cannot, and one that cannot.
+  const lone1 = await stopped("channel"), lone2 = await stopped("channel"), loneBad = await stopped("channel");
+  for (const { d } of [lone1, lone2, loneBad]) await sweepKv.attach.delete(attachmentIndexKey(d, channel), { guard: () => {} });
+  await possessions.put(principalDigestKey(lone2.d, as(ann)), "not a row");
+  await shares.put(attachmentKey(channel, loneBad.d), "not a row");
   // Rows that the daemon wrote for another store: a share, and the possession of an upload that nothing used.
   const otherShare = await stopped(), otherPossession = await put(ann, randomBytes(46)), elsewhere = await servedIndex(sweeper, space, store, "another-store");
   for (const [bucket, key] of [["attach", attachmentKey(sharePlace(otherShare.o.ref), otherShare.d)], ["possess", principalDigestKey(otherPossession, as(ann))]] as const)
     await elsewhere[bucket].put(key, (await sweepKv[bucket].one(key))!.json<object>(), { guard: () => {} });
-  const judged = { noShare: noShare.d, oneOfTwo: oneOfTwo.d, noPossession, shareOnly: shareOnly.d, otherShare: otherShare.d, otherPossession };
+  const judged = { noShare: noShare.d, oneOfTwo: oneOfTwo.d, noPossession, shareOnly: shareOnly.d, lone1: lone1.d, lone2: lone2.d, loneBad: loneBad.d, otherShare: otherShare.d, otherPossession };
   await sweep(ARTIFACT_RESERVATION_TTL_MS + HOUR);
   const told = Object.fromEntries(await Promise.all(Object.entries(judged).map(async ([how, d]) => [how, [...events.filter((e) => e.includes(d)), ...(await index.readReservation(d, as(ann)) === undefined ? [] : ["its reservation is still there"])]])));
   const event = (name: string, d: string) => [JSON.stringify({ event: name, digest: d, principal: principalKey(ann.who.owner, ann.who.actor).key, lifecycleUid: ann.who.lifecycleUid })];
-  cell("where no record names the upload and a value the daemon did not write is in the place of one that may, the sweep says once that it is not known; one record that names it is enough, and a record written for another store says what it says",
-    [noShare, oneOfTwo, shareOnly, otherShare].every((s) => s.left) && JSON.stringify(told) === JSON.stringify({ noShare: event(UNDECIDED_COMMIT_EVENT, noShare.d), oneOfTwo: [], noPossession: event(UNDECIDED_COMMIT_EVENT, noPossession), shareOnly: [], otherShare: [], otherPossession: event(UNCONFIRMED_COMMIT_EVENT, otherPossession) }), told);
+  cell("where no record names the upload and a value the daemon did not write is in the place of one that may, the sweep says once that it is not known; one record that names it is enough, also one that lost its index row, and a record written for another store says what it says",
+    [noShare, oneOfTwo, shareOnly, lone1, lone2, loneBad, otherShare].every((s) => s.left) && JSON.stringify(told) === JSON.stringify({ noShare: event(UNDECIDED_COMMIT_EVENT, noShare.d), oneOfTwo: [], noPossession: event(UNDECIDED_COMMIT_EVENT, noPossession), shareOnly: [], lone1: [], lone2: [], loneBad: event(UNDECIDED_COMMIT_EVENT, loneBad.d), otherShare: [], otherPossession: event(UNCONFIRMED_COMMIT_EVENT, otherPossession) }), told);
   cell("an attachment or a share whose daemon stopped before its last step is one like any other: a day later the sweep reports no unconfirmed upload for it, ended or not, and reports a later upload of the file, any other that nothing used, and one whose attachment does not name its upload",
     reported(soon) === ONLY_THE_UNUSED && await opens(ben, soon.cuts.alone.d, soon.cuts.alone.o.ref), reported(soon));
   const day = { held: await opens(ben, held, holds.ref), dropped: await objects.stat(dropped), lone: await objects.stat(lone) };

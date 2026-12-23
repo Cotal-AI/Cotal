@@ -34,7 +34,7 @@ import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
 import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyPlace, isIndexKey, parseAttachmentKey } from "./artifact-keys.js";
-import { attachedFrom, channelHolds, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
+import { attachedFrom, attachmentsByDigest, channelHolds, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
 
@@ -84,7 +84,9 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   const now = deps.now?.() ?? Date.now();
   const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0 };
 
-  // Pass 1: lapsed reservations.
+  // Pass 1: lapsed reservations. The attachments are scanned once, when the first of them needs it.
+  let scanned: ReturnType<typeof attachmentsByDigest> | undefined;
+  const attachmentsOf = async (digest: string) => (await (scanned ??= attachmentsByDigest(deps.kv.attach, { anyStore: true }))).get(digest) ?? [];
   for (const e of await deps.kv.reserve.live()) {
     const k = splitPrincipalKey(e.key);
     if (k === undefined || e.json<ReservationRow>().deadline > now) continue;
@@ -96,7 +98,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       const possession = await deps.kv.possess.one(e.key, { anyStore: true });
       const finished = possession?.operation === "REFUSED" ? undefined
         : possession?.operation === "PUT" && possession.json<PossessionRow>().reservationId === live.reservationId;
-      const used = finished === false ? undefined : await attachedFrom(deps.kv.attach, k.digest, live.reservationId);
+      const used = finished === false ? undefined : await attachedFrom(deps.kv.attach, k.digest, live.reservationId, await attachmentsOf(k.digest));
       const guard = () => deps.fence("the reservation delete");
       // A direct store deletes at the revision observed, so a re-put's fresh hold is never taken.
       if (deps.direct !== undefined) {
