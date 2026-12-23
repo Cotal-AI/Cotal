@@ -31,6 +31,7 @@ test('the cells outside arm64 Macs start together and the arm64 Mac cells run at
   assert.deepEqual(cells.needs, ['select', 'release-pack', 'release-next']);
   assert.deepEqual(arm.needs, cells.needs);
   assert.equal(arm.if, cells.if);
+  assert(cells.if.startsWith('${{ !cancelled() && '), 'cancelling the run must end the queued cells of both jobs');
   assert(cells.if.includes("needs.select.outputs.applicable == 'true'"), 'a plan with no cells must skip both jobs before their matrices are read');
   assert.equal(cells.strategy['fail-fast'], false);
   assert.equal(arm.strategy['fail-fast'], false);

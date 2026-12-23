@@ -167,22 +167,28 @@ try {
     message: `process ${holderPid} holds the space catalog sync and did not release it within 30s; ${nothing}`,
     remedy: `retry once process ${holderPid} finishes; if it is wedged, stop it first, then remove ${cliLock} only if the file remains`,
   } : unconfirmed(holderPid, 30, cliLock);
-  const [ps, chat, watch, sync, identity] = await Promise.all([
-    run(["ps", "--json"]), run(["chat", "--stdio"]), run(["watch", "--json"]), run(["sync", "--json"]),
+  const [ps, chat, watch, history, members, finite, sync, identity] = await Promise.all([
+    run(["ps", "--json"]), run(["chat", "--stdio"]), run(["watch", "--json"]),
+    run(["history", "#general", "--follow", "--json"]), run(["channel", "members", "#general", "--follow", "--json"]), run(["history", "#general", "--json"]),
+    run(["sync", "--json"]),
     run(["app-identity", "provision", "--name", "reader", "--space", "held-sync"]),
   ]);
   await check("a command with a JSON output refuses at exit 2 with the code, what is in the way and the next step", () => {
-    for (const [name, result] of [["ps", ps], ["sync", sync]] as const) {
+    for (const [name, result] of [["ps", ps], ["history without --follow", finite], ["sync", sync]] as const) {
       assert.equal(result.code, 2, `${name}: ${result.stderr}`);
       const envelope = JSON.parse(result.stdout);
       assert.equal(envelope.outcome, "refused", name);
       assert.deepEqual(envelope.error, { code: "DEPENDENCY_UNAVAILABLE", message, remedy }, name);
     }
   });
-  await check("a streaming --json command refuses at exit 2 with the same envelope", () => {
-    assert.equal(watch.code, 2, watch.stderr);
-    assert.deepEqual(JSON.parse(watch.stdout).error, { code: "DEPENDENCY_UNAVAILABLE", message, remedy });
-  });
+  for (const [stream, name, result] of [["watch", "watch", watch], ["history", "history --follow", history], ["membership", "channel members --follow", members]] as const)
+    await check(`${name} --json refuses at exit 2 with an error record, then an end record`, () => {
+      assert.equal(result.code, 2, result.stderr);
+      const [error, end, ...more] = result.stdout.trimEnd().split("\n").map((line) => JSON.parse(line) as { stream?: string; type?: string; data?: { reason?: string } });
+      assert.deepEqual([error?.stream, error?.type, end?.stream, end?.type, more.length], [stream, "error", stream, "end", 0], result.stdout);
+      assert.deepEqual(error!.data, { code: "DEPENDENCY_UNAVAILABLE", message, remedy });
+      assert.equal(end!.data!.reason, "setup-failed");
+    });
   await check("a command without a JSON output keeps exit 1, with what is in the way and the next step", () => {
     assert.equal(chat.code, 1, chat.stderr);
     assert.ok(chat.stderr.includes(`✗ ${message}`) && chat.stderr.includes(`↳ ${remedy}`), chat.stderr);
@@ -195,7 +201,7 @@ try {
     });
   });
   await check("telemetry records the code with fixed text and no stack, without the process ID or the lock file", async () => {
-    for (const [command, exitCode] of [["ps", 2], ["sync", 2], ["watch", 2], ["chat", 1]] as const)
+    for (const [command, exitCode] of [["ps", 2], ["sync", 2], ["watch", 2], ["history", 2], ["channel", 2], ["chat", 1]] as const)
       await sentAs(command, exitCode, "another process held the space catalog sync past the wait");
   });
 } finally {
