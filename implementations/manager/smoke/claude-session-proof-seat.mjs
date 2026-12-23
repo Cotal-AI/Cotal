@@ -15,6 +15,7 @@
 //                20 s after it began, then fires SessionStart 12 s after that launch, as a host slow to
 //                start and slow to open its session can: past the 30 s readiness budget, inside 15 s of
 //                the launch, and so inside 15 s of the join that follows it;
+//   idle-no-channel-* starts at once without showing the channel prompt and ignores channel notifications;
 //   any other    starts at once and, on each `claude/channel` notification, writes a user row to its
 //                transcript, fires UserPromptSubmit and Stop, and logs what the hook handed it. Once the
 //                suite writes `switch-<name>` it switches to a new session, as `/clear` does: a
@@ -45,10 +46,13 @@ let transcript = resumed ?? transcriptOf(sessionId);
 const picks = name.startsWith("picker-");
 // The suite, not a clock, says when a held seat starts its session.
 const held = name === "late-start" || picks;
+const channelsOff = name.startsWith("idle-no-channel-");
 
-process.stdout.write("WARNING: Loading development channels\r\n");
-if (process.stdin.isTTY) process.stdin.setRawMode(true);
-await new Promise((resolve) => process.stdin.on("data", (chunk) => { if (String(chunk).includes("\r")) resolve(); }));
+if (!channelsOff) {
+  process.stdout.write("WARNING: Loading development channels\r\n");
+  if (process.stdin.isTTY) process.stdin.setRawMode(true);
+  await new Promise((resolve) => process.stdin.on("data", (chunk) => { if (String(chunk).includes("\r")) resolve(); }));
+}
 process.stdout.write(picks ? "Resume Session\r\n" : "? for shortcuts\r\n");
 
 const hook = (event) => {
@@ -85,6 +89,7 @@ createInterface({ input: mcp.stdout }).on("line", (line) => {
   try { message = JSON.parse(line); } catch { return; }
   if (message.method === "notifications/claude/channel") {
     log({ channel: message.params });
+    if (channelsOff) return;
     turns.push(String(message.params?.content ?? "channel"));
     turn();
   }
