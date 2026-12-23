@@ -956,7 +956,9 @@ Connect this computer to Cotal Cloud with `cotal daemon setup --cloud`, or use
 `cotal daemon setup` selects Cotal Cloud in a terminal or a pipe and prints how to choose another host. `--no-browser` keeps approval in the terminal.
 When no daemon service is installed, account setup without `--space` waits for any required device
 approval before it installs or starts the service. Cancelled or expired approval leaves no new
-service, and you can run the same command again. Account setup keeps an existing service and
+service, and you can run the same command again. With `--no-input`, setup uses a saved sign-in. If a
+person must approve one, `daemon setup` and `daemon login` refuse with `AUTH_REQUIRED` before they
+ask the provider. Account setup keeps an existing service and
 registers the computer with your account without turning on a space. If sign-in fails, account
 setup reports the same cause as `daemon login`. An expired approval reports `EXPIRED`; a denied
 approval reports `DENIED`. Neither saves a session. A successful setup names your account and
