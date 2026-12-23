@@ -1,0 +1,1 @@
+smoke:dm-pending-permissions
