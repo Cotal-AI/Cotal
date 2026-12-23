@@ -112,8 +112,8 @@
     {
       "name": "ending an assignment no longer retires its issued generations",
       "file": "implementations/auth/src/service-manager-issuance.ts",
-      "find": "    if (ref !== undefined) await session.store.retire(ref);\n",
-      "replace": "    void ref; // mutation: issued generations stay active when the assignment ends\n",
+      "find": "      await session.store.retire({ space, ...caller, generation: key.slice(key.lastIndexOf(\".\") + 1) });\n",
+      "replace": "      void key; // mutation: issued generations stay active when the assignment ends\n",
       "expectRed": "FAIL: U7-8 an ended assignment refuses registration, activation and renewal with held unexpired material",
       "cell": "U7-8 an ended assignment refuses registration, activation and renewal with held unexpired material",
       "completionMarker": "COTAL_SMOKE_SENTINEL cells=9",

@@ -4,7 +4,7 @@ import { drainAndClose } from "@cotal-ai/core";
 import { Kvm } from "@nats-io/kv";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { CREDENTIAL_LIFETIMES, lifecycleHeadKey, parseLifecycleHead, readRecordLeader, remoteManagerKeeperActor } from "@cotal-ai/core";
-import { dialerFor, commitSiblingIssuance, EpEnvelopeError, epAuthBucket, managedRetirementOpId, mintCreds, mintPublicUserJwt, newIdentity, observeHostedRunAttempt, openRecordsBucket, parseEndpointGate, credentialIdOf, reconcileEndpointGate, recordsBucket, remoteManagerActors, remoteManagerServePrincipal, runDriverCaller, serveIssuanceGateKv, standaloneConnectOpts, withIssuerSession, acceptedReadGrant, connectionAcceptedToken, importNativeSubjectPermissions, mintGeneration, writeAcceptedRow, type IssuedAuthorityRef, type IssuerSession, principalKey, provisionEndpointGateOpen, type EpGateState, type RemoteManagerAuthorityRequest, type SpaceAuth, epgateKey, isCasLoss } from "@cotal-ai/core";
+import { dialerFor, commitSiblingIssuance, EpEnvelopeError, epAuthBucket, managedRetirementOpId, mintCreds, mintPublicUserJwt, newIdentity, observeHostedRunAttempt, openRecordsBucket, parseEndpointGate, credentialIdOf, reconcileEndpointGate, recordsBucket, remoteManagerActors, remoteManagerServePrincipal, runDriverCaller, serveIssuanceGateKv, standaloneConnectOpts, withIssuerSession, acceptedReadGrant, connectionAcceptedToken, importNativeSubjectPermissions, mintGeneration, writeAcceptedRow, callerTokens, issuedBucket, walkKvLatest, type IssuedAuthorityRef, type IssuerSession, principalKey, provisionEndpointGateOpen, type EpGateState, type RemoteManagerAuthorityRequest, type SpaceAuth, epgateKey, isCasLoss } from "@cotal-ai/core";
 import { decodeJwt } from "jose";
 import { platformSupervisorEnded } from "./platform-supervisor.js";
 import type { managerGateReads } from "./callout-authority.js";
@@ -108,11 +108,15 @@ async function supervisorGeneration(session: IssuerSession, space: string, owner
   return accepted.ref;
 }
 
-/** Retire every generation issued to one platform supervisor lifecycle. */
+/** Retire every generation of one platform supervisor lifecycle, released or not. The attempt rows are
+ *  walked with leader-served reads of the evidence store, so a generation the walk does not find did
+ *  not exist when it ran. The accepted row is a Direct Get, whose absence proves nothing. */
 async function retireSupervisorGenerations(session: IssuerSession, space: string, owner: string, instanceId: string, lifecycleUid: string): Promise<void> {
+  const issued = await new Kvm(session.nc).open(issuedBucket(space), { allow_direct: false });
   for (const duty of ["supervisor", "executor"] as const) {
-    const ref = await supervisorGeneration(session, space, owner, instanceId, lifecycleUid, duty);
-    if (ref !== undefined) await session.store.retire(ref);
+    const caller = { owner, actor: remoteManagerActors(instanceId)[duty], uid: lifecycleUid };
+    for (const { key } of await walkKvLatest(issued, `attempt.v1.${callerTokens(caller).join(".")}.*`))
+      await session.store.retire({ space, ...caller, generation: key.slice(key.lastIndexOf(".") + 1) });
   }
 }
 
@@ -436,33 +440,41 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
       const supervisorExpiresAt = holder.supervisorExpiresAt;
       if (supervisorExpiresAt !== undefined) {
         await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, async (session) => {
-          for (const duty of ["supervisor", "executor"] as const) {
-            const credential = material.credentials[duty];
-            if (!credential) continue;
-            const payload = decodeJwt(credential.jwt) as { nats?: Record<string, unknown>; sub?: string };
-            const permissions = importNativeSubjectPermissions({ pub: payload.nats?.pub, sub: payload.nats?.sub });
-            const actor = remoteManagerActors(holder.request.instanceId)[duty as keyof ReturnType<typeof remoteManagerActors>];
-            if (!actor || payload.sub !== holder.request.identities[duty as keyof RemoteManagerAuthorityRequest["identities"]]?.id)
-              throw new EpEnvelopeError("internal", "platform supervisor issued a duty outside its fixed standing identities");
-            const acceptedToken = supervisorAcceptedToken(owner, holder.request.instanceId, holder.request.managerLifecycleUid, duty);
-            const existing = await supervisorGeneration(session, space, owner, holder.request.instanceId, holder.request.managerLifecycleUid, duty);
-            if (existing === undefined) {
-              const ref = { space, owner, actor, uid: holder.request.managerLifecycleUid, generation: mintGeneration(supervisorExpiresAt) };
-              const prepared = await session.store.stage({ version: 1, ref, sources: [], permissions, expiresAt: supervisorExpiresAt });
-              await session.store.release(prepared, async () => {});
-              await writeAcceptedRow(session.accepted, acceptedToken, ref);
-            } else {
-              await session.store.resolve(existing, session.sourceIsLive);
-              await session.store.confirm(existing, permissions);
+          // The generations this call rests on, each staged before it is named here.
+          const refs: IssuedAuthorityRef[] = [];
+          let failed: { error: unknown } | undefined;
+          try {
+            for (const duty of ["supervisor", "executor"] as const) {
+              const credential = material.credentials[duty];
+              if (!credential) continue;
+              const payload = decodeJwt(credential.jwt) as { nats?: Record<string, unknown>; sub?: string };
+              const permissions = importNativeSubjectPermissions({ pub: payload.nats?.pub, sub: payload.nats?.sub });
+              const actor = remoteManagerActors(holder.request.instanceId)[duty as keyof ReturnType<typeof remoteManagerActors>];
+              if (!actor || payload.sub !== holder.request.identities[duty as keyof RemoteManagerAuthorityRequest["identities"]]?.id)
+                throw new EpEnvelopeError("internal", "platform supervisor issued a duty outside its fixed standing identities");
+              const acceptedToken = supervisorAcceptedToken(owner, holder.request.instanceId, holder.request.managerLifecycleUid, duty);
+              const existing = await supervisorGeneration(session, space, owner, holder.request.instanceId, holder.request.managerLifecycleUid, duty);
+              if (existing === undefined) {
+                const ref = { space, owner, actor, uid: holder.request.managerLifecycleUid, generation: mintGeneration(supervisorExpiresAt) };
+                const prepared = await session.store.stage({ version: 1, ref, sources: [], permissions, expiresAt: supervisorExpiresAt });
+                refs.push(ref);
+                await session.store.release(prepared, async () => {});
+                await writeAcceptedRow(session.accepted, acceptedToken, ref);
+              } else {
+                refs.push(existing);
+                await session.store.resolve(existing, session.sourceIsLive);
+                await session.store.confirm(existing, permissions);
+              }
             }
-          }
-          // The assignment can end while this call runs. Its end retires the gate before it last reads
-          // the generations, so an open gate here means that read finds what was recorded above.
-          const { instanceId, managerLifecycleUid } = holder.request;
-          if ((await observeLegacyManagerGate(instanceId))?.state === "retired") {
-            await retireSupervisorGenerations(session, space, owner, instanceId, managerLifecycleUid);
+          } catch (error) { failed = { error }; }
+          // The assignment can end while this call runs. Its end retires the gate before it last walks the
+          // generations, so an open gate here means that walk finds every generation staged above.
+          const gate = await observeLegacyManagerGate(holder.request.instanceId).catch((error: unknown) => { throw failed ? failed.error : error; });
+          if (gate?.state === "retired") {
+            for (const ref of refs) await session.store.retire(ref);
             throw platformSupervisorEnded(owner);
           }
+          if (failed) throw failed.error;
         });
       }
       return material;
@@ -472,8 +484,8 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
       await observeLegacyManagerGate(instanceId);
       // Retire the issued generations, then the gate. Each step is idempotent, so a retry after a
       // partial end completes it. The retired gate alone refuses a lifecycle that issued nothing.
-      // An issue in flight can record a generation after the first read. It reads the gate after it
-      // recorded, so it either refuses itself or recorded in time for the second read.
+      // An issue in flight can stage a generation after the first walk. It reads the gate after that, so
+      // it either refuses itself or staged in time for the second walk.
       await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, async (session) => {
         await retireSupervisorGenerations(session, space, owner, instanceId, lifecycleUid);
         await retireSupervisorGate(authKv, owner, instanceId, lifecycleUid);
