@@ -463,16 +463,13 @@ importers:
 
   extensions/connector-jcode:
     dependencies:
-      '@1jehuang/jcode-sdk':
-        specifier: ^1.1.0
-        version: 1.1.0
-      '@modelcontextprotocol/sdk':
-        specifier: ^1.29.0
-        version: 1.29.0(zod@4.4.3)
       semver:
         specifier: 7.8.5
         version: 7.8.5
     devDependencies:
+      '@1jehuang/jcode-sdk':
+        specifier: ^1.1.0
+        version: 1.1.0
       '@cotal-ai/connector-core':
         specifier: workspace:*
         version: link:../connector-core
@@ -482,6 +479,9 @@ importers:
       '@cotal-ai/smoke-kit':
         specifier: workspace:*
         version: link:../../packages/smoke-kit
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.29.0
+        version: 1.29.0(zod@4.4.3)
       '@nats-io/jetstream':
         specifier: 3.4.0
         version: 3.4.0

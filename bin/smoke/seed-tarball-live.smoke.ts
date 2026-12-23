@@ -1032,7 +1032,7 @@ try {
   const outside = Object.keys(lock.packages).filter(key => key.startsWith("../"));
   check("the first seed records no packages outside the selected prefix", outside.length === 0, outside.slice(0, 3));
   const native = Object.entries(lock.packages).find(([key, entry]) =>
-    key.includes("/@1jehuang/jcode-") && entry.optional && !platformExcludesHost(entry));
+    key.includes("/@anthropic-ai/claude-agent-sdk-") && entry.optional && !platformExcludesHost(entry));
   if (!native) throw new Error("the SDK lock records no native package for this host");
   const nativeManifest = () => join(prefixNow(), native[0], "package.json");
   check("first seed includes the host native dependency despite omit=optional", existsSync(nativeManifest()));

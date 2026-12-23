@@ -31,14 +31,14 @@
     "@cotal-ai/core": ">=0.1.0"
   },
   "dependencies": {
-    "@1jehuang/jcode-sdk": "^1.1.0",
-    "@modelcontextprotocol/sdk": "^1.29.0",
     "semver": "7.8.5"
   },
   "devDependencies": {
+    "@1jehuang/jcode-sdk": "^1.1.0",
     "@cotal-ai/connector-core": "workspace:*",
     "@cotal-ai/core": "workspace:*",
     "@cotal-ai/smoke-kit": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "@nats-io/jetstream": "3.4.0",
     "@nats-io/transport-node": "3.4.0",
     "esbuild": "^0.28.0",
