@@ -16,7 +16,7 @@ import { workerChannel, workerCalls } from "./worker-channel.js";
 import { controls, recover, type Recovery, type RecoveryHost } from "./worker-recovery.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS, DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS, DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, LOGOUT_REVIEW_PROTOCOL, MANAGER_START_ADMISSION_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE, type CancelResult, type DaemonGenerationMeta, type DaemonGenerationState, type DaemonStatus } from "./protocol.js";
-import { SERVICE_DISCONNECT_REVIEW_PROTOCOL } from "./worker-protocol.js";
+import { REQUEST_DISCONNECT_PROTOCOL, SERVICE_DISCONNECT_REVIEW_PROTOCOL } from "./worker-protocol.js";
 import type { DaemonRequestWorker, ServeOptions } from "./server.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
 import { notifySystemd, notifySystemdStartup, workerStartupSilenceMs } from "./systemd-notify.js";
@@ -30,6 +30,7 @@ type Pending = {
   login?: string;
   /** The attempt a service agent-app sign-in named on its first progress frame. */
   signIn?: string;
+  stopWatchingDisconnect?: () => void;
   replied?: boolean;
   managerStart?: { state: "queued"; deadlinePassed: () => boolean; stopWatchingDisconnect?: () => void } | { state: "admitted" | "expired" | "withdrawn" };
 };
@@ -70,6 +71,7 @@ function finish(peer: Peer, id: number, error?: string): void {
   if (!pending) return;
   peer.pending.delete(id);
   clearTimeout(pending.timer);
+  pending.stopWatchingDisconnect?.();
   if (pending.managerStart?.state === "queued") pending.managerStart.stopWatchingDisconnect?.();
   if (pending.login) pending.connection.loginFinished(pending.login);
   if (error && !pending.replied) {
@@ -101,6 +103,17 @@ function admitManagerStart(peer: Peer, id: number): void {
     }
   }
   if (!peer.channel.send({ kind: "manager-start-admission", version: peer.version, id, granted })) peer.channel.close();
+}
+
+function watchRequestDisconnect(peer: Peer, id: number): void {
+  const pending = peer.pending.get(id);
+  const disconnect = pending?.connection.disconnect;
+  if (!pending || !disconnect || peer.version < REQUEST_DISCONNECT_PROTOCOL) return;
+  const disconnected = () => {
+    if (!pending.replied) peer.channel.send({ kind: "request-disconnected", version: peer.version, id });
+  };
+  if (disconnect.closed()) disconnected();
+  else pending.stopWatchingDisconnect = disconnect.watch(disconnected);
 }
 
 export function receiveRequestFrame(peer: Peer, message: Extract<WorkerToOwner, { id: number }>, projectStatus: (status: DaemonStatus) => DaemonStatus): void {
@@ -387,6 +400,7 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
       queued.stopWatchingDisconnect = connection.disconnect.watch(() => withdrawManagerStart(peer, id));
     }
     if (!peer.channel.send({ kind: "request", version: peer.version, id, request, restartOwner: owner })) finish(peer, id, "the daemon worker channel closed");
+    else if (request.op === "agent-app-sign-in") watchRequestDisconnect(peer, id);
   };
 }
 

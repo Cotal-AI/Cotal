@@ -26,7 +26,7 @@ import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { logoutConsentRefusal, readDaemonLogoutReview, repairLogoutAccess, runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { APP_CHANGE_RUNNING, AppChangeRunning, withAppMutation } from "./agent-app-admission.js";
-import { createSignInAttempts } from "./agent-app-sign-in-attempts.js";
+import { createSignInAttempts, watchSignInDisconnect } from "./agent-app-sign-in-attempts.js";
 import { ElsewhereSignInFailure } from "./agent-app-sign-in-elsewhere.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
 import type { ManagerControl } from "./manager-unit.js";
@@ -86,9 +86,10 @@ function managerUnavailable(op: string, cause: string) {
 }
 
 async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, managers, signIns }: WorkerRequestDependencies,
-  write: (frame: DaemonResponse) => Promise<void>): Promise<void> {
+  { write, disconnect }: WorkerConnection): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
   const attempt = req.op === "agent-app-sign-in" ? signIns.begin() : undefined;
+  const stopWatching = attempt && watchSignInDisconnect(disconnect, () => signIns.cancel(attempt.attempt));
   const elsewhere = req.op === "agent-app-sign-in" && req.elsewhere;
   try {
     if (req.appVersion !== opts.version) {
@@ -105,7 +106,8 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       if (owner !== true && !(typeof owner === "object" && owner.state === "owned")) {
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service could not be confirmed. Nothing was changed.");
       }
-      // The first progress frame of a sign-in names its attempt, before the provider's login starts.
+      // The first progress frame of a sign-in names its attempt. On this computer it goes out before the provider's login
+      // starts; for another device it waits for the provider's first approval.
       let named = attempt === undefined;
       const progress = (line: string) => {
         void write({ ...base, ok: true, event: "agent-app-progress", line, ...(named ? {} : { attempt: attempt!.attempt }) });
@@ -153,7 +155,7 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       return;
     }
     await write({ ...base, ok: false, error: { code: "OPERATION_FAILED", message: "The agent app operation could not finish." } });
-  } finally { attempt?.settled(); }
+  } finally { stopWatching?.(); attempt?.settled(); }
 }
 
 async function cancelAgentAppSignIn(req: { id: string; appVersion: string; attempt: string }, opts: ServeOptions, write: (frame: DaemonResponse) => Promise<void>,
@@ -347,7 +349,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
     };
     if (req.op === "agent-app-versions") { replyTask(readAppVersions(req, deps, connection)); return; }
     if (req.op === "agent-app-sign-in-cancel") { replyTask(cancelAgentAppSignIn(req, opts, write, signIns)); return; }
-    if ("appVersion" in req) { replyTask(answerAgentApp(req, deps, write)); return; }
+    if ("appVersion" in req) { replyTask(answerAgentApp(req, deps, connection)); return; }
     const managerResult = (run: () => ManagerResult | undefined | Promise<ManagerResult | undefined>) => {
       replyTask(Promise.resolve().then(run).then((result) => {
         if (result === undefined) return;
