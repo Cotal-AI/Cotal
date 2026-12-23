@@ -66,7 +66,8 @@ else process.exit(spawnSync(${JSON.stringify(npm)}, process.argv.slice(2), { std
     calls.includes(`view ${process.execPath}`) && calls.includes(`install ${process.execPath}`), calls);
   const builtins = ["claude", "opencode", "codex", "hermes", "jcode", "pi", "web"];
   check("the first command that needs seeding installs all seven built-ins without printing their store paths",
-    result.status === 0 && builtins.every(name => output.includes(`built-in ${name} reconciled`)) &&
+    result.status === 0 && builtins.every(name => output.includes(`Reconciling built-in ${name}@${version}`)) &&
+    output.includes(`${builtins.length} built-ins reconciled`) &&
     !/operator-global seed store payload|[/\\]seed[/\\]store[/\\]/.test(output), output);
 
   const disabled = runWith({ COTAL_SKIP_CONNECTOR_SEED: "1", XDG_CONFIG_HOME: join(env.HOME!, "config-seed-disabled") }, "update", "--self");
