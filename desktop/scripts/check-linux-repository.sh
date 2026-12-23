@@ -369,6 +369,67 @@ package_key_check() {
   printf '%s\n' 'PASS: the package key is exactly one public key holding the signing subkey'
 }
 
+# The key a person makes once for the real repository (create-linux-repository-key.sh), made here with a throwaway passphrase.
+# The script checks its own files with the release's checks. This holds the rest: what it prints and leaves behind, what it
+# refuses, that the encrypted backup opens only with the passphrase, and that the repository builder signs with the subkey
+# in a way this system's package manager accepts.
+created_key_check() {
+  local script=${builder%/*}/create-linux-repository-key.sh out=$root/created log=$root/created.log home=$root/created-home
+  local passphrase='only for this disposable check' before sums sub primary answer package arch dists
+  no() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+  left() { find /dev/shm "${TMPDIR:-/tmp}" -mindepth 1 -maxdepth 1 | sort; }
+  create() { printf '%s\n' "$1" | bash "$script" "$2"; }
+
+  before=$(left)
+  create "$passphrase" "$out" > "$log" 2>&1 || { cat "$log" >&2; no 'the key was not made'; }
+  [[ $(left) == "$before" ]] || no 'making the key left a temporary folder behind'
+  [[ $(cd "$out" && stat -c '%a %n' . *) == $'700 .\n600 primary-backup.asc\n600 public-key.asc\n600 signing-subkey.asc' ]] \
+    || no 'the folder does not hold exactly the three private files'
+  if grep -Fq "$passphrase" "$log" || grep -q 'PRIVATE KEY' "$log"; then no 'the script printed a secret'; fi
+  sub=$(awk '/^Signing fingerprint: / { print $3 }' "$log")
+  primary=$(gpg --batch --with-colons --show-keys "$out/public-key.asc" | awk -F: '$1 == "fpr" && !seen++ { print $10 }')
+  [[ $sub =~ ^[0-9A-F]{40}$ && $primary =~ ^[0-9A-F]{40}$ && $sub != "$primary" ]] || no 'the printed fingerprint does not name a subkey'
+  [[ -z $(gpg --batch --with-colons --show-keys "$out/public-key.asc" | awk -F: '($1 == "pub" || $1 == "sub") && $7 != ""') ]] || no 'the key expires'
+  printf '%s\n' 'PASS: the repository key is three private files, no secret is printed and nothing is left behind'
+
+  sums=$(cd "$out" && sha256sum *)
+  if create "$passphrase" "$out" > "$root/again.log" 2>&1; then no 'a second run replaced an existing key'; fi
+  grep -Fq 'already exists. Nothing was made.' "$root/again.log" || no 'the refused second run gives another reason'
+  [[ $(cd "$out" && sha256sum *) == "$sums" ]] || no 'the refused second run changed the key'
+  if create 'too short' "$root/short" > "$root/short.log" 2>&1; then no 'a short passphrase was accepted'; fi
+  grep -Fq 'at least 16 characters' "$root/short.log" || no 'the refused passphrase gives another reason'
+  [[ ! -e $root/short ]] || no 'the refused passphrase left a folder'
+  printf '%s\n' 'PASS: an existing folder and a short passphrase are refused, and the existing key is unchanged'
+
+  mkdir -m 700 "$home" "$home/open" "$home/wrong" "$home/release" "$home/reader"
+  open_backup() { gpg --homedir "$home/$1" --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt "$out/primary-backup.asc" 3< <(printf '%s\n' "$2"); }
+  if open_backup wrong 'not the passphrase of this key' > "$root/wrong-backup" 2> /dev/null; then no 'the backup opens with another passphrase'; fi
+  [[ ! -s $root/wrong-backup ]] || no 'the backup gave text to another passphrase'
+  open_backup open "$passphrase" 2> /dev/null | gpg --homedir "$home/open" --batch --import
+  answer=$(gpg --homedir "$home/open" --batch --with-colons --list-secret-keys | awk -F: '$1 == "sec" { stub = $15; next } $1 == "fpr" && !seen++ { print $10, stub }')
+  [[ $answer == "$primary "* && $answer != *'#' ]] || no 'the backup does not hold the primary secret key'
+  printf '%s\n' 'PASS: the backup opens only with the passphrase and holds the primary key'
+
+  GNUPGHOME=$home/release bash "${builder%/*}/check-linux-signing-subkey.sh" "$out/public-key.asc" "$sub" < "$out/signing-subkey.asc"
+  gpg --homedir "$home/reader" --batch --import "$out/public-key.asc"
+  if [[ $kind == apt ]]; then
+    package=$root/cotal-new.deb dists=$root/created-repo/apt/dists/stable
+    GNUPGHOME=$home/release COTAL_LINUX_REPO_SIGNING_FINGERPRINT=$sub bash "$builder" "$root/created-repo" "$package"
+    gpg --homedir "$home/reader" --batch --verify "$dists/InRelease"
+    gpg --homedir "$home/reader" --batch --verify "$dists/Release.gpg" "$dists/Release"
+  else
+    arch=$(rpm --eval '%{_arch}')
+    package=$root/rpmbuild/RPMS/$arch/cotal-1.0.1-1.$arch.rpm dists=$root/created-repo/rpm/$arch/repodata
+    GNUPGHOME=$home/release COTAL_LINUX_REPO_SIGNING_FINGERPRINT=$sub bash "$builder" "$root/created-repo" "$package"
+    mkdir "$root/created-rpmdb"
+    rpmkeys --dbpath "$root/created-rpmdb" --import "$out/public-key.asc"
+    rpmkeys --dbpath "$root/created-rpmdb" --define '_pkgverify_level signature' --checksig "$root/created-repo/rpm/$arch/${package##*/}"
+    gpg --homedir "$home/reader" --batch --verify "$dists/repomd.xml.asc" "$dists/repomd.xml"
+  fi
+  printf 'PASS: a repository signed with the made subkey verifies with the made public key (%s)\n' "$kind"
+}
+
 case $kind in apt) apt_check ;; rpm) rpm_check ;; *) exit 2 ;; esac
 key_pinning_check
+created_key_check
 printf 'PASS: %s upgraded the fixture through its pinned repository and refused a separately signed repository.\n' "$kind"
