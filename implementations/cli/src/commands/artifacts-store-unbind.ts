@@ -19,6 +19,8 @@ import { askHolders, assertLocalAuthority, neverStarted, storeTarget, unanswered
  *  Compares with the index's owner (the marker), never with the configured binding. */
 export function indexRefusal(space: string, h: Holders): CommandFailure | undefined {
   const n = `${h.capped ? "at least " : ""}${h.live}`;
+  if (!h.consistent && h.marker === null)
+    return new CommandFailure("refused", "CONFLICT", `space ${space}'s artifact index has a direct store's rows and no generation marker; nothing was changed`, { target: { space }, remedy: "wait for the delivery daemon to put the marker back, at the next upload or sweep, then unbind; if it stays missing, run `cotal clean store` with the mesh stopped" });
   if (!h.consistent)
     return new CommandFailure("refused", "CONFLICT", `space ${space}'s artifact index holds rows of two stores; nothing was changed`, { target: { space }, remedy: "wait until nothing is live, then run `cotal clean store` with the mesh stopped" });
   if (h.live === 0 || h.marker === null) return undefined;

@@ -63,7 +63,9 @@ export async function channelHolds(attach: IndexRows): Promise<Map<string, (Atta
     let digest: string;
     try { ({ digest } = parseAttachmentKey(e.key)); } catch { continue; }
     const row = e.operation === "REFUSED" ? "refused" as const : e.json<AttachmentRow>();
-    if (row === "refused" || row.state === "attached") holds.set(digest, [...holds.get(digest) ?? [], row]);
+    if (row !== "refused" && row.state !== "attached") continue;
+    const held = holds.get(digest);
+    if (held === undefined) holds.set(digest, [row]); else held.push(row);
   }
   return holds;
 }

@@ -8,7 +8,7 @@
  *
  * Then `show` and `unbind`: show with no binding; show of a bound store with its settings, the bind
  * record's kinds and the daemon serving; unbind refused while the direct store holds live artifacts
- * (CONFLICT) and while jetstream does, on the way back; unbind with nothing live, after which show names
+ * (CONFLICT), while its generation marker is missing, and while jetstream does, on the way back; unbind with nothing live, after which show names
  * the kept material from the retained record alone; the lock (R10); the mesh down and a silent daemon
  * (R6); an open space (R11); a never-started space; and the `--json` envelope.
  *
@@ -20,8 +20,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Kvm } from "@nats-io/kv";
+import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, DEV_OWNER, confirmAttach, fetchArtifact, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, putArtifact,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, DEV_OWNER, artifactPossessBucket, confirmAttach, fetchArtifact, idFromCreds, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, putArtifact,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_STORE_BINDING_KIND, DELIVERY_PIDFILE, acquireMaintenanceLock, artifactStoreMaterialKey, canonicalLocalProcessPath, daemonEndpointKey, directMaterialFingerprint, getSpaceAuth, parsePid,
@@ -31,7 +33,7 @@ import { REFERENCE_DIRECT_STORE, REFERENCE_MATERIAL_KIND, ReferenceObjectServer,
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 20;
+const EXPECTED = 21;
 let passed = 0, failed = 0;
 const check = (name: string, ok: unknown, detail?: unknown) => {
   if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`, detail ?? ""); }
@@ -157,6 +159,17 @@ try {
       && (await entry(ARTIFACT_STORE_BINDING_KIND)) === REFERENCE_DIRECT_STORE, json(unbLive)?.error ?? unbLive.err.slice(-300));
   const noYes = await run(["artifacts", "store", "unbind", "--json"]);
   check("without --yes and with --json, unbind refuses before it asks anything", noYes.code !== 0 && /requires --yes/.test(noYes.out + noYes.err), (noYes.out + noYes.err).slice(-300));
+
+  // The generation marker is gone and the daemon has not put it back yet: a repair, not two stores.
+  const sweeper = await mintCreds(auth, newIdentity(), "artifact-sweeper");
+  const nc = await connect({ servers: server, authenticator: credsAuthenticator(new TextEncoder().encode(sweeper)), inboxPrefix: `_INBOX_${idFromCreds(sweeper)}` });
+  try { await (await new Kvm(nc).open(artifactPossessBucket(space))).delete("=g.current"); } finally { await nc.close(); }
+  const lostShow = await run(["artifacts", "store"]);
+  const lostUnbind = await run(["artifacts", "store", "unbind", "--yes", "--json"]);
+  check("with the generation marker gone, show and unbind say that the marker is missing and that the daemon puts it back, and unbind changes nothing",
+    lostShow.code === 0 && /no generation marker/.test(lostShow.out) && /puts the generation marker back at the next upload or sweep/.test(lostShow.out.replace(/\s+/g, " ")) && !/belongs to jetstream/.test(lostShow.out)
+      && lostUnbind.code === 2 && json(lostUnbind)?.error?.code === "CONFLICT" && /no generation marker/.test(json(lostUnbind)?.error?.message ?? "") && (await entry(ARTIFACT_STORE_BINDING_KIND)) === REFERENCE_DIRECT_STORE,
+    { show: lostShow.out.slice(-900), unbind: json(lostUnbind)?.error ?? lostUnbind.err.slice(-300) });
 
   // R10: another operation holds the root's lock.
   for (const ep of endpoints.splice(0)) await ep.stop().catch(() => {});

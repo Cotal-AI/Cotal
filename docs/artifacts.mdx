@@ -111,8 +111,8 @@ when it was made, the row's key, the artifact store, the row itself and its posi
 stream. The daemon uses no row without a valid tag: a row written by anything else, moved to another
 key or published again gives no access.
 
-A value the daemon does not use is left where it is. What it held is not known, so while one stands in
-an attachment's or a reservation's place, the bytes it may have named are kept.
+What a value the daemon does not use held is not known. While one stands in an attachment's or a
+reservation's place, the sweep does not start removing the bytes it may have named.
 [`cotal artifacts store`](cli-services.mdx#artifacts-store) counts only the daemon's own rows as live,
 so a count of 0 does not show that no older file is stored. If something overwrites or deletes an
 attachment's row, that file becomes unavailable in that channel until its sender attaches it again. On
@@ -123,7 +123,9 @@ On a direct store, one of the rows is the generation marker, which says that the
 store. If something overwrites or deletes it, the daemon opens, lists, attaches and pins no file of that
 space until it has put the marker back: at the next upload or sweep, or from its other rows before it
 serves after a restart. The sweep is scheduled every five minutes. Until then those calls answer
-`unavailable`, and the daemon reports the index as inconsistent. Retry after the repair.
+`unavailable`, a commit can answer that it does not know the upload, and the daemon reports the index as
+inconsistent. Retry after the repair. An index in which the marker was the only row reads as an empty
+one of the default store after a restart.
 
 A position is only as fresh as the stream it is in. If the broker's own data is put back to an earlier
 point, the index is as it was then, removed attachments included.
@@ -132,13 +134,14 @@ point, the index is as it was then, removed attachments included.
 
 The daemon says at its start how many values it does not use. This happens after:
 
-- **An upgrade** from a release that did not tag rows. Files sent before it answer `unknown digest`, and
-  an upload that was under way has to start again. A direct store stores new files under a new
-  generation and leaves the earlier one in place.
+- **An upgrade** from a release that did not tag rows. Files sent before it answer `unknown digest`. An
+  upload that was under way has to start again, and so does one that finished if its answer was lost. A
+  direct store stores new files under a new generation and leaves the earlier one in place.
 - **A lost key.** The daemon creates the key at its first start and never replaces it. If it is deleted
   from the secret store, the next start makes another, and rows under the lost one stay unused.
 
-An index that was deleted and made again is empty, and no row of the earlier one counts in it.
+An index that was deleted and made again is empty, and no row of the earlier one counts in it. Restart
+the daemon after that: a row it writes before it notices can be one that does not count later.
 
 Nobody can approve the old values, because nothing shows who wrote them. The sender puts the same file
 again and confirms the message it was sent in, or sends it in a new message. The stored bytes of files
@@ -240,7 +243,8 @@ store, the store's own tool removes them; for `jetstream`, `cotal clean store` w
 
 An index that holds rows of two stores at once, which only a hand edit made before this release can
 leave, is served as before and logged at every start. `cotal artifacts store` refuses to change its
-store until nothing is live and `cotal clean store` has run.
+store until nothing is live and `cotal clean store` has run. An index that only lost its generation
+marker needs neither: the daemon puts the marker back, as described in [The index](#the-index).
 
 ## Limits in this release
 
