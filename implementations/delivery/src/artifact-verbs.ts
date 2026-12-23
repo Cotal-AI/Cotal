@@ -426,9 +426,11 @@ export class ArtifactVerbs {
     if (row === "refused") throw notExecuted("failed-precondition", "share: what is stored under that ref cannot be read; use a new ref");
     const other = () => notExecuted("conflict", "share: that ref names a share between other agents, or other runs of them; use a new ref");
     if (row.share === undefined || !same({ ...row.share.from, uid: row.confirmerLifecycleUid }, caller)) throw other();
+    const stillStands = () => { if (row.state !== "attached" || row.expiresAt <= this.now()) throw notExecuted("failed-precondition", "share: the share under that ref has ended; use a new ref"); };
+    stillStands();
     const uid = await this.deps.liveLifecycle({ owner: to.owner, actor: to.actor }, "share");
-    // Judged after that read, which takes time.
-    if (row.state !== "attached" || row.expiresAt <= this.now()) throw notExecuted("failed-precondition", "share: the share under that ref has ended; use a new ref");
+    // Judged again: that read took time.
+    stillStands();
     if (uid === undefined) throw notRunning();
     if (uid !== (to.lifecycleUid ?? uid) || !same(row.share.to, { owner: to.owner, actor: to.actor, uid })) throw other();
     return row.expiresAt;

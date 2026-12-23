@@ -24,7 +24,7 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import { Kvm } from "@nats-io/kv";
 import {
   aclBucket, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_SHARE_COMMAND,
-  artifactAttachBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, decodeNatsJwt, deleteAcl, EpEnvelopeError, fetchArtifact, idFromCreds, isReachable, listArtifacts,
+  artifactAttachBucket, artifactPossessBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, decodeNatsJwt, deleteAcl, EpEnvelopeError, fetchArtifact, idFromCreds, isReachable, listArtifacts,
   mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, nativeNkeySigner, newIdentity, principalKey, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig,
   setupSpaceStreams, shareArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsShareRecipient, type ArtifactStoreSpace, type EpServeContext, type SecretStore,
 } from "@cotal-ai/core";
@@ -40,7 +40,7 @@ import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { ArtifactIndex, type AttachmentRow } from "../src/artifact-index.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
-import { attachmentKey, digestSharesFilter, sharePlace } from "../src/artifact-keys.js";
+import { attachmentKey, digestSharesFilter, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ServeScope } from "../src/endpoint-bind.js";
@@ -344,9 +344,12 @@ async function run(kind: Kind): Promise<void> {
     running = ben.who.lifecycleUid;
     at["recipient-read"] = async () => { ahead = ARTIFACT_ATTACHMENT_TTL_MS + HOUR; };
     const lapsed = await ask();
+    at["recipient-read"] = () => Promise.reject(new EpEnvelopeError("unavailable", "the recipient cannot be read"));
+    const over = await ask();
+    delete at["recipient-read"];
     ahead = 0;
-    cell("asked for again with the lifecycle it names, a share is refused by name when that recipient was replaced, when none runs, and when the share lapsed while the recipient was read",
-      first === "ok" && replaced.startsWith("conflict not-executed") && nobody.startsWith("failed-precondition not-executed share: that agent does not run") && lapsed === "failed-precondition not-executed share: the share under that ref has ended; use a new ref" && await ask() === "ok", { first, replaced, nobody, lapsed });
+    cell("asked for again with the lifecycle it names, a share is refused by name when that recipient was replaced, when none runs, and when the share lapsed, before or while the recipient was read",
+      first === "ok" && replaced.startsWith("conflict not-executed") && nobody.startsWith("failed-precondition not-executed share: that agent does not run") && lapsed === "failed-precondition not-executed share: the share under that ref has ended; use a new ref" && over === lapsed && await ask() === "ok", { first, replaced, nobody, lapsed, over });
   }
   {
     const ended = { generation: 0, fence: { check: (_generation: number, what: string, outcome?: "not-executed" | "unknown") => { throw new EpEnvelopeError("unavailable", `the serving generation moved before ${what}`, undefined, outcome); } } } as unknown as ServeScope;
@@ -389,16 +392,21 @@ async function run(kind: Kind): Promise<void> {
   await unshareArtifact(ben.ep, { digest: dropped, ref: drops.ref });
   const unread = await stopped(), unreadKey = attachmentKey(sharePlace(unread.o.ref), unread.d), readable = (await sweepKv.attach.one(unreadKey))!.json<AttachmentRow>();
   await shares.put(unreadKey, "not a row");
+  // The same for the possession of an upload that nothing used, and it is reported once it can be read.
+  const possessed = await put(ann, randomBytes(45)), possessionKey = principalDigestKey(possessed, as(ann)), possession = (await sweepKv.possess.one(possessionKey))!.json<object>();
+  await (await new Kvm(sweeper).open(artifactPossessBucket(space))).put(possessionKey, "not a row");
   await sweep(ARTIFACT_RESERVATION_TTL_MS + HOUR);
-  const waits = { left: unread.left, reservation: await index.readReservation(unread.d, as(ann)) !== undefined, reported: unconfirmed.includes(unread.d) };
+  const unreadable = async () => Promise.all([unread.d, possessed].map(async (d) => ({ reservation: await index.readReservation(d, as(ann)) !== undefined, reported: unconfirmed.filter((u) => u === d).length })));
+  const waits = await unreadable();
   await sweepKv.attach.put(unreadKey, readable, { guard: () => {} });
+  await sweepKv.possess.put(possessionKey, possession, { guard: () => {} });
   cell("an attachment or a share whose daemon stopped before its last step is one like any other: a day later the sweep reports no unconfirmed upload for it, ended or not, and reports a later upload of the file, any other that nothing used, and one whose attachment does not name its upload",
     reported(soon) === ONLY_THE_UNUSED && await opens(ben, soon.cuts.alone.d, soon.cuts.alone.o.ref), reported(soon));
   const day = { held: await opens(ben, held, holds.ref), dropped: await objects.stat(dropped), lone: await objects.stat(lone) };
   await sweep(ARTIFACT_ATTACHMENT_TTL_MS + HOUR);
-  const settled = { reservation: await index.readReservation(unread.d, as(ann)) !== undefined, reported: unconfirmed.includes(unread.d) };
-  cell("a value that cannot be read in a share's place proves nothing: the sweep reports nothing and keeps the upload's reservation until it can be read",
-    waits.left && waits.reservation && !waits.reported && !settled.reservation && !settled.reported, { waits, settled });
+  const settled = await unreadable();
+  cell("a value that cannot be read in a share's or a possession's place proves nothing: the sweep reports nothing and keeps the upload's reservation until it can be read, and then reports only the upload that nothing used",
+    unread.left && waits.every((w) => w.reservation && w.reported === 0) && settled.every((s) => !s.reservation) && settled[0]!.reported === 0 && settled[1]!.reported === 1, { waits, settled });
   const later = { held: await objects.stat(held), ref: await refusal(fetchArtifact(ben.ep, held, { ref: holds.ref })), lone: await objects.stat(lone) };
   cell("a share keeps the bytes past the upload's own day and until it lapses, one that was ended does not, and a value the daemon did not write in a share's place keeps them",
     day.held && day.dropped === undefined && day.lone !== undefined && later.held === undefined && later.ref === closed("fetch-begin") && later.lone !== undefined, { day, later });

@@ -8,8 +8,9 @@
  *     principal's possession row carries the same `reservationId` (S20) and no attachment or share was
  *     made from that commit: a daemon that stopped between an attachment and its last step leaves the
  *     reservation too. Both are read before the delete, and before pass 2 removes any row: a reservation
- *     lapses long before an attachment made from its commit does. A row that cannot be read may be the one
- *     that says so, and the reservation then waits for a later sweep. On a store that takes bytes directly
+ *     lapses long before an attachment made from its commit does. When none of the
+ *     rows says so and one cannot be read, that one may, and the reservation waits for a later sweep. So it
+ *     does while the possession row cannot be read. On a store that takes bytes directly
  *     the event is the same, and the delete is made at the revision this pass read, so a re-put's fresh
  *     reservation is never taken.
  *  2. An attachment past `expiresAt` and not pinned becomes a tombstone (`state: expired`), so the next
@@ -91,6 +92,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       const live = cur.json<ReservationRow>();
       if (live.deadline > now) return;
       const possession = await deps.kv.possess.one(e.key);
+      if (possession?.operation === "REFUSED") return;
       const held = possession?.operation === "PUT" ? possession.json<PossessionRow>() : undefined;
       const used = held?.reservationId === live.reservationId ? await attachedFrom(deps.kv.attach, k.digest, live.reservationId) : true;
       if (used === undefined) return;
