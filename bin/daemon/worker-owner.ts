@@ -16,7 +16,7 @@ import { workerChannel, workerCalls } from "./worker-channel.js";
 import { controls, recover, type Recovery, type RecoveryHost } from "./worker-recovery.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS, DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS, DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, LOGOUT_REVIEW_PROTOCOL, MANAGER_START_ADMISSION_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE, type CancelResult, type DaemonGenerationMeta, type DaemonGenerationState, type DaemonStatus } from "./protocol.js";
-import { REQUEST_DISCONNECT_PROTOCOL, SERVICE_DISCONNECT_REVIEW_PROTOCOL } from "./worker-protocol.js";
+import { ACCOUNT_DISCONNECT_PROTOCOL, REQUEST_DISCONNECT_PROTOCOL, SERVICE_DISCONNECT_REVIEW_PROTOCOL } from "./worker-protocol.js";
 import type { DaemonRequestWorker, ServeOptions } from "./server.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
 import { notifySystemd, notifySystemdStartup, workerStartupSilenceMs } from "./systemd-notify.js";
@@ -344,7 +344,8 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
   return (request: Parameters<DaemonRequestWorker["handle"]>[0], connection: Parameters<DaemonRequestWorker["handle"]>[1]) => {
     const peer = active();
     const switchingWriter = fenced();
-    if (peer && peer.version < SERVICE_DISCONNECT_REVIEW_PROTOCOL && (request.op === "service-disconnect-review" || request.op === "service-disconnect")) {
+    if (peer && ((peer.version < SERVICE_DISCONNECT_REVIEW_PROTOCOL && (request.op === "service-disconnect-review" || request.op === "service-disconnect"))
+      || (peer.version < ACCOUNT_DISCONNECT_PROTOCOL && request.op === "service-disconnect" && request.provider !== undefined))) {
       void connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "UNKNOWN_OP", outcome: "refused", message: DISCONNECT_REVIEW_OLD_SERVICE } });
       return;
     }

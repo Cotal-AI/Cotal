@@ -10,8 +10,8 @@ export type ReviewedLogout = {
   spaces: { space: string; agents: string[] | null }[];
 };
 export type AccessTarget = { path: string; kind: "file" | "folder"; from: string; to: string };
-export type ReviewedDisconnect = { agents: readonly string[] | null };
-export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; reviewed?: ReviewedLogout | ReviewedDisconnect; targets?: readonly AccessTarget[]; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; handover?: { target: string; until: number } };
+export type ReviewedDisconnect = { agents: readonly string[] | null; custody?: string };
+export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; provider?: string; stopAgents?: boolean; reviewed?: ReviewedLogout | ReviewedDisconnect; targets?: readonly AccessTarget[]; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; handover?: { target: string; until: number } };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
 /** One sentence family for a Mac copy that runs from a temporary place: setup's refusal and the update
  *  path both name the same place and the same fix, the one Move to Applications command. */
@@ -66,7 +66,7 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string }; exitsInARow?: number }
+export interface ComputerSpace { space: string; provider?: string | null; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string }; exitsInARow?: number }
 const SPAWN_SCOPE_REFUSAL = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 const OWN_SPACE_STATE = ["connected", "approval-pending", "removed on this computer"];
 export { CONNECTION_COPY };
@@ -298,14 +298,20 @@ export function disconnectSpacesForProvider(
   provider: string | undefined,
   account: ComputerAccount | undefined,
   connections: ReadonlyMap<string, string>,
-  providers: ReadonlyMap<string, string>,
+  providers: ReadonlyMap<string, string | null>,
 ): string[] {
   if (!provider) return [];
   const names = new Set<string>();
-  if (sameProvider(account?.idpUrl, provider)) for (const row of account?.spaces ?? []) {
-    if (row.desired || (row.observed !== "removed on this computer" && row.observed !== "disconnected")) names.add(row.space);
+  const rows = sameProvider(account?.idpUrl, provider) ? account?.spaces ?? [] : [];
+  const identified = new Map(providers);
+  for (const row of rows) {
+    // Older services may copy an undesired row into every account's answer.
+    if (row.provider !== undefined) identified.set(row.space, row.provider);
+    const rowProvider = identified.get(row.space);
+    if ((rowProvider === undefined ? row.desired : sameProvider(rowProvider ?? undefined, provider))
+      && (row.desired || (row.observed !== "removed on this computer" && row.observed !== "disconnected"))) names.add(row.space);
   }
-  for (const [space, state] of connections) if (sameProvider(providers.get(space), provider) && state !== "disconnected" && state !== "removed on this computer") names.add(space);
+  for (const [space, state] of connections) if (sameProvider(identified.get(space) ?? undefined, provider) && state !== "disconnected" && state !== "removed on this computer") names.add(space);
   return [...names];
 }
 

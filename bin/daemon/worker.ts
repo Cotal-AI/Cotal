@@ -17,7 +17,7 @@ import { HostedWorkflowsActive } from "./manager-children.js";
 import { daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
 import { updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { writeDirectory } from "./write-observation.js";
-import { serviceDisconnectReview, ServiceDisconnectReviewRequired, serviceRequest } from "./service-request.js";
+import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
 import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
 import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
@@ -52,6 +52,7 @@ function inferGenerationMeta(waiting: string, meta?: DaemonGenerationMeta): Daem
 type ManagerResult = DaemonStatus | HostedManager | ServiceConnectionResult | { argv: string[] };
 export function managerResultError(op: string, error: unknown, log: (message: string) => void) {
   if (error instanceof ServiceDisconnectReviewRequired) return { code: "REVIEW_REQUIRED" as const, outcome: "refused" as const, message: error.message, review: error.review };
+  if (error instanceof ServiceDisconnectAccountChanged) return { code: "DISCONNECT_ACCOUNT_CHANGED" as const, outcome: "refused" as const, message: error.message };
   if (isDiskFull(error)) return diskFullRefusal(op);
   const clean = (value: string) => value.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 1000);
   const cause = clean(String(error instanceof Error ? error.message : error));
@@ -304,7 +305,7 @@ function serviceRequests({ machineHome, services, diskFull, counters, notifyStat
       return;
     }
     if (req.op === "service-disconnect-review") {
-      replyTask(serviceDisconnectReview(req.space, managers).then(result => write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result })));
+      replyTask(serviceDisconnectReview(req.space, managers, reconciler).then(result => write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result })));
       return;
     }
     if (req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-status") {

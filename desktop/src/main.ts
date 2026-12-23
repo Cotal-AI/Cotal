@@ -864,7 +864,12 @@ function settingsAccount(provider: string | undefined): ComputerAccount | undefi
   return (serviceStatus?.account as { accounts?: ComputerAccount[] } | undefined)?.accounts?.find(item => sameProvider(item.idpUrl, provider))
     ?? (sameProvider(computerAccount?.idpUrl, provider) ? computerAccount : undefined);
 }
-function disconnectSpaces(provider: string | undefined): string[] { return disconnectSpacesForProvider(provider, computerAccount, connections, providers); }
+function disconnectSpaces(provider: string | undefined): string[] {
+  const account = serviceStatus?.account as ComputerAccount | undefined;
+  const identified = new Map<string, string | null>(providers);
+  for (const row of account?.spaces ?? []) if (row.provider !== undefined) identified.set(row.space, row.provider);
+  return disconnectSpacesForProvider(provider, settingsAccount(provider), connections, identified);
+}
 function signedInAccountProvider(): string | undefined {
   const provider = accountProvider();
   if (!provider || [...signedOutProviders].some(item => sameProvider(item, provider))) return undefined;
@@ -926,7 +931,8 @@ async function confirmDisconnect(previous?: DisconnectAction, fresh?: { space: s
   if (busy || loginActive) return;
   const provider = previous?.provider ?? accountProvider();
   if (!provider) return;
-  const spaces = previous?.spaces ?? disconnectSpaces(provider);
+  const eligible = disconnectSpaces(provider);
+  const spaces = previous ? previous.spaces.filter(space => eligible.includes(space)) : eligible;
   if (!spaces.length) return;
   clearAccountOutcomeState();
   const target: DisconnectAction = { kind: "disconnect", provider, spaces };
@@ -1065,14 +1071,16 @@ async function runAccountAction(): Promise<void> {
     } else if (target.kind === "disconnect" && target.reviews) {
       for (const review of target.reviews) {
         const { space } = review;
+        if (!disconnectSpaces(target.provider).includes(space)) continue;
         try {
-          const result = await request({ op: "service-disconnect", space, reviewed: reviewedDisconnect(review) });
+          const result = await request({ op: "service-disconnect", space, provider: target.provider, reviewed: reviewedDisconnect(review, true) });
           if (result.state !== "disconnected" || launchReady(result.manager)) throw new Error(typeof result.message === "string" ? result.message : `Disconnect not confirmed (${typeof result.state === "string" ? result.state : "unknown status"}).`);
           acknowledged.add(space);
           outcomes.push(`${spaceLabel(space)}: service reports disconnected; checking current status.`);
         } catch (error) {
           if (error instanceof DaemonRefusal && error.code === "REVIEW_REQUIRED") { rereview = error; changedSpace = space; break; }
           outcomes.push(`${spaceLabel(space)}: ${error instanceof Error ? error.message : String(error)}`);
+            if (error instanceof DaemonRefusal && error.code === "DISCONNECT_ACCOUNT_CHANGED") break;
         }
         text("account-outcome", outcomes.join("\n"));
       }
@@ -1087,7 +1095,7 @@ async function runAccountAction(): Promise<void> {
     }
     if (target.kind === "disconnect" && ready) {
       for (const space of target.spaces) {
-        const row = sameProvider(computerAccount?.idpUrl, target.provider) ? computerAccount?.spaces.find(item => item.space === space) : undefined;
+        const row = settingsAccount(target.provider)?.spaces.find(item => item.space === space);
         try {
           const service = await request({ op: "service-status", space });
           if (!["disconnected", "not-requested"].includes(String(service.state)) || launchReady(service.manager) || (service.manager as { registrationCleanup?: unknown } | undefined)?.registrationCleanup || observedReadySpaces.includes(space) || row?.desired || (row && !["removed on this computer", "disconnected", "not-requested"].includes(row.observed))) {

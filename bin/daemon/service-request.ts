@@ -3,7 +3,7 @@ import { findMesh, isDiskFull, isMeshRegistryError, meshFile, readMeshRegistry, 
 import { join } from "node:path";
 import { runningTimer } from "@cotal-ai/core";
 import type { createAccountComputer } from "./account.js";
-import type { createAccountReconciler } from "./account-reconcile.js";
+import { accountProviderKey, type createAccountReconciler } from "./account-reconcile.js";
 import { diskFullRefusal } from "./disk-state.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
@@ -22,12 +22,13 @@ type Dependencies = {
   observeDiskFull: ObserveWrite;
 };
 
-export async function serviceDisconnectReview(space: string, managers: Dependencies["managers"]): Promise<ServiceDisconnectReview> {
+export async function serviceDisconnectReview(space: string, managers: Dependencies["managers"], reconciler: Dependencies["reconciler"]): Promise<ServiceDisconnectReview> {
+  const { custody } = reconciler.disconnectCustody(space);
   let timer: ReturnType<typeof runningTimer> | undefined;
   const unavailable = new Promise<null>(resolve => { timer = runningTimer(1500, () => resolve(null)); });
   try {
     const agents = await Promise.race([reviewAgentRows([space], managers).then(rows => rows[0]?.agents ?? null, () => null), unavailable]);
-    return { kind: "service-disconnect-review", space, agents };
+    return { kind: "service-disconnect-review", space, agents, ...(custody === undefined ? {} : { custody }) };
   } finally { timer?.clear(); }
 }
 
@@ -35,6 +36,10 @@ export class ServiceDisconnectReviewRequired extends Error {
   constructor(readonly review: ServiceDisconnectReview, hadReview: boolean) {
     super(hadReview ? "The running agents changed. Check the list again." : "Review which agents will stop before you remove this space. Nothing was stopped or removed.");
   }
+}
+
+export class ServiceDisconnectAccountChanged extends Error {
+  constructor() { super("This space is no longer confirmed for the selected account. Nothing was stopped or removed. Check your spaces again."); }
 }
 
 function disconnectReviewMatches({ agents }: ServiceDisconnectReview, reviewed?: ReviewedServiceDisconnect): boolean {
@@ -60,26 +65,40 @@ export async function serviceRequest(request: Request, { home, services, manager
     }
     // Disconnect retires local authority even when sign-in or the account host is gone.
     // The local removal revision fences account reconciliation until a fresh enable.
-    if (request.op === "service-disconnect") {
-      const review = await serviceDisconnectReview(space, managers);
-      if (!disconnectReviewMatches(review, request.reviewed)) throw new ServiceDisconnectReviewRequired(review, request.reviewed !== undefined);
+    const removing = request.op === "service-disconnect" ? request : undefined;
+    const review = removing && await serviceDisconnectReview(space, managers, reconciler);
+    if (removing && removing.provider === undefined && review && !disconnectReviewMatches(review, removing.reviewed)) {
+      throw new ServiceDisconnectReviewRequired(review, removing.reviewed !== undefined);
     }
-    const disconnect = op === "service-disconnect" ? services.disconnect(space) : undefined;
+    // Keep the existing early cancellation for unscoped removal. A scoped removal must first
+    // reach the head of the account queue and read custody again, after the agent review's awaits.
+    const disconnect = removing && removing.provider === undefined ? services.disconnect(space) : undefined;
     void disconnect?.catch(() => {});
     return reconciler.serial(() => withIdpSessionDir(home, async () => {
       if (op === "service-connect") {
         reconciler.localAddition(space);
         return services.connect(space);
       }
+      let removal = disconnect;
+      if (removing?.provider !== undefined && review) {
+        const wantedProvider = accountProviderKey(removing.provider);
+        const current = reconciler.disconnectCustody(space);
+        if (!wantedProvider || current.provider !== wantedProvider || removing.reviewed?.custody !== current.custody || review.custody !== current.custody) {
+          throw new ServiceDisconnectAccountChanged();
+        }
+        if (!disconnectReviewMatches(review, removing.reviewed)) throw new ServiceDisconnectReviewRequired(review, removing.reviewed !== undefined);
+        removal = services.disconnect(space);
+        void removal.catch(() => {});
+      }
       let disconnected: ServiceConnectionResult;
       reconciler.localRemoval(space);
       try { await managers.disconnect(space); }
-      finally { disconnected = await disconnect!; }
+      finally { disconnected = await removal!; }
       return disconnected;
     }));
   };
   const result = await run().catch((error: unknown): ServiceConnectionResult => {
-    if (error instanceof ServiceDisconnectReviewRequired) throw error;
+    if (error instanceof ServiceDisconnectReviewRequired || error instanceof ServiceDisconnectAccountChanged) throw error;
     if (op === "service-status") throw error;
     if (isDiskFull(error)) {
       observeDiskFull(error, writeDirectory(error, join(home, "daemon", spaceSegment(space))));
