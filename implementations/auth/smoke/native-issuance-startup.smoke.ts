@@ -13,7 +13,7 @@ import { openAuthAuthorityPlane, startAuthService, type AuthAuthorityPlaneHandle
 import { openAuthorityClient } from "../src/authority-client.js";
 import { planeClaimRefusal } from "../src/plane-claim.js";
 import { openLifecycleRegistry, registryStores } from "../src/lifecycle-registry.js";
-import { CorruptNativeIssuanceEvidence, pruneNativeIssuance } from "../src/native-issuance.js";
+import { CorruptNativeIssuanceEvidence, NativeIssuanceWalk, pruneNativeIssuance } from "../src/native-issuance.js";
 import { startHostedAuthFixture, type HostedAuthAccount } from "./_hosted-auth-fixture.js";
 
 const counted = countedAssert(nodeAssert);
@@ -108,7 +108,13 @@ async function checkPeriodicTraffic({ space, accountPublicKey, auth, store, stat
     assert.equal(historyReads, 0, "periodic cleanup must not reread retained service history");
     await until(async () => (await kv.get(beforeHistory))?.operation === "PURGE", "ordinary receipt before retained history was never revisited");
     assert.equal(reads.slice(start).filter(seq => historySeqs.has(seq)).length + exactHistoryReads, 0, "expiration of old live evidence must not trigger history reads");
-    assert.equal((await kv.get(liveAfterHistory))?.operation, "PUT");
+    const live = await kv.get(liveAfterHistory);
+    assert.equal(live?.operation, "PUT");
+    const settled = reads.length;
+    await until(async () => reads.length >= settled + 5, "periodic cleanup stopped walking");
+    const liveReads = reads.slice(settled).filter((seq) => seq === live!.revision).length;
+    console.log(`the next ${reads.length - settled} cleanup reads targeted a checked live receipt ${liveReads} times`);
+    assert.equal(liveReads, 0, "a checked live receipt must not be read again before it expires");
     for (const { key, seq } of serviceRows) assert.equal((await kv.get(key))?.revision, seq, "service receipt must remain unchanged");
     await kv.put(serviceRows[0]!.key, encode({ v: 1 }));
     await until(async () => fence !== undefined, "corrupt new revision of checked evidence did not fence the plane");
@@ -242,6 +248,21 @@ try {
   assert.equal((await kv.get(raceKey))?.operation, "PUT", "sequence-pinned purge must preserve a concurrent replacement");
   await kv.purge(raceKey);
   console.log("bounded markers, cancellation and sequence-pinned purge race passed");
+  // A remembered live receipt can be gone with nothing stored after it: its key was replaced, the
+  // replacement was purged, and the marker expired.
+  const walk = new NativeIssuanceWalk(), goneKey = `natkey.${createUser().getPublicKey()}`;
+  const nowSec = Math.floor(Date.now() / 1000), afterExpiry = nowSec + 7200;
+  const goneSeq = await kv.create(goneKey, encode(record(nowSec + 3600)));
+  assert.equal((await pruneNativeIssuance(registry, nowSec, { walk })).live, 1);
+  await kv.put(goneKey, encode(record(nowSec + 3600)));
+  await authKv.purge(goneKey, { ttl: "1s" });
+  await until(async () => await kv.get(goneKey) === null, "the purge marker did not expire");
+  await walk.begin(registry, afterExpiry);
+  assert.equal(walk.seq, goneSeq, "the walk after a receipt's expiry must read it again");
+  assert.deepEqual(await pruneNativeIssuance(registry, afterExpiry, { walk }), { live: 0, pruned: 0, retainedService: 0 });
+  await walk.begin(registry, afterExpiry);
+  assert.equal(walk.seq, goneSeq + 1, "a receipt that is gone must not be scheduled in every later walk");
+  console.log("a remembered receipt that is gone, with nothing stored after it, is read once more and then forgotten");
   // Corruption after the boot budget must still fence the running service, never skip a row.
   const bad = `natkey.${createUser().getPublicKey()}`;
   await kv.create(bad, encode({ v: 1 }));

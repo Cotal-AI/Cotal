@@ -74,6 +74,7 @@ let answer: "expired" | "denied" | "ok" = "expired";
 const invoked: Array<{ uid: string; opId: unknown }> = [];
 const mappings = new Map<string, string>();
 let beforeAnswer: (() => void) | undefined;
+let prepareRefusal: string | undefined;
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   nc = await connect({ servers });
@@ -128,6 +129,7 @@ try {
     mintSessionServing: async () => { throw new Error("not used"); },
     validateRetainedAgent: async () => { throw new Error("not used"); }, scanGoalIndex: async () => [], authorizeAdmin: async () => false,
     prepareAgentRetirement: async ({ target }) => {
+      if (prepareRefusal !== undefined) throw new Error(prepareRefusal);
       mappings.set(principalKey(target.owner, target.actor).key, target.lifecycleUid);
       prepared.push({ id: principalKey(target.owner, target.actor).key, name: target.actor, lifecycleUid: target.lifecycleUid });
     },
@@ -221,6 +223,24 @@ try {
       } finally { internal.retirement.retiring.delete("worker"); }
     });
   }
+  await cell("a retried teardown that fails before the rail is logged, and the next refusal quotes it", async () => {
+    answer = "denied"; internal.config.servers = servers;
+    const target = { id: `${owner}.worker`, name: "worker", lifecycleUid: mintLifecycleUid() };
+    const held = hold(target); internal.retirement.retiring.set("worker", held);
+    try {
+      await start(); await drain();
+      assert.equal(held.lastError, denied, "the first attempt reached the rail and was refused there");
+      prepareRefusal = 'the host has no agent "worker"';
+      lines.length = 0;
+      await Promise.all([start(), start()]); await drain();
+      const logged = lines.filter((line) => line.includes(prepareRefusal!));
+      assert.deepEqual(logged, [`deprovision worker (${target.id}): ${prepareRefusal}`], "one line for the attempt both spawns share");
+      const reply = await start(); await drain();
+      assert.equal(reply.ok, false);
+      assert.ok(reply.error!.includes(`(last attempt: ${prepareRefusal})`), reply.error);
+      assert.equal(internal.retirement.retiring.get("worker"), held, "the name stays held");
+    } finally { prepareRefusal = undefined; internal.retirement.retiring.delete("worker"); }
+  });
   for (const change of ["new", "replaced", "cleared"] as const) {
     await cell(`a hold ${change} during the rail await cannot supply predecessor despawn claims`, async () => {
       answer = "expired"; internal.config.servers = servers;
