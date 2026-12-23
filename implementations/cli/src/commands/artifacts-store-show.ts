@@ -119,7 +119,7 @@ function showBlocks(space: string, bound: string | undefined, settings: Artifact
       : `belongs to a direct store${named(holders.marker.configId) ? ` (${named(holders.marker.configId)})` : ""} at configId ${holders.marker.configId.slice(0, 12)}`;
     rows.push(["Index", owner]);
     rows.push(["Live rows", `${holders.capped ? "at least " : ""}${holders.live}`]);
-    if (!holders.consistent && holders.marker === null) lines.push("The delivery daemon puts the generation marker back at the next upload or sweep, or when it starts. If the marker stays missing, the index holds rows of two stores, and `cotal clean store` with the mesh stopped clears it.");
+    if (!holders.consistent && holders.marker === null) lines.push("The delivery daemon puts the generation marker back at the next upload or sweep, or when it starts. Check the daemon's repair log and look again after the marker is restored. If it is still missing, verify which store owns the index before changing it.");
     else if (!holders.consistent) lines.push("The artifact index holds rows of two stores. Store changes are refused until nothing is live and `cotal clean store` has run with the mesh stopped.");
   }
   return [{ kind: "fields", rows }, ...(lines.length ? [{ kind: "lines" as const, lines }] : [])];

@@ -60,7 +60,7 @@ export class StoreChangeRefused extends Error {}
 /** The one line about refused values an index holds, or undefined when it holds none. */
 function refusedLine(space: string, n: number): string | undefined {
   if (n === 0) return undefined;
-  return `${n} value${n === 1 ? "" : "s"} in space ${space}'s artifact index ${n === 1 ? "is" : "are"} not used, because this service did not write ${n === 1 ? "it" : "them"} or wrote ${n === 1 ? "it" : "them"} before index rows were tagged. What ${n === 1 ? "it holds" : "they hold"} is not known, so stored bytes are kept and no count of live rows includes ${n === 1 ? "it" : "them"}. A file sent before opens again once its sender attaches it again`;
+  return `${n} value${n === 1 ? "" : "s"} in space ${space}'s artifact index ${n === 1 ? "is" : "are"} not used, because this service did not write ${n === 1 ? "it" : "them"} or wrote ${n === 1 ? "it" : "them"} before index rows were tagged. What ${n === 1 ? "it holds" : "they hold"} is not known, so no sweep starts to remove stored bytes they may name while they are there, and no count of live rows includes ${n === 1 ? "it" : "them"}. A file sent before opens again once its sender attaches it again`;
 }
 
 /** Put back the generation marker of an index that lost it, from the rows this service wrote

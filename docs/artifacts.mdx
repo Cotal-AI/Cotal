@@ -112,7 +112,8 @@ stream. The daemon uses no row without a valid tag: a row written by anything el
 key or published again gives no access.
 
 What a value the daemon does not use held is not known. While one stands in an attachment's or a
-reservation's place, the sweep does not start removing the bytes it may have named.
+reservation's place, the sweep does not start removing the bytes it may have named. A later put or
+attachment in the same place replaces it.
 [`cotal artifacts store`](cli-services.mdx#artifacts-store) counts only the daemon's own rows as live,
 so a count of 0 does not show that no older file is stored. If something overwrites or deletes an
 attachment's row, that file becomes unavailable in that channel until its sender attaches it again. On
@@ -120,12 +121,13 @@ the default store, the record of the stored bytes themselves is not part of the 
 tag.
 
 On a direct store, one of the rows is the generation marker, which says that the index belongs to that
-store. If something overwrites or deletes it, the daemon opens, lists, attaches and pins no file of that
-space until it has put the marker back: at the next upload or sweep, or from its other rows before it
-serves after a restart. The sweep is scheduled every five minutes. Until then those calls answer
-`unavailable`, a commit can answer that it does not know the upload, and the daemon reports the index as
-inconsistent. Retry after the repair. An index in which the marker was the only row reads as an empty
-one of the default store after a restart.
+store. If something overwrites or deletes it, a daemon that had read it opens, lists, attaches and pins
+no file of that space until it has put the marker back: at the next upload or sweep, or from its other
+rows before it serves after a restart. The sweep is scheduled every five minutes. Until then those calls
+answer `unavailable`, and a commit can answer that it does not know the upload. Retry after the repair.
+While other rows of the direct store are left, `cotal artifacts store` says that the marker is missing.
+An index in which the marker was the only row reads there as an empty one of the default store, and
+after a restart nothing tells the two apart.
 
 A position is only as fresh as the stream it is in. If the broker's own data is put back to an earlier
 point, the index is as it was then, removed attachments included.
@@ -144,8 +146,8 @@ An index that was deleted and made again is empty, and no row of the earlier one
 the daemon after that: a row it writes before it notices can be one that does not count later.
 
 Nobody can approve the old values, because nothing shows who wrote them. The sender puts the same file
-again and confirms the message it was sent in, or sends it in a new message. The stored bytes of files
-nobody sends again are kept. On the default store, `cotal clean store` with the mesh stopped removes
+again and confirms the message it was sent in, or sends it in a new message. While the old values are in
+the index, no sweep starts to remove the stored bytes they may name. On the default store, `cotal clean store` with the mesh stopped removes
 them with the rest of the space's broker data; on a direct store, the store's own tool removes a
 generation.
 
@@ -238,8 +240,10 @@ it is unbound, or serve it again to ask; a question nobody answers is never take
 When the new binding takes effect with nothing live, the daemon removes the old store's rows from the
 artifact index before it serves the new store. It records what it removed first, so a restart in the
 middle finishes the job, and logs it. It never removes bytes: the old store's objects stay until you
-remove them, and `cotal artifacts store` lists them as an old generation to remove. For a direct
-store, the store's own tool removes them; for `jetstream`, `cotal clean store` with the mesh stopped.
+remove them, and `cotal artifacts store` lists them as an old generation to remove. When the old store's
+files were under several generations, it lists the marker's one and the daemon's log names the others.
+For a direct store, the store's own tool removes them; for `jetstream`, `cotal clean store` with the
+mesh stopped.
 
 An index that holds rows of two stores at once, which only a hand edit made before this release can
 leave, is served as before and logged at every start. `cotal artifacts store` refuses to change its

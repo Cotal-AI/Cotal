@@ -166,8 +166,10 @@ try {
   try { await (await new Kvm(nc).open(artifactPossessBucket(space))).delete("=g.current"); } finally { await nc.close(); }
   const lostShow = await run(["artifacts", "store"]);
   const lostUnbind = await run(["artifacts", "store", "unbind", "--yes", "--json"]);
-  check("with the generation marker gone, show and unbind say that the marker is missing and that the daemon puts it back, and unbind changes nothing",
+  check("with the generation marker gone, show and unbind say that the marker is missing and that the daemon puts it back, neither advises removing stored data, and unbind changes nothing",
     lostShow.code === 0 && /no generation marker/.test(lostShow.out) && /puts the generation marker back at the next upload or sweep/.test(lostShow.out.replace(/\s+/g, " ")) && !/belongs to jetstream/.test(lostShow.out)
+      && /verify which store owns the index/.test(lostShow.out.replace(/\s+/g, " ")) && /verify which store owns the index/.test(json(lostUnbind)?.error?.remedy ?? "")
+      && !/clean\s+store/.test(lostShow.out) && !/clean\s+store/.test(lostUnbind.out + lostUnbind.err)
       && lostUnbind.code === 2 && json(lostUnbind)?.error?.code === "CONFLICT" && /no generation marker/.test(json(lostUnbind)?.error?.message ?? "") && (await entry(ARTIFACT_STORE_BINDING_KIND)) === REFERENCE_DIRECT_STORE,
     { show: lostShow.out.slice(-900), unbind: json(lostUnbind)?.error ?? lostUnbind.err.slice(-300) });
 

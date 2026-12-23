@@ -29,7 +29,9 @@
  *    `configId` change refuses;
  *  - two spaces on one store never see or touch each other's keys;
  *  - an attachment row the service did not write gives no link and keeps the object; one of its own made for
- *    an earlier object of the digest gives no link to the object kept now.
+ *    an earlier object of the digest gives no link to the object kept now;
+ *  - a copy whose kept pointer is gone stays while a value the service did not write stands in a
+ *    reservation's place, and goes once that value does.
  */
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -40,7 +42,7 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
   ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ENDPOINT,
-  artifactAttachBucket, artifactsClusterArtifacts, EpEnvelopeError, isReachable, principalKey, setupSpaceStreams, type EpServeContext, type SecretStore,
+  artifactAttachBucket, artifactReserveBucket, artifactsClusterArtifacts, EpEnvelopeError, isReachable, principalKey, setupSpaceStreams, type EpServeContext, type SecretStore,
 } from "@cotal-ai/core";
 import { readDirectMaterialSnapshot, snapshotMaterialReader } from "@cotal-ai/workspace";
 import { referenceDirectStore, referenceServer, stopReferenceServers, type ReferenceDirect } from "@cotal-ai/reference-direct-store";
@@ -60,7 +62,7 @@ import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 40;
+const EXPECTED_CELLS = 41;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -856,6 +858,22 @@ try {
     await dsweep();
     check("an attachment row made for an earlier object of the same digest gives no link to the one kept now, and does not hold it",
       earlier !== "ok" && (await pointer(d)) === undefined, { earlier, pointer: (await pointer(d))?.state });
+  }
+
+  // ---- a copy whose kept pointer is gone, with a value the service did not write in a reservation's place ----
+  {
+    const bytes = randomBytes(22_500), d = sha(bytes), key = principalDigestKey(d, alice);
+    const copies = async () => (await keys(`objects/${seg}/`)).filter((k) => k.includes(d.slice(7))).length;
+    await putAll(alice, bytes);
+    const own = (await kv.reserve.get(key))!.json<object>();
+    await (await new Kvm(nc).open(artifactReserveBucket(space))).put(key, JSON.stringify(own));
+    await kv.possess.delete(directPointerKey(d), unfenced);
+    await dsweep();
+    const kept = await copies();
+    await kv.reserve.delete(key, unfenced);
+    await dsweep();
+    check("a copy whose kept pointer is gone stays while a value the service did not write stands in a reservation's place, and goes once that value does",
+      kept === 1 && await copies() === 0, { kept, after: await copies() });
   }
 
 } catch (e) {
