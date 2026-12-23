@@ -1,4 +1,6 @@
 /** The Manager retires an ask's relay when that ask's checkpoint-plane answer is accepted. */
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { TurnRelay, type PendingTurn, type TurnRelayDeps } from "../src/turn-relay.js";
 
 let pass = 0;
@@ -107,7 +109,17 @@ const head = (relay: TurnRelay): string | undefined => relay.turnPendingFor(seat
     { results, settled, remaining: [...rows.keys()] });
 }
 
-const expected = 4;
+const observed = await promisify(execFile)(process.execPath, [...process.execArgv, new URL("./answered-ask-turn.observation.ts", import.meta.url).pathname], {
+  timeout: 60_000,
+  maxBuffer: 1024 * 1024,
+});
+const gap = Number(/^gap ms: (\d+)$/m.exec(observed.stdout)?.[1]);
+check("the runtime resolver's accepted answer reaches the real Manager completion path and releases the next turn before the deadline",
+  Number.isFinite(gap) && gap < 10_000 && observed.stdout.includes("manager settle point: entered=false matched=not-entered")
+    && observed.stdout.includes("observation finished"),
+  observed.stdout);
+
+const expected = 5;
 console.log(`\n${fail === 0 && pass === expected ? "ANSWERED ASK TURN SMOKE OK" : "ANSWERED ASK TURN SMOKE FAILED"} (${pass} passed, ${fail} failed)`);
 if (pass + fail !== expected) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${expected} cells`);

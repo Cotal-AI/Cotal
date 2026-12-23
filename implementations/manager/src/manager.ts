@@ -1995,9 +1995,14 @@ export class Manager {
     target: { kind: "managed"; agent: ManagedAgent; name: string } | { kind: "personal"; participant: PersonalTurnParticipant; name: string },
   ): Promise<TurnAcceptance> { return this.turnRelay.serveTurnGoal(ctx, target); }
 
-  /** The seat's pull: every pending turn addressed to the CALLER's incarnation, oldest first.
-   *  The uid is part of the address — a successor seat never receives a predecessor's turn. */
+  /** The current in-memory pending snapshot, used by answer authorization and focused relay probes. */
   protected turnPendingFor(c: { owner: string; actor: string; uid: string }): { turns: { goalId: string; payload: string; acceptedAt: number; deadlineAt?: number; once?: true }[]; notices: true; stop?: true } { return this.turnRelay.turnPendingFor(c); }
+
+  /** Read accepted ask answers from their durable pause before serving the seat's next head. */
+  protected async serveTurnPending(c: { owner: string; actor: string; uid: string }): Promise<{ turns: { goalId: string; payload: string; acceptedAt: number; deadlineAt?: number; once?: true }[]; notices: true; stop?: true }> {
+    await this.turnRelay.reconcileAnsweredAsks(c);
+    return this.turnRelay.turnPendingFor(c);
+  }
 
   /** Tell a seat that its `turn-pending` answer changed (SPEC 14.3 turn notice), over the serve
    *  connection that holds this instance's reply rows. The notice carries no turn and the seat

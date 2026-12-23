@@ -252,6 +252,9 @@ export class TurnRelay {
    *  settle and commits the deadline terminal. Unref'd; idle when no turn is pending. */
   private turnSweepTimer?: ReturnType<typeof setInterval>;
   private turnSettling?: Promise<void>;
+  /** One successful completion attempt per relay key. An answer reconciliation and the served
+   *  run-answer return can observe the same accepted answer together; both join this flight. */
+  private readonly turnCompletions = new Map<string, Promise<{ goalId: string; state: string }>>();
   /** Once tasks whose ending is owed, by {@link goalKey}: the task can no longer run (its seat's
    *  exit is proved, or it was never served), so it is cancelled if it has no terminal and its index
    *  entry is dropped. A settle that fails stays here and the turn sweep retries it. */
@@ -470,6 +473,27 @@ export class TurnRelay {
     const turns = head.map((p) => ({ goalId: p.goalId, payload: p.payload, acceptedAt: p.acceptedAt, ...(p.deadlineAt !== undefined ? { deadlineAt: p.deadlineAt } : {}), ...(p.once ? { once: true as const } : {}) }));
     return { turns, notices: true };
   }
+  /** Retire accepted ask attempts from the durable checkpoint settle before serving this seat's
+   *  head. The settle is shared by every answer route, including the runtime resolver. A resumed
+   *  checkpoint with no accepted answer and every non-ask relay remain pending. */
+  async reconcileAnsweredAsks(c: { owner: string; actor: string; uid: string }): Promise<void> {
+    const gw = this.goalWriter;
+    if (!gw) return;
+    const candidates = [...this.pendingTurns.values()].filter((pending) =>
+      pending.seat.owner === c.owner && pending.seat.actor === c.actor && pending.seat.uid === c.uid);
+    for (const pending of candidates) {
+      let token: string | undefined;
+      try {
+        const payload = JSON.parse(pending.payload) as { ask?: { token?: unknown } };
+        if (typeof payload.ask?.token === "string") token = payload.ask.token;
+      } catch { /* An opaque turn is not an ask relay. */ }
+      if (token === undefined) continue;
+      const settle = await readCheckpointSettle(gw.ctx.jsm, this.deps.space, { endpoint: pending.ref.endpoint, token });
+      if (settle?.settle !== "resumed" || settle.answerId === undefined) continue;
+      const key = goalKey(pending.ref);
+      if (this.pendingTurns.get(key) === pending) await this.completeTurnOnce(key, pending, "done");
+    }
+  }
   /** A seat names a turn by goal id alone when it yields, so one incarnation holding two callers'
    *  turns under one id could not say which of the two it answered. */
   private assertSeatTurnFree(name: string, t: { owner: string; actor: string; lifecycleUid: string }, goalId: string): void {
@@ -506,7 +530,7 @@ export class TurnRelay {
     if (key === undefined) throw new EpEnvelopeError("not-found", `no pending turn "${goalId}" on this manager`);
     const p = this.pendingTurns.get(key);
     if (!p) return this.settledTurnAnswer(key, goalId);
-    return await this.completeTurn(key, p, status, to, yieldNote);
+    return await this.completeTurnOnce(key, p, status, to, yieldNote);
   }
   /** Retire the ask relay whose pause was just answered. The pause answer is the ask's result; this
    *  terminal only releases the seat's serialized relay queue. Checkpoints keep waiting for their
@@ -522,8 +546,16 @@ export class TurnRelay {
     if (matches.length > 1)
       throw new EpEnvelopeError("internal", `more than one pending ask relay matches ${args.runId} ${args.stepKey}; none was settled`);
     const [key, pending] = matches[0]!;
-    await this.completeTurn(key, pending, "done");
+    await this.completeTurnOnce(key, pending, "done");
     return true;
+  }
+  private completeTurnOnce(key: string, pending: PendingTurn, status: string, to?: string, note?: string): Promise<{ goalId: string; state: string }> {
+    const current = this.turnCompletions.get(key);
+    if (current !== undefined) return current;
+    const flight = this.completeTurn(key, pending, status, to, note);
+    this.turnCompletions.set(key, flight);
+    void flight.finally(() => { if (this.turnCompletions.get(key) === flight) this.turnCompletions.delete(key); }).catch(() => {});
+    return flight;
   }
   /** Commit the successful terminal shared by an explicit seat yield and an accepted ask answer. */
   private async completeTurn(key: string, p: PendingTurn, status: string, to?: string, yieldNote?: string): Promise<{ goalId: string; state: string }> {
