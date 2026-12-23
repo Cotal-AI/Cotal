@@ -9,24 +9,24 @@ import type { ConnectionState } from "../src/endpoint-connection-state.js";
 import type { EndpointConsumers } from "../src/endpoint-consumers.js";
 import { pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
 import { setHistoryLimit } from "../src/streams.js";
-import { openChannelRegistry, writeChannelDefaults } from "../src/channels.js";
 import { startEnabledPluginSpace } from "./fixtures/enabled-plugin-space.js";
 
 type Position = { seq: number; epoch: number | undefined };
 type Internals = {
   conn: ConnectionState;
-  consumers: EndpointConsumers & { pluginHistoryFrontiers: Map<string, Position> };
+  consumers: EndpointConsumers;
 };
 type Received = { seq: number; historical: boolean };
-type Fixture = Awaited<ReturnType<typeof startEnabledPluginSpace>>;
+type ConsumerView = { pluginHistoryFrontiers: Map<string, Position> };
 
 const HISTORY_LIMIT = { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 1000 } as const;
 const textOf = (message: CotalMessage): string => message.parts
   .filter((part): part is { kind: "text"; text: string } => part.kind === "text")
   .map(({ text }) => text).join(" ");
 const internal = (endpoint: CotalEndpoint): Internals => endpoint as unknown as Internals;
+const consumerView = (endpoint: CotalEndpoint): ConsumerView => internal(endpoint).consumers as unknown as ConsumerView;
 const position = (endpoint: CotalEndpoint, channel: string): number | undefined =>
-  internal(endpoint).consumers.pluginHistoryFrontiers.get(channel)?.seq;
+  consumerView(endpoint).pluginHistoryFrontiers.get(channel)?.seq;
 const until = async (condition: () => boolean, attempts = 240): Promise<boolean> => {
   for (let i = 0; i < attempts; i++) {
     if (condition()) return true;
@@ -141,14 +141,14 @@ function capture(endpoint: CotalEndpoint, channel: string, rows: ReadonlyMap<str
 }
 
 function traceStores(endpoint: CotalEndpoint, received: Received[]) {
-  const frontiers = internal(endpoint).consumers.pluginHistoryFrontiers;
+  const frontiers = consumerView(endpoint).pluginHistoryFrontiers;
   const set = frontiers.set.bind(frontiers);
   const stores: Array<{ seq: number; received: number }> = [];
-  frontiers.set = (channel, value) => {
+  frontiers.set = (channel: string, value: Position) => {
     stores.push({ seq: value.seq, received: received.length });
     return set(channel, value);
   };
-  return { stores, restore: () => { delete (frontiers as Map<string, Position> & { set?: Map<string, Position>["set"] }).set; } };
+  return { stores, restore: () => { Reflect.deleteProperty(frontiers, "set"); } };
 }
 
 async function interruptedJoin(): Promise<void> {
@@ -357,16 +357,35 @@ async function filteredControl(): Promise<void> {
       registerPresence: false, watchPresence: false, card: { kind: "agent", name: "filtered-writer" },
       onConnection: (connection) => { wire = connection; } });
     await writer.start();
-    const seq = (await jetstream(wire).publish(pluginChannelSubject(fixture.space, sender.owner, sender.actor, fixture.channel),
-      JSON.stringify({ id: randomUUID(), ts: Date.now(), space: fixture.space, channel: fixture.channel,
-        from: { id: recipient.principal, name: "other" }, parts: [{ kind: "text", text: "filtered" }] }))).seq;
-    const reader = fixture.endpoint({ creds: recipient.creds, lifecycleUid: recipient.lifecycleUid, channels: [fixture.channel],
-      registerPresence: false, watchPresence: false, card: { kind: "agent", name: "filtered-reader" } });
+    const js = jetstream(wire);
+    const subject = pluginChannelSubject(fixture.space, sender.owner, sender.actor, fixture.channel);
+    const publishFiltered = (text: string) => js.publish(subject, JSON.stringify({ id: randomUUID(), ts: Date.now(),
+      space: fixture.space, channel: fixture.channel, from: { id: recipient.principal, name: "other" },
+      parts: [{ kind: "text", text }] }));
+    const seqs = [(await publishFiltered("filtered one")).seq, (await publishFiltered("filtered two")).seq];
+    let shortened = false;
+    let reader!: CotalEndpoint;
+    reader = fixture.endpoint({ creds: recipient.creds, lifecycleUid: recipient.lifecycleUid, channels: [fixture.channel],
+      registerPresence: false, watchPresence: false, card: { kind: "agent", name: "filtered-reader" }, beforeBind: async () => {
+        const api = internal(reader).conn.js!.consumers;
+        const get = api.get.bind(api);
+        api.get = async (...args) => {
+          const consumer = await get(...args);
+          const fetch = consumer.fetch.bind(consumer);
+          consumer.fetch = (options?: FetchOptions) => {
+            if (args[0] !== pluginChannelStream(fixture.space) || shortened || (options?.max_messages ?? 0) < 2) return fetch(options);
+            shortened = true;
+            return fetch({ ...options, max_messages: 1 });
+          };
+          return consumer;
+        };
+      } });
     let received = 0;
     reader.on("message", (_message, delivery) => { received++; delivery.ack(); });
     await reader.start();
-    check("rows filtered after collection still complete the history window", received === 0 && seq === 1 &&
-      position(reader, fixture.channel) === 1, { received, seq, position: position(reader, fixture.channel) });
+    check("a filtered short page recounts and completes the history window", shortened && received === 0 &&
+      seqs.join(",") === "1,2" && position(reader, fixture.channel) === 2,
+    { shortened, received, seqs, position: position(reader, fixture.channel) });
   } finally { await fixture.close(); }
 }
 
