@@ -1,5 +1,6 @@
 /**
- * HELD OUT of the gate: no package script and no ci-suites.d fragment names this file.
+ * Runs in the `linux-daemon` job of `.github/workflows/desktop.yml`, twice on one disposable machine: first with no state folder, then
+ * with a test-owned one. No package script and no ci-suites.d fragment names this file, because only that machine can be both hosts.
  *
  * On a Linux install that came from the desktop package with its system updater, `cotal update --self` and `cotal update --check`
  * go to that system updater and report the run it left. The update starts the unit the machine's automatic-install setting picks
@@ -20,8 +21,10 @@
  *    that empty folder for this account in a disposable container (an empty ephemeral mount); the CLI never runs as root. If
  *    anything is already there, those cells read NOT REACHED and nothing is touched. The suite removes only the exact files it wrote,
  *    by name, and the `runs/` folder it created. The administrator's approval is not modelled: the stand-in's start never prompts.
- * A cell its host cannot reach reads NOT REACHED with the reason, and the suite exits 1 then. Every printed line is a fixed label or
- * a count: nothing the CLI printed, no path.
+ * A cell its host cannot reach reads NOT REACHED with the reason, and the suite exits 1 then, unless the host was declared:
+ * COTAL_SMOKE_TEST_OWNED_STATE=0 declares the first host and =1 the second. On a declared host exactly the cells that host cannot reach
+ * may read NOT REACHED, and all of them must; any other set fails. Every printed line is a fixed label or a count: nothing the CLI
+ * printed, no path.
  *
  * Cells, on any host:
  *  K0  control: an npm layout never starts the unit;
@@ -115,10 +118,11 @@ const START_ADMIN = "--system start cotal-package-update@admin-install.service";
 const READ_INSTALL_DEFINITION = "--system --no-pager show --property=ExecStart --value cotal-package-update@install.service";
 const READ_INSTALL_STATE = "--system --no-pager show --property=ActiveState --property=InvocationID cotal-package-update@install.service";
 const RECORDS = ["update-attempt.json", "update-recovery.json", "update-recovery-observed.json"];
-let passed = 0, failed = 0, unreached = 0;
+let passed = 0, failed = 0;
+const unreached: string[] = [];
 const allRuns: Run[] = [];
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
-const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
+const notReached = (name: string, why: string): void => { unreached.push(name); console.log(`  NOT REACHED ${name}: ${why}`); };
 
 const root = mkdtempSync(join(tmpdir(), "update-linux-package-"));
 
@@ -268,6 +272,16 @@ const names = {
   r8: "no run calls a package manager",
   r9: "no run says the start half's placeholder",
 };
+/** The cells that need no state folder, and the ones that run on either host. Every other cell needs the test-owned folder. */
+const WITHOUT_STATE = [names.u0, names.c0];
+const ON_ANY_HOST = [names.k0, names.k1, names.p5, names.c5, names.c6, names.s1, names.a1, names.a2, names.r8, names.r9];
+/** The cells the declared host cannot reach, or undefined when no host was declared. */
+function outOfReach(): readonly string[] | undefined {
+  const declared = process.env.COTAL_SMOKE_TEST_OWNED_STATE;
+  if (declared === "1") return WITHOUT_STATE;
+  if (declared === "0") return Object.values(names).filter(name => !WITHOUT_STATE.includes(name) && !ON_ANY_HOST.includes(name));
+  return undefined;
+}
 
 /** An install run file as the worker writes it, ended after a verified install. */
 const installRun = (id: string): string => JSON.stringify({
@@ -595,8 +609,14 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-if (passed + failed + unreached !== EXPECTED_CELLS) { failed++; console.log(`  ✗ FAIL: the suite ran ${passed + failed + unreached} of its ${EXPECTED_CELLS} cells`); }
-if (unreached > 0) console.log(`NOT REACHED: ${unreached} cell(s) were not put to the code, so this run proves nothing for them`);
-console.log(`update-linux-package.smoke: ${passed} passed, ${failed} failed, ${unreached} not reached`);
+const ran = passed + failed + unreached.length;
+if (ran !== EXPECTED_CELLS) { failed++; console.log(`  ✗ FAIL: the suite ran ${ran} of its ${EXPECTED_CELLS} cells`); }
+if (unreached.length > 0) console.log(`NOT REACHED: ${unreached.length} cell(s) were not put to the code, so this run proves nothing for them`);
+const expected = outOfReach();
+if (expected) {
+  for (const name of unreached.filter(name => !expected.includes(name))) { failed++; console.log(`  ✗ FAIL: the declared host reaches this cell, but it was not reached: ${name}`); }
+  for (const name of expected.filter(name => !unreached.includes(name))) { failed++; console.log(`  ✗ FAIL: the declared host cannot reach this cell, but it ran: ${name}`); }
+}
+console.log(`update-linux-package.smoke: ${passed} passed, ${failed} failed, ${unreached.length} not reached`);
 emitSentinel({ passed, failed });
-process.exit(failed > 0 || unreached > 0 ? 1 : 0);
+process.exit(failed > 0 || (unreached.length > 0 && !expected) ? 1 : 0);
