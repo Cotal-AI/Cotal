@@ -1,14 +1,14 @@
 /**
  * The Claude connector uses the Agent SDK to read saved sessions. The SDK brings a whole Claude Code
- * program for each platform, which the connector never starts, so Cotal has npm leave it out of the
- * extensions folder. These cells run real npm against a small registry on this computer: the
- * connector gets the SDK without the program, and another package that needs the same SDK still gets
- * the program, whichever of the two is installed last.
+ * program for each platform, which the connector never starts, so Cotal has npm put an empty package
+ * in its place. These cells run real npm against a small registry on this computer: the connector
+ * gets the SDK without the program, npm does not ask the registry for the program, and another
+ * package that needs the same SDK still gets it, whichever of the two is installed last.
  * Broker-free, no public registry. Run: pnpm smoke:unused-programs
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -34,10 +34,12 @@ function check(name: string, ok: boolean, detail?: unknown): void {
   else { failed++; console.log(`  ✗ FAIL: ${name}`, detail ?? ""); }
 }
 
-const root = mkdtempSync(join(tmpdir(), "cotal-unused-programs-"));
+const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-unused-programs-")));
 const packages = new Map<string, { manifest: Manifest; bytes: Buffer }>();
+const asked: string[] = [];
 const registry = createServer((request, response) => {
   const path = decodeURIComponent(request.url!.slice(1));
+  asked.push(path);
   const found = packages.get(path.replace(/\.tgz$/, ""));
   if (!found) { response.writeHead(404).end("{}"); return; }
   if (path.endsWith(".tgz")) { response.end(found.bytes); return; }
@@ -67,10 +69,10 @@ try {
   if (!sdkFolder || !sdkSpec) throw new Error(`${CONNECTOR} does not depend on ${SDK} under a name of its own`);
   const sdk = readManifest(join(connectorSource, "node_modules", sdkFolder, "package.json"));
   const programs = Object.keys(sdk.optionalDependencies ?? {});
-  const leftOut = Object.keys(withoutUnusedPrograms()[CONNECTOR] as object);
+  const leftOut = Object.keys(withoutUnusedPrograms({}, "empty.tgz")[CONNECTOR] as object);
   check("every program the SDK brings is left out", programs.length > 0 && JSON.stringify([...programs].sort()) === JSON.stringify([...leftOut].sort()), { programs, leftOut });
 
-  const chosen = withoutUnusedPrograms({ [CONNECTOR]: "1.2.3", other: "4.5.6" });
+  const chosen = withoutUnusedPrograms({ [CONNECTOR]: "1.2.3", other: "4.5.6" }, "empty.tgz");
   check("a version already chosen for the connector and other overrides stay",
     (chosen[CONNECTOR] as Record<string, string>)["."] === "1.2.3" && chosen.other === "4.5.6", chosen);
 
@@ -88,28 +90,34 @@ try {
   mkdirSync(prefix);
   const install = (dir: string) => npm(prefix, "install", "--save", "--install-links", "--include=optional", "--package-lock=true", "--legacy-peer-deps", dir);
   const sdkOfConnector = () => existsSync(modules(sdkFolder, "package.json")) || existsSync(modules(CONNECTOR, "node_modules", sdkFolder, "package.json"));
-  const lockedPrograms = () => Object.keys((JSON.parse(readFileSync(join(prefix, "package-lock.json"), "utf8")) as { packages: object }).packages).filter((key) => key.endsWith(program));
+  // Where the lock and the disk both have the real program, not the empty package in its place.
+  const installedPrograms = () => Object.entries((JSON.parse(readFileSync(join(prefix, "package-lock.json"), "utf8")) as { packages: Record<string, { resolved?: string }> }).packages)
+    .filter(([key, entry]) => key.endsWith(program) && !entry.resolved?.startsWith("file:") && readManifest(join(prefix, key, "package.json")).name === program).map(([key]) => key);
+  const askedForPrograms = () => asked.filter((path) => programs.some((name) => path.startsWith(name)));
 
   leaveOutUnusedPrograms(prefix);
   check("a folder with no package.json is left alone", !existsSync(manifestPath));
   writeFileSync(manifestPath, JSON.stringify({ name: "cotal-extensions", private: true }));
   await install(connectorDir);
-  check("without the overrides npm installs the program", sdkOfConnector() && lockedPrograms().length === 1, lockedPrograms());
+  check("without the overrides npm installs the program", sdkOfConnector() && installedPrograms().length === 1, installedPrograms());
 
   leaveOutUnusedPrograms(prefix);
   rmSync(modules(CONNECTOR), { recursive: true });
+  asked.length = 0;
   await install(connectorDir);
-  check("the next install of the connector keeps the SDK and removes the program", sdkOfConnector() && lockedPrograms().length === 0 && !existsSync(modules(program)), lockedPrograms());
+  check("the next install of the connector keeps the SDK and removes the program", sdkOfConnector() && installedPrograms().length === 0 && !existsSync(modules(program)), installedPrograms());
+  await install(source({ name: "local-extension", version: "1.0.0" }));
+  check("neither that install nor the next one asks the registry for a program", askedForPrograms().length === 0, askedForPrograms());
 
   await install(otherDir);
-  check("another package that needs the SDK gets the program", existsSync(modules(SDK, "package.json")) && lockedPrograms().length === 1 && sdkOfConnector(), lockedPrograms());
+  check("another package that needs the SDK gets the program", existsSync(modules(SDK, "package.json")) && installedPrograms().length === 1 && sdkOfConnector(), installedPrograms());
 
   const before = readFileSync(manifestPath, "utf8");
   leaveOutUnusedPrograms(prefix);
   check("a second write changes nothing", readFileSync(manifestPath, "utf8") === before);
   rmSync(modules(CONNECTOR), { recursive: true });
   await install(connectorDir);
-  check("installing the connector again leaves the other package's program in place", existsSync(modules(program, "package.json")) && lockedPrograms().length === 1 && sdkOfConnector(), lockedPrograms());
+  check("installing the connector again leaves the other package's program in place", installedPrograms().length === 1 && sdkOfConnector(), installedPrograms());
 } finally {
   registry.close();
   rmSync(root, { recursive: true, force: true });

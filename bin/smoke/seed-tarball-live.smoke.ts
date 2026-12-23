@@ -605,6 +605,7 @@ async function checkPackageLockCellsAndUpgrade(
       const controlDir = join(defaultCase.dir, "main-control-prefix");
       mkdirSync(controlDir, { recursive: true });
       writeFileSync(join(controlDir, "package.json"), `${JSON.stringify({ name: "cotal-extensions", private: true, overrides: defaultPkgJson.overrides }, null, 2)}\n`);
+      cpSync(join(defaultExtDir, "unused-program.tgz"), join(controlDir, "unused-program.tgz"));
       const specs = Object.values(defaultPkgJson.dependencies).map(spec => spec.startsWith("file:") ? resolve(defaultExtDir, spec.slice(5)) : spec);
       await runNpm(["install", "--save", "--no-audit", "--no-fund", "--install-links", ...specs, "--prefix", controlDir, "--include=optional", "--legacy-peer-deps"], {
         cwd: defaultCase.dir, env: defaultCase.env, timeout: 240_000,
@@ -1028,12 +1029,14 @@ try {
   // `cotal update` keeps a seeded built-in only when its store and installed copies are byte-equal to
   // the shipped payload, which for a restored file is the shared copy. A tampered copy is reinstalled.
   const lock = JSON.parse(readFileSync(join(extensionPrefix, "package-lock.json"), "utf8")) as {
-    packages: Record<string, { version?: string; optional?: boolean; os?: string[]; cpu?: string[]; libc?: string[] }>;
+    packages: Record<string, { version?: string; resolved?: string; optional?: boolean; os?: string[]; cpu?: string[]; libc?: string[] }>;
   };
   const outside = Object.keys(lock.packages).filter(key => key.startsWith("../"));
   check("the first seed records no packages outside the selected prefix", outside.length === 0, outside.slice(0, 3));
   // The Claude and Jcode connectors use SDKs that bring a whole program for each platform. No connector starts one.
-  const programs = Object.keys(lock.packages).filter(key => /\/(?:@anthropic-ai\/claude-agent-sdk|@1jehuang\/jcode)-(?!sdk)[^/]+$/.test(key));
+  // An empty package from the prefix itself is in the place of each Claude one.
+  const programs = Object.entries(lock.packages).filter(([key, entry]) =>
+    /\/(?:@anthropic-ai\/claude-agent-sdk|@1jehuang\/jcode)-(?!sdk)[^/]+$/.test(key) && entry.resolved !== "file:unused-program.tgz").map(([key]) => key);
   check("the first seed installs no copy of the Claude Code or Jcode program", programs.length === 0, programs);
   const readerDir = join(base, "saved-sessions");
   mkdirSync(readerDir);

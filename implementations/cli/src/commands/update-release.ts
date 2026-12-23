@@ -8,7 +8,7 @@ import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recor
 import { displayRemedy } from "../lib/self-exec.js";
 import { releaseArchiveMetadata } from "../lib/release-archive.js";
 import { readUpdatePending } from "../lib/update-pending.js";
-import { withoutUnusedPrograms } from "../lib/unused-programs.js";
+import { leaveOutUnusedPrograms } from "../lib/unused-programs.js";
 import { readStamp } from "../seed/authority.js";
 import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
@@ -195,8 +195,9 @@ async function checkInstalledClosure(version: string, releasePackages: ReadonlyS
     // Reconciliation supplies first-party peers from the target CLI, not the registry's latest tag.
     // Constrain npm to that verified release graph without skipping third-party peers.
     writeFileSync(join(staging, "package.json"), JSON.stringify({
-      overrides: withoutUnusedPrograms(Object.fromEntries([...releasePackages, ...names].map(name => [name, version]))),
+      overrides: Object.fromEntries([...releasePackages, ...names].map(name => [name, version])),
     }));
+    leaveOutUnusedPrograms(staging);
     const specs = names.map(name => `${name}@${version}`);
     const args = ["install", "--prefix", staging, "--cache", join(staging, ".npm-cache"), "--json", "--logs-max=0", "--update-notifier=false", "--ignore-scripts", "--package-lock=false", "--no-audit", "--no-fund", "--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=2000", "--fetch-timeout=15000", "--prefer-online", ...specs];
     const install = updateCacheInstallKey();
