@@ -135,7 +135,14 @@ interface Served {
   handle: EpServeHandle;
   native: { binding(): NativeConnectionBinding };
   state: ServeState;
+  /** Whether a request of the space, its publisher stated, has reached it. */
+  proof: { reached: boolean };
 }
+
+/** How long a finished bind serves before a request of the space has reached it. The signer holder sends one when
+ *  the adoption is answered; without it nothing would tell a bind that no request can reach from one that nobody
+ *  calls. */
+const REACH_MS = 60_000;
 
 /** A leader-served read of one gate, parsed; refuses absence and a DEL marker. */
 async function readGateLeader(jsm: JetStreamManager, space: string, endpoint: string, instanceId: string): Promise<{ state: string } & GateTuple> {
@@ -296,6 +303,7 @@ export class DaemonEndpointBinder {
   private incarnation = 0;
   private closed = false;
   private binding: Promise<unknown> | undefined;
+  private readonly retiring = new Set<Promise<void>>();
   /** Requests refused since the last log line about them, and when the next line may come. */
   private refused = { count: 0, nextLogAt: 0 };
 
@@ -335,7 +343,7 @@ export class DaemonEndpointBinder {
     };
   }
 
-  /** Log requests that got no reply because their caller did not publish them: one line a minute at most. */
+  /** Log requests that got no reply because the broker did not name their caller as the publisher: one line a minute at most. */
   private onRefused(command: string, reason: string): void {
     this.refused.count++;
     if (performance.now() < this.refused.nextLogAt) return;
@@ -387,6 +395,7 @@ export class DaemonEndpointBinder {
     // The generation exists, and is live, before the candidate can take a request: a quiesce from here
     // on ends it.
     const generation = ++this.nextGeneration;
+    const proof = { reached: false };
     try {
       stillOurs("while the store candidates were proven");
       this.live.add(generation);
@@ -410,7 +419,7 @@ export class DaemonEndpointBinder {
       // check above.
       handle = serveEndpoint(nc, this.opts.space, grant, this.opts.endpoint.defs({ generation, fence: this.fence }), { public: true }, {
         replyGate: this.replyGate(generation),
-        requests: { nc: opened, dataAccount, onRefused: (command, reason) => this.onRefused(command, reason) },
+        requests: { nc: opened, dataAccount, onStated: () => { proof.reached = true; }, onRefused: (command, reason) => this.onRefused(command, reason) },
       });
       await handle.bound();
       await this.opts.hold?.("bound");
@@ -433,7 +442,7 @@ export class DaemonEndpointBinder {
     // anything is retired. A quiesce can only come after it, and it then ends this generation too.
     const retireStores = staged?.install({ generation, fence: this.fence });
     const previous = this.served;
-    const bound: Served = { generation, nc, requests, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state };
+    const bound: Served = { generation, nc, requests, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state, proof };
     this.served = bound;
     // It takes both connections to serve: without the one no request arrives, without the other no reply leaves.
     for (const [what, open] of [["serve", nc], ["request", requests]] as const)
@@ -441,44 +450,50 @@ export class DaemonEndpointBinder {
     this.unbound = "";
     this.lastRefusal = undefined;
     await this.opts.hold?.("retiring");
-    // The predecessor's handlers drain first, on the stores they began with; only then are those stores
-    // retired, so no request still running loses its store under it.
-    if (previous) await this.retire(previous);
+    // The handlers before it drain first, on the stores they began with; only then are those stores retired, so
+    // no request still running loses its store under it.
+    if (previous) void this.retire(previous);
+    await this.retired();
     await retireStores?.().catch(() => { /* a superseded store connection that will not drain is already replaced */ });
     // A quiesce or a lost connection during the retirement awaits ended this generation: what it bound is not serving now.
     if (this.served !== bound)
       throw new EpEnvelopeError("unavailable", `nothing is bound, it ended while the bind retired its predecessor: ${this.unbound}`);
+    setTimeout(() => { if (!proof.reached) this.end(bound, `no request of the space reached it within ${REACH_MS / 1000} seconds of its bind`); }, REACH_MS).unref();
     this.opts.log(`✓ ${endpoint}: bound at epoch ${grant.epoch} (instance ${args.instanceId})`);
     return state;
   }
 
   /** Stop a superseded connection. `stop()` drains its subscriptions and awaits its in-flight
-   *  handlers, which keep their generation until then; nothing it took is left half-done. */
-  private async retire(served: Served): Promise<void> {
-    try { await served.handle.stop(); } catch { /* its connections close below */ }
-    this.live.delete(served.generation);
-    for (const open of [served.requests, served.nc]) try { await drainAndClose(open); } catch { /* already gone */ }
+   *  handlers, which keep their generation until then unless it has ended; nothing it took is left half-done. */
+  private retire(served: Served): Promise<void> {
+    const done = (async () => {
+      try { await served.handle.stop(); } catch { /* its connections close below */ }
+      this.live.delete(served.generation);
+      for (const open of [served.requests, served.nc]) try { await drainAndClose(open); } catch { /* already gone */ }
+    })();
+    this.retiring.add(done);
+    return done.finally(() => this.retiring.delete(done));
   }
 
-  /** Stop serving `served` and say why, unless something else serves by now or nothing does. The next bind serves
-   *  again. */
-  private async end(served: Served, why: string): Promise<boolean> {
-    if (this.served !== served) return false;
+  /** Every retirement under way is over: no handler of an earlier bind runs on a store that is about to close. */
+  private async retired(): Promise<void> {
+    await Promise.all(this.retiring);
+  }
+
+  /** Stop serving `served` and say why, unless something else serves by now or nothing does. Its generation ends
+   *  first, so nothing it still runs writes after it is reported unbound. The next adoption binds again. */
+  private end(served: Served, why: string): void {
+    if (this.served !== served) return;
     this.served = undefined;
-    this.unbound = `${this.opts.endpoint.endpoint}: ${why}; the next registration or renewal binds it again`;
+    this.live.delete(served.generation);
+    this.unbound = `${this.opts.endpoint.endpoint}: ${why}; it is served again after the next registration or renewal that succeeds`;
     this.opts.log(`! ${this.unbound}`);
-    await this.retire(served);
-    return true;
-  }
-
-  /** Stop serving what this adoption bound: the signer holder found that no request of the space reaches it. */
-  async withdraw(adoptionOpId: string): Promise<boolean> {
-    return this.served?.state.adoptionOpId === adoptionOpId && this.end(this.served, "no request of the space reached it");
+    void this.retire(served);
   }
 
   /** `serveState`: what is bound now, or why nothing is. */
   serveState(): { bound: true; state: ServeState & Record<string, unknown> } | { bound: false; cause: string } {
-    return this.served ? { bound: true, state: { ...this.served.state, ...(this.opts.endpoint.serveExtras?.() ?? {}) } } : { bound: false, cause: this.unbound };
+    return this.served ? { bound: true, state: { ...this.served.state, reached: this.served.proof.reached, ...(this.opts.endpoint.serveExtras?.() ?? {}) } } : { bound: false, cause: this.unbound };
   }
 
   /** Whether the endpoint's background work runs under the generation that serves now: `false` when
@@ -497,7 +512,8 @@ export class DaemonEndpointBinder {
     const served = this.served;
     this.served = undefined;
     this.unbound = `${this.opts.endpoint.endpoint}: ${cause}`;
-    if (served) await this.retire(served);
+    if (served) void this.retire(served);
+    await this.retired();
   }
 
   /** Whether this binder still holds the lease (a quiesce clears it, a proven lease sets it again). */

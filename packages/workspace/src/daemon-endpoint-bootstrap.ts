@@ -14,10 +14,10 @@
  *  3. write every credential to the store the daemon reads;
  *  4. ask the daemon to adopt, with a fresh adoption op id; the daemon re-derives the grant, checks the
  *     candidate's rows, binds and answers what bound;
- *  5. ask the endpoint to describe itself, as any agent of the space can; when no answer comes, have the daemon
- *     stop serving what it just bound;
- *  6. write `ready` only when the daemon's answer names the credential just minted and the op id just sent,
- *     and the endpoint answered.
+ *  5. ask the endpoint to describe itself, as any agent of the space can; the daemon ends a bind that no request
+ *     reaches;
+ *  6. write `ready` only when the endpoint answered, and the daemon then still reports the bind of the op id just
+ *     sent, and that a request reached it.
  *
  * Any failure throws, so the caller (`ensureDelivery`) reports the endpoint loudly unbound. Nothing
  * here falls back to serving without the daemon's proof.
@@ -150,29 +150,24 @@ async function handOver(
   const adoptionOpId = mintLifecycleUid();
   const adopted = await deliveryAdmin(target, "adoptEndpointCreds", { endpoint: name, adoptionOpId }, log);
   if (!adopted.ok) throw new Error(`${name}: the delivery daemon did not bind the credential just minted: ${adopted.error}`);
+  await askAsAgent(target, name, (adopted.data as { epoch: number }).epoch);
   const reply = await deliveryAdmin(target, "serveState", { endpoint: name }, log);
   if (!reply.ok) throw new Error(`${name}: the delivery daemon did not report its serve state: ${reply.error}`);
-  const state = reply.data as { bound?: boolean; state?: { epoch?: unknown; credentialFingerprint?: unknown; adoptionOpId?: unknown; instanceId?: unknown } } | undefined;
+  const state = reply.data as { bound?: boolean; state?: { epoch?: unknown; credentialFingerprint?: unknown; adoptionOpId?: unknown; instanceId?: unknown; reached?: unknown } } | undefined;
   const s = state?.state;
   if (state?.bound !== true || s === undefined || typeof s.epoch !== "number" || typeof s.credentialFingerprint !== "string")
     throw new Error(`${name}: the delivery daemon reports it unbound after adoption (${JSON.stringify(state ?? null)}); ready was not written`);
   if (s.adoptionOpId !== adoptionOpId || s.instanceId !== instanceId)
     throw new Error(`${name}: the delivery daemon reports a bind from another adoption (op ${String(s.adoptionOpId)}), not the one just sent; ready was not written`);
-  await askAsAgent(target, name, s.epoch).catch(async (e: Error) => {
-    // Bound, and no request of the space reaches it: nothing may report it as served.
-    const after = await deliveryAdmin(target, "withdrawEndpoint", { endpoint: name, adoptionOpId }, log).then(
-      (r) => !r.ok ? `could not be told to stop serving it (${r.error})` : (r.data as { withdrawn?: boolean }).withdrawn ? "stopped serving it" : "had already replaced or ended that bind",
-      (x: Error) => `could not be told to stop serving it (${x.message})`);
-    throw new Error(`${e.message}; ready was not written, and the daemon ${after}`, { cause: e });
-  });
+  if (s.reached !== true) throw new Error(`${name}: the delivery daemon reports that no request of the space has reached this bind; ready was not written`);
   await writeDaemonEndpointReady(reg, name, minted, { epoch: s.epoch, credentialFingerprint: s.credentialFingerprint });
   log(`✓ ${name}: ${mode === "register" ? "registered" : "renewed"}, bound by the delivery daemon at epoch ${s.epoch}, ready`);
   return { epoch: s.epoch, instanceId };
 }
 
 /** Ask the endpoint to describe itself, on a one-minute credential of an ordinary agent, three times at most: the
- *  proof that a request from the space reaches the daemon with its publisher stated, at the epoch just bound. It
- *  says nothing about the other commands. */
+ *  proof that a request from the space reaches the daemon with its publisher stated, and that the answer gets
+ *  back. It says nothing about the other commands. A bind that it does not reach, the daemon ends itself. */
 async function askAsAgent(target: { auth: SpaceAuth; servers: string; space: string; tls?: boolean }, endpoint: string, epoch: number): Promise<void> {
   const id = newIdentity(), uid = mintLifecycleUid();
   const creds = await mintCreds(target.auth, id, "agent", { lifecycleUid: uid, allowSubscribe: [], allowPublish: [], expiresInSeconds: 60 });
@@ -181,7 +176,7 @@ async function askAsAgent(target: { auth: SpaceAuth; servers: string; space: str
     for (let tries = 1; ; tries++) {
       try { await describeEndpoint(nc, target.space, endpoint, { owner: DEV_OWNER, actor: id.id, uid }, { minEpoch: epoch, deadlineMs: 10_000 }); return; }
       catch (e) {
-        if (tries === 3) throw new Error(`${endpoint}: the delivery daemon bound it, but a request from the space got no answer (${(e as Error).message})`);
+        if (tries === 3) throw new Error(`${endpoint}: the delivery daemon bound it, but a request from the space got no answer (${(e as Error).message}); ready was not written, and the daemon ends the bind unless a request reaches it`);
       }
     }
   } finally {

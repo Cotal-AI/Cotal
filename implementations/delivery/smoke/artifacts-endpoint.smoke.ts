@@ -29,6 +29,8 @@
  *    (cell 6);
  *  - a takeover whose broker step fails stays frozen, names the cause and publishes no new spec; a later
  *    takeover with the step completes (cell 8);
+ *  - a bind whose request connection is lost ends at once, what it still ran writes nothing, and the next bind
+ *    and the close wait for it;
  *  - nativeConnections lists artifacts-serve, artifact-data and artifact-sweeper beside the rest.
  *
  * The caller's `artifacts list` row comes from the `artifacts` capability token (option A): the
@@ -62,7 +64,7 @@ import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 48;
+const EXPECTED_CELLS = 50;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -595,9 +597,10 @@ try {
       },
     }) },
   });
-  const gatedBound = await gated.adopt({ creds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!,
+  const adoptBy = async (binder: DaemonEndpointBinder) => binder.adopt({ creds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!,
     requestCreds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_REQUEST_CREDS_KIND)))!, instanceId: instanceId!,
     serveId: (await readDaemonEndpointServeId(store, space, ARTIFACTS_ENDPOINT))!, adoptionOpId: mintLifecycleUid(), jsm: readerJsm }).then(() => "bound", (e: Error) => e.message);
+  const gatedBound = await adoptBy(gated);
   const gatedControl = (await member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 })).reply;
   afterReturn = () => { void gated.quiesce("lost the lease after the handler returned"); };
   const gatedLate = (await member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 })).reply;
@@ -605,6 +608,42 @@ try {
     gatedBound === "bound" && gatedControl.ok && !gatedLate.ok && gatedLate.error?.code === "unavailable" && gatedLate.error?.outcome === "unknown"
       && /ended before the reply was sent/.test(gatedLate.error?.message ?? "") && !("data" in gatedLate), { gatedBound, gatedControl, gatedLate });
   await gated.close();
+
+  // ---- a request connection lost while a handler runs ----
+  // A binder of the cell's own again, whose `list` waits before it does anything.
+  let go: (() => void) | undefined;
+  const parted = new DaemonEndpointBinder({
+    space, servers, tls: false, log: () => {},
+    endpoint: { ...realEndpoint, defs: (scope) => realEndpoint.defs(scope).map((def) => def.command !== ARTIFACTS_LIST_COMMAND ? def : {
+      ...def, handler: async (ctx) => { await new Promise<void>((r) => { go = r; }); return def.handler(ctx); },
+    }) },
+  });
+  const loseRequests = () => (parted as unknown as { served: { requests: NatsConnection } }).served.requests.close();
+  /** Start a `list`, and lose the request connection once its handler runs. */
+  const cutWhileListing = async () => {
+    go = undefined;
+    const call = member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 }).then((r) => r.reply);
+    for (let t = 0; t < 5_000 && !go; t += 20) await wait(20);
+    await loseRequests();
+    await wait(50);
+    return call;
+  };
+  const soon = (p: Promise<unknown>) => Promise.race([p.then(() => true), wait(1_000).then(() => false)]);
+  const partedBound = await adoptBy(parted);
+  const during = cutWhileListing();
+  for (let t = 0; t < 5_000 && parted.serveState().bound; t += 20) await wait(20);
+  const cutState = parted.serveState(), rebind = adoptBy(parted), rebindEarly = await soon(rebind);
+  go?.();
+  const late = await during, rebound = await rebind;
+  check("a bind whose request connection is lost is unbound at once and says why; a call it still ran does nothing, and the next bind waits for it",
+    partedBound === "bound" && !cutState.bound && /its request connection is closed for good/.test(cutState.cause) && !rebindEarly && rebound === "bound"
+      && !late.ok && late.error?.code === "unavailable" && late.error.outcome === "not-executed", { partedBound, cutState, rebindEarly, rebound, late });
+  const last = cutWhileListing();
+  for (let t = 0; t < 5_000 && parted.serveState().bound; t += 20) await wait(20);
+  const closing = parted.close(), closedEarly = await soon(closing);
+  go?.();
+  await closing;
+  check("a close after such a loss waits for the call that still runs", !closedEarly && !(await last).ok, { closedEarly });
 } catch (e) {
   check("the cell ran to completion", false, (e as Error).stack ?? String(e));
 } finally {

@@ -586,9 +586,9 @@ export function serveEndpoint(
     replyGate?: (reply: EndpointReply) => EndpointReply;
     /** Take requests on `nc`, a connection of the space's request account, instead of the serve
      *  connection, and only those that the broker states the named caller published from the data
-     *  account `dataAccount` (SPEC 13.2). Any other request gets no reply: the caller its subject names
-     *  did not send it. `onRefused` hears of each. */
-    requests?: { nc: NatsConnection; dataAccount: string; onRefused: (command: string, reason: string) => void };
+     *  account `dataAccount` (SPEC 13.2). `onStated` hears of each. Any other request gets no reply: the
+     *  broker did not name the caller of its subject as the publisher. `onRefused` hears of those. */
+    requests?: { nc: NatsConnection; dataAccount: string; onStated?: () => void; onRefused: (command: string, reason: string) => void };
   } = {},
 ): EpServeHandle {
   assertServeGrantAuthorized(serve); // §13.9: the serve table consumes ONLY registry-authorized serve authority
@@ -775,6 +775,7 @@ export function serveEndpoint(
       }
       const why = requests && notTheCaller(msg, requests.dataAccount);
       if (why !== undefined) { requests!.onRefused(cmd, why); return; }
+      requests?.onStated?.();
       if (carriesStoredProvenance(msg)) return;
       const run = runRequest(nc, steps, () => def, msg, from).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
       pending.add(run);

@@ -13,7 +13,7 @@
  *  - an ended lifecycle is refused, a takeover ends the request credential before it, one that could not end it
  *    is refused and changes nothing, and a call while no daemon serves is answered at once;
  *  - the daemon reports the endpoint bound only while requests reach it: not after its request connection closed
- *    for good, and not after the registration found no answer. The next registration serves again;
+ *    for good, and no longer than a minute when no request reaches it. The next registration serves again;
  *  - a daemon of a release before this still gets the requests.
  *
  * `smoke:artifacts-signed-in` covers callers the sign-in service admits, on a broker that takes new accounts
@@ -331,7 +331,7 @@ try {
     await push(retired.account.pub, retired.account.jwt);
     const after = await settled(20_000);
     check("the endpoint is not bound once its request connection has closed for good, and it says why",
-      !after.bound && /its request connection is closed for good.*the next registration or renewal binds it again/.test(after.cause ?? ""), after);
+      !after.bound && /its request connection is closed for good.*it is served again after the next registration or renewal that succeeds/.test(after.cause ?? ""), after);
     await wait(1100);
     const renewed = await refusal(renewDaemonEndpoint(target(), DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!()));
     check("and the next renewal serves it again", renewed === "ok" && await servesAgain(), renewed);
@@ -356,9 +356,9 @@ try {
     };
     const unreached = await refusal(serve());
     store.onPut = undefined;
-    const after = await boundState();
-    check("a registration that no request reaches fails, and the daemon stops serving what it bound",
-      /a request from the space got no answer.*ready was not written, and the daemon stopped serving it/.test(unreached) && !after.bound && /no request of the space reached it/.test(after.cause ?? ""), { unreached, after });
+    const between = await boundState() as { bound: boolean; state?: { reached?: boolean } }, after = await settled(45_000);
+    check("a registration that no request reaches fails, and the daemon ends that bind by itself",
+      /a request from the space got no answer.*ready was not written/.test(unreached) && between.bound && between.state?.reached === false && !after.bound && /no request of the space reached it within 60 seconds/.test(after.cause ?? ""), { unreached, between, after });
     const next = await refusal(serve());
     check("and the next registration serves it again, with the imports back", next === "ok" && await servesAgain(), next);
   }

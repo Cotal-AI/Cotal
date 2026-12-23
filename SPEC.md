@@ -3553,8 +3553,8 @@ that a client connection of the caller's principal published it:
   account, and it has no `svc`. Its principal is the owner and actor in the request subject: the one
   `principal:` tag in `tags` of a credential the space's signer minted, or the dash-form (§2) in `user`
   of one the auth callout issued. If both are there, they agree.
-- A request that fails one of these checks MUST NOT run and gets no reply, because the caller its
-  subject names did not send it.
+- A request that fails one of these checks MUST NOT run and gets no reply, because the broker statement
+  did not establish the named caller as publisher.
 - The header does not carry the lifecycle UID or the generation. The caller's publish grant pins them,
   and the broker checks that grant before the import. The endpoint still checks that the lifecycle is
   the live one.
@@ -9322,7 +9322,8 @@ ephemeral and untargeted. The reference serves it from the delivery daemon, only
 | `pin` | `{digest, channel}` | `{}` | no |
 
 **Requests.** Every command runs only for a publisher the broker states (§13.2). The reference makes the
-space's request account when the space first serves this endpoint.
+space's request account when the space first serves this endpoint, and ends a bind that no request of the
+space has reached within 60 seconds.
 
 **Callers.** An agent holds the request rows for these commands only when minted with the capability
 token `artifacts`; no agent's baseline credential carries them, and no grant is made implicitly. A
@@ -9455,8 +9456,10 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
 
 **Operator reads (delivery-admin).** All are read-only, on the delivery-admin rail, for `{endpoint:
 "artifacts"}`:
-- `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. On a direct store, `state`
-  carries `proofFailed: boolean`, true while the bound store's last daily proof failed.
+- `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. `state` carries `reached:
+  boolean`, true once a request whose publisher the broker stated has arrived since this bind. On a
+  direct store it also carries `proofFailed: boolean`, true while the bound store's last daily proof
+  failed.
 - `artifactHolders` answers, from a scan made for the request by the server that holds the space's
   lease, `{marker: {configId, generation} | null, live, capped, consistent, serving}`, with `refused`
   set to the reason only while nothing serves because the last bind was refused. `live` counts live rows as above, at most a bound, with `capped`

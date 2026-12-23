@@ -165,12 +165,11 @@ export class EndpointDeliveryPlane {
     startupComplete?: () => boolean;
     /** Composition-root hook: the daemon-served endpoints' bind (A1). `adopt` binds a candidate
      *  serve credential for one endpoint and answers what bound; the daemon's own JetStream manager is
-     *  passed for the bind's leader reads. `withdraw` ends what one adoption bound. `state` answers `serveState`. `holders` answers
+     *  passed for the bind's leader reads. `state` answers `serveState`. `holders` answers
      *  `artifactHolders` and `usage` answers `artifactUsage`, both read-only, for an endpoint that
      *  keeps an artifact index. Absent means the daemon serves no endpoint, and every op refuses loudly. */
     servedEndpoints?: {
       adopt: (endpoint: string, adoptionOpId: string, jsm: JetStreamManager) => Promise<unknown>;
-      withdraw: (endpoint: string, adoptionOpId: string) => Promise<unknown>;
       state: (endpoint: string) => unknown;
       holders?: (endpoint: string) => Promise<unknown>;
       usage?: (endpoint: string) => Promise<unknown>;
@@ -759,8 +758,7 @@ export class EndpointDeliveryPlane {
   }
 
   /** A daemon-served endpoint (A1) on the delivery-admin rail. `adoptEndpointCreds` re-reads that
-   *  endpoint's serve credential and binds it only after the daemon's own checks; `withdrawEndpoint` stops serving
-   *  what that adoption bound, for the signer holder that found no request reaches it; `serveState` reports
+   *  endpoint's serve credential and binds it only after the daemon's own checks; `serveState` reports
    *  what is bound now, with the bound credential's fingerprint and the adoption op id, and is
    *  read-only. `artifactHolders` reports what the endpoint's artifact index holds and which store it
    *  belongs to, and `artifactUsage` how many bytes of files each owner keeps there and has begun to
@@ -779,10 +777,9 @@ export class EndpointDeliveryPlane {
         return { ok: true, data: await read(endpoint) };
       }
       if (this.plane3.startupComplete?.() === false)
-        return { ok: false, error: `${req.op}: this daemon has not finished starting; nothing adopted` };
+        return { ok: false, error: "adoptEndpointCreds: this daemon has not finished starting; nothing adopted" };
       const opId = typeof req.args?.adoptionOpId === "string" ? req.args.adoptionOpId : "";
-      if (!opId) return { ok: false, error: `${req.op}: adoptionOpId must be a non-blank string` };
-      if (req.op === "withdrawEndpoint") return { ok: true, data: await this.plane3.servedEndpoints.withdraw(endpoint, opId) };
+      if (!opId) return { ok: false, error: "adoptEndpointCreds: adoptionOpId must be a non-blank string" };
       // The daemon's own connection serves the bind's leader reads (gate and spec), under the delivery
       // credential's grants; it is handed over per adoption, never held by the served endpoint.
       return { ok: true, data: await this.plane3.servedEndpoints.adopt(endpoint, opId, await this.parts.consumers.manager()) };
@@ -849,7 +846,7 @@ export class EndpointDeliveryPlane {
         : { ok: true, data: { delivery, membership } };
     }
     if (req.op === "evictSessionConnections") return this.deliveryEvictSessionConnections(req);
-    if (req.op === "adoptEndpointCreds" || req.op === "withdrawEndpoint" || req.op === "serveState" || req.op === "artifactHolders" || req.op === "artifactUsage") return this.deliveryServedEndpoint(req);
+    if (req.op === "adoptEndpointCreds" || req.op === "serveState" || req.op === "artifactHolders" || req.op === "artifactUsage") return this.deliveryServedEndpoint(req);
     if (req.op === "evictPrincipal") return this.deliveryEvictPrincipal(req);
     if (req.op === "evictPrincipals") {
       // The same executor over a SET: one shared sweep instead of one request and one scan per
