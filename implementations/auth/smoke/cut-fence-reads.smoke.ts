@@ -7,7 +7,10 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import type { AccessRule } from "../src/access-evaluator.js";
 import type { LinkJournal, LinkPlan } from "../src/agent-link-rows.js";
 import { decodeRegistrationHead, type RegistrationHead } from "../src/channel-tag-store.js";
-import { endKey, enforceKey, intentKey, ownerKey, receiptKey } from "../src/channel-tag-policy-head.js";
+import {
+  commitMembershipEnd, endKey, enforceKey, intentKey, openIntent, ownerKey, receiptKey, resolveEndPrincipal, setStartedMark,
+  type Built, type Enforcement,
+} from "../src/channel-tag-policy-head.js";
 import { classifyPendingLink, issuanceFenceRead, membershipBeforeBranch } from "../src/cut-fence-reads.js";
 
 type MembershipProfile = Parameters<typeof membershipBeforeBranch>[1];
@@ -65,17 +68,17 @@ function ruleFor(n: number): AccessRule {
     author: { kind: "person", id: ALICE }, authorOwner: ALICE, reach: "owner", spaceOwnerTags: false, createdAt: 1_700_000_000_000 };
 }
 const aliceEntity = { kind: "person", id: ALICE } as const;
-const agentRef = (id: string) => ({ kind: "agent", id });
-const personRef = (id: string) => ({ kind: "person", id });
+const agentRef = (id: string) => ({ kind: "agent" as const, id });
+const personRef = (id: string) => ({ kind: "person" as const, id });
 
 function openCut(n: number, reach: unknown[], base = "5"): [string, unknown] {
   const rule = ruleFor(n);
   return [intentKey(rule.id), { v: 1, cutId: rule.id, attempt: `attempt-${n}`, expiresAt: 1_700_000_100_000, receiptKey: receiptKey(aliceEntity, `req-${n}`),
     baseRevision: base, change: { kind: "cut", rule }, principals: [], reach, at: 1_700_000_000_000 }];
 }
-function openEnd(n: number, person: string, reach: unknown[]): [string, unknown] {
-  return [intentKey(hex(n)), { v: 1, cutId: hex(n), attempt: `attempt-${n}`, expiresAt: 1_700_000_100_000, receiptKey: endKey(hex(n)), baseRevision: "5",
-    change: { kind: "end-membership", person }, principals: [], reach, at: 1_700_000_000_000 }];
+function openEnd(n: number, person: string, reach: unknown[], unresolved?: unknown[], baseRevision = "5"): [string, unknown] {
+  return [intentKey(hex(n)), { v: 1, cutId: hex(n), attempt: `attempt-${n}`, expiresAt: 1_700_000_100_000, receiptKey: endKey(hex(n)), baseRevision,
+    change: { kind: "end-membership", person }, principals: [], reach, ...(unresolved === undefined ? {} : { unresolved }), at: 1_700_000_000_000 }];
 }
 const tableOf = (...pairs: [string, unknown][]): Record<string, unknown> => Object.fromEntries(pairs);
 
@@ -126,6 +129,22 @@ function fencedRead(head: RegistrationHead, subject: FenceSubject): Extract<Fenc
   const read = issuanceFenceRead(head, subject);
   if (read.answer !== "fenced") throw new Error(`expected a fenced answer, got ${read.answer}`);
   return read;
+}
+function landed(built: Built): RegistrationHead {
+  if (built.status !== "next") throw new Error(`expected a next head, got ${built.status}`);
+  return decoded(built.head);
+}
+function unresolvedEnd(n: number, principal: ReturnType<typeof personRef> | ReturnType<typeof agentRef>, second?: ReturnType<typeof agentRef>): RegistrationHead {
+  const names = second === undefined ? [principal] : [principal, second], endId = hex(n);
+  const opened = landed(openIntent(headOf(activeMembers, cutOf()), openEnd(n, N, [], names)[1]));
+  return landed(commitMembershipEnd(opened, { attempt: `attempt-${n}`, endId, baseRevision: "5", enforcement: {}, end: {
+    v: 1, endId, person: N, baseRevision: "5", revision: "6", lifecycles: [], decisionOnly: [], waitsFor: [], swept: false,
+    unresolved: names, inputs: hex(n, 64), at: 1_700_000_000_003,
+  } }));
+}
+function resolutionRecord(endId: string, principal: ReturnType<typeof personRef> | ReturnType<typeof agentRef>): Enforcement {
+  return { v: 1, principal, targetRevision: "6", enforcedRevision: "5", holders: [endId], targets: [T],
+    superseded: [`sha256-${hex(90, 64)}`], replace: false, readNarrowed: true, ackAt: null, step: "revoke" };
 }
 function byReach(head: RegistrationHead, subject: FenceSubject): Extract<FenceRead, { answer: "unfenced-by-reach" }> {
   const read = issuanceFenceRead(head, subject);
@@ -387,6 +406,99 @@ function cell80run2(ck: Ck) {
   ck.eq("cell 80 run 2 control: Q's session is clear while P's record is open", fence(withRecord, session(Q)), "clear");
 }
 
+function unresolvedCommittedEndCell(ck: Ck) {
+  const endId = hex(90), key = endKey(endId), principal = agentRef(D), unresolved = unresolvedEnd(90, principal);
+  const shapes: [string, FenceSubject][] = [
+    ["person", { kind: "person", person: M }],
+    ["chat session", { kind: "chat-session", row: { owner: M } }],
+    ["recorded agent", { kind: "agent", record: { agentUid: D }, chain: chainRecord(D, []) }],
+    ["pending first link", { kind: "pending-first-link", journal: planOf({ agent: D, owner: M, lifecycle: 90, startChain: [] }) }],
+    ["pending later link", { kind: "pending-later-link", journal: planOf({ agent: D, owner: M, lifecycle: 91, linkSeq: 2 }), chain: chainRecord(D, []) }],
+  ];
+  const personHead = unresolvedEnd(91, personRef(M));
+  for (const [label, subject] of shapes.slice(0, 2)) {
+    const read = fencedRead(personHead, subject);
+    ck.eq(`${label} is fenced unresolved by the committed end`, read.why, "unresolved");
+    ck.eq(`${label} names the committed end`, read.ends, [endKey(hex(91))]);
+  }
+  for (const [label, subject] of shapes.slice(2)) {
+    const read = fencedRead(unresolved, subject);
+    ck.eq(`${label} is fenced unresolved by the committed end`, read.why, "unresolved");
+    ck.eq(`${label} names the committed end`, read.ends, [key]);
+  }
+  const controls: [string, FenceSubject][] = [
+    ["person", { kind: "person", person: Q }], ["chat session", { kind: "chat-session", row: { owner: Q } }],
+    ["recorded agent", { kind: "agent", record: { agentUid: U }, chain: chainRecord(U, []) }],
+    ["pending first link", { kind: "pending-first-link", journal: planOf({ agent: U, owner: M, lifecycle: 92, startChain: [] }) }],
+    ["pending later link", { kind: "pending-later-link", journal: planOf({ agent: U, owner: M, lifecycle: 93, linkSeq: 2 }), chain: chainRecord(U, []) }],
+  ];
+  for (const [label, subject] of controls.slice(0, 2)) ck.eq(`${label} of another principal is clear`, fence(personHead, subject), "clear");
+  for (const [label, subject] of controls.slice(2)) ck.eq(`${label} of another principal is clear`, fence(unresolved, subject), "clear");
+  const without = headOf(activeMembers, cutOf({ ends: { [key]: { v: 1, endId, person: N, baseRevision: "5", revision: "6", lifecycles: [],
+    decisionOnly: [], waitsFor: [], swept: false, at: 1_700_000_000_003 } } }));
+  for (const [label, subject] of shapes) ck.eq(`${label} is clear when the end has no unresolved field`, fence(without, subject), "clear");
+}
+
+function resolutionFenceCell(ck: Ck) {
+  const endId = hex(90), principal = agentRef(D), subject: FenceSubject = { kind: "agent", record: { agentUid: D }, chain: chainRecord(D, []) };
+  const unresolved = unresolvedEnd(90, principal);
+  ck.eq("the committed unresolved principal starts fenced", fence(unresolved, subject), "fenced:unresolved");
+  const unchanged = landed(resolveEndPrincipal(unresolved, { endId, principal, decisionOnly: false, enforcement: {} }));
+  ck.eq("an unchanged resolution makes the principal clear in its returned head", fence(unchanged, subject), "clear");
+  const narrowed = landed(resolveEndPrincipal(unresolved, { endId, principal, decisionOnly: false,
+    enforcement: { [lifecycle(90)]: resolutionRecord(endId, principal) } }));
+  const read = fencedRead(narrowed, subject);
+  ck.eq("a narrowed resolution stays fenced by its enforcement record in the one returned head", read.why, "reached");
+  ck.eq("the resolved end is no longer listed", read.ends, []);
+  ck.eq("the new enforcement record is listed", read.enforcements, [enforceKey(lifecycle(90))]);
+}
+
+function twoUnresolvedEndsCell(ck: Ck) {
+  const firstId = hex(90), secondId = hex(91), principal = agentRef(D), onlyFirst = agentRef(U);
+  const first = unresolvedEnd(90, principal, onlyFirst);
+  const opened = landed(openIntent(first, openEnd(91, Q, [], [principal], "6")[1]));
+  const both = landed(commitMembershipEnd(opened, { attempt: "attempt-91", endId: secondId, baseRevision: "6", enforcement: {}, end: {
+    v: 1, endId: secondId, person: Q, baseRevision: "6", revision: "7", lifecycles: [], decisionOnly: [], waitsFor: [], swept: false,
+    unresolved: [principal], inputs: hex(91, 64), at: 1_700_000_000_004,
+  } }));
+  const subject = (id: string): FenceSubject => ({ kind: "agent", record: { agentUid: id }, chain: chainRecord(id, []) });
+  const afterFirst = landed(resolveEndPrincipal(both, { endId: firstId, principal, decisionOnly: false, enforcement: {} }));
+  ck.eq("resolving one end leaves the principal fenced by the other", fencedRead(afterFirst, subject(D)).why, "unresolved");
+  ck.eq("only the other end remains listed", fencedRead(afterFirst, subject(D)).ends, [endKey(secondId)]);
+  const afterBoth = landed(resolveEndPrincipal(afterFirst, { endId: secondId, principal, decisionOnly: false, enforcement: {} }));
+  ck.eq("resolving the second end makes the principal clear", fence(afterBoth, subject(D)), "clear");
+  const narrowedFirst = fencedRead(landed(resolveEndPrincipal(both, { endId: firstId, principal, decisionOnly: false,
+    enforcement: { [lifecycle(90)]: resolutionRecord(firstId, principal) } })), subject(D));
+  ck.eq("a principal narrowed by one end and unresolved in the other keeps the reached reason", narrowedFirst.why, "reached");
+  ck.eq("its answer lists the enforcement record and the other end", [narrowedFirst.enforcements, narrowedFirst.ends], [[enforceKey(lifecycle(90))], [endKey(secondId)]]);
+  const onlyFirstResolved = landed(resolveEndPrincipal(both, { endId: firstId, principal: onlyFirst, decisionOnly: false, enforcement: {} }));
+  ck.eq("a principal named in only the first end is clear after that resolution", fence(onlyFirstResolved, subject(U)), "clear");
+}
+
+function unresolvedIntentCell(ck: Ck) {
+  const endId = hex(90), endIntent = openEnd(90, N, [agentRef(U)], [agentRef(D)]);
+  const end = landed(setStartedMark(unresolvedEnd(90, agentRef(D))));
+  const open = landed(openIntent(headOf(activeMembers, cutOf()), endIntent[1]));
+  const d: FenceSubject = { kind: "agent", record: { agentUid: D }, chain: chainRecord(D, []) };
+  const unresolved = fencedRead(open, d);
+  ck.eq("an unresolved principal of an open intent is fenced unresolved", unresolved.why, "unresolved");
+  ck.eq("the unresolved intent key is listed", unresolved.intents, [intentKey(endId)]);
+  ck.eq("another principal still gets unfenced-by-reach", fence(open, { kind: "agent", record: { agentUid: X }, chain: chainRecord(X, []) }), "unfenced-by-reach");
+  ck.eq("an agent whose starter is named unresolved but which is not named itself is not fenced by it",
+    fence(open, { kind: "agent", record: { agentUid: X }, chain: chainRecord(X, [agentEntry(D)]) }), "unfenced-by-reach");
+  const committed = unresolvedEnd(91, agentRef(D));
+  const namedOnly = landed(openIntent(committed, openEnd(92, P, [agentRef(U)], [agentRef(D)], "6")[1]));
+  const reached = fencedRead(landed(openIntent(namedOnly, openEnd(90, Q, [agentRef(D)], undefined, "6")[1])), d);
+  ck.eq("a reached and unresolved principal keeps the reached reason", reached.why, "reached");
+  ck.eq("the reached answer lists every matching intent and end", [[...reached.intents].sort(), reached.ends], [[intentKey(endId), intentKey(hex(92))], [endKey(hex(91))]]);
+  const failed = fencedRead(end, { kind: "agent", record: { agentUid: D }, chain: undefined });
+  ck.eq("a chain failure keeps its own reason", failed.why, "absent-chain");
+  ck.eq("a chain failure still lists the unresolved end", failed.ends, [endKey(endId)]);
+  const personEnd = unresolvedEnd(93, personRef(M));
+  ck.eq("a principal outside its grammar lists no unresolved end", fencedRead(personEnd, { kind: "person", person: M.toUpperCase() }).ends, []);
+  ck.eq("control: the same person in the grammar lists it", fencedRead(personEnd, { kind: "person", person: M }).ends, [endKey(hex(93))]);
+}
+
 function answersCell(ck: Ck) {
   const d = planOf({ agent: D, owner: M, lifecycle: 46, linkSeq: 1, startChain: chainOfD });
   const subject: FenceSubject = { kind: "pending-first-link", journal: d };
@@ -478,11 +590,15 @@ for (const [name, run] of [
   ["cell 46 runs 4 and 5: a link that prepared its release is not pending", cell46runs4and5],
   ["cell 46 run 6: an earlier link and a revoked record are not pending", cell46run6],
   ["cell 80 run 2: an open enforcement record fences the principal's session", cell80run2],
+  ["An unresolved principal of a committed end is fenced with no intent and no enforcement record", unresolvedCommittedEndCell],
+  ["The fence follows a resolution", resolutionFenceCell],
+  ["A principal unresolved in two ends", twoUnresolvedEndsCell],
+  ["An unresolved principal of an open intent", unresolvedIntentCell],
   ["the lookup's three answers, and the edges that fail closed", answersCell],
   ["each pending arm at bound, and each refusal beside them", arms],
   ["a later link's record must be one link behind and the journal owner's, beside the ones that are", laterLinkCell],
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();
-if (total !== 22) suite.check(`cell count: ran ${total}, expected 22`, false);
+if (total !== 26) suite.check(`cell count: ran ${total}, expected 26`, false);
 suite.finish();

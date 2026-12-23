@@ -24,7 +24,7 @@ type CutReceipt = {
 type CutIntent = {
   v: 1; cutId: string; attempt: string; expiresAt: number; receiptKey: string; baseRevision: string;
   change: { kind: "cut"; rule: AccessRule } | { kind: "end-membership"; person: string };
-  principals: Entity[]; reach: Entity[]; at: number;
+  principals: Entity[]; reach: Entity[]; unresolved?: Entity[]; at: number;
 };
 export type Enforcement = {
   v: 1; principal: Entity; targetRevision: string; enforcedRevision: string; holders: string[]; targets: string[];
@@ -32,7 +32,9 @@ export type Enforcement = {
 };
 type EndRecord = {
   v: 1; endId: string; person: string; baseRevision: string; revision: string; lifecycles: string[]; decisionOnly: Entity[];
-  waitsFor: string[]; swept: boolean; at: number;
+  waitsFor: string[]; swept: boolean; at: number; unresolved?: Entity[];
+  /** Digest of both revisions' comparison inputs, which the end's writer stored durably before commit and keeps until every unresolved principal is resolved. */
+  inputs?: string;
 };
 export type PolicyHeadState = {
   forbidWrite?: true; started?: true;
@@ -95,6 +97,14 @@ function list<T>(raw: unknown, parse: (value: unknown) => T): T[] {
   const out = raw.map(parse);
   if (new Set(out.map(item => JSON.stringify(item))).size !== out.length) return fail("entries must be distinct");
   return out;
+}
+
+function unresolved(raw: Record<string, unknown>, person: string): Entity[] | undefined {
+  if (!Object.hasOwn(raw, "unresolved")) return undefined;
+  const names = list(raw.unresolved, entity);
+  if (names.length === 0) return fail("unresolved is absent rather than empty");
+  if (names.some(name => name.kind === "person" && name.id === person)) return fail("a membership end never leaves its own person unresolved");
+  return names;
 }
 
 export const receiptKey = (caller: Entity, requestId: string): string => {
@@ -164,12 +174,15 @@ function namesChange(change: CutIntent["change"], cutId: string, key: string): b
 }
 
 function parseIntent(raw: unknown): CutIntent {
-  const o = exact(raw, ["v", "cutId", "attempt", "expiresAt", "receiptKey", "baseRevision", "change", "principals", "reach", "at"]);
+  const o = exact(raw, ["v", "cutId", "attempt", "expiresAt", "receiptKey", "baseRevision", "change", "principals", "reach", "at"], ["unresolved"]);
   if (o.v !== 1) return fail("an intent is v 1");
   const cutId = matches(o.cutId, ID32, "cutId"), key = matches(o.receiptKey, /^(?:cutreq|memberend)\..+$/, "receiptKey"), change = parseChange(o.change);
   if (!namesChange(change, cutId, key)) return fail("the intent's id and receipt key name another change");
+  if (change.kind === "cut" && Object.hasOwn(o, "unresolved")) return fail("only a membership end can leave a principal unresolved");
+  const pending = change.kind === "end-membership" ? unresolved(o, change.person) : undefined;
   return { v: 1, cutId, attempt: matches(o.attempt, REQUEST_ID, "attempt"), expiresAt: positive(o.expiresAt, "expiresAt"), receiptKey: key,
-    baseRevision: revision(o.baseRevision), change, principals: list(o.principals, entity), reach: list(o.reach, entity), at: positive(o.at, "at") };
+    baseRevision: revision(o.baseRevision), change, principals: list(o.principals, entity), reach: list(o.reach, entity),
+    ...(pending === undefined ? {} : { unresolved: pending }), at: positive(o.at, "at") };
 }
 
 function parseEnforcement(raw: unknown): Enforcement {
@@ -185,11 +198,16 @@ function parseEnforcement(raw: unknown): Enforcement {
 }
 
 function parseEnd(raw: unknown): EndRecord {
-  const o = exact(raw, ["v", "endId", "person", "baseRevision", "revision", "lifecycles", "decisionOnly", "waitsFor", "swept", "at"]);
+  const o = exact(raw, ["v", "endId", "person", "baseRevision", "revision", "lifecycles", "decisionOnly", "waitsFor", "swept", "at"], ["unresolved", "inputs"]);
   const baseRevision = revision(o.baseRevision), after = revision(o.revision);
   if (o.v !== 1 || !below(baseRevision, after)) return fail("an end record commits above the revision it was based on");
-  return { v: 1, endId: matches(o.endId, ID32, "endId"), person: personKey(o.person), baseRevision, revision: after, lifecycles: list(o.lifecycles, lifecycle),
-    decisionOnly: list(o.decisionOnly, entity), waitsFor: list(o.waitsFor, lifecycle), swept: flag(o.swept, "swept"), at: positive(o.at, "at") };
+  const person = personKey(o.person), pending = unresolved(o, person), hasInputs = Object.hasOwn(o, "inputs");
+  if ((pending === undefined) !== !hasInputs) return fail("comparison inputs are present exactly while an end has unresolved principals");
+  const decisionOnly = list(o.decisionOnly, entity);
+  if (pending?.some(name => decisionOnly.some(decision => isDeepStrictEqual(name, decision)))) return fail("an end cannot have both no result and a decision for one principal");
+  return { v: 1, endId: matches(o.endId, ID32, "endId"), person, baseRevision, revision: after, lifecycles: list(o.lifecycles, lifecycle),
+    decisionOnly, waitsFor: list(o.waitsFor, lifecycle), swept: flag(o.swept, "swept"), at: positive(o.at, "at"),
+    ...(pending === undefined ? {} : { unresolved: pending, inputs: matches(o.inputs, DIGEST, "inputs") }) };
 }
 
 function table<T>(raw: unknown, max: number, parse: (key: string, value: unknown) => T): Record<string, T> {
@@ -295,6 +313,9 @@ function mergeEnforcement(state: PolicyHeadState, updates: Record<string, unknow
   return merged;
 }
 
+const sameEntity = (left: Entity, right: Entity): boolean => left.kind === right.kind && left.id === right.id;
+const sameEntities = (left: Entity[], right: Entity[]): boolean => left.length === right.length && left.every(item => right.some(other => sameEntity(item, other)));
+
 /** The checks both commits make before they read any commit material: the base revision, this attempt's own intent, then the revision that intent was opened at. */
 function admitted(head: RegistrationHead, state: PolicyHeadState, base: string, cutId: string, attempt: string): "restart" | "no-commit" | CutIntent {
   if (policyOf(head).revision !== base) return "restart";
@@ -339,10 +360,53 @@ export function commitMembershipEnd(head: RegistrationHead, input: EndCommit): B
   if (end.endId !== input.endId) return fail("the end record names another change");
   if (held(state.ends, key) !== undefined || intent.receiptKey !== key || intent.change.kind !== "end-membership" || intent.change.person !== end.person) return { status: "no-commit" };
   if (end.baseRevision !== base || end.revision !== nextPolicyRevision(base)) return fail("the end record does not match its revisions");
+  if (!sameEntities(intent.unresolved ?? [], end.unresolved ?? [])) return fail("the end record keeps exactly the intent's unresolved principals");
+  const updates = mergeEnforcement(state, input.enforcement);
+  const incoming = Object.values(input.enforcement).map(parseEnforcement);
+  if (end.unresolved?.some(name => incoming.some(record => sameEntity(record.principal, name))))
+    return fail("an unresolved principal has no enforcement result");
   const recorded = Object.hasOwn(head.members, ownerKey(end.person)) && head.members[ownerKey(end.person)] !== null;
   const { [intentKey(end.endId)]: _closed, ...intents } = state.intents;
-  return withState(head, { ...state, ends: { ...state.ends, [key]: end }, intents, enforce: mergeEnforcement(state, input.enforcement) }, true,
+  return withState(head, { ...state, ends: { ...state.ends, [key]: end }, intents, enforce: updates }, true,
     recorded ? { members: { ...head.members, [ownerKey(end.person)]: null } } : {});
+}
+
+type EndResolution = { endId: string; principal: Entity; decisionOnly: boolean; enforcement: Record<string, unknown> };
+
+function resolutionRecord(end: EndRecord, principal: Entity, raw: unknown): Enforcement {
+  const record = parseEnforcement(raw);
+  if (!sameEntity(record.principal, principal) || record.holders.length !== 1 || record.holders[0] !== end.endId || record.targetRevision !== end.revision
+    || !below(record.enforcedRevision, end.revision) || record.step !== "revoke" || record.ackAt !== null)
+    return fail("a resolution record names its principal and end, starts below the end revision, and has not run");
+  return record;
+}
+
+function joinResolution(open: Enforcement | undefined, incoming: Enforcement): Enforcement {
+  if (open === undefined) return incoming;
+  const targetRevision = below(incoming.targetRevision, open.targetRevision) ? open.targetRevision : incoming.targetRevision;
+  const joined = coalesceEnforcement(open, { ...incoming, targetRevision });
+  const enforcedRevision = below(incoming.enforcedRevision, open.enforcedRevision) ? incoming.enforcedRevision : open.enforcedRevision;
+  return parseEnforcement({ ...joined, enforcedRevision, step: "revoke", ackAt: null });
+}
+
+/** Replaces one unresolved principal with its comparison result without raising the policy revision or changing membership. */
+export function resolveEndPrincipal(head: RegistrationHead, input: EndResolution): Built {
+  const state = stateOf(head), key = endKey(input.endId), end = held(state.ends, key), principal = entity(input.principal);
+  if (end === undefined || !end.unresolved?.some(name => sameEntity(name, principal))) return { status: "no-commit" };
+  const records = Object.entries(input.enforcement).map(([uid, raw]) => [uid, resolutionRecord(end, principal, raw)] as const);
+  if (input.decisionOnly && records.length > 0) return fail("a decision-only resolution opens no enforcement record");
+  const enforce = { ...state.enforce };
+  for (const [uid, record] of records) {
+    const recordKey = enforceKey(uid);
+    enforce[recordKey] = joinResolution(held(enforce, recordKey), record);
+  }
+  const unresolved = end.unresolved.filter(name => !sameEntity(name, principal));
+  const lifecycles = [...new Set([...end.lifecycles, ...records.map(([uid]) => uid)])];
+  const decisionOnly = input.decisionOnly ? [...end.decisionOnly, principal] : end.decisionOnly;
+  const { unresolved: _pending, inputs, ...settled } = end;
+  const resolved: EndRecord = unresolved.length === 0 ? { ...settled, lifecycles, decisionOnly }
+    : { ...settled, lifecycles, decisionOnly, unresolved, inputs: inputs ?? fail("an unresolved end retains its comparison inputs") };
+  return withState(head, { ...state, ends: { ...state.ends, [key]: resolved }, enforce }, false);
 }
 
 /** Enforcement evidence: replaces a stored record of the same principal and raises no revision. */
