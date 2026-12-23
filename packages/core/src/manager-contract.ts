@@ -62,7 +62,7 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
         startupOutcome: { type: "string", enum: ["pending", "confirmed", "ready", "failed", "exited"] },
         promptMatched: { type: "boolean" },
         commandReaderAttached: { type: "boolean" },
-        claudeVersion: { type: "string", minLength: 1, maxLength: 64 },
+        harnessVersion: { type: "string", minLength: 1, maxLength: 64 },
         commandReaderReason: { type: "string", minLength: 1, maxLength: 1024 },
       },
     },

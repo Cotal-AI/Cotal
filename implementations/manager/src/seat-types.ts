@@ -263,7 +263,7 @@ export interface ManagedAgent {
     startupOutcome?: "pending" | "confirmed" | "ready" | "failed" | "exited";
     promptMatched?: boolean;
     commandReaderAttached: boolean;
-    claudeVersion?: string;
+    harnessVersion?: string;
     commandReaderReason?: string;
   };
   /** Preservation and a not-yet-confirmed resume retain broker/auth state if the process exits. */

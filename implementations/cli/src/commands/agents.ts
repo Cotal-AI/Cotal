@@ -251,7 +251,7 @@ type AgentRow = {
   /** The connector's clause when the seat's startup showed that mesh traffic does not wake it while
    *  idle; absent when it does, or when the manager could not tell. */
   startupNotice?: string;
-  startupDiagnostics?: { connectorVersion: string; startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; claudeVersion?: string; commandReaderReason?: string };
+  startupDiagnostics?: { connectorVersion: string; startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; harnessVersion?: string; commandReaderReason?: string };
   /** Epoch ms of the seat's last reported work progress; absent when none was reported. */
   activeAt?: number;
   /** The manager's own presence-view state when it built the row; absent from older managers. */
@@ -481,7 +481,7 @@ function wideFields(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "
   if (r.startupNotice) fields.push(["idle wake", `off: ${r.startupNotice}`]);
   if (r.startupDiagnostics) {
     const d = r.startupDiagnostics;
-    fields.push(["startup", [d.startupOutcome, `connector ${d.connectorVersion}`, d.claudeVersion ? `Claude ${d.claudeVersion}` : undefined,
+    fields.push(["startup", [d.startupOutcome, `connector ${d.connectorVersion}`, d.harnessVersion ? `Claude ${d.harnessVersion}` : undefined,
       d.promptMatched === undefined ? undefined : `prompt ${d.promptMatched ? "matched" : "not matched"}`,
       `command reader ${d.commandReaderAttached ? "attached" : "not attached"}`].filter(Boolean).join(" · ")]);
   }

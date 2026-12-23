@@ -128,12 +128,12 @@ try {
     const busy = entries().filter((entry) => entry.seat === "idle-command-busy");
     assert.equal(busy.filter((entry) => entry.commandWake).length, 2, "busy delivery waits for the next turn instead of interrupting");
 
-    type StatusRow = { name: string; startupDiagnostics?: { startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; claudeVersion?: string; connectorVersion: string } };
+    type StatusRow = { name: string; startupDiagnostics?: { startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; harnessVersion?: string; connectorVersion: string } };
     const noChannelRows = (manager as unknown as { list(): StatusRow[] }).list().filter((item) => item.name === "idle-command-no-channel");
     assert.equal(noChannelRows[0]?.startupDiagnostics?.startupOutcome, "ready");
     assert.equal(noChannelRows[0]?.startupDiagnostics?.promptMatched, false);
     assert.equal(noChannelRows[0]?.startupDiagnostics?.commandReaderAttached, true);
-    assert.equal(noChannelRows[0]?.startupDiagnostics?.claudeVersion, "2.1.330");
+    assert.equal(noChannelRows[0]?.startupDiagnostics?.harnessVersion, "2.1.330");
     assert.ok(noChannelRows[0]?.startupDiagnostics?.connectorVersion);
     emitSentinel({ passed: counted.cells(), failed: 0 });
   }

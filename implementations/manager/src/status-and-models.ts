@@ -377,9 +377,11 @@ export class StatusAndModels {
       const presenceIdentityVerified = this.parts.seatStop.isOwnPresence(a, seen);
       const providerMeta = seen?.card.meta?.provider;
       const provider = typeof providerMeta === "string" && providerMeta ? providerMeta : undefined;
-      const connectorVersionMeta = seen?.card.meta?.["claudeConnectorVersion"];
-      const claudeVersionMeta = seen?.card.meta?.["claudeVersion"];
-      const commandReaderMeta = seen?.card.meta?.["claudeCommandReader"];
+      const wakeMeta = seen?.card.meta?.["ai.cotal.claude.idle-wake"];
+      const wakeFields = wakeMeta && typeof wakeMeta === "object" && !Array.isArray(wakeMeta) ? wakeMeta as Record<string, unknown> : undefined;
+      const connectorVersionMeta = wakeFields?.connectorVersion;
+      const harnessVersionMeta = wakeFields?.harnessVersion;
+      const commandReaderMeta = wakeFields?.commandReader;
       // The harness-reported condition beside the mesh status (#618): a turn that died upstream reads
       // `waiting` with `rate_limit` here, not a bare `waiting`. Absent when the connector reported none.
       // Projected field by field like `provider`: a malformed peer row must not fail this reply's schema.
@@ -397,7 +399,7 @@ export class StatusAndModels {
         ? { connectorVersion: typeof connectorVersionMeta === "string" ? connectorVersionMeta : a.startupDiagnostics?.connectorVersion ?? "unknown", commandReaderAttached: commandReaderMeta === "attached",
             ...(a.startupDiagnostics?.startupOutcome ? { startupOutcome: a.startupDiagnostics.startupOutcome } : {}),
             ...(a.startupDiagnostics?.promptMatched !== undefined ? { promptMatched: a.startupDiagnostics.promptMatched } : {}),
-            ...(typeof claudeVersionMeta === "string" ? { claudeVersion: claudeVersionMeta } : {}),
+            ...(typeof harnessVersionMeta === "string" ? { harnessVersion: harnessVersionMeta } : {}),
             ...(typeof reported.message === "string" && reported.message ? { commandReaderReason: reported.message } : {}) }
         : undefined;
       const currentWakeDiagnostics = commandReaderMeta === "attached"
@@ -405,7 +407,7 @@ export class StatusAndModels {
             commandReaderAttached: true,
             ...(a.startupDiagnostics?.startupOutcome ? { startupOutcome: a.startupDiagnostics.startupOutcome } : {}),
             ...(a.startupDiagnostics?.promptMatched !== undefined ? { promptMatched: a.startupDiagnostics.promptMatched } : {}),
-            ...(typeof claudeVersionMeta === "string" ? { claudeVersion: claudeVersionMeta } : {}) }
+            ...(typeof harnessVersionMeta === "string" ? { harnessVersion: harnessVersionMeta } : {}) }
         : liveWakeDiagnostics;
       const liveStartupNotice = reported?.source === "claude-idle-wake" && typeof reported.message === "string"
         ? `no proven idle wake: ${reported.message}` : undefined;

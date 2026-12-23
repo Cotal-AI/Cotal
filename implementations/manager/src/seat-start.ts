@@ -1232,7 +1232,7 @@ export class SeatStart {
             startupOutcome: startup,
             promptMatched: false,
             commandReaderAttached: wake?.commandReaderAttached === true,
-            ...(wake?.claudeVersion ? { claudeVersion: wake.claudeVersion } : {}),
+            ...(wake?.claudeVersion ? { harnessVersion: wake.claudeVersion } : {}),
             ...(wake?.commandReaderReason ? { commandReaderReason: wake.commandReaderReason } : {}),
           };
           if (!wake?.commandReaderAttached) {
@@ -1250,7 +1250,7 @@ export class SeatStart {
             startupOutcome: startup,
             promptMatched: startup === "confirmed",
             commandReaderAttached: wake?.commandReaderAttached === true,
-            ...(wake?.claudeVersion ? { claudeVersion: wake.claudeVersion } : {}),
+            ...(wake?.claudeVersion ? { harnessVersion: wake.claudeVersion } : {}),
             ...(wake?.commandReaderReason ? { commandReaderReason: wake.commandReaderReason } : {}),
           };
         }

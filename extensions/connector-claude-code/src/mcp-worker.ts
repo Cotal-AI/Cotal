@@ -27,6 +27,8 @@ import type { ClaudeHandoffState, ClaudeSupervisorSurface, ClaudeWorkerHandle } 
 export const WORKER_API_VERSION = 1;
 export { connectorVersion };
 
+const CLAUDE_WAKE_META_KEY = "ai.cotal.claude.idle-wake";
+
 function buildWorkerFork(
   env: NodeJS.ProcessEnv,
   claudePid: number | undefined,
@@ -68,8 +70,11 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
 
   const reportWakeProof = (): void => {
     const status = feed?.readerStatus();
-    void agent.setCardMeta({ claudeConnectorVersion: connectorVersion(), claudeVersion: status?.claudeVersion,
-      claudeCommandReader: status?.attached ? "attached" : "not-attached" }).catch(() => {});
+    void agent.setCardMeta({ [CLAUDE_WAKE_META_KEY]: {
+      connectorVersion: connectorVersion(),
+      ...(status?.claudeVersion ? { harnessVersion: status.claudeVersion } : {}),
+      commandReader: status?.attached ? "attached" : "not-attached",
+    } }).catch(() => {});
     if (status?.attached) {
       clearTimeout(wakeProofTimer);
       wakeProofTimer = undefined;
