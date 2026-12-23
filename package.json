@@ -1584,6 +1584,7 @@
     "smoke:ext-install-copies": "tsx implementations/cli/smoke/ext-install-copies.smoke.ts",
     "smoke:update-archive-check": "tsx implementations/cli/smoke/update-archive-check.smoke.ts",
     "smoke:update-archive-interrupt": "tsx implementations/cli/smoke/update-archive-interrupt.smoke.ts",
+    "smoke:update-archive-orphan": "node bin/smoke/update-registry-arrival.smoke.mjs archive-interrupted",
     "smoke:update-limits-freeze": "pnpm --filter @cotal-ai/core build && tsx implementations/cli/smoke/update-limits-freeze.smoke.ts",
     "smoke:update-waits-freeze": "pnpm --filter @cotal-ai/core --filter @cotal-ai/cli build && tsx bin/smoke/update-waits-freeze.smoke.ts",
     "smoke:ext-add-interrupt": "tsx implementations/cli/smoke/ext-add-interrupt.smoke.ts",
