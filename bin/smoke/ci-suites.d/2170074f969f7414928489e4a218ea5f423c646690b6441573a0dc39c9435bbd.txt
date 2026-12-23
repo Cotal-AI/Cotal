@@ -1,0 +1,1 @@
+smoke:daemon-agent-app-sign-in-elsewhere
