@@ -156,7 +156,7 @@ syncBuiltinESMExports();\n`);
   const invoke = (args: readonly string[], input?: string, extraEnv?: NodeJS.ProcessEnv): ServiceReply => {
     const nodeArgs = input === undefined ? [] : ["--import", preload];
     const child = spawnSync(process.execPath, [...nodeArgs, entry, "daemon", ...args, ...(input === undefined ? ["--json"] : [])],
-      { input, env: { ...env, ...extraEnv }, cwd: root, encoding: "utf8", timeout: 20_000 });
+      { input, env: smokeTelemetryEnv({ ...env, ...extraEnv }), cwd: root, encoding: "utf8", timeout: 20_000 });
     assert.ifError(child.error);
     assert.ok(child.stdout, `${args.join(" ")} did not return JSON: ${child.stderr}`);
     const frames = child.stdout.trim().split("\n").map(line => JSON.parse(line) as ServiceReply);
@@ -165,7 +165,7 @@ syncBuiltinESMExports();\n`);
   };
   // A daemon this process started stays a zombie while a blocking call runs, and uninstall waits for its exact exit.
   const invokeWhileReaping = async (args: readonly string[], extraEnv?: NodeJS.ProcessEnv): Promise<ServiceReply> => {
-    const child = spawn(process.execPath, [entry, "daemon", ...args, "--json"], { env: { ...env, ...extraEnv }, cwd: root, stdio: ["ignore", "pipe", "inherit"], timeout: 20_000 });
+    const child = spawn(process.execPath, [entry, "daemon", ...args, "--json"], { env: smokeTelemetryEnv({ ...env, ...extraEnv }), cwd: root, stdio: ["ignore", "pipe", "inherit"], timeout: 20_000 });
     let output = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => output += chunk);
     await once(child, "close");
