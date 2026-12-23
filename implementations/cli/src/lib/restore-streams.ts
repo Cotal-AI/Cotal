@@ -276,10 +276,9 @@ async function recreateCheckpoint(
 }
 
 /** What a restore makes besides the streams it `restored`: `create` are the others an artifact can hold, and
- *  `excluded` the ones their own seams make. `update` are those that a seam may finish with one update:
- *  `createEndpointStreams` hardens each authority store it creates or finds unfinished, and
- *  `ensureArtifactIndexStores` lets the deletion markers of the artifact index expire. KVM can create a store in
- *  neither shape. */
+ *  `excluded` the ones their own seams make. `update` are the authority stores, of which `createEndpointStreams`
+ *  finishes an empty records store from before its delete protection, and the artifact index stores, whose
+ *  deletion markers `ensureArtifactIndexStores` lets expire right after it created them. */
 export function omittedInfrastructure(space: string, restored: readonly string[], pluginChannels: boolean): { create: string[]; excluded: string[]; update: string[] } {
   const inventory = spaceBackupInventory(space, pluginChannels);
   // The workflow stores are endpoint stores: createEndpointStreams creates the ones the artifact did
