@@ -7,12 +7,14 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
-import { saveIdpSession, requestAccountMachine } from "@cotal-ai/auth";
+import { saveIdpSession, requestAccountMachine, signedInMachineAccounts } from "@cotal-ai/auth";
 import { remoteManagerClient, type ComputerVitals } from "@cotal-ai/manager";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { queryDaemon } from "../daemon/client.js";
 import { accountComputerId } from "../daemon/account-identity.js";
+import { pollAccountComputer } from "../daemon/account-retry.js";
+import { boundedAck } from "../daemon/cloud-repair.js";
 import { captureNativeDaemonOutput } from "../daemon/native-log.js";
 
 const root = mkdtempSync(join(tmpdir(), "dacct-"));
@@ -42,6 +44,7 @@ console.log("ok recorded Manager selection is read-only and refuses corrupt or l
 const machineHome = process.env.COTAL_HOME;
 const runtime = join(root, "rt"); mkdirSync(runtime, { mode: 0o700 });
 let registration: (Record<string, unknown> & { vitals?: ComputerVitals }) | undefined;
+const registrations = new Map<string, Record<string, unknown>>();
 let malformed = false;
 let wrongComputer = false;
 let observeGet: (() => void) | undefined;
@@ -66,7 +69,7 @@ const fixture = createServer((req, res) => {
   if (req.method === "PUT") {
     let body = "";
     req.on("data", chunk => { body += String(chunk); });
-    req.on("end", () => { assert.ok(Buffer.byteLength(body) <= 16384); registration = JSON.parse(body) as typeof registration; });
+    req.on("end", () => { assert.ok(Buffer.byteLength(body) <= 16384); registration = JSON.parse(body) as typeof registration; registrations.set(String(registration!.name), registration!); });
     puts++;
     persistedBeforePut = readdirSync(join(machineHome, "daemon", "accounts"), { recursive: true }).some(path => String(path).endsWith("computer.json"));
     if (mode !== 200 && mode !== 304) { if (retryAfter) res.setHeader("retry-after", retryAfter); res.writeHead(mode); res.end(JSON.stringify(refusal ?? {})); return; }
@@ -96,6 +99,32 @@ async function until(test: () => boolean, label: string, timeoutMs = 12_000) {
   while (!test() && Date.now() < end) await sleep(50);
   assert.ok(test(), label);
   console.log(`ok ${label}`);
+}
+/** One poll of an account whose saved Repair answer is close to its 6144-byte share of the heartbeat. */
+async function checkRepairAnswerSize(vitals: ComputerVitals, machineId: string) {
+  const account = signedInMachineAccounts(machineHome)[0]!;
+  const answer = boundedAck({ revision: 4, state: "planned", completedAt: new Date().toISOString(), digest: "a".repeat(64),
+    steps: Array.from({ length: 32 }, (_, i) => ({ step: "stale-registration", outcome: "fix", found: "An old registration of this computer is still in this space.", space: `space-${i}-`.padEnd(100, "s") })) });
+  const poll = async (name: string, hosted: number) => {
+    const managers = Array.from({ length: hosted }, (_, i) => ({ spaceId: `space-${i}-`.padEnd(32, "m"), instanceId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}` }));
+    const failed = [{ spaceId: "space-failed", code: "start-failed", message: "Cotal could not start the Manager on this computer.", action: "repair" as const }];
+    const logged: string[] = [], hook = () => assert.fail("the poll was answered");
+    const context = { state: {}, lastHeartbeat: 0, abort: new AbortController(), failures: 0, retryAt: 0 } as unknown as Parameters<typeof pollAccountComputer>[8];
+    const reconciler = { hostedManagers: () => managers, managerStartFailures: () => failed, apply: async () => {} } as never, repair = { ack: () => answer, offer: () => {} } as never;
+    const once = () => pollAccountComputer(machineHome, account, machineId, name, "test", vitals, undefined, reconciler, context, new AbortController().signal, { beginRetry: hook, requireSignIn: hook, finishRetry: () => {}, log: line => { logged.push(line); } }, repair);
+    await once();
+    context.lastHeartbeat = 0;
+    await once();
+    return { sent: registrations.get(name)!, managers, desiredRevision: context.revision, logged };
+  };
+  const fits = await poll("repair-answer-fits", 10);
+  assert.deepEqual([fits.sent.repair, fits.logged], [answer, []], "an answer that fits is sent as it is");
+  const large = await poll("repair-answer-too-large", 110);
+  assert.ok(Buffer.byteLength(JSON.stringify(large.sent)) <= 16384 && Buffer.byteLength(JSON.stringify({ ...large.sent, repair: answer })) > 16384, `the fixture fits only without the answer (${Buffer.byteLength(JSON.stringify(answer))} bytes)`);
+  assert.deepEqual(large.sent, { name: "repair-answer-too-large", platform: process.platform, daemonVersion: "test", managers: large.managers, managerStartFailures: [{ spaceId: "space-failed", code: "start-failed", action: "repair" }], vitals, capabilities: ["repair-v1"] }, "everything else is sent, with the failures' messages left out");
+  assert.equal(large.desiredRevision, revision, "the account's spaces are still read");
+  assert.deepEqual(large.logged, ["daemon: the answer to Repair request 4 does not fit in this computer's report to the account, so the account cannot show it"], "the log says so once");
+  console.log("ok a Repair answer that does not fit is left out, and the account is still polled");
 }
 async function checkRetryTimers() {
   const startRetry = async () => {
@@ -225,6 +254,7 @@ try {
   const beforeOversize = puts;
   await assert.rejects(() => requestAccountMachine({ dir: machineHome, idpUrl, machineId: identity, method: "PUT", metadata: { name: "x".repeat(16384), platform: "linux", daemonVersion: "test", managers: [], vitals } }), /exceeds 16384 bytes/);
   assert.equal(puts, beforeOversize, "oversized registration refuses before network");
+  await checkRepairAnswerSize(vitals!, identity);
   assert.equal(accountComputerId(machineHome, { issuer, sub: "owner" }), identity);
   assert.notEqual(accountComputerId(machineHome, { issuer, sub: "other" }), identity);
   const records = readdirSync(join(machineHome, "daemon", "accounts"));

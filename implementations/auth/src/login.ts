@@ -824,13 +824,28 @@ export function signedInMachineAccounts(dir: string): AuthSpaceCatalogAccount[] 
   });
 }
 
+type AccountMachineMetadata = { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number }; capabilities?: readonly string[]; repair?: object };
+/** The most bytes the account host reads in one registration. */
+const REGISTRATION_MAX_BYTES = 16384;
+
+/** The registration, small enough for the host. What the account can do without goes first: the
+ *  message of each Manager start failure, then those failures, then the Repair answer. */
+function registrationBody(metadata: AccountMachineMetadata): { body: string; repairOmitted: boolean } {
+  const { managerStartFailures, repair, ...rest } = metadata;
+  const brief = managerStartFailures?.map(({ spaceId, code, action }) => ({ spaceId, code, action }));
+  const bodies = [metadata, { ...metadata, managerStartFailures: brief }, { ...rest, repair }, { ...rest, managerStartFailures: brief }, rest].map((value) => JSON.stringify(value));
+  const chosen = bodies.findIndex((body) => Buffer.byteLength(body, "utf8") <= REGISTRATION_MAX_BYTES);
+  if (chosen < 0) throw new Error(`invalid computer registration exceeds ${REGISTRATION_MAX_BYTES} bytes`);
+  return { body: bodies[chosen]!, repairOmitted: repair !== undefined && chosen > 2 };
+}
+
 /** Call only the account-computer routes on the signed-in provider's origin. */
 export async function requestAccountMachine(opts: {
   dir: string; idpUrl: string; machineId: string; method: "PUT" | "GET";
-  metadata?: { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number }; capabilities?: readonly string[]; repair?: object };
+  metadata?: AccountMachineMetadata;
   etag?: string; signal?: AbortSignal;
   intent?: { spaceId: string; enabled: boolean; expectedRevision: number };
-}): Promise<{ status: number; etag?: string; body?: unknown; retryAfterMs?: number }> {
+}): Promise<{ status: number; etag?: string; body?: unknown; retryAfterMs?: number; repairOmitted?: true }> {
   const idp = normalizeIdpUrl(opts.idpUrl);
   if (!/^[0-9a-f-]{36}$/.test(opts.machineId)) throw new Error("invalid computer identity");
   const session = requireIdpSession(opts.dir, idp);
@@ -841,23 +856,15 @@ export async function requestAccountMachine(opts: {
   const headers: Record<string, string> = { authorization: `Bearer ${session.token}` };
   if (opts.etag) headers["if-none-match"] = opts.etag;
   if (opts.method === "PUT") headers["content-type"] = "application/json";
-  let body = opts.method === "PUT" ? JSON.stringify(opts.intent ? { enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision } : opts.metadata) : undefined;
-  if (body !== undefined && Buffer.byteLength(body, "utf8") > 16384 && !opts.intent && opts.metadata?.managerStartFailures) {
-    const managerStartFailures = opts.metadata.managerStartFailures.map(({ spaceId, code, action }) => ({ spaceId, code, action }));
-    body = JSON.stringify({ ...opts.metadata, managerStartFailures });
-    if (Buffer.byteLength(body, "utf8") > 16384) {
-      const { managerStartFailures: _, ...original } = opts.metadata;
-      body = JSON.stringify(original);
-    }
-  }
-  if (body !== undefined && Buffer.byteLength(body, "utf8") > 16384) throw new Error("invalid computer registration exceeds 16384 bytes");
+  const registration = opts.method === "PUT" && !opts.intent ? registrationBody(opts.metadata!) : undefined;
+  const body = opts.intent ? JSON.stringify({ enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision }) : registration?.body;
   const response = await idpFetch(url, { method: opts.method, headers, redirect: "manual", ...(opts.method === "PUT" ? { body } : {}) }, opts.signal);
   const etag = response.headers.get("etag");
   // A refusal can name a removed computer. Other error bodies stay unread.
   const errorBody = !response.ok && (response.status === 401 || response.status === 403 || response.status === 404)
     ? await readAccountRefusal(response) : undefined;
   const retryAfterMs = response.status === 429 ? accountRetryAfterHeader(response.headers.get("retry-after")) : undefined;
-  return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}), ...(errorBody ? { body: errorBody } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+  return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}), ...(errorBody ? { body: errorBody } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), ...(registration?.repairOmitted ? { repairOmitted: true } : {}) };
 }
 
 /** A delay in seconds, or an HTTP date, as milliseconds from now. Absent when the header is not usable. */

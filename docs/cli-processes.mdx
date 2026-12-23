@@ -1028,8 +1028,9 @@ computer's name. A change in that list is sent with the next poll.
 The heartbeat's `managerStartFailures` lists observed Manager startup failures for desired spaces.
 Each entry has `spaceId` as in `managers`, a stable `code`, an `action` (`repair`, `sign-in` or
 `none`), and a fixed plain-language `message` when it fits. If the heartbeat exceeds 16 KiB,
-the daemon removes the messages. If it still exceeds the limit, the daemon sends the original
-metadata without the report if that fits. Repair asks the computer to retry and repair
+the daemon removes the messages, then the whole report. If the answer to a
+[Repair request](#repair-requested-from-the-account) still does not fit, the daemon leaves that out
+and keeps the report without its messages when there is room. Repair asks the computer to retry and repair
 its local setup. Sign-in is for the space and requires the person at the computer. A 429, a 5xx or no answer from the token route during a start reports `space-unavailable` with no action, as the account poll keeps the session through the same answers. The report
 contains no local error text, paths, account names or credentials. When the daemon observes
 recovery or the space is turned off, it sends the updated list at the next poll. A failed status
@@ -1100,6 +1101,9 @@ did not run). `found` and `change` are fixed sentences for the step and its outc
 own words or what the service said. A space is named only by the catalog id this computer recorded
 for the requesting account, and an id longer than 300 characters is left out. An ack has at most 32
 steps and no string over 300 characters.
+
+An answer that does not fit in the heartbeat is left out, and the service's log says so. The
+account's spaces are still read, and the answer goes out with the first heartbeat that has room.
 
 A request acts for the account it came from: the spaces this computer holds for that account by
 its own records (the account's saved custody, or a catalog registration naming it as owner), and
