@@ -6,11 +6,12 @@
  * launch custody open for the lifetime of the seat OS process, while dynamically importing the
  * versioned connector worker (`dist/host-worker.js`) from a verified private copy.
  */
-import { createWriteStream, existsSync, mkdirSync, rmSync, symlinkSync, type WriteStream } from "node:fs";
+import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve, sep } from "node:path";
 import { hardenPrivate, loadAgentFile, openPrivateAppend } from "@cotal-ai/core";
 import {
+  BoundedLog,
   briefing,
   configFromEnv,
   controlFromEnv,
@@ -45,10 +46,10 @@ function onPath(bin: string): boolean {
 }
 
 function createHostOutput() {
-  let logSink: WriteStream | undefined;
+  let logSink: BoundedLog | undefined;
   let feedEnabled = true;
   const writeLogLine = (line: string): void => {
-    if (logSink) logSink.write(line);
+    if (logSink) logSink.append(line);
     else process.stderr.write(line);
   };
   const log = (msg: string): void => writeLogLine(`[cotal-codex] ${msg}\n`);
@@ -63,7 +64,7 @@ function createHostOutput() {
       `/new does not replace it. Return to this thread to use Cotal tools.\n`,
     );
     process.stderr.write(`[cotal-codex] handing the terminal to Codex — host log continues in ${logPath}\n`);
-    logSink = createWriteStream(logPath, { fd: openPrivateAppend(logPath) });
+    logSink = new BoundedLog(logPath, openPrivateAppend(logPath));
     feedEnabled = false;
     log(`codex TUI attached to ${url} thread ${threadId}`);
   };

@@ -20,6 +20,7 @@ export * from "./streamed-parts.js";
 export * from "./event-wal.js";
 export * from "./subject-frontier.js";
 export * from "./agui-holder.js";
+export { BoundedLog } from "./bounded-log.js";
 export * from "./agui-render.js";
 export * from "./agui-wal-path.js";
 export { isCotalPayloadExcludedTool } from "./event-payload-policy.js";

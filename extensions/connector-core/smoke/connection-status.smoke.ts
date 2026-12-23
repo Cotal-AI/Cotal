@@ -83,6 +83,8 @@ import { MeshAgent, AUTOMATIC_QUEUE_STALL_MS, type InboxItem } from "../src/agen
 import type { AgentConfig } from "../src/config.js";
 import { registerCotalTools } from "../src/tools.js";
 import { DOCS_VERSION } from "../src/docs.js";
+import type { AguiEmitter } from "../src/agui-emitter.js";
+import { AguiEmitterHolder } from "../src/agui-holder.js";
 
 let pass = 0;
 let fail = 0;
@@ -199,6 +201,36 @@ check(
   drained.automaticCount === 0 && !("oldestAutomaticAt" in drained),
   drained,
 );
+
+{
+  // The connector's own holder, down for two starts and then up again.
+  const refusals = ["the subject tip moved " + "x".repeat(2_000), "the subject tip moved again"];
+  const channel = new AguiEmitterHolder<unknown>(async () => {
+    const refusal = refusals[0];
+    if (refusal !== undefined) throw new Error(refusal);
+    return { stopped: false, waitingTerminals: 0, openRunId: undefined, pump: async () => {}, seedLastTurn() {} } as unknown as AguiEmitter<unknown>;
+  }, { onError: () => {}, sourceEnd: async () => "0", retryMs: 50 });
+  agent.eventHolder = channel;
+  const before = await status();
+  check("a session whose event channel has not failed reports no event channel issue", !("eventChannelIssue" in before), before);
+  const from = Date.now();
+  channel.adopt("/transcript");
+  await channel.settled();
+  const down = await status();
+  const issue = down.eventChannelIssue as { since?: string; reason?: string } | undefined;
+  check("a stopped event channel is reported with its start and a short reason while the mesh stays ready",
+    down.state === "ready" && Date.parse(issue?.since ?? "") >= from && issue?.reason === refusals[0]!.slice(0, 300), down);
+  refusals.shift();
+  const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise((r) => setTimeout(r, 10)); };
+  await until(() => channel.outage?.error.message === refusals[0]);
+  const still = (await status()).eventChannelIssue as { since?: string; reason?: string } | undefined;
+  check("a failed restore keeps the start and reports the latest reason", still?.since === issue?.since && still?.reason === refusals[0], still);
+  refusals.shift();
+  await until(() => channel.outage === undefined);
+  const restored = await status();
+  check("a restored event channel is no longer reported", channel.running && !("eventChannelIssue" in restored), restored);
+  await channel.close();
+}
 
 check("a bound session with a live transport reports ready", (await status()).state === "ready", await status());
 check("a ready empty inbox can explain the prior hook handoff", (await text("cotal_inbox")) === "owned hook delivery receipt" && emptyReceiptCalls === 1);
@@ -352,7 +384,7 @@ check(
 
 await Promise.all([client.close(), server.close()]);
 
-const EXPECTED_CELLS = 27;
+const EXPECTED_CELLS = 31;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);

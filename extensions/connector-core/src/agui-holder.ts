@@ -132,6 +132,9 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
    * frame before reading anything new. The log reports the full cause once, then summarizes repeats.
    */
   private dead?: Error;
+  /** Since when the plane is down and what it is down for now. Set by the first failure and kept
+   *  across failed re-establishes, until one has gone through in full. */
+  private down?: { since: number; error: Error };
   /** The first adopt's context, kept so a re-establish starts the emitter as the first start did. */
   private startContext?: StartContext;
   /** True from a failure until a re-establish has gone through in full. A failure under it is the
@@ -193,6 +196,12 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
   /** The failure that killed this holder, if one did. */
   get failure(): Error | undefined {
     return this.dead;
+  }
+
+  /** Since when nothing is published here, and the latest failure. Unset while the plane is up and
+   *  once the holder is released. */
+  get outage(): { since: number; error: Error } | undefined {
+    return this.shut ? undefined : this.down;
   }
 
   /** True once {@link close} has run. Distinct from {@link failure}: released, not broken. */
@@ -475,6 +484,7 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
     // the cause with a symptom.
     if (this.dead) return;
     this.dead = e;
+    this.down = { since: this.down?.since ?? Date.now(), error: e };
     // Every terminal the dying emitter still held, and the last turn it had begun on the wire: the
     // terminals it had were handed to it when it was the live one, and the fresh emitter takes
     // them back. With no emitter (a fresh start that failed before it returned) what was carried
@@ -586,6 +596,7 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
       this.reviving = false;
       this.retried = false;
       this.halt = undefined;
+      this.down = undefined;
     });
   }
 
