@@ -71,6 +71,7 @@ function makeCompaction(route: string, stream: StreamRequest, transcriptPath: st
   const $ = {
     plugin: { root: plugin },
     session: { id: async () => session },
+    clock: { after: (ms: number, fn: () => void) => { const timer = setTimeout(fn, ms); return { cancel: () => clearTimeout(timer) }; } },
     process: { run: async (argv: string[], { stdin }: { stdin: string }) => {
       replies.push(stdin);
       const { phase } = JSON.parse(stdin) as { phase?: string };
