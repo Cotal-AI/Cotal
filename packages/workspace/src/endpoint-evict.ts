@@ -16,8 +16,9 @@
  * contradictory answer throws too; the barrier treats all of these as fail-closed. Verified-gone is
  * conclusive only as (scan complete, none remain).
  */
-import { CotalEndpoint, EVICT_PRINCIPALS_MAX, LEASE_TTL_MS, mintCreds, newIdentity, type ControlReply, type EvictionResult, type SpaceAuth } from "@cotal-ai/core";
-import { RequestError, TimeoutError } from "@nats-io/transport-node";
+import { CotalEndpoint, EVICT_PRINCIPALS_MAX, LEASE_TTL_MS, mintCreds, newIdentity, readPluginChannelSpaceState, rejectionText, type ControlReply, type EvictionResult, type PluginChannelSpaceSnapshot, type SpaceAuth } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { RequestError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 
 /** How long a manager BOOT waits out a `ctl.delivery-admin` rail that does not answer (#871): two
  *  delivery lease TTLs. `cotal up` starts the daemon before the manager, but a daemon that binds
@@ -111,6 +112,44 @@ export async function withScopedEndpoint<T>(
     ep.on("error", () => {});
     await ep.start();
     return await work(ep);
+  } finally {
+    await ep?.stop().catch(() => {});
+  }
+}
+
+/** A space's plugin channel record as one operation read it from the leader. */
+export type ScopedPluginChannelState = PluginChannelSpaceSnapshot & { readonly space: string };
+
+/** Read the space's plugin channel record on a `provisioner` credential that lives 60s. Only this
+ *  function sees the connection, and the endpoint stops before it returns. A failed read throws; it
+ *  never reads as a space with plugin channels off. */
+export async function readScopedPluginChannelState(
+  opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean },
+): Promise<ScopedPluginChannelState> {
+  const id = newIdentity();
+  let connection: NatsConnection | undefined;
+  let ep: CotalEndpoint | undefined;
+  try {
+    ep = new CotalEndpoint({
+      space: opts.space,
+      servers: opts.servers,
+      tls: opts.tlsRequired,
+      creds: await mintCreds(opts.auth, id, "provisioner", { expiresInSeconds: 60 }),
+      card: { id: id.id, name: "plugin-channel-state", kind: "endpoint" },
+      channels: [],
+      consume: false,
+      watchChannels: false,
+      watchPresence: false,
+      registerPresence: false,
+      onConnection: (nc) => { connection = nc; },
+    });
+    ep.on("error", () => {});
+    await ep.start();
+    if (!connection) throw new Error("the provisioner connection is not available");
+    const read = await readPluginChannelSpaceState(await jetstreamManager(connection, { checkAPI: false }), opts.space);
+    return { space: opts.space, ...read };
+  } catch (error) {
+    throw new Error(`plugin-channel-state-unavailable: ${rejectionText(error)}`, { cause: error });
   } finally {
     await ep?.stop().catch(() => {});
   }

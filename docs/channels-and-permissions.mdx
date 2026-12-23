@@ -93,6 +93,11 @@ Wildcards are valid in `allowSubscribe`, `allowPublish`, and `subscribe` where s
 | `cotal auth grant` | Per-user interactive grants in user-auth spaces. | [Authentication](cli-auth.mdx) |
 | `cotal auth mint` | Static credential profiles (`agent`, `observer`, `admin`). | [Authentication](cli-auth.mdx) |
 
+A manager reads the space's plugin channel record from the broker before it issues agent access: a spawn, a chat session, a persona definition and a workflow run.
+It checks and mints for what the record says.
+When the record cannot be read it refuses with `plugin-channel-state-unavailable` and issues nothing.
+Renewing a running agent's credential keeps the plugin channel setting the credential was first issued with.
+
 ## Delivery classes
 
 Each channel has a `deliveryClass` of `live` or `durable`, defined in [SPEC §4](../SPEC.md#4-delivery-modes) and [§7](../SPEC.md#7-channels).

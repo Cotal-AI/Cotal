@@ -1,11 +1,11 @@
 import { agentFilePath, capabilityWithin, composeWirePersona, copyPersonaEndpoints, EpEnvelopeError, listPersonaCatalog, loadAgentFile, lowerPersonaEndpoints, parsePersonaEndpoints, parsePrincipalKey, patternInAllow, personaCatalogDescription, personaCatalogReadable, readPluginChannelSpaceState, rejectionText, resolveAuthProvider, resolveReadAcl, saveAgentFile } from "@cotal-ai/core";
 import type { AgentDef, ControlReply, EpCaller, EpCapability, PersonaEndpoint } from "@cotal-ai/core";
-import { grantOverreach } from "@cotal-ai/core";
 import { userAuthStateDir } from "@cotal-ai/workspace";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { Manager } from "./manager.js";
+import type { ChannelMode } from "./plugin-channel-mode.js";
 import { userMeshEndpointsRefusal } from "./seat-launch.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -13,6 +13,9 @@ import type { ManagerStartState } from "./manager-start-state.js";
 
 type PersonaChannels = { allowSubscribe: string[]; allowPublish: string[] };
 type PersonaGrant = PersonaChannels & { capabilities: string[]; endpoints: EpCapability[]; namesEndpoints: boolean };
+
+const definerUnreadable = (refusal: string): ControlReply =>
+  ({ ok: false, code: "unavailable", outcome: "not-executed", error: `define-persona: ${refusal}` });
 
 function channelsOf(def: AgentDef): PersonaChannels {
   let allowSubscribe: string[] = [];
@@ -48,7 +51,7 @@ export interface PersonaCatalogDeps {
   nameError: (...args: Parameters<Manager["nameError"]>) => ReturnType<Manager["nameError"]>;
   spawnRun: (...args: Parameters<Manager["spawnRun"]>) => ReturnType<Manager["spawnRun"]>;
   staticSpawnBound: (...args: Parameters<Manager["staticSpawnBound"]>) => ReturnType<Manager["staticSpawnBound"]>;
-  readPluginChannelsEnabled: () => Promise<boolean>;
+  readChannelMode: () => Promise<ChannelMode | { readonly refusal: string }>;
 }
 
 /** Builds the {@link PersonaCatalogDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -62,8 +65,15 @@ export function personaCatalogDeps(m: Manager): PersonaCatalogDeps {
     nameError: (...args) => m["nameError"](...args),
     spawnRun: (...args) => m["spawnRun"](...args),
     staticSpawnBound: (...args) => m["staticSpawnBound"](...args),
-    readPluginChannelsEnabled: () => m["withEndpointServeExecutor"](async ({ nc }) =>
-      (await readPluginChannelSpaceState(await jetstreamManager(nc), m["config"].space)).state.enabled),
+    readChannelMode: async () => {
+      const space = m["config"].space;
+      try {
+        const record = await m["withEndpointServeExecutor"](async ({ nc }) => ({ space, ...await readPluginChannelSpaceState(await jetstreamManager(nc), space) }));
+        return { enabled: record.state.enabled, record };
+      } catch (e) {
+        return { refusal: `plugin-channel-state-unavailable: ${rejectionText(e)}` };
+      }
+    },
   };
 }
 
@@ -168,6 +178,7 @@ export class PersonaCatalog {
     let channels = channelsOf(composed.def);
     if (composed.def.capabilities?.length || composed.def.endpoints !== undefined || channels.allowSubscribe.length || channels.allowPublish.length) {
       const refusal = await this.definerGrantRefusal(caller, authenticated);
+      if (typeof refusal !== "function") return refusal;
       composed = compose();
       if ("reply" in composed) return composed.reply;
       channels = channelsOf(composed.def);
@@ -213,20 +224,16 @@ export class PersonaCatalog {
    *  own ledger row's scope and channel lists, with `admin` exempt. A user-auth persona
    *  cannot name `endpoints` at all, `[]` included (SPEC 13.15). A hosted manager reads no ledger, so
    *  it refuses. A later spawn of the persona is bounded again against its own spawner. */
-  private async definerGrantRefusal(caller: string, authenticated: EpCaller | undefined): Promise<(grant: PersonaGrant) => string | undefined> {
+  private async definerGrantRefusal(caller: string, authenticated: EpCaller | undefined): Promise<((grant: PersonaGrant) => string | undefined) | ControlReply> {
     if (this.meshMode === "open") return () => undefined;
     if (this.meshMode === "static") {
       const run = await this.spawnRun(authenticated, undefined);
       const bound = await this.staticSpawnBound(authenticated, run !== undefined && "admission" in run ? run : undefined);
-      const routed = bound.kind === "bounded" && await this.deps.readPluginChannelsEnabled();
+      const channelMode = bound.kind === "bounded" ? await this.deps.readChannelMode() : { enabled: false };
+      if ("refusal" in channelMode) return definerUnreadable(channelMode.refusal);
       return ({ capabilities, endpoints, allowSubscribe, allowPublish }) => {
         const grant = { capabilities, allowSubscribe, allowPublish, ...(endpoints.length ? { endpoints } : {}) };
-        if (!routed || bound.kind !== "bounded")
-          return this.parts.seatLaunch.spawnBoundRefusal(bound, grant, false, "define-persona");
-        try {
-          const over = grantOverreach(this.config.space, bound.caller, bound.ceiling, grant, true);
-          return over.length ? `define-persona: this persona grants more than the definer holds: ${over.map(({ field, value }) => `${field} ${value}`).join(", ")}.` : undefined;
-        } catch (e) { return `define-persona: ${rejectionText(e)}`; }
+        return this.parts.seatLaunch.spawnBoundRefusal(bound, grant, false, channelMode, "define-persona");
       };
     }
     if (this.remoteAuthority)
@@ -237,7 +244,9 @@ export class PersonaCatalog {
           : undefined;
     const p = parsePrincipalKey(caller);
     const held = p ? await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, this.config.space), owner: p.owner, actor: p.actor }) : undefined;
-    const pluginChannelsEnabled = held !== undefined && await this.deps.readPluginChannelsEnabled();
+    const channelMode = held !== undefined ? await this.deps.readChannelMode() : { enabled: false };
+    if ("refusal" in channelMode) return definerUnreadable(channelMode.refusal);
+    const pluginChannelsEnabled = channelMode.enabled;
     return ({ capabilities, namesEndpoints, allowSubscribe, allowPublish }) => {
       if (namesEndpoints) return userMeshEndpointsRefusal("define-persona");
       const admin = held?.scope.includes("admin") === true;

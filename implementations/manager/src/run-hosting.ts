@@ -47,6 +47,7 @@ import { WorkflowHandoverGate, type WorkflowReleaseOutcome } from "./run-hosting
 import { readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery, type InterruptedRunRecovery, type InterruptedRunRecoveryRead } from "./interrupted-run-recovery.js";
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
 import type { HostedRun } from "./hosted-run.js";
+import { mintRunMediatorCreds } from "./plugin-channel-mode.js";
 import { startedBy } from "./run-resume-caller.js";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
@@ -1019,7 +1020,7 @@ export class RunHosting {
       }
       if (run.mediatorCreds !== undefined && inspectCredHealth(run.mediatorCreds).state !== "healthy") {
         try {
-          run.mediatorCreds = await mintCreds(auth, run.mediatorIdentity, "run-mediator", { runMediator: pin });
+          run.mediatorCreds = await mintRunMediatorCreds(this.ctx.space, this.ctx.servers, auth, run.mediatorIdentity, pin);
         } catch (e) {
           this.ctx.log(`! run-mediator renewal for ${run.runId}: ${rejectionText(e)}`);
         }
@@ -1208,9 +1209,8 @@ export class RunHosting {
       : undefined;
     const placement = slot.placements.length === 1 ? { instanceId: slot.placements[0]!.instanceId } : undefined;
     const mediatorCreds = issued ? issued.mediator : auth
-      ? await mintCreds(auth, mediatorIdentity, "run-mediator", {
-          runMediator: { endpoint: this.ctx.endpoint, runId: req.runId, takeoverId, instanceId: this.ctx.instanceId, epoch: req.epoch, ...(placement !== undefined ? { placement } : {}) },
-        })
+      ? await mintRunMediatorCreds(this.ctx.space, this.ctx.servers, auth, mediatorIdentity,
+          { endpoint: this.ctx.endpoint, runId: req.runId, takeoverId, instanceId: this.ctx.instanceId, epoch: req.epoch, ...(placement !== undefined ? { placement } : {}) })
       : undefined;
     // The attempt's coordinates on the slot before the connection: the renewal loop re-mints from
     // these, and the epoch is a per-attempt fact.
