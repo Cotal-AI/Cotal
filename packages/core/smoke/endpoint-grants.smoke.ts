@@ -161,7 +161,7 @@ c("the launcher pin adds one publish row overall: six instance self rows and exa
   }) as { pub: { allow: string[] } }).pub.allow.length + 1,
   { before: (permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, { lifecycleUid: caller.uid }) as { pub: { allow: string[] } }).pub.allow.length, after: pinnedPermissions.pub.allow.length });
 c("a callout agent ignores the static launcher pin and retains its class baseline",
-  ((permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid, readerId: "readerconn" }, { managerInstanceId: IID }) as { pub: { allow: string[] } }).pub.allow
+  (permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid, readerId: "readerconn" }, { managerInstanceId: IID }) as { pub: { allow: string[] } }).pub.allow
     .includes(`cotal.demo.ep.one.manager.turn-pending.self.u_abc.cli.${UID}.*`));
 c("the spawn set: spawn and resolve-agent are UNTARGETED (virgin child); despawn/attach ride owner-mode (no owner-stop synonym of despawn); define/remove persona + inspect + list-personas + show-persona + goal-result ride untargeted (the 1c table's connector reads)",
   spawnCallerCapabilities("u_abc").length === 10

@@ -182,7 +182,7 @@ const M = mgr as unknown as {
     freeSlot: (a: unknown, floor: boolean, cause: import("../src/manager.js").FreeSlotCause) => void;
   };
 };
-M.managerInstanceId = "smoke-manager-instance";
+M.managerInstanceId = "m".repeat(26);
 
 // The real delivery-admin executor is covered by the restart/eviction suites. This lifecycle suite
 // grades the terminal's use of the seam and its ordering. Default verified-gone keeps existing cells
