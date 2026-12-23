@@ -1,5 +1,51 @@
 # @cotal-ai/auth
 
+## 0.224.3
+
+### Patch Changes
+
+- d1556c8: A space comes online on a connection where the sign-in service answers slowly. A Manager's start gave up when its sign-in proof took longer than 30 seconds, and the next start began again from nothing. It now waits up to 50 seconds. Any other request that asks for a proof still starts with the default of 30 seconds, and `COTAL_IDP_TIMEOUT_MS` still sets both.
+- 8dacbe6: Before you sign out, Cotal shows which running agents will stop, in the desktop app and with `cotal logout`, and names any space it couldn’t check. If your account or the running agents change after that, nothing is stopped or signed out, and Cotal asks you to review the list again. If the desktop app can’t read the files it needs for sign-out, it offers to sign out on this computer only, with its own review.
+- Updated dependencies [464d1f0]
+- Updated dependencies [d1556c8]
+  - @cotal-ai/core@0.224.3
+  - @cotal-ai/workspace@0.224.3
+  - @cotal-ai/lang@0.224.3
+
+## 0.224.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.224.2
+  - @cotal-ai/lang@0.224.2
+  - @cotal-ai/workspace@0.224.2
+
+## 0.224.1
+
+### Patch Changes
+
+- Updated dependencies [5717720]
+  - @cotal-ai/core@0.224.1
+  - @cotal-ai/workspace@0.224.1
+  - @cotal-ai/lang@0.224.1
+
+## 0.224.0
+
+### Patch Changes
+
+- Updated dependencies [7e0bb8b]
+  - @cotal-ai/core@0.224.0
+  - @cotal-ai/workspace@0.224.0
+  - @cotal-ai/lang@0.224.0
+
+## 0.223.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.223.1
+  - @cotal-ai/lang@0.223.1
+  - @cotal-ai/workspace@0.223.1
+
 ## 0.223.0
 
 ### Patch Changes

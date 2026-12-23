@@ -37,6 +37,7 @@ import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smo
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
+import { withRequestAccount } from "./_request-account.js";
 import { bindReference, referenceBinding } from "./_reference-bind.js";
 
 const EXPECTED_CELLS = 26;
@@ -72,9 +73,10 @@ const broker = await createBrokerAuth("artifacts-store-change");
 const space = `artchg-${Date.now()}`;
 const account = await createSpaceAccountAuth(broker, space);
 const auth = composeSpaceAuth(broker, account);
+const requestAccount = await withRequestAccount(broker, account, auth);
 const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const confPath = join(brokerDir, "server.conf");
-writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js") }));
+writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: requestAccount.extraAccounts }));
 const nats = spawn("nats-server", ["-c", confPath], { stdio: "ignore" });
 const release = teardownOnSignal(nats, brokerDir);
 const daemonLog: string[] = [];
@@ -103,6 +105,7 @@ try {
   await provisionerEp.start();
 
   const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
+  await requestAccount.save(store);
   const composition = { injected: true as const };
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
   await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));

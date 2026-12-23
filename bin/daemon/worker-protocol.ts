@@ -1,9 +1,10 @@
 import { dirname, join } from "node:path";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, type DaemonRequest, type DaemonResponse, type DaemonStatus, type ServiceConnectionResult } from "./protocol.js";
 
-export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1, 2];
-export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1, 2];
+export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1, 2, 3];
+export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1, 2, 3];
 export const MANAGER_START_ADMISSION_PROTOCOL = 2;
+export const LOGOUT_REVIEW_PROTOCOL = 3;
 
 export type WorkerRequest = Exclude<DaemonRequest, { op: "daemon-stop" | "daemon-retain-stop" | "service-hold-admission" | "restore-lifetime" | "status-watch" | "daemon-handoff" | "ack" }>;
 
@@ -70,6 +71,7 @@ export function workerRequestMutates(request: WorkerRequest): boolean {
     case "connect-check":
     case "login-start":
     case "login-cancel":
+    case "logout-review":
     case "agent-app-sign-in-cancel":
     case "manager-status":
     case "service-status":
