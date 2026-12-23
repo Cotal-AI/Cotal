@@ -155,8 +155,8 @@ export class IndexRows {
   }
 
   /** The latest message on exactly `key`, by a scan: for a connection that holds no keyed get. */
-  async one(key: string, opts?: { anyStore?: boolean }): Promise<IndexEntry | undefined> {
-    return (await this.scan(key, opts)).find((e) => e.key === key);
+  async one(key: string): Promise<IndexEntry | undefined> {
+    return (await this.scan(key)).find((e) => e.key === key);
   }
 
   /** Write `row` on `key`. With `previousSeq` the key must still be at that revision (0: it never held
