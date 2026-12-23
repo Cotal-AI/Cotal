@@ -1324,6 +1324,7 @@
     "smoke:auth-oracle-order:live": "tsx implementations/cli/smoke/auth-oracle-order-live.smoke.ts",
     "smoke:foreground-up-signals:live": "tsx implementations/cli/smoke/foreground-up-signals-live.smoke.ts",
     "smoke:foreground-auth-relaunch:live": "tsx implementations/cli/smoke/foreground-auth-relaunch-live.smoke.ts",
+    "smoke:foreground-delivery-lease-cap-observation": "tsx implementations/cli/smoke/foreground-delivery-lease-cap-observation.smoke.ts",
     "smoke:up-auth-member-recovery:live": "tsx implementations/cli/smoke/up-auth-member-recovery-live.smoke.ts",
     "smoke:foreground-up-running:live": "tsx implementations/cli/smoke/foreground-up-running-live.smoke.ts",
     "smoke:legacy-root-upgrade:live": "tsx implementations/cli/smoke/legacy-root-upgrade-live.smoke.ts",
