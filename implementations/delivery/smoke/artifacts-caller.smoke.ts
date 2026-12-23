@@ -212,10 +212,12 @@ try {
   const replies: Msg[] = [];
   aliceRaw.nc.subscribe(epCallerReplyFilter(space, alice.caller), { callback: (_e, m) => { replies.push(m); } });
   await aliceRaw.nc.flush();
-  const body = (file: string) => {
-    const env = JSON.parse(dec(pin.data)) as { id: string; args: { digest: string } };
-    return enc(JSON.stringify({ ...env, id: randomUUID().replace(/-/g, ""), args: { ...env.args, digest: file } }));
+  const body = (file: string, id = randomUUID()) => {
+    const env = JSON.parse(dec(pin.data)) as { args: { digest: string } };
+    return enc(JSON.stringify({ ...env, id, args: { ...env.args, digest: file } }));
   };
+  // Alice's reply rail carries the replies to all her calls, so an answer counts by its request's id.
+  const answered = (id: string) => replies.some((m) => (JSON.parse(dec(m.data)) as { id?: string }).id === id);
   const statement = JSON.parse(pin.headers!.get(REQUEST_INFO_HEADER)) as Record<string, unknown>;
   const withHeader = (...values: [string, unknown][]): MsgHdrs => { const h = headers(); for (const [name, value] of values) h.append(name, JSON.stringify(value), Match.Exact); return h; };
   const asBob = { ...statement, user: idFromCreds(bob.creds), tags: [`principal:${DEV_OWNER}.bob`] };
@@ -225,12 +227,12 @@ try {
     ["one statement of its own", withHeader([REQUEST_INFO_HEADER, asBob])],
     ["two statements of its own", withHeader([REQUEST_INFO_HEADER, asBob], [REQUEST_INFO_HEADER, asBob])],
   ] as const) {
-    const file = await attach("own.bin"), before = replies.length;
-    aliceRaw.nc.publish(pin.subject, body(file), { headers: h });
-    const answered = await until(() => replies.length > before);
+    const file = await attach("own.bin"), id = randomUUID();
+    aliceRaw.nc.publish(pin.subject, body(file, id), { headers: h });
+    const ok = await until(() => answered(id));
     const got = lastOf(ARTIFACTS_PIN_COMMAND)!;
     check(`a request with ${what} arrives with the broker's alone, and runs for the agent that sent it`,
-      answered && JSON.stringify(statedPublisher(got.headers, auth.account.pub)) === JSON.stringify({ principal: `${DEV_OWNER}.alice` }) && (await pinned(file)) === true, got.headers?.values(REQUEST_INFO_HEADER));
+      ok && JSON.stringify(statedPublisher(got.headers, auth.account.pub)) === JSON.stringify({ principal: `${DEV_OWNER}.alice` }) && (await pinned(file)) === true, got.headers?.values(REQUEST_INFO_HEADER));
   }
   {
     const file = await attach("spelled.bin");
@@ -242,11 +244,11 @@ try {
   }
 
   // Every statement but the right one: no effect, no reply.
-  const publishInside = async (h: MsgHdrs | undefined, subject = pin.subject) => {
-    const before = replies.length;
-    inside.nc.publish(subject, body(digest), h ? { headers: h } : {});
+  const publishInside = async (h: MsgHdrs | undefined) => {
+    const id = randomUUID();
+    inside.nc.publish(pin.subject, body(digest, id), h ? { headers: h } : {});
     await inside.nc.flush();
-    return () => replies.length > before;
+    return id;
   };
   const wrong: [string, MsgHdrs | undefined][] = [
     ["no statement", undefined],
@@ -261,16 +263,16 @@ try {
     ["the right statement twice", withHeader([REQUEST_INFO_HEADER, statement], [REQUEST_INFO_HEADER, statement])],
   ];
   for (const [what, h] of wrong) {
-    const answered = await publishInside(h);
+    const id = await publishInside(h);
     await wait(400);
-    check(`${what}: no reply`, !answered());
+    check(`${what}: no reply`, !answered(id));
   }
   check("and none of them had an effect", (await pinned(digest)) === false);
   check("the daemon logs that it refused such requests, one line a minute, without their content",
     refusedLines.length === 1 && refusedLines[0]!.includes(`${ARTIFACTS_ENDPOINT}.${ARTIFACTS_PIN_COMMAND}`) && !refusedLines[0]!.includes(digest.slice(7)) && !refusedLines[0]!.includes("alice"), refusedLines);
   {
-    const answered = await publishInside(withHeader([REQUEST_INFO_HEADER, statement]));
-    const ok = await until(answered);
+    const id = await publishInside(withHeader([REQUEST_INFO_HEADER, statement]));
+    const ok = await until(() => answered(id));
     check("the same request with the right statement is answered and runs", ok && (await pinned(digest)) === true, replies.at(-1) && dec(replies.at(-1)!.data));
   }
 
