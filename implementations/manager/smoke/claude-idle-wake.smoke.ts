@@ -135,11 +135,25 @@ try {
         }
       } finally { await new Promise<void>((resolve) => standIn.server.close(() => resolve())); }
     }
+    type LiveAgent = { control?: Parameters<typeof controlWakeStatus>[0]; handle: { startupOutcome?(): string } };
+    const liveAgents = (manager as unknown as { agents: Map<string, LiveAgent> }).agents;
     const started = new Map<string, Awaited<ReturnType<Manager["startAgent"]>>>();
-    for (const name of names.filter((item) => item !== "idle-command-late-no-channel"))
-      started.set(name, await manager.startAgent({ name, agent: "claude", events: false }));
+    let pendingVerdict: string | undefined;
+    for (const name of names.filter((item) => item !== "idle-command-late-no-channel")) {
+      if (name !== "idle-command-pending-no-channel") {
+        started.set(name, await manager.startAgent({ name, agent: "claude", events: false }));
+        continue;
+      }
+      let settled = false;
+      const start = manager.startAgent({ name, agent: "claude", events: false }).finally(() => { settled = true; });
+      while (!settled) {
+        pendingVerdict = liveAgents.get(name)?.handle.startupOutcome?.() ?? pendingVerdict;
+        await wait(25);
+      }
+      pendingVerdict = liveAgents.get(name)?.handle.startupOutcome?.() ?? pendingVerdict;
+      started.set(name, await start);
+    }
     const lateStart = manager.startAgent({ name: "idle-command-late-no-channel", agent: "claude", events: false });
-    const liveAgents = (manager as unknown as { agents: Map<string, { control?: Parameters<typeof controlWakeStatus>[0] }> }).agents;
     let beforeLateAttach: Awaited<ReturnType<typeof controlWakeStatus>> | undefined;
     assert.ok(await until(async () => {
       const control = liveAgents.get("idle-command-late-no-channel")?.control;
@@ -163,7 +177,8 @@ try {
     assert.equal(started.get("idle-channel-no-reader")?.ok, true, "a confirmed Channel needs no command reader");
     assert.equal(started.get("idle-command-drop-no-channel")?.ok, true);
     assert.equal(started.get("idle-command-late-no-channel")?.ok, true, "a reader that attaches inside the existing deadline keeps the seat");
-    assert.equal(started.get("idle-command-pending-no-channel")?.ok, true, "a pending startup keeps its prior behavior instead of claiming Channels are off");
+    const pendingReply = started.get("idle-command-pending-no-channel");
+    assert.equal(pendingReply?.ok, true, `a pending startup keeps its prior behavior instead of claiming Channels are off: ${JSON.stringify({ error: pendingReply?.error, startupOutcome: pendingVerdict })}`);
 
     for (const name of names.slice(0, 4)) assert.ok(await until(() => row(name)?.status === "idle", 10_000), `${name} is idle`);
     await sent("idle-command-no-channel", "one idle message");
