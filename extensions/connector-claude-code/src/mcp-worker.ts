@@ -126,11 +126,11 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     agent,
     async start(): Promise<void> {
       await openCommandSocket();
-      void agent.start().catch(() => {});
+      void agent.start().catch((error) => surface.startRefused(error));
     },
     async startFromHandoff(): Promise<void> {
       await openCommandSocket();
-      void agent.start().catch(() => {});
+      void agent.start().catch(() => {}); // The readiness wait below reports the refusal.
       await agent.waitUntilConnected(15_000);
     },
     async callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {

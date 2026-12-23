@@ -1,5 +1,5 @@
 import { CotalEndpoint, DEV_OWNER, PLUGIN_CHANNEL_ROOT, type ChannelRegistryRead, channelBucket, chatStream, credsClaims, dialerFor, dmStream, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, presenceBucket, standaloneConnectOpts, subjectMatches, taskStream } from "@cotal-ai/core";
-import { CommandFailure, endpointAuth, type Connection } from "@cotal-ai/workspace";
+import { CommandFailure, endpointAuth, spaceStreamsExpected, type Connection } from "@cotal-ai/workspace";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { c } from "../ui.js";
@@ -93,6 +93,13 @@ export async function streamStateAt(conn: Connection, name: string): Promise<"pr
 /** Whether the chat stream of `conn`'s space is confirmed missing. */
 async function chatStreamGoneAt(conn: Connection): Promise<boolean> {
   return (await streamStateAt(conn, chatStream(conn.space))) === "missing";
+}
+
+/** The refusal for a read of `conn`'s space that found a stream missing, once its chat stream is
+ *  confirmed missing too, as a space delete leaves it. Undefined for any other failure. */
+export async function missingStreams(conn: Connection, error: unknown): Promise<CommandFailure | undefined> {
+  if (!isStreamNotFound(error) || !spaceStreamsExpected(conn.space, conn.mode)) return undefined;
+  return await chatStreamGoneAt(conn) ? streamsAbsent(conn) : undefined;
 }
 
 /** The refusal for a space whose broker answered no read of it while its chat stream was not found
@@ -193,6 +200,9 @@ export async function openTransient(
     // nothing answers either while the broker's JetStream is stopped, as nats-server stops it after a
     // store write it could not make. Only the chat stream's own not-found says the streams are gone.
     if (once && noResponders(e)) throw await chatStreamGoneAt(conn) ? streamsAbsent(conn) : jetStreamUnanswered(conn);
+    // A watch opens its bucket first, so it is told the stream is missing.
+    const missing = await missingStreams(conn, e);
+    if (missing) throw missing;
     if (once && raw instanceof AfterOpen && e instanceof TimeoutError) {
       const registry = opts.presenceOnly ? "presence" : "presence or channel registry";
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the broker connection opened, but the ${registry} read timed out`, {

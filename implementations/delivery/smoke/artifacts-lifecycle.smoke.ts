@@ -129,7 +129,7 @@ try {
   const verbs = new ArtifactVerbs({
     space, stores: () => ({ index, objects }), locks,
     fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }),
-    mayReadChannel: async () => {}, liveLifecycle: async () => { throw new Error("this cell names no peer"); },
+    mayReadChannel: async () => {},
     readChatEntry: async (seq) => chat.get(seq),
     hold: (point) => hold(point),
   });
@@ -217,7 +217,7 @@ try {
     // refuses at put-begin, before any byte is staged. The real handler over a connection reporting it.
     const small = new ArtifactObjects({ info: { max_payload: 1_000 } } as unknown as NatsConnection, space, { info: { max_payload: 1_000 } } as unknown as NatsConnection);
     const smallVerbs = new ArtifactVerbs({ space, stores: () => ({ index, objects: small }), locks: new DigestLocks(),
-      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, liveLifecycle: async () => { throw new Error("this cell names no peer"); }, readChatEntry: async () => undefined });
+      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, readChatEntry: async () => undefined });
     const refused = await refusal(smallVerbs.putBegin(s)(ctx(dave, { name: "s", mediaType: "x/y", size: 10, digest: sha(bytesOf(10, 7)) })));
     check("on a broker limit below this artifact's stored chunk, put-begin refuses before staging, resource-exhausted, not-executed, naming the limit",
       /"code":"resource-exhausted"/.test(refused) && /payload limit is too small for this artifact: its max_payload is 1000 bytes, and storing 10 bytes needs at least 1034/.test(refused) && /not-executed/.test(refused)
@@ -226,7 +226,7 @@ try {
     const info = { max_payload: 1 << 20 };
     const dropping = new ArtifactObjects({ info } as unknown as NatsConnection, space, { info } as unknown as NatsConnection);
     const droppingVerbs = new ArtifactVerbs({ space, stores: () => ({ index, objects: dropping }), locks: new DigestLocks(),
-      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, liveLifecycle: async () => { throw new Error("this cell names no peer"); }, readChatEntry: async () => undefined });
+      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, readChatEntry: async () => undefined });
     const bytes = bytesOf(10, 9), d = sha(bytes);
     const { uploadId } = await droppingVerbs.putBegin(s)(ctx(dave, { name: "s", mediaType: "x/y", size: 10, digest: d }));
     await droppingVerbs.putChunk(s)(ctx(dave, { uploadId, seq: 0, data: Buffer.from(bytes).toString("base64") }));
@@ -313,7 +313,7 @@ try {
     const st = await stage(dave, bytes, [4_000]);
     const slowFence = new ArtifactVerbs({ space, stores: () => ({ index, objects }), locks,
       fenceCaller: async (c) => { await hold("caller-admitted"); return { owner: c.owner, actor: c.actor, uid: c.uid }; },
-      mayReadChannel: async () => {}, liveLifecycle: async () => { throw new Error("this cell names no peer"); }, readChatEntry: async () => undefined });
+      mayReadChannel: async () => {}, readChatEntry: async () => undefined });
     // The same staged upload, reached through the handler of a generation that is about to end.
     (slowFence as unknown as { staging: unknown }).staging = verbs.staging;
     const held = arm("caller-admitted");
@@ -348,7 +348,7 @@ try {
     const info = { max_payload: 1 << 20 };
     const shrinking = new ArtifactObjects(new Proxy(nc!, { get: (t, p) => p === "info" ? info : Reflect.get(t, p) }) as NatsConnection, space, nc!);
     const shrinkVerbs = new ArtifactVerbs({ space, stores: () => ({ index, objects: shrinking }), locks,
-      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, liveLifecycle: async () => { throw new Error("this cell names no peer"); }, readChatEntry: async () => undefined,
+      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, readChatEntry: async () => undefined,
       hold: (point) => hold(`shrink-${point}`) });
     const bytes = bytesOf(4_000, 63), d = sha(bytes);
     const { uploadId } = await shrinkVerbs.putBegin(s)(ctx(dave, { name: "g", mediaType: "x/y", size: bytes.byteLength, digest: d }));
