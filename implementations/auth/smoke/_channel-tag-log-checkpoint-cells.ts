@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { cpSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { jetstreamManager } from "@nats-io/jetstream";
 import { enterChannelTagWrite } from "../src/channel-tag-entry.js";
 import { checkpointRequestLog, openRequestLog, readRequestLog, type RequestLogHistory } from "../src/channel-tag-log-broker.js";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
@@ -847,14 +848,19 @@ async function restoredCheckpoint() {
       const current = await fixture(broker, account, { maxRetainedMessages: 6 });
       f = current;
       assert(policyModule && current.pinnedStore);
+      const { openChannelTagPolicyStore } = policyModule;
       await appendControl(current.pinnedStore);
       await appendControl(current.pinnedStore);
       await appendControl(current.pinnedStore);
       const live = join(broker.dir, "js-primary"), saved = join(broker.dir, "checkpoint-copy");
+      const beforeTip = await current.manager.streams.getMessage(current.stream, { last_by_subj: current.subject });
+      assert(beforeTip?.header);
       if (restore === "before") cpSync(live, saved, { recursive: true });
       await forceCheckpoint(current);
       const expected = await current.pinnedStore.read();
       assert(expected);
+      const afterTip = await current.manager.streams.getMessage(current.stream, { last_by_subj: current.subject });
+      assert(afterTip?.header);
       if (restore === "after") cpSync(live, saved, { recursive: true });
       await broker.stopBroker();
       renameSync(live, join(broker.dir, "newer"));
@@ -862,11 +868,15 @@ async function restoredCheckpoint() {
       await broker.restartBroker();
       const connection = await openConnection(broker, account);
       try {
+        const inspector = await (await jetstreamManager(connection.nc)).streams.getMessage(current.stream, { last_by_subj: current.subject });
+        const wanted = restore === "before" ? beforeTip : afterTip;
+        assert.deepEqual({ seq: inspector?.seq, id: inspector?.header?.get("Nats-Msg-Id"), body: inspector?.data },
+          { seq: wanted.seq, id: wanted.header.get("Nats-Msg-Id"), body: wanted.data });
         if (restore === "before") {
-          await assert.rejects(() => policyModule.openChannelTagPolicyStore({ ...current.openOptions, ...connection }),
+          await assert.rejects(() => openChannelTagPolicyStore({ ...current.openOptions, ...connection }),
             /checkpoint cannot prove current history/);
         } else {
-          const reopened = await policyModule.openChannelTagPolicyStore({ ...current.openOptions, ...connection });
+          const reopened = await openChannelTagPolicyStore({ ...current.openOptions, ...connection });
           assert.deepEqual(await reopened.read(), expected);
           await appendControl(reopened);
         }
@@ -903,21 +913,38 @@ async function lostCheckpointAck(broker: HostedAuthFixture, account: HostedAuthA
         else assert.deepEqual(result, reply("unknown", "U"));
       } finally { nc.request = request; }
       assert.equal(checkpoints, 1);
+      assert.equal(infoFailed, !readable);
       const history = await secondHistory(f);
       const first = await firstRetained(f);
+      const state = (await f.manager.streams.info(f.stream)).state;
+      assert.equal(first.kind, "checkpoint");
+      assert.equal(first.position, state.last_seq);
       assert.equal(history.points.filter(point => point.seq === first.position).length, 1);
-      if (!readable) assert.equal(history.snapshot?.head.registrations[JSON.stringify(["person", person.id, operation(91)])], undefined);
+      const snapshot = history.snapshot;
+      assert(snapshot);
+      const key = JSON.stringify(["person", person.id, operation(readable ? 90 : 91)]);
+      if (readable) assert(snapshot.head.registrations[key]);
+      else assert.equal(snapshot.head.registrations[key], undefined);
     } finally { await f.close(); }
   }
 }
 
 async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const expectedRevision = "9007199254740992";
   const attempt = async (maxHeadBytes: number) => {
     const f = await fixture(broker, account, { maxHeadBytes, maxRetainedMessages: 12 });
     try {
       const before = (await f.manager.streams.info(f.stream)).state.last_seq;
-      const result = await f.call(person, "submit", "size", operation(100), "7");
-      return { result, sent: (await f.manager.streams.info(f.stream)).state.last_seq - before };
+      let publishes = 0;
+      const nc = f.writer.nc, request = nc.request;
+      nc.request = function(subject, data, options) {
+        if (subject === f.subject) publishes++;
+        return request.call(this, subject, data, options);
+      };
+      let result: Awaited<ReturnType<Fixture["call"]>>;
+      try { result = await f.call(person, "submit", "size", operation(100), expectedRevision); }
+      finally { nc.request = request; }
+      return { result, publishes, before, after: (await f.manager.streams.info(f.stream)).state.last_seq };
     } finally { await f.close(); }
   };
   let low = 1024, high = 16_384;
@@ -925,17 +952,31 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
     const middle = Math.floor((high + low) / 2);
     if ((await attempt(middle)).result.kind === "registered") high = middle; else low = middle;
   }
-  assert.equal((await attempt(low)).sent, 0);
+  const below = await attempt(low);
+  assert.deepEqual(below.result, reply("size", "V"));
+  assert.equal(below.publishes, 0);
+  assert.equal(below.after, below.before);
   const f = await fixture(broker, account, { maxHeadBytes: high, maxRetainedMessages: 12 });
   try {
     assert(policyModule && f.pinnedStore);
-    const original = await f.register(person, "9007199254740992");
+    const original = await f.register(person, expectedRevision);
     await withholdAndDrain(f, "terminal", async () => { assert.equal((await decide(f, original, await pin(f))).kind, "unresolved"); });
+    const marker = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
+    assert.equal(marker?.header?.get(eventHeader)?.split(":", 1)[0], "prepare");
     f.loseOwner();
     const ticket = f.abandoned.at(-1);
     assert(ticket);
     await recoverChannelTagEntries(f.pinnedStore, ticket);
+    const history = await secondHistory(f), allocation = history.rows.get(original.attempt);
+    assert(allocation?.recovery);
+    const recovery = await f.manager.streams.getMessage(f.stream, { seq: allocation.recovery.position });
+    const terminal = await f.manager.streams.getMessage(f.stream, { seq: allocation.recovery.position + 1 });
+    assert.equal(recovery?.header?.get(eventHeader)?.split(":", 1)[0], "recovery");
+    assert.equal(terminal?.header?.get(eventHeader)?.split(":", 1)[0], "terminal");
     await forceCheckpoint(f);
+    const checkpoint = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
+    assert.equal(checkpoint?.header?.get(eventHeader)?.split(":", 1)[0], "checkpoint");
+    assert.equal(checkpoint.header?.get("Nats-Rollup"), "sub");
     const second = await secondHistory(f);
     assert.deepEqual(second.snapshot?.head, (await f.pinnedStore.read())?.head);
     assert.deepEqual([...second.rows], [...(await readRequestLog(await openRequestLog({ ...f.openOptions, ...f.writer }))).rows]);

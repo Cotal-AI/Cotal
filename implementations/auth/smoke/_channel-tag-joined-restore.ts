@@ -369,7 +369,8 @@ async function sharedBerth(broker: HostedAuthFixture, account: HostedAuthAccount
       assert.deepEqual({ first: state.first_seq, last: state.last_seq, messages: state.messages },
         { first: checkpointed.position, last: checkpointed.position, messages: 1 });
       const checkpoint = await f.manager.streams.getMessage(f.stream, { seq: checkpointed.position });
-      assert.equal(checkpoint?.header?.get(eventHeader)?.split(":", 1)[0], "checkpoint");
+      assert(checkpoint?.header);
+      assert.equal(checkpoint.header.get(eventHeader)?.split(":", 1)[0], "checkpoint");
       assert.equal(checkpoint.header?.get("Nats-Rollup"), "sub");
       assert.equal(await recoverChannelTagEntries(f.authority.store, { owner: f.authority.owner }), "owed");
       assert.deepEqual(await f.read(), checkpointed);
