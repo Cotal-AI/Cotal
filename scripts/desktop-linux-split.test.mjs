@@ -168,6 +168,8 @@ test('every Linux proof still runs, once, in a job the stage job waits for, and 
   const where = [
     ['pnpm smoke:daemon-transport', 'linux-daemon'], ['pnpm smoke:daemon-install-native', 'linux-daemon'], ['pnpm smoke:daemon-repair-takeover', 'linux-daemon'],
     ['pnpm smoke:daemon-lost-home-recovery', 'linux-daemon'],
+    ['COTAL_SMOKE_TEST_OWNED_STATE=0 pnpm exec tsx bin/smoke/update-linux-package.smoke.ts', 'linux-daemon'],
+    ['COTAL_SMOKE_TEST_OWNED_STATE=1 pnpm exec tsx bin/smoke/update-linux-package.smoke.ts', 'linux-daemon'],
     ['--runtime-copy-only', 'linux-daemon'], ['--runtime-owner-only', 'linux-daemon'], ['daemon-pnpm-runtime.smoke.ts', 'linux-daemon'], ['pnpm smoke:daemon-desktop-agent-apps', 'linux-systemd-hosted'],
     ['pnpm --dir desktop test', 'linux-desktop-unit'], ['cargo test --locked', 'linux-desktop-unit'],
     ['smoke:daemon-installed-systemd', 'linux-systemd-installed'],

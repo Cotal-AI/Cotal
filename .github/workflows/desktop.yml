@@ -76,6 +76,8 @@ on:
       - 'implementations/cli/src/commands/setup-current-connectors.ts'
       - 'implementations/cli/src/commands/setup-harness-readiness.ts'
       - 'implementations/cli/src/commands/update.ts'
+      - 'implementations/cli/src/commands/update-linux-package.ts'
+      - 'bin/smoke/update-linux-package.smoke.ts'
       - 'implementations/cli/src/commands/spawn.ts'
       - 'implementations/cli/src/lib/manifest/apply.ts'
       - 'implementations/cli/src/lib/spawn-defaults.ts'
@@ -879,6 +881,14 @@ jobs:
           pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-owner-only
       - name: Verify retention from a pnpm global installation
         run: pnpm exec tsx bin/smoke/daemon-pnpm-runtime.smoke.ts
+      # Last in the job: it leaves the system updater's state folder on this disposable machine.
+      - name: Verify cotal update against the Linux system updater, without and with its state folder
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test ! -e /var/lib/cotal-package-update
+          COTAL_SMOKE_TEST_OWNED_STATE=0 pnpm exec tsx bin/smoke/update-linux-package.smoke.ts
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /var/lib/cotal-package-update
+          COTAL_SMOKE_TEST_OWNED_STATE=1 pnpm exec tsx bin/smoke/update-linux-package.smoke.ts
   linux-systemd-installed:
     if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
