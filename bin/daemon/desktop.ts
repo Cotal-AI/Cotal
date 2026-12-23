@@ -8,14 +8,15 @@ import type { Readable, Writable } from "node:stream";
 import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMeshRegistry, readUpdateChoices, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
 import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
-import { daemonConnectionLost, loginViaDaemon, logoutReviewViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
+import { daemonConnectionLost, loginViaDaemon, logoutRepairViaDaemon, logoutReviewViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, nativeDaemonPresence, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
 import { InvalidServiceReceipt, readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { holdServiceAgents, manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
-import { canFixOwnedEntryModeOnPlatform, logoutConsentRefusal, readStoppedDaemonLogoutReview, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
+import { canFixOwnedEntryModeOnPlatform, logoutConsentRefusal, readStoppedDaemonLogoutReview, repairStoppedLogoutAccess, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
+import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
 import { logTimePrefix, nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, isReviewedLogout, LOGOUT_REVIEW_CHANGED, LOGOUT_REVIEW_MISSING, type AgentRowRequest, type DaemonGenerationState, type DaemonResponse, type LogoutReview, type ReviewedLogout } from "./protocol.js";
 import { pickUpOlderService, runSetup } from "./setup.js";
@@ -47,6 +48,7 @@ export type DesktopRequest =
   | { readonly op: "spaces"; readonly refresh?: boolean }
   | { readonly op: "login"; readonly idp: string }
   | { readonly op: "logout-review"; readonly idp: string; readonly localOnly?: boolean }
+  | { readonly op: "logout-repair"; readonly idp: string; readonly targets: readonly FileAccessTarget[] }
   | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly reviewed?: ReviewedLogout }
   | { readonly op: "setup"; readonly space: string; readonly idp: string }
   | { readonly op: "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" | "manager-start"; readonly space: string }
@@ -68,6 +70,10 @@ function parseHandover(value: unknown): { handover?: RepairHandover } {
 export function parseDesktopRequest(value: unknown): DesktopRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("request must be an object");
   const o = value as Record<string, unknown>;
+  if (o.op === "logout-repair") {
+    if (Object.keys(o).length !== 3 || typeof o.idp !== "string" || o.idp.length > 2048 || !isFileAccessTargets(o.targets)) throw new Error("invalid file access repair");
+    return { op: o.op, idp: normalizeIdpUrl(o.idp), targets: o.targets };
+  }
   if (o.op === "about") {
     if (Object.keys(o).some(key => !["op", "ownership"].includes(key)) || (o.ownership !== undefined && typeof o.ownership !== "boolean")) throw new Error("invalid about request");
     return { op: "about", ...(o.ownership === true ? { ownership: true } : {}) };
@@ -428,6 +434,8 @@ export function sanitizeDesktopLogoutError(
   err: LogoutErrorEnvelope | Extract<DaemonResponse, { readonly ok: false }>["error"],
   targetPlatform: NodeJS.Platform = process.platform,
 ): Record<string, unknown> {
+  const repair = isFileAccessTargets(err.repair?.targets) ? { targets: err.repair.targets.map(copyAccessTarget) } : undefined;
+  if (err.code === "REVIEW_REQUIRED" && repair) return { code: err.code, outcome: "refused", message: "Review which files need access restored before making changes.", repair };
   if (err.code === "REVIEW_REQUIRED") return {
     code: err.code, outcome: "refused", message: err.review ? LOGOUT_REVIEW_CHANGED : LOGOUT_REVIEW_MISSING,
     ...(err.review ? { review: desktopLogoutReviewResult(err.review) } : {}),
@@ -498,6 +506,7 @@ export function sanitizeDesktopLogoutError(
       code: err.code,
       ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
       message,
+      ...(fix === "permissions" && repair ? { repair } : {}),
       detail: {
         file,
         fix,
@@ -609,6 +618,26 @@ function desktopLogoutReviewResult({ idp, mode, account, spaces }: LogoutReview)
     account: account.kind === "signed-in" ? { kind: account.kind, owner: account.owner } : { kind: account.kind },
     spaces: spaces.map(({ space, agents }) => ({ space, agents: agents?.map(({ id, name, application }) => ({ id, name, application })) ?? null })),
   };
+}
+
+function copyAccessTarget({ path, kind, from, to }: FileAccessTarget): FileAccessTarget {
+  return { path, kind, from, to };
+}
+
+async function desktopLogoutRepair(req: Extract<DesktopRequest, { op: "logout-repair" }>, client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, home: string | undefined) {
+  const base = { v: 1, event: "result" } as const;
+  let reply: Awaited<ReturnType<typeof logoutRepairViaDaemon>>;
+  try { reply = await logoutRepairViaDaemon({ ...client, ...req }); }
+  catch (error) {
+    const mapped = otherRuntimeRefusal(error, client.paths, home);
+    if (mapped !== error || !(error instanceof EndpointRefusal) || error.code !== "NOT_RUNNING") throw mapped;
+    const stopped = await repairStoppedLogoutAccess({ ...req, paths: client.paths, home: home ?? homeCotalDir(), daemonHome: home });
+    reply = stopped.ok ? stopped : { ok: false, ...stopped.error };
+  }
+  if (!reply.ok) return { ...base, ok: false, error: sanitizeDesktopLogoutError(reply as LogoutErrorEnvelope) };
+  const targets = reply.result.targets.map(row => ({ ...copyAccessTarget(row), outcome: row.outcome }));
+  if (!isFileAccessTargets(targets.map(copyAccessTarget)) || targets.some(row => !["changed", "changed-not-confirmed", "not-changed"].includes(row.outcome))) throw new Error("invalid file access result");
+  return { ...base, ok: true, result: { kind: "logout-repair", targets } satisfies FileAccessResult };
 }
 
 async function desktopLogoutReview(req: Extract<DesktopRequest, { op: "logout-review" }>, client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, home: string | undefined, version: string) {
@@ -993,6 +1022,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     if (req.op === "status-watch") { await watchDesktopStatus(client, opts.version, emit); return; }
     if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version, () => emit({ v: 1, event: "logout-cleanup" }))); return; }
     if (req.op === "logout-review") { emit(await desktopLogoutReview(req, client, home, opts.version)); return; }
+    if (req.op === "logout-repair") { emit(await desktopLogoutRepair(req, client, home)); return; }
     const status = await queryDaemon(client);
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
     if (req.op === "status") { emit({ ...status, event: "result", result: desktopStatus(status.result, opts.version) }); return; }
@@ -1088,7 +1118,7 @@ function updatePolicyFrame(req: Extract<DesktopRequest, { readonly op: "update-p
 
 /** Shared by the app adapter and the ordinary daemon CLI commands. */
 type DesktopExchangeRequest = Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" | "logout-review" } | { readonly space: string }>, { readonly op: "setup" }>;
-type DesktopExchangeResponse = DaemonResponse extends infer Frame ? Frame extends { result: infer Result } ? Omit<Frame, "result"> & { result: Exclude<Result, LogoutReview> } : Frame : never;
+type DesktopExchangeResponse = DaemonResponse extends infer Frame ? Frame extends { result: infer Result } ? Omit<Frame, "result"> & { result: Exclude<Result, LogoutReview | FileAccessResult> } : Frame : never;
 
 export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: Exclude<DesktopExchangeRequest, { op: "logout-review" }>, onConversationCleanup?: () => void): Promise<DesktopExchangeResponse>;
 export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: Extract<DesktopExchangeRequest, { op: "logout-review" }>): Promise<DaemonResponse>;

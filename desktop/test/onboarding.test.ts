@@ -238,7 +238,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       const statusErrorDetail = () => { const detail = options.statusErrorDetail?.(); return detail ? { detail } : {}; };
       const held = options.serviceControl?.(r);
       const serviceControl = held instanceof Promise ? await held : held;
-      if (["agent-stop", "agent-terminal", "logout-review"].includes(r.op) && serviceControl?.error) {
+      if (["agent-stop", "agent-terminal", "logout-review", "logout-repair"].includes(r.op) && serviceControl?.error) {
         return { v: 1, event: "result", ok: false, error: serviceControl.error as Frame["error"] } satisfies Frame;
       }
       if (serviceControl) return ok(serviceControl);
@@ -4435,6 +4435,172 @@ function logoutReviewFixture(idp = COTAL_CLOUD_IDP, mode = "ordinary", spaces: u
   return { kind: "logout-review", idp, mode, account: { kind: "signed-in", owner: "a".repeat(64) }, spaces };
 }
 const logoutReviewAgent = { id: "uid_writer", name: "Writer", application: "codex" };
+
+const blockedFolder = { path: ".", kind: "folder", from: "0200", to: "0700" };
+const blockedFile = { path: "daemon/idp-sessions.json", kind: "file", from: "0200", to: "0600" };
+const accessRefusal = (targets: unknown[]) => ({ error: { code: "DEPENDENCY_UNAVAILABLE", detail: { file: "session", fix: "permissions" }, repair: { targets } } });
+const repairResult = (...targets: unknown[]) => ({ kind: "logout-repair", targets });
+
+for (const signOut of [false, true]) test(`Fix access asks about a newly visible file before ${signOut ? "confirming sign-out" : "canceling sign-out"}`, async () => {
+  let repaired = 0;
+  const a = await app({ installed: true, connected: true, platform: "linux", account: logoutAccountFixture,
+    serviceControl: r => r.op === "logout-review" ? repaired === 0 ? accessRefusal([blockedFolder]) : repaired === 1 ? accessRefusal([blockedFile]) : logoutReviewFixture()
+      : r.op === "logout-repair" ? repairResult({ ...(++repaired === 1 ? blockedFolder : blockedFile), outcome: "changed" }) : undefined });
+  try {
+    await a.click("view-settings"); await a.click("settings-signout");
+    assert.equal(a.node("account-confirm-title").textContent, "Let Cotal read its files again?");
+    assert.equal(a.node("account-confirm-copy").textContent, "Cotal can’t open these items, so it can’t sign out. This changes who can open them on this computer. It doesn’t sign you out.");
+    assert.equal(a.node("account-confirm-spaces").textContent, "Cotal folder: your account can open it again");
+    assert.equal(a.node("account-confirm").textContent, "Fix access");
+    await a.click("account-confirm");
+    assert.match(a.node("account-confirm-copy").textContent ?? "", /^Cotal found more items it can’t open\./);
+    assert.equal(a.node("account-confirm-spaces").textContent, `${blockedFile.path}: your account can read it again`);
+    assert.equal(a.doc.activeElement, a.node("account-confirm-title"));
+    await a.click("account-confirm");
+    assert.equal(a.node("account-confirm").textContent, "Sign out");
+    assert.deepEqual(structuredClone(a.calls.filter(r => r.op === "logout-repair")), [blockedFolder, blockedFile].map(target => ({ op: "logout-repair", idp: COTAL_CLOUD_IDP, targets: [target] })));
+    assert.equal(a.calls.filter(r => r.op === "logout").length, 0);
+    await a.click(signOut ? "account-confirm" : "account-cancel");
+    assert.equal(a.calls.filter(r => r.op === "logout").length, signOut ? 1 : 0);
+    if (!signOut) assert.equal(a.node("account-outcome").textContent, "Cotal can read its files again. You’re still signed in.");
+  } finally { a.dom.window.close(); }
+});
+
+test("Cancel on the access question and a late access refusal never send a repair", async () => {
+  let release!: (value: Record<string, unknown>) => void;
+  const answer = new Promise<Record<string, unknown>>(resolve => { release = resolve; });
+  let reads = 0;
+  const a = await app({ installed: true, connected: true, platform: "linux", account: logoutAccountFixture,
+    serviceControl: r => r.op === "logout-review" ? ++reads === 1 ? answer : accessRefusal([blockedFile]) : undefined });
+  try {
+    await a.click("view-settings"); await a.click("settings-signout"); await a.click("account-cancel");
+    release(accessRefusal([blockedFile])); await settle();
+    assert.equal(a.node("account-confirmation").hidden, true);
+    await a.click("settings-signout");
+    assert.equal(a.node("account-confirm").textContent, "Fix access");
+    await a.click("account-cancel");
+    assert.equal(a.doc.activeElement, a.node("settings-signout"));
+    assert.equal(a.calls.filter(r => r.op === "logout" || r.op === "logout-repair").length, 0);
+  } finally { a.dom.window.close(); }
+});
+
+test("an access repair completed before the sign-out review can be canceled while that review is pending", async () => {
+  let release!: (value: Record<string, unknown>) => void;
+  const secondRead = new Promise<Record<string, unknown>>(resolve => { release = resolve; });
+  let reads = 0;
+  const a = await app({ installed: true, connected: true, platform: "linux", account: logoutAccountFixture,
+    serviceControl: r => r.op === "logout-review" ? ++reads === 1 ? accessRefusal([blockedFile]) : secondRead
+      : r.op === "logout-repair" ? repairResult({ ...blockedFile, outcome: "changed" }) : undefined });
+  try {
+    await a.click("view-settings"); await a.click("settings-signout"); await a.click("account-confirm");
+    assert.equal(a.node<HTMLButtonElement>("account-confirm").disabled, true);
+    await a.click("account-cancel");
+    release(logoutReviewFixture()); await settle();
+    assert.equal(a.node("account-confirmation").hidden, true);
+    assert.equal(a.node("account-outcome").textContent, "Cotal can read its files again. You’re still signed in.");
+    assert.equal(a.doc.activeElement, a.node("account-outcome"));
+    assert.equal(a.calls.filter(r => r.op === "logout-repair").length, 1);
+    assert.equal(a.calls.filter(r => r.op === "logout").length, 0);
+  } finally { a.dom.window.close(); }
+});
+
+test("signed-out cleanup is shown as signed out, with Repair, rather than a retry of sign-out", async () => {
+  const a = await app({ installed: true, connected: true, account: logoutAccountFixture,
+    logoutError: { code: "OPERATION_PARTIAL", changed: [{ kind: "local-login", idp: COTAL_CLOUD_IDP, cleared: true }] } });
+  try {
+    await a.click("view-settings"); await a.click("settings-signout"); await a.click("account-confirm");
+    assert.equal(a.node("account-outcome").textContent, "You’re signed out on this computer. Cotal still has to clean up after some of your spaces.");
+    assert.equal(a.node("account-outcome-retry").textContent, "Repair");
+    await a.click("account-outcome-retry");
+    assert.ok(a.calls.some(r => r.op === "repair-plan"));
+    assert.equal(a.calls.filter(r => r.op === "logout").length, 1);
+  } finally { a.dom.window.close(); }
+});
+
+for (const mode of ["show", "cancel", "apply"] as const) test(`Repair plan names the file and its access change: ${mode}`, async () => {
+  const digest = "e".repeat(64);
+  const step = { step: "sign-out-cleanup", outcome: "fix", found: "Some spaces still need cleaning up.", consent: "fix-file-access", access: blockedFile };
+  const a = await app({ installed: true, connected: true, platform: "linux", account: logoutAccountFixture,
+    serviceControl: r => r.op === "repair-plan" ? { digest, steps: [step] }
+      : r.op === "repair-apply" ? { repaired: true, steps: [{ ...step, changed: "Cotal finished cleaning up after sign-out." }] } : undefined });
+  try {
+    await a.click("view-settings"); await a.click("settings-repair");
+    assert.match(a.node("repair-steps").textContent ?? "", /daemon\/idp-sessions\.json: your account can read it again/);
+    assert.match(a.node("repair-consent").textContent ?? "", /changes who can open/i);
+    assert.equal(a.calls.filter(r => r.op === "repair-apply").length, 0);
+    if (mode === "cancel") await a.click("repair-cancel");
+    if (mode === "apply") await a.click("repair-apply");
+    const requests = structuredClone(a.calls.filter(r => r.op === "repair-apply"));
+    assert.deepEqual(requests, mode === "apply" ? [{ op: "repair-apply", digest, consent: ["fix-file-access"] }] : []);
+    assert.equal(a.calls.filter(r => r.op === "logout").length, 0);
+  } finally { a.dom.window.close(); }
+});
+
+for (const changed of [true, false]) test(`Repair again ${changed ? "shows a file access plan again when its digest changed" : "runs an unchanged file access plan"}`, async () => {
+  const [first, second] = ["e", changed ? "f" : "e"].map(digit => digit.repeat(64));
+  const step = { step: "sign-out-cleanup", outcome: "fix", found: "Some spaces still need cleaning up.", consent: "fix-file-access", access: blockedFile };
+  let plans = 0, applies = 0;
+  const a = await app({ installed: true, connected: true, platform: "linux", account: logoutAccountFixture,
+    serviceControl: r => r.op === "repair-plan" ? { digest: ++plans === 1 ? first : second, steps: [step] }
+      : r.op !== "repair-apply" ? undefined
+        : ++applies === 1 ? { repaired: false, steps: [], remaining: [step] } : { repaired: true, steps: [{ ...step, changed: "Cotal finished cleaning up after sign-out." }] } });
+  const digests = () => a.calls.filter(r => r.op === "repair-apply").map(r => (r as { digest?: string }).digest);
+  try {
+    await a.click("view-settings"); await a.click("settings-repair"); await a.click("repair-apply");
+    assert.deepEqual(digests(), [first]);
+    const again = a.node("repair-steps").querySelector("button");
+    assert.equal(again?.textContent, "Repair again");
+    again!.click(); await settle();
+    assert.equal(plans, 2);
+    if (changed) {
+      assert.deepEqual(digests(), [first], "nothing runs before the person approves the new plan");
+      assert.match(a.node("repair-steps").textContent ?? "", /daemon\/idp-sessions\.json: your account can read it again/);
+      assert.match(a.node("repair-consent").textContent ?? "", /changes who can open/i);
+      await a.click("repair-apply");
+    }
+    assert.deepEqual(digests(), [first, second]);
+  } finally { a.dom.window.close(); }
+});
+
+for (const result of ["changed-list", "partial", "unknown", "lost"] as const) test(`Fix access handles ${result} without silently retrying`, async () => {
+  const first = [blockedFolder, blockedFile];
+  const a = await app({ installed: true, connected: true, platform: "linux", account: logoutAccountFixture,
+    serviceControl: r => {
+      if (r.op === "logout-review") return r.localOnly ? logoutReviewFixture(r.idp, "local-only") : accessRefusal(first);
+      if (r.op !== "logout-repair") return;
+      if (result === "changed-list") return { error: { code: "REVIEW_REQUIRED", repair: { targets: [blockedFile] } } };
+      if (result === "unknown") return { error: { code: "UNKNOWN_OP" } };
+      if (result === "lost") throw new Error("fixture transport closed");
+      return repairResult({ ...blockedFolder, outcome: "changed" }, { ...blockedFile, outcome: "not-changed" });
+    } });
+  try {
+    await a.click("view-settings"); await a.click("settings-signout"); await a.click("account-confirm");
+    assert.equal(a.calls.filter(r => r.op === "logout-repair").length, 1);
+    assert.equal(a.calls.filter(r => r.op === "logout").length, 0);
+    if (result === "changed-list") {
+      assert.match(a.node("account-confirm-copy").textContent ?? "", /^These items changed since you were asked\. Nothing was changed\./);
+      assert.equal(a.doc.activeElement, a.node("account-confirm-title"));
+      assert.equal(a.node("account-confirm-spaces").textContent, `${blockedFile.path}: your account can read it again`);
+      await a.click("account-cancel");
+    } else {
+      assert.equal(a.doc.activeElement, a.node("account-outcome"));
+      assert.equal(a.node("account-outcome-retry").textContent, result === "unknown" ? "Restart background service" : "Check again");
+      if (result === "lost") assert.equal(a.node("account-outcome").textContent, "Cotal couldn’t confirm whether it changed access. Check again to see what it can open now.");
+      if (result === "unknown") assert.equal(a.node("account-outcome").textContent, "Cotal can’t show what signing out stops until its background service restarts. Restart it, then sign out again. Nothing was stopped or signed out.");
+      if (result === "partial") {
+        assert.equal(a.node("account-outcome").textContent, `Changed\nCotal folder\n\nNot changed\n${blockedFile.path}`);
+        assert.equal(a.node("account-outcome-local").hidden, false);
+        await a.click("account-outcome-retry");
+        assert.equal(a.node("account-confirm").textContent, "Fix access");
+        await a.click("account-confirm");
+        await a.click("account-outcome-local");
+        assert.equal(a.node("account-confirm").textContent, "Sign out on this computer only");
+      }
+    }
+    assert.equal(a.calls.filter(r => r.op === "logout-repair").length, result === "partial" ? 2 : 1);
+    assert.equal(a.calls.filter(r => r.op === "logout").length, 0);
+  } finally { a.dom.window.close(); }
+});
 
 test("Sign out waits for the service's review before allowing confirmation", async () => {
   let release!: (review: Record<string, unknown>) => void;
