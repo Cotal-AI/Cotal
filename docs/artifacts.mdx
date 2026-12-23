@@ -56,10 +56,10 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
 - **Going back** to an earlier release works without a change to the broker. A release before 0.224.0 does not
   check who published a request. A release without `share` cannot open a file shared with one agent, and it may
   delete a file that only such a share keeps. If it does, the share does not open the file after the next update
-  either, also when somebody puts the same file again, so be prepared to send it again. That release also attaches
-  a file when the channel message names it with a `ref`. Do not change the space's store while the
-  earlier release runs: it leaves the rows of shares behind, and later store changes are then refused until
-  `cotal clean store` has run.
+  either, also when somebody puts the same file again, so be prepared to send it again. When a
+  channel message names a file with a `ref`, that release attaches it once the sender confirms it. Do not
+  change the space's store while the earlier release runs: it leaves the rows of shares behind. Once the new
+  store has rows too, later store changes are refused until `cotal clean store` has run.
 - **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
   space's store and trust before it writes the broker's configuration. It saves the account claim that
   comes back and preloads the request account beside the space's own. On a broker with the full account
@@ -125,8 +125,8 @@ out or the file is removed. The message stays, with the file's name, type, size 
 
 A share belongs to the two agents as they run now. If the recipient is replaced by a new start of the same
 agent, the new one cannot open the file: send it again. The message itself goes to the agent's name, like
-every direct message. If the sender goes away, the recipient keeps the file until the share lapses, and
-nobody can take it back.
+every direct message. If the sender goes away, nobody can take the file back: the recipient keeps it until
+the share lapses or the recipient ends it.
 
 The share gives access by itself, sent or not, so an error of the tool gives its `ref` in four cases:
 
@@ -214,7 +214,8 @@ the digest and the uploader. An attachment that an older Cotal made does not say
 from, so the daemon can log that upload once after an update. When a value the daemon cannot verify is in
 the place of a record that would tell, it logs `artifact.undecided-commit` instead. When it cannot read
 its records at all, it asks again at the next cleanup. If that happens after it has removed the upload's
-own record, it logs `artifact.undecided-commit` too, since no later cleanup asks again. Bytes are removed once nothing attaches or shares
+own record, it logs `artifact.undecided-commit` too, since no later cleanup asks again. An event says what
+the daemon found at that moment. Bytes are removed once nothing attaches or shares
 them and no upload is pending, and an upload after that is a new upload: the earlier one gives no right
 to attach.
 
