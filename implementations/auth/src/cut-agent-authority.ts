@@ -140,7 +140,7 @@ function receiptResult(head: RegistrationHead, caller: CutEntity, request: CutAg
     if (receipt.inputDigest === digest) return { status: "replay", receipt };
     return refused("requestConflict", "the same caller and requestId name another input", true);
   }
-  const open = Object.values(head.cut?.intents ?? {}).some(intent => intent.receiptKey === key);
+  const open = [...Object.values(head.cut?.reservations ?? {}), ...Object.values(head.cut?.intents ?? {})].some(intent => intent.receiptKey === key);
   return open ? { status: "in-progress", receiptKey: key } : undefined;
 }
 

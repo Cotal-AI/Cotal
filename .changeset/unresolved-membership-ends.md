@@ -2,4 +2,4 @@
 "@cotal-ai/auth": patch
 ---
 
-Read unresolved principals from membership ends and fence credential issuance until each result is recorded. Nothing writes the field from a live path yet.
+Store each policy change in an immutable document so lifecycle work can grow without rewriting or overflowing the policy head. Nothing opens the document store from a live path yet.
