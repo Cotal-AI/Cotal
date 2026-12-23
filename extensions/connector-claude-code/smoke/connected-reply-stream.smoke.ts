@@ -67,6 +67,21 @@ function reader(route: string) {
   };
 }
 
+type StreamStart = Extract<StreamRequest, { op: "stream" }>;
+type StreamStop = Extract<StreamRequest, { op: "unstream" }>;
+
+function requireStream(request: StreamRequest | undefined, where: string): StreamStart {
+  if (request === undefined) throw new Error(`${where}: the command reader returned no request`);
+  if (request.op !== "stream") throw new Error(`${where}: expected stream, got ${request.op}`);
+  return request;
+}
+
+function requireUnstream(request: StreamRequest | undefined, where: string): StreamStop {
+  if (request === undefined) throw new Error(`${where}: the command reader returned no request`);
+  if (request.op !== "unstream") throw new Error(`${where}: expected unstream, got ${request.op}`);
+  return request;
+}
+
 function runHelper(argv: string[], stdin: string, env: NodeJS.ProcessEnv): Promise<{ exitCode: number }> {
   return new Promise((resolve) => {
     const child = spawn(argv[0]!, argv.slice(1), { env, timeout: 7_000, stdio: ["pipe", "ignore", "ignore"] });
@@ -165,7 +180,7 @@ async function scenario(): Promise<void> {
     managedPlane.events.adopt(managedTranscript, "startup");
     managedPlane.events.flush(managedTranscript);
     feed.stream(managedPlane.deltas, managedPlane.compaction, managedPlane.feedLost);
-    const managedStream = await withDeadline(mod.next(), 5_000, "managed reply stream");
+    const managedStream = requireStream(await withDeadline(mod.next(), 5_000, "managed reply stream"), "managed reply stream");
     streamTo({ ...managedStream, route }, process.execPath);
     for (let i = 0; i < DELTAS.length; i++) await display(hook.context, MANAGED_SESSION, managedTranscript, "managed-message", DELTAS[i]!);
     const managedEvents = await waitForText(observer, MANAGED_CHANNEL, 4);
@@ -184,9 +199,9 @@ async function scenario(): Promise<void> {
       record(BOUND_SESSION, { type: "assistant", uuid: "old-answer", message: { id: "old", content: [{ type: "text", text: "before connection" }] } }));
     await native("SessionStart", { source: "startup" });
     connection = await host.open("local", "connected", BOUND_SESSION);
-    const boundStream = await withDeadline(mod.next(), 5_000, "bound reply stream");
+    const boundStream = requireStream(await withDeadline(mod.next(), 5_000, "bound reply stream"), "bound reply stream");
     check("the active personal connection requests one session-bound stream",
-      boundStream.op === "stream" && boundStream.binding?.session === BOUND_SESSION, boundStream);
+      boundStream.binding?.session === BOUND_SESSION, boundStream);
     streamTo({ ...boundStream, route }, process.execPath);
     await sleep(300);
     const afterActivation = await events(observer, BOUND_CHANNEL);
@@ -253,21 +268,21 @@ async function scenario(): Promise<void> {
       { answerText, starts, ends, types: saved.map((event) => event.type) });
     console.log(`saved copies: ${answerText === SAVED && starts === 1 && ends === 1 ? 1 : 0}`);
 
-    const oldBinding = boundStream.op === "stream" ? boundStream.binding?.id : undefined;
+    const oldBinding = boundStream.binding?.id;
     await host.close("local", connection.id);
     connection = undefined;
-    const detached = await withDeadline(mod.next(), 5_000, "bound reply stream detach");
+    const detached = requireUnstream(await withDeadline(mod.next(), 5_000, "bound reply stream detach"), "bound reply stream detach");
     reloaded.stopStream({ ...detached, route });
     const beforeDetach = hook.answers.length;
     for (let i = 0; i < DELTAS.length; i++)
       await display(hook.context, BOUND_SESSION, boundTranscript, "detached-message", DELTAS[i]!, undefined, reloadedHooks);
     console.log(`after-detach increments: ${hook.answers.length - beforeDetach}`);
-    check("a detached binding stops displayed increments at once", detached.op === "unstream" && hook.answers.length === beforeDetach, detached);
+    check("a detached binding stops displayed increments at once", hook.answers.length === beforeDetach, detached);
 
     connection = await host.open("local", "connected", BOUND_SESSION);
-    const replacement = await withDeadline(mod.next(), 5_000, "replacement bound reply stream");
+    const replacement = requireStream(await withDeadline(mod.next(), 5_000, "replacement bound reply stream"), "replacement bound reply stream");
     check("a replacement binding has a fresh id and the old id no longer owns the stream",
-      replacement.op === "stream" && replacement.binding?.session === BOUND_SESSION && replacement.binding.id !== oldBinding, replacement);
+      replacement.binding?.session === BOUND_SESSION && replacement.binding.id !== oldBinding, replacement);
     reloaded.streamTo({ ...boundStream, route }, process.execPath);
     const captured = reloadedHooks.get("classic.MessageDisplay")!(hook.context, {
       session_id: BOUND_SESSION, transcript_path: boundTranscript, prompt_id: "prompt-2", message_id: "captured-old", delta: "old",
