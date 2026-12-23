@@ -1529,6 +1529,7 @@
     "smoke:space-setup-existing": "tsx packages/core/smoke/space-setup-existing.smoke.ts",
     "smoke:chat-history-limit": "tsx packages/core/smoke/chat-history-limit.smoke.ts",
     "smoke:plugin-channel-recall": "tsx packages/core/smoke/plugin-channel-recall.smoke.ts",
+    "smoke:plugin-history-interrupted-read": "tsx packages/core/smoke/plugin-history-interrupted-read.smoke.ts",
     "smoke:chat-history-schema-diff": "tsx packages/core/smoke/chat-history-schema-diff.smoke.ts",
     "smoke:membership-store-no-reserve": "tsx packages/core/smoke/membership-store-no-reserve.smoke.ts",
     "smoke:conditional-dlv": "tsx packages/core/smoke/conditional-dlv.smoke.ts && tsx implementations/auth/smoke/conditional-dlv-chat.smoke.ts",

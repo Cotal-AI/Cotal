@@ -1098,7 +1098,10 @@ export class EndpointHistory {
     });
     try {
       const consumer = await js.consumers.get(stream, name);
-      let pending = (await consumer.info()).num_pending;
+      const initial = await consumer.info();
+      let pending = initial.num_pending;
+      const deliveredAtStart = initial.delivered.consumer_seq;
+      let received = 0;
       while (pending > 0 && (opts.active?.() ?? true)) {
         const want = Math.min(pending, 256);
         const iter = await consumer.fetch({ max_messages: want, expires: 5_000 });
@@ -1107,6 +1110,7 @@ export class EndpointHistory {
         try {
           for await (const m of iter) {
             got++;
+            received++;
             if (opts.untilSeq !== undefined && m.seq > opts.untilSeq) return out;
             // Recheck the subject even when the broker's filter holds the same boundary.
             if (!subjectMatches(subject, m.subject)) continue;
@@ -1119,7 +1123,10 @@ export class EndpointHistory {
         if (got < want) {
           if (stream !== chatStream(this.identity.space)) {
             if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
-            const current = (await consumer.info()).num_pending;
+            const info = await consumer.info();
+            const current = info.num_pending;
+            if (info.delivered.consumer_seq - deliveredAtStart !== received)
+              throw new Error("plugin channel history read ended before the requested window was complete");
             if (current === 0) break;
             if (got === 0 && current >= pending)
               throw new Error("plugin channel history read ended before the requested window was complete");
