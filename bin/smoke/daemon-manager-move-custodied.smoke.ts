@@ -3252,7 +3252,7 @@ try {
       console.error = originalError;
       const adopted = successorAgents.get(name);
       const retainedKey = adopted?.launch.unresolvedLaunchOptionKeys?.[0] === "permission-mode";
-      const relaunchRefused = /cannot be replayed/.test(successor.inventoryReferenceError(entry) ?? "");
+      const relaunchRefused = /imperative launch options have no non-secret durable source/.test(successor.inventoryReferenceError(entry) ?? "");
       grade("C8b imperative-options-adopt-running-seat",
         released.counts.held === 1 && successorAgents.size === 1 && adoptCalls === 1 && processRunning && retainedKey && relaunchRefused && authorityChecks === 1 && !errors.some((line) => line.includes("not adopted")),
         { held: released.counts.held, successorAgents: successorAgents.size, adoptCalls, processRunning, retainedKey, relaunchRefused, authorityChecks, notAdoptedErrors: errors.filter((line) => line.includes("not adopted")).length });

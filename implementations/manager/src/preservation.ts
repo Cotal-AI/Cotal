@@ -512,7 +512,7 @@ export class Preservation {
 
   inventoryRelaunchError(entry: ManagerResumeAgent): string | undefined {
     if (entry.launch.unresolvedLaunchOptionKeys?.length)
-      return `launch options for ${entry.name} cannot be replayed because their imperative values have no non-secret durable source (${entry.launch.unresolvedLaunchOptionKeys.join(", ")})`;
+      return `imperative launch options have no non-secret durable source (${entry.launch.unresolvedLaunchOptionKeys.join(", ")})`;
     return undefined;
   }
 
