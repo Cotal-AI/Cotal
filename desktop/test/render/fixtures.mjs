@@ -5796,6 +5796,39 @@ export const scenarios = [
     await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
     assert.equal(await page.evaluate(() => document.activeElement?.id), "restart-service", "focus returns to Restart");
   } },
+  // A reply that arrives after Cancel can take Restart and Remove away while one of them has focus. The service line
+  // takes that focus: Enter then does nothing, and Tab reaches the button shown instead.
+  ...["restart", "remove"].flatMap(name => [
+    ["absent", { availability: "absent" }, "Set up again"],
+    ["unreadable", { availability: "unknown", version: null, kind: "app", own: true, agents: null }, "Repair"],
+  ].map(([reply, portrait, action]) => ({ name: `service-${name}-focus-after-a-reply-hides-it-${reply}`, state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: ["agent 1 in Acme"] } }, act: async page => {
+    const button = `${name}-service`;
+    await page.click("#view-settings");
+    await page.waitForFunction(() => window.__pushStatus && document.querySelector("#service-agent-names li"));
+    await page.click(`#${button}`);
+    await page.locator("#service-manage-confirmation").waitFor();
+    await page.locator("#service-manage-cancel").press("Enter");
+    await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => document.activeElement?.id), button, "Cancel returns to the button that asked");
+    await page.evaluate(portrait => {
+      window.__renderState.servicePortrait = portrait;
+      window.__renderState.agents = [{ space: "acme-team", state: "read", agents: [{ name: "reviewer", state: "running", application: "codex", cwd: "/projects/acme", startedAt: new Date().toISOString() }] }];
+      window.__pushStatus();
+    }, portrait);
+    await page.locator("#service-manage-action").getByText(action, { exact: true }).waitFor({ timeout: 5000 });
+    assert.equal(await page.locator(`#${button}`).isVisible(), false, "the reply hides the button");
+  }, expect: async page => {
+    const active = () => page.evaluate(() => document.activeElement?.id);
+    const changes = () => page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op !== "service").length);
+    const before = await changes();
+    assert.equal(await active(), "service-portrait", "the service line has the focus");
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false, "Enter opens no question");
+    assert.equal(await changes(), before, "Enter sends nothing");
+    await page.keyboard.press("Tab");
+    assert.equal(await active(), "service-manage-action", "Tab reaches the button shown instead");
+  } }))),
   // The press's one ownership read is held: Home shows "Checking your connection…" once, with the heading focused and
   // nothing else running; when the answer comes the line ends, and leaving for Settings meanwhile takes no focus back.
   // Another copy, or this copy, lands as before; a rejected or unreadable answer on a Home that was healthy offers Repair,
