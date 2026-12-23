@@ -19,7 +19,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, createConnection, type Server, type Socket } from "node:net";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -31,11 +31,16 @@ import { parseModFrame, type ModHello, type ModReloadArm, type ModReloadHandoff 
 
 const REQUEST_ID = "abcdefghijklmnopqrstuvwxyz";
 const SESSION = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const CHANNEL_REF = "server:cotal";
 const root = mkdtempSync(join(tmpdir(), "cotal-attached-reload-"));
 const home = join(root, "home");
 const profile = join(root, "claude");
 const project = join(root, "project");
 const plugin = resolve(import.meta.dirname, "..");
+const launchSource = readFileSync(join(plugin, "src", "extension.ts"), "utf8");
+if (!launchSource.includes('const MCP_SERVER_NAME = "cotal";') ||
+    !launchSource.includes('const CHANNEL_REF = `server:${MCP_SERVER_NAME}`;'))
+  throw new Error(`attached observation channel ${CHANNEL_REF} differs from the shipped launcher`);
 process.env.TMPDIR = root;
 for (const path of [home, profile, project]) mkdirSync(path, { recursive: true, mode: 0o700 });
 const launcher = join(root, "claude-after-socket");
@@ -215,7 +220,7 @@ try {
   const term = new Terminal({ cols: 120, rows: 40, allowProposedApi: true });
   // The shell exec keeps its pid. Its short delay lets the observer bind the pid-keyed socket before
   // Claude's SessionStart can start the command reader.
-  pty = nodePty.spawn(launcher, ["--dangerously-load-development-channels", "plugin:cotal:cotal", "--plugin-dir", plugin], {
+  pty = nodePty.spawn(launcher, ["--dangerously-load-development-channels", CHANNEL_REF, "--plugin-dir", plugin], {
     name: "xterm-256color", cols: 120, rows: 40, cwd: project, env,
   });
   pty.onData((data) => term.write(data));
