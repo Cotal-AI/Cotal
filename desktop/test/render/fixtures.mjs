@@ -301,7 +301,7 @@ export function nativeStub(scenario) {
         if (state.stopRefusal) return { v: 1, event: "result", ok: false, error: state.stopRefusal };
         const lines = state.confirmLines ?? (state.confirmNames ?? []).map((label) => ({ id: label, label, kind: String(label).endsWith("'s agent host") ? "host" : "agent" }));
         const ids = lines.map((line) => line.id);
-        if (request.confirm !== true || JSON.stringify(request.agents) !== JSON.stringify(ids)) return ok({ state: "needs-confirm", agents: lines.map((line) => line.label), lines });
+        if (request.confirm !== true || JSON.stringify(request.agents) !== JSON.stringify(ids)) return ok({ state: "needs-confirm", agents: lines.map((line) => line.label), lines, ...(state.servicePortrait?.heldAgents ? { heldAgents: state.servicePortrait.heldAgents } : {}) });
         if (state.stopReadyForMs) return ok({ state: "unconfirmed" });
         state.serviceStopped = true;
         state.stoppedByYou = true;
@@ -1624,6 +1624,55 @@ const earlyWindowRenderScenarios = [
     } },
 ];
 export const scenarios = [
+  ...[
+    ["zero", { state: "known", count: 0 }, "No agents are running."],
+    ["one", { state: "known", count: 1 }, "1 agent is running, but Cotal isn’t managing it right now."],
+    ["two", { state: "known", count: 2 }, "2 agents are running, but Cotal isn’t managing them right now."],
+    ["unknown", { state: "unknown" }, "No agents are listed."],
+  ].map(([label, heldAgents, sentence]) => ({
+    name: `running-unmanaged-${label}`,
+    state: { installed: true, connected: true, servicePortrait: { availability: "running", own: true, kind: "app", version: "0.223.0", agents: [], lines: [], heldAgents } },
+    act: async page => { await page.click("#view-settings"); await page.getByText(sentence, { exact: true }).waitFor(); },
+    expect: async page => {
+      assert.equal(await page.getByText(sentence, { exact: true }).count(), 1);
+      assert.equal(await page.getByText("No agents are running.", { exact: true }).isVisible(), label === "zero");
+    },
+  })),
+  ...["restart", "stop", "remove"].map(op => ({
+    name: `running-unmanaged-${op}-question`,
+    state: { installed: true, connected: true, servicePortrait: { availability: "running", own: true, kind: "app", version: "0.223.0", agents: [], lines: [], heldAgents: { state: "known", count: 2 } } },
+    act: async page => {
+      await page.click("#view-settings");
+      await page.locator("#service-held-note:not([hidden])").waitFor();
+      await page.click(`#${op}-service`);
+      await page.locator(`${op === "stop" ? "#service-confirmation" : "#service-manage-confirmation"}:not([hidden])`).waitFor();
+    },
+    expect: async page => {
+      const question = page.locator(op === "stop" ? "#service-confirmation" : "#service-manage-confirmation");
+      assert.match(await question.textContent(), /2 agents are running, but Cotal isn’t managing them right now\./);
+      assert.doesNotMatch(await question.textContent(), /No agents are running\./);
+    },
+  })),
+  { name: "running-unmanaged-adopted", state: {
+    installed: true, connected: true,
+    servicePortrait: { availability: "running", own: true, kind: "app", version: "0.223.0", agents: [], lines: [], heldAgents: { state: "known", count: 1 } },
+  }, act: async page => {
+    await page.click("#view-settings");
+    await page.locator("#service-held-note:not([hidden])").waitFor();
+    await page.evaluate(() => {
+      const state = window.__renderState;
+      const agent = { name: "writer", lifecycleUid: "fixture-lifecycle", state: "running", application: "codex", cwd: "/fixture", startedAt: "2026-12-23T00:00:00Z" };
+      state.servicePortrait.heldAgents = { state: "known", count: 0 };
+      state.servicePortrait.agents = [agent.name];
+      state.servicePortrait.lines = [{ id: agent.lifecycleUid, label: agent.name, kind: "agent" }];
+      state.agents = [{ space: "acme-team", state: "read", agents: [agent] }];
+      window.__pushStatus();
+    });
+    await page.locator("#service-agent-names li").waitFor();
+  }, expect: async page => {
+    assert.equal(await page.locator("#service-held-note").isVisible(), false);
+    assert.equal(await page.locator("#service-agent-names").textContent(), "writer");
+  } },
   ...earlyWindowRenderScenarios,
   ...appsScenarios,
   ...[false, true].map(confirm => ({
