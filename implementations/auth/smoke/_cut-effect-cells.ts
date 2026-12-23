@@ -246,7 +246,10 @@ function cellB2c(ck: Ck): void {
     before: withAuthors(instanceFacts.suppliedRows.before), after: withAuthors(instanceFacts.suppliedRows.after),
   } };
   const instanceLoss = resultEffect(compareSnapshots(beforeWithCalls, afterWithCut, factsWithT));
-  ck.eq("an instance row can be lost while class and journal rows stay", instanceLoss.principals[0]?.change, "narrowed");
+  const instanceX = instanceLoss.principals.find(item => item.principal.kind === "agent" && item.principal.agentUid === x);
+  ck.eq("an instance row can be lost while class and journal rows stay",
+    [instanceX?.change, instanceX?.lists.requestRows.allow.map(row => row.subject)],
+    ["narrowed", [rows.all, rows.inst2, rows.journal, rows.one].sort()]);
   ck.eq("control: equal supplied rows are unchanged",
     compareSnapshots(beforeWithCalls, beforeWithCalls, { ...factsWithT, suppliedRows: {
       before: factsWithT.suppliedRows.before, after: factsWithT.suppliedRows.before,

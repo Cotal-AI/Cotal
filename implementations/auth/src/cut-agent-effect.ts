@@ -153,11 +153,11 @@ const endpointKey = (endpoint: readonly [string, string]): string => JSON.string
 const validRequestSubject = (row: string): boolean => !row.split(".").slice(0, -1).includes(">");
 
 function requestForm(subject: string): "one" | "all" | "inst" | "epj" | "epe" | undefined {
-  const tokens = subject.split("."), epj = tokens.indexOf("epj");
-  if (epj >= 0) return tokens[epj + 1] === undefined || tokens[epj + 2] === undefined ? undefined : "epj";
-  if (tokens.includes("epe")) return "epe";
-  const ep = tokens.indexOf("ep"), at = ep >= 0 ? (tokens[ep + 1] === "v1" ? ep + 2 : ep + 1) : -1;
-  if (at < 0) return undefined;
+  const tokens = subject.split("."), plane = tokens[2];
+  if (plane === "epj") return tokens[3] === undefined || tokens[4] === undefined ? undefined : "epj";
+  if (plane === "epe") return tokens[3] === undefined ? undefined : "epe";
+  if (plane !== "ep") return undefined;
+  const at = tokens[3] === "v1" ? 4 : 3;
   const form = tokens[at];
   if (form === "inst") return tokens[at + 1] !== undefined && tokens[at + 2] !== undefined && tokens[at + 3] !== undefined ? form : undefined;
   return (form === "one" || form === "all") && tokens[at + 1] !== undefined && tokens[at + 2] !== undefined ? form : undefined;
@@ -190,7 +190,7 @@ function checkSuppliedMap(label: string, supplied: ReadonlyMap<string, CutReques
       if (typeof row.subject !== "string") throw new Error("a request allow subject is not a string");
       if (!validRequestSubject(row.subject)) throw new Error("a request allow has a non-terminal >");
       if (label === "request" && requestForm(row.subject) === undefined) throw new Error(`the request allow ${row.subject} has no request form`);
-      if (label === "event-read" && !row.subject.split(".").includes("epe")) throw new Error("an event-read row is not on epe");
+      if (label === "event-read" && requestForm(row.subject) !== "epe") throw new Error("an event-read row is not on epe");
       if (!Array.isArray(row.suppliers) || row.suppliers.length === 0) throw new Error(`a ${label} allow has no supplier`);
       for (const supplier of row.suppliers) {
         if (supplier !== "capability" && supplier.call.length !== 1) throw new Error(`a ${label} row call does not name one command`);
