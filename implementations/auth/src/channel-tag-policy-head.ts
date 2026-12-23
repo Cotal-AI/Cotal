@@ -248,7 +248,7 @@ export function nextPolicyRevision(current: string): string {
   return String(BigInt(current) + 1n);
 }
 
-function policyOf(head: RegistrationHead): Record<string, unknown> & { revision: string } {
+export function policyOf(head: RegistrationHead): Record<string, unknown> & { revision: string } {
   const raw: unknown = "policy" in head ? head.policy : undefined;
   const current = isObject(raw) ? raw.revision : undefined;
   if (isObject(raw) && raw.v === 1 && isTagPolicyRevision(current)) return { ...raw, revision: revision(current) };

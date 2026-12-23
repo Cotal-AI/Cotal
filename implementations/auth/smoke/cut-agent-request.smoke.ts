@@ -326,5 +326,5 @@ for (const [name, run] of [
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();
-if (total !== 25) suite.check(`cell count: ran ${total}, expected 25`, false);
+if (total !== 26) suite.check(`cell count: ran ${total}, expected 26`, false);
 suite.finish();

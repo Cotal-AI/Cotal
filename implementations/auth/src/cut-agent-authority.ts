@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { canonicalJson, endpointToken, isDerivedOwner, type EpErrorDetail } from "@cotal-ai/core";
 import { evaluateAccess, type AccessAction, type AccessAgent, type AccessInput, type AccessPrincipal, type AccessRule } from "./access-evaluator.js";
-import { deadChannel } from "./access-records.js";
-import { nextPolicyRevision, ownerKey, receiptKey, type PolicyHeadState } from "./channel-tag-policy-head.js";
-import type { RegistrationHead } from "./channel-tag-store.js";
+import { deadChannel, parseRule } from "./access-records.js";
+import { nextPolicyRevision, ownerKey, policyFieldsReadable, policyOf, receiptKey, type PolicyHeadState } from "./channel-tag-policy-head.js";
+import { nonempty, type RegistrationHead } from "./channel-tag-store.js";
 import { CUT_DETAIL_KINDS, CUT_REFUSALS, type CutAction, type CutAgentRequest, type CutRefusalReply } from "./cut-agent-contract.js";
 import { checkCutAgentRequest } from "./cut-agent-request.js";
 
@@ -60,14 +60,6 @@ function personFromKey(key: string): string {
   return value;
 }
 
-function revisionOf(head: RegistrationHead): string {
-  const withPolicy: unknown = head;
-  const policy: unknown = typeof withPolicy === "object" && withPolicy !== null && "policy" in withPolicy ? withPolicy.policy : undefined;
-  if (typeof policy !== "object" || policy === null || !("revision" in policy) || typeof policy.revision !== "string") throw new Error("the head has no policy revision");
-  nextPolicyRevision(policy.revision);
-  return policy.revision;
-}
-
 function endpointReadable(endpoint: readonly [string, string]): void {
   const [name, owner] = endpoint;
   endpointToken(name);
@@ -75,11 +67,13 @@ function endpointReadable(endpoint: readonly [string, string]): void {
 }
 
 function snapshotOf(input: CutAgentAuthorityInput): Snapshot {
+  // A store head was already read this way. Check again because this pure authority also accepts a head nobody decoded.
+  if (!policyFieldsReadable({ ...input.head })) throw new Error("the policy fields are unreadable");
   const ownerKeys = input.head.owners ?? {};
-  for (const [key, value] of Object.entries(ownerKeys)) if (value !== true) throw new Error("an owner entry is not true"); else personFromKey(key);
   const people = Object.entries(input.head.members).map(([key, interval]) => {
     const person = personFromKey(key);
-    return { key: person, active: interval !== null, spaceOwner: Object.hasOwn(ownerKeys, ownerKey(person)) };
+    if (interval !== null && !nonempty(interval)) throw new Error("a membership is neither ended nor active");
+    return { key: person, active: nonempty(interval), spaceOwner: Object.hasOwn(ownerKeys, ownerKey(person)) };
   });
   for (const endpoint of input.boundEndpoints) endpointReadable(endpoint);
   if (new Set(input.boundEndpoints.map(endpoint => canonicalJson(endpoint))).size !== input.boundEndpoints.length) throw new Error("a bound endpoint ID is repeated");
@@ -90,7 +84,7 @@ function snapshotOf(input: CutAgentAuthorityInput): Snapshot {
     rules, assignments: input.assignments, people, agents: input.agents, grants: input.grants, queries: [],
     pluginChannelsEnabled: input.pluginChannelsEnabled, instances: input.instances ?? [],
   });
-  return { rules, people, agents: input.agents, baseRevision: revisionOf(input.head) };
+  return { rules, people, agents: input.agents, baseRevision: policyOf(input.head).revision };
 }
 
 function principalOf(entity: CutEntity): AccessPrincipal {
@@ -173,7 +167,7 @@ function ruleOf(request: CutAgentRequest, caller: { readonly entity: CutEntity; 
     ...(request.same === undefined ? {} : { same: request.same }), effect: "may-not", author, authorOwner: caller.owner,
     reach: spaceOwner ? "space" : "owner", spaceOwnerTags: spaceOwner, createdAt: now,
   };
-  return rule;
+  return parseRule(rule);
 }
 
 function requestedChannel(request: CutAgentRequest): string | undefined {
