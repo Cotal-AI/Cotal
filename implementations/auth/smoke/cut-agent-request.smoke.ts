@@ -296,7 +296,7 @@ function dormancyCell(ck: Ck) {
   ck.ok("dormancy control: this smoke imports the request module", importOf("cut-agent-request").test(self));
   ck.ok("dormancy control: this smoke imports the contract module", importOf("cut-agent-contract").test(self));
   ck.eq("dormancy: no file under src imports the request module", importers("cut-agent-request"), []);
-  ck.eq("dormancy control: the same search finds the request module's import of the contract", importers("cut-agent-contract"), ["cut-agent-request.ts"]);
+  ck.eq("dormancy control: the same search finds both source imports of the contract", importers("cut-agent-contract"), ["cut-agent-effect.ts", "cut-agent-request.ts"]);
   ck.eq("dormancy: no other file under src names either module", files.filter(name => !name.startsWith("cut-agent-") && text.get(name).includes("cut-agent-")), []);
   ck.ok("dormancy: the package index names neither module", !text.get("index.ts").includes("cut-agent"));
   ck.ok("dormancy control: the package index names the modules it does export", text.get("index.ts").includes("space-quiescence"));
