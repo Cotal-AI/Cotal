@@ -62,7 +62,7 @@ import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 44;
+const EXPECTED_CELLS = 46;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -192,9 +192,9 @@ try {
     const firstPut = await send(b, bytes);
     await commit(alice, b.uploadId);
     const secondPut = await send(b, bytes);
-    const stageKeys = (await keys(`staging/${seg}/`)).filter((k) => k.endsWith(b.uploadId));
-    check("an upload link used again after its commit, before it expires, is refused (412) and stores nothing",
-      firstPut === 200 && secondPut === 412 && stageKeys.length <= 1, { firstPut, secondPut, stageKeys: stageKeys.length });
+    const stageKeys = objectServer.list(`staging/${seg}/`).filter((o) => o.key.endsWith(b.uploadId));
+    check("an upload link used again after its commit, before it expires, is refused (412) and stores nothing: the key stays, without its bytes",
+      firstPut === 200 && secondPut === 412 && stageKeys.length === 1 && stageKeys[0]!.size === 0, { firstPut, secondPut, stageKeys });
     // Once the link is spent, the stray pass removes the stage.
     clock += 11 * 60 * 1000;
     await dsweep();
@@ -212,6 +212,36 @@ try {
     const committed = await refusal(commit(erin, b.uploadId));
     check("a verified upload commits while its caller's other uploads fill the staging bound: its charge was taken at begin and is not counted again",
       fill.every((r) => r === "ok") && /resource-exhausted/.test(over) && committed === "ok", { fill, over, committed });
+  }
+
+  // ---- what ended uploads leave in the store ----
+  {
+    const fred = who("fred", "f"), bytes = randomBytes(8765), d = sha(bytes);
+    const ids: string[] = [];
+    const held = (prefix: string) => objectServer.list(`${prefix}/${seg}/`).filter((o) => ids.some((id) => o.key.endsWith(id))).reduce((n, o) => n + o.size, 0);
+    for (let i = 0; i < 6; i++) ids.push((await putAll(fred, bytes)).uploadId);
+    check("the same file put and committed six times under one lifecycle leaves the store one copy of it, and no charge",
+      held("staging") === 0 && held("objects") === bytes.length && (await pointer(d))?.uploadId === ids[0] && charges.countOf(fred) === 0, { staged: held("staging"), kept: held("objects"), charged: charges.countOf(fred) });
+
+    // The store stops taking the daemon's writes over a stage.
+    const empty = ref.empty.bind(ref);
+    (ref as unknown as { empty: typeof empty }).empty = () => { throw new Error("the store did not answer"); };
+    const declared = (c: DirectCharges) => { const sums = new Map<string, number>(); c.addTo(sums); return sums.get(fred.owner) ?? 0; };
+    const before = declared(charges);
+    const more = await Promise.all(Array.from({ length: 4 }, () => putAll(fred, bytes)));
+    for (const m of more) ids.push(m.uploadId);
+    const fifth = await refusal(begin(fred, bytes));
+    await dsweep();
+    // A daemon that starts now knows of none of them until its first sweep.
+    const restarted = new DirectCharges();
+    await dsweep({ charges: restarted });
+    const stuck = { staged: held("staging"), charged: charges.countOf(fred), restarted: restarted.countOf(fred), declared: declared(charges) - before };
+    (ref as unknown as { empty: typeof empty }).empty = empty;
+    await dsweep();
+    const sixth = await refusal(begin(fred, bytes));
+    check("ended uploads whose bytes the store still holds stay charged, across a restart too, so a fifth is refused; the sweep that clears them ends that, and they count for no storage limit",
+      more.every((m) => (m.receipt as { digest: string }).digest === d) && /4 of them ended ones that the store has yet to clear/.test(fifth)
+        && stuck.staged === 4 * bytes.length && stuck.charged === 4 && stuck.restarted === 4 && stuck.declared === 0 && held("staging") === 0 && sixth === "ok", { fifth, stuck, sixth, staged: held("staging") });
   }
 
   // ---- crash after the marker, before finalizing ----

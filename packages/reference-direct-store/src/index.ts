@@ -114,12 +114,13 @@ export class ReferenceDirect implements ArtifactStoreDirect {
       durable: async (digest, uploadId) => { await this.server.faults.gate?.(); return this.head(durable(digest, uploadId)); },
       copy: async (uploadId, digest, etag, guard) => this.copy(stage(uploadId), durable(digest, uploadId), etag, guard),
       rangeLink: async (digest, uploadId, offset, length) => this.rangeLink(durable(digest, uploadId), offset, length),
+      emptyStaged: async (uploadId, guard) => this.empty(stage(uploadId), guard),
       removeStaged: async (uploadId, guard) => this.remove(stage(uploadId), guard),
       removeDurable: async (digest, uploadId, guard) => this.remove(durable(digest, uploadId), guard),
       inventory: async () => {
         this.answer();
-        const staged: ArtifactStoreDated<string>[] = this.server.list(this.stagePrefix(generation))
-          .map((o) => ({ key: o.key.slice(this.stagePrefix(generation).length), lastModifiedMs: o.lastModifiedMs }));
+        const staged = this.server.list(this.stagePrefix(generation))
+          .map((o) => ({ key: o.key.slice(this.stagePrefix(generation).length), size: o.size, lastModifiedMs: o.lastModifiedMs }));
         const durableRows: ArtifactStoreDated<{ digest: string; uploadId: string }>[] = [];
         for (const o of this.server.list(this.durablePrefix(generation))) {
           const [d, id] = o.key.slice(this.durablePrefix(generation).length).split("/");
@@ -172,6 +173,12 @@ export class ReferenceDirect implements ArtifactStoreDirect {
     if (this.server.create(dest, bytes, SAFE_METADATA) === "exists") throw new Error("reference-direct-store: the copy's destination exists (412)");
   }
 
+  empty(key: string, guard: ArtifactStoreGuard): void {
+    this.answer();
+    guard("the store write");
+    this.server.write(key, Buffer.alloc(0), { contentType: SAFE_METADATA.contentType });
+  }
+
   remove(key: string, guard: ArtifactStoreGuard): void {
     this.answer();
     guard("the store delete");
@@ -208,7 +215,8 @@ function stored(m: ObjectMeta, checksumType = "FULL_OBJECT"): ArtifactStoredObje
 
 /** The reference store's check of itself, in the shape the direct path relies on: proven absence, a
  *  link that refuses other bytes and a second use, a full-object SHA-256 and length, the conditional
- *  copy with the safe headers, one exact range, and an expired link refused. Refuses by name. */
+ *  copy with the safe headers, one exact range, an expired link refused, and an emptied upload whose link
+ *  stores nothing again. Refuses by name. */
 async function proveReference(d: ReferenceDirect, level: "bind" | "daily", guard: ArtifactStoreGuard): Promise<void> {
   const fail = (cell: string, why: string): never => { throw new Error(`reference-direct-store: the bind proof failed at ${cell}: ${why}`); };
   const bytes = randomBytes(4096 + 7);
@@ -249,6 +257,10 @@ async function proveReference(d: ReferenceDirect, level: "bind" | "daily", guard
       guard("a proof upload");
       if ((await put(late.url, late.headers, bytes)) < 400) fail("the expiry", "an expired link was accepted");
     }
+    d.empty(stage, guard);
+    guard("a proof upload");
+    const again = await put(link.url, link.headers, bytes), emptied = d.head(stage);
+    if (again < 400 || emptied === "absent" || emptied.size !== 0) fail("the emptied upload", "its bytes stayed, or its link stored them again");
   } finally {
     for (const k of [stage, durable]) { try { d.remove(k, guard); } catch { /* the sweep removes it */ } }
   }

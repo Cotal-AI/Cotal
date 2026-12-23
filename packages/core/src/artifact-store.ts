@@ -112,10 +112,13 @@ export interface ArtifactStoreDirectAt {
   copy(uploadId: string, digest: string, sourceEtag: string, guard: ArtifactStoreGuard): Promise<void>;
   /** A GET link for one closed range of the durable copy of (digest, uploadId). Signs locally. */
   rangeLink(digest: string, uploadId: string, offset: number, length: number): Promise<ArtifactStoreLink>;
+  /** Put an empty object in the place of the stage of an ended upload, in one step. Its bytes go, and its key
+   *  stays taken, so its link stores nothing again. */
+  emptyStaged(uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
   removeStaged(uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
   removeDurable(digest: string, uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
-  /** Names only: stage upload ids and durable (digest, uploadId) pairs, with the store's times. */
-  inventory(): Promise<{ staged: ArtifactStoreDated<string>[]; durable: ArtifactStoreDated<{ digest: string; uploadId: string }>[] }>;
+  /** Names only: stage upload ids with their sizes, and durable (digest, uploadId) pairs, with the store's times. */
+  inventory(): Promise<{ staged: (ArtifactStoreDated<string> & { size: number })[]; durable: ArtifactStoreDated<{ digest: string; uploadId: string }>[] }>;
 }
 
 /** The direct facet of a store that takes bytes itself (SPEC 13.23 revision 3). */

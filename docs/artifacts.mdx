@@ -244,14 +244,17 @@ store. Cotal ships no such store; one comes from an installed extension or from 
 the space.
 
 - **Put.** `put-begin` returns a link for one upload, unless the file is larger than the store takes. The upload is
-  held for an hour, and longer for a large file: an hour more for each 900 MiB. One that is never finished
+  held for an hour, and longer for a large file: an hour more for each 900 MiB. One that nobody commits
   counts against a [storage limit](#storage-limits) until a cleanup ends it, an hour or more after that.
   The declared SHA-256 and length are signed into
   it, so the store refuses any other bytes. The client sends the bytes, then calls `put-commit`.
   Commit asks the store for its own record of the upload: its SHA-256, which must be a full-object
   checksum, and its length. Anything else is refused by name and the upload ends. Only then does the
-  store copy the upload to its kept place, with fixed safe headers. The uploaded copy is removed once
-  its link has expired, so the link cannot be used to store it again.
+  store copy the upload to its kept place, with fixed safe headers. The uploaded copy is emptied at once,
+  and its key is removed later, once no request on the link can land, so the link cannot be used to store it
+  again. An upload that started before its link expired may land for as long as its bytes take at 256 KiB a
+  second, and five minutes more. Until then, a commit says that it has not arrived; after that, that the link
+  has expired.
 - **Fetch.** Each `fetch-chunk` returns a link for one byte range of at most 8 MiB, after the same read
   and attachment checks as before. Revoking a reader stops the next range, not one already handed out.
 - **Links.** A link works for at most 5 minutes and is good for one key or one range. It is a bearer:
@@ -261,7 +264,8 @@ the space.
   client from before this release cannot upload to or download from a space on a direct store. It gets
   a refusal that says so.
 - **Large files.** `putArtifact` also takes a source in place of the bytes, such as an open file: its size,
-  and a function that reads a part of it. It reads the source twice, at most 1 MiB at a time.
+  and a function that reads a part of it. It reads the source twice, at most 1 MiB at a time, and once more if
+  it has to send it again.
   `fetchArtifactTo` hands on each piece as it arrives and checks the digest after the last one, so throw
   the pieces away if it rejects. `fetchArtifact` holds the whole file, so it refuses one of more than 256 MiB.
   `cotal_artifact_send` and `cotal_artifact_fetch` read and write a file a piece at a time, and hold only an

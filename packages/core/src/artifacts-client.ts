@@ -182,22 +182,23 @@ const ARRIVAL_WAIT_MS = 30_000;
 
 /** The direct put: the bytes go to the store, and the commit decides what landed. */
 async function putDirect(ep: ArtifactsCaller, uploadId: string, upload: ArtifactsLink, source: ArtifactSource): Promise<ArtifactsPutCommitOutput> {
-  let sent = await putToLink(upload, source);
-  let sentAgain = false, until: number | undefined;
+  const first = await putToLink(upload, source);
+  let sentAgain = false, until: number | undefined, unread: unknown;
   for (;;) {
     try { return await commitDirect(ep, uploadId, source.size); }
     catch (e) {
       if (!(e instanceof EpEnvelopeError && /has not arrived at the store/.test(e.message))) throw e;
-      // The store answered this PUT with a definite refusal, so nothing is coming.
-      if (sent.kind === "refused") throw new EpEnvelopeError("failed-precondition", `putArtifact: the store refused the upload (HTTP ${sent.status})`);
-      // A lost or failed send: once more while the link is still good. After that, what was sent may still land.
+      // The store answered the only PUT with a definite refusal, so nothing is coming.
+      if (first.kind === "refused") throw new EpEnvelopeError("failed-precondition", `putArtifact: the store refused the upload (HTTP ${first.status})`);
+      // A lost or failed send: once more while the link is still good. After that, what was sent may still land,
+      // the first one too when the second was refused or could not be read.
       if (!sentAgain && Date.parse(upload.expiresAt) > Date.now()) {
         sentAgain = true;
-        sent = await putToLink(upload, source);
+        await putToLink(upload, source).catch((error: unknown) => { unread = error; });
         continue;
       }
       until ??= Date.now() + ARRIVAL_WAIT_MS;
-      if (Date.now() >= until) throw e;
+      if (Date.now() >= until) throw unread ?? e;
     }
     await delay(2000);
   }

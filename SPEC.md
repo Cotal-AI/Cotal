@@ -9434,14 +9434,17 @@ direct store:
   apply, because the server holds none of them; the bound on the number of its uploads does.
 - `put-chunk` is refused: `put-chunk: this space's store takes uploads directly; nothing was staged`.
 - `put-commit` asks the store for its own record of the upload and commits only when it holds a
-  full-object SHA-256 equal to the declared digest and the declared length. A missing upload while its
-  link may still be used is `put-commit: the upload has not arrived at the store; send it, then commit
+  full-object SHA-256 equal to the declared digest and the declared length. While a request on its link may
+  still land, a missing upload is `put-commit: the upload has not arrived at the store; send it, then commit
   again` (`not-executed`), and the upload stays open. An ambiguous answer is `put-commit: the store did
   not answer; retry` (`not-executed`). A mismatch is a named refusal (`… the store holds <n> bytes, not
   the declared <m>`, `… the store recorded no SHA-256 for the upload`, `… the store did not record a
   full-object SHA-256 for the upload`, `… the store does not hold the declared bytes`), the upload
-  ends, and the refusal carries `outcome: unknown` because that is a write. The uploaded object is
-  removed only once its link can no longer start a request, so the link cannot store it again. A store-side `412` or a
+  ends, and the refusal carries `outcome: unknown` because that is a write. When an upload ends, the server
+  empties its uploaded object, and removes the object's key only once no request on the link can land, so the
+  link cannot store the bytes again. An ended upload whose bytes the server could not remove counts for the bound
+  on the number of the lifecycle's uploads until they are gone; after a restart, from the first cleanup that
+  finds it. A store-side `412` or a
   lost reply to the PUT is not proof of anything: only the store's record decides. A commit retried
   after a lost reply returns the same `{digest, size}` for at least 7 days. Possession is written only
   after the server read back a durable copy of this caller's own upload with the declared SHA-256.

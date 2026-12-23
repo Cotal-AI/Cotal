@@ -259,6 +259,16 @@ for (const [label, answers, want, commits] of [
   const r = await err(putArtifact(ep, bytes, { name: "f", mediaType: "x/y" }));
   check("an upload whose answer was lost after its link expired is not sent again, and is committed once the store has it", r === "ok" && puts === 1 && commits === 3, { r, puts, commits });
 }
+for (const [label, again] of [["refused", undefined], ["cannot be read", () => { throw new Error("the disk went away"); }]] as const) {
+  // The first PUT's answer is lost while the link is good. The second comes to nothing, and then the first one lands.
+  let puts = 0, commits = 0, passes = 0;
+  handler = (_q, _b, res) => { if (++puts === 1) { res.socket?.destroy(); return; } res.statusCode = 403; res.end(); };
+  const notYet = { code: "failed-precondition", message: "put-commit: the upload has not arrived at the store; send it, then commit again" };
+  const ep = fakeEndpoint({ begin: () => ({ uploadId: "6".repeat(32), upload: upload() }), commit: () => { if (++commits < 4) throw notYet; return receipt; } });
+  const source: ArtifactSource = { size: bytes.length, read: async () => { if (++passes > 2) again?.(); return bytes; } };
+  const r = await err(putArtifact(ep, source, { name: "f", mediaType: "x/y" }));
+  check(`an upload whose answer was lost is still waited for when the second one is ${label}`.replace("is cannot", "cannot"), r === "ok" && passes === 3 && commits === 4 && puts === (again ? 1 : 2), { r, puts, commits, passes });
+}
 {
   const size = 256 * 1024 * 1024 + 1;
   const ep = fakeEndpoint({ head: { size }, chunk: () => { throw { code: "internal", message: "nothing may be read" }; } });

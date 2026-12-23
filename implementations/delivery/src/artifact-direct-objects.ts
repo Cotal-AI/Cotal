@@ -62,6 +62,7 @@ export class DirectObjects implements ArtifactStoreSpace {
     await this.inner.prove(guard);
     const max = this.direct.maxObjectBytes;
     if (max !== undefined && !(Number.isSafeInteger(max) && max > 0)) throw new Error("artifacts: the store declares a maxObjectBytes that is not a positive whole number");
+    if (typeof this.direct.at("0".repeat(16)).emptyStaged !== "function") throw new Error("artifacts: the store has no emptyStaged, which this version needs; update the store's package");
   }
 
   /** Release what the store's proof opened. */

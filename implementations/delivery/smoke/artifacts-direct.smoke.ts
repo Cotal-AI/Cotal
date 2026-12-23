@@ -316,8 +316,8 @@ try {
   await confirmAttach(alice, { digest: a1.digest, channel, seq: ap.seq });
   const bConfirm = await refusal(confirmAttach(bob, { digest: b1.digest, channel, seq: bp.seq }));
   const copies = (await listKeys(`objects/${seg}/`)).filter((k) => k.includes(a1.digest.slice(7)));
-  check("two callers upload the same bytes: same reply, both hold possession, both copies exist until the stray pass",
-    JSON.stringify(a1) === JSON.stringify(b1) && bConfirm === "ok" && copies.length === 2, { a1, b1, bConfirm, copies: copies.length });
+  check("two callers upload the same bytes: same reply, both hold possession, and the store keeps one copy",
+    JSON.stringify(a1) === JSON.stringify(b1) && bConfirm === "ok" && copies.length === 1, { a1, b1, bConfirm, copies: copies.length });
 
   // ---- parallel begins never pass the staging bound ----
   const carol = await agentOf("carol", [channel], [channel]);
@@ -367,14 +367,15 @@ try {
   const unnamed = [objs.admits(ARTIFACT_MAX_BYTES), objs.admits(ARTIFACT_MAX_BYTES + 1)];
   const badStore = new DirectObjects({ get direct() { return { ...facet, maxObjectBytes: 0.5 }; }, prove: async () => {} } as never, referenceDirectStore);
   const badLimit = await refusal(badStore.prove());
+  const older = await refusal(new DirectObjects({ direct: { at: () => ({}) }, prove: async () => {} } as never, referenceDirectStore).prove());
   facet.maxObjectBytes = REFERENCE_MAX_OBJECT_BYTES;
-  check("a store that names no limit takes 256 MiB, and one that names no whole number is not bound",
-    unnamed[0] === undefined && /over the 268435456-byte artifact limit/.test(unnamed[1] ?? "") && /not a positive whole number/.test(badLimit), { unnamed, badLimit });
+  check("a store that names no limit takes 256 MiB, and one that names no whole number, or cannot empty an upload, is not bound",
+    unnamed[0] === undefined && /over the 268435456-byte artifact limit/.test(unnamed[1] ?? "") && /not a positive whole number/.test(badLimit) && /has no emptyStaged/.test(older), { unnamed, badLimit, older });
   const sweep = (offsetMs: number) => directSweep({ objects: objs, index, kv: sweepKv, charges: new DirectCharges(), locks: new DigestLocks(), fence: () => {}, now: Date.now() + offsetMs, log: (l) => daemonLog.push(l) });
 
   const s1 = await sweep(2 * 60 * 60 * 1000 + 60_000);
   const copiesAfter = (await listKeys(`objects/${seg}/`)).filter((k) => k.includes(a1.digest.slice(7)));
-  check("the stray pass removes the dedupe loser and the failed uploads' leftovers, and keeps the kept copy",
+  check("the stray pass removes the failed uploads' leftovers, and keeps the kept copy",
     copiesAfter.length === 1 && s1.strays >= 1, { s1, copiesAfter });
   const stillThere = await fetchArtifact(bob, a1.digest, channel);
   check("the kept copy still reads after the stray pass", sha(stillThere.bytes) === a1.digest);
