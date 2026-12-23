@@ -36,6 +36,7 @@ import { isCasLoss, decodeRecordJson } from "./endpoint-records.js";
 import { assertGeneration, callerTokens, type EpCaller } from "./endpoint-subjects.js";
 export { assertGeneration, isIssuedCaller, EP_RAIL_V1, type IssuedCaller } from "./endpoint-subjects.js";
 import type { IssuedCaller } from "./endpoint-subjects.js";
+import { spaceResourceCreationConfig } from "./space-resource-creation.js";
 import { readStream } from "./stream-read.js";
 import { subjectMatches, token } from "./subjects.js";
 import { acceptedBucket, acceptedKey, assertIssuedSpace, closed, issuedCallerOfToken, listingAcceptedMaterial, refSnapshot, type IssuedAuthorityRef } from "./issued-accepted.js";
@@ -621,10 +622,11 @@ export function issuedStoreDefinitions(space: string) {
   }));
 }
 
-/** Create-or-verify the two issued-authority stores. Evidence: `allow_direct=false`, file,
- *  no eviction but each row's TTL. Accepted: `allow_direct=true`, file, likewise. A drifted
- *  store, or one created before bounded retention, fails loud. */
-export async function ensureIssuedStores(jsm: JetStreamManager, kvm: Kvm, space: string): Promise<void> {
+/** Create-or-verify the two issued-authority stores, each with its whole shape in one request.
+ *  Evidence: `allow_direct=false`, file, no eviction but each row's TTL. Accepted:
+ *  `allow_direct=true`, file, likewise. A drifted store, or one created before bounded retention,
+ *  fails loud. The KV argument is retained for existing callers. */
+export async function ensureIssuedStores(jsm: JetStreamManager, _kvm: Kvm, space: string): Promise<void> {
   // IMMUTABLE AT THE BROKER, not by CAS discipline alone. The `issuer` holds a bucket-wide publish
   // row on the evidence store, and that row carries a plain replacement of a row, a `Nats-Rollup`
   // header, a deletion marker and a per-key purge; none is a CAS write, so the create-only CAS
@@ -644,16 +646,12 @@ export async function ensureIssuedStores(jsm: JetStreamManager, kvm: Kvm, space:
   // horizon plus the retention margin, and every reader refuses a generation at its horizon
   // before reading anything, so a key the broker removed, and anything written on it since, is
   // never read as that generation's row.
-  for (const { bucket, createOptions, hardenAfterCreate: shape } of issuedStoreDefinitions(space)) {
-    const stream = `KV_${bucket}`;
+  for (const definition of issuedStoreDefinitions(space)) {
+    const stream = `KV_${definition.bucket}`;
     const found = await readStream(jsm, stream);
-    if (found === undefined) {
-      await kvm.create(bucket, createOptions);
-      const created = (await jsm.streams.info(stream)).config;
-      await jsm.streams.update(stream, { ...created, ...shape });
-    }
+    if (found === undefined) await jsm.streams.add(spaceResourceCreationConfig({ kind: "kv", stream, ...definition, verification: "issued" }));
     const cfg = (found ?? await jsm.streams.info(stream)).config;
-    assertIssuedStoreConfig(cfg, space, bucket);
+    assertIssuedStoreConfig(cfg, space, definition.bucket);
   }
 }
 

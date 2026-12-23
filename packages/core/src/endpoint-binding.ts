@@ -38,7 +38,8 @@ import { recordsBucket } from "./endpoint-records.js";
 import { AUTHORITY_STORE_IMMUTABLE_FLAGS, WRITE_ONCE_PER_KEY, ensureIssuedStores, issuedStoreStreamNames } from "./issued-authority.js";
 import { admissionBucket, ensureAdmissionStore } from "./run-admission.js";
 import { readStream } from "./stream-read.js";
-import { addUnlessSettled } from "./settled-adds.js";
+import { addUnlessSettled, holdsConfig } from "./settled-adds.js";
+import { spaceResourceCreationConfig } from "./space-resource-creation.js";
 
 // Re-exported so the binding module presents the complete §13.12 name table even though the
 // journal/records helpers own the definitions their own logic is written against.
@@ -132,11 +133,10 @@ export function endpointPlaneStreamNames(space: string): string[] {
   ];
 }
 
-/** The stores {@link createEndpointStreams} HARDENS with a one-time `STREAM.UPDATE` right after
- *  creation (the records store, the two issued-authority stores and the run admission store).
- *  Every credential that runs the creation seam needs an UPDATE row on exactly these and no other
- *  stream; the provisioner and the restore-side infrastructure login both read this list, so a
- *  store added to the hardening step cannot leave one of them without the grant. */
+/** The authority stores whose protections releases up to 0.221.0 added with a `STREAM.UPDATE` after
+ *  creation. Creation now sends them in its one request, so only {@link ensureAuthorityStores} still
+ *  uses such an update, to finish a records store one of those releases left half made. The
+ *  provisioner and the restore-side infrastructure login both read this list for their UPDATE rows. */
 export function hardenedAuthorityStreamNames(space: string): string[] {
   return [`KV_${recordsBucket(space)}`, ...issuedStoreStreamNames(space), `KV_${admissionBucket(space)}`];
 }
@@ -401,7 +401,7 @@ export function endpointContractStreamConfig(space: string) {
   };
 }
 
-/** Native authority-bucket creation inputs and post-create hardening. Reading a definition
+/** Native authority-bucket creation inputs, with the protections creation sends along. Reading a definition
  *  does not replace the binding, leader-read or drift checks in {@link ensureAuthorityStores}. */
 export function endpointAuthorityStoreDefinitions(space: string) {
   return {
@@ -525,6 +525,11 @@ export function assertContractStoreConfig(cfg: StreamConfig & { discard_new_per_
  * space gets both stores created; an existing store is verified against the exact flags above and
  * a drift FAILS LOUD naming the store — a drifted authority store is an operator error, never
  * silently adopted (§13.12: the flags are load-bearing for deny-new and the barrier CAS fences).
+ *
+ * The records store is created with its protections in ONE request. Releases up to 0.221.0 added
+ * them in a second one, so a start that ended or timed out between the two left a store that every
+ * later start refused. That store holds nothing and is still exactly what the first request made, so
+ * the protections are added to it here; any other store without them is drift.
  */
 export async function ensureAuthorityStores(jsm: JetStreamManager, kvm: Kvm, space: string): Promise<void> {
   // CREATE-IF-ABSENT then UNCONDITIONALLY VERIFY: `Kvm.create` opens an existing stream WITHOUT
@@ -534,14 +539,16 @@ export async function ensureAuthorityStores(jsm: JetStreamManager, kvm: Kvm, spa
   // an operator error, never silently adopted (§13.12: the flags + store-binding are load-bearing
   // for deny-new and the barrier CAS fences).
   const definitions = endpointAuthorityStoreDefinitions(space);
-  const recordBucket = definitions.records.bucket;
-  const recordStream = `KV_${recordBucket}`;
-  // A store found here is verified from that read; one this call created is read back.
-  const foundRecords = await readStream(jsm, recordStream);
+  const { hardenAfterCreate: protections, ...firstRequest } = definitions.records;
+  const recordStream = recordsKvStreamName(space);
+  const records = { kind: "kv", stream: recordStream, ...firstRequest, verification: "records" } as const;
+  // A store found here is verified from that read; one this call created or finished is read back.
+  let foundRecords = await readStream(jsm, recordStream);
   if (foundRecords === undefined) {
-    await kvm.create(recordBucket, definitions.records.createOptions);
-    const recordConfig = (await jsm.streams.info(recordStream)).config;
-    await jsm.streams.update(recordStream, { ...recordConfig, ...definitions.records.hardenAfterCreate });
+    await jsm.streams.add(spaceResourceCreationConfig({ ...records, hardenAfterCreate: protections }));
+  } else if (foundRecords.state.last_seq === 0 && holdsConfig(foundRecords.config, spaceResourceCreationConfig(records))) {
+    await jsm.streams.update(recordStream, { ...foundRecords.config, ...protections });
+    foundRecords = undefined;
   }
   const recordCfg = (foundRecords ?? await jsm.streams.info(recordStream)).config;
   assertRecordsStoreConfig(recordCfg, space);

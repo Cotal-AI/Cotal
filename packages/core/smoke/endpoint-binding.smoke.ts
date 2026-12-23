@@ -15,6 +15,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { connect, headers, nanos } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
@@ -715,6 +716,39 @@ try {
     try { await createEndpointStreams(jsm, kvm, SPACE); c("an identical re-run is idempotent", true); }
     catch (e) { c("an identical re-run is idempotent", false, (e as Error).message); }
   })();
+
+  // Releases up to 0.221.0 created an authority store in one request and added its protections in a
+  // second. A start that ended or timed out between the two left a store every later start refused.
+  {
+    const updates: string[] = [];
+    const watch = nc.subscribe("$JS.API.STREAM.UPDATE.>", { callback: (_error, m) => { updates.push(m.subject); } });
+    await nc.flush();
+    await createEndpointStreams(jsm, kvm, `${SPACE}-once`);
+    c("a fresh space gets every authority store with its protections in one request, with no update after it", updates.length === 0, updates);
+    watch.unsubscribe();
+
+    const protections = async (space: string) => {
+      const { allow_rollup_hdrs, deny_delete, deny_purge } = (await jsm.streams.info(recordsKvStreamName(space))).config;
+      return { allow_rollup_hdrs, deny_delete, deny_purge };
+    };
+    const start = (space: string) => createEndpointStreams(jsm, kvm, space).then(() => "started", (e: Error) => e.message);
+    const half = `${SPACE}-half`;
+    await kvm.create(recordsBucket(half), { allow_direct: true });
+    const halfStart = await start(half);
+    c("a start finishes an empty records store that an interrupted start left without its protections",
+      halfStart === "started" && isDeepStrictEqual(await protections(half), { allow_rollup_hdrs: false, deny_delete: true, deny_purge: true }), { halfStart, now: await protections(half) });
+
+    for (const [what, space, options, row] of [
+      ["that holds a row", `${SPACE}-used`, {}, true],
+      ["that differs in anything else", `${SPACE}-aged`, { ttl: 60_000 }, false],
+    ] as const) {
+      const kv = await kvm.create(recordsBucket(space), { allow_direct: true, ...options });
+      if (row) await kv.put("uid.x", "1");
+      const before = await protections(space), answer = await start(space);
+      c(`a records store without its protections ${what} is still refused and left as it is`,
+        answer.includes("has a drifted shape") && isDeepStrictEqual(await protections(space), before), { answer, before });
+    }
+  }
 
   // REACH, not just behaviour. Every floor cell above calls the validator DIRECTLY, and a validator
   // that is exported and never invoked passes all of them — the same shape as registering a record
