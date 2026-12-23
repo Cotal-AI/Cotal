@@ -72,7 +72,7 @@ const LABELS = {
   orderedRecovery: "R17 delivery relaunches first, then auth, under separate launch requests",
   orderedGrantRows: "R17 a fresh connect after ordered recovery keeps the same grant rows",
   deliveryHeldDown: "R18 auth stays down while a live delivery process is suspended without readiness, then relaunches after a fresh delivery launch becomes ready",
-  deliveryGoneRecord: "R19 auth stays down while delivery is recorded stopped, and a fresh delivery launch is not admitted from that state",
+  deliveryGoneRecord: "R19 auth stays down while delivery is recorded stopped, then a fresh delivery launch becomes ready before auth after the exited state is restored",
   deliveryOldNotReady: "R20 auth stays down while the old delivery process is live without readiness, then relaunches after a fresh delivery launch becomes ready",
   claimUnchanged: "R18-R20 refusal controls do not reclaim the auth plane claim before admission",
   otherStaleKept: "R8 a relaunch removes only the dead auth member's pid pair and leaves another component's stale pair",
