@@ -230,8 +230,8 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
   const moved = await send({ path: "private.bin", to: "reader", text: "Not for a later run." });
   sender.readRoster = read;
   const later = (await inbox({})).text;
-  check("a peer that was started again before the message goes out gets no message, and the reply gives the share that stands",
-    moved.isError === true && /The share stands/.test(moved.text) && /was started again in the meantime, so the message was not sent/.test(moved.text) && !later.includes("Not for a later run."), { moved, later });
+  check("a peer that was started again before the message goes out gets no message, and the reply says so and gives the share that stands",
+    moved.isError === true && /but no message was sent\. The share stands/.test(moved.text) && !/no receipt/.test(moved.text) && moved.text.includes((moved.structured as { ref: string }).ref) && /was started again in the meantime, so the message was not sent/.test(moved.text) && !later.includes("Not for a later run."), { moved, later });
 
   // The peer wrote, went away and shows no presence: its running lifecycle is the server's to name.
   const resolve = sender.resolvePeer.bind(sender);

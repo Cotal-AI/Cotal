@@ -87,6 +87,11 @@ export interface AgentMessagingDeps {
  *  shared first. If it throws, no DM goes out. */
 export interface DmOptions { replyTo?: string; parts?: (recipient: ArtifactsShareRecipient) => Promise<Part[]> }
 
+/** The peer was started again after it was picked, so the message was held back before it was published. */
+export class PeerStartedAgain extends Error {
+  constructor(name: string) { super(`"${name}" was started again in the meantime, so the message was not sent`); }
+}
+
 /** The recipient of a DM, with the lifecycle it shows in its presence. One that is away shows none. */
 function asRecipient(id: string, lifecycleUid: string | undefined): ArtifactsShareRecipient {
   const who = parsePrincipalKey(id);
@@ -485,7 +490,7 @@ export class AgentMessaging {
    *  had then is no use to the new one. */
   private async requireSameRun({ id, name }: { id: string; name: string }, lifecycleUid: string): Promise<void> {
     const now = (await this.readRoster()).roster.find((p) => p.card.id === id)?.lifecycleUid;
-    if (now !== undefined && now !== lifecycleUid) throw new Error(`"${name}" was started again in the meantime, so the message was not sent`);
+    if (now !== undefined && now !== lifecycleUid) throw new PeerStartedAgain(name);
   }
 
   private async publishDm(recipient: { id: string; name: string }, text: string,

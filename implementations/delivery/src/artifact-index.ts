@@ -62,10 +62,10 @@ async function live<T>(kv: IndexRows, key: string): Promise<{ value: T; revision
 }
 
 /** What is stored in the place of each attachment and share, by digest. One scan of the bucket, so a row is found
- *  whether or not its index row exists. With `anyStore`, a row this service wrote for another store is a row. */
-export async function attachmentsByDigest(attach: IndexRows, opts?: { anyStore?: boolean }): Promise<Map<string, IndexEntry[]>> {
+ *  whether or not its index row exists. */
+export async function attachmentsByDigest(attach: IndexRows): Promise<Map<string, IndexEntry[]>> {
   const byDigest = new Map<string, IndexEntry[]>();
-  for (const e of (await attach.scan(undefined, opts)).filter(isStored)) {
+  for (const e of (await attach.scan()).filter(isStored)) {
     if (isIndexKey(e.key)) continue;
     let digest: string;
     try { ({ digest } = parseAttachmentKey(e.key)); } catch { continue; }
@@ -87,20 +87,22 @@ export async function channelHolds(attach: IndexRows): Promise<Map<string, (Atta
 }
 
 /** Whether an attachment or a share of `digest`, ended or not, was made from the commit that `reservationId`
- *  belongs to. Undefined when none says so and one of them fails its tag. `seen` is what an earlier
- *  {@link attachmentsByDigest} found for the digest, which also holds a row that lost its index row; what was
- *  made since is read here. A row this service wrote for another store says what it says here too. By scans, as
- *  the sweep reads. */
+ *  belongs to. Undefined when none says so and one of them fails its tag. Every row is read now. `seen` only names
+ *  keys that an earlier {@link attachmentsByDigest} found, among them those that lost their index row. A row this
+ *  service wrote for another store says what it says here too. By scans, as the sweep reads. */
 export async function attachedFrom(attach: IndexRows, digest: string, reservationId: string, seen: readonly IndexEntry[]): Promise<boolean | undefined> {
-  const rows = [...seen, ...await attach.scan(digestSharesFilter(digest), { anyStore: true })];
+  const keys = new Set(seen.map((e) => e.key));
   for (const idx of (await attach.scan(digestIndexFilter(digest))).filter(isStored)) {
-    let place: string;
-    try { place = indexKeyPlace(digest, idx.key); } catch { continue; }
-    const row = await attach.one(attachmentKey(place, digest), { anyStore: true });
-    if (row !== undefined) rows.push(row);
+    try { keys.add(attachmentKey(indexKeyPlace(digest, idx.key), digest)); } catch { continue; }
   }
-  if (rows.some((e) => e.operation === "PUT" && e.json<AttachmentRow>().reservationId === reservationId)) return true;
-  return rows.some((e) => e.operation === "REFUSED") ? undefined : false;
+  const rows = new Map((await attach.scan(digestSharesFilter(digest), { anyStore: true })).map((e) => [e.key, e]));
+  for (const key of keys) {
+    const row = rows.has(key) ? undefined : await attach.one(key, { anyStore: true });
+    if (row !== undefined) rows.set(key, row);
+  }
+  const found = [...rows.values()];
+  if (found.some((e) => e.operation === "PUT" && e.json<AttachmentRow>().reservationId === reservationId)) return true;
+  return found.some((e) => e.operation === "REFUSED") ? undefined : false;
 }
 
 /** Called immediately before one write; throws to stop it. */

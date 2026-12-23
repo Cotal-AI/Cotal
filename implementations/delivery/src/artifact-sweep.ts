@@ -84,12 +84,12 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   const now = deps.now?.() ?? Date.now();
   const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0 };
 
-  // Pass 1: lapsed reservations. The attachments are scanned once, when the first of them needs it.
-  let scanned: ReturnType<typeof attachmentsByDigest> | undefined;
-  const attachmentsOf = async (digest: string) => (await (scanned ??= attachmentsByDigest(deps.kv.attach, { anyStore: true }))).get(digest) ?? [];
-  for (const e of await deps.kv.reserve.live()) {
+  // Pass 1: lapsed reservations.
+  const lapsed = (await deps.kv.reserve.live()).filter((e) => e.json<ReservationRow>().deadline <= now);
+  const attachments = lapsed.length === 0 ? undefined : await attachmentsByDigest(deps.kv.attach);
+  for (const e of lapsed) {
     const k = splitPrincipalKey(e.key);
-    if (k === undefined || e.json<ReservationRow>().deadline > now) continue;
+    if (k === undefined) continue;
     await deps.locks.run(k.digest, async () => {
       const cur = await deps.kv.reserve.one(e.key);
       if (cur?.operation !== "PUT") return;
@@ -98,7 +98,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       const possession = await deps.kv.possess.one(e.key, { anyStore: true });
       const finished = possession?.operation === "REFUSED" ? undefined
         : possession?.operation === "PUT" && possession.json<PossessionRow>().reservationId === live.reservationId;
-      const used = finished === false ? undefined : await attachedFrom(deps.kv.attach, k.digest, live.reservationId, await attachmentsOf(k.digest));
+      const used = finished === false ? undefined : await attachedFrom(deps.kv.attach, k.digest, live.reservationId, attachments?.get(k.digest) ?? []);
       const guard = () => deps.fence("the reservation delete");
       // A direct store deletes at the revision observed, so a re-put's fresh hold is never taken.
       if (deps.direct !== undefined) {

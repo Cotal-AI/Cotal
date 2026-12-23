@@ -34,6 +34,7 @@ import {
   putArtifact, shareArtifact, ShareUnconfirmed, unshareArtifact, writeSecretFile, type ArtifactsCaller, type Part,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
+import { PeerStartedAgain } from "./agent-messaging.js";
 import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
 /** The largest image `cotal_artifact_fetch` also returns as image content; a larger one is saved only. Its
@@ -232,6 +233,8 @@ async function sendToPeer(agent: MeshAgent, endpoint: ArtifactsCaller, to: strin
       return { ...err(`cotal_artifact_send: no message was sent, and it is not known whether ${digest} was shared with ${to} (ref ${ref}). End that share with cotal_artifact_unshare; if it says that nothing is shared with you under the ref, it found no share of yours at that moment, and one still being made can complete after it. Sending the file again makes a new share: ${why}`), structured: { digest, ref } };
     }
     if (shared === undefined) return err(`cotal_artifact_send: no message was sent: ${why}`);
+    if (e instanceof PeerStartedAgain)
+      return { ...err(`Shared ${shared.digest} with ${to} (ref ${shared.ref}), but no message was sent. The share stands, for the run that ended. End it with cotal_artifact_unshare. Sending the file again makes a new share for the run that is up now: ${why}`), structured: shared };
     return { ...err(`Shared ${shared.digest} with ${to} (ref ${shared.ref}), but the direct message has no receipt, so ${to} may have it. The share stands. End it with cotal_artifact_unshare, or ask ${to} before you send again, which makes a new share and another message: ${why}`), structured: shared };
   }
 }
@@ -243,7 +246,7 @@ export function artifactUnshareSpec(): CotalToolSpecDecl {
     title: "Cotal: take back a file sent to a peer",
     description:
       "End the share of a file you sent to a peer in a direct message, or one a peer sent to you. Nobody can open the file with that `ref` afterwards. " +
-      "The message stays, and so does a copy somebody already saved.",
+      "The message stays, and so does a copy somebody already saved. A download under way can finish the part it is on.",
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
     schema: {
       digest: z.string().regex(DIGEST).describe("The file's digest, `sha256:` and 64 lowercase hex digits."),
