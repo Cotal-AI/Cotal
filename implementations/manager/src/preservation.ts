@@ -1,4 +1,4 @@
-import { EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
+import { copyPersonaEndpoints, EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CotalEndpoint, RuntimeReference } from "@cotal-ai/core";
 import { bootToken, identityVerdict, readRecord, recordPath, socketPath } from "@cotal-ai/seat";
 import { agentLifecycleSecretFilePaths, LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
@@ -940,6 +940,7 @@ export class Preservation {
         allowSubscribe: launch.allowSubscribe,
         allowPublish: launch.allowPublish,
         capabilities: launch.capabilities,
+        ...(launch.endpoints?.length ? { endpoints: copyPersonaEndpoints(launch.endpoints) } : {}),
         events: launch.events,
         eventPayloads: launch.eventPayloads,
         ...optInLaunchFields(launch),
