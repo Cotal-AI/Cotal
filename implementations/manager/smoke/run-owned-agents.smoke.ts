@@ -3,6 +3,7 @@
  * The lightweight child is a real PTY process and uses only its own minted bearer for commands.
  */
 const subcommand = process.argv[2];
+const answeredAskObservation = subcommand === "answered-ask-observation";
 if (subcommand === "agent-bearer" || subcommand === "auth-service") {
   await import("@cotal-ai/auth");
   const { registry } = await import("@cotal-ai/core");
@@ -91,7 +92,7 @@ if (subcommand === "tool-seat") {
     await mesh.start();
     trace({ kind: "tool-joined", runCapability: config.capabilities?.includes("run"), managerPinned: !!config.managerInstanceId });
     if (tool) trace({ kind: "tool-guidance", truthful: tool.description.includes("managed agent on a user-auth mesh") && !tool.description.includes("static authentication with issued caller authority") });
-    if (["toolask", "toolasklost", "toolaskstop", "toolaskcold", "toolaskidle"].includes(config.name)) {
+    if (["toolask", "toolasklost", "toolaskstop", "toolaskcold", "toolaskidle", "toolaskobserve"].includes(config.name)) {
       if (config.name === "toolask") {
         mesh.ep.tap(() => trace({ kind: "tool-ask-notice" }), {
           subject: turnNoticeFilter(config.space, config.managerInstanceId!, mesh.ep.serviceRailCaller()),
@@ -128,6 +129,18 @@ if (subcommand === "tool-seat") {
       const activeBeforeAnswer = mesh.activeTurnCount();
       const answer = await invoke.run(mesh, config, parseToolArgs(invoke, { endpoint: "manager", command: "run-answer", self: true, args, timeoutMs: 4000 }));
       trace({ kind: "tool-ask-answer", describeOk: described.isError !== true, hasRunTool: !!tool, activeBeforeAnswer, ...answer });
+      if (config.name === "toolaskobserve" && answer.isError !== true) {
+        trace({ kind: "tool-observation-answer-accepted", at: Date.now() });
+        let next: ReturnType<typeof mesh.peekPendingTurns>;
+        await waitFor(() => {
+          next = mesh.peekPendingTurns();
+          return next !== undefined && next.goalIds.some((id) => !goalIds.includes(id));
+        });
+        const nextGoal = next!.goalIds.find((id) => !goalIds.includes(id))!;
+        trace({ kind: "tool-observation-next-turn", at: Date.now(), goalId: nextGoal });
+        mesh.commitSurfacedTurns([nextGoal]);
+        await mesh.yieldTurn("done", { turn: nextGoal });
+      }
       if (config.name === "toolaskstop") {
         // The first refusal dropped the cached bearer. The same answer now needs a fresh exchange.
         const fresh = await invoke.run(mesh, config, parseToolArgs(invoke, { endpoint: "manager", command: "run-answer", self: true, args, timeoutMs: 4000 }));
@@ -363,6 +376,7 @@ const detachedSeats: AgentHandle[] = [];
 let adminRequests: Array<{ owner: string; actor: string; lifecycleUid: string; authorized: boolean }> = [];
 let mainRun: string | undefined;
 let fatal: string | undefined;
+class AnsweredAskObservationComplete extends Error {}
 let connectorResolutions = 0, enrollments = 0;
 const drives = new Map<string, RunHostDrive>();
 const admissions = new Map<string, ReturnType<typeof readRunAdmission>>();
@@ -680,6 +694,8 @@ try {
     `---\nname: ${name}\nagent: u4-seat\ncapabilities: []\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\nNative seat for the relayed ask.\n`);
   const askSource = (name: string, instanceId: string, deadline: string) =>
     `const seat = await spawn("${name}", { placement: { endpoint: "manager", instanceId: "${instanceId}" } }); const answer = await ask(seat, { name: "size", schema: { estimate: "number" }, deadline: "${deadline}" }); log("estimate", answer.estimate);`;
+  const askThenTurnSource = (name: string, instanceId: string) =>
+    `const seat = await spawn("${name}", { placement: { endpoint: "manager", instanceId: "${instanceId}" } }); const answer = await ask(seat, { name: "size", schema: { estimate: "number" }, deadline: "20s" }); const next = await turn(seat, { name: "after-answer", deadline: "1m" }); log("observed", answer.estimate, next.status);`;
   writeAskPersona(root, "toolaskpeer");
   assert.equal((await manager.startAgent({ name: "toolaskpeer" }, `${owner}.cli`)).ok, true);
   await until(() => trace().some((e) => e.kind === "tool-ask-peer-ready"), "other seat joined before the ask");
@@ -754,6 +770,19 @@ try {
   const askJournal = (await status(askRun)).journal as Array<{ step?: string; answer?: { value?: { estimate?: number }; by?: string } }>;
   check("the run records the matching typed answer under the managed seat's name",
     askJournal.some((row) => row.step === "/ask:size#0" && row.answer?.by === "toolask" && row.answer.value?.estimate === 7));
+  writeAskPersona(root, "toolaskobserve");
+  const observationRun = await start(askThenTurnSource("toolaskobserve", state.instanceId));
+  await until(() => !!askTrace("toolaskobserve", "tool-ask-pulled"), "observation seat pulled its relayed ask");
+  writeFileSync(controlPath, "answer-toolaskobserve");
+  await until(() => !!askTrace("toolaskobserve", "tool-observation-answer-accepted"), "observation seat accepted its tool answer");
+  await until(() => !!askTrace("toolaskobserve", "tool-observation-next-turn"), "observation seat received its following turn", 45_000);
+  const observationAnswerAt = Number(askTrace("toolaskobserve", "tool-observation-answer-accepted")!.at);
+  const observationNextAt = Number(askTrace("toolaskobserve", "tool-observation-next-turn")!.at);
+  console.log(`tool answer accepted: ${new Date(observationAnswerAt).toISOString()}`);
+  console.log(`tool next turn at seat: ${new Date(observationNextAt).toISOString()}`);
+  console.log(`tool gap ms: ${observationNextAt - observationAnswerAt}`);
+  await until(async () => ((await status(observationRun)).status as { state?: string }).state === "completed", "tool observation run completed");
+  if (answeredAskObservation) throw new AnsweredAskObservationComplete();
   for (const [actor, label] of [
     ["toolaskcold", "a managed seat with empty in-memory activeTurns routes its first self run-answer to its hosting Manager"],
     ["toolaskidle", "a managed seat whose host turn ended (working->idle) still routes its first self run-answer to its hosting Manager"],
@@ -1241,10 +1270,14 @@ try {
   console.log(`INVENTORY_SCOPE: ${pageCount} pages, ${observedRuns.size} observed records, max reply ${Math.max(...wireLengths)} bytes; synthetic fixture records are not active lanes. No absence, restore or ownership proof.`);
   console.log("U4_SCOPE: preserved native persona cells plus genuine managed PTY cotal_run start/status/answer/released-resume using its own bearerCmd; no provider/model, production or full Cloud composition acceptance.");
 } catch (error) {
+  if (error instanceof AnsweredAskObservationComplete) {
+    console.log("tool observation finished");
+  } else {
   fatal = error instanceof Error ? error.message : String(error);
   console.log(`U4 native seat trace: ${JSON.stringify(trace()).slice(0, 2400)}`);
   failed++;
   console.error(`  ✗ FAIL: U4 native fixture completed all requested cells: ${fatal.replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+\b/g, "[redacted]").slice(0, 500)}`);
+  }
 } finally {
   await timerWriter?.stop().catch(() => {});
   for (const seat of detachedSeats) {
