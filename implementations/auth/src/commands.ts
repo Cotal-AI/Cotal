@@ -346,6 +346,18 @@ async function runLogin(args: ParsedArgs): Promise<void> {
 }
 
 type DaemonLogoutAgent = { readonly space: string; readonly name: string; readonly application: string };
+type LogoutMode = "ordinary" | "local" | "local-only";
+type LogoutAccount = { kind: "signed-in"; owner: string } | { kind: "absent" };
+interface LogoutReview {
+  kind: "logout-review";
+  idp: string;
+  mode: LogoutMode;
+  account: LogoutAccount;
+  spaces: { space: string; agents: { id: string; name: string; application: string }[] | null }[];
+}
+type ReviewedLogout = Pick<LogoutReview, "idp" | "mode" | "account"> & {
+  spaces: { space: string; agents: string[] | null }[];
+};
 type DaemonLogoutOutcome =
   | { readonly handled: false }
   | { readonly handled: true; readonly result: Awaited<ReturnType<typeof signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[] } }
@@ -354,7 +366,33 @@ type DaemonLogoutOutcome =
 export interface DaemonLogoutCoordinator {
   readonly kind: "daemon-logout";
   readonly name: "default";
-  logout(opts: { idp: string; local: boolean; stopAgents: boolean }): Promise<DaemonLogoutOutcome>;
+  review(opts: { idp: string; local: boolean }): Promise<LogoutReview | undefined>;
+  logout(opts: { idp: string; local: boolean; stopAgents: boolean; reviewed?: ReviewedLogout }): Promise<DaemonLogoutOutcome>;
+}
+
+function showLogoutReview(review: LogoutReview): string {
+  const sections: string[] = [];
+  for (const { space, agents } of review.spaces) {
+    if (agents === null) sections.push(`  ${oneLine(space)}: running agents could not be listed and may stop`);
+    else for (const agent of agents) sections.push(`  ${oneLine(space)}: ${oneLine(agent.name)} (${oneLine(agent.application)}, lifecycle ${oneLine(agent.id)})`);
+  }
+  return sections.length ? ["Signing out will stop these agents:", ...sections].join("\n") : "No running agents will stop.";
+}
+
+function reviewedLogout({ idp, mode, account, spaces }: LogoutReview): ReviewedLogout {
+  return { idp, mode, account, spaces: spaces.map(({ space, agents }) => ({ space, agents: agents?.map(agent => agent.id) ?? null })) };
+}
+
+async function submitReviewedLogout(coordinator: DaemonLogoutCoordinator, target: { idp: string; local: boolean }, review: LogoutReview) {
+  try {
+    return await coordinator.logout({ ...target, stopAgents: true, reviewed: reviewedLogout(review) });
+  } catch (error) {
+    if (!(error instanceof CommandFailure) || error.native?.code !== "REVIEW_REQUIRED") throw error;
+    const fresh = (error.native.detail as { review?: LogoutReview } | undefined)?.review;
+    throw new CommandFailure("refused", error.code, [error.message, ...(fresh ? [showLogoutReview(fresh)] : []), "Run it again to review the current list."].join("\n"), {
+      target: { idp: target.idp }, native: error.native,
+    });
+  }
 }
 
 export function renderLogoutResult(
@@ -393,10 +431,15 @@ async function runLogout(args: ParsedArgs): Promise<void> {
     return;
   }
   const local = args.values.local === true;
-  let stopAgents = args.values["stop-agents"] === true;
   if (registry.has("daemon-logout", "default")) {
     const coordinator = registry.resolve<DaemonLogoutCoordinator>("daemon-logout", "default");
-    let outcome = await coordinator.logout({ idp, local, stopAgents });
+    const target = { idp, local };
+    const flagged = args.values["stop-agents"] === true;
+    const review = flagged ? await coordinator.review(target) : undefined;
+    if (review) (presentation === "json" ? console.error : console.log)(showLogoutReview(review));
+    let outcome: DaemonLogoutOutcome = flagged
+      ? review ? await submitReviewedLogout(coordinator, target, review) : { handled: false }
+      : await coordinator.logout({ ...target, stopAgents: false });
     if (outcome.handled && "needsConfirm" in outcome) {
       const runningAgents = outcome.agents;
       const names = runningAgents.map(a => `${oneLine(a.name)} (${oneLine(a.space)})`).join(", ");
@@ -408,8 +451,11 @@ async function runLogout(args: ParsedArgs): Promise<void> {
           remedy: `stop ${runningAgents.length === 1 ? "it" : "them"} first, or run \`${flagCmd}\` to stop ${runningAgents.length === 1 ? "it" : "them"} and sign out`,
         });
       }
+      const current = await coordinator.review(target);
+      if (!current) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Cotal couldn't review the agents on this computer. Run it again.", { target: { idp } });
+      console.log(showLogoutReview(current));
       const confirmed = await untilInputEnds(signal => prompts.confirm({
-        message: `Stop ${runningAgents.length === 1 ? "running agent" : `${runningAgents.length} running agents`} (${names}) and sign out this computer?`,
+        message: "Sign out this computer?",
         initialValue: false,
         output: presentation === "json" ? process.stderr : process.stdout,
         signal,
@@ -418,8 +464,7 @@ async function runLogout(args: ParsedArgs): Promise<void> {
         writeResult(presentation, { command: "logout", target: { idp }, result: { kind: "logout", cancelled: true, serverRevoked: null }, noOp: true }, () => ({ sections: [{ title: "Sign-out cancelled", blocks: [{ kind: "lines", lines: ["Sign-out cancelled. Running agents, space connections and your sign-in were not changed."] }] }] }));
         return;
       }
-      stopAgents = true;
-      outcome = await coordinator.logout({ idp, local, stopAgents });
+      outcome = await submitReviewedLogout(coordinator, target, current);
     }
     if (outcome.handled && "result" in outcome) {
       renderLogoutResult(presentation, idp, local, outcome.result);
