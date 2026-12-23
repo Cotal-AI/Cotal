@@ -104,6 +104,7 @@ export function nativeStub(scenario) {
       }
       if (command === "app_update_service_record") { state.serviceRecordReads = (state.serviceRecordReads ?? 0) + 1; return state.serviceRecord ?? null; }
       if (command === "app_platform") return state.platform ?? "darwin";
+      if (command === "app_version") return state.nativeAppVersion ?? "0.156.0";
       if (command === "linux_package_format") return state.linuxPackage ?? null;
       if (command === "say_to_screen_reader") { state.said = [...(state.said ?? []), args.text]; return null; }
       // The resolve command takes no arguments: the system updater's administrator install, and nothing else. This runs in
@@ -1649,6 +1650,18 @@ const earlyWindowRenderScenarios = [
     } },
 ];
 export const scenarios = [
+  { name: "dashboard-without-a-space-stays-on-home", state: { installed: true },
+    act: async page => {
+      await page.evaluate(() => window.__emitTauri("desktop-open-settings", null));
+      await page.locator("#settings-panel:not([hidden])").waitFor();
+      await page.evaluate(() => window.__emitTauri("desktop-open-dashboard", null));
+    }, expect: async page => {
+      assert.equal(await page.locator("#connection-view").isVisible(), true);
+      assert.equal(await page.locator("#notice").textContent(), "Connect this computer to a space first, then open the dashboard.");
+      assert.equal(await page.locator("#notice").isVisible(), true);
+      assert.equal(await page.locator("#connection-title").evaluate(node => document.activeElement === node), true);
+    },
+  },
   ...[
     ["stopped", "Cotal couldn't install version 0.161.0 automatically and won't try this version again. Open the release page to install it yourself.", "update-release-page"],
     ["setup-incomplete", "Cotal 0.161.0 is installed, but setup didn't finish. Choose Repair to check the background service.", "update-repair"],
@@ -2652,8 +2665,14 @@ export const scenarios = [
       const row = page.locator(".settings-row", { has: page.locator("#settings-update-summary") });
       assert.doesNotMatch(await row.innerText(), /Version .* is available|Download update/);
       if (code === 25) assert.doesNotMatch(await row.innerText(), /Could not read the automatic update preference\./);
-      assert.equal(await page.locator("#release-notes").isVisible(), code !== 25, "Release notes is shown only while the app's version is known");
+      assert.equal(await page.locator("#release-notes").isVisible(), true, "the native app version is known even if setup interrupted the bridge");
     } })),
+  { name: "settings-version-while-setup-interrupted", state: { platform: "win32", nativeAppVersion: "0.164.7",
+    statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } },
+  act: async page => { await page.click("#view-settings"); }, expect: async page => {
+    assert.equal(await page.locator("#settings-versions").textContent(), "App 0.164.7 · Service Unavailable");
+    assert.equal(await page.locator("#release-notes").isVisible(), true);
+  } },
   { name: "update-stopped-partway",
     state: { finishedStoppedUpdate: "0.161.0", installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
       recordApplyVersion: true, statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
@@ -2701,7 +2720,7 @@ export const scenarios = [
     }, expect: async page => {
       assert.doesNotMatch(await page.locator("#settings-update-summary").textContent(), /Install again/);
       assert.equal(await page.locator("#restart-update").isVisible(), false);
-      assert.equal(await page.locator("#release-notes").isVisible(), false);
+      assert.equal(await page.locator("#release-notes").isVisible(), true, "the app knows its own version while setup is interrupted");
     } },
   { name: "settings-update-stopped-partway-check-failed",
     state: { finishedStoppedUpdate: "0.161.0", installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
@@ -2715,7 +2734,7 @@ export const scenarios = [
       assert.equal(await page.locator("#restart-update").isVisible(), true);
       assert.equal(await page.locator("#restart-update").textContent(), "Try again");
       assert.doesNotMatch(await page.locator("#settings-update-summary").textContent(), /Install again/);
-      assert.equal(await page.locator("#release-notes").isVisible(), false);
+      assert.equal(await page.locator("#release-notes").isVisible(), true, "the app knows its own version while setup is interrupted");
     } },
   { name: "update-stopped-partway-newer",
     state: { finishedStoppedUpdate: "0.161.0", installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
@@ -2870,8 +2889,8 @@ export const scenarios = [
     const settings = await page.locator("#settings-panel").innerText();
     assert.doesNotMatch(settings, /Setup code/, "no raw setup line in Settings");
     assert.doesNotMatch(settings, /cotal daemon status/, "no command in Settings");
+    if (system === "windows") assert.equal(await page.locator("#refusal-detail").textContent(), extra.appUpdate.reason, "the old receipt's own line stays available in Details");
     assert.doesNotMatch(await page.locator("#settings-update-summary").textContent(), /You are up to date/, "the update view's own message does not stand beside it");
-    if (system === "windows") assert.match(await page.locator("#refusal-detail").textContent(), /Setup code 23: .*cotal daemon status/, "the raw line stays available in Details");
     // The row carries its one action, the way the still-closing row carries Try again: Repair, the same Repair Home opens, and no install or retry button beside it.
     const row = page.locator(".settings-row", { has: page.locator("#settings-update-summary") });
     assert.deepEqual(await row.getByRole("button", { name: "Repair", exact: true }).allTextContents(), ["Repair"], "the Updates row shows its Repair button");
