@@ -181,14 +181,22 @@ export class SeatStart {
   }
 
   private async recordIdleWake(managed: ManagedAgent, startup: StartupOutcome, launchedAt: number, readinessTimeoutMs: number, hooks?: SpawnHooks): Promise<ControlReply | undefined> {
-    const channelUpdate = managed.control && (startup === "ready" || startup === "confirmed")
+    let channelUpdate = managed.control && (startup === "ready" || startup === "confirmed")
       ? await reconcileControlWakeChannel(managed.control, startup === "confirmed").then(
           (status) => ({ status }), (error) => ({ error: rejectionText(error) }))
       : undefined;
     const reconciled = channelUpdate && "status" in channelUpdate ? channelUpdate.status : undefined;
-    const wake = reconciled ?? (managed.control ? (startup === "ready"
+    let wake = managed.control && startup === "ready" && reconciled && !reconciled.commandReaderAttached
       ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS))
-      : await controlWakeStatus(managed.control).catch(() => undefined)) : undefined);
+      : reconciled ?? (managed.control ? await controlWakeStatus(managed.control).catch(() => undefined) : undefined);
+    if (!channelUpdate || !("error" in channelUpdate)) {
+      const expected = startup === "confirmed";
+      if (managed.control) try { wake = await controlWakeStatus(managed.control); }
+      catch (error) { channelUpdate = { error: `the final Channel state could not be read: ${rejectionText(error)}` }; }
+      if (wake?.channelActive !== expected) channelUpdate = { error: wake
+        ? `Channel state became ${wake.channelActive ? "active" : "off"} after startup established ${expected ? "active" : "off"}`
+        : "the final Channel state could not be proved" };
+    }
     managed.startupDiagnostics = this.startupDiagnostics(startup, wake);
     const updateError = channelUpdate && "error" in channelUpdate ? channelUpdate.error : undefined;
     if (updateError) managed.startupDiagnostics.commandReaderReason = updateError;

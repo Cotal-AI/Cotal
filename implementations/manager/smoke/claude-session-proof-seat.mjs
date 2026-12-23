@@ -51,6 +51,7 @@ const picks = name.startsWith("picker-");
 const held = name === "late-start" || picks;
 const channelsOff = name.includes("no-channel");
 const commandReader = name.startsWith("idle-command-");
+const commandReaderDelay = name === "idle-command-late-no-channel" ? 5_000 : 0;
 
 if (!channelsOff) {
   process.stdout.write("WARNING: Loading development channels\r\n");
@@ -143,7 +144,8 @@ if (commandReader) {
     reader.on("error", () => {});
     return true;
   };
-  const scan = setInterval(() => { if (attachReader()) clearInterval(scan); }, 100);
+  const readerAfter = Date.now() + commandReaderDelay;
+  const scan = setInterval(() => { if (Date.now() >= readerAfter && attachReader()) clearInterval(scan); }, 100);
 }
 
 const start = () => {

@@ -76,7 +76,7 @@ try {
   writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
   chmodSync(claude, 0o700);
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
-  const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel"];
+  const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel", "idle-command-late-no-channel"];
   for (const name of names) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -146,6 +146,7 @@ try {
     assert.match(started.get("idle-no-channel-mods-off")?.error ?? "", /command reader did not attach.*Enable Claude Code modules/s);
     assert.equal(started.get("idle-channel-no-reader")?.ok, true, "a confirmed Channel needs no command reader");
     assert.equal(started.get("idle-command-drop-no-channel")?.ok, true);
+    assert.equal(started.get("idle-command-late-no-channel")?.ok, true, "a reader that attaches inside the existing deadline keeps the seat");
 
     for (const name of names.slice(0, 4)) assert.ok(await until(() => row(name)?.status === "idle", 10_000), `${name} is idle`);
     await sent("idle-command-no-channel", "one idle message");
@@ -192,6 +193,15 @@ try {
     assert.equal(noChannelRows[0]?.startupDiagnostics?.commandReaderAttached, true);
     assert.equal(noChannelRows[0]?.startupDiagnostics?.harnessVersion, "2.1.330");
     assert.ok(noChannelRows[0]?.startupDiagnostics?.connectorVersion);
+    const late = managerView.list().find((item) => item.name === "idle-command-late-no-channel")!;
+    assert.equal(late.startupDiagnostics?.startupOutcome, "ready");
+    assert.equal(late.startupDiagnostics?.commandReaderAttached, true);
+    assert.equal(late.startupNotice, undefined);
+    const lateControl = managerView.agents.get("idle-command-late-no-channel")?.control;
+    assert.ok(lateControl);
+    const lateWake = await controlWakeStatus(lateControl);
+    assert.equal(lateWake.channelActive, false, "the final Channel state remains off after the late reader attaches");
+    assert.equal(lateWake.commandReaderAttached, true);
     writeFileSync(join(root, "drop-reader-idle-command-drop-no-channel"), "");
     assert.ok(await until(() => readerGone("idle-command-drop-no-channel"), 10_000), "the command server observes its reader leave");
     const dropped = managerView.agents.get("idle-command-drop-no-channel")!;
