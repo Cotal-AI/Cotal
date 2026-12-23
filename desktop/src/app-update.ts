@@ -66,14 +66,16 @@ const NON_LINUX_PHASES = new Set<string>([
   "failed",
   "installing",
 ]);
-const LINUX_UNSUPPORTED_REASONS = new Set<string>([
-  "image-based",
-  "no-systemd",
-  "no-polkit",
-  "no-apt",
-  "no-dnf",
-  "unknown-format",
-]);
+/** What this computer lacks for the updater, and what the person can do about it. The keys are the only words native sends. */
+const LINUX_UNSUPPORTED_SENTENCES: Record<string, string> = {
+  "image-based": "This Linux system is updated as one image, so Cotal can’t update itself. Update it with your system’s own update tool.",
+  "no-systemd": "Cotal needs systemd to update itself, and didn’t find it running on this computer. To update, install the newest Cotal package.",
+  "no-polkit": "Cotal needs polkit to update itself, and didn’t find it on this computer. An administrator can install it.",
+  "no-apt": "Cotal needs APT to update itself, and didn’t find it on this computer. An administrator can install it.",
+  "no-dnf": "Cotal needs DNF to update itself, and didn’t find it on this computer. An administrator can install it.",
+  "unknown-format": "Cotal couldn’t tell how it was installed, so it can’t update itself. Install the newest Cotal package for this system.",
+};
+const LINUX_UNSUPPORTED_REASONS = new Set<string>(Object.keys(LINUX_UNSUPPORTED_SENTENCES));
 const LINUX_FAILURE_REASONS = new Set<string>([
   "signature",
   "network",
@@ -94,10 +96,14 @@ const LINUX_FAILURE_REASONS = new Set<string>([
 const LINUX_POLICIES = new Set<string>(["on", "off", "unknown"]);
 const LINUX_SCHEDULES = new Set<string>(["scheduled", "not-scheduled", "unread"]);
 
-const LINUX_UNSUPPORTED_SENTENCE = "Automatic updates aren’t available on this Linux system.";
 const LINUX_UNPACKAGED_SENTENCE = "This Linux build cannot update itself because installing a deb or rpm requires administrator rights. Use the matching package installer.";
 const LINUX_UNCONFIRMED_FINISH = "Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal.";
-const LINUX_PAUSED = "Automatic updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.";
+/** Installs are paused in every setting. Only with automatic installs on is it the automatic ones the person is waiting for. */
+const LINUX_PAUSED: Record<LinuxUpdatePolicy, string> = {
+  on: "Automatic updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.",
+  off: "Updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.",
+  unknown: "Updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.",
+};
 const LINUX_OFF_PRECLICK = "Updating now requires administrator approval. Automatic updates will stay off.";
 const LINUX_FAILURE_SENTENCES: Record<string, string> = {
   signature: "Cotal couldn’t verify the update.",
@@ -198,9 +204,8 @@ export function parseLinuxUpdatePolicy(value: unknown): LinuxUpdatePolicyResult 
 export function linuxRequestMessage(word: unknown, action: "install" | "switch" | "check"): string {
   const value = typeof word === "string" ? word : word instanceof Error ? word.message : "";
   if (value === "unsupported:unpackaged") return LINUX_UNPACKAGED_SENTENCE;
-  if (value.startsWith("unsupported:") && LINUX_UNSUPPORTED_REASONS.has(value.slice("unsupported:".length))) {
-    return LINUX_UNSUPPORTED_SENTENCE;
-  }
+  const unsupported = value.startsWith("unsupported:") ? value.slice("unsupported:".length) : "";
+  if (LINUX_UNSUPPORTED_REASONS.has(unsupported)) return LINUX_UNSUPPORTED_SENTENCES[unsupported]!;
   return LINUX_REQUEST_UNCONFIRMED[action];
 }
 
@@ -446,8 +451,8 @@ function linuxPhaseSummary(state: AppUpdate): string {
     }
     case "installing": return state.version === undefined ? "Checking for updates…" : `Installing Cotal ${state.version}…`;
     case "ready": return `Cotal ${state.version} is installed.`;
-    case "unsupported": return LINUX_UNSUPPORTED_SENTENCE;
-    case "unconfirmed": return state.unresolved && state.policy === "on" ? LINUX_PAUSED : LINUX_UNCONFIRMED_FINISH;
+    case "unsupported": return (state.reason && LINUX_UNSUPPORTED_SENTENCES[state.reason]) || "Cotal couldn’t check the updater.";
+    case "unconfirmed": return state.unresolved ? LINUX_PAUSED[state.policy ?? "unknown"] : LINUX_UNCONFIRMED_FINISH;
     case "setup-incomplete": return "Cotal’s updater isn’t set up.";
     case "setup-unreadable": return "Cotal couldn’t check the updater.";
     case "failed": return (state.reason && LINUX_FAILURE_SENTENCES[state.reason]) || "Cotal couldn’t check the updater.";
@@ -509,10 +514,10 @@ function updatePhaseSummary(state: AppUpdate, automatic: AutomaticUpdatePreferen
     case "download-failed": return state.reason ?? "The download was interrupted.";
     case "ready": return `Cotal ${state.version} is downloaded and verified.${state.reason ? "" : automatic === true ? " Restart to update, or close the window to update automatically." : " Choose Restart to update."}`;
     case "preparing": return "The newest release is still being prepared.";
-    case "unsupported": return LINUX_UNSUPPORTED_SENTENCE;
-    case "unconfirmed": return LINUX_UNCONFIRMED_FINISH;
-    case "setup-incomplete": return "Cotal’s updater isn’t set up.";
-    case "setup-unreadable": return "Cotal couldn’t check the updater.";
+    case "unsupported":
+    case "unconfirmed":
+    case "setup-incomplete":
+    case "setup-unreadable": return linuxPhaseSummary(state);
     case "failed": {
       const retry = state.reasonCode === "status-timeout" ? "It will retry in about ten minutes." : "It will retry at the next check.";
       return `${appUpdateFailure(state.reason ?? "Unknown failure")} ${retry}`;
