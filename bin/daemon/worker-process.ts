@@ -6,7 +6,7 @@ import { createDiskFullState } from "./disk-state.js";
 import { reconcileHostedConnectors } from "./generation.js";
 import { createDaemonWorker } from "./worker.js";
 import { workerCalls, workerChannel } from "./worker-channel.js";
-import { DAEMON_WORKER_PROTOCOLS, MANAGER_START_ADMISSION_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
+import { DAEMON_WORKER_PROTOCOLS, MANAGER_START_ADMISSION_PROTOCOL, REQUEST_DISCONNECT_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerConnection, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import type { DaemonResponse, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { ServiceConnections } from "./service.js";
@@ -41,8 +41,33 @@ function serviceProxy(home: string, call: ReturnType<typeof workerCalls>["call"]
 type Worker = Awaited<ReturnType<typeof createDaemonWorker>>;
 type Request = Extract<OwnerToWorker, { kind: "request" }>;
 
+export function workerRequestDisconnects() {
+  const pending = new Map<number, () => void>();
+  return {
+    open({ id, version, request }: Request): WorkerConnection["disconnect"] {
+      if (request.op !== "agent-app-sign-in" || version < REQUEST_DISCONNECT_PROTOCOL) return;
+      const controller = new AbortController();
+      const { signal } = controller;
+      pending.set(id, () => controller.abort());
+      return {
+        closed: () => signal.aborted,
+        watch(callback) {
+          signal.addEventListener("abort", callback, { once: true });
+          return () => signal.removeEventListener("abort", callback);
+        },
+      };
+    },
+    receive(id: number) { pending.get(id)?.(); },
+    settled(id: number) { pending.delete(id); },
+    close() {
+      for (const disconnect of pending.values()) disconnect();
+      pending.clear();
+    },
+  };
+}
+
 export function dispatchRequest(worker: Pick<Worker, "handle">, message: Request, send: (frame: WorkerToOwner) => void, settled: () => void,
-  requestAdmission?: (id: number) => Promise<boolean>): void {
+  requestAdmission?: (id: number) => Promise<boolean>, disconnects?: ReturnType<typeof workerRequestDisconnects>): void {
   const { id, version, request } = message;
   const work: Promise<unknown>[] = [];
   let login = false;
@@ -53,6 +78,7 @@ export function dispatchRequest(worker: Pick<Worker, "handle">, message: Request
   };
   worker.handle(request, {
     write,
+    disconnect: disconnects?.open(message),
     replyTask: task => { work.push(task); },
     loginStarted: attempt => { login = true; send({ kind: "login-started", version, id, attempt }); },
     loginFinished: attempt => { login = false; send({ kind: "login-finished", version, id, attempt }); },
@@ -70,6 +96,7 @@ export function dispatchRequest(worker: Pick<Worker, "handle">, message: Request
     return;
   }
   void Promise.allSettled(work).then(async () => {
+    disconnects?.settled(id);
     if (!replied) await write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "the daemon worker could not confirm the request outcome" } });
     settled();
   });
@@ -155,6 +182,7 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
     let admissions: ReturnType<typeof managerStartAdmissions> | undefined;
     let offered: readonly number[] | undefined;
     let closing = false;
+    const disconnects = workerRequestDisconnects();
     let inFlight = 0;
     const writes = new Set<Promise<void>>();
     const send = (frame: WorkerToOwner) => { channel.send(frame); };
@@ -194,6 +222,7 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
       else if (!("version" in message) || message.version !== chosen || !worker || !calls || !invoke) throw new Error("Unexpected daemon owner frame");
       else if (message.kind === "service-state") proxy!.update(message.services);
       else if (message.kind === "manager-start-admission") admissions!.receive(message);
+      else if (message.kind === "request-disconnected" && message.version >= REQUEST_DISCONNECT_PROTOCOL) disconnects.receive(message.id);
       else if (message.kind === "request") {
         if (++inFlight > 256) throw new Error("Too many daemon worker requests");
         let done!: () => void;
@@ -202,7 +231,7 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
         dispatchRequest(worker, message, send, () => {
           done(); writes.delete(work); inFlight--;
           send({ kind: "request-settled", version: message.version, id: message.id });
-        }, admissions!.request);
+        }, admissions!.request, disconnects);
       } else calls.receive(raw, (method, args) => {
         if (method === "close") closing = true;
         return invoke!(method, args);
@@ -210,6 +239,7 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
     }, error => {
       clearTimeout(timer);
       admissions?.close();
+      disconnects.close();
       calls?.close(error);
       if (closing) resolve();
       else reject(error ?? new Error("Daemon worker lost its authenticated owner channel"));
