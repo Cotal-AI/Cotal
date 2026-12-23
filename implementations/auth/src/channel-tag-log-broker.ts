@@ -250,7 +250,7 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
   if (!finite(first_seq) || !finite(last_seq) || messages < 1 || messages > bound.limits.maxMessages || first_seq > last_seq) {
     throw new ChannelTagStoreUnavailable("incomplete retained history");
   }
-  let history: RequestLogHistory | undefined;
+  let history: RequestLogHistory | undefined, readableStart = -1;
   try {
     const retained: StoredMsg[] = [];
     for (let seq = last_seq; seq >= first_seq; seq--) {
@@ -262,6 +262,7 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
     }
     const first = retained[0];
     if (!first) throw new Error("retained history start is missing");
+    readableStart = first.seq;
     const event = decodeLogEvent(first.header?.get(transitionHeader) ?? "");
     if (event?.kind === "checkpoint") history = startCheckpoint(bound, first, 1,
       first.data.byteLength + Buffer.byteLength(first.header?.toString() ?? "") + bound.overhead);
@@ -279,7 +280,7 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
   const latest = await inspectRequestLog(bound);
   logTime(bound);
   if (!history || latest.state.first_seq !== first_seq || latest.state.messages !== messages || latest.state.last_seq !== last_seq
-    || latest.state.bytes !== bytes || first_seq === history.points[1]?.seq && (history.spent !== bytes || history.retained !== messages)
+    || latest.state.bytes !== bytes || first_seq === readableStart && (history.spent !== bytes || history.retained !== messages)
     || !bound.proofs.witness.check(history.points, bound.epoch)) throw new ChannelTagStoreUnavailable("checkpoint cannot prove current history through possible suffix");
   history.spent = bytes;
   history.retained = messages;
