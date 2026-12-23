@@ -27,7 +27,7 @@ import { IndexSeal, IndexTails, openIndex, type IndexBucket, type IndexRows, typ
 import { TEST_INDEX_KEY, testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 25;
+const EXPECTED_CELLS = 26;
 const DAY = 24 * 60 * 60 * 1000;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
@@ -206,6 +206,22 @@ try {
     const itsMarker = (await upgraded.attach.get("live.c"))?.operation, reads = (await upgraded.attach.get("live.a"))?.json<{ name: string }>().name;
     const later = await upgraded.attach.expireOldMarkers(Date.now(), unfenced.guard);
     check("a daemon that opened the bucket before setup changed it works on, and the next one gives its markers a lifetime", itsMarker === "DEL" && reads === "h" && later === 1, { itsMarker, reads, later });
+
+    // A row that was taken: no reader finds one, and its marker keeps it until it is written back or deleted.
+    await fresh.possess.put("taken.a", row, unfenced);
+    await fresh.possess.put("taken.b", row, unfenced);
+    for (const key of ["taken.a", "taken.b"]) await fresh.possess.take((await fresh.possess.get(key))!, unfenced.guard);
+    await wait(2 * TTL + 1000);
+    const over = await fresh.possess.expireOldMarkers(Date.now() + DAY, unfenced.guard);
+    const [a, b] = [(await fresh.possess.get("taken.a"))!, (await fresh.possess.one("taken.b"))!], seen = (await fresh.possess.live("taken.*")).length;
+    const elsewhere = await openIndex(nc, newSpace, new IndexSeal(newSpace, TEST_INDEX_KEY, "another-store"), new IndexTails(), TTL);
+    const foreign = (await elsewhere.possess.get("taken.a"))!.taken;
+    await fresh.possess.put("taken.a", a.taken!, { ...unfenced, previousSeq: a.revision });
+    await fresh.possess.delete("taken.b", { ...unfenced, previousSeq: b.revision });
+    const back = (await fresh.possess.get("taken.a"))!;
+    await wait(TTL + 2500);
+    check("a row that was taken is no row to any reader, its marker does not expire, and it can be written back as it was; only the store it was written for reads it",
+      over === 0 && a.operation === "DEL" && b.operation === "DEL" && seen === 0 && JSON.stringify([a.taken, b.taken]) === JSON.stringify([row, row]) && foreign === undefined && back.operation === "PUT" && JSON.stringify(back.json()) === JSON.stringify(row) && await fresh.possess.get("taken.b") === null, { over, a, b, seen, foreign, back });
 
     // The bytes of a row that is gone, marker and all.
     const rawNew = await kvm.open(artifactAttachBucket(newSpace));

@@ -565,7 +565,7 @@ export class EndpointControlPlane {
     call: { sent: boolean },
     retryDeadline?: number,
   ): Promise<EpAttributedReply> {
-    if (!this.conn.nc) throw new Error(this.notLiveMsg());
+    if (!this.conn.nc) throw new EpEnvelopeError("unavailable", this.notLiveMsg());
     const nc = this.conn.nc;
     const caller = this.serviceCaller();
     const assertCurrent = () => {

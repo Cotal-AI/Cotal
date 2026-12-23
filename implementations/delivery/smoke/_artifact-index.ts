@@ -9,8 +9,8 @@ export const TEST_INDEX_KEY = new Uint8Array(32).fill(7);
 export const unfenced = { guard: () => {} };
 
 /** The index of `space` as its daemon tags it for `store` (a store's name, or a direct store's configId). */
-export async function servedIndex(nc: NatsConnection, space: string, secrets: SecretStore, store: string): Promise<IndexSet> {
-  return openIndex(nc, space, new IndexSeal(space, await artifactIndexKey(secrets, space), store), new IndexTails());
+export async function servedIndex(nc: NatsConnection, space: string, secrets: SecretStore, store: string, markerTtlMs?: number): Promise<IndexSet> {
+  return openIndex(nc, space, new IndexSeal(space, await artifactIndexKey(secrets, space), store), new IndexTails(), markerTtlMs);
 }
 
 /** An index under the fixed test key. */

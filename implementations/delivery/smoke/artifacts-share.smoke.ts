@@ -41,7 +41,7 @@ import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { ArtifactIndex, type AttachmentRow } from "../src/artifact-index.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
-import { attachmentIndexKey, attachmentKey, digestSharesFilter, directPointerKey, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, directPointerKey, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
 import { sweepOnce, UNCONFIRMED_COMMIT_EVENT, UNDECIDED_COMMIT_EVENT } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ServeScope } from "../src/endpoint-bind.js";
@@ -53,7 +53,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 100;
+const EXPECTED_CELLS = 102;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -744,6 +744,23 @@ async function run(kind: Kind): Promise<void> {
     const stale = await refusal(verbs.share(scope)(ctx(ann, forTheOld)));
     cell("a first share of a file that was removed and put again meanwhile is refused and leaves nothing, and the new file can be shared",
       stale === "permission-denied unknown share: not authorized for that file" && await index.readShare(sharePlace(forTheOld.ref), first) === undefined && await refusal(share(ann, op(first, ben))) === "ok", { stale });
+  }
+
+  // ---- what shares leave behind once they are over; last, since it sweeps every row of the space ----
+  {
+    const d = await put(ann, randomBytes(70)), short = await servedIndex(sweeper, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE, 1500);
+    for (let i = 0; i < 20; i++) await share(ann, op(d, ben));
+    const left = async () => [...await short.attach.scan(digestSharesFilter(d)), ...await short.attach.scan(digestIndexFilter(d))].map((e) => e.operation);
+    const pass = (offset: number) => sweepOnce({ space, objects, kv: short, locks: new DigestLocks(), fence: () => {}, emit: () => {}, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
+    const standing = (await left()).filter((o) => o === "PUT").length;
+    await pass(ARTIFACT_ATTACHMENT_TTL_MS + HOUR);
+    const ended = (await left()).filter((o) => o === "PUT").length;
+    await pass(2 * ARTIFACT_ATTACHMENT_TTL_MS + 2 * HOUR);
+    const marked = await left();
+    await wait(4000);
+    const nothing = await left();
+    cell("20 shares of one file leave their ended records for two weeks more, and after that nothing stays in the index bucket",
+      standing === 40 && ended === 20 && marked.length === 40 && marked.every((o) => o === "DEL") && nothing.length === 0, { standing, ended, marked: marked.length, nothing });
   }
 }
 
