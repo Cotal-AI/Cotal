@@ -318,6 +318,11 @@
               "description": "Human name, e.g. `coverage-report.html`. A publisher's claim, not a checked fact.",
               "type": "string"
             },
+            "ref": {
+              "description": "The share the recipient opens the file with, on a message to one agent (SPEC §13.23). Absent on a channel.",
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
             "size": {
               "description": "Size in bytes. A publisher's claim: a receiver must never preallocate from it.",
               "type": "integer",

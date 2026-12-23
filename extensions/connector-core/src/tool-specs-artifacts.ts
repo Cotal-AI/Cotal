@@ -24,6 +24,7 @@
  * saves under its Cotal home, so its attachments go to `~/.cotal/.cotal/attachments/` and never into the
  * person's project, and it sends from the folder the conversation works in.
  */
+import { createHash } from "node:crypto";
 import { constants, realpathSync } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
@@ -31,7 +32,7 @@ import { z } from "zod";
 import {
   AGENT_TURN_IMAGE_TYPES, ARTIFACT_MAX_BYTES, ARTIFACTS_CAPABILITY, assertValidChannel, channelInAllow,
   confirmAttach, createPrivateRecord, ensureDirNoSymlink, fetchArtifact, hardenPrivate, isConcreteChannel,
-  putArtifact, shareArtifact, unshareArtifact, writeSecretFile, type ArtifactsCaller, type Part,
+  putArtifact, shareArtifact, ShareUnconfirmed, unshareArtifact, writeSecretFile, type ArtifactsCaller, type ArtifactsShareInput, type ArtifactsShareRecipient, type Part,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
@@ -212,6 +213,29 @@ async function readWorkspaceFile(root: string, path: string, cotalHome?: string)
   }
 }
 
+/** Shares whose answer was lost, by agent, then by file and peer: the same send again asks for the same share. */
+const unconfirmedShares = new WeakMap<MeshAgent, Map<string, ArtifactsShareInput>>();
+
+/** Upload `bytes` and share them with `peer`. A share of the same file with it whose answer was lost comes
+ *  first: it is that one when the server has it. */
+async function shareWithPeer(agent: MeshAgent, endpoint: ArtifactsCaller, peer: ArtifactsShareRecipient, bytes: Buffer, as: { name: string; mediaType: string }): Promise<{ digest: string; ref: string; expiresAt: number }> {
+  const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`, key = JSON.stringify([digest, peer]);
+  const unconfirmed = unconfirmedShares.get(agent) ?? new Map<string, ArtifactsShareInput>();
+  unconfirmedShares.set(agent, unconfirmed);
+  const earlier = unconfirmed.get(key);
+  try {
+    // A refusal here says that the earlier operation made nothing that stands.
+    const settled = earlier && await shareArtifact(endpoint, earlier).catch((e: unknown) => { if (e instanceof ShareUnconfirmed) throw e; return undefined; });
+    unconfirmed.delete(key);
+    if (settled) return { digest, ...settled };
+    await putArtifact(endpoint, bytes, as);
+    return { digest, ...await shareArtifact(endpoint, { digest, to: peer }) };
+  } catch (e) {
+    if (e instanceof ShareUnconfirmed) unconfirmed.set(key, e.operation);
+    throw e;
+  }
+}
+
 /** Send one peer a file: upload it once the peer is known, share it with the peer as it runs now, then send the
  *  message that names the share. The share gives access by itself, so a message that did not go out is
  *  reported beside a share that stands. */
@@ -219,14 +243,13 @@ async function sendToPeer(agent: MeshAgent, endpoint: ArtifactsCaller, to: strin
   let shared: { digest: string; ref: string; expiresAt: number } | undefined;
   try {
     const { recipient } = await agent.dm(to, text ?? "", { parts: async (peer) => {
-      const { digest, size } = await putArtifact(endpoint, bytes, as);
-      const share = await shareArtifact(endpoint, { digest, to: peer });
-      shared = { digest, ...share };
-      return [...(text === undefined ? [] : [{ kind: "text" as const, text }]), { kind: "artifact", ...as, digest, size, ref: share.ref }];
+      shared = await shareWithPeer(agent, endpoint, peer, bytes, as);
+      return [...(text === undefined ? [] : [{ kind: "text" as const, text }]), { kind: "artifact", ...as, digest: shared.digest, size: bytes.byteLength, ref: shared.ref }];
     } });
     const { digest, ref, expiresAt } = shared!;
     return { text: `Sent ${digest} to ${recipient.name.trim() || recipient.id} (ref ${ref}, until ${new Date(expiresAt).toISOString()}).`, structured: { to: recipient.id, digest, ref, expiresAt } };
   } catch (e) {
+    if (e instanceof ShareUnconfirmed) return err(`cotal_artifact_send: no message was sent, and ${e.message}. Send the same file to ${to} again: that finishes this share and makes no second one, and the reply gives its ref`);
     if (shared === undefined) return err(`cotal_artifact_send: no message was sent: ${(e as Error).message}`);
     return { ...err(`Shared ${shared.digest} with ${to} (ref ${shared.ref}), but the direct message has no receipt. The share stands. End it with cotal_artifact_unshare, or check before you send again: ${(e as Error).message}`), structured: shared };
   }
@@ -239,7 +262,7 @@ export function artifactUnshareSpec(): CotalToolSpecDecl {
     title: "Cotal: take back a file sent to a peer",
     description:
       "End the share of a file you sent to a peer in a direct message, or one a peer sent to you. Nobody can open the file with that `ref` afterwards. " +
-      "The message stays, and so does a copy somebody already saved or a download already under way.",
+      "The message stays, and so does a copy somebody already saved.",
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
     schema: {
       digest: z.string().regex(DIGEST).describe("The file's digest, `sha256:` and 64 lowercase hex digits."),

@@ -26,7 +26,7 @@ import {
   ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND,
   type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkReply, type ArtifactsListInput, type ArtifactsListOutput,
   ARTIFACTS_SHARE_COMMAND, ARTIFACTS_UNSHARE_COMMAND,
-  type ArtifactsFetchFrom, type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput, type ArtifactsShareOutput, type ArtifactsShareRecipient,
+  type ArtifactsFetchFrom, type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput, type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsShareRecipient,
 } from "./artifacts-contract.js";
 import type { EpArgsFit, EpAttributedReply } from "./endpoint-call.js";
 import { EP_ERROR_CODES, EP_UNDECLARED_ARG, EpEnvelopeError, type EpErrorCode } from "./endpoint-error.js";
@@ -206,17 +206,35 @@ export async function confirmAttach(ep: ArtifactsCaller, args: { digest: string;
  *  whose clock is behind. */
 const SHARE_ACCEPT_MS = 60 * 60 * 1000;
 
+/** A share whose answer was lost, twice: whether it stands is not known. {@link shareArtifact} with `operation`
+ *  asks for the same share again, and never makes a second one. */
+export class ShareUnconfirmed extends Error {
+  constructor(readonly operation: ArtifactsShareInput, cause: unknown) {
+    super(`whether the file was shared is not known: ${(cause as Error).message}`, { cause });
+    this.name = "ShareUnconfirmed";
+  }
+}
+
 /** Give `digest` to one agent as it runs now, for a direct message to it. The answer's `ref` opens the file for
  *  that agent and for the caller, whether or not a message with it is ever sent; {@link unshareArtifact} takes
- *  it back. When the answer is lost, the same operation is asked for once more. */
-export async function shareArtifact(ep: ArtifactsCaller, args: { digest: string; to: ArtifactsShareRecipient }): Promise<ArtifactsShareOutput> {
+ *  it back. When the answer is lost, the same operation is asked for once more, and {@link ShareUnconfirmed} is
+ *  thrown when that answer does not settle it. Give its `operation` here to ask again. */
+export async function shareArtifact(ep: ArtifactsCaller, args: { digest: string; to: ArtifactsShareRecipient } | ArtifactsShareInput): Promise<ArtifactsShareOutput> {
   const { owner, actor, lifecycleUid } = args.to;
-  const operation = { operationId: randomUUID(), digest: args.digest, to: { owner, actor, ...(lifecycleUid === undefined ? {} : { lifecycleUid }) }, until: Date.now() + SHARE_ACCEPT_MS };
-  const share = () => call<ArtifactsShareOutput>(ep, ARTIFACTS_SHARE_COMMAND, operation);
-  try { return await share(); }
-  catch (e) {
-    if (e instanceof EpEnvelopeError && e.outcome === "not-executed") throw e;
-    return share();
+  let unknown = "operationId" in args;
+  const operation: ArtifactsShareInput = {
+    digest: args.digest, to: { owner, actor, ...(lifecycleUid === undefined ? {} : { lifecycleUid }) },
+    ...("operationId" in args ? { operationId: args.operationId, until: args.until } : { operationId: randomUUID(), until: Date.now() + SHARE_ACCEPT_MS }),
+  };
+  for (let last = false; ; last = true) {
+    try { return await call<ArtifactsShareOutput>(ep, ARTIFACTS_SHARE_COMMAND, { ...operation }); }
+    catch (e) {
+      // A refusal settles this call. After a lost answer it settles the operation too, unless the server could
+      // not look the operation up.
+      if (e instanceof EpEnvelopeError && e.outcome === "not-executed" && (!unknown || e.code !== "unavailable")) throw e;
+      if (last) throw new ShareUnconfirmed(operation, e);
+      unknown = true;
+    }
   }
 }
 

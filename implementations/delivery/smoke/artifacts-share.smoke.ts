@@ -9,6 +9,9 @@
  *  - Nothing is shared too late, for a lifecycle that does not run, or by a caller that does not hold the file.
  *  - Either end can end it. It outlives the lifecycle that made it, and nothing passes to a successor of either.
  *  - It keeps the bytes as long as it stands, and a value the daemon did not write opens nothing.
+ *  - A credential minted before `share` existed opens a file shared with it, and can neither share nor end one.
+ *  - The handlers themselves, held where a running daemon cannot be: a share that waited is judged when its turn
+ *    comes, and one whose daemon stopped before its last step is finished by the next call.
  */
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -18,10 +21,10 @@ import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
-  aclBucket, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_SHARE_COMMAND,
-  artifactAttachBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, deleteAcl, EpEnvelopeError, fetchArtifact, idFromCreds, isReachable, listArtifacts,
-  mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, principalKey, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig,
-  setupSpaceStreams, shareArtifact, unshareArtifact, type ArtifactsCaller, type ArtifactsShareOutput, type ArtifactsShareRecipient, type ArtifactStoreSpace, type SecretStore,
+  aclBucket, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_SHARE_COMMAND,
+  artifactAttachBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, decodeNatsJwt, deleteAcl, EpEnvelopeError, fetchArtifact, idFromCreds, isReachable, listArtifacts,
+  mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, nativeNkeySigner, newIdentity, principalKey, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig,
+  setupSpaceStreams, shareArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactsShareOutput, type ArtifactsShareRecipient, type ArtifactStoreSpace, type EpServeContext, type SecretStore,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey, deliveryCredsKey,
@@ -33,8 +36,13 @@ import { DirectCharges } from "../src/artifact-direct-charges.js";
 import { DirectIndex } from "../src/artifact-direct-index.js";
 import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
+import { holdersOf, readIndex } from "../src/artifact-holders.js";
+import { isStored } from "../src/artifact-index-rows.js";
+import { ArtifactIndex } from "../src/artifact-index.js";
+import { attachmentKey, shareFilter, sharePlace } from "../src/artifact-keys.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
-import { DigestLocks } from "../src/artifact-verbs.js";
+import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
+import type { ServeScope } from "../src/endpoint-bind.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { ArtifactObjects } from "../src/stores/jetstream-store.js";
 import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
@@ -42,7 +50,7 @@ import { servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 28;
+const EXPECTED_CELLS = 43;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -118,11 +126,20 @@ async function run(kind: Kind): Promise<void> {
 
   const channel = "work.shared";
   interface Agent { ep: CotalEndpoint; who: ArtifactsShareRecipient & { lifecycleUid: string } }
-  const agentOf = async (owner: string, actor: string): Promise<Agent> => {
+  /** These credentials as they were minted before `share` and `unshare` existed: without their request rows. */
+  const beforeShare = (creds: string): string => {
+    const jwt = /[\w-]+\.[\w-]+\.[\w-]+/.exec(creds)![0], claims = decodeNatsJwt<{ nats: { pub: { allow: string[] } } }>(jwt), bytes = (t: string) => new TextEncoder().encode(t);
+    const rows = claims.nats.pub.allow;
+    claims.nats.pub.allow = rows.filter((row) => !/\.artifacts\.(un)?share\./.test(row));
+    if (claims.nats.pub.allow.length === rows.length) throw new Error("the credentials have no row for share to leave out");
+    const body = `${jwt.split(".")[0]}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}`;
+    return creds.replace(jwt, `${body}.${Buffer.from(nativeNkeySigner(bytes(auth.account.signingSeed)).sign(bytes(body))).toString("base64url")}`);
+  };
+  const agentOf = async (owner: string, actor: string, minted = (creds: string) => creds): Promise<Agent> => {
     const lifecycleUid = mintLifecycleUid(), principal = { owner, actor };
     await provisionAgentDurables(provisionerEp, { ...principal, lifecycleUid }, { subscribe: [], allowSubscribe: [channel] });
     const id = newIdentity();
-    const creds = await mintCreds(auth, id, "agent", { principal, lifecycleUid, allowSubscribe: [channel], allowPublish: [channel], capabilities: [ARTIFACTS_CAPABILITY] });
+    const creds = minted(await mintCreds(auth, id, "agent", { principal, lifecycleUid, allowSubscribe: [channel], allowPublish: [channel], capabilities: [ARTIFACTS_CAPABILITY] }));
     const ep = new CotalEndpoint({ space, servers, creds, lifecycleUid, channels: [], allowSubscribe: [channel], watchChannels: false, watchPresence: false, registerPresence: false,
       card: { id: id.id, ...principal, name: actor, kind: "agent" } });
     ep.on("error", () => {});
@@ -174,15 +191,20 @@ async function run(kind: Kind): Promise<void> {
     JSON.stringify(one) === JSON.stringify(again) && one.ref !== made.ref && changed.every((r) => r.startsWith("conflict not-executed")) && elsewhere.ref !== one.ref, { one, again, changed });
   {
     const rows = async () => (await scanKvEntries(await new Kvm(await dial(await mintCreds(auth, newIdentity(), "artifact-sweeper"))).open(artifactAttachBucket(space)), "=to.*.*")).entries.length;
-    const before = await rows();
-    let calls = 0;
+    const before = await rows(), lost = () => new EpEnvelopeError("deadline-exceeded", "the answer was lost", undefined, "unknown");
+    let calls = 0, losses = 1;
     const lossy: ArtifactsCaller = { space, invokeService: async (...a) => {
       const r = await ann.ep.invokeService(...a);
-      if (++calls === 1) throw new EpEnvelopeError("deadline-exceeded", "the answer was lost", undefined, "unknown");
+      if (++calls <= losses) throw lost();
       return r;
     } };
     const s = await shareArtifact(lossy, { digest, to: ben.who });
     cell("when the answer is lost the client asks for the same operation again, and there is one share", calls === 2 && await rows() === before + 1 && await opens(ben, digest, s.ref), { calls });
+    calls = 0; losses = 2;
+    const unknown = await shareArtifact(lossy, { digest, to: ben.who }).then(() => undefined, (e: unknown) => e);
+    const settled = unknown instanceof ShareUnconfirmed ? await shareArtifact(ann.ep, unknown.operation) : undefined;
+    cell("when both answers are lost the error carries the operation, and asking for it again gives that one share",
+      calls === 2 && settled !== undefined && await rows() === before + 2 && await opens(ben, digest, settled.ref), { calls, unknown, settled });
   }
   {
     const { lifecycleUid: _named, ...anyRun } = ben.who, unnamed = { ...op(digest, ben), to: anyRun };
@@ -213,6 +235,20 @@ async function run(kind: Kind): Promise<void> {
   await unshareArtifact(ben.ep, { digest, ref: forBen.ref });
   cell("the agent it was shared with can end it too", (await refusal(fetchArtifact(ann.ep, digest, { ref: forBen.ref }))) === closed("fetch-begin"));
 
+  {
+    const s = await share(ann, op(digest, ben)), chunk = (offset: number) => refusal(raw(ben.ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest, ref: s.ref, offset, accept: ["link"] }));
+    const begun = await chunk(0);
+    await unshareArtifact(ann.ep, { digest, ref: s.ref });
+    const next = await chunk(1);
+    cell("a share that ends while its file is being fetched gives no further chunk", begun === "ok" && next === closed("fetch-chunk"), { begun, next });
+  }
+  {
+    const old = await agentOf("u_old", "one", beforeShare), s = await share(ann, op(digest, old)), file = await put(old, randomBytes(30));
+    const tries = { share: await refusal(share(old, op(file, ben))), unshare: await refusal(unshareArtifact(old.ep, { digest, ref: s.ref })) };
+    cell("a credential minted before `share` existed opens a file shared with it, and the broker lets it neither share nor end one",
+      await opens(old, digest, s.ref) && Object.values(tries).every((t) => /permission/i.test(t)), tries);
+  }
+
   // ---- a restart, and a value the daemon did not write ----
   const kept = op(digest, ben), before = await share(ann, kept);
   await start();
@@ -238,7 +274,7 @@ async function run(kind: Kind): Promise<void> {
   cell("a share outlives the lifecycle that made it, and a new start of either agent can neither open nor end it",
     afterSharer.reads && afterSharer.successorReads === closed("fetch-begin") && afterSharer.successorEnds === closed("unshare") && afterReader.successorReads === closed("fetch-begin") && afterReader.old.startsWith("permission-denied"), { afterSharer, afterReader });
 
-  // ---- what keeps the bytes ----
+  // ---- the stores, opened here as the daemon has them ----
   const direct = kind === "a direct store";
   const sweepKv = await servedIndex(sweeper, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE);
   let objects: ArtifactStoreSpace, directPass: ((now: number) => ReturnType<typeof directSweep>) | undefined;
@@ -251,6 +287,77 @@ async function run(kind: Kind): Promise<void> {
     directPass = (now) => directSweep({ objects: o, index, kv: sweepKv, charges: new DirectCharges(), locks: new DigestLocks(), fence: () => {}, now, log: () => {} });
   } else objects = new ArtifactObjects(data, space, sweeper);
   const sweep = (offset: number) => sweepOnce({ space, objects, kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: () => {}, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
+
+  // ---- the handlers, held inside the digest's lock ----
+  const index = new ArtifactIndex(await servedIndex(data, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE));
+  const at: Partial<Record<string, () => Promise<void>>> = {};
+  let running: string | undefined = ben.who.lifecycleUid, clock: number | undefined;
+  const verbs = new ArtifactVerbs({
+    space, stores: () => ({ index, objects }), locks: new DigestLocks(), now: () => clock ?? Date.now(),
+    fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, readChatEntry: async () => undefined,
+    liveLifecycle: async () => running, sharesOf: (ref) => sweepKv.attach.scan(shareFilter(ref)),
+    hold: async (point) => { const run = at[point]; delete at[point]; await run?.(); },
+  });
+  const scope = { generation: 0, fence: { check: () => {} } } as unknown as ServeScope;
+  const as = (a: Agent) => ({ owner: a.who.owner, actor: a.who.actor, uid: a.who.lifecycleUid });
+  const ctx = (a: Agent, args: object) => ({ identity: {}, subject: { caller: as(a) }, request: { args }, replyFits: () => true }) as unknown as EpServeContext;
+  const stored = async (operationId: string) => (await sweepKv.attach.scan(shareFilter(index.shareRef(as(ann), operationId)))).filter(isStored).length;
+  {
+    const waited = await put(ann, randomBytes(40)), tooLate = op(waited, ben), moved = op(waited, ben), unnamed = { ...op(waited, ben), to: { owner: ben.who.owner, actor: ben.who.actor } };
+    at["confirm-locked"] = async () => { clock = tooLate.until; };
+    const expired = await refusal(verbs.share(scope)(ctx(ann, tooLate)));
+    clock = undefined;
+    at["confirm-locked"] = async () => { running = "another-lifecycle"; };
+    const replacedMeanwhile = await refusal(verbs.share(scope)(ctx(ann, moved)));
+    clock = unnamed.until - 1;
+    const { ref } = await verbs.share(scope)(ctx(ann, unnamed));
+    clock = undefined;
+    running = ben.who.lifecycleUid;
+    const forTheNewOne = await refusal(fetchArtifact(ben.ep, waited, { ref }));
+    cell("a share that waited for its file is judged when its turn comes: at `until`, or for a recipient that was replaced, nothing is shared; without a lifecycle named it is for the one that runs then",
+      expired.startsWith("expired not-executed") && replacedMeanwhile.startsWith("failed-precondition not-executed") && await stored(tooLate.operationId) === 0 && await stored(moved.operationId) === 0 && forTheNewOne === closed("fetch-begin"),
+      { expired, replacedMeanwhile, forTheNewOne });
+  }
+  {
+    const ended = { generation: 0, fence: { check: (_generation: number, what: string, outcome?: "not-executed" | "unknown") => { throw new EpEnvelopeError("unavailable", `the serving generation moved before ${what}`, undefined, outcome); } } } as unknown as ServeScope;
+    const refusals = { share: await refusal(verbs.share(ended)(ctx(ann, op(sha(randomBytes(9)), ben)))), unshare: await refusal(verbs.unshare(ended)(ctx(ann, { digest, ref: "0".repeat(32) }))) };
+    cell("a refusal that was worked out while the daemon stopped serving is not given: the answer is to ask again", Object.values(refusals).every((r) => r === "unavailable not-executed the serving generation moved before the refusal reply"), refusals);
+  }
+  {
+    const consume = index.consumeReservation.bind(index), reserved = async (d: string) => (await index.readReservation(d, as(ann)))?.value.reservationId;
+    /** Share a new file through a daemon that stops once the share's row is written. */
+    const stopped = async () => {
+      const file = randomBytes(41), d = await put(ann, file), o = op(d, ben);
+      index.consumeReservation = () => Promise.reject(new Error("the daemon stopped"));
+      const cut = await refusal(verbs.share(scope)(ctx(ann, o)));
+      index.consumeReservation = consume;
+      return { file, d, o, left: cut.endsWith("the daemon stopped") && await reserved(d) !== undefined };
+    };
+    const a = await stopped(), again = await share(ann, a.o), afterAgain = await reserved(a.d);
+    const b = await stopped();
+    await put(ann, b.file);
+    const newer = await reserved(b.d);
+    await share(ann, b.o);
+    const c = await stopped(), ref = index.shareRef(as(ann), c.o.operationId);
+    await unshareArtifact(ann.ep, { digest: c.d, ref });
+    cell("a share whose daemon stopped before its last step is finished by the next call: the upload's hold goes when the operation is asked for again or the share is ended, and a later upload's hold stays",
+      a.left && b.left && c.left && await opens(ben, a.d, again.ref) && afterAgain === undefined && newer !== undefined && await reserved(b.d) === newer && await reserved(c.d) === undefined, { a, afterAgain, newer });
+  }
+  {
+    const o = op(await put(ann, randomBytes(42)), ben), { ref } = await share(ann, o);
+    await unshareArtifact(ann.ep, { digest: o.digest, ref });
+    const attachments = (await readIndex(sweepKv)).attachments.filter((r) => r.key === attachmentKey(sharePlace(ref), o.digest));
+    const live = (now: number) => holdersOf({ marker: undefined, pointers: [], uploads: [], pending: [], principals: [], attachments, digestIndex: [], refused: 0 }, now).live;
+    cell("an ended share keeps the space on its store until its operation can be accepted no more, so a store change does not forget it", attachments.length === 1 && live(Date.now()) === 1 && live(o.until) === 0, { attachments });
+  }
+  if (!direct) {
+    const d = await put(ann, randomBytes(43)), { ref } = await share(ann, op(d, ben));
+    at["fetch-read"] = async () => { await objects.removeRecord(d, () => {}); await objects.removeBytes(d, () => {}); };
+    const gone = await refusal(verbs.fetchChunk(scope)(ctx(ben, { digest: d, ref, offset: 0 })));
+    cell("when the bytes go while a chunk is read, a share gives its one refusal", gone === closed("fetch-chunk"), gone);
+  }
+
+  // ---- what keeps the bytes ----
   const held = await put(ann, randomBytes(900)), dropped = await put(ann, randomBytes(901));
   const holds = await share(ann, op(held, ben)), drops = await share(ann, op(dropped, ben));
   await unshareArtifact(ben.ep, { digest: dropped, ref: drops.ref });

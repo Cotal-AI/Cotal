@@ -188,7 +188,7 @@ const ANNOTATIONS = {
   cotal_artifact_unshare: {
     effect: "ends one share of a file, for good",
     availability: "requires the `artifacts` capability. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
-    notes: "The sending agent and the recipient can each end a share, only as the same run of the agent that sent or received it. Ending it again succeeds. A file attached in a channel has no `ref` and stays until its attachment lapses.",
+    notes: "The sending agent and the recipient can each end a share, only as the same run of the agent that sent or received it. Ending it again succeeds for 14 days. A file attached in a channel has no `ref` and stays until its attachment lapses.",
   },
 };
 

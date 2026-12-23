@@ -9270,7 +9270,9 @@ refused by name, never served through the server.
 **Revision 4 (contract note).** Revision 4 adds the commands `share` and `unshare`, and lets
 `fetch-begin` and `fetch-chunk` take a `ref` in place of `channel`. Nothing changes for a caller that
 uses neither. The capability token `artifacts` covers both commands. A credential minted before
-revision 4 does not carry their request rows, so the broker refuses them until it is minted again.
+revision 4 does not carry their request rows, so the broker refuses them until it is minted again. Until
+then it opens a file shared with its agent, because it holds the fetch rows, and can neither share a file
+nor end a share.
 
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
 constant: cluster URN `ai.cotal.artifacts`, revision 4, every input schema closed. Every command is
@@ -9337,18 +9339,21 @@ is refused. An attachment lapses 14 days after it is made unless pinned.
 **Share.** `share` gives one file to one agent as it runs now, for a direct message to it. The caller must
 possess the digest with live bytes, as for `confirm-attach`. The recipient is the lifecycle that the live
 read-ACL row of `to` names when the server accepts the operation; when `to` carries a `lifecycleUid`, it must
-be that one (`failed-precondition`). The answer's `ref` opens the file with `fetch-begin` and
+be that one (`failed-precondition`). A caller that knows which lifecycle it means names it. The recipient does
+not have to be present, so the answer tells a caller that possesses a file whether the agent it names has such
+a row, and whether two lifecycles hold one. The answer's `ref` opens the file with `fetch-begin` and
 `fetch-chunk` for two lifecycles and no other: the recipient's, and the one that shared it. `share` gives
 that access by itself, whether or not a message with the `ref` is ever sent. It attaches the file to no
 channel, and it is no request to the recipient: it starts no turn and wakes nobody.
 
-One operation makes one share. `operationId` is the caller's own. The same operation of the same
-lifecycle for the same file, recipient and `until` answers the same `ref` and `expiresAt`; for any other
-it is refused (`conflict`). `until`, in epoch milliseconds and at most 24 hours ahead, is the last moment
-the server may accept the operation. After it, an operation the server has no record of is refused (`expired`), and that
-refusal does not say whether the operation made a share before. The server keeps the record of a share for
-at least 14 days after the share has ended. A share that has ended stays ended, and its operation is
-refused (`failed-precondition`).
+One operation makes one share. `operationId` is the caller's own. The same operation of the same lifecycle for
+the same file, recipient and `until` answers the same `ref` and `expiresAt`; for any other it is refused
+(`conflict`). The server accepts an operation right before it writes the share, after every wait for the file,
+and only before `until`, in epoch milliseconds and at most 24 hours ahead. From `until` on, an operation the
+server has no record of is refused (`expired`), and that refusal does not say whether the operation made a
+share before. The server keeps the record of a share for at least 14 days after the share has ended, unless
+the space changes its store, which waits for `until` (Store ownership). A share that has ended stays ended,
+and its operation is refused (`failed-precondition`).
 
 A share lapses 14 days after it is made and cannot be pinned. `unshare` ends it before that. The lifecycle
 that shared the file takes it back with it, and the recipient's lifecycle gives it up with it. Each can do
@@ -9360,7 +9365,9 @@ revoked, the file cannot be taken back: the recipient's lifecycle can open it un
 lifecycle gives it up. A later lifecycle of either agent can neither open the share nor end it.
 
 A message carries the `artifact` part (§5) with the `ref`. The part's name, media type, size and digest are
-content of that message. They stay readable with it after the share has ended.
+content of that message. They stay readable with it after the share has ended. The message goes to the agent's
+name, as every direct message does (§8). When a later lifecycle of the recipient receives it, the `ref` opens
+nothing for that one.
 
 A rule that narrows who may send an agent direct messages applies to `share` and to every fetch with a
 `ref`. This revision defines no such rule (§15.1).
@@ -9377,8 +9384,9 @@ refusal whether or not the digest exists anywhere. A caller who may read the cha
 `unknown digest` when no attachment of the digest exists in that channel, and `artifact expired`
 when the attachment lapsed or its bytes are gone. A fetch with a `ref` checks no channel. It is given only
 to one of the share's two lifecycles, while the share stands and its bytes are the stored object it was
-made for. In every other case, an unknown `ref` included, the refusal is the same: `not-found`, `nothing is
-shared with you under that ref`. Each chunk repeats all checks. A client MUST
+made for. For a caller whose own lifecycle is current, and while the server can read its index and store,
+every other case has one refusal, an unknown `ref` included: `not-found`, `nothing is shared with you under
+that ref`. Each chunk repeats all checks. A client MUST
 verify the fetched bytes against the digest before use.
 
 **List.** `list` applies the same read check, then returns the channel's live attachments in digest
@@ -9438,8 +9446,8 @@ direct store:
 marker exists exactly when the index belongs to a direct store, and its `configId` names which one;
 with no marker the index belongs to the default store. A server MUST NOT serve a store that does not
 own the index while the index holds anything live: an attachment or a share that has not ended, expired or not;
-a reservation before its deadline; a direct upload that has not ended, or its pending marker; or a
-kept object whose removal has started and not finished. It then does not serve `artifacts` and names
+an ended share before its operation's `until`; a reservation before its deadline; a direct upload that has
+not ended, or its pending marker; or a kept object whose removal has started and not finished. It then does not serve `artifacts` and names
 the command that binds the owning store again. With nothing live, it removes the left store's rows
 from the index before it serves the new store, the marker last, after recording what it will remove,
 and finishes such a removal before anything else at its next start. It never removes bytes. It does

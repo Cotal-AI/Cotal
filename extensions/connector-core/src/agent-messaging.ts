@@ -481,6 +481,13 @@ export class AgentMessaging {
     return this.publishDm(peer ? { id: peer.card.id, name: peer.card.name } : held!, text, opts, peer?.status ?? "unrostered", peer);
   }
 
+  /** Refuse when presence shows that a peer was started again since it was picked: what was made for the run it
+   *  had then is no use to the new one. */
+  private async requireSameRun({ id, name }: { id: string; name: string }, lifecycleUid: string): Promise<void> {
+    const now = (await this.readRoster()).roster.find((p) => p.card.id === id)?.lifecycleUid;
+    if (now !== undefined && now !== lifecycleUid) throw new Error(`"${name}" was started again in the meantime, so the message was not sent`);
+  }
+
   private async publishDm(recipient: { id: string; name: string }, text: string,
     opts: DmOptions,
     recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved", peer?: Presence, addressFence?: { lifecycleUid: string; sequence: number }) {
@@ -494,6 +501,7 @@ export class AgentMessaging {
     if (entry) entry.pending = true;
     try {
       const parts = await opts.parts?.(asRecipient(recipient.id, addressFence?.lifecycleUid ?? peer?.lifecycleUid));
+      if (parts && peer?.lifecycleUid) await this.requireSameRun(recipient, peer.lifecycleUid);
       const { msg, ack } = await this.port.publish.unicast(recipient.id, text, { ...stamp, ...(parts ? { parts } : {}), ...(addressFence ? { addressFence } : {}) });
       this.recordSentExcerpt(msg, text);
       if (answered) this.unanswered.delete(answered.id);

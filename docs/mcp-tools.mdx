@@ -565,11 +565,11 @@ Send one file from your workspace, with optional text: to a channel you may post
 
 *take back a file sent to a peer*
 
-End the share of a file you sent to a peer in a direct message, or one a peer sent to you. Nobody can open the file with that `ref` afterwards. The message stays, and so does a copy somebody already saved or a download already under way.
+End the share of a file you sent to a peer in a direct message, or one a peer sent to you. Nobody can open the file with that `ref` afterwards. The message stays, and so does a copy somebody already saved.
 
 * **Side-effect:** ends one share of a file, for good.
 * **Available:** requires the `artifacts` capability. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`.
-* The sending agent and the recipient can each end a share, only as the same run of the agent that sent or received it. Ending it again succeeds. A file attached in a channel has no `ref` and stays until its attachment lapses.
+* The sending agent and the recipient can each end a share, only as the same run of the agent that sent or received it. Ending it again succeeds for 14 days. A file attached in a channel has no `ref` and stays until its attachment lapses.
 
 | Argument | Type   | Required | Meaning                                                                          |
 | -------- | ------ | -------- | -------------------------------------------------------------------------------- |

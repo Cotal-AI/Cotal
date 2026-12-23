@@ -50,8 +50,8 @@ export interface AttachmentRow {
   share?: ShareEnds;
 }
 
-/** The two ends of a share, and the last moment its operation could be accepted. */
-export interface ShareEnds { from: { owner: string; actor: string }; to: Caller; until: number }
+/** The two ends of a share, the last moment its operation could be accepted, and the reservation it takes over. */
+export interface ShareEnds { from: { owner: string; actor: string }; to: Caller; until: number; reservationId: string }
 
 /** A live row, or `undefined` for an absent key, a delete or purge marker (a tombstone is not a row: a
  *  deleted possession row read as present once let a confirm through) and a refused value. */
@@ -122,9 +122,9 @@ export class ArtifactIndex {
     await this.kv.reserve.delete(principalDigestKey(digest, caller), { guard: () => guard("consuming the reservation") });
   }
 
-  /** A direct store's confirm: delete the caller's reservation only when it carries `reservationId`
-   *  and `epoch`, at the revision read. A reservation a newer re-put wrote is left alone. */
-  async consumeReservation(digest: string, caller: Caller, reservationId: string, epoch: string, guard: WriteGuard): Promise<void> {
+  /** Delete the caller's reservation only when it carries `reservationId` and, on a direct store, `epoch`,
+   *  at the revision read. A reservation a newer re-put wrote is left alone. */
+  async consumeReservation(digest: string, caller: Caller, reservationId: string, epoch: string | undefined, guard: WriteGuard): Promise<void> {
     const key = principalDigestKey(digest, caller);
     const e = await this.kv.reserve.get(key);
     if (e === null || e.operation !== "PUT") return;

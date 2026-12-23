@@ -8,7 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_SHARE_COMMAND,
   CotalEndpoint, createSpaceAuth, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, provisionAgent, serverConfig, setupSpaceStreams,
   type SecretStore,
@@ -175,9 +175,14 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
   const fetch = toolFor(reader, readerEnv, "cotal_artifact_fetch"), inbox = toolFor(reader, readerEnv, "cotal_inbox");
   const bytes = Buffer.from([4, 0, 200, 9, 9]);
   writeFileSync(join(workspace, "private.bin"), bytes);
-  let puts = 0;
+  let puts = 0, lostShares = 0;
   const invoke = sender.invokeEndpoint.bind(sender);
-  sender.invokeEndpoint = (endpoint, command, input, opts) => { if (command === ARTIFACTS_PUT_BEGIN_COMMAND) puts++; return invoke(endpoint, command, input, opts); };
+  sender.invokeEndpoint = async (endpoint, command, input, opts) => {
+    if (command === ARTIFACTS_PUT_BEGIN_COMMAND) puts++;
+    const answer = await invoke(endpoint, command, input, opts);
+    if (command === ARTIFACTS_SHARE_COMMAND && lostShares > 0) { lostShares--; throw new Error("the answer was lost"); }
+    return answer;
+  };
   for (let i = 0; i < 50 && sender.resolvePeer("reader") === undefined; i++) await new Promise((r) => setTimeout(r, 100));
 
   const both = await send({ path: "private.bin", channel, to: "reader" }), neither = await send({ path: "private.bin" });
@@ -205,6 +210,27 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
   const stands = await fetch({ digest: left.digest, ref: left.ref }), ended = await unshare({ digest: left.digest, ref: left.ref }), after = await fetch({ digest: left.digest, ref: left.ref }), first = await fetch({ digest, ref });
   check("when the message has no receipt the reply says the share stands and gives its ref; taking it back ends that share and no other",
     unsent.isError === true && /The share stands/.test(unsent.text) && unsent.text.includes(left.ref) && !stands.isError && !ended.isError && after.isError === true && /nothing is shared with you/.test(after.text) && !first.isError, { unsent, stands, ended, after });
+
+  // Both answers to the share are lost, then the same file is sent again.
+  lostShares = 2;
+  const unknown = await send({ path: "private.bin", to: "reader" }), putsThen = puts;
+  const settled = await send({ path: "private.bin", to: "reader" });
+  check("when the share's answer is lost the reply says that it may stand, and sending the file again finishes that share without another upload",
+    unknown.isError === true && /no message was sent, and whether the file was shared is not known/.test(unknown.text) && !settled.isError && puts === putsThen
+      && !(await fetch({ digest, ref: (settled.structured as { ref: string }).ref })).isError, { unknown, settled, puts, putsThen });
+
+  // Presence shows another run of the peer once the file is shared.
+  const read = sender.readRoster.bind(sender);
+  let reads = 0;
+  sender.readRoster = async () => {
+    const r = await read();
+    return ++reads === 1 ? r : { ...r, roster: r.roster.map((p) => p.card.name === "reader" ? { ...p, lifecycleUid: mintLifecycleUid() } : p) };
+  };
+  const moved = await send({ path: "private.bin", to: "reader", text: "Not for a later run." });
+  sender.readRoster = read;
+  const later = (await inbox({})).text;
+  check("a peer that was started again before the message goes out gets no message, and the reply gives the share that stands",
+    moved.isError === true && /The share stands/.test(moved.text) && /was started again in the meantime, so the message was not sent/.test(moved.text) && !later.includes("Not for a later run."), { moved, later });
 
   // The peer wrote, went away and shows no presence: its running lifecycle is the server's to name.
   const resolve = sender.resolvePeer.bind(sender);

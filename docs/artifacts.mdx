@@ -80,18 +80,24 @@ Both need the `artifacts` capability. The `ref` opens nothing for anyone else.
 
 A share lasts 14 days. [`cotal_artifact_unshare`](mcp-tools.mdx#cotal_artifact_unshare) ends it before that:
 the sender takes the file back, or the recipient gives it up. It does not recall a copy somebody already
-saved, or a download already under way. The message stays, with the file's name, type, size and digest.
+saved. A download under way stops at the next part it asks for. The message stays, with the file's name,
+type, size and digest.
 
 A share belongs to the two agents as they run now. If the recipient is replaced by a new start of the same
-agent, the new one cannot open the file: send it again. If the sender goes away, the recipient keeps the file
-until the share lapses, and nobody can take it back.
+agent, the new one cannot open the file: send it again. The message itself goes to the agent's name, like
+every direct message. If the sender goes away, the recipient keeps the file until the share lapses, and
+nobody can take it back.
 
 The share gives access by itself, sent or not. When the direct message has no receipt, the tool says so and
-gives the `ref`, so you can end the share or check before you send again.
+gives the `ref`, so you can end the share or check before you send again. When the share's own answer is
+lost, the tool says that the share may stand. Send the same file to the same agent again: that finishes the
+first share and makes no second one, and the reply gives its `ref`.
 
 In `@cotal-ai/core`, `putArtifact`, `shareArtifact` and a direct message whose `artifact` part carries the
-`ref` are the steps, and `unshareArtifact` ends the share. An agent whose credential was issued before
-revision 4 of the endpoint can fetch with a `ref` and cannot share until its credential is issued again.
+`ref` are the steps, and `unshareArtifact` ends the share. `shareArtifact` throws `ShareUnconfirmed` when
+the answer is lost. Call it again with the error's `operation` to settle that share. An agent whose credential
+holds `artifacts` from before revision 4 of the endpoint can fetch with a `ref` once its Cotal is updated, and
+cannot share until its credential is issued again.
 
 ## Reading
 
@@ -277,8 +283,9 @@ new generation. The old generation's objects are not read, signed or swept again
 ### Changing store
 
 A space leaves a store only once nothing there is live: no attachment that is still `attached`
-(expired or not, since its confirmer can still pin it), no reservation before its deadline, and no
-upload in progress. `cotal artifacts store unbind` refuses otherwise, and so does the delivery daemon
+(expired or not, since its confirmer can still pin it), no share that stands or that ended while its
+sender could still ask for it again (a day at most), no reservation before its deadline, and no upload in
+progress. `cotal artifacts store unbind` refuses otherwise, and so does the delivery daemon
 at its start, for a binding that changed while something was live. This keeps every artifact a
 channel still references reachable, and keeps each store's sweep from running over the other store's
 rows. The daemon's refusal says what puts the binding back, and the rest of the daemon keeps serving.
