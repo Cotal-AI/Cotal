@@ -266,11 +266,14 @@ export function installIntent(head: RegistrationHead, documents: PolicyDocumentB
   return withState(head, { ...state, reservations, intents: { ...state.intents, [intentKey(id)]: intent } }, false);
 }
 
-function openDocuments(head: RegistrationHead, state: PolicyHeadState, documents: PolicyDocumentBytes): PolicyChangeDocument[] | { status: "unreadable"; changeId: string } {
+type Unreadable = { status: "unreadable"; changeId: string };
+
+/** The documents of the changes the head names, all of them or the wanted ones. One that does not read refuses them all. */
+function readChanges(head: RegistrationHead, state: PolicyHeadState, documents: PolicyDocumentBytes, wanted: (changeId: string, entry: PolicyChangeEntry) => boolean = () => true): PolicyChangeDocument[] | Unreadable {
   const found: PolicyChangeDocument[] = [];
   for (const [key, entry] of Object.entries(state.changes)) {
-    if (!entry.open) continue;
     const changeId = key.slice("policychange.".length);
+    if (!wanted(changeId, entry)) continue;
     const read = readPolicyChangeDocument(documents, entry.document, { space: head.space, incarnation: incarnationOf(head), changeId, kind: entry.kind, revision: entry.revision });
     if (read.status === "unreadable") return read;
     found.push(read.document);
@@ -278,22 +281,9 @@ function openDocuments(head: RegistrationHead, state: PolicyHeadState, documents
   return found;
 }
 
-function intentPlan(head: RegistrationHead, documents: PolicyDocumentBytes, intent: Intent): PolicyPlanDocument | { status: "unreadable"; changeId: string } {
+function intentPlan(head: RegistrationHead, documents: PolicyDocumentBytes, intent: Intent): PolicyPlanDocument | Unreadable {
   const read = readPolicyPlanDocument(documents, intent.plan, { space: head.space, incarnation: incarnationOf(head), changeId: intent.changeId, kind: intent.kind, revision: intent.base });
   return read.status === "read" ? read.document : read;
-}
-
-function allDocumentsFor(state: PolicyHeadState, documents: PolicyDocumentBytes, head: RegistrationHead, except?: string): PolicyChangeDocument[] | { status: "unreadable"; changeId: string } {
-  const found: PolicyChangeDocument[] = [];
-  for (const [key, entry] of Object.entries(state.changes)) {
-    const changeId = key.slice("policychange.".length);
-    if (changeId === except) continue;
-    const read = readPolicyChangeDocument(documents, entry.document,
-      { space: head.space, incarnation: incarnationOf(head), changeId, kind: entry.kind, revision: entry.revision });
-    if (read.status === "unreadable") return read;
-    found.push(read.document);
-  }
-  return found;
 }
 
 type ObligationInput = Omit<PolicyObligation, "id" | "mark" | "from">;
@@ -317,7 +307,8 @@ function waitSnapshot(documents: readonly PolicyChangeDocument[]): { records: { 
   };
 }
 
-function unreadableContribution(documents: readonly PolicyChangeDocument[], obligations: readonly PolicyObligation[]): { status: "unreadable"; changeId: string } | undefined {
+/** Work of two principals on one lifecycle would fence every subject and could never be settled, so no builder joins them. */
+function foreignRecord(documents: readonly PolicyChangeDocument[], obligations: readonly PolicyObligation[]): Unreadable | undefined {
   for (const obligation of obligations) {
     const record = openRecord(documents, obligation.lifecycle);
     if (record !== undefined && "status" in record) return record;
@@ -364,10 +355,10 @@ export function commitCut(head: RegistrationHead, documents: PolicyDocumentBytes
   if (!sameEntities(plan.altered, input.altered.map(entity))) return { status: "replan" };
   if (Object.keys(state.changes).length >= POLICY_HEAD_CAPS.cuts || Object.keys(state.rules).length >= POLICY_HEAD_CAPS.rules
     || Object.keys(state.receipts).length >= POLICY_HEAD_CAPS.receipts) return { status: "full" };
-  const open = openDocuments(head, state, documents); if (!Array.isArray(open)) return open;
+  const open = readChanges(head, state, documents, (_id, change) => change.open); if (!Array.isArray(open)) return open;
   const obligations = nextObligations(input.token, input.obligations, "commit"), decisions = input.decisions.map(principal => ({ principal: entity(principal), from: "commit" as const })), altered = plan.altered;
   if ([...obligations.map(row => row.principal), ...decisions.map(row => row.principal)].some(principal => !altered.some(item => sameEntity(item, principal)))) return fail("a cut result is not altered");
-  const ambiguous = unreadableContribution(open, obligations); if (ambiguous !== undefined) return ambiguous;
+  const foreign = foreignRecord(open, obligations); if (foreign !== undefined) return foreign;
   const documentValue = { v: 1 as const, space: head.space, incarnation: incarnationOf(head), changeId: id, kind: "cut" as const, base: intent.base, revision: next,
     at: receipt.at, affected: receipt.affected, obligations, decisions, decisionsServed: decisions.length === 0, unresolved: [],
     waits: { records: [], unresolved: [] } };
@@ -424,8 +415,7 @@ export function extendEnd(head: RegistrationHead, documents: PolicyDocumentBytes
   if (read.document.kind !== "end-membership") return fail("end entry names a cut");
   if (input.sweep !== undefined && input.swept === true) return { status: "no-commit" };
   if (input.sweep !== undefined && input.sweep.length > 0 && read.document.swept) return { status: "no-commit" };
-  let document = read.document;
-  const results = input.results ?? [];
+  const document = read.document, results = input.results ?? [];
   if (results.some(result => !document.unresolved.some(item => sameEntity(item, entity(result.principal))))
     || new Set(results.map(result => JSON.stringify(entity(result.principal)))).size !== results.length) return { status: "no-commit" };
   const obligations = [...document.obligations], decisions = [...document.decisions];
@@ -440,42 +430,25 @@ export function extendEnd(head: RegistrationHead, documents: PolicyDocumentBytes
     if (result.kind === "decision") decisions.push({ principal: entity(result.principal), from: "resolution" });
   }
   const unresolved = document.unresolved.filter(item => !results.some(result => sameEntity(item, entity(result.principal))));
-  const otherDocuments = allDocumentsFor(state, documents, head, id);
-  if (!Array.isArray(otherDocuments)) return otherDocuments;
-  const resultObligations = obligations.slice(document.obligations.length);
-  const ambiguousResult = unreadableContribution([...otherDocuments, document], resultObligations);
-  if (ambiguousResult !== undefined) return ambiguousResult;
+  const others = readChanges(head, state, documents, changeId => changeId !== id); if (!Array.isArray(others)) return others;
+  const all = [...others, document], opened = obligations.slice(document.obligations.length);
+  const foreignResult = foreignRecord(all, opened); if (foreignResult !== undefined) return foreignResult;
   if (input.sweep !== undefined && input.sweep.length > 0) {
     const membership = head.members[ownerKey(document.person)];
     if (entry.later === true || typeof membership === "string" && membership.length > 0) return { status: "no-commit" };
-    const all = openDocuments(head, state, documents); if (!Array.isArray(all)) return all;
-    const resultLifecycles = new Set(obligations.slice(document.obligations.length).map(row => row.lifecycle));
-    if (new Set(input.sweep.map(row => row.lifecycle)).size !== input.sweep.length || input.sweep.some(row => resultLifecycles.has(row.lifecycle))) return { status: "no-commit" };
-    for (const sweep of input.sweep) {
-      const record = openRecord(all, sweep.lifecycle);
-      if (record !== undefined && "status" in record) return record;
-      if (record !== undefined && !sameEntity(record.principal, entity(sweep.principal))) {
-        const owner = all.find(candidate => candidate.obligations.some(row => row.lifecycle === sweep.lifecycle && row.mark.state !== "closed"));
-        return { status: "unreadable", changeId: owner?.changeId ?? fail("record has no change") };
-      }
-      if (record !== undefined || sweep.replace || !sweep.readSteps) return { status: "no-commit" };
-    }
-    for (const addition of nextObligations(input.token, input.sweep, "sweep")) obligations.push({ ...addition, id: `${input.token}.${++nextNumber}` });
+    const additions = nextObligations(input.token, input.sweep, "sweep").map(row => ({ ...row, id: `${input.token}.${++nextNumber}` }));
+    if (new Set([...opened, ...additions].map(row => row.lifecycle)).size !== new Set(opened.map(row => row.lifecycle)).size + additions.length) return { status: "no-commit" };
+    const foreignSweep = foreignRecord(all, additions); if (foreignSweep !== undefined) return foreignSweep;
+    if (additions.some(row => row.replace || !row.readSteps || openRecord(all, row.lifecycle) !== undefined)) return { status: "no-commit" };
+    obligations.push(...additions);
   }
-  const swept = input.swept === true ? true : document.swept;
-  const withoutInputs = { ...document };
-  Reflect.deleteProperty(withoutInputs, "inputs");
-  const parsed = parsePolicyChangeDocument({ ...withoutInputs, obligations, decisions, decisionsServed: decisions.length > document.decisions.length ? false : document.decisionsServed, unresolved,
-    ...(unresolved.length > 0 ? { inputs: document.inputs ?? fail("remaining unresolved needs inputs") } : {}), swept });
-  if (parsed.kind !== "end-membership") return fail("end update became a cut");
-  document = parsed;
-  if (isDeepStrictEqual(document, read.document)) return { status: "unchanged" };
-  const encoded = encodePolicyChangeDocument(document, input.token), retained = otherDocuments;
-  const changes = { ...state.changes, [changeKey(id)]: { ...entry, document: encoded.locator, open: !finished(encoded.document) } };
-  const nextDocuments = { [encoded.name]: encoded.bytes };
-  const pruned = pruneChanges({ ...state, changes }, [...retained, encoded.document]);
-  if ("status" in pruned) return pruned;
-  return withState(head, pruned, false, {}, nextDocuments);
+  const { inputs, ...kept } = document;
+  const next = parsePolicyChangeDocument({ ...kept, obligations, decisions, decisionsServed: decisions.length === document.decisions.length && document.decisionsServed, unresolved,
+    ...(unresolved.length > 0 ? { inputs: inputs ?? fail("remaining unresolved needs inputs") } : {}), swept: input.swept === true || document.swept });
+  if (isDeepStrictEqual(next, document)) return { status: "unchanged" };
+  const encoded = encodePolicyChangeDocument(next, input.token);
+  const pruned = pruneChanges({ ...state, changes: { ...state.changes, [changeKey(id)]: { ...entry, document: encoded.locator, open: !finished(next) } } }, [...others, next]);
+  return "status" in pruned ? pruned : withState(head, pruned, false, {}, { [encoded.name]: encoded.bytes });
 }
 
 export type ReplacementResult = { readonly lifecycle: string; readonly close: string };
@@ -500,15 +473,8 @@ function updateForSettlements(document: PolicyChangeDocument, runs: readonly Pol
 }
 
 export function settle(head: RegistrationHead, documents: PolicyDocumentBytes, input: SettleInput): Built {
-  const state = stateOf(head), open = openDocuments(head, state, documents); if (!Array.isArray(open)) return open;
+  const state = stateOf(head), allDocuments = readChanges(head, state, documents); if (!Array.isArray(allDocuments)) return allDocuments;
   text(input.token, ID32, "token");
-  const allDocuments: PolicyChangeDocument[] = [];
-  for (const [key, entry] of Object.entries(state.changes)) {
-    const changeId = key.slice("policychange.".length), read = readPolicyChangeDocument(documents, entry.document,
-      { space: head.space, incarnation: incarnationOf(head), changeId, kind: entry.kind, revision: entry.revision });
-    if (read.status === "unreadable") return read;
-    allDocuments.push(read.document);
-  }
   if (allDocuments.some(document => document.obligations.some(row => {
     const mark = row.mark;
     return mark.state === "closed" && mark.close === input.token;
@@ -516,20 +482,18 @@ export function settle(head: RegistrationHead, documents: PolicyDocumentBytes, i
   const parsedRuns = input.runs.map(parsePolicyLifecycleRun), seen = new Set<string>();
   for (const parsedRun of parsedRuns) {
     if (seen.has(parsedRun.lifecycle)) return { status: "restart" }; seen.add(parsedRun.lifecycle);
-    const record = openRecord(open, parsedRun.lifecycle);
+    const record = openRecord(allDocuments, parsedRun.lifecycle);
     if (record !== undefined && "status" in record) return record;
-    const own = open.flatMap(document => document.obligations).filter(row => parsedRun.ids.includes(row.id));
+    const own = allDocuments.flatMap(document => document.obligations).filter(row => parsedRun.ids.includes(row.id));
     if (record === undefined || parsedRun.step !== "complete" || parsedRun.ids.some(id => !record.ids.includes(id))
       || own.some(row => row.readSteps) && !parsedRun.readSteps) return { status: "restart" };
-    const confirmed = open.flatMap(document => document.obligations).filter(row => row.lifecycle === parsedRun.lifecycle && row.mark.state === "confirmed").map(row => row.id);
+    const confirmed = allDocuments.flatMap(document => document.obligations).filter(row => row.lifecycle === parsedRun.lifecycle && row.mark.state === "confirmed").map(row => row.id);
     if (!confirmed.every(id => parsedRun.ids.includes(id))) return { status: "restart" };
   }
   const replacements = input.replaced ?? [];
   const replacementKeys = replacements.map(result => `${result.lifecycle}\u0000${result.close}`);
   if (new Set(replacementKeys).size !== replacementKeys.length) return { status: "restart" };
   for (const result of replacements) {
-    openRecord([], result.lifecycle);
-    text(result.close, ID32, "close");
     const matching = allDocuments.flatMap(document => document.obligations).filter(row => {
       const mark = row.mark;
       return row.lifecycle === result.lifecycle && mark.state === "closed" && mark.close === result.close;
@@ -542,12 +506,12 @@ export function settle(head: RegistrationHead, documents: PolicyDocumentBytes, i
   const servedRevision = input.servedRevision === undefined ? undefined : revision(input.servedRevision);
   if (input.runs.length === 0 && servedRevision === undefined && replacements.length === 0) return { status: "unchanged" };
   const closing = new Set(parsedRuns.flatMap(run => {
-    const record = openRecord(open, run.lifecycle) ?? fail("settlement record disappeared");
+    const record = openRecord(allDocuments, run.lifecycle) ?? fail("settlement record disappeared");
     if ("status" in record) return [];
     return record.ids.length === run.ids.length && record.ids.every((id, index) => id === [...run.ids].sort()[index]) ? [run.lifecycle] : [];
   }));
   const replacementAllowed = new Set([...closing].filter(lifecycle => {
-    const record = openRecord(open, lifecycle);
+    const record = openRecord(allDocuments, lifecycle);
     return record !== undefined && !("status" in record) && record.replace;
   }));
   const nextDocuments: Record<string, Uint8Array> = {}, changes = { ...state.changes };
@@ -565,7 +529,7 @@ export function settle(head: RegistrationHead, documents: PolicyDocumentBytes, i
   return withState(head, pruned, false, {}, nextDocuments);
 }
 
-function pruneChanges(state: PolicyHeadState, documents: readonly PolicyChangeDocument[]): PolicyHeadState | { status: "unreadable"; changeId: string } {
+function pruneChanges(state: PolicyHeadState, documents: readonly PolicyChangeDocument[]): PolicyHeadState | Unreadable {
   const needed = new Set<string>();
   for (const receipt of Object.values(state.receipts)) needed.add(receipt.ruleId);
   const finishedEnds = Object.entries(state.changes).filter(([, row]) => row.kind === "end-membership" && !row.open).sort((a, b) => BigInt(a[1].revision) < BigInt(b[1].revision) ? 1 : -1);

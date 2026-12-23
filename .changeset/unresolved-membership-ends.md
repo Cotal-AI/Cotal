@@ -2,4 +2,4 @@
 "@cotal-ai/auth": patch
 ---
 
-Store each policy change in an immutable document so lifecycle work can grow without rewriting or overflowing the policy head. Nothing opens the document store from a live path yet.
+Record each cut and each membership end as a document of its own, so one change can cover any number of connections without filling the policy head. A membership end can name principals it could not compare yet, and credential issuance stays fenced for them until each result is recorded. Nothing calls this from a live path yet.

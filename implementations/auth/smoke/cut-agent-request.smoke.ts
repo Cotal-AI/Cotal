@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { EP_ERROR_CODES } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { endKey, ownerKey, type PolicyHeadState } from "../src/channel-tag-policy-head.js";
+import { changeKey, ownerKey, type PolicyHeadState } from "../src/channel-tag-policy-head.js";
 import { decodeRegistrationHead, type RegistrationHead } from "../src/channel-tag-store.js";
 import { CUT_DETAIL_KINDS, CUT_REFUSALS, WRITER_OWNED_FIELDS, parseCutAgentRequest } from "../src/cut-agent-contract.js";
 import { checkCutAgentRequest } from "../src/cut-agent-request.js";
@@ -31,7 +31,7 @@ const billing = ["billing", M];
 const callAction = { call: ["send"], endpoint: billing, instanceId: INSTANCE };
 
 const bare = { v: 1, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 5, agents: {}, registrations: {}, fence: 0, policyVersion: 1, incarnation: "incarnation" };
-const emptyCut = { rules: {}, receipts: {}, intents: {}, enforce: {}, ends: {} };
+const emptyCut = { rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} };
 const bytes = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value));
 
 function headOf(cut?: unknown): RegistrationHead {
@@ -46,15 +46,15 @@ const startedOnly = headOf(cutOf({ started: true }));
 const markerOnly = headOf(cutOf({ forbidWrite: true }));
 const enabled = headOf(cutOf({ started: true, forbidWrite: true }));
 
-function endRecord(n: number, person: string, base: string, revision: string, swept: boolean) {
-  return [endKey(hex(n)), { v: 1, endId: hex(n), person, baseRevision: base, revision, lifecycles: [], decisionOnly: [], waitsFor: [], swept, at: 1_700_000_000_000 + n }] as const;
+function endEntry(n: number, person: string, revision: string, open: boolean) {
+  return [changeKey(hex(n)), { kind: "end-membership", revision, document: { token: hex(n), sha256: `${hex(n)}${hex(n)}` }, open, person }] as const;
 }
-const noEnds: PolicyHeadState["ends"] = {};
-const unswept = (head: RegistrationHead): number => Object.values(head.cut?.ends ?? noEnds).filter(end => !end.swept).length;
+const noChanges: PolicyHeadState["changes"] = {};
+const openEnds = (head: RegistrationHead): number => Object.values(head.cut?.changes ?? noChanges).filter(entry => entry.kind === "end-membership" && entry.open).length;
 const endsOf = (...records: (readonly [string, unknown])[]) => Object.fromEntries(records);
-const oneUnswept = endsOf(endRecord(1, N, "5", "6", false));
-const twoUnswept = endsOf(endRecord(1, N, "5", "6", false), endRecord(2, M, "6", "7", false));
-const sweptEnd = endsOf(endRecord(1, N, "5", "6", true));
+const oneOpen = endsOf(endEntry(1, N, "6", true));
+const twoOpen = endsOf(endEntry(1, N, "6", true), endEntry(2, M, "7", true));
+const finishedEnd = endsOf(endEntry(1, N, "6", false));
 
 const base = { requestId: "req-1", agent: T, action: "read", which: { kind: "channel", id: "work.pay" } };
 const body = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({ ...base, ...extra });
@@ -226,21 +226,21 @@ function grammarCell(ck: Ck) {
 }
 
 function headStatesCell(ck: Ck) {
-  const withEnds = (ends: unknown, marks: Record<string, unknown>) => headOf(cutOf({ ...marks, ends }));
-  const startedWithEnd = withEnds(oneUnswept, { started: true });
-  const laterEnd = withEnds(oneUnswept, { started: true, forbidWrite: true });
+  const withEnds = (ends: unknown, marks: Record<string, unknown>) => headOf(cutOf({ ...marks, changes: ends }));
+  const startedWithEnd = withEnds(oneOpen, { started: true });
+  const laterEnd = withEnds(oneOpen, { started: true, forbidWrite: true });
   ck.eq("head state: no cut field is failed-precondition 15", answer(body(), noCut), "failed-precondition 15");
   ck.eq("head state: a cut with neither mark is failed-precondition 15", answer(body(), emptyHead), "failed-precondition 15");
   ck.eq("head state: the started mark alone is failed-precondition 15.3", answer(body(), startedOnly), "failed-precondition 15.3");
-  ck.eq("head state: started with an unswept end is failed-precondition 15.3, because of the marker and not the end", answer(body(), startedWithEnd), "failed-precondition 15.3");
+  ck.eq("head state: started with an open end is failed-precondition 15.3, because of the marker and not the end", answer(body(), startedWithEnd), "failed-precondition 15.3");
   ck.eq("head state: the marker alone passes", answer(body(), markerOnly), "passes");
   ck.eq("head state: both marks pass", answer(body(), enabled), "passes");
-  ck.eq("fixture: the later-end head holds one unswept end", unswept(laterEnd), 1);
-  ck.eq("head state: a later, unswept membership end on an enabled head passes, since one person leaving must not block every cut", answer(body(), laterEnd), "passes");
-  ck.eq("head state: a swept end on an enabled head passes", answer(body(), withEnds(sweptEnd, { started: true, forbidWrite: true })), "passes");
-  const two = withEnds(twoUnswept, { started: true, forbidWrite: true });
-  ck.eq("fixture: the two-end head holds two unswept ends", unswept(two), 2);
-  ck.eq("head state: two unswept ends on an enabled head pass", answer(body(), two), "passes");
+  ck.eq("fixture: the later-end head holds one open end", openEnds(laterEnd), 1);
+  ck.eq("head state: a later membership end that is still open on an enabled head passes, since one person leaving must not block every cut", answer(body(), laterEnd), "passes");
+  ck.eq("head state: a finished end on an enabled head passes", answer(body(), withEnds(finishedEnd, { started: true, forbidWrite: true })), "passes");
+  const two = withEnds(twoOpen, { started: true, forbidWrite: true });
+  ck.eq("fixture: the two-end head holds two open ends", openEnds(two), 2);
+  ck.eq("head state: two open ends on an enabled head pass", answer(body(), two), "passes");
   ck.eq("head state: a malformed body on that head is still bad-request", answer(body({ agent: "alias" }), laterEnd), "bad-request 15.1");
   ck.eq("head state: a see cut on that head reaches unimplemented", answer(body({ action: "see", which: endpointWhich }), laterEnd), "unimplemented 15.1");
 }
@@ -317,7 +317,7 @@ for (const [name, run] of [
   ["cell 53: see, call and manage cuts are unimplemented beside read, post, tags and access", cell53],
   ["order: the body, then the space state, then the action", orderCell],
   ["grammar: requestId, agent, same and which at their bounds, the kinds each action allows, and the closed body, each beside a body that passes", grammarCell],
-  ["head states: a later unswept membership end does not refuse a cut", headStatesCell],
+  ["head states: a later membership end that is still open does not refuse a cut", headStatesCell],
   ["each refusal reply has its code, outcome not-executed and one refused detail", replyCell],
   ["a passing request is returned as stated and the body is untouched", parsedCell],
   ["the contract constants", constantsCell],
@@ -327,5 +327,5 @@ for (const [name, run] of [
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();
-if (total !== 26) suite.check(`cell count: ran ${total}, expected 26`, false);
+if (total !== 27) suite.check(`cell count: ran ${total}, expected 27`, false);
 suite.finish();

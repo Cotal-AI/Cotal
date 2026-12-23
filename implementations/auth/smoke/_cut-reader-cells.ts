@@ -4,12 +4,13 @@ import type {
 import { evaluateAccess } from "../src/access-evaluator.js";
 import { parseRule } from "../src/access-records.js";
 import { decodeRegistrationHead, type RegistrationHead } from "../src/channel-tag-store.js";
-import { commitCut, openIntent, receiptKey, type Built, type PolicyHeadState } from "../src/channel-tag-policy-head.js";
+import { commitCut, receiptKey, type PolicyHeadState } from "../src/channel-tag-policy-head.js";
 import { checkCutAgentRequest } from "../src/cut-agent-request.js";
 import {
   accessInput, addAgent, addAgentFrom, addPerson, addTag, agent, agentId, agentObject, channelId, channelObject, compileInput,
   completeRows, emptyFixture, person, standing, type Fixture,
 } from "./_access-lowering-fixture.js";
+import { INCARNATION, policyChangeFixture, type TestRequest } from "./_policy-change-fixture.js";
 
 type CutReaderCheck = {
   eq(label: string, actual: unknown, expected: unknown): void;
@@ -204,13 +205,14 @@ function directReadersCell(ck: CutReaderCheck): void {
   ck.eq("R2 manage holder control: without the rule the target is granted", evaluateAccess(accessInput(w.f, [itemAt(queriesFor(w, action), 0, "the target query")]))[0]?.reason, "granted");
 }
 
-const emptyCut = (): PolicyHeadState => ({ started: true, forbidWrite: true, rules: {}, receipts: {}, intents: {}, enforce: {}, ends: {} });
+const emptyCut = (): PolicyHeadState => ({ started: true, forbidWrite: true, rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} });
+const { documents, nextToken, keep, reserve, install } = policyChangeFixture(SPACE);
 
 function storeHead(w: World): RegistrationHead {
   const members = Object.fromEntries([w.spaceOwner, w.targetOwner, w.chainPerson, w.chainAgentOwner, w.manager].map((id, i) => [JSON.stringify(id), `interval-${i}`]));
   const raw = {
     v: 1, space: SPACE, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 5, members, agents: {}, registrations: {},
-    fence: 0, policy: { v: 1, revision: "5", assignments: [] }, cut: emptyCut(),
+    fence: 0, incarnation: INCARNATION, policy: { v: 1, revision: "5", assignments: [] }, cut: emptyCut(),
   };
   const decoded = decodeRegistrationHead(bytes(raw), SPACE, 1);
   if (decoded === undefined) throw new Error("the store fixture does not decode");
@@ -221,29 +223,21 @@ function authorEntity(author: Author): { readonly kind: "person" | "agent"; read
   return author.principal.kind === "person" ? { kind: "person", id: author.principal.id } : { kind: "agent", id: author.principal.agentUid };
 }
 
-function landed(built: Built): RegistrationHead {
-  if (built.status !== "next") throw new Error(`the builder answered ${built.status}`);
-  return built.head;
+const targetIdOf = (rule: AccessRule): string => "id" in rule.who ? rule.who.id : "";
+
+function requestFor(rule: AccessRule, author: Author, requestId: string): TestRequest {
+  const altered = [{ kind: "agent", id: targetIdOf(rule) }] as const;
+  return { changeId: rule.id, attempt: `attempt-${requestId}`, receiptKey: receiptKey(authorEntity(author), requestId), base: "5", change: { kind: "cut", rule }, altered, reach: altered, unresolved: [] };
 }
 
-function intentFor(rule: AccessRule, author: Author, requestId: string): Record<string, unknown> {
-  const caller = authorEntity(author);
+function commitFor(rule: AccessRule, author: Author, requestId: string): Parameters<typeof commitCut>[2] {
+  const caller = authorEntity(author), { attempt, changeId, altered } = requestFor(rule, author, requestId);
   return {
-    v: 1, cutId: rule.id, attempt: `attempt-${requestId}`, expiresAt: CREATED + 100_000, receiptKey: receiptKey(caller, requestId),
-    baseRevision: "5", change: { kind: "cut", rule }, principals: [], reach: [], at: CREATED,
-  };
-}
-
-function commitFor(rule: AccessRule, author: Author, requestId: string): Parameters<typeof commitCut>[1] {
-  const caller = authorEntity(author);
-  return {
-    attempt: `attempt-${requestId}`, cutId: rule.id, baseRevision: "5", rule,
+    attempt, changeId, rule, altered, obligations: [], decisions: [], token: nextToken(),
     audit: { v: 1, seq: 1, op: "write", writer: caller, at: CREATED + 1, before: null, after: rule },
     receipt: {
-      v: 1, caller, requestId, inputDigest: digest(1), target: "id" in rule.who ? rule.who.id : "", ruleId: rule.id, revision: "6",
-      changed: true, affected: 1, reissued: 0, lifecycles: [], decisionOnly: [], waitsFor: [], at: CREATED + 2,
+      v: 1, caller, requestId, inputDigest: digest(1), target: targetIdOf(rule), ruleId: rule.id, revision: "6", changed: true, affected: 1, at: CREATED + 2,
     },
-    enforcement: {},
   };
 }
 
@@ -263,11 +257,11 @@ function roundTripReadersCell(ck: CutReaderCheck): void {
       const requestId = `r${authorIndex}${actionIndex}`;
       seedGrants(w, action);
       const expected = decisionSummary(evaluateStored(w, action, [rule]));
-      const before = storeHead(w), opened = landed(openIntent(before, intentFor(rule, author, requestId)));
+      const before = storeHead(w), request = requestFor(rule, author, requestId), opened = keep(install(keep(reserve(before, request)), request));
       ck.eq(`R3 ${author.label}, ${action.name} control: the head before open holds no committed rule`, storedRules(before), []);
       ck.eq(`R3 ${author.label}, ${action.name} control: before open the target is granted`, evaluateStored(w, action, storedRules(before))[0]?.reason, "granted");
       ck.eq(`R3 ${author.label}, ${action.name}: the open head holds no committed rule`, storedRules(opened), []);
-      const committed = landed(commitCut(opened, commitFor(rule, author, requestId)));
+      const committed = keep(commitCut(opened, documents, commitFor(rule, author, requestId)));
       const decoded = decodeRegistrationHead(bytes(committed), SPACE, 2);
       if (decoded === undefined) throw new Error("the committed head does not decode");
       ck.eq(`R3 ${author.label}, ${action.name}: the committed head round-trips the rule`, storedRules(decoded.head), [rule]);

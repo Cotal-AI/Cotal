@@ -2,14 +2,14 @@ import { createHash } from "node:crypto";
 import { canonicalJson } from "@cotal-ai/core";
 import { evaluateAccess, type AccessAction, type AccessAgent, type AccessBaseGrant, type AccessObject, type AccessRule, type AccessSelector } from "../src/access-evaluator.js";
 import { authorizeCutAgent, type CutAgentAuthorityInput, type CutAgentAuthorityResult, type CutCaller, type CutEntity } from "../src/cut-agent-authority.js";
-import { commitCut, endKey, enforceKey, intentKey, openIntent, ownerKey, receiptKey, type Built, type PolicyHeadState } from "../src/channel-tag-policy-head.js";
+import { changeKey, commitCut, intentKey, ownerKey, receiptKey, reservationKey, type PolicyHeadState } from "../src/channel-tag-policy-head.js";
 import { decodeRegistrationHead, type RegistrationHead } from "../src/channel-tag-store.js";
 import { parseRule } from "../src/access-records.js";
+import { INCARNATION, policyChangeFixture, type TestRequest } from "./_policy-change-fixture.js";
 
 export type CutAuthorityCheck = { eq(label: string, actual: unknown, expected: unknown): void; ok(label: string, condition: boolean): void };
 
 const SPACE = "cutauthorityspace", CREATED = 1_700_000_000_000;
-const LIFECYCLE = "lc1".padEnd(26, "x");
 const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 function token(prefix: string, n: number): string {
   let body = "", rest = n + 1000;
@@ -26,7 +26,8 @@ const personEntity = (id: string): { readonly kind: "person"; readonly id: strin
 const personCaller = (id: string): CutCaller => caller({ kind: "person", id });
 const agentCaller = (id: string, currentLink = true): CutCaller => caller({ kind: "agent", id }, currentLink);
 const body = (extra: Record<string, unknown> = {}) => ({ requestId: "req-1", agent: T, action: "read", which: { kind: "channel", id: "work.pay" }, ...extra });
-const emptyCut = (): PolicyHeadState => ({ started: true, forbidWrite: true, rules: {}, receipts: {}, intents: {}, enforce: {}, ends: {} });
+const emptyCut = (): PolicyHeadState => ({ started: true, forbidWrite: true, rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} });
+const { documents, nextToken, keep, reservationRow, intentRow, reserve, install } = policyChangeFixture(SPACE);
 const bytes = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value));
 
 type World = {
@@ -42,7 +43,7 @@ type World = {
 function headOf(extra: Record<string, unknown> = {}): RegistrationHead {
   const members = Object.fromEntries([OWNER, OTHER, SPACE_OWNER, CHAIN_PERSON, DEPARTED].map((id, i) => [ownerKey(id), id === DEPARTED ? null : `interval-${i}`]));
   const raw = { v: 1, space: SPACE, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 5, members,
-    agents: {}, registrations: {}, fence: 0, policy: { v: 1, revision: "5", assignments: [] }, owners: { [ownerKey(SPACE_OWNER)]: true }, cut: emptyCut(), ...extra };
+    agents: {}, registrations: {}, fence: 0, incarnation: INCARNATION, policy: { v: 1, revision: "5", assignments: [] }, owners: { [ownerKey(SPACE_OWNER)]: true }, cut: emptyCut(), ...extra };
   const decoded = decodeRegistrationHead(bytes(raw), SPACE, 1);
   if (decoded === undefined) throw new Error("the authority fixture head does not decode");
   return decoded.head;
@@ -212,19 +213,29 @@ function admittedRule(base: World, who: CutCaller, request: unknown): AccessRule
 function audit(value: AccessRule, writer: CutEntity): PolicyHeadState["rules"][string]["audit"] {
   return { v: 1, seq: 1, op: "write", writer, at: CREATED + 1, before: null, after: value };
 }
-function landed(value: Built): RegistrationHead { if (value.status !== "next") throw new Error(`builder answered ${value.status}`); return value.head; }
-function intent(value: AccessRule, who: CutCaller, requestId = "req-1") {
-  return { v: 1, cutId: value.id, attempt: "attempt-1", expiresAt: CREATED + 1000, receiptKey: receiptKey(entityOf(who), requestId), baseRevision: "5",
-    change: { kind: "cut", rule: value }, principals: [], reach: [], at: CREATED };
+function requestFor(value: AccessRule, who: CutCaller, requestId = "req-1"): TestRequest {
+  const altered = [{ kind: "agent", id: T }] as const;
+  return { changeId: value.id, attempt: "attempt-1", receiptKey: receiptKey(entityOf(who), requestId), base: "5", change: { kind: "cut", rule: value }, altered, reach: altered, unresolved: [] };
 }
-function opened(base: World, who: CutCaller): World { const value = admittedRule(base, who, base.raw); return { ...base, caller: who, head: landed(openIntent(base.head, intent(value, who))) }; }
+function reserved(base: World, who: CutCaller): World { return { ...base, caller: who, head: keep(reserve(base.head, requestFor(admittedRule(base, who, base.raw), who))) }; }
+function open(base: World, request: TestRequest): RegistrationHead { return keep(install(keep(reserve(base.head, request)), request)); }
+function opened(base: World, who: CutCaller): World { return { ...base, caller: who, head: open(base, requestFor(admittedRule(base, who, base.raw), who)) }; }
 function stored(base: World, who: CutCaller, raw = base.raw): World {
   const value = admittedRule(base, who, raw), requestId = typeof raw === "object" && raw !== null && "requestId" in raw ? String(raw.requestId) : "req-1";
-  const open = landed(openIntent(base.head, intent(value, who, requestId)));
-  const receipt = { v: 1, caller: entityOf(who), requestId, inputDigest: digest(raw), target: T, ruleId: value.id, revision: "6", changed: true,
-    affected: 1, reissued: 0, lifecycles: [], decisionOnly: [], waitsFor: [], at: CREATED + 2 };
-  return { ...base, raw, caller: who, head: landed(commitCut(open, { attempt: "attempt-1", cutId: value.id, baseRevision: "5", rule: value,
-    audit: audit(value, entityOf(who)), receipt, enforcement: {} })) };
+  const request = requestFor(value, who, requestId);
+  const receipt = { v: 1, caller: entityOf(who), requestId, inputDigest: digest(raw), target: T, ruleId: value.id, revision: "6", changed: true, affected: 1, at: CREATED + 2 };
+  return { ...base, raw, caller: who, head: keep(commitCut(open(base, request), documents, { attempt: request.attempt, changeId: value.id, rule: value,
+    audit: audit(value, entityOf(who)), receipt, altered: request.altered, obligations: [], decisions: [], token: nextToken() })) };
+}
+
+/** An attempt that has reserved its change and stored no intent yet is already in progress for its caller, and for nobody else. */
+function reservationCell(ck: CutAuthorityCheck): void {
+  const key = receiptKey({ kind: "person", id: SPACE_OWNER }, "req-1"), held = reserved(world(), personCaller(SPACE_OWNER));
+  ck.eq("A4 the reservation fixture holds one reservation and no intent", [Object.keys(held.head.cut?.reservations ?? {}).length, Object.keys(held.head.cut?.intents ?? {}).length], [1, 0]);
+  ck.eq("A4 a reservation at the caller's receipt key returns that key", result(held), { status: "in-progress", receiptKey: key });
+  ck.eq("A4 the same caller under another requestId is new", answer(result(held, { raw: body({ requestId: "req-2" }) })), "admitted");
+  const foreign = reserved(world(), personCaller(SPACE_OWNER)); foreign.caller = personCaller(CHAIN_PERSON);
+  ck.eq("A4 another caller's reservation does not match", answer(result(foreign)), "admitted");
 }
 
 function receiptsCell(ck: CutAuthorityCheck): void {
@@ -311,7 +322,7 @@ function decodedMember(value: unknown): RegistrationHead {
   return decodedRaw({ members: { ...base.members, [ownerKey(OWNER)]: value } });
 }
 
-const malformedCutTable = (name: "receipts" | "intents" | "enforce" | "ends" | "rules", value: unknown): RegistrationHead => changedHead(head => {
+const malformedCutTable = (name: "receipts" | "reservations" | "intents" | "changes" | "rules", value: unknown): RegistrationHead => changedHead(head => {
   if (head.cut === undefined) throw new Error("the fixture head has no cut state");
   Reflect.set(head.cut, name, value);
 });
@@ -321,28 +332,25 @@ function fixtureRule(id: string): AccessRule {
     author: { kind: "person", id: SPACE_OWNER }, authorOwner: SPACE_OWNER, reach: "space", spaceOwnerTags: true, createdAt: CREATED };
 }
 
+/** A head with every table filled as the authority reads it. It holds locators only: this reader opens no document. */
 function populatedHead(): RegistrationHead {
-  const rule = fixtureRule(hex(70)), other = "held-request", caller = personEntity(SPACE_OWNER);
-  const receipt = { v: 1, caller, requestId: other, inputDigest: hex(1, 64), target: T, ruleId: rule.id, revision: "5", changed: false,
-    affected: 0, reissued: 0, lifecycles: [], decisionOnly: [], waitsFor: [], at: CREATED };
-  const intentRule = fixtureRule(hex(75)), intent = { v: 1, cutId: intentRule.id, attempt: "attempt-held", expiresAt: CREATED + 1,
-    receiptKey: receiptKey(caller, "intent-request"), baseRevision: "5", change: { kind: "cut", rule: intentRule }, principals: [], reach: [], at: CREATED };
-  const enforcement = { v: 1, principal: { kind: "agent", id: T }, targetRevision: "5", enforcedRevision: "5", holders: [rule.id], targets: [T],
-    superseded: [], replace: true, readNarrowed: false, ackAt: null, step: "revoke" };
-  const endId = hex(71), end = { v: 1, endId, person: DEPARTED, baseRevision: "4", revision: "5", lifecycles: [], decisionOnly: [], waitsFor: [], swept: true, at: CREATED };
-  return headOf({ cut: { ...emptyCut(), receipts: { [receiptKey(caller, other)]: receipt }, intents: { [intentKey(intentRule.id)]: intent },
-    enforce: { [enforceKey(LIFECYCLE)]: enforcement }, ends: { [endKey(endId)]: end } } });
+  const rule = fixtureRule(hex(70)), other = "held-request", holder = personEntity(SPACE_OWNER), document = { token: hex(1), sha256: hex(1, 64) };
+  const receipt = { v: 1, caller: holder, requestId: other, inputDigest: hex(1, 64), target: T, ruleId: rule.id, revision: "5", changed: false, affected: 0, at: CREATED };
+  const intended = requestFor(fixtureRule(hex(75)), personCaller(SPACE_OWNER), "intent-request"), waiting = requestFor(fixtureRule(hex(76)), personCaller(SPACE_OWNER), "reserved-request");
+  const end = { kind: "end-membership", revision: "5", document, person: DEPARTED };
+  return headOf({ cut: { ...emptyCut(), receipts: { [receiptKey(holder, other)]: receipt }, reservations: Object.fromEntries([reservationRow(waiting)]), intents: Object.fromEntries([intentRow(intended)]),
+    changes: { [changeKey(rule.id)]: { kind: "cut", revision: "5", document, open: true }, [changeKey(hex(71))]: { ...end, open: true }, [changeKey(hex(77))]: { ...end, open: false, later: true } } } });
 }
 
 function receiptWithoutDigest(): RegistrationHead {
   const caller = personEntity(SPACE_OWNER), requestId = "held-request", key = receiptKey(caller, requestId);
   return malformedCutTable("receipts", { [key]: { v: 1, caller, requestId, target: T, ruleId: hex(72), revision: "5", changed: false,
-    affected: 0, reissued: 0, lifecycles: [], decisionOnly: [], waitsFor: [], at: CREATED } });
+    affected: 0, at: CREATED } });
 }
 
 function unreadableCell(ck: CutAuthorityCheck): void {
   const badOwner = changedHead(head => { if (head.owners === undefined) throw new Error("the fixture head has no owners"); Reflect.set(head.owners, ownerKey(SPACE_OWNER), false); });
-  const missing = (name: "receipts" | "intents") => changedHead(head => { if (head.cut === undefined) throw new Error("the fixture head has no cut state"); Reflect.deleteProperty(head.cut, name); });
+  const missing = (name: "receipts" | "reservations" | "intents" | "changes") => changedHead(head => { if (head.cut === undefined) throw new Error("the fixture head has no cut state"); Reflect.deleteProperty(head.cut, name); });
   const cases: readonly (readonly [string, Partial<CutAgentAuthorityInput>])[] = [
     ["record reader throws", { grants: [unreadableGrant()] }],
     ["member key is not a person", { head: { ...headOf(), members: { bad: "interval" } } }],
@@ -355,15 +363,18 @@ function unreadableCell(ck: CutAuthorityCheck): void {
     ["receipts table is absent", { head: missing("receipts") }],
     ["intents table is absent", { head: missing("intents") }],
     ["intent is null", { head: malformedCutTable("intents", { [intentKey(hex(73))]: null }) }],
-    ["enforcement record is malformed", { head: malformedCutTable("enforce", { [enforceKey(LIFECYCLE)]: {} }) }],
-    ["end record is malformed", { head: malformedCutTable("ends", { [endKey(hex(74))]: {} }) }],
+    ["reservations table is absent", { head: missing("reservations") }],
+    ["reservation is malformed", { head: malformedCutTable("reservations", { [reservationKey(hex(73))]: {} }) }],
+    ["changes table is absent", { head: missing("changes") }],
+    ["change entry is malformed", { head: malformedCutTable("changes", { [changeKey(hex(74))]: {} }) }],
+    ["end's change entry names no person", { head: malformedCutTable("changes", { [changeKey(hex(74))]: { kind: "end-membership", revision: "5", document: { token: hex(1), sha256: hex(1, 64) }, open: true } }) }],
     ["audit entry is malformed", { head: malformedCutTable("rules", { [hex(1)]: { rule: fixtureRule(hex(1)), audit: null } }) }],
     ["policy revision is absent", { head: withoutPolicy() }],
     ["policy revision is unreadable", { head: decodedPolicy("bad") }],
     ["policy revision has 21 digits", { head: decodedPolicy("9".repeat(21)) }],
   ];
   ck.eq("A7 readable control: the unedited world admits", answer(result(world())), "admitted");
-  ck.eq("A7 populated control: readable receipt, intent, enforcement and end records admit a new request", answer(result({ ...world(), head: populatedHead() })), "admitted");
+  ck.eq("A7 populated control: a readable receipt, reservation, intent, open cut entry, open end entry and finished end entry admit a new request", answer(result({ ...world(), head: populatedHead() })), "admitted");
   for (const [label, edit] of cases) {
     const routed = world(), unrouted = world(); unrouted.caller = personCaller(OTHER);
     const one = result(routed, edit), two = result(unrouted, edit);
@@ -437,6 +448,7 @@ export const cutAuthorityCells: readonly (readonly [string, (ck: CutAuthorityChe
   ["authority routes: each route this version can represent and each refused caller beside its control; no manage rule can be stored yet", routesCell],
   ["authority route refusal: hidden target states share one permission-denied answer", oneRefusalCell],
   ["authority receipts: stored replay, whole conflict, receipt-key in-progress and new", receiptsCell],
+  ["authority reservation: an attempt that has only reserved its change is in progress for its caller and for nobody else", reservationCell],
   ["authority exact references: absent, ended, revoked and bound controls", referencesCell],
   ["authority plugin routing: dead channel forms are refused only when the plugin route is on", pluginCell],
   ["authority unreadable snapshot: every malformed head fact is unavailable to every caller", unreadableCell],
