@@ -642,6 +642,8 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "DAEMON_LOST": return repair("The background service stopped", "The background service stopped before Cotal could confirm the result. Repair checks what changed and starts the service again if needed.");
     case "NOT_ANSWERING": return repair("The background service has not started", "Cotal asked the background service on this computer to start, and it has not answered. Repair checks why and fixes what it can.");
     case "SOCKET_IN_USE": return repair("The background service could not start", SERVICE_START_SOCKET_IN_USE);
+    // The folder is made at sign-in to the computer, so Repair can't bring it back.
+    case "NO_RUNTIME_DIR": return { title: "Cotal can't reach its background service", description: "The private folder this computer makes for your account when you sign in is missing or can't be used. Sign out of the computer and sign in again.", action: "refresh", label: "Check again" };
     case "SERVICE_RECORD_UNREADABLE": return repair("The background service record couldn't be read", "Repair checks the existing service and restores its record if Cotal can verify it.");
     case "ANOTHER_INSTALLATION": return repair("Another copy of Cotal runs the background service", "Repair can move it to this app. Your spaces and sign-in stay as they are.");
     case "AGENT_APPS_OLDER_SERVICE": return repair("Cotal can’t manage agent apps with this background service", "Repair checks the service and shows you what you can change.");
