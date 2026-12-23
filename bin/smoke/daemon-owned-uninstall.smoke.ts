@@ -161,9 +161,18 @@ syncBuiltinESMExports();\n`);
     if (input !== undefined) assert.equal(frames.at(-1)?.event, "result");
     return frames.at(-1)!;
   };
+  // A daemon this process started stays a zombie while a blocking call runs, and uninstall waits for its exact exit.
+  const invokeWhileReaping = async (args: readonly string[], extraEnv?: NodeJS.ProcessEnv): Promise<ServiceReply> => {
+    const child = spawn(process.execPath, [entry, "daemon", ...args, "--json"], { env: { ...env, ...extraEnv }, cwd: root, stdio: ["ignore", "pipe", "inherit"], timeout: 20_000 });
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => output += chunk);
+    await once(child, "close");
+    assert.ok(output, `${args.join(" ")} did not return JSON: exit ${child.exitCode}, signal ${child.signalCode}`);
+    return JSON.parse(output) as ServiceReply;
+  };
   const installed = invoke(["install"]);
   assert.equal(installed.result?.state, "installed", installed.error?.message);
-  return { home, folder, invoke, env, calls: () => readFileSync(native.calls, "utf8"), context: native.env.DAEMON_UNIT_FIXTURE,
+  return { home, folder, invoke, invokeWhileReaping, env, calls: () => readFileSync(native.calls, "utf8"), context: native.env.DAEMON_UNIT_FIXTURE,
     unit: join(env.XDG_CONFIG_HOME!, "systemd", "user", native.defaultUnitName) };
 }
 
@@ -480,7 +489,7 @@ async function lostUninstallTrial(kind: LostUninstall) {
 
 async function checkLostUninstall(kind: LostUninstall, fixture: ReturnType<typeof linkedHomeFixture>, hooks: ReturnType<typeof lostUninstallHooks>,
   source: Buffer, daemon: ReturnType<typeof spawn>, exited: Promise<unknown>) {
-  const { home, folder, unit, calls, invoke } = fixture;
+  const { home, folder, unit, calls, invoke, invokeWhileReaping } = fixture;
   const intact = kind === "intact";
   const disableFails = kind === "disable fails" || kind === "disable fails with another file";
   const initiallyAbsent = kind === "absent" || kind === "created before the lock" || disableFails;
@@ -504,7 +513,7 @@ async function checkLostUninstall(kind: LostUninstall, fixture: ReturnType<typeo
     assert.equal(outcome(dry), initiallyAbsent || intact ? "would-remove" : refusal);
     if (disableFails) return await checkLostUninstallRetry(fixture, hooks, source, receiptBytes, exited, kind === "disable fails with another file");
     const race = kind === "created before the lock", beforeReal = calls().length;
-    const real = invoke(["uninstall", "--yes"], undefined, race ? hooks.extraEnv : undefined);
+    const real = await invokeWhileReaping(["uninstall", "--yes"], race ? hooks.extraEnv : undefined);
     if (kind === "absent" || intact) {
       assert.equal(outcome(real), "removed");
       const expected = intact ? ["stop", "disable"] : ["stop", "stop", "disable"];
