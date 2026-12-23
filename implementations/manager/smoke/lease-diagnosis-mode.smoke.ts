@@ -23,7 +23,7 @@ import {
   DEV_OWNER,
   credsClaims,
 } from "@cotal-ai/core";
-import { makeManagerHolderLivenessProbe, withScopedEndpoint } from "@cotal-ai/workspace";
+import { makeManagerHolderLivenessProbe, untilDeliveryAdminAnswers, withScopedEndpoint } from "@cotal-ai/workspace";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import { createSuite } from "@cotal-ai/smoke-kit";
@@ -120,6 +120,25 @@ try {
     return { ok: true, data: { principal: (req.args as { principal: string }).principal, state: "gone", sweepComplete: true } };
   }, { concurrent: () => true });
   let rail = serve();
+
+  console.log("a wait that has ended sizes no further request");
+  const waits = 500;
+  let inside = 0;
+  let after = 0;
+  for (let i = 0; i < waits; i++) {
+    let size!: (capMs: number) => number;
+    await untilDeliveryAdminAnswers(5 + (i % 7), (requestMs) => {
+      size = requestMs;
+      if (requestMs(1) > 0) inside++;
+      return new Promise<never>(() => {});
+    }, () => {}).catch(() => {});
+    try {
+      size(1);
+      after++;
+    } catch { /* the wait is over */ }
+  }
+  check(`once its wait has ended an attempt can size no request, in ${waits} waits; control: inside each wait it sizes one`,
+    after === 0 && inside === waits, { after, inside, waits });
 
   console.log("one attempt, one read, one observer in the record's shape");
   await record(false);
