@@ -27,6 +27,7 @@ const names = [
   "U7-6 a caller without platform-admin cannot obtain issuance",
   "U7-7 recorded lifecycle expiry refuses renewal and registration",
   "U7-8 an ended assignment refuses registration, activation and renewal with held unexpired material",
+  "U7-9 an assignment ended while its material is being issued leaves no active generation",
 ];
 let passed = 0;
 let failed = 0;
@@ -54,6 +55,8 @@ const assignmentB: PlatformSupervisorAssignment = { ...assignment, owner: other,
 const ended = `u_${"c".repeat(26)}`;
 const stateC = remoteManagerClient.loadOrCreateRemoteManagerIdentity(join(fx.dir, "mgr-c"), a.space);
 const assignmentC: PlatformSupervisorAssignment = { ...assignment, owner: ended, instanceId: stateC.instanceId, lifecycleUid: stateC.lifecycleUid, expiresAt: Math.floor(Date.now() / 1000) + 300 };
+/** U7-9 ends each of these while its first prepare runs. */
+const racing = new Map<string, PlatformSupervisorAssignment>();
 let prepared: RemoteManagerAuthorityMaterial | undefined;
 let activated: RemoteManagerAuthorityMaterial | undefined;
 let registered: Awaited<ReturnType<typeof registerRemoteManagerAuthority>> | undefined;
@@ -68,7 +71,7 @@ try {
   service = await startAuthService({
     context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space,
     servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity,
-    platformSupervisor: { authorizePlatformAdmin: async () => admin, observeAssignment: async (requestedOwner) => requestedOwner === other ? assignmentB : requestedOwner === ended ? { ...assignmentC } : assignment },
+    platformSupervisor: { authorizePlatformAdmin: async () => admin, observeAssignment: async (requestedOwner) => racing.has(requestedOwner) ? { ...racing.get(requestedOwner)! } : requestedOwner === other ? assignmentB : requestedOwner === ended ? { ...assignmentC } : assignment },
   });
   door = await service.platformSupervisorAuthority!(owner);
   await cell(0, async () => {
@@ -246,6 +249,41 @@ try {
       : line.includes(`platform supervisor assignment for owner ${ended} has ended`);
     const leaked = refusals.filter((line) => line.endsWith("SUCCEEDED") || !named(line));
     assert.deepEqual(leaked, [], `every door must refuse held material by naming the ended assignment:\n${refusals.join("\n")}`);
+  });
+  await cell(8, async () => {
+    const active: string[] = [];
+    let overlapped = 0;
+    for (let round = 0; round < 50; round++) {
+      const racer = `u_${"d".repeat(24)}${String.fromCharCode(97 + Math.floor(round / 26), 97 + round % 26)}`;
+      const identity = remoteManagerClient.loadOrCreateRemoteManagerIdentity(join(fx.dir, `mgr-race-${round}`), a.space);
+      const row: PlatformSupervisorAssignment = { ...assignmentC, owner: racer, instanceId: identity.instanceId, lifecycleUid: identity.lifecycleUid, revision: 1, state: "assigned", expiresAt: Math.floor(Date.now() / 1000) + 300 };
+      racing.set(racer, row);
+      const doorR = await service!.platformSupervisorAuthority!(racer);
+      const prepare = () => doorR({ v: 1, kind: "platform-supervisor-authority", owner: racer, assignmentRevision: 1, request: remoteManagerClient.remoteManagerAuthorityRequest(identity, "cli", "prepare") });
+      let settled = false;
+      const issuing = prepare().then(() => "issued", (error: Error) => error.message).finally(() => { settled = true; });
+      // The end lands at another point of the prepare each round.
+      await new Promise((resolve) => setTimeout(resolve, round));
+      row.state = "ended";
+      if (!settled) overlapped++;
+      await service!.endPlatformSupervisorAssignment!(racer);
+      const outcome = await issuing;
+      await withIssuerSession({ servers: fx.servers, space: a.space, auth: a.auth, tls: false }, async (session) => {
+        for (const duty of ["supervisor", "executor"] as const) {
+          const token = connectionAcceptedToken(`platform-supervisor:${racer}:${identity.instanceId}:${identity.lifecycleUid}:${duty}`);
+          let ref: Awaited<ReturnType<typeof readAcceptedRow>>;
+          try { ref = await readAcceptedRow(session.nc, a.space, token); }
+          catch (error) { assert.match(error instanceof Error ? error.message : "", /^no accepted row for this token/); continue; }
+          try { await session.store.resolve(ref, session.sourceIsLive); active.push(`round ${round}, prepare ${outcome}: ${duty}`); }
+          catch (error) { assert.match(error instanceof Error ? error.message : "", /is revoked; only an active issuance authorizes/); }
+        }
+      });
+      // The host view is stale again: the retired gate has to refuse the next prepare by name.
+      row.state = "assigned";
+      await assert.rejects(prepare(), new RegExp(`platform supervisor assignment for owner ${racer} has ended`));
+    }
+    assert.ok(overlapped > 10, `the end has to land inside the prepare; it did in ${overlapped} of 50 rounds`);
+    assert.deepEqual(active, [], "after an end, no generation of that assignment is active");
   });
 } finally {
   await service?.close(); await reader?.close(); await fx.close();

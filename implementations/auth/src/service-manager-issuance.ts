@@ -108,6 +108,47 @@ async function supervisorGeneration(session: IssuerSession, space: string, owner
   return accepted.ref;
 }
 
+/** Retire every generation issued to one platform supervisor lifecycle. */
+async function retireSupervisorGenerations(session: IssuerSession, space: string, owner: string, instanceId: string, lifecycleUid: string): Promise<void> {
+  for (const duty of ["supervisor", "executor"] as const) {
+    const ref = await supervisorGeneration(session, space, owner, instanceId, lifecycleUid, duty);
+    if (ref !== undefined) await session.store.retire(ref);
+  }
+}
+
+/** Move the instance's manager gate to its terminal `retired` row. */
+async function retireSupervisorGate(authKv: ManagerIssuanceDeps["authKv"], owner: string, instanceId: string, lifecycleUid: string): Promise<void> {
+  const key = epgateKey("manager", instanceId);
+  const opId = managedRetirementOpId(lifecycleUid);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const entry = await authKv.get(key);
+    if (entry === null) {
+      // No gate yet: create it retired, so a later registration finds the terminal row.
+      const row = { state: "retired", generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0, principal: remoteManagerServePrincipal(owner, instanceId), op: { opId, kind: "retirement" } };
+      parseEndpointGate(new TextEncoder().encode(JSON.stringify(row)), key);
+      try { await authKv.create(key, new TextEncoder().encode(JSON.stringify(row))); return; }
+      catch (error) { if (isCasLoss(error)) continue; throw error; }
+    }
+    if (entry.operation !== "PUT")
+      throw new EpEnvelopeError("failed-precondition", `the manager gate ${key} carries a ${entry.operation} marker; a gate is never deleted (SPEC 13.12)`);
+    const row = parseEndpointGate(entry.value, key);
+    if (row.authorityFamily === "environment-manager")
+      throw new EpEnvelopeError("permission-denied", `manager instance ${instanceId} belongs to the environment-manager authority family`);
+    if (row.principal !== remoteManagerServePrincipal(owner, instanceId))
+      throw new EpEnvelopeError("permission-denied", `the manager gate ${key} belongs to ${row.principal}, not owner ${owner}`);
+    if (row.state === "retired") return;
+    const { op: _op, ...rest } = row;
+    void _op;
+    try {
+      await authKv.update(key, new TextEncoder().encode(JSON.stringify({ ...rest, state: "retired", op: { opId, kind: "retirement" } })), entry.revision);
+      return;
+    } catch (error) {
+      if (!isCasLoss(error)) throw error;
+    }
+  }
+  throw new EpEnvelopeError("conflict", `ending the platform supervisor of ${owner} lost repeated CAS attempts on ${key}; retry`);
+}
+
 /** What managerIssuanceAuthority reads from the authority-plane closure. Each is a closure constant
  *  or parameter bound once before the plane's operations are built, never reassigned. */
 export interface ManagerIssuanceDeps {
@@ -415,6 +456,13 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
               await session.store.confirm(existing, permissions);
             }
           }
+          // The assignment can end while this call runs. Its end retires the gate before it last reads
+          // the generations, so an open gate here means that read finds what was recorded above.
+          const { instanceId, managerLifecycleUid } = holder.request;
+          if ((await observeLegacyManagerGate(instanceId))?.state === "retired") {
+            await retireSupervisorGenerations(session, space, owner, instanceId, managerLifecycleUid);
+            throw platformSupervisorEnded(owner);
+          }
         });
       }
       return material;
@@ -422,43 +470,15 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
     endPlatformSupervisor: async ({ owner, instanceId, lifecycleUid }) => {
       refuseIfFenced();
       await observeLegacyManagerGate(instanceId);
-      // Retire the issued generations first, then the gate. Each step is idempotent, so a retry after
-      // a partial end completes it. The retired gate alone refuses a lifecycle that issued nothing.
+      // Retire the issued generations, then the gate. Each step is idempotent, so a retry after a
+      // partial end completes it. The retired gate alone refuses a lifecycle that issued nothing.
+      // An issue in flight can record a generation after the first read. It reads the gate after it
+      // recorded, so it either refuses itself or recorded in time for the second read.
       await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, async (session) => {
-        for (const duty of ["supervisor", "executor"] as const) {
-          const ref = await supervisorGeneration(session, space, owner, instanceId, lifecycleUid, duty);
-          if (ref !== undefined) await session.store.retire(ref);
-        }
+        await retireSupervisorGenerations(session, space, owner, instanceId, lifecycleUid);
+        await retireSupervisorGate(authKv, owner, instanceId, lifecycleUid);
+        await retireSupervisorGenerations(session, space, owner, instanceId, lifecycleUid);
       });
-      const key = epgateKey("manager", instanceId);
-      const opId = managedRetirementOpId(lifecycleUid);
-      for (let attempt = 0; attempt < 4; attempt++) {
-        const entry = await authKv.get(key);
-        if (entry === null) {
-          // No gate yet: create it retired, so a later registration finds the terminal row.
-          const row = { state: "retired", generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0, principal: remoteManagerServePrincipal(owner, instanceId), op: { opId, kind: "retirement" } };
-          parseEndpointGate(new TextEncoder().encode(JSON.stringify(row)), key);
-          try { await authKv.create(key, new TextEncoder().encode(JSON.stringify(row))); return; }
-          catch (error) { if (isCasLoss(error)) continue; throw error; }
-        }
-        if (entry.operation !== "PUT")
-          throw new EpEnvelopeError("failed-precondition", `the manager gate ${key} carries a ${entry.operation} marker; a gate is never deleted (SPEC 13.12)`);
-        const row = parseEndpointGate(entry.value, key);
-        if (row.authorityFamily === "environment-manager")
-          throw new EpEnvelopeError("permission-denied", `manager instance ${instanceId} belongs to the environment-manager authority family`);
-        if (row.principal !== remoteManagerServePrincipal(owner, instanceId))
-          throw new EpEnvelopeError("permission-denied", `the manager gate ${key} belongs to ${row.principal}, not owner ${owner}`);
-        if (row.state === "retired") return;
-        const { op: _op, ...rest } = row;
-        void _op;
-        try {
-          await authKv.update(key, new TextEncoder().encode(JSON.stringify({ ...rest, state: "retired", op: { opId, kind: "retirement" } })), entry.revision);
-          return;
-        } catch (error) {
-          if (!isCasLoss(error)) throw error;
-        }
-      }
-      throw new EpEnvelopeError("conflict", `ending the platform supervisor of ${owner} lost repeated CAS attempts on ${key}; retry`);
     },
     deregisterEndpoint: async (request, granter) => {
       refuseIfFenced();
