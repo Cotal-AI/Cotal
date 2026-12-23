@@ -227,7 +227,7 @@ async function finishRemoval(deps: DirectSweepDeps, digest: string): Promise<boo
   if (claim === undefined || claim.value.state !== "deleting") return false;
   const epoch = claim.value.epoch;
   // Step 2: a publisher at this epoch, or one not yet stamped, aborts and removes its own rows first.
-  // One whose row is refused can no longer finish.
+  // One whose row is refused cannot finish.
   for (const m of await markers(deps.kv.reserve, directPendingFilter(digest))) {
     const id = directPendingUpload(digest, m.key);
     if (id === undefined) continue;
