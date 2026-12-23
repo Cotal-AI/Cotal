@@ -65,23 +65,27 @@ function runHelper(argv: string[], stdin: string, env: NodeJS.ProcessEnv): Promi
 function makeCompaction(route: string, stream: StreamRequest, transcriptPath: string, env: NodeJS.ProcessEnv) {
   const replies: string[] = [];
   const exits: number[] = [];
+  const calls: Array<{ frame: { phase?: string }; target: string; exitCode: number }> = [];
   let session = SESSION;
   let loseEnd = false;
   streamTo({ ...stream, route }, process.execPath);
   const $ = {
     plugin: { root: plugin },
     session: { id: async () => session },
+    clock: { after: (ms: number, fn: () => void) => { const timer = setTimeout(fn, ms); return { cancel: () => clearTimeout(timer) }; } },
     process: { run: async (argv: string[], { stdin }: { stdin: string }) => {
       replies.push(stdin);
-      const { phase } = JSON.parse(stdin) as { phase?: string };
+      const frame = JSON.parse(stdin) as { phase?: string };
+      const { phase } = frame;
       const args = loseEnd && phase === "completed" ? [...argv.slice(0, -1), `${route}.missing`] : argv;
       const result = await runHelper(args, stdin, env);
       exits.push(result.exitCode);
+      calls.push({ frame, target: args.at(-1)!, exitCode: result.exitCode });
       return result;
     } },
   };
   return {
-    replies, exits,
+    replies, exits, calls,
     loseEnd: () => { loseEnd = true; },
     setSession: (id: string) => { session = id; },
     display: (prompt: string) => hooks.get("classic.MessageDisplay")!($, {
@@ -141,12 +145,14 @@ async function connected() {
       await native("UserPromptSubmit", { prompt_id: prompt });
       await hook.display(prompt);
       if (n === 1) {
+        const beforeDifferent = hook.replies.length;
         hook.setSession("another-session");
         await hook.run();
-        check("a different conversation and streamed reply text send no content to the connected feed", hook.replies.length === 0, hook.replies);
+        check("a different conversation sends no compaction edge to the connected feed", hook.replies.length === beforeDifferent, hook.replies);
         hook.setSession(SESSION);
+        const beforeSubagent = hook.replies.length;
         await hook.run("subagent");
-        check("a subagent compaction sends no edge to the connected feed", hook.replies.length === 0, hook.replies);
+        check("a subagent compaction sends no edge to the connected feed", hook.replies.length === beforeSubagent, hook.replies);
       } else hook.loseEnd();
       await hook.run();
       entry({ type: "user", uuid: `summary-${n}`, isCompactSummary: true, message: { content: SUMMARY } });
@@ -163,11 +169,14 @@ async function connected() {
     const order = events.flatMap((e) => e.type === "RUN_STARTED" || e.type === "RUN_FINISHED" ? [e.type] : markers([e]).map((m) => m.phase));
     check("connected automatic compaction publishes started and one completed inside its run",
       order.slice(0, 4).join() === "RUN_STARTED,started,completed,RUN_FINISHED" && seen[0]?.attemptId === seen[1]?.attemptId && seen[0]?.reason === "auto", order);
+    const failed = hook.calls.filter((call) => call.exitCode !== 0);
     check("connected loss publishes no end and the run still finishes",
-      order.slice(4).join() === "RUN_STARTED,started,RUN_FINISHED" && hook.exits.join() === "0,0,0,1,0", { order, exits: hook.exits });
+      order.slice(4).join() === "RUN_STARTED,started,RUN_FINISHED" && failed.length === 1 &&
+        failed[0]?.frame.phase === "completed" && failed[0].target === `${route}.missing`,
+      { order, exits: hook.exits, failed });
     const serialized = JSON.stringify(wire);
-    check("connected frames contain neither the summary nor the replaced context nor streamed reply text",
-      [SUMMARY, CONTENT, DELTA].every((text) => !serialized.includes(text)));
+    check("connected frames contain streamed reply text but neither the summary nor replaced context",
+      serialized.includes(DELTA) && [SUMMARY, CONTENT].every((text) => !serialized.includes(text)));
     await host.close("local", conn.id);
     const detached = await withDeadline(mod.next(), 5_000, "compaction stream detach");
     check("disconnect detaches the old stream", detached?.op === "unstream" && detached.id === stream.id, detached);
