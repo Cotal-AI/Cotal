@@ -162,7 +162,7 @@ async function askManagerEp(
     const name = String(args?.name ?? "").trim();
     if (!name) return { ok: false, code: "bad-request", error: `${op} requires a name` };
     try {
-      const seat = presenceSeat(await client.roster({ space, server }), name);
+      const seat = presenceSeat(await client.roster({ space, server }), name, { instanceId });
       instanceId ??= seat.instanceId;
       selected = seat.expectedSeat;
     } catch (error) {
@@ -191,6 +191,7 @@ async function askManagerEp(
   let intent: ManagerRequestIntent | undefined;
   let observationCause: { code?: string; outcome?: string } | undefined;
   let caller: EpCaller | undefined;
+  let unread: string | undefined;
   try {
     // A logged-in user's manager view is issued at the callout (SPEC 13.15): read its generation
     // back from this connection's accepted row; a missing row refuses, never a legacy-rail retry.
@@ -217,7 +218,7 @@ async function askManagerEp(
       // rides the SPAWN capability arm as well as the instrument read set, so every caller class
       // that can despawn/attach can also resolve its target (a `ps` SCAN here broker-drops exactly
       // the spawn-scoped user bearers - the 1c.2b read narrowing - and hangs their stop/attach).
-      const info = await invokeRepairingSplit(nc, space, service, "inspect", { name }, { deadlineMs: 10_000 });
+      const info = await invokeRepairingSplit(nc, space, service, "inspect", { name }, { deadlineMs: 10_000 }).catch((e: unknown) => { unread = name; throw e; });
       if (info.reply.ok !== true) {
         const refused = controlReplyFrom(info.reply);
         // Only the inspect read was published. Preserve its native error, but record the local
@@ -303,10 +304,19 @@ async function askManagerEp(
     // it runs, so the refusal can say which side is older.
     const refusing = undeclaredArgInstance(e);
     const managerVersion = refusing !== undefined && caller !== undefined ? await reportedManagerVersion(nc, space, caller, refusing, instanceId !== undefined) : undefined;
-    return { ...epRailFailure(client, e, instanceId === undefined ? pin : { instanceId }, managerVersion), ...(refusing !== undefined ? { managerInstanceId: refusing } : {}), ...(observationCause ? { observationCause } : {}), ...(intent ? { intent } : {}), ...(request ? { request, managerInstanceId: request.managerInstanceId, managerEpoch: request.managerEpoch } : {}), ...(e instanceof EpEnvelopeError && e.outcome ? { nativeOutcome: e.outcome } : {}) };
+    const failure: ManagerReply = { ...epRailFailure(client, e, instanceId === undefined ? pin : { instanceId }, managerVersion), ...(e instanceof EpEnvelopeError && e.outcome ? { nativeOutcome: e.outcome } : {}) };
+    if (unread !== undefined) return unreadTarget(failure, unread);
+    return { ...failure, ...(refusing !== undefined ? { managerInstanceId: refusing } : {}), ...(observationCause ? { observationCause } : {}), ...(intent ? { intent } : {}), ...(request ? { request, managerInstanceId: request.managerInstanceId, managerEpoch: request.managerEpoch } : {}) };
   } finally {
     await drainAndClose(nc, 2_000);
   }
+}
+
+/** The `inspect` that finds the run behind a name failed or drew no answer. The targeted request is
+ *  published only after it, so it was not sent. `nativeOutcome` stays what the read itself reported. */
+function unreadTarget(reply: ManagerReply, name: string): ManagerReply {
+  return { ...reply, preSubmitRefusal: true, targetRefusal: nativeEndpointRefusal(reply.code) ?? "TARGET_UNAVAILABLE",
+    error: `could not resolve "${name}", so the request was not sent: ${reply.error}` };
 }
 
 export interface ManagerRequestIntent {
