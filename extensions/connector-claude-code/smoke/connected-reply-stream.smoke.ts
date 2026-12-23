@@ -25,7 +25,7 @@ import type { StreamRequest } from "../src/command-frames.js";
 import { register, stopStream, streamTo } from "../hooks/stream.js";
 
 if (process.platform === "win32") skipSuite("the Claude command feed uses Unix sockets");
-const EXPECTED_CELLS = 12;
+const EXPECTED_CELLS = 13;
 const { check, finish, passed, failed } = createSuite();
 const SPACE = "connected-reply-stream";
 const MANAGED_SESSION = "fdac2a57-a0fe-49e3-84d0-e57f44405430";
@@ -93,8 +93,8 @@ function hookContext(route: string, env: NodeJS.ProcessEnv) {
 }
 
 async function display(context: HookContext, session: string, transcript: string, message: string, delta: string,
-  next: () => Promise<unknown> = async () => undefined): Promise<void> {
-  await hooks.get("classic.MessageDisplay")!(context, {
+  next: () => Promise<unknown> = async () => undefined, source = hooks): Promise<void> {
+  await source.get("classic.MessageDisplay")!(context, {
     session_id: session, transcript_path: transcript, prompt_id: "prompt-1", message_id: message, delta,
   }, next);
   await sleep(300);
@@ -197,21 +197,37 @@ async function scenario(): Promise<void> {
     await native("UserPromptSubmit", { prompt_id: "prompt-1" });
 
     hook.setSession(BOUND_SESSION);
-    for (let i = 0; i < DELTAS.length; i++) await display(hook.context, BOUND_SESSION, boundTranscript, "bound-message", DELTAS[i]!);
+    await display(hook.context, BOUND_SESSION, boundTranscript, "bound-message", DELTAS[0]!);
+    const reloadedHooks = new Map<string, Hook>();
+    // A query creates a fresh instance of the shipped module, as a plugin reload does. The active
+    // command reader gives that instance its still-current bound request; no displayed text is replayed.
+    const reloaded = await import(new URL(`../hooks/stream.js?reload=${Date.now()}`, import.meta.url).href) as {
+      register(on: (name: string, hook: Hook) => void): void;
+      streamTo(request: StreamRequest & { route: string }, node: string): void;
+      stopStream(request: StreamRequest & { route: string }): void;
+    };
+    reloaded.register((name, handler) => reloadedHooks.set(name, handler));
+    reloaded.streamTo({ ...boundStream, route }, process.execPath);
+    for (let i = 1; i < DELTAS.length; i++)
+      await display(hook.context, BOUND_SESSION, boundTranscript, "bound-message", DELTAS[i]!, undefined, reloadedHooks);
     const streamed = await waitForText(observer, BOUND_CHANNEL, 4);
     const boundIncrements = text(streamed).filter((value) => DELTAS.includes(value));
     console.log(`same-session bound increments: ${boundIncrements.length} of 3`);
     check("the same-session bound reader receives every displayed increment", boundIncrements.length === 3, boundIncrements);
+    check("a hook reload mid-reply replays no earlier text and continues only the active binding",
+      text(streamed).filter((value) => value === DELTAS[0]).length === 1 && boundIncrements.join("") === SAVED,
+      boundIncrements);
 
     const beforeOther = hook.answers.length;
     hook.setSession(OTHER_SESSION);
-    for (let i = 0; i < DELTAS.length; i++) await display(hook.context, OTHER_SESSION, join(dir, `${OTHER_SESSION}.jsonl`), "other-message", DELTAS[i]!);
+    for (let i = 0; i < DELTAS.length; i++)
+      await display(hook.context, OTHER_SESSION, join(dir, `${OTHER_SESSION}.jsonl`), "other-message", DELTAS[i]!, undefined, reloadedHooks);
     console.log(`other-session bound increments: ${hook.answers.length - beforeOther} of 3`);
     check("a binding for another session receives no displayed increment", hook.answers.length === beforeOther);
 
     hook.setSession(BOUND_SESSION);
     const beforeSubagent = hook.answers.length;
-    await hooks.get("classic.MessageDisplay")!(hook.context, {
+    await reloadedHooks.get("classic.MessageDisplay")!(hook.context, {
       session_id: BOUND_SESSION, transcript_path: boundTranscript, prompt_id: "prompt-1", message_id: "subagent-message",
       agent_id: "subagent-1", delta: "private subagent reply",
     }, async () => undefined);
@@ -241,9 +257,10 @@ async function scenario(): Promise<void> {
     await host.close("local", connection.id);
     connection = undefined;
     const detached = await withDeadline(mod.next(), 5_000, "bound reply stream detach");
-    stopStream({ ...detached, route });
+    reloaded.stopStream({ ...detached, route });
     const beforeDetach = hook.answers.length;
-    for (let i = 0; i < DELTAS.length; i++) await display(hook.context, BOUND_SESSION, boundTranscript, "detached-message", DELTAS[i]!);
+    for (let i = 0; i < DELTAS.length; i++)
+      await display(hook.context, BOUND_SESSION, boundTranscript, "detached-message", DELTAS[i]!, undefined, reloadedHooks);
     console.log(`after-detach increments: ${hook.answers.length - beforeDetach}`);
     check("a detached binding stops displayed increments at once", detached.op === "unstream" && hook.answers.length === beforeDetach, detached);
 
@@ -251,10 +268,10 @@ async function scenario(): Promise<void> {
     const replacement = await withDeadline(mod.next(), 5_000, "replacement bound reply stream");
     check("a replacement binding has a fresh id and the old id no longer owns the stream",
       replacement.op === "stream" && replacement.binding?.session === BOUND_SESSION && replacement.binding.id !== oldBinding, replacement);
-    streamTo({ ...boundStream, route }, process.execPath);
-    const captured = hooks.get("classic.MessageDisplay")!(hook.context, {
+    reloaded.streamTo({ ...boundStream, route }, process.execPath);
+    const captured = reloadedHooks.get("classic.MessageDisplay")!(hook.context, {
       session_id: BOUND_SESSION, transcript_path: boundTranscript, prompt_id: "prompt-2", message_id: "captured-old", delta: "old",
-    }, async () => { streamTo({ ...replacement, route }, process.execPath); });
+    }, async () => { reloaded.streamTo({ ...replacement, route }, process.execPath); });
     const beforeCaptured = hook.answers.length;
     await captured;
     await sleep(300);
