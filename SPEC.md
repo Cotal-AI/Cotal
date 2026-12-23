@@ -9298,6 +9298,15 @@ first write. An artifact holds at least one byte. An upload stays charged agains
 its commit finishes or fails, so overlapping commits cannot exceed them. Chunks arrive in order; a
 chunk out of order, empty, or past the declared size ends the upload. `put-commit` hashes the staged
 bytes and refuses unless they hash to the declared digest.
+When the space has a storage limit, `put-begin` also refuses an upload that would take the caller's
+owner, or the space, past it (`resource-exhausted`, `not-executed`). That refusal carries no amount and
+does not say which limit it was. An owner's sum is the sizes of the distinct digests its lifecycles
+possess, plus the declared size of each of its uploads that has begun and not ended, whatever digest it
+declares; the space's is the sum over its owners. A file two owners put counts for both, so a sum is not
+the bytes on the store. An upload of a digest its owner already possesses is let in whatever the sums
+are, and it counts like any other until it ends, so a sum can pass its limit for that time. A
+storage limit removes no file, and `put-commit` does not check it; a commit can still fail for any other
+reason.
 A commit writes, in this order, a reservation row, the chunks, the meta record and the caller's
 possession row. The server stores the bytes in fixed-size chunks whatever chunks they arrived in, and
 every object chunk and meta write is create-only, so a re-put of the same digest in another chunking,
@@ -9398,7 +9407,7 @@ reported and served as before.
 The server checks, at every bind of a direct store, that the stored material is the one its last
 bind proof record names, by a digest over the exact stored bytes; a mismatch refuses the bind.
 
-**Operator reads (delivery-admin).** Both are read-only, on the delivery-admin rail, for `{endpoint:
+**Operator reads (delivery-admin).** All are read-only, on the delivery-admin rail, for `{endpoint:
 "artifacts"}`:
 - `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. On a direct store, `state`
   carries `proofFailed: boolean`, true while the bound store's last daily proof failed.
@@ -9407,6 +9416,15 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
   set to the reason only while nothing serves because the last bind was refused. `live` counts live rows as above, at most a bound, with `capped`
   set past it; it is never zero for a scan that did not finish, which is an error instead.
   `consistent` is false when the index holds rows of two stores. Fields are closed.
+- `artifactUsage` answers `{owners: [{owner, bytes, files, pending}], serving}`, from a scan made for
+  the request: how many distinct digests each owner's lifecycles possess, the sum of their sizes, and in
+  `pending` the declared size of each of the owner's uploads that has begun and not ended. The begun
+  uploads are read before the scan: one of them whose commit lands during the scan can be in both sums
+  and is never in neither, and one that begins after that read can be in neither. While the endpoint
+  serves, `pending` includes every unfinished upload that the serving server admitted, under limits
+  replaced before the request too, and every one whose record it found when it took over. While nothing
+  serves, what has begun is not known: `pending` is null, and an owner that has
+  only begun uploads is not named. An owner is an account key, not always one person. Fields are closed.
 
 **Residuals (named).**
 - On a direct store, a link already issued stays usable until it expires after the reader loses

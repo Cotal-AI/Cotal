@@ -1074,6 +1074,35 @@ async function checkRefusedFreshWakeRetry(manager: Manager, peer: CotalEndpoint,
   }
 }
 
+async function checkFailedWakeReplies(manager: Manager, peer: CotalEndpoint, workspace: string): Promise<void> {
+  const name = "wake-failed-reply";
+  await prepareWakeFaultSleeper(manager, peer, workspace, name, true);
+  const budget = manager["config"].readinessTimeoutMs;
+  try {
+    manager["config"].readinessTimeoutMs = 2_000;
+    const silent = await checkWakeRelaunchFault(manager, name, (spec) =>
+      ({ ...spec, command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], confirm: undefined }));
+    check("Cell 29q: a wake whose process never joined says so, and never says it is running or to leave it alone",
+      !silent.reply.ok && silent.reply.code === "OPERATION_FAILED" &&
+      silent.reply.error === `${name} did not join the mesh within 2000ms; its process has exited and it stays asleep` &&
+      silent.attempts === 1 && silent.children === 1 && silent.state === "asleep", silent);
+    manager["config"].readinessTimeoutMs = budget;
+    const noisy = await checkWakeRelaunchFault(manager, name, (spec) => {
+      const line = `\u001b[31m${"x".repeat(181)}\u001b[0m${"\u{1F600}".repeat(120)}`;
+      return { ...spec, command: process.execPath, args: ["-e", "process.stdout.write(process.argv[1]); setTimeout(() => process.exit(17), 300)", line], confirm: undefined, cols: 1000 };
+    });
+    // The cut falls inside the 35th emoji, so the quote ends one code unit early, before it.
+    const quoted = `${name} exited on launch - last output: ${"x".repeat(181)}${"\u{1F600}".repeat(34)}\u2026`;
+    check("Cell 29r: a wake whose process exited quotes its last output cleaned and bounded",
+      !noisy.reply.ok && noisy.reply.code === "OPERATION_FAILED" &&
+      noisy.reply.error === `${quoted}; its process has exited and it stays asleep` &&
+      noisy.attempts === 1 && noisy.children === 1 && noisy.state === "asleep", { ...noisy, quoted });
+  } finally {
+    manager["config"].readinessTimeoutMs = budget;
+    await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
 async function checkWakeSessionScanFault(manager: Manager, home: string): Promise<void> {
   const name = "wake-session-scan";
   const path = join(home, ".pi", "agent", "sessions");
@@ -2321,6 +2350,7 @@ try {
     // --- Cell 5 & Cell 20: Sleep, stop Manager (and expire static seat credential for expired-cred-seat), restart Manager, wake both ---
     await checkRefusedWakeDoesNotRetry(mgr, peerA, staticWs, sandboxHome);
     await checkRefusedFreshWakeRetry(mgr, peerA, staticWs, staticSpace, sandboxHome);
+    await checkFailedWakeReplies(mgr, peerA, staticWs);
     await checkWakeAsleepRecordFault(mgr, peerA, staticWs, staticSpace);
     const scanSession = await prepareWakeFaultSleeper(mgr, peerA, staticWs, "wake-session-scan", true);
     assert.ok(findPiSessionFile(sandboxHome, scanSession));
@@ -2853,7 +2883,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 116;
+const EXPECTED_CHECKS = 118;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

@@ -35,7 +35,7 @@ import {
   type ArtifactStore, type ArtifactStoreSpace, type NativeConnectionBinding,
 } from "@cotal-ai/core";
 import {
-  ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, artifactIndexKey, daemonEndpointKey, readArtifactIndexKey, readDirectMaterialSnapshot, snapshotMaterialReader, snapshotProofMismatch,
+  ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, artifactIndexKey, daemonEndpointKey, readArtifactIndexKey, readArtifactStorageLimits, readDirectMaterialSnapshot, snapshotMaterialReader, snapshotProofMismatch,
   type ArtifactStoreResidueRecord,
 } from "@cotal-ai/workspace";
 import { attachmentKeyDigest, channelAttachmentsFilter, concreteChannel } from "./artifact-keys.js";
@@ -51,6 +51,7 @@ import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-
 import type { ServedEndpointContext } from "./served-endpoints.js";
 import { attachDirect, directDepsOf, directInstalled, directSweepFor, type DirectState } from "./artifact-direct-wire.js";
 import { holdersOf, readIndex, type BoundStore } from "./artifact-holders.js";
+import { StorageAdmission, usageRows, type Begun } from "./artifact-usage.js";
 import { checkOwnership, finishPending, pendingTakeover, restoreMarker, StoreChangeRefused, takeOver, type StoreChangeContext } from "./artifact-store-change.js";
 
 /** How often the lease holder sweeps. The lifetimes it enforces are hours and days long. */
@@ -153,8 +154,21 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
   const tails = new IndexTails();
   /** The direct path's endpoint-wide state: its charges outlive every serving generation. */
   const direct: DirectState = { charges: undefined, proofFailedFor: undefined, restored: false };
-  const verbs = new ArtifactVerbs({
+  const begun = (): Begun => {
+    const sums = new Map<string, number>();
+    verbs.staging.addTo(sums);
+    direct.charges?.addTo(sums);
+    return sums;
+  };
+  const admission = new StorageAdmission({
+    limits: () => readArtifactStorageLimits(ctx.store, ctx.space),
+    possess: () => installed?.sweepKv.possess,
+    begun,
+    log: ctx.log,
+  });
+  const verbs: ArtifactVerbs = new ArtifactVerbs({
     space: ctx.space,
+    admit: (caller, digest, size, begin) => admission.admit(caller, digest, size, begin),
     stores: () => installed,
     fenceCaller: (caller, command) => fenceCallerWith((p) => ctx.delivery.aclForAlias(p), caller, command),
     mayReadChannel: (caller, channel, command) => assertMayReadChannel(ctx.delivery, caller, channel, command),
@@ -238,8 +252,8 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     }
   };
 
-  /** delivery-admin `artifactHolders`: a fresh scan, on the installed set's sweeper when one serves,
-   *  otherwise on a connection opened for this request from the stored sweeper credential. */
+  const readServedIndex = <T extends object>(read: (kv: IndexSet) => Promise<T>) =>
+    indexAnswer(ctx, store, installed?.sweepKv, () => openStoreConn(ctx, "artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND), read);
   const list = listHandler(ctx, () => installed?.sweepKv.attach, async () => {
     const d = directDepsOf(installed, direct);
     if (d !== undefined) await ownedGeneration(d.index, "list");
@@ -249,7 +263,12 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     endpoint: ARTIFACTS_ENDPOINT,
     cluster: artifactsClusterArtifacts(),
     stage,
-    holders: () => holdersAnswer(ctx, store, installed?.sweepKv, () => openStoreConn(ctx, "artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND)),
+    holders: () => readServedIndex(async (kv) => holdersOf(await readIndex(kv), Date.now())),
+    usage: async (serves) => {
+      const serving = serves && installed !== undefined;
+      const answer = await readServedIndex(async (kv) => ({ owners: await usageRows(serving ? await admission.begun() : undefined, kv.possess) }));
+      return { owners: answer.owners, serving: serving ? answer.serving : null };
+    },
     serveExtras: () => proofFailedOf(store, installed?.objects, direct),
     defs: (scope) => artifactsCommandDefs(scope, verbs, list),
     nativeConnections: () => [
@@ -370,16 +389,17 @@ function openStore(store: ArtifactStore, space: string, data: NatsConnection, sw
   return objects;
 }
 
-/** delivery-admin `artifactHolders`: a fresh scan, on the installed set's sweeper when one serves,
- *  otherwise on a connection opened for this request from the stored sweeper credential. */
-async function holdersAnswer(ctx: ServedEndpointContext, store: ArtifactStore, installedKv: IndexSet | undefined, openSweeper: () => Promise<StoreConn>): Promise<unknown> {
-  if (installedKv !== undefined) return { ...holdersOf(await readIndex(installedKv), Date.now()), serving: store.name };
+/** delivery-admin `artifactHolders` and `artifactUsage`: `read` over a fresh scan, on the installed set's
+ *  sweeper when one serves, otherwise on a connection opened for this request from the stored sweeper
+ *  credential. `serving` names the store that serves, if one does. */
+async function indexAnswer<T extends object>(ctx: ServedEndpointContext, store: ArtifactStore, installedKv: IndexSet | undefined, openSweeper: () => Promise<StoreConn>, read: (kv: IndexSet) => Promise<T>): Promise<T & { serving: string | null }> {
+  if (installedKv !== undefined) return { ...await read(installedKv), serving: store.name };
   const conn = await openSweeper();
   try {
-    // The answer counts rows of every store, so the store named here changes nothing. Without a key no row
+    // Both answers count rows of every store, so the store named here changes nothing. Without a key no row
     // was ever tagged, and a key of this request's own says the same of every value. Nothing is written.
     const seal = new IndexSeal(ctx.space, await readArtifactIndexKey(ctx.store, ctx.space) ?? randomBytes(32), store.name);
-    return { ...holdersOf(await readIndex(await openIndex(conn.nc, ctx.space, seal, new IndexTails())), Date.now()), serving: null };
+    return { ...await read(await openIndex(conn.nc, ctx.space, seal, new IndexTails())), serving: null };
   }
   finally { await drainAndClose(conn.nc).catch(() => {}); }
 }

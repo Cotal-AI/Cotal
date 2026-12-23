@@ -173,8 +173,17 @@ function buildWindows() {
 function fetchNodeSdk(work) {
   const pin = JSON.parse(readFileSync(join(root, "..", "workspace", "native", "node-sdk.json"), "utf8"));
   const fetchChecked = (path, expected, output) => {
-    const result = spawnSync("curl.exe", ["--fail", "--silent", "--show-error", "--location", "--max-time", "120", "--output", output, `https://nodejs.org/dist/v${pin.version}/${path}`], { encoding: "utf8" });
-    if (result.status !== 0 || result.error) fail([`@cotal-ai/seat: Node SDK download failed for ${path}: status ${result.status}, signal ${result.signal}, stderr ${JSON.stringify(result.stderr?.trim() ?? "")}${result.error ? `, error ${result.error.message}` : ""}`]);
+    const args = ["--fail", "--silent", "--show-error", "--location", "--connect-timeout", "10", "--max-time", "60", "--output", output, `https://nodejs.org/dist/v${pin.version}/${path}`];
+    // Only curl's exits for no answer are tried again: 6 (name not resolved), 7 (no connection) and 28 (timed out).
+    // A server's answer (22 with --fail) and a checksum mismatch fail at once.
+    let result, attempts = 0;
+    for (;;) {
+      result = spawnSync("curl.exe", args, { encoding: "utf8" });
+      attempts++;
+      if (result.error || ![6, 7, 28].includes(result.status) || attempts === 3) break;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000);
+    }
+    if (result.status !== 0 || result.error) fail([`@cotal-ai/seat: Node SDK download failed for ${path}: status ${result.status}, signal ${result.signal}, stderr ${JSON.stringify(result.stderr?.trim() ?? "")}${result.error ? `, error ${result.error.message}` : ""}, after ${attempts} attempt${attempts === 1 ? "" : "s"}`]);
     const digest = createHash("sha256").update(readFileSync(output)).digest("hex");
     if (digest !== expected) fail([`@cotal-ai/seat: Node SDK checksum mismatch for ${path}: ${digest}, expected ${expected}`]);
   };

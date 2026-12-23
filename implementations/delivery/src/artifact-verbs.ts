@@ -35,7 +35,7 @@ import { concreteChannel } from "./artifact-keys.js";
 import type { ChatEntryForConfirm } from "./artifact-chat-read.js";
 import { stagedBlocks, StagingLedger } from "./artifact-staging.js";
 import type { ServeScope } from "./endpoint-bind.js";
-import { directFetchChunk, directPutBegin, directPutCommit, DIRECT, ownedGeneration, type DirectDeps } from "./artifact-direct.js";
+import { directFetchChunk, directPutBegin, directPutChecks, directPutCommit, DIRECT, ownedGeneration, type DirectDeps } from "./artifact-direct.js";
 import type { DirectRecord } from "./artifact-direct-objects.js";
 
 type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precondition" | "not-found" | "resource-exhausted";
@@ -91,6 +91,9 @@ export interface VerbDeps {
   mayReadChannel: (caller: EpCaller, channel: string, command: string) => Promise<void>;
   readChatEntry: (seq: number) => Promise<ChatEntryForConfirm | undefined>;
   locks: DigestLocks;
+  /** Admits an upload under the space's storage limits, and runs its begin, which charges the upload before
+   *  it first waits. Absent: no limit. */
+  admit?: <T>(caller: Caller, digest: string, size: number, begin: () => Promise<T>) => Promise<T>;
   /** The direct path's handles when the installed store takes bytes directly (SPEC 13.23 rev 3). */
   direct?: () => DirectDeps | undefined;
   now?: () => number;
@@ -152,20 +155,25 @@ export class ArtifactVerbs {
     const args = sctx.request.args as unknown as ArtifactsPutBeginInput;
     if (args.size > ARTIFACT_MAX_BYTES) throw notExecuted("resource-exhausted", `put-begin: ${args.size} bytes is over the ${ARTIFACT_MAX_BYTES}-byte artifact limit; nothing was staged`);
     if (args.size === 0) throw notExecuted("bad-request", "put-begin: an artifact holds at least one byte; nothing was staged");
-    const over = this.staging.refusal(caller, args.size);
-    if (over !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${over}`);
     const { objects } = this.stores("put-begin");
     const tooSmall = objects.admits(args.size);
     if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${tooSmall}; nothing was staged`);
     const direct = this.deps.direct?.();
-    if (direct !== undefined) {
-      const fence = writeFence(scope);
-      return directPutBegin(direct, caller, args, fence.guard, fence.reply, sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined);
-    }
-    scope.fence.check(scope.generation, "staging the upload");
-    const uploadId = randomBytes(16).toString("hex");
-    this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest, blockBytes: objects.blockBytes });
-    return { uploadId };
+    if (direct !== undefined) directPutChecks(args, sctx.replyFits !== undefined);
+    const begin = async (): Promise<ArtifactsPutBeginOutput> => {
+      if (direct !== undefined) {
+        const fence = writeFence(scope);
+        return directPutBegin(direct, caller, args, fence.guard, fence.reply, (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING));
+      }
+      // The staging bound is checked and charged in one step.
+      const over = this.staging.refusal(caller, args.size);
+      if (over !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${over}`);
+      scope.fence.check(scope.generation, "staging the upload");
+      const uploadId = randomBytes(16).toString("hex");
+      this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest, blockBytes: objects.blockBytes });
+      return { uploadId };
+    };
+    return this.deps.admit === undefined ? begin() : this.deps.admit(caller, args.digest, args.size, begin);
   };
 
   putChunk = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsPutChunkOutput> => {

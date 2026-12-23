@@ -75,7 +75,8 @@ fn legacy(phase: &str, reason: Option<&str>) -> (String, String) {
 /// updater cannot run under, so `setup_view` must give a view.
 fn setup(format: Option<&str>, absent: &str, present: &[&str], state_dir: bool) -> UpdateView {
     let files = ["/run/systemd/system", "/usr/bin/systemctl", "/usr/libexec/polkitd", "/usr/bin/apt-get", "/usr/bin/dnf"];
-    setup_view(format, |p| (files.contains(&p) || present.contains(&p)) && p != absent, state_dir).expect("a view the updater cannot run under")
+    setup_view(format, |p| (files.contains(&p) || present.contains(&p)) && p != absent, state_dir, || None)
+        .expect("a view the updater cannot run under")
 }
 
 fn accepted(phase: &str, reason: Option<&str>) -> Value { json!({ "phase": phase, "reason": reason }) }
@@ -123,6 +124,8 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
         cases.push((format!("snapshot, unsupported {word}"), accepted("unsupported", Some(word)), false, setup(format, absent, present, true)));
     }
     cases.push(("snapshot, state folder missing".into(), accepted("setup-incomplete", None), false, setup(Some("deb"), "", &[], false)));
+    let dnf4 = setup_view(Some("rpm"), |path| path != "/run/ostree-booted", true, || Some(69)).unwrap();
+    cases.push(("snapshot, RPM updater does not support DNF4".into(), accepted("unsupported", Some("no-dnf")), false, dnf4));
     cases.push(("snapshot, state folder missing and no systemd".into(), accepted("unsupported", Some("no-systemd")), false,
         setup(Some("deb"), "/run/systemd/system", &[], false)));
     cases.push(("control: unreadable result".into(), accepted("failed", Some("unreadable-result")), true, read(&[("receipt.json".into(), "{".into())])));

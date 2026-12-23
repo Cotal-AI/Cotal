@@ -769,6 +769,10 @@ an earlier CLI that opened identities without approval refuses the unknown flag 
 anything. A saved request that was never issued needs the person's decision even when an earlier
 version saved it.
 
+If the space gives a JSON HTTP 400 answer to the initial send of a new request, provision removes
+the record and answers `"refused":"refused"` with what the request asked for. The same answer to a
+request that was already sent before leaves it saved.
+
 If the account service rejects the request with HTTP 401, the original request stays saved. For
 the exact reasons `not signed in`, `machine-forgotten`, and `computer-removed`, the error gives a
 fixed explanation and a sign-in command. It never repeats text from the response body, regardless

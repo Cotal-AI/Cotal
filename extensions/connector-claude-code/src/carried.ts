@@ -34,8 +34,19 @@ function transcripts(env: NodeJS.ProcessEnv): string[] {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw e;
   }
-  return dirs.flatMap((dir) =>
-    readdirSync(dir, { withFileTypes: true }).filter((f) => f.isFile() && f.name.endsWith(".jsonl")).map((f) => join(dir, f.name)));
+  return dirs.flatMap((dir) => unlessDenied([], () =>
+    readdirSync(dir, { withFileTypes: true }).filter((f) => f.isFile() && f.name.endsWith(".jsonl")).map((f) => join(dir, f.name))));
+}
+
+/** `read`, or `denied` for a folder or file this account may not read, as one that another account's Claude left. */
+function unlessDenied<T>(denied: T, read: () => T): T {
+  try {
+    return read();
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM") return denied;
+    throw e;
+  }
 }
 
 /** The session's name: the last title the operator gave it with `/rename`. Every line is parsed,
@@ -70,7 +81,7 @@ export const claudeResumeTranscript: ResumeTranscriptLocator = {
         throw new Error(`session ${id} has a title of ${title.length} characters; a carried session's title is at most ${MAX_TITLE}`);
       return { path: held[0], ...(title ? { title } : {}) };
     }
-    const named = all.filter((p) => titleOf(p) === id);
+    const named = all.filter((p) => unlessDenied(undefined, () => titleOf(p)) === id);
     if (named.length === 0) return undefined;
     const rows = named.map((p) => {
       const sid = p.slice(p.lastIndexOf("/") + 1, -".jsonl".length);
