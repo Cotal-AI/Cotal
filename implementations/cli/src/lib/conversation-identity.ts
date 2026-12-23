@@ -123,6 +123,7 @@ export function checkConversationMaterial(
   } else {
     const decision = checkConversationApprovalDecision(body.approval);
     if (approval?.id !== undefined && decision.id !== approval.id) throw new Error("conversation identity names another approval than the one requested");
+    if (decision.approved.v === 2 && selection?.v !== 2) throw new Error("conversation identity was approved in selection version 2, which this request did not ask for");
     if (canonicalJson(object(body.grant)) !== canonicalJson(conversationGrant(principal, decision.approved)))
       throw new Error("conversation identity grant is not the exact grant the person approved");
   }

@@ -6,21 +6,24 @@
  * A selection only ever narrows: the issuer admits an item when the requester's own parent grant
  * already holds it, refuses the whole request otherwise, and never falls back to the baseline.
  */
+import { ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY } from "./endpoint-grants.js";
 import { eventChannel } from "./event-channel.js";
 import { assertValidChannel, assertValidRole } from "./subjects.js";
 
 export type ConversationChannelAccess = "read" | "read-post";
 
 export interface ConversationSelection {
-  v: 1;
+  /** 2 adds the capability `artifacts-read` and nothing else. A client sends it, and an authority answers with
+   *  it, only where both have said that they take it; a version 1 selection is never read as version 2. */
+  v: 1 | 2;
   /** Ascending by channel, unique, at most {@link SELECTION_MAX_ITEMS}. A channel may be a pattern (`team.*`,
    *  `team.>`), which grants every channel it matches, including ones created later. */
   channels: { channel: string; access: ConversationChannelAccess }[];
   /** Non-null exactly when `role:<role>` is in {@link capabilities}. */
   role: string | null;
-  /** Ascending and unique: `run`, `spawn` or `role:<role>`. */
+  /** Ascending and unique: `artifacts`, `run`, `spawn` or `role:<role>`, and in version 2 `artifacts-read`. */
   capabilities: string[];
-  /** Always empty in v1: no stock credential carries endpoint caller reach for a conversation. */
+  /** Always empty: no stock credential carries endpoint caller reach for a conversation. */
   endpoints: [];
 }
 
@@ -71,7 +74,8 @@ function list(value: unknown, what: string, max = Infinity): unknown[] {
  *  sent. Order is checked, not repaired: {@link conversationSelection} builds canonical input. */
 export function checkConversationSelection(value: unknown): ConversationSelection {
   const s = record(value, ["v", "channels", "role", "capabilities", "endpoints"], "selection");
-  if (s.v !== 1) fail("v must be 1");
+  if (s.v !== 1 && s.v !== 2) fail("v must be 1 or 2");
+  const v = s.v;
   const channels = list(s.channels, "channels", SELECTION_MAX_ITEMS).map((raw) => {
     const c = record(raw, ["channel", "access"], "a channel entry");
     if (typeof c.channel !== "string") fail("a channel must be a string");
@@ -82,8 +86,9 @@ export function checkConversationSelection(value: unknown): ConversationSelectio
   if (s.role !== null && typeof s.role !== "string") fail("role must be a role token or null");
   const role = s.role === null ? null : assertValidRole(s.role as string);
   const capabilities = list(s.capabilities, "capabilities").map((item) => {
-    if (item !== "run" && item !== "spawn" && item !== "artifacts" && !(typeof item === "string" && item.startsWith("role:")))
-      fail(`capability ${JSON.stringify(item)} is not run, spawn, artifacts or role:<role>`);
+    if (item !== "run" && item !== "spawn" && item !== "artifacts" && !(v === 2 && item === ARTIFACTS_READ_CAPABILITY) &&
+      !(typeof item === "string" && item.startsWith("role:")))
+      fail(`capability ${JSON.stringify(item)} is not run, spawn, artifacts${v === 2 ? ", artifacts-read" : ""} or role:<role>`);
     const capability = item as string;
     if (capability.startsWith("role:")) assertValidRole(capability.slice(5));
     return capability;
@@ -92,7 +97,7 @@ export function checkConversationSelection(value: unknown): ConversationSelectio
   if (role === null ? roles.length !== 0 : roles.length !== 1 || roles[0] !== `role:${role}`)
     fail("role must be set exactly when its role:<role> capability is selected, and no other role:<r> is allowed");
   if (list(s.endpoints, "endpoints").length)
-    fail("endpoint selection is not available in selection v1, so endpoints must be empty");
+    fail(`endpoint selection is not available in selection v${v}, so endpoints must be empty`);
   const ascending = (keys: string[], what: string) => {
     for (let i = 1; i < keys.length; i++)
       if (order(keys[i - 1]!, keys[i]!) >= 0) fail(`${what} must be unique and in ascending order`);
@@ -101,7 +106,14 @@ export function checkConversationSelection(value: unknown): ConversationSelectio
   ascending(capabilities, "capabilities");
   if (!channels.length && !capabilities.length)
     fail("it selects nothing; leave it out to connect with only your own event channel");
-  return { v: 1, channels, role, capabilities, endpoints: [] };
+  return { v, channels, role, capabilities, endpoints: [] };
+}
+
+/** `selection` as version 2, asking to open files too: what a client sends an authority that takes version 2. It
+ *  asks only beside a channel to read, never beside `artifacts`, which covers it. */
+export function withArtifactsRead(selection: ConversationSelection): ConversationSelection {
+  const asks = selection.channels.length > 0 && !selection.capabilities.some((c) => c === ARTIFACTS_CAPABILITY || c === ARTIFACTS_READ_CAPABILITY);
+  return checkConversationSelection({ ...selection, v: 2, capabilities: asks ? [...selection.capabilities, ARTIFACTS_READ_CAPABILITY].sort(order) : selection.capabilities });
 }
 
 /** Build a canonical selection from a caller's unordered choices: a role adds its own `role:<r>`

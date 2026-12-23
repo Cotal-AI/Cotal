@@ -76,11 +76,12 @@ export function checkConversationProposal(value: unknown): ConversationProposal 
   return value === null ? null : checkConversationSelection(value);
 }
 
-/** A well-formed selection v1, or exactly the {@link EMPTY_CONVERSATION_SELECTION}. Never null. */
+/** A well-formed selection, or exactly the {@link EMPTY_CONVERSATION_SELECTION} in version 1 or 2: an approval
+ *  narrowed to nothing keeps the version it was asked in. Never null. */
 export function checkConversationApprovedSelection(value: unknown): ConversationSelection {
-  if (value !== null && typeof value === "object" && !Array.isArray(value) &&
-      canonicalJson(value) === canonicalJson(EMPTY_CONVERSATION_SELECTION))
-    return { v: 1, channels: [], role: null, capabilities: [], endpoints: [] };
+  if (value !== null && typeof value === "object" && !Array.isArray(value))
+    for (const v of [1, 2] as const)
+      if (canonicalJson(value) === canonicalJson({ ...EMPTY_CONVERSATION_SELECTION, v })) return { v, channels: [], role: null, capabilities: [], endpoints: [] };
   return checkConversationSelection(value);
 }
 
