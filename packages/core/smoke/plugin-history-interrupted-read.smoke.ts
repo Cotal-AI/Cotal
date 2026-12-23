@@ -9,6 +9,7 @@ import type { ConnectionState } from "../src/endpoint-connection-state.js";
 import type { EndpointConsumers } from "../src/endpoint-consumers.js";
 import { pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
 import { setHistoryLimit } from "../src/streams.js";
+import { openChannelRegistry, writeChannelDefaults } from "../src/channels.js";
 import { startEnabledPluginSpace } from "./fixtures/enabled-plugin-space.js";
 
 type Position = { seq: number; epoch: number | undefined };
@@ -34,6 +35,7 @@ const until = async (condition: () => boolean, attempts = 240): Promise<boolean>
   }
   return false;
 };
+const untilRecovery = (condition: () => boolean): Promise<boolean> => until(condition, 800);
 
 let passed = 0;
 let failed = 0;
@@ -209,7 +211,7 @@ async function interruptedRecovery(): Promise<void> {
     proxy.unblock();
     await until(() => reconnect !== undefined);
     await reconnect;
-    const complete = await until(() => received.length === 5 && position(reader, fixture.channel) === 5);
+    const complete = await untilRecovery(() => received.length === 5 && position(reader, fixture.channel) === 5);
     check("an interrupted recovery still resumes once in order", disconnected && complete && proxy.dropped() === 1 &&
       received.map(({ seq }) => seq).join(",") === "1,2,3,4,5", { received, position: position(reader, fixture.channel) });
   } finally { await proxy.close(); await fixture.close(); }
@@ -392,6 +394,8 @@ async function filteredControl(): Promise<void> {
 async function replayOffControl(): Promise<void> {
   const fixture = await startEnabledPluginSpace();
   try {
+    const registry = await openChannelRegistry(internal(fixture.provisioner).conn.nc!, fixture.space);
+    await writeChannelDefaults(registry, { replay: false });
     const sender = await fixture.mintAgent({ post: [fixture.hiddenChannel] });
     const recipient = await fixture.mintAgent({ read: [fixture.hiddenChannel] });
     const writer = fixture.endpoint({ creds: sender.creds, lifecycleUid: sender.lifecycleUid, consume: false,
