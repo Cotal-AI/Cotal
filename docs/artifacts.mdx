@@ -139,8 +139,8 @@ stream. The daemon uses no row without a valid tag: a row written by anything el
 key or published again gives no access.
 
 What a value the daemon does not use held is not known. While one stands in an attachment's or a
-reservation's place, the sweep does not start removing the bytes it may have named. A later put or
-attachment in the same place replaces it.
+reservation's place, the sweep does not start removing the last copy of the file it may have named. A
+later put or attachment in the same place replaces the value.
 [`cotal artifacts store`](cli-services.mdx#artifacts-store) counts only the daemon's own rows as live,
 so a count of 0 does not show that no older file is stored. If something overwrites or deletes an
 attachment's row, that file becomes unavailable in that channel until its sender attaches it again. On
@@ -174,9 +174,9 @@ the daemon after that: a row it writes before it notices can be one that does no
 
 Nobody can approve the old values, because nothing shows who wrote them. The sender puts the same file
 again and confirms the message it was sent in, or sends it in a new message. While the old values are in
-the index, no sweep starts to remove the stored bytes they may name. On the default store, `cotal clean store` with the mesh stopped removes
-them with the rest of the space's broker data; on a direct store, the store's own tool removes a
-generation.
+the index, no sweep starts to remove the last copy of a file they may name. On the default store,
+`cotal clean store` with the mesh stopped removes them with the rest of the space's broker data; on a
+direct store, the store's own tool removes a generation.
 
 ## Where the bytes are stored
 
@@ -261,8 +261,9 @@ at its start, for a binding that changed while something was live. This keeps ev
 channel still references reachable, and keeps each store's sweep from running over the other store's
 rows. The daemon's refusal says what puts the binding back, and the rest of the daemon keeps serving.
 
-Only a daemon serving `artifacts` can say what the index holds. Stop serving a direct store only after
-it is unbound, or serve it again to ask; a question nobody answers is never taken as an empty index.
+Only a delivery daemon that is set to serve `artifacts` can say what the index holds. Stop serving a
+direct store only after it is unbound, or serve it again to ask; a question nobody answers is never
+taken as an empty index.
 
 When the new binding takes effect with nothing live, the daemon removes the old store's rows from the
 artifact index before it serves the new store. It records what it removed first, so a restart in the
