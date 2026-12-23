@@ -776,9 +776,13 @@ function cellB17(ck: Ck): void {
   const lost = resultEffect(effect(f, owner, t, "read", channelId("work.new")));
   ck.eq("a lost read decision that no row carried is its own kind of change and read-narrowed", changes(lost), [[t, "read-lost", true]]);
   ck.eq("and its read rows are the ones before the cut", lost.principals.map(({ lists: { read } }) => [read.exact, read.literals, read.patterns]), [[exact, literals, patterns]]);
-  ck.eq("control: a read cut that takes a row is narrowed", changes(resultEffect(effect(f, owner, t, "read", channelPattern("work.pay.ok.>")))), [[t, "narrowed", true]]);
-  ck.eq("control: a lost tags decision on the same name is decision-only", changes(resultEffect(effect(f, owner, t, "tags", channelId("work.new")))), [[t, "decision-only", false]]);
+  ck.eq("control: a read cut inside the row T holds is narrowed", changes(resultEffect(effect(f, owner, t, "read", channelId("work.pay.ok.one")))), [[t, "narrowed", true]]);
+  ck.eq("control: a lost tags decision alone is decision-only", changes(resultEffect(effect(f, owner, t, "tags", channelPattern("work.new.>")))), [[t, "decision-only", false]]);
   ck.eq("control: a read cut on a name T could not read changes nobody", changes(resultEffect(effect(f, owner, t, "read", channelId("play.new")))), []);
+  // A row that first appears after the cut is refused, also when it carries only what T could read before.
+  const refusedAt = (result: CutEffectResult): string => `${verdict(result)}, ${result.kind === "refused" ? result.finding.item : "no item"}`;
+  ck.eq("a cut on the whole inner pattern makes the wide row fit and is refused", refusedAt(effect(f, owner, t, "read", channelPattern("work.pay.ok.>"))), "internal, narrowing, read, work.>");
+  ck.eq("a tags cut that records a name with no row gives it a read row and is refused", refusedAt(effect(f, owner, t, "tags", channelId("work.new"))), "internal, narrowing, read, work.new");
 }
 
 export async function cutEffectCells(cell: Cell): Promise<void> {
