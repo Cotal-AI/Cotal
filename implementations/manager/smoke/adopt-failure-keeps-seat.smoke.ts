@@ -132,11 +132,12 @@ try {
     writeReleasedSeatReference(wsRoot1, "demo", "liveSeat", { version: "cotal-released-seat/v1", lifecycleUid: UID_LIVE, kind: "pty", id: ref.id });
 
     const agents = new Map<string, ManagedAgent>();
+    let adoptCalls = 0;
     let reapCalls = 0;
     let watchCalls = 0;
     const runtime = {
       kind: "pty" as const,
-      adopt: () => { throw new Error("custodian claim refused transiently"); },
+      adopt: () => { adoptCalls++; throw new Error("custodian claim refused transiently"); },
       reap: (target: RuntimeReference) => {
         reapCalls++;
         return rt.reap(target);
@@ -162,6 +163,7 @@ try {
     const refKept = readReleasedSeatReference(wsRoot1, "demo", "liveSeat") !== undefined;
     const ok =
       healthyBefore &&
+      adoptCalls === 1 &&
       reapCalls === 0 &&
       custodianLive &&
       childLive &&
@@ -172,6 +174,7 @@ try {
       watchCalls === 0;
     grade(LINES[0], ok, {
       healthyBefore,
+      adoptCalls,
       reapCalls,
       custodianLive,
       childLive,

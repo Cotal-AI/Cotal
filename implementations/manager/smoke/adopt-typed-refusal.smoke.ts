@@ -76,7 +76,7 @@ function refusalOf(name: string, lifecycleUid: string, reason: (typeof REMOTE_RE
 }
 
 /** One Manager start over one released seat, whose authority read fails with `failure`. */
-async function start(name: string, lifecycleUid: string, failure: Error): Promise<{ seat: Seat; deprovisions: number; adopted: boolean }> {
+async function start(name: string, lifecycleUid: string, failure: Error): Promise<{ seat: Seat; deprovisions: number; adopted: boolean; authorityChecks: number }> {
   const id = `${"c".repeat(31)}${lifecycleUid.slice(-1)}`;
   seed(name, lifecycleUid, id);
   const seat: Seat = { claims: 0, stops: 0, running: true };
@@ -92,12 +92,13 @@ async function start(name: string, lifecycleUid: string, failure: Error): Promis
   });
   const agents = new Map<string, ManagedAgent>();
   let deprovisions = 0;
+  let authorityChecks = 0;
   const runtime = { kind: "pty" as const, adopt: () => { seat.claims++; return handle(); }, reap: async () => ({ outcome: "reaped", detail: "fake" }) };
   const deps = {
     agents: () => agents,
     runtimeFor: () => runtime,
     fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
-    validateRetainedAuthority: async () => { throw failure; },
+    validateRetainedAuthority: async () => { authorityChecks++; throw failure; },
     watchExit: () => {},
     recordContinuityAtStop: () => {},
     stopHandle: (a: ManagedAgent) => { a.handle.stop({ graceful: true }); return undefined; },
@@ -116,7 +117,7 @@ async function start(name: string, lifecycleUid: string, failure: Error): Promis
   console.error = () => {};
   try { await preservation.adoptReleasedSeats(); }
   finally { console.error = quiet; }
-  return { seat, deprovisions, adopted: agents.has(name) };
+  return { seat, deprovisions, adopted: agents.has(name), authorityChecks };
 }
 
 const onDisk = (name: string) => ({ record: readSeatRecord(root, space, name) !== undefined, reference: readReleasedSeatReference(root, space, name) !== undefined });
@@ -160,10 +161,10 @@ try {
   for (const [line, failure] of guards) {
     lines.push(line);
     const name = `untyped_${i}`, uid = uidOf(i++);
-    const { seat, deprovisions, adopted } = await start(name, uid, failure);
+    const { seat, deprovisions, adopted, authorityChecks } = await start(name, uid, failure);
     const disk = onDisk(name);
-    grade(line, seat.claims === 0 && seat.stops === 0 && seat.running && deprovisions === 0 && disk.record && disk.reference && !adopted,
-      { claims: seat.claims, stops: seat.stops, deprovisions, ...disk, adopted });
+    grade(line, authorityChecks === 1 && seat.claims === 0 && seat.stops === 0 && seat.running && deprovisions === 0 && disk.record && disk.reference && !adopted,
+      { authorityChecks, claims: seat.claims, stops: seat.stops, deprovisions, ...disk, adopted });
   }
 } catch (error) {
   fatal = true;

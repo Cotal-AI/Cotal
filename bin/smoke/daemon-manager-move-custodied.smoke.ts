@@ -263,8 +263,8 @@ async function olderWriterIntegrityPair(mutation: "missing" | "changed") {
         resumeEntryOf: (agent: ManagedAgent) => entryBuilder.resumeEntryOf(agent),
       } as unknown as PreservationDeps, state, { seatStop: {} as never });
       entryBuilder = new PreservedResume(config, { forkProvenance: () => undefined } as never, { preservation: writer } as never, state);
-      const entry = entryBuilder.resumeEntryOf(sourceAgent);
       const released = await writer.releaseCustodiedSeats();
+      const entry = readSeatRecord(root, "demo", name)!.agent;
       if (mutate) {
         if (mutation === "missing") rmSync(entry.launch.source.configPath);
         else writeFileSync(entry.launch.source.configPath, "changed", { mode: 0o600 });

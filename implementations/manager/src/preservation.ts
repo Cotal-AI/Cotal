@@ -821,62 +821,6 @@ export class Preservation {
     this.adoptionRetryTimer.unref?.();
   }
 
-  private async adoptReleasedHandle(
-    name: string,
-    reference: RuntimeReference,
-    quiet: boolean,
-    integrityError?: string,
-  ): Promise<AgentHandle | "retry"> {
-    const runtime = this.runtimeFor(reference.kind);
-    if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return "retry";
-    if (integrityError) {
-      if (!custodianProvedGoneOrExited(reference)) {
-        if (!quiet) console.error(`! ${name}: the released seat's record was not adopted: ${integrityError}`);
-        return "retry";
-      }
-      try {
-        await requireRuntimeReap(runtime, reference);
-      } catch {
-        return "retry";
-      }
-      console.error(`! ${name}: the released seat is gone; retiring its lifecycle`);
-      return this.exitedReleasedHandle(name, runtime.kind, reference.id);
-    }
-    return this.claimReleasedHandle(name, reference, quiet);
-  }
-
-  private async claimReleasedHandle(
-    name: string,
-    reference: RuntimeReference,
-    quiet: boolean,
-  ): Promise<AgentHandle | "retry"> {
-    const runtime = this.runtimeFor(reference.kind);
-    if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return "retry";
-    try {
-      return await runtime.adopt(reference);
-    } catch (e) {
-      if (!custodianProvedGoneOrExited(reference)) {
-        if (!quiet) console.error(`! ${name}: the released seat was not adopted (${rejectionText(e)}); leaving its record for a later start`);
-        return "retry";
-      }
-      try {
-        await requireRuntimeReap(runtime, reference);
-      } catch {
-        return "retry";
-      }
-      console.error(`! ${name}: the released seat is gone (${rejectionText(e)}); retiring its lifecycle`);
-    }
-    return this.exitedReleasedHandle(name, runtime.kind, reference.id);
-  }
-
-  private exitedReleasedHandle(name: string, kind: string, id: string): AgentHandle {
-    return {
-      name, kind, reference: { kind, id },
-      status: () => "exited", stop: () => {}, interrupt: () => {}, waitForExit: () => Promise.resolve(),
-      attach: () => { throw new Error(`released seat ${name} has exited`); },
-    };
-  }
-
   private async adoptReleasedSeat(name: string, matchingCustodyDirs?: readonly string[], quiet = false): Promise<"done" | "retry"> {
     const pointerRef = readReleasedSeatReference(this.config.workspaceRoot, this.config.space, name);
     if (!pointerRef) return "done";
@@ -905,6 +849,11 @@ export class Preservation {
     const reference: RuntimeReference = { kind: pointerRef.kind, id: pointerRef.id };
     if (record.version === "cotal-seat-record/v2")
       checkV2SeatRecordLaunch(seatPath, record, identity.lifecycleUid);
+    const integrityError = this.inventoryIntegrityError(record.agent);
+    if (integrityError) {
+      if (!quiet) console.error(`! ${name}: the released seat's record was not adopted: ${integrityError}`);
+      return "retry";
+    }
     // Only a closed typed refusal says the lifecycle can never come back; then the seat is claimed and
     // retired as a despawn retires it. Any other failure, a read error or timeout included, leaves it held.
     let refused: RetainedAgentRefusalError | undefined;
@@ -924,9 +873,32 @@ export class Preservation {
     if (held) return "done";
     const runtime = this.runtimeFor(reference.kind);
     if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return "done";
-    const integrityError = this.inventoryIntegrityError(record.agent);
-    const handle = await this.adoptReleasedHandle(name, reference, quiet, refused ? undefined : integrityError);
-    if (handle === "retry") return "retry";
+    let handle: AgentHandle;
+    try {
+      handle = await runtime.adopt(reference);
+    } catch (e) {
+      if (!custodianProvedGoneOrExited(reference)) {
+        if (!quiet) console.error(`! ${name}: the released seat was not adopted (${rejectionText(e)}); leaving its record for a later start`);
+        return "retry";
+      }
+      try {
+        await requireRuntimeReap(runtime, reference);
+      } catch {
+        // The runtime could not prove the seat gone. Leave the record for a later start.
+        return "retry";
+      }
+      console.error(`! ${name}: the released seat is gone (${rejectionText(e)}); retiring its lifecycle`);
+      handle = {
+        name,
+        kind: runtime.kind,
+        reference: { kind: runtime.kind, id: reference.id },
+        status: () => "exited",
+        stop: () => {},
+        interrupt: () => {},
+        waitForExit: () => Promise.resolve(),
+        attach: () => { throw new Error(`released seat ${name} has exited`); },
+      };
+    }
     const launch = record.agent.launch;
     // The proof only serves the live connector move, which a refused seat never gets.
     const adoptedControl = refused ? undefined : await adoptRetainedControlEndpoint({
@@ -937,33 +909,11 @@ export class Preservation {
       instanceId: this.managerInstanceId,
       expectedSessionId: launch.sessionId,
     });
-    const agent = this.adoptedAgent(record.agent, handle, adoptedControl?.control);
-    this.agents.set(name, agent);
-    if (refused) await this.teardownManagedAgents([agent]);
-    else {
-      this.watchExit(agent);
-      if (agent.control) {
-        void triggerLiveConnectorMove({
-          ep: this.ep,
-          agents: this.agents,
-          managerInstanceId: this.managerInstanceId,
-          expectedGeneration: this.config.expectedConnectorGeneration,
-          agent,
-        });
-      }
-    }
-    return "done";
-  }
-
-  private adoptedAgent(record: ManagerResumeAgent, handle: AgentHandle, control?: ManagedAgent["control"]): ManagedAgent {
-    const identity = record.identity;
-    if (identity.mode !== "user") throw new Error(`released seat ${record.name} has no retained user identity`);
-    const launch = record.launch;
-    const controlPath = agentLifecycleSecretFilePaths(this.config.workspaceRoot, this.config.space, record.name, identity.lifecycleUid).control;
-    return {
-      name: record.name,
-      ...(record.displayName !== undefined ? { displayName: record.displayName } : {}),
-      role: record.role,
+    const controlPath = agentLifecycleSecretFilePaths(this.config.workspaceRoot, this.config.space, name, identity.lifecycleUid).control;
+    const agent: ManagedAgent = {
+      name,
+      ...(record.agent.displayName !== undefined ? { displayName: record.agent.displayName } : {}),
+      role: record.agent.role,
       agent: launch.connector,
       id: principalKey(identity.owner, identity.actor).key,
       lifecycleUid: identity.lifecycleUid,
@@ -974,11 +924,11 @@ export class Preservation {
         control: controlPath,
         health: identity.health.path,
       },
-      spawner: record.spawner,
-      authorityParent: record.authorityParent,
-      startedAt: Date.parse(record.startedAt) || Date.now(),
+      spawner: record.agent.spawner,
+      authorityParent: record.agent.authorityParent,
+      startedAt: Date.parse(record.agent.startedAt) || Date.now(),
       handle,
-      ...(control ? { control } : {}),
+      ...(adoptedControl ? { control: adoptedControl.control } : {}),
       launch: {
         source: launch.source,
         runtime: launch.runtime,
@@ -1002,5 +952,20 @@ export class Preservation {
         unresolvedLaunchOptionKeys: launch.unresolvedLaunchOptionKeys,
       },
     };
+    this.agents.set(name, agent);
+    if (refused) await this.teardownManagedAgents([agent]);
+    else {
+      this.watchExit(agent);
+      if (agent.control) {
+        void triggerLiveConnectorMove({
+          ep: this.ep,
+          agents: this.agents,
+          managerInstanceId: this.managerInstanceId,
+          expectedGeneration: this.config.expectedConnectorGeneration,
+          agent,
+        });
+      }
+    }
+    return "done";
   }
 }
