@@ -22,6 +22,10 @@ import { DAEMON_OWNER_PROTOCOLS, type WorkerRequest } from "../daemon/worker-pro
 import { workerRequestMutates } from "../daemon/worker-protocol.js";
 import type { FileAccessTarget } from "../daemon/logout-entry-permissions.js";
 
+/** The built worker of an earlier version, for the cell that needs one. */
+const previousWorker = process.env.COTAL_PRE_REPAIR_WORKER;
+// Whatever runs this suite may be a managed agent: no child inherits its Cotal settings or credentials.
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 Object.assign(process.env, smokeTelemetryOff);
 const idp = "http://127.0.0.1:1/auth";
 const mode = (path: string) => lstatSync(path).mode & 0o7777;
@@ -365,8 +369,8 @@ await cell("repair is excluded during a sign-in", async (home, paths) => {
   }
 });
 
-if (process.env.COTAL_PRE_REPAIR_WORKER) await cell("previous worker refuses unknown repair without starting sign-in", async (home, paths) => {
-  const { createDaemonWorker } = await import(process.env.COTAL_PRE_REPAIR_WORKER!) as typeof import("../daemon/worker.js");
+if (previousWorker) await cell("previous worker refuses unknown repair without starting sign-in", async (home, paths) => {
+  const { createDaemonWorker } = await import(previousWorker) as typeof import("../daemon/worker.js");
   let dispatch!: (request: WorkerRequest) => Promise<import("../daemon/protocol.js").DaemonResponse>;
   const counters = { requestsRefused: 0, loginsStarted: 0 } as ServerCounters;
   const daemon = await serveDaemon({ paths, version: "0.221.0", sessionDir: home, log: () => {}, worker: async (opts, machineHome, services, notifyStatusWatchers) => {
