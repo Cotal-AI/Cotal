@@ -124,6 +124,13 @@ try {
     console.log(`  observed, not a bound: the call took ${hung.took}ms; it returned ${hung.sinceDrop}ms after the final read was dropped; record-read-requests=${hung.requests} rail-queries=${hung.queries}`);
     console.log(`  reported: ${hung.message}`);
 
+    console.log(`${caller}: control, the final record read is answered`);
+    const answered = await refusal(endpoint, run);
+    check(`${caller} control: an answered final read reports the lease it read and no unfinished diagnosis (no elapsed bound asserted)`,
+      /final lease diagnosis: lease\.0 is held by/.test(answered.message) && !answered.message.includes("did not finish")
+        && answered.dropped === 0 && answered.requests === answered.queries + 1 && answered.alone, answered);
+    console.log(`  observed, not a bound: the call took ${answered.took}ms; record-read-requests=${answered.requests} rail-queries=${answered.queries}`);
+
     console.log(`${caller}: the rail query's connection never completes`);
     relay.control.hold = "manager-holder-liveness";
     const unsent = await refusal(endpoint, run);
