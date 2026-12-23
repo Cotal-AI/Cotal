@@ -109,8 +109,8 @@ function run(scenario: Scenario) {
 }
 
 const done = "completed";
-const nativeDone = [["native-build (macos-15, app,dmg)", done, "success"], ["native-build (macos-15-intel, app,dmg)", done, "success"], ["native-build (windows-2022, nsis,msi)", done, "success"]];
-const macDone = [["mac-proofs (macos-15)", done, "success"], ["mac-proofs (macos-15-intel)", done, "success"], ["mac-stage (ARM64)", done, "success"], ["mac-stage (X64)", done, "success"]];
+const nativeDone = [["native-build (macos-26, app,dmg)", done, "success"], ["native-build (macos-15-intel, app,dmg)", done, "success"], ["native-build (windows-2022, nsis,msi)", done, "success"]];
+const macDone = [["mac-proofs (macos-26)", done, "success"], ["mac-proofs (macos-15-intel)", done, "success"], ["mac-stage (ARM64)", done, "success"], ["mac-stage (X64)", done, "success"]];
 const nativeRunning = [...nativeDone.slice(0, 2), ["native-build (windows-2022, nsis,msi)", "in_progress"]];
 const linuxDone = [["linux-package", done, "success"], ["linux-stage", done, "success"]];
 const ended: State = { jobs: [...nativeDone, ...macDone, ...linuxDone], artifacts: ARTIFACTS };

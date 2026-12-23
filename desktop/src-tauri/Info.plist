@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Keep the current look when the app is built with the macOS 26 SDK. macOS ignores this key from the macOS 27 SDK on. -->
+  <key>UIDesignRequiresCompatibility</key>
+  <true/>
+</dict>
+</plist>

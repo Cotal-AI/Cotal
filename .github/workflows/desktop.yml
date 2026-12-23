@@ -181,7 +181,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.codex_windows_preserve_files && '[{"os":"windows-2022","bundles":"nsis,msi"}]' || '[{"os":"macos-15","bundles":"app,dmg"},{"os":"macos-15-intel","bundles":"app,dmg"},{"os":"windows-2022","bundles":"nsis,msi"}]') }}
+        # The Apple silicon jobs use macos-26, because GitHub often has no macos-15 machine for them. The Intel jobs stay on
+        # macos-15-intel, so both systems keep a build and the proofs.
+        include: ${{ fromJSON(inputs.codex_windows_preserve_files && '[{"os":"windows-2022","bundles":"nsis,msi"}]' || '[{"os":"macos-26","bundles":"app,dmg"},{"os":"macos-15-intel","bundles":"app,dmg"},{"os":"windows-2022","bundles":"nsis,msi"}]') }}
     runs-on: ${{ matrix.os }}
     # A tag's macOS build waits for Apple's notary service inside the build step, which can take well over an hour.
     timeout-minutes: ${{ startsWith(matrix.os, 'macos') && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 180 || 60 }}
@@ -495,6 +497,8 @@ jobs:
           codesign -dv --verbose=2 "$app" 2>&1 | tee "$RUNNER_TEMP/codesign.txt"
           grep -q '^Sealed Resources version=' "$RUNNER_TEMP/codesign.txt"
           grep -q '^Info.plist entries=' "$RUNNER_TEMP/codesign.txt"
+          # Built with the macOS 26 SDK, the app would take Apple's new look unless it asks for the one it has.
+          [ "$(plutil -extract UIDesignRequiresCompatibility raw "$app/Contents/Info.plist")" = true ] || { echo 'the app does not ask for its current look'; exit 1; }
           # The same check on a copy carrying the download quarantine mark, as a browser leaves it.
           copy="$RUNNER_TEMP/quarantined/$(basename "$app")"
           mkdir -p "$RUNNER_TEMP/quarantined" && cp -R "$app" "$copy"
@@ -632,7 +636,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel]
+        os: [macos-26, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:

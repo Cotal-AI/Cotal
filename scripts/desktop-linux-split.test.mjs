@@ -14,7 +14,7 @@ const posix = process.platform !== 'win32';
 
 const PROOFS = ['linux-daemon', 'linux-systemd-installed', 'linux-systemd-hosted', 'linux-desktop-unit', 'linux-rpm-files', 'linux-rpm-command', 'linux-deb', 'linux-deb-service'];
 const LINUX = ['linux-package', ...PROOFS, 'linux-stage'];
-const MAC_PROOFS = ['mac-proofs (macos-15)', 'mac-proofs (macos-15-intel)'];
+const MAC_PROOFS = ['mac-proofs (macos-26)', 'mac-proofs (macos-15-intel)'];
 const MAC_STAGES = ['mac-stage (ARM64)', 'mac-stage (X64)'];
 const MAC = ['mac-proofs', 'mac-stage'];
 const attachStep = workflow.jobs.release.steps.find(step => step.name === "Attach each platform's installers as soon as they are staged");
@@ -71,8 +71,8 @@ function runLoop(scenario) {
 
 const done = 'completed';
 const macJobs = (overrides = {}, withStage = true) => [...MAC_PROOFS, ...(withStage ? MAC_STAGES : [])].map(name => overrides[name] ?? [name, done, 'success']);
-const nativeDone = [['native-build (macos-15, app,dmg)', done, 'success'], ['native-build (macos-15-intel, app,dmg)', done, 'success'], ['native-build (windows-2022, nsis,msi)', done, 'success'], ...macJobs()];
-const nativeRunning = [['native-build (macos-15, app,dmg)', done, 'success'], ['native-build (macos-15-intel, app,dmg)', done, 'success'], ['native-build (windows-2022, nsis,msi)', 'in_progress'], ...macJobs()];
+const nativeDone = [['native-build (macos-26, app,dmg)', done, 'success'], ['native-build (macos-15-intel, app,dmg)', done, 'success'], ['native-build (windows-2022, nsis,msi)', done, 'success'], ...macJobs()];
+const nativeRunning = [['native-build (macos-26, app,dmg)', done, 'success'], ['native-build (macos-15-intel, app,dmg)', done, 'success'], ['native-build (windows-2022, nsis,msi)', 'in_progress'], ...macJobs()];
 const linuxJobs = (overrides = {}, withStage = true) => LINUX.filter(name => withStage || name !== 'linux-stage')
   .map(name => overrides[name] ?? [name, done, 'success']);
 const others = ['desktop-release-Windows-X64', 'desktop-release-macOS-X64', 'desktop-release-macOS-ARM64'];
@@ -444,7 +444,8 @@ test('on a tag run none of the macOS jobs is skipped by its own condition', () =
 test('the macOS source proofs run in their own job on both Macs, and none is optional', () => {
   const job = workflow.jobs['mac-proofs'];
   assert.ok(job, 'job mac-proofs');
-  assert.deepEqual(job.strategy.matrix.os, ['macos-15', 'macos-15-intel']);
+  assert.deepEqual(job.strategy.matrix.os, ['macos-26', 'macos-15-intel']);
+  assert.match(workflow.jobs['native-build'].strategy.matrix.include, /"os":"macos-26","bundles":"app,dmg"\},\{"os":"macos-15-intel","bundles":"app,dmg"/, 'the package build uses the same two Macs');
   assert.equal(job['runs-on'], '${{ matrix.os }}');
   assert.equal(job.needs, undefined, 'the proofs start with the package build');
   // Each row: the command, and whether Windows keeps it in the native build.
