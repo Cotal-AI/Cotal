@@ -1215,12 +1215,83 @@ jobs:
           MODE: ${{ matrix.mode }}
         run: |
           set -euo pipefail
-          packages=("$(find desktop/src-tauri/target/release/bundle/deb -name '*.deb' -print -quit)")
+          packages=("$(find "$PWD/desktop/src-tauri/target/release/bundle/deb" -name '*.deb' -print -quit)")
           [ "$MODE" = first-install ] || packages+=("$RUNNER_TEMP/older.deb")
-          bash desktop/scripts/check-clean-computer-linux.sh "$MODE" "${packages[@]}"
+          bash desktop/scripts/check-clean-computer.sh "$MODE" "${packages[@]}"
       - name: What the service says when a step failed
         if: failure()
         run: journalctl --user --no-pager -n 200 -u 'cotal-daemon*'
+  # The same check on Windows and macOS. Each waits for the whole native build, because its three builds are one job here.
+  # Of all pull requests only the version pull request runs them, on the version it releases, to keep runners free.
+  clean-computer-windows:
+    needs: [native-build]
+    if: '!inputs.linux_package_update && !startsWith(github.ref, ''refs/tags/v'') && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again) && (github.event_name != ''pull_request'' || github.head_ref == ''changeset-release/main'')'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [first-install, older-version]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-validation-Windows-X64
+          path: desktop/src-tauri/target/release/bundle
+      - name: Install Cotal on a computer that has no Node and no npm
+        shell: pwsh
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setups = @(Get-ChildItem -LiteralPath desktop/src-tauri/target/release/bundle/nsis -Filter '*-setup.exe')
+          if ($setups.Count -ne 1) { throw "expected one setup program, found $($setups.Count)" }
+          $old = @{}
+          if ($env:MODE -eq 'older-version') {
+            # A version that needed npm.
+            $old.Old = Join-Path $env:RUNNER_TEMP 'older-setup.exe'
+            Invoke-WebRequest 'https://github.com/Cotal-AI/Cotal/releases/download/v0.184.1/Cotal_0.184.1_x64-setup.exe' -OutFile $old.Old
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $old.Old).Hash -ne '04c46c80f1c23ac36e37750805da7ce4a8c6b53f215525f985cc39d93471449f') { throw 'this is not the published 0.184.1' }
+          }
+          ./desktop/scripts/check-clean-computer-windows.ps1 -New $setups[0].FullName @old
+      - name: What the service says when a step failed
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-ScheduledTask -TaskName 'cotal-daemon-*' -ErrorAction SilentlyContinue | Select-Object TaskName, State | Format-Table
+          Get-ChildItem -Path "$env:USERPROFILE\.cotal" -Recurse -Filter daemon.log -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName; Get-Content -Tail 100 -LiteralPath $_.FullName }
+  clean-computer-macos:
+    needs: [native-build]
+    if: '!inputs.linux_package_update && !startsWith(github.ref, ''refs/tags/v'') && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again) && (github.event_name != ''pull_request'' || github.head_ref == ''changeset-release/main'')'
+    runs-on: macos-15
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [first-install, older-version]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-validation-macOS-ARM64
+          path: desktop/src-tauri/target/release/bundle
+      - name: Fetch a version that needed npm
+        if: matrix.mode == 'older-version'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/older.dmg" "https://github.com/Cotal-AI/Cotal/releases/download/v0.184.1/Cotal_0.184.1_aarch64.dmg"
+          printf '%s  %s\n' a261aa499be8ba26edf9dbe4e88f6ea05fb1fc9bf48f56935e5e0df296b2d999 "$RUNNER_TEMP/older.dmg" | shasum -a 256 -c
+      - name: Install Cotal on a computer that has no Node and no npm
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          packages=("$(find "$PWD/desktop/src-tauri/target/release/bundle/dmg" -name '*.dmg' -print -quit)")
+          [ "$MODE" = first-install ] || packages+=("$RUNNER_TEMP/older.dmg")
+          /bin/bash desktop/scripts/check-clean-computer.sh "$MODE" "${packages[@]}"
+      - name: What the service says when a step failed
+        if: failure()
+        run: tail -n 200 ~/.cotal/daemon/daemon.log || true
   linux-rpm-command:
     needs: [linux-package]
     if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
