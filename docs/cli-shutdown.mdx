@@ -459,6 +459,8 @@ stopped one that an earlier `up` left running.
 A refused connection or sign-in reports its own code, such as `DEPENDENCY_UNAVAILABLE` or
 `AUTH_REQUIRED`, exit 2. If it is refused after the manager stopped, the result is
 `OPERATION_PARTIAL`, exit 4, and the cut is kept. Run `cotal down --preserve-state` again to finish it.
+If the manager can't be reached to undo a refused cut, the refusal says so. Run the command again, and
+it continues that cut. A refusal while the command finishes an interrupted cut leaves that cut as it was.
 It also refuses `LIFECYCLE_BLOCKED`, exit 2, before it stops anything, while a saved service in the
 space still runs or cannot be verified, because the service depends on the broker it would stop.
 The refusal names each one and the `cotal service stop <name> --instance <id> --space <space> --yes`

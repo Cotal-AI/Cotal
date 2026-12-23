@@ -1,12 +1,12 @@
 /**
- * LIVE: `down --preserve-state` on a user-auth space whose sign-in exchange is refused during the cut (#12587).
+ * LIVE: `down --preserve-state` on a user-auth space whose connection or sign-in is refused during the cut (#12587).
  *
- * The cut reads the roster and the manager lease with the `deployer` view, and asks the auth service
- * for that view at each read. The first read comes before any effect. The second comes after the
- * manager is fenced and the delivery daemon is stopped, and the third after the manager is stopped.
- * Each refusal here is one exchange that the auth service does not answer, made by a preload in the
- * `down` child only (`fixtures/refuse-deployer-view.mjs`). Everything else is the real command
- * against a real `up --user-auth` stack and a real identity provider on loopback.
+ * The cut reads the roster and the manager lease with the `deployer` view: before any effect, after
+ * the manager is fenced and the delivery daemon is stopped, and after the manager is stopped. It
+ * signs in to the manager once, before any effect, and connects to it to prepare, to commit and to
+ * undo. Each refusal here is one of those steps, refused by a preload in the `down` child only
+ * (`fixtures/refuse-sign-in.mjs`). Everything else is the real command against a real
+ * `up --user-auth` stack and a real identity provider on loopback.
  *
  * Sandboxes COTAL_HOME and kills only its own children. Needs `nats-server` on PATH and a build.
  * Run: pnpm smoke:down-preserve-view-refused:live
@@ -17,7 +17,7 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import "@cotal-ai/auth";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { readMaintenanceJournal, readPreservationPrepareIntent, resolveControlTarget } from "@cotal-ai/workspace";
+import { maintenancePaths, readMaintenanceJournal, readPreservationPrepareIntent, resolveControlTarget } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { assertScratchHeld, makeScratch } from "../../../bin/smoke/_scratch.js";
 import { cliControl } from "../src/lib/control.js";
@@ -48,12 +48,16 @@ function cotal(args: string[], preload: string[] = [], extra: NodeJS.ProcessEnv 
   const run = spawnSync(process.execPath, [...preload, BIN, ...args], options);
   return { status: run.status, out: `${run.stdout ?? ""}${run.stderr ?? ""}` };
 }
-/** The cut, with the deployer view answered `views` times and refused after that. */
-function cut(views: number) {
-  const trace = join(scratch, `deployer-views-${views}.txt`);
-  const fixture = new URL("./fixtures/refuse-deployer-view.mjs", import.meta.url).href;
-  const run = cotal(["down", "--preserve-state"], ["--import", fixture], { SMOKE_DEPLOYER_VIEWS: String(views), SMOKE_DEPLOYER_TRACE: trace });
-  return { ...run, exchanges: existsSync(trace) ? readFileSync(trace, "utf8").trim().split("\n").join() : "none" };
+/** The cut with one step refused, and the sign-ins and refused connections it made, in order. */
+let cuts = 0;
+function cut(refuse: { view?: string; dials?: string }) {
+  const trace = join(scratch, `cut-${++cuts}.txt`);
+  const fixture = new URL("./fixtures/refuse-sign-in.mjs", import.meta.url).href;
+  const run = cotal(["down", "--preserve-state"], ["--import", fixture], {
+    SMOKE_TRACE: trace, ...(refuse.view ? { SMOKE_REFUSE_VIEW: refuse.view } : {}), ...(refuse.dials ? { SMOKE_REFUSE_DIALS: refuse.dials } : {}),
+  });
+  const steps = existsSync(trace) ? readFileSync(trace, "utf8").trim().split("\n") : [];
+  return { ...run, steps, of: (step: string) => steps.filter((line) => line.startsWith(`${step}:`)).join() };
 }
 
 // The identity provider runs in its own process, so a blocking child of this one never waits on it.
@@ -92,28 +96,66 @@ try {
       return reply.ok ? "answering" : reply.code ?? "no code";
     } catch (error) { return (error as Error).message; }
   };
-  const state = async () => ({ manager: await manager(), delivery: deliveryUp(space, root) ? "running" : "stopped", prepareIntent: readPreservationPrepareIntent(root) === undefined ? "none" : "left", journal: readMaintenanceJournal(root)?.state ?? "none" });
+  const state = async () => {
+    await sleep(100); // A blocking child outlasts this process's idle connection to the auth service, whose close it reads only now.
+    return { manager: await manager(), delivery: deliveryUp(space, root) ? "running" : "stopped", prepareIntent: readPreservationPrepareIntent(root) === undefined ? "none" : "left", journal: readMaintenanceJournal(root)?.state ?? "none" };
+  };
   const whole = { manager: "answering", delivery: "running", prepareIntent: "none", journal: "none" };
   let before = await state();
   for (let i = 0; i < 60 && JSON.stringify(before) !== JSON.stringify(whole); i++) { await sleep(1_000); before = await state(); }
   check("control: the manager answers and delivery runs before the cut", JSON.stringify(before) === JSON.stringify(whole), before);
 
-  const refusal = (out: string, code: string) => new RegExp(`Code:\\s+${code}\\n`).test(out) && out.includes("did not answer the exchange");
-  const first = cut(0);
-  check("a view refused at the first read is a DEPENDENCY_UNAVAILABLE refusal, exit 2", first.status === 2 && first.exchanges === "refused" && refusal(first.out, "DEPENDENCY_UNAVAILABLE"), first);
-  const afterFirst = await state();
-  check("…and the stack runs on as before", JSON.stringify(afterFirst) === JSON.stringify(whole), afterFirst);
+  const settled = async (want: object) => {
+    let now = await state();
+    for (let i = 0; i < 20 && JSON.stringify(now) !== JSON.stringify(want); i++) { await sleep(1_000); now = await state(); }
+    return now;
+  };
+  const coded = (out: string, code: string) => new RegExp(`Code:\\s+${code}\\n`).test(out);
+  const refusal = (out: string, code: string) => coded(out, code) && out.includes("did not answer the exchange");
+  const records = maintenancePaths(root);
 
-  const second = cut(1);
-  check("a view refused after the fence is the same refusal, exit 2", second.status === 2 && second.exchanges === "ok,refused" && refusal(second.out, "DEPENDENCY_UNAVAILABLE"), second);
-  let afterSecond = await state();
-  for (let i = 0; i < 20 && JSON.stringify(afterSecond) !== JSON.stringify(whole); i++) { await sleep(1_000); afterSecond = await state(); }
-  check("…and the cut is undone: the manager answers, delivery runs and no prepare intent is left", JSON.stringify(afterSecond) === JSON.stringify(whole), afterSecond);
+  // Before any effect.
+  for (const [step, view, at] of [
+    ["the first roster read", "deployer:0", "deployer:refused"],
+    ["the manager sign-in", "manager-caller:0", "manager-caller:refused"],
+    ["the person's sign-in for the manager", "base:1", "base:ok,base:refused"],
+  ] as const) {
+    const run = cut({ view });
+    check(`${step} refused is a DEPENDENCY_UNAVAILABLE refusal, exit 2`, run.status === 2 && run.of(view.split(":")[0]!) === at && refusal(run.out, "DEPENDENCY_UNAVAILABLE"), run);
+    const after = await state();
+    check(`…and the stack runs on as before: ${step}`, JSON.stringify(after) === JSON.stringify(whole), after);
+  }
 
-  const third = cut(2);
-  check("a view refused after the manager stopped is a partial outcome, exit 4, that names the next step",
-    third.status === 4 && third.exchanges === "ok,ok,refused" && refusal(third.out, "OPERATION_PARTIAL") && third.out.includes("run `cotal down --preserve-state` again"), third);
-  check("…and the cut is kept as committed", readMaintenanceJournal(root)?.state === "cut-committed", readMaintenanceJournal(root)?.state);
+  // After the delivery daemon is stopped, and the manager is fenced or about to be.
+  const refusedDials = Array(4).fill("dial:refused").join();
+  for (const [step, refuse, code] of [
+    ["the roster read after the fence", { view: "deployer:1" }, "DEPENDENCY_UNAVAILABLE"],
+    ["the connection that prepares the manager", { dials: `4:${records.prepareIntent}` }, "PERMISSION_DENIED"],
+    ["the connection that commits the cut", { dials: `4:${records.commitIntent}` }, "PERMISSION_DENIED"],
+  ] as const) {
+    const run = cut(refuse);
+    const at = "view" in refuse ? run.of("deployer") === "deployer:ok,deployer:refused" && refusal(run.out, code) : run.of("dial") === refusedDials && coded(run.out, code) && run.out.includes("nothing was sent to the manager");
+    check(`${step} refused is a ${code} refusal, exit 2`, run.status === 2 && at, run);
+    const after = await settled(whole);
+    check(`…and the cut is undone: ${step}`, JSON.stringify(after) === JSON.stringify(whole), after);
+  }
+
+  // The manager cannot be told to drop the cut either.
+  const unreached = cut({ dials: `8:${records.prepareIntent}` });
+  check("a cut whose undo cannot reach the manager says so, exit 2",
+    unreached.status === 2 && unreached.of("dial") === `${refusedDials},${refusedDials}` && coded(unreached.out, "PERMISSION_DENIED") && unreached.out.includes("the manager could not be told to drop the cut"), unreached);
+  const kept = { ...whole, prepareIntent: "left" };
+  const afterUnreached = await settled(kept);
+  check("…and delivery runs, with the attempt kept for the next run", JSON.stringify(afterUnreached) === JSON.stringify(kept), afterUnreached);
+  const attempt = readPreservationPrepareIntent(root)?.attemptId;
+
+  // After the manager stopped.
+  const partial = cut({ view: "deployer:2" });
+  check("a roster read refused after the manager stopped is a partial outcome, exit 4, that names the next step",
+    partial.status === 4 && partial.of("deployer") === "deployer:ok,deployer:ok,deployer:refused" && refusal(partial.out, "OPERATION_PARTIAL") && partial.out.includes("run `cotal down --preserve-state` again"), partial);
+  check("…and the whole cut signed in to the manager once", partial.of("manager-caller") === "manager-caller:ok", partial.steps);
+  const journal = readMaintenanceJournal(root);
+  check("…and the cut is kept as committed, under the attempt the earlier run kept", journal?.state === "cut-committed" && attempt !== undefined && journal.cut.attemptId === attempt, { state: journal?.state, attempt });
   const retry = cotal(["down", "--preserve-state"]);
   check("the same command finishes the cut once the exchange answers", retry.status === 0 && readMaintenanceJournal(root)?.state === "ready", retry);
 } finally {
