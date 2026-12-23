@@ -48,12 +48,15 @@ export interface IndexSnapshot {
   /** Possession and reservation rows, each with the bucket it is in. */
   principals: (Row & { bucket: "possess" | "reserve" })[];
   attachments: Row[];
+  /** Shares that are over. They name no bytes, and an earlier release leaves them behind when it changes the store,
+   *  so they say nothing about whose the index is. A store change removes them. */
+  overShares: Row[];
   digestIndex: Row[];
   /** How many stored values are no row of this service. */
   refused: number;
 }
 
-export async function readIndex(kv: IndexSet): Promise<IndexSnapshot> {
+export async function readIndex(kv: IndexSet, now: number): Promise<IndexSnapshot> {
   const refused = new Set<string>();
   /** Every row under `filter`, whichever store it was written for. A scan that cannot finish throws:
    *  never a short answer. */
@@ -69,13 +72,15 @@ export async function readIndex(kv: IndexSet): Promise<IndexSnapshot> {
   const reserve = await rows("reserve", PRINCIPAL_ROW_FILTER);
   const markerRows = await rows("possess", directGenerationKey());
   const attach = await rows("attach", ">");
+  const attachments = attach.filter((r) => isAttachmentRowKey(r.key));
+  const over = (r: Row) => r.value.share !== undefined && (r.value.state !== "attached" || (typeof r.value.expiresAt === "number" && r.value.expiresAt <= now));
   const pointers = (await rows("possess", DIRECT_POINTER_FILTER)).filter((r) => directPointerDigest(r.key) !== undefined);
   const uploads = await rows("reserve", DIRECT_UPLOAD_FILTER);
   const pending = await rows("reserve", DIRECT_PENDING_ALL);
   return {
     marker: markerRows[0], pointers, uploads, pending,
     principals: [...possess.map((r) => ({ ...r, bucket: "possess" as const })), ...reserve.map((r) => ({ ...r, bucket: "reserve" as const }))],
-    attachments: attach.filter((r) => isAttachmentRowKey(r.key)),
+    attachments: attachments.filter((r) => !over(r)), overShares: attachments.filter(over),
     digestIndex: attach.filter((r) => isIndexKey(r.key)),
     refused: refused.size,
   };
@@ -84,7 +89,7 @@ export async function readIndex(kv: IndexSet): Promise<IndexSnapshot> {
 const UPLOAD_LIVE = new Set(["open", "finalizing", "publishing"]);
 const isDirectPrincipal = (r: Row) => typeof r.value.pointerEpoch === "string";
 
-/** Every row of the index. */
+/** Every row of the index that says whose it is. */
 const allRows = (ix: IndexSnapshot): Row[] =>
   [...(ix.marker === undefined ? [] : [ix.marker]), ...ix.pointers, ...ix.uploads, ...ix.pending, ...ix.principals, ...ix.attachments, ...ix.digestIndex];
 
@@ -142,7 +147,7 @@ export function leftRows(ix: IndexSnapshot, leaving: { direct: boolean; configId
   }
   for (const r of ix.principals.filter((p) => isDirectPrincipal(p) === leaving.direct)) out.push({ kind: r.bucket === "possess" ? "possessions" : "reservations", bucket: r.bucket, row: r });
   for (const r of ix.digestIndex) out.push({ kind: "digestIndex", bucket: "attach", row: r });
-  for (const r of ix.attachments) if (r.value.state === "expired") out.push({ kind: "tombstones", bucket: "attach", row: r });
+  for (const r of [...ix.attachments.filter((a) => a.value.state === "expired"), ...ix.overShares]) out.push({ kind: "tombstones", bucket: "attach", row: r });
   if (leaving.direct) {
     for (const r of ix.pointers) out.push({ kind: "pointers", bucket: "possess", row: r });
     const m = ix.marker;

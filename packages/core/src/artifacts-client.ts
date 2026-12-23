@@ -302,31 +302,38 @@ export async function shareArtifact(ep: ArtifactsCaller, { digest, to: { owner, 
 /** Give a file to one agent as it runs now: {@link putArtifact}, then {@link shareArtifact}. `part` is the `artifact`
  *  part (SPEC section 5) that opens it: hand it to that agent as it is, in a direct message or in a command's
  *  answer. `expiresAt` is when the share ends. It throws what the two throw, with an outcome that is true of both
- *  together: `not-executed` only when no request of the call did anything, and `executed` for a refusal after
- *  one did. A recipient that does not run is refused that late, and the file is then the caller's alone. It does not check
- *  where `to` comes from: an endpoint passes the caller of the request, never an argument. */
+ *  together: `not-executed` only when no request of the call did anything, `unknown` when one went unanswered and
+ *  nothing settled it, and `executed` otherwise. Its `cause` is what was thrown. A recipient that does not run is
+ *  refused that late, and the file is then the caller's alone. It does not check where `to` comes from: an endpoint
+ *  passes the caller of the request, never an argument. */
 export async function giveArtifact(ep: ArtifactsCaller, bytes: Uint8Array | ArtifactSource, meta: { name: string; mediaType: string }, to: ArtifactsShareRecipient): Promise<{ part: ArtifactPart & { ref: string }; expiresAt: number }> {
-  // Whether any request so far did something, or may have: each says that only about itself, in its answer or in
-  // what the call throws.
-  let ran = false, uploaded = false;
+  // What the requests so far add up to. Each says that only about itself, in its answer or in what the call throws.
+  let ran = false, unsure = false, uploaded = false;
+  const note = (outcome: string | undefined) => {
+    ran ||= outcome !== "not-executed";
+    unsure ||= outcome !== "not-executed" && outcome !== "executed";
+  };
   const asked: ArtifactsCaller = { space: ep.space, invokeService: async (...request) => {
-    let nothingRan = false;
     try {
       const answer = await ep.invokeService(...request);
-      nothingRan = !answer.reply.ok && answer.reply.error?.outcome === "not-executed";
+      note(answer.reply.ok ? "executed" : answer.reply.error?.outcome);
       return answer;
     } catch (e) {
-      nothingRan = e instanceof EpEnvelopeError && e.outcome === "not-executed";
+      note(e instanceof EpEnvelopeError ? e.outcome : undefined);
       throw e;
-    } finally { ran ||= !nothingRan; }
+    }
   } };
   const whole = (e: unknown): never => {
-    if (!(e instanceof EpEnvelopeError) || e instanceof ShareUnconfirmed) throw e;
-    const outcome = ran ? (e.outcome === "not-executed" ? "executed" : e.outcome) : "not-executed";
-    throw new EpEnvelopeError(e.code, uploaded ? `the file was uploaded and not shared: ${e.message}` : e.message, e.details, outcome);
+    if (e instanceof ShareUnconfirmed) throw e;
+    const known = e instanceof EpEnvelopeError ? e : undefined, { message } = e as Error;
+    const error = new EpEnvelopeError(known?.code ?? "unavailable", uploaded ? `the file was uploaded and not shared: ${message}` : message, known?.details, !ran ? "not-executed" : unsure ? "unknown" : "executed");
+    error.cause = e;
+    throw error;
   };
   const { digest, size } = await putArtifact(asked, bytes, meta).catch(whole);
   uploaded = true;
+  // The upload's receipt settles a request of it that went unanswered.
+  unsure = false;
   const { ref, expiresAt } = await shareArtifact(asked, { digest, to }).catch(whole);
   return { part: { kind: ARTIFACT_PART_KIND, name: meta.name, mediaType: meta.mediaType, digest, size, ref }, expiresAt };
 }

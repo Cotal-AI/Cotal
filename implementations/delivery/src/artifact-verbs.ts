@@ -413,12 +413,12 @@ export class ArtifactVerbs {
     // Re-read possession after the insert, and roll back only an insert of our own (S19). On a direct
     // store removal claims the kept pointer before it deletes possession, so the pointer is read again
     // too: a claim that landed meanwhile, on any daemon, rolls the insert back.
-    if (inserted) {
+    if (inserted !== undefined) {
       const after = await index.readPossession(digest, caller);
       const stillKept = record.epoch === undefined
         || ((after?.value as { pointerEpoch?: string } | undefined)?.pointerEpoch === record.epoch && (await objects.stat(digest))?.epoch === record.epoch);
       if (after === undefined || !stillKept) {
-        await index.rollbackAttach(place, digest, guard);
+        await index.rollbackAttach(place, digest, inserted, guard);
         if (share !== undefined) await index.dropShareHold(digest, share.from, sharing!.ref, guard, hold);
         throw refused();
       }
@@ -427,23 +427,29 @@ export class ArtifactVerbs {
     // authorized them, at the revision read; a newer re-put's hold is another revision and stays.
     if (record.epoch !== undefined || share !== undefined) await index.consumeReservation(digest, caller, possession.value.reservationId, record.epoch, guard);
     else await index.deleteReservation(digest, caller, guard);
-    return inserted ? expiresAt : undefined;
+    return inserted === undefined ? undefined : expiresAt;
   }
 
   /** The caller's share that stands under `ref` and `digest`: when it lapses, or undefined when nothing is stored
-   *  there. Refuses when what is stored is another share, one that has ended, or no row of this service. The
-   *  recipient is read again, so a share with an earlier run of it is another one. */
-  private async standing(index: ArtifactIndex, caller: Caller, { ref, digest, to }: ArtifactsShareInput): Promise<number | undefined> {
-    const row = await index.readShare(sharePlace(ref), digest);
-    if (row === undefined) return undefined;
-    if (row === "refused") throw notExecuted("failed-precondition", "share: what is stored under that ref cannot be read; use a new ref");
+   *  there. Refuses when what is stored is another share, one that has ended or was made for another object than
+   *  the one kept now (`epoch`), or no row of this service. The recipient is read again, so a share with an earlier
+   *  run of it is another one. */
+  private async standing(index: ArtifactIndex, caller: Caller, { ref, digest, to }: ArtifactsShareInput, epoch: string | undefined): Promise<number | undefined> {
     const other = () => notExecuted("conflict", "share: that ref names a share between other agents, or other runs of them; use a new ref");
-    if (row.share === undefined || !same({ ...row.share.from, uid: row.confirmerLifecycleUid }, caller)) throw other();
-    const stillStands = () => { if (row.state !== "attached" || row.expiresAt <= this.now()) throw notExecuted("failed-precondition", "share: the share under that ref has ended; use a new ref"); };
-    stillStands();
+    const ended = () => notExecuted("failed-precondition", "share: the share under that ref has ended; use a new ref");
+    const read = async () => {
+      const row = await index.readShare(sharePlace(ref), digest);
+      if (row === undefined) return undefined;
+      if (row === "refused") throw notExecuted("failed-precondition", "share: what is stored under that ref cannot be read; use a new ref");
+      if (row.share === undefined || !same({ ...row.share.from, uid: row.confirmerLifecycleUid }, caller)) throw other();
+      if (row.state !== "attached" || row.expiresAt <= this.now() || row.objectEpoch !== epoch) throw ended();
+      return { expiresAt: row.expiresAt, share: row.share };
+    };
+    if (await read() === undefined) return undefined;
     const uid = await this.deps.liveLifecycle({ owner: to.owner, actor: to.actor }, "share");
-    // Judged again: that read took time.
-    stillStands();
+    // Read again: that took time, and another daemon may have ended the share meanwhile.
+    const row = await read();
+    if (row === undefined) throw ended();
     if (uid === undefined) throw notRunning();
     if (uid !== (to.lifecycleUid ?? uid) || !same(row.share.to, { owner: to.owner, actor: to.actor, uid })) throw other();
     return row.expiresAt;
@@ -466,10 +472,13 @@ export class ArtifactVerbs {
     const expiresAt = await fence.refusals(() => this.locked("share", args.digest, async () => {
       // First, so a caller without the file never learns what stands under a ref.
       const held = await this.possessed("share", caller, args.digest, notYourFile);
-      return await this.standing(index, caller, args)
-        ?? await this.attach("share", caller, args.digest, sharePlace(args.ref), held, notYourFile, fence.guard, { ref: args.ref, ends: () => this.shareEnds(caller, args.to) })
-        // A daemon that served before this one wrote there meanwhile: its row answers. The next sweep sees to its hold.
-        ?? await this.standing(index, caller, args);
+      const place = sharePlace(args.ref), epoch = held.record.epoch;
+      const expiresAt = await this.standing(index, caller, args, epoch)
+        ?? await this.attach("share", caller, args.digest, place, held, notYourFile, fence.guard, { ref: args.ref, ends: () => this.shareEnds(caller, args.to) });
+      if (expiresAt !== undefined) return expiresAt;
+      // Another daemon wrote there meanwhile. Its share answers, and gets the hold back that this request wrote over.
+      await index.settleShareHold(place, args.digest, args.ref, this.now(), fence.guard);
+      return this.standing(index, caller, args, epoch);
     }));
     if (expiresAt === undefined) throw new EpEnvelopeError("unavailable", "share: the share changed underneath this request; ask again with the same ref");
     fence.reply("the share reply");

@@ -146,7 +146,7 @@ import {
 export {
   isFromSubjectSender,
 } from "./endpoint-messages.js";
-export type { MulticastOptions } from "./endpoint-messaging.js";
+export { OfflineAddressChanged, type MulticastOptions } from "./endpoint-messaging.js";
 
 /** A retained position on one concrete plugin channel. It carries no authority. */
 export interface PluginChannelPosition {

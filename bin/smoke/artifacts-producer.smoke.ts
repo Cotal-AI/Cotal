@@ -122,11 +122,13 @@ async function run({ kind, space, account, requests }: (typeof spaces)[number]):
   files.on("error", () => {});
   closing.push(() => files.stop());
   await files.start();
+  // The reports lie there before the service runs, so giving one is all that a request does.
+  const pathOf = (rows: number) => join(work, `${space}-${rows}.csv`), REPORT = 20_000;
+  for (const rows of [REPORT, TOO_LATE, 0]) writeFileSync(pathOf(rows), csvOf(rows));
   const exportReport = async ({ subject: { caller: { owner, actor, uid } }, request }: EpServeContext) => {
-    const { rows } = request.args as { rows: number }, path = join(work, `${space}-${actor}.csv`);
-    writeFileSync(path, csvOf(rows));
+    const { rows } = request.args as { rows: number };
     const to = rows === TOO_LATE ? mintLifecycleUid() : uid;
-    const file = await open(path);
+    const file = await open(pathOf(rows));
     try {
       const { part, expiresAt } = await giveArtifact(files, {
         size: (await file.stat()).size,
@@ -171,7 +173,7 @@ async function run({ kind, space, account, requests }: (typeof spaces)[number]):
     return r.isError ? r.text : sha(readFileSync((r.structured as { path: string }).path)) === part.digest ? "opened" : "other bytes";
   };
 
-  const rows = 20_000, bytes = Buffer.from(csvOf(rows));
+  const rows = REPORT, bytes = Buffer.from(csvOf(rows));
   const asked = await ann.ask(rows), answer = answerOf(asked);
   cell("the service answers with the file as one artifact part, its schema the core's, and with none of its bytes",
     isArtifactPart(answer.report) && answer.report.digest === sha(bytes) && answer.report.size === bytes.length && answer.report.name === "report.csv" && answer.report.mediaType === "text/csv"
@@ -186,8 +188,9 @@ async function run({ kind, space, account, requests }: (typeof spaces)[number]):
     second.report.digest === answer.report.digest && second.report.ref !== answer.report.ref && await opens(ben, second.report) === "opened", second);
   const listed = await listArtifacts(ann.agent.ep, { channel });
   cell("the file is attached in no channel", listed.rows.length === 0, listed);
-  const empty = await ann.ask(0);
-  cell("a file the store refuses is an error of the service's command, with the store's reason and no part", empty.isError === true && /bad-request/.test(empty.text) && !/"ref"/.test(empty.text), empty);
+  const empty = await ann.ask(0), refused = (await ann.agent.ep.invokeService(SERVICE, EXPORT, { rows: 0 }, { deadlineMs: 20_000 })).reply;
+  cell("a file the store refuses is an error of the service's command, with the store's reason and no part, and it says that nothing ran",
+    empty.isError === true && /bad-request/.test(empty.text) && !/"ref"/.test(empty.text) && !refused.ok && refused.error?.code === "bad-request" && refused.error.outcome === "not-executed", { empty, refused });
   const late = (await ann.agent.ep.invokeService(SERVICE, EXPORT, { rows: TOO_LATE }, { deadlineMs: 20_000 })).reply;
   cell("a caller that is gone when its file is shared gets an error that says the command did run",
     !late.ok && late.error?.code === "failed-precondition" && late.error.outcome === "executed" && /the file was uploaded and not shared/.test(late.error.message), late);

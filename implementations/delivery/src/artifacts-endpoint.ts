@@ -265,7 +265,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     endpoint: ARTIFACTS_ENDPOINT,
     cluster: artifactsClusterArtifacts(),
     stage,
-    holders: () => readServedIndex(async (kv) => holdersOf(await readIndex(kv), Date.now())),
+    holders: () => readServedIndex(async (kv) => { const now = Date.now(); return holdersOf(await readIndex(kv, now), now); }),
     usage: async (serves) => {
       const serving = serves && installed !== undefined;
       const answer = await readServedIndex(async (kv) => ({ owners: await usageRows(serving ? await admission.begun() : undefined, kv.possess) }));

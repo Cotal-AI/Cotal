@@ -115,6 +115,25 @@ export async function attachedFrom(attach: IndexRows, digest: string, reservatio
 /** Called immediately before one write; throws to stop it. */
 export type WriteGuard = (what: string) => void;
 
+/** Make the hold beside a share that stands the one it calls for: its end, and its object's epoch. It is missing after
+ *  a cut, and is a losing attempt's when two daemons made the share at once. `read` reads the hold as the caller's
+ *  credential may, and `seen` is the hold as a scan just read it. A hold that cannot be read keeps the bytes as it
+ *  stands, and one that another write takes meanwhile is left to the next sweep. */
+export async function settleHold(reserve: IndexRows, read: (key: string) => Promise<IndexEntry | null | undefined>, digest: string, ref: string, row: AttachmentRow, now: number, guard: WriteGuard, seen?: IndexEntry): Promise<void> {
+  if (row.state !== "attached" || row.share === undefined) return;
+  const key = shareHoldKey(digest, row.share.from, ref);
+  const right = (e: IndexEntry | null | undefined) => {
+    const h = e?.operation === "PUT" ? e.json<ShareHold>() : undefined;
+    return h?.heldFor === ref && h.deadline === row.expiresAt && h.pointerEpoch === row.objectEpoch;
+  };
+  if (right(seen)) return;
+  const at = await read(key);
+  if (right(at) || at?.operation === "REFUSED") return;
+  const hold = { deadline: row.expiresAt, heldSince: now, reservationId: ref, heldFor: ref, ...(row.objectEpoch === undefined ? {} : { pointerEpoch: row.objectEpoch }) } satisfies ShareHold;
+  try { await reserve.put(key, hold, { guard: () => guard("the share's hold"), previousSeq: at?.revision ?? 0 }); }
+  catch (err) { if (!isCasLoss(err)) throw err; }
+}
+
 /** The index stores over one `artifact-data` connection's three bound handles. */
 export class ArtifactIndex {
   constructor(private readonly kv: IndexSet) {}
@@ -167,10 +186,15 @@ export class ArtifactIndex {
 
   /** Hold a shared file's bytes for a daemon of a release before sharing, which reads no share and would remove
    *  them. It does read reservations. This one stands beside the share, under a key no upload has, until the share
-   *  lapses. Written before the share, by every attempt at it; the sweep makes it the one the share calls for. This
-   *  release judges by the share alone and removes the row with it. Returns the row's revision. */
+   *  lapses. Written before the share, by every attempt at it; {@link settleHold} makes it the one the share calls
+   *  for. This release judges by the share alone and removes the row with it. Returns the row's revision. */
   holdForShare(digest: string, from: { owner: string; actor: string }, ref: string, row: Omit<ShareHold, "reservationId" | "heldFor">, guard: WriteGuard): Promise<number> {
     return this.kv.reserve.put(shareHoldKey(digest, from, ref), { ...row, reservationId: ref, heldFor: ref } satisfies ShareHold, { guard: () => guard("the share's hold") });
+  }
+  /** {@link settleHold} for the share stored under `ref`, if one stands there. */
+  async settleShareHold(place: string, digest: string, ref: string, now: number, guard: WriteGuard): Promise<void> {
+    const row = await this.readShare(place, digest);
+    if (row !== undefined && row !== "refused") await settleHold(this.kv.reserve, (key) => this.kv.reserve.get(key), digest, ref, row, now, guard);
   }
   /** Remove a share's hold: whatever it is, or with `revision` only the one written then. */
   async dropShareHold(digest: string, from: { owner: string; actor: string }, ref: string, guard: WriteGuard, revision?: number): Promise<void> {
@@ -193,8 +217,9 @@ export class ArtifactIndex {
   /** Insert-if-absent attach, index row first (S19). Returns `false` when a live channel row already
    *  exists, which is left exactly as it is: attach is idempotent and lifetime-neutral. An `expired`
    *  tombstone is not live, nor is a row made for another stored object, so a confirm over one is a new
-   *  attachment with a new expiry. A share is written once: whatever is stored in its place stays. */
-  async attachIfAbsent(place: string, digest: string, row: AttachmentRow, guard: WriteGuard): Promise<boolean> {
+   *  attachment with a new expiry. A share is written once: whatever is stored in its place stays. Returns the
+   *  revision of the row it wrote, or undefined when it wrote none. */
+  async attachIfAbsent(place: string, digest: string, row: AttachmentRow, guard: WriteGuard): Promise<number | undefined> {
     const key = attachmentKey(place, digest);
     const read = async () => {
       const e = await this.kv.attach.get(key) ?? undefined;
@@ -202,14 +227,13 @@ export class ArtifactIndex {
       const r = e?.operation === "PUT" ? e.json<AttachmentRow>() : undefined;
       return { e, holds: r?.state === "attached" && r.objectEpoch === row.objectEpoch };
     };
-    if ((await read()).holds) return false;
+    if ((await read()).holds) return undefined;
     await this.kv.attach.put(attachmentIndexKey(digest, place), {}, { guard: () => guard("the attachment index row") });
     for (let attempt = 0; attempt < 4; attempt++) {
       const { e, holds } = await read();
-      if (holds) return false;
+      if (holds) return undefined;
       try {
-        await this.kv.attach.put(key, row, { guard: () => guard("the attachment"), previousSeq: e?.revision ?? 0 });
-        return true;
+        return await this.kv.attach.put(key, row, { guard: () => guard("the attachment"), previousSeq: e?.revision ?? 0 });
       } catch (err) {
         // Whatever took the key meanwhile is judged like the first read: it may not be this attachment.
         if (!isCasLoss(err)) throw err;
@@ -218,10 +242,11 @@ export class ArtifactIndex {
     throw new Error("the attachment kept changing underneath its write; retry the confirm");
   }
 
-  /** Roll back an attach this caller just made (confirm's possession re-read failed): channel row
-   *  first, then the index row (S19). */
-  async rollbackAttach(place: string, digest: string, guard: WriteGuard): Promise<void> {
-    await this.kv.attach.delete(attachmentKey(place, digest), { guard: () => guard("rolling back the attachment") });
+  /** Roll back an attach this caller just made at `revision` (confirm's possession re-read failed): channel row
+   *  first, then the index row (S19). A row that another daemon has ended or replaced since is not this one. */
+  async rollbackAttach(place: string, digest: string, revision: number, guard: WriteGuard): Promise<void> {
+    try { await this.kv.attach.delete(attachmentKey(place, digest), { guard: () => guard("rolling back the attachment"), previousSeq: revision }); }
+    catch (err) { if (isCasLoss(err)) return; throw err; }
     await this.kv.attach.delete(attachmentIndexKey(digest, place), { guard: () => guard("rolling back the attachment index row") });
   }
 

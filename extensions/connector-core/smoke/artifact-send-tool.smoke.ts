@@ -12,6 +12,7 @@ import {
   CotalEndpoint, createRequestAccount, createSpaceAuth, importRequestAccount, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, provisionAgent, serverConfig, setupSpaceStreams,
   type SecretStore,
+  OfflineAddressChanged,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
@@ -208,7 +209,11 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
   const unicast = sender.ep.unicastAttributed.bind(sender.ep);
   sender.ep.unicastAttributed = () => Promise.reject(new Error("the message was not acknowledged"));
   const unsent = await send({ path: "private.bin", to: "reader" });
+  sender.ep.unicastAttributed = () => Promise.reject(new OfflineAddressChanged(new Error("wrong last sequence")));
+  const notStored = await send({ path: "private.bin", to: "reader" }), itsShare = notStored.structured as { digest: string; ref: string };
   sender.ep.unicastAttributed = unicast;
+  check("when the broker did not take the message for a peer that is away, the reply says that no message was sent, and gives the share that stands",
+    notStored.isError === true && /but no message was sent\. The share stands/.test(notStored.text) && !/no receipt/.test(notStored.text) && !(await unshare({ digest: itsShare.digest, ref: itsShare.ref })).isError, notStored);
   const left = unsent.structured as { digest: string; ref: string };
   const stands = await fetch({ digest: left.digest, ref: left.ref }), ended = await unshare({ digest: left.digest, ref: left.ref }), after = await fetch({ digest: left.digest, ref: left.ref }), first = await fetch({ digest, ref });
   check("when the message has no receipt the reply says the share stands and gives its ref; taking it back ends that share and no other",

@@ -34,10 +34,10 @@
  * two removal steps. It reads no object bytes and writes none.
  */
 import { ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_STAGE_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
-import { isStored, type IndexEntry, type IndexSet } from "./artifact-index-rows.js";
+import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
 import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyPlace, isIndexKey, parseAttachmentKey, shareHoldKey, sharePlace } from "./artifact-keys.js";
-import { attachedFrom, attachmentsByDigest, channelHolds, type AttachmentRow, type PossessionRow, type ReservationRow, type ShareHold } from "./artifact-index.js";
+import { attachedFrom, attachmentsByDigest, channelHolds, settleHold, type AttachmentRow, type PossessionRow, type ReservationRow, type ShareHold } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
 
@@ -122,11 +122,9 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         : possession?.operation === "PUT" && possession.json<PossessionRow>().reservationId === live.reservationId;
       const used = finished === false ? undefined : await attachedFrom(deps.kv.attach, k.digest, live.reservationId, attachments?.get(k.digest) ?? []);
       const guard = () => deps.fence("the reservation delete");
-      // A direct store deletes at the revision observed, so a re-put's fresh hold is never taken.
-      if (deps.direct !== undefined) {
-        try { await deps.kv.reserve.delete(e.key, { guard, previousSeq: cur.revision }); }
-        catch (err) { if (isCasLoss(err)) return; throw err; }
-      } else await deps.kv.reserve.delete(e.key, { guard });
+      // Deleted at the revision observed, so a re-put's fresh hold is never taken.
+      try { await deps.kv.reserve.delete(e.key, { guard, previousSeq: cur.revision }); }
+      catch (err) { if (isCasLoss(err)) return; throw err; }
       report.reservationsDeleted++;
       if (finished === false || used === true) return;
       const unconfirmed = finished === true && used === false;
@@ -162,19 +160,8 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         await dropIndexRow("the tombstone's index row delete");
         report.tombstonesDeleted++;
       } else if (live.state === "attached" && live.share !== undefined) {
-        // The hold beside it is missing after a cut, and is a losing attempt's when two daemons made the share at once.
-        const ref = place.slice("=to.".length), hold = shareHoldKey(digest, live.share.from, ref);
-        const right = (e: IndexEntry | undefined) => {
-          const h = e?.operation === "PUT" ? e.json<ShareHold>() : undefined;
-          return h?.heldFor === ref && h.deadline === live.expiresAt && h.pointerEpoch === live.objectEpoch;
-        };
-        if (right(held.get(hold))) return;
-        const at = await deps.kv.reserve.one(hold);
-        // A value that cannot be read keeps the bytes as it stands.
-        if (right(at) || at?.operation === "REFUSED") return;
-        const row = { deadline: live.expiresAt, heldSince: now, reservationId: ref, heldFor: ref, ...(live.objectEpoch === undefined ? {} : { pointerEpoch: live.objectEpoch }) } satisfies ShareHold;
-        try { await deps.kv.reserve.put(hold, row, { guard: () => deps.fence("the share's hold"), previousSeq: at?.revision ?? 0 }); }
-        catch (err) { if (!isCasLoss(err)) throw err; }
+        const ref = place.slice("=to.".length);
+        await settleHold(deps.kv.reserve, (key) => deps.kv.reserve.one(key), digest, ref, live, now, deps.fence, held.get(shareHoldKey(digest, live.share.from, ref)));
       }
     });
   }

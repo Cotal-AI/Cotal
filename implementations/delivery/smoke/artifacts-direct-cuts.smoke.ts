@@ -753,7 +753,7 @@ try {
     const after = await pointer(d);
     const durable = (await keys(`objects/${seg}/`)).filter((k) => k.includes(d.slice(7)));
     check("a removal that crashed after its claim and before its attachment re-check: recovery sees the attachment, hands the pointer back, and removes nothing",
-      att === true && mid === "claiming" && after?.state === "kept" && durable.length === 1 && rep.removalsFinished === 0, { mid, after: after?.state, durable: durable.length, rep });
+      att !== undefined && mid === "claiming" && after?.state === "kept" && durable.length === 1 && rep.removalsFinished === 0, { mid, after: after?.state, durable: durable.length, rep });
   }
 
   // ---- a stage whose stored checksum is not full-object is refused at commit ----

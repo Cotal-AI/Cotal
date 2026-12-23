@@ -31,7 +31,7 @@ import { z } from "zod";
 import {
   AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, assertValidChannel, channelInAllow, mayFetchArtifacts,
   confirmAttach, createPrivateFileParts, createPrivateRecord, ensureDirNoSymlink, fetchArtifactTo, giveArtifact, hardenPrivate, isConcreteChannel,
-  putArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactSource, type Part,
+  OfflineAddressChanged, putArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactSource, type Part,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import { PeerStartedAgain } from "./agent-messaging.js";
@@ -265,7 +265,7 @@ async function sendToPeer(agent: MeshAgent, endpoint: ArtifactsCaller, to: strin
       return { ...err(`cotal_artifact_send: no message was sent, and it is not known whether ${digest} was shared with ${to} (ref ${ref}). End that share with cotal_artifact_unshare; if it says that nothing is shared with you under the ref, it found no share of yours at that moment, and one still being made can complete after it. Sending the file again makes a new share: ${why}`), structured: { digest, ref } };
     }
     if (shared === undefined) return err(`cotal_artifact_send: no message was sent: ${why}`);
-    if (e instanceof PeerStartedAgain)
+    if (e instanceof PeerStartedAgain || e instanceof OfflineAddressChanged)
       return { ...err(`Shared ${shared.digest} with ${to} (ref ${shared.ref}), but no message was sent. The share stands, for the run that ended. End it with cotal_artifact_unshare. Sending the file again makes a new share for the run that is up now: ${why}`), structured: shared };
     return { ...err(`Shared ${shared.digest} with ${to} (ref ${shared.ref}), but the direct message has no receipt, so ${to} may have it. The share stands. End it with cotal_artifact_unshare, or ask ${to} before you send again, which makes a new share and another message: ${why}`), structured: shared };
   }
