@@ -1,5 +1,6 @@
 /** Real daemon endpoint against account-computer HTTP routes, in a private machine home. */
 import { createHook } from "node:async_hooks";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import assert from "node:assert/strict";
@@ -12,7 +13,13 @@ import { remoteManagerClient, type ComputerVitals } from "@cotal-ai/manager";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { queryDaemon } from "../daemon/client.js";
-import { accountComputerId } from "../daemon/account-identity.js";
+import { exchangeDesktopRequest } from "../daemon/desktop.js";
+import { accountComputerId, accountRecordDir } from "../daemon/account-identity.js";
+import { createAccountComputer } from "../daemon/account.js";
+import { createAccountReconciler } from "../daemon/account-reconcile.js";
+import { createHostedManagers } from "../daemon/manager.js";
+import { createServiceConnections } from "../daemon/service.js";
+import { recordMesh } from "@cotal-ai/workspace";
 import { captureNativeDaemonOutput } from "../daemon/native-log.js";
 
 const root = mkdtempSync(join(tmpdir(), "dacct-"));
@@ -61,8 +68,43 @@ let holdGet = false;
 /** Hold the next GET, or the next request of either kind. */
 let holdNext: "get" | "any" | undefined;
 let heldReply: import("node:http").ServerResponse | undefined;
+const isolatedHosts = new Map<string, ReturnType<typeof recordIsolationHost>>();
+const recordUnavailable = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
+function recordIsolationHost() {
+  return { puts: 0, gets: 0, writes: [] as boolean[], revision: 1, desired: true, issuer: "", idpUrl: "", sub: "" };
+}
+function isolationReply(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse): void {
+  const host = isolatedHosts.get(String(req.headers.authorization));
+  assert.ok(host, "an isolation request carries a known account's credentials");
+  assert.equal(req.headers.host, new URL(host.issuer).host);
+  const intent = req.url?.match(/^\/api\/machines\/([0-9a-f-]+)\/spaces\/fixture-space$/);
+  const machine = req.url?.match(/^\/api\/cli\/machines\/([0-9a-f-]+)(\/spaces)?$/);
+  if (intent && req.method === "PUT") {
+    let body = "";
+    req.on("data", chunk => { body += String(chunk); });
+    req.on("end", () => {
+      const { enabled, expectedRevision } = JSON.parse(body);
+      assert.equal(expectedRevision, host.revision);
+      assert.equal(typeof enabled, "boolean");
+      host.writes.push(enabled);
+      host.desired = enabled;
+      res.end(JSON.stringify({ v: 1, machineId: intent[1], revision: ++host.revision }));
+    });
+  } else if (machine && req.method === "PUT") {
+    host.puts++; req.resume();
+    res.end(JSON.stringify({ v: 1, machine: { id: machine[1], lastSeenAt: new Date().toISOString(), revision: host.revision } }));
+  } else if (machine && req.method === "GET") {
+    host.gets++;
+    res.end(JSON.stringify({ v: 1, machineId: machine[1], revision: host.revision,
+      account: { idpUrl: host.idpUrl, issuer: host.issuer, sub: host.sub }, bindingRevisions: host.desired ? { "fixture-space": host.revision } : {},
+      spaces: host.desired ? [{ id: "fixture-space", slug: host.sub, name: host.sub, kind: "team", role: "owner", unavailable: "fixture: no broker needed" }] : [] }));
+  } else {
+    assert.fail(`unexpected ${req.method} isolation request: ${req.url}`);
+  }
+}
 const fixture = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
+  if (isolatedHosts.size) { isolationReply(req, res); return; }
   assert.equal(req.headers.authorization, "Bearer fixture-session");
   const machine = req.url?.match(/^\/api\/cli\/machines\/([0-9a-f-]+)(\/spaces)?$/);
   if (req.url === "/api/auth/token") { tokens++; res.writeHead(tokenBody.token ? tokenStatus : 401); res.end(JSON.stringify(tokenBody.token ? tokenBody : {})); return; }
@@ -94,8 +136,154 @@ const paths = daemonPathsFor(machineHome, { XDG_RUNTIME_DIR: runtime });
 const serviceState = join(root, "service-state");
 mkdirSync(serviceState, { mode: 0o700 });
 captureNativeDaemonOutput(serviceState);
+await checkRecordIsolation();
+isolatedHosts.clear();
+await checkQueuedIntent();
+isolatedHosts.clear();
+if (process.argv.includes("--account-record-isolation")) {
+  fixture.closeAllConnections(); await new Promise<void>(resolve => fixture.close(() => resolve()));
+  process.exit(0);
+}
 let daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome, log: line => process.stderr.write(`${line}\n`) });
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function checkQueuedIntent(): Promise<void> {
+  const home = mkdtempSync(join(root, "record-queue-"));
+  const previous = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = home;
+  const host = Object.assign(recordIsolationHost(), { issuer, idpUrl, sub: "queued" });
+  isolatedHosts.set("Bearer fixture-queued", host);
+  saveIdpSession(home, idpUrl, { token: "fixture-queued", sub: host.sub, expiresAt: Date.now() / 1000 + 3600 });
+  recordMesh({ space: host.sub, server: "nats://127.0.0.1:4222", root: home, mode: "user", origin: "catalog", ts: new Date().toISOString(), catalogId: "fixture-space",
+    catalogRoot: home, catalogOwner: createHash("sha256").update(`${issuer}\0${host.sub}`).digest("hex"),
+    userAuth: { provider: "cotal", idp: { url: idpUrl, issuer, audience: "fixture" } } });
+  const machineId = accountComputerId(home, host), file = join(accountRecordDir(home, host), "computer.json");
+  const original = readFileSync(file);
+  const reconciler = createAccountReconciler(home, createServiceConnections(home), createHostedManagers(home));
+  // Hold the real queue when the intent reaches it, after the preparatory poll has settled.
+  const serial = reconciler.serial;
+  let onQueued: (() => void) | undefined;
+  reconciler.serial = <T>(run: () => Promise<T>) => { onQueued?.(); return serial(run); };
+  const account = createAccountComputer(home, "0.157.2", reconciler);
+  try {
+    await account.start();
+    assert.equal(account.status().machineId, machineId);
+    for (const [change, expectedError] of [
+      ["damaged", recordUnavailable],
+      ["different", "This computer's account changed. Refresh your spaces and try again."],
+      ["unchanged", undefined],
+    ] as const) {
+      const { promise: held, resolve: release } = deferred();
+      const { promise: queued, resolve: signalQueued } = deferred();
+      onQueued = () => { void serial(() => held); signalQueued(); onQueued = undefined; };
+      const intent = account.intent(host.sub, true).then(() => undefined, (error: Error) => error.message);
+      try {
+        await Promise.race([queued, intent.then(result => assert.fail(`intent completed before it queued: ${result}`))]);
+        if (change === "damaged") writeFileSync(file, '{"v":1,');
+        if (change === "different") writeFileSync(file, JSON.stringify({ ...JSON.parse(original.toString()), machineId: randomUUID() }));
+        const before = { get: host.gets, registrationPut: host.puts, intentPut: host.writes.length };
+        release();
+        const error = await intent;
+        const intentPut = host.writes.length - before.intentPut;
+        const counts = { get: host.gets - before.get, put: host.puts - before.registrationPut + intentPut, intentPut };
+        console.log(`  COUNT queued_intent ${change} ${JSON.stringify({ ...counts, error })}`);
+        assert.equal(error, expectedError);
+        if (expectedError) assert.deepEqual(counts, { get: 0, put: 0, intentPut: 0 });
+        else assert.equal(counts.intentPut, 1);
+      } finally { release(); await intent; writeFileSync(file, original); }
+    }
+  } finally { await account.close(); process.env.COTAL_HOME = previous; }
+}
+
+async function checkRecordIsolation(): Promise<void> {
+  const second = createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    isolationReply(req, res);
+  });
+  await new Promise<void>(resolve => second.listen(0, "127.0.0.1", resolve));
+  const secondOrigin = `http://127.0.0.1:${(second.address() as { port: number }).port}`;
+  const origins = [issuer, secondOrigin].sort();
+  const brokenBytes = Buffer.from('{"v":1,"broken":');
+  const waitFor = async (test: () => boolean, label: string) => {
+    const deadline = Date.now() + 16_000;
+    while (!test() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.ok(test(), label);
+  };
+  try {
+    for (const damagedFirst of [true, false]) {
+      const home = mkdtempSync(join(root, "record-isolation-"));
+      const prevHome = process.env.COTAL_HOME;
+      process.env.COTAL_HOME = home;
+      const setup = (origin: string, i: number) => {
+        const host = Object.assign(recordIsolationHost(), { issuer: origin, idpUrl: `${origin}/api/auth`, sub: i ? "healthy" : "damaged" });
+        isolatedHosts.set(`Bearer fixture-${host.sub}`, host);
+        saveIdpSession(home, host.idpUrl, { token: `fixture-${host.sub}`, sub: host.sub, expiresAt: Date.now() / 1000 + 3600 });
+        recordMesh({ space: host.sub, server: "nats://127.0.0.1:4222", root: home, mode: "user", origin: "catalog", ts: new Date().toISOString(), catalogId: "fixture-space",
+          catalogRoot: home, catalogOwner: createHash("sha256").update(`${origin}\0${host.sub}`).digest("hex"),
+          userAuth: { provider: "cotal", idp: { url: host.idpUrl, issuer: origin, audience: "fixture" } } });
+        return host;
+      };
+      const bad = setup(origins[damagedFirst ? 0 : 1]!, 0), good = setup(origins[damagedFirst ? 1 : 0]!, 1);
+      const badId = accountComputerId(home, bad), goodId = accountComputerId(home, good);
+      const damaged = join(accountRecordDir(home, bad), "computer.json");
+      const original = readFileSync(damaged);
+      writeFileSync(damaged, brokenBytes);
+      const scopedPaths = daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime });
+      const logs: string[] = [];
+      const scoped = await serveDaemon({ paths: scopedPaths, version: "0.157.2", sessionDir: home, log: line => logs.push(line) });
+      const row = (sub: string) => scoped.status().account?.accounts?.find(account => account.sub === sub);
+      try {
+        await waitFor(() => good.puts >= 1 && good.gets >= 1 && row("healthy")?.desiredRevision === 1, "healthy account registered and applied its spaces");
+        const warning = row("damaged");
+        assert.ok(warning && warning.hostSupport === "unknown" && warning.machineId === undefined && warning.message === recordUnavailable, JSON.stringify(warning));
+        const refused = await exchangeDesktopRequest({ paths: scopedPaths }, { op: "space-intent", space: "damaged", enabled: false });
+        assert.ok(!refused.ok && refused.error.message.includes(recordUnavailable), JSON.stringify(refused));
+        for (const enabled of [false, true]) {
+          const beforeGet = good.gets;
+          const reply = await exchangeDesktopRequest({ paths: scopedPaths }, { op: "space-intent", space: "healthy", enabled });
+          assert.ok(reply.ok, JSON.stringify(reply));
+          assert.ok(good.gets >= beforeGet + 2, "the on/off reads the revision and the applied result");
+          assert.equal(row("healthy")?.desiredRevision, good.revision);
+          assert.equal(scoped.status().account?.spaces.some(space => space.space === "healthy" && space.desired), enabled);
+        }
+        assert.deepEqual(good.writes, [false, true]);
+        assert.deepEqual([bad.puts, bad.gets, bad.writes.length], [0, 0, 0]);
+        console.log(`  COUNT damaged_record order=${damagedFirst ? "first" : "last"} ${JSON.stringify({ get: bad.gets, put: bad.puts + bad.writes.length })}`);
+        assert.deepEqual(readFileSync(damaged), brokenBytes);
+        assert.equal(logs.filter(line => line.includes(damaged)).length, 1, "unchanged file error logged once across ticks");
+        // A second unreadable identity gets a separate row even though neither has a machine ID.
+        const healthyRecord = join(accountRecordDir(home, good), "computer.json");
+        const healthyBytes = readFileSync(healthyRecord);
+        const goodRequests = [good.puts, good.gets, good.writes.length];
+        writeFileSync(healthyRecord, brokenBytes);
+        await waitFor(() => row("healthy")?.message === recordUnavailable, "a second unreadable identity has its own row");
+        assert.deepEqual(scoped.status().account?.accounts?.map(account => account.machineId), [undefined, undefined]);
+        assert.deepEqual([good.puts, good.gets, good.writes.length], goodRequests);
+        assert.deepEqual(readFileSync(healthyRecord), brokenBytes);
+        const beforeGood = good.gets;
+        writeFileSync(damaged, original);
+        // Give both provider accounts the valid same machine ID; these still fold into one row.
+        writeFileSync(healthyRecord, original);
+        await waitFor(() => bad.puts >= 1 && bad.gets >= 1 && scoped.status().account?.accounts?.[0]?.message === undefined, "restored account polls on the running daemon");
+        await waitFor(() => good.gets > beforeGood && scoped.status().account?.accounts?.length === 1, "the same real machine ID folds into one row");
+        assert.equal(scoped.status().account?.accounts?.[0]?.machineId, badId);
+        assert.equal(scoped.status().account?.accounts?.[0]?.message, undefined);
+        writeFileSync(healthyRecord, healthyBytes);
+        await waitFor(() => row("healthy")?.machineId === goodId && row("healthy")?.desiredRevision === good.revision, "the restored distinct machine ID resumes normally");
+        console.log(`  COUNT record_isolation order=${damagedFirst ? "first" : "last"} ${JSON.stringify({ bad, good })}`);
+      } finally {
+        await scoped.close();
+        process.env.COTAL_HOME = prevHome;
+      }
+    }
+  } finally { second.closeAllConnections(); await new Promise<void>(resolve => second.close(() => resolve())); }
+}
 async function until(test: () => boolean, label: string, timeoutMs = 12_000) {
   const end = Date.now() + timeoutMs;
   while (!test() && Date.now() < end) await sleep(50);
