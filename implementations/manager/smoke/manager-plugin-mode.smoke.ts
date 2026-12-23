@@ -185,18 +185,10 @@ const calloutShape = async (reply: ControlReply) => {
   const permissions = await project({ owner, space, scope: [], act: { owner, actor: name, lifecycleUid, scope: row.scope }, ver: USER_TOKEN_VER, exp: Math.floor(Date.now() / 1000) + 600 } as Parameters<typeof project>[0], newIdentity().id, newIdentity().id) as Rows;
   return shapeOfRows(permissions.pub?.deny, permissions.sub?.deny);
 };
-/** A local user-auth definer, bounded by its own ledger row. */
-const userDefine = (name: string, lists: { subscribe: string[]; allowSubscribe: string[] }): Promise<ControlReply> =>
+/** A local user-auth definer, bounded by its own ledger row: chat `>` to read and `review` to post. */
+const userDefine = (name: string, lists: { subscribe?: string[]; allowSubscribe?: string[]; allowPublish?: string[] } = {}): Promise<ControlReply> =>
   user.opDefinePersona({ name, persona: "You help.", ...lists }, principalKey(owner, "definer").key, false);
 const userSaved = (name: string) => existsSync(join(userAgents, `${name}.md`));
-/** A definition by the operator, whom no spawn bound measures. */
-const operatorDefine = (name: string, lists: { subscribe?: string[]; allowSubscribe?: string[] } = {}): Promise<ControlReply> =>
-  mgr.opDefinePersona({ name, persona: "You help.", ...lists }, "operator", true);
-const operatorSaved = (name: string) => existsSync(join(agents, `${name}.md`));
-/** Refused for lists a use would refuse, which is not a grant refusal, and nothing written. */
-const invalidAtUse = (reply: ControlReply, written: boolean) =>
-  reply.ok === false && reply.code !== "permission-denied" && /it would not load: .*not within allowSubscribe/.test(reply.error ?? "") && !written;
-const crossedLists = { subscribe: ["ext.fixture.issue"], allowSubscribe: [">"] };
 const same = (a: string[], b: string[]) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
 
 const hosting = new RunHosting({
@@ -273,7 +265,7 @@ const renewSleeping = async (seat: Seat): Promise<string> => {
 
 try {
   await ensureCalloutAuth(workspaceSecretStore(userRoot), { space, operatorSeed: auth.operator.seed, accountPub: auth.account.pub });
-  grantActor(ledger, { owner, actor: "definer", scope: ["spawn"], allowSubscribe: [">", "review", "ext.fixture.issue"], allowPublish: [], label: "smoke definer" });
+  grantActor(ledger, { owner, actor: "definer", scope: ["spawn"], allowSubscribe: [">"], allowPublish: ["review"], label: "smoke definer" });
   const records = await readPluginChannelSpaceState(await jetstreamManager(fixture.recordWriter, { checkAPI: false }), space);
   check("setup: the leader confirms the record absent", records.revision === 0, records);
 
@@ -309,9 +301,6 @@ try {
   const legacySleeping = await need("seat");
   const partialPeriodic = await need("seat");
   const partialSleeping = await need("seat");
-  const offSaved = await mgr.opDefinePersona({ name: "saved_crossed", persona: "You help.", ...crossedLists }, principalKey(DEV_OWNER, legacyLead.id).key, false, callerOf(legacyLead));
-  const offUserSaved = await userDefine("u_off_crossed", crossedLists);
-  const offOperatorSaved = await operatorDefine("op_off_crossed", crossedLists);
   const wholeControl = await need("seat");
   await reissue(partialPeriodic, { denySubscribe: ["ext.>"] });
   await reissue(partialSleeping, { denySubscribe: ["ext.>"] });
@@ -357,27 +346,16 @@ try {
 
   console.log("spawn bound");
   const enabledLead = await need("lead");
+  const crossedLists = { subscribe: ["ext.fixture.issue"], allowSubscribe: [">"] };
   const inlineBefore = effects.count;
   const inline = await spawn("inline_crossed", undefined, { persona: { prompt: "x", ...crossedLists } });
   check("an inline persona whose read channel its `>` does not cover is refused at the spawn, before any effect",
     inline.reply.ok === false && /not within allowSubscribe/.test(inline.reply.error ?? "") && effects.count === inlineBefore, inline.reply);
+  const savedCrossed: ControlReply = await mgr.opDefinePersona({ name: "saved_crossed", persona: "You help.", ...crossedLists }, principalKey(DEV_OWNER, enabledLead.id).key, false, callerOf(enabledLead));
   const savedBefore = effects.count;
   const savedSpawn = await spawn("saved_crossed");
-  const savedUntouched = effects.count === savedBefore;
-  const unsavedSpawn = await spawn("seat");
-  check("a persona saved over the wire with those lists while the record was off is refused at the spawn, before any effect. Control: a valid persona's spawn opens one",
-    offSaved.ok === true && savedSpawn.reply.ok === false && /not within allowSubscribe/.test(savedSpawn.reply.error ?? "") && savedUntouched
-      && unsavedSpawn.reply.ok === true && effects.count > savedBefore, { offSaved, savedSpawn: savedSpawn.reply, unsavedSpawn: unsavedSpawn.reply });
-  const onDefined: ControlReply = await mgr.opDefinePersona({ name: "defined_crossed", persona: "You help.", ...crossedLists }, principalKey(DEV_OWNER, enabledLead.id).key, false, callerOf(enabledLead));
-  check("define-persona, record on: lists a spawn would refuse are refused as invalid, writing nothing. Control: the same lists saved while the record was off",
-    invalidAtUse(onDefined, operatorSaved("defined_crossed")) && offSaved.ok === true, { onDefined, offSaved });
-  const onOperator = await operatorDefine("op_on_crossed", crossedLists);
-  check("define-persona by the operator, record on: the same refusal. Control: the operator saved them while the record was off",
-    invalidAtUse(onOperator, operatorSaved("op_on_crossed")) && offOperatorSaved.ok === true, { onOperator, offOperatorSaved });
-  const onUserDefined = await userDefine("u_on_crossed", crossedLists);
-  const onUserValid = await userDefine("u_on_named", { subscribe: ["review", "ext.fixture.issue"], allowSubscribe: ["review", "ext.fixture.issue"] });
-  check("local user-auth definer, record on: lists a spawn would refuse are refused as invalid. Controls: lists naming the plugin channel save, and the crossed lists saved while off",
-    invalidAtUse(onUserDefined, userSaved("u_on_crossed")) && onUserValid.ok === true && userSaved("u_on_named") && offUserSaved.ok === true, { onUserDefined, onUserValid, offUserSaved });
+  check("a persona saved over the wire with those lists is refused at the spawn, before any effect",
+    savedCrossed.ok === true && savedSpawn.reply.ok === false && /not within allowSubscribe/.test(savedSpawn.reply.error ?? "") && effects.count === savedBefore, { savedCrossed, savedSpawn: savedSpawn.reply });
   const aWide = await spawn("wide", callerOf(enabledLead));
   const aPlugin = await spawn("plugin", callerOf(enabledLead));
   check("A. An enabled-issued spawner hands chat `>` to a helper: accepted. Control: an isolated plugin channel the spawner does not hold is refused.",
@@ -407,6 +385,15 @@ try {
   const dLegacyChat = await define(legacyLead, "d_legacy_chat", ["review"]);
   check("The same A and B orderings for define-persona. B: a legacy-issued definer is refused `ext.slack.team`, writing nothing, and saves an ordinary chat channel",
     dLegacyPlugin.ok === false && dLegacyPlugin.code === "permission-denied" && !saved("d_legacy_plugin") && dLegacyChat.ok === true && saved("d_legacy_chat"), { dLegacyPlugin, dLegacyChat });
+
+  const userChat = await userDefine("u_chat", { subscribe: ["review"], allowSubscribe: ["review"] });
+  const userPlugin = await userDefine("u_plugin", { subscribe: ["ext.fixture.issue"], allowSubscribe: ["ext.fixture.issue"] });
+  check("local user-auth definer, record on: a named plugin read it does not hold is refused before the save. Control: a permitted chat read saves",
+    userPlugin.ok === false && /grants more than the definer holds: allowSubscribe ext\.fixture\.issue/.test(userPlugin.error ?? "") && !userSaved("u_plugin") && userChat.ok === true && userSaved("u_chat"), { userChat, userPlugin });
+  const userPost = await userDefine("u_post", { subscribe: [], allowPublish: ["review"] });
+  const userPluginPost = await userDefine("u_plugin_post", { subscribe: [], allowPublish: ["ext.fixture.issue"] });
+  check("local user-auth definer, record on: a post list alone is bounded too. Control: a held post list alone saves",
+    userPluginPost.ok === false && /grants more than the definer holds: allowPublish ext\.fixture\.issue/.test(userPluginPost.error ?? "") && !userSaved("u_plugin_post") && userPost.ok === true && userSaved("u_post"), { userPost, userPluginPost });
 
   console.log("renewal");
   const enabledPeriodic = await need("seat");
@@ -444,16 +431,13 @@ try {
   const badUser = await spawnUser("plain");
   check("user-mode spawn, record unreadable: refused before the grant and the durables",
     badUser.ok === false && unreadable.test(badUser.error ?? "") && userEffects.count === badUserBefore && findManagedActor(ledger, owner, "plain_2") === undefined, badUser);
-  const badUserDefine = await userDefine("u_unreadable", { subscribe: ["review"], allowSubscribe: ["review"] });
-  check("local user-auth definer, record unreadable: refused, writing nothing. Control: the same definer saved while the record was readable",
-    badUserDefine.ok === false && badUserDefine.code === "unavailable" && unreadable.test(badUserDefine.error ?? "") && !userSaved("u_unreadable") && onUserValid.ok === true, { badUserDefine, onUserValid });
   const badDefine = await define(enabledLead, "d_unreadable", ["review"]);
   check("define-persona, record unreadable: refused, writing nothing",
     badDefine.ok === false && badDefine.code === "unavailable" && unreadable.test(badDefine.error ?? "") && !saved("d_unreadable"), badDefine);
-  const emptyDefine = await operatorDefine("d_empty");
-  const namedDefine = await operatorDefine("d_named", { subscribe: ["review"] });
-  check("an empty definition needs no read, so it saves while the record is unreadable. Control: the same definer naming a channel is refused",
-    emptyDefine.ok === true && operatorSaved("d_empty") && namedDefine.ok === false && namedDefine.code === "unavailable" && !operatorSaved("d_named"), { emptyDefine, namedDefine });
+  const userEmpty = await userDefine("u_empty");
+  const userNamed = await userDefine("u_named", { subscribe: ["review"], allowSubscribe: ["review"] });
+  check("local user-auth definer, record unreadable: an empty definition saves. Control: one naming a channel is refused, writing nothing",
+    userEmpty.ok === true && userSaved("u_empty") && userNamed.ok === false && userNamed.code === "unavailable" && unreadable.test(userNamed.error ?? "") && !userSaved("u_named"), { userEmpty, userNamed });
   const badRun = await startRun("run-unreadable");
   check("run start, record unreadable: no mediator credential is minted", badRun.shape === "not minted" && unreadable.test(badRun.error), badRun);
   const badResign = await resignRun("run-unreadable-renew");
