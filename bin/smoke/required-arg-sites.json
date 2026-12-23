@@ -162,6 +162,8 @@
   "implementations/manager/smoke/keyed-review-window.smoke.ts": 4,
   "implementations/manager/smoke/keyed-submission-native.smoke.ts": 3,
   "implementations/manager/smoke/launch-reads.smoke.ts": 1,
+  "implementations/manager/smoke/lease-diagnosis-callers.smoke.ts": 1,
+  "implementations/manager/smoke/lease-diagnosis-mode.smoke.ts": 1,
   "implementations/manager/smoke/lease-renew-no-answer.smoke.ts": 1,
   "implementations/manager/smoke/managed-event-payloads.smoke.ts": 1,
   "implementations/manager/smoke/manager-deregister.smoke.ts": 2,

@@ -93,6 +93,15 @@ Wildcards are valid in `allowSubscribe`, `allowPublish`, and `subscribe` where s
 | `cotal auth grant` | Per-user interactive grants in user-auth spaces. | [Authentication](cli-auth.mdx) |
 | `cotal auth mint` | Static credential profiles (`agent`, `observer`, `admin`). | [Authentication](cli-auth.mdx) |
 
+A manager that holds the space's signing key reads the space's plugin channel record from the broker before it mints access for a spawn or a chat session, and before it mints a workflow run's mediator credential.
+It checks and mints for what the record says.
+A persona definition mints no agent credential. When it has to fit its definer's grant, the read access it would get and its post list are bounded under the same record. The read access is `allowSubscribe`, or `subscribe` where that list is empty. Saving checks `subscribe` against that list as if plugin channels were off, so a plugin channel requested under chat `>` is saved.
+Some definitions need no grant. One that names no read or post channel, capability or `endpoints` field is saved without a read. An exempt definer on a static space, such as an operator, is not bounded and needs no read, and an open space bounds nothing. With per-user authentication an admin is still bounded on a plugin channel it does not hold while plugin channels are on. A definer with no grant can hand nothing on and is refused without a read.
+A saved persona is not a grant. A spawn checks it again and refuses one that is invalid at use, such as a plugin channel that only chat `>` would cover.
+When the record cannot be read, a spawn, chat session, run start or definition that needs it is refused with `plugin-channel-state-unavailable`.
+Renewing a static agent's credential keeps the plugin channel setting the credential was first issued with. Re-signing a run's mediator credential follows the current record. A periodic renewal that cannot read the record logs `! run-mediator renewal for <id>: <reason>` and keeps the credential it has.
+A manager under a hosted user authority holds no signing key and reads nothing itself. The stock auth host reads the record when it enrolls an agent. The run mediator credential that host issues does not yet follow the setting.
+
 ## Delivery classes
 
 Each channel has a `deliveryClass` of `live` or `durable`, defined in [SPEC §4](../SPEC.md#4-delivery-modes) and [§7](../SPEC.md#7-channels).
