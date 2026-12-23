@@ -51,8 +51,8 @@ async function registerAfterContention<T>(register: () => Promise<T>, deadline: 
   }
 }
 
-/** How long one batch of contract reads is asked again after a timeout. The background service stops a start that reports
- *  nothing new for 90 seconds, so this gives up before that and the refusal names the read. */
+/** After this long, a read of the batch that times out is not asked again. An attempt already under way still ends by its own
+ *  timeout. That leaves room before the background service stops a start that reports nothing new for 90 seconds. */
 const CONTRACT_REREAD_MS = 60_000;
 
 async function verifyContractArtifacts(
@@ -67,7 +67,7 @@ async function verifyContractArtifacts(
     const deadline = Date.now() + CONTRACT_REREAD_MS;
     let rereading = false;
     // The store is addressed by content and every read verifies its bytes, so a read that got no answer in time can be
-    // asked again. Any other failure ends the start at once, and a timeout is never taken for an absent artifact.
+    // asked again. No other failure is, and a timeout is never taken for an absent artifact.
     const read = async (digestHex: string): Promise<Uint8Array | undefined> => {
       for (;;) {
         try {

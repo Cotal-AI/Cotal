@@ -233,7 +233,7 @@ try {
   assert.equal((await gate.observe())!.state, "open");
   console.log("  ✓ a stall during the contract reads delays the registration and does not end it");
 
-  // A connection that ends is not a timeout: the same step refuses at once.
+  // A connection that ends is not a timeout: its reads are not asked again.
   const beforeEnd = logged.length;
   const sinceEnd = (): string[] => logged.slice(beforeEnd);
   stalled = () => {
@@ -244,7 +244,7 @@ try {
   await assert.rejects(registerRemoteManagerAuthority({ ...base, server: `nats://127.0.0.1:${address.port}`, prepareCreds: await executorCreds(120), evict: async holders => holders.map(() => true) }),
     /the contract-store read for [0-9a-f]{64} failed/);
   assert.ok(!sinceEnd().some(line => /asking again$/.test(line)), "a read that failed for another reason is not asked again");
-  console.log("  ✓ a contract read that fails for another reason still ends the start at once");
+  console.log("  ✓ a contract read that fails for another reason is not asked again and ends the start");
 } finally {
   console.error = originalError;
   sampleRunning = false;
