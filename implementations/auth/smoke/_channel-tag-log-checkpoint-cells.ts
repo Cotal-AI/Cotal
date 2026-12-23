@@ -505,16 +505,17 @@ async function refusedCheckpointForms(broker: HostedAuthFixture, account: Hosted
         const reply = await request.call(this, subject, data, options);
         if (subject !== get || !(data instanceof Uint8Array) || JSON.parse(Buffer.from(data).toString()).seq !== first.position) return reply;
         const raw = reply.json<{ message: { data: string; hdrs?: string } }>();
-        const body = JSON.parse(Buffer.from(raw.message.data, "base64").toString()) as RequestCheckpoint & { extra?: true };
-        if (variant === "head") body.head = { ...body.head, fence: body.head.fence + 1 };
-        if (variant === "row-less") body.rows = body.rows.slice(1);
+        const checkpoint = JSON.parse(Buffer.from(raw.message.data, "base64").toString()) as RequestCheckpoint;
+        let body: RequestCheckpoint | (RequestCheckpoint & { extra: true }) = checkpoint;
+        if (variant === "head") body = { ...checkpoint, head: { ...checkpoint.head, fence: checkpoint.head.fence + 1 } };
+        if (variant === "row-less") body = { ...checkpoint, rows: checkpoint.rows.slice(1) };
         if (variant === "slots") {
-          const row = body.rows[0];
+          const row = checkpoint.rows[0];
           assert(row);
-          body.rows = [{ ...row, slots: row.slots + 1 }, ...body.rows.slice(1)];
+          body = { ...checkpoint, rows: checkpoint.rows.map((current, index) => index === 0 ? { ...current, slots: row.slots + 1 } : current) };
         }
-        if (variant === "before-digest") body.before = { ...body.before, digest: "0".repeat(64) };
-        if (variant === "extra") body.extra = true;
+        if (variant === "before-digest") body = { ...checkpoint, before: { ...checkpoint.before, digest: "0".repeat(64) } };
+        if (variant === "extra") body = { ...checkpoint, extra: true };
         const message = { ...raw.message, data: Buffer.from(JSON.stringify(body)).toString("base64") };
         if (variant === "rollup") {
           assert(message.hdrs);
