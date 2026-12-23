@@ -110,6 +110,14 @@ const head = (relay: TurnRelay): string | undefined => relay.turnPendingFor(seat
     { results, settled, remaining: [...rows.keys()] });
 }
 
+{
+  const { relay, rows, settled } = rig();
+  put(rows, pending("ordinary-goal", 1, { run: "run-identity", step: "/ask:size#0", ask: { token: "different-token" } }));
+  const matched = await relay.settleAnsweredAsk({ runId: "run-identity", stepKey: "/ask:size#0", token: "different-token" });
+  check("the immediate answer path keeps an ask-shaped ordinary turn whose relay goal is not the attempt token",
+    !matched && rows.has("ordinary-goal") && settled.length === 0, { matched, remaining: [...rows.keys()] });
+}
+
 const observed = await promisify(execFile)(process.execPath, [...process.execArgv, new URL("./answered-ask-turn.observation.ts", import.meta.url).pathname], {
   timeout: 60_000,
   maxBuffer: 1024 * 1024,
@@ -129,12 +137,48 @@ check("the runtime resolver's accepted answer reaches the real Manager completio
     turnRelay: { settleAnsweredAsk: async () => { throw new Error("relay save failed"); } },
   } as unknown as Manager;
   Object.setPrototypeOf(fake, Manager.prototype);
-  const got = await (Manager.prototype as unknown as {
-    afterRunAnswer(this: Manager, input: { runId: string; stepKey: string }, result: unknown): Promise<unknown>;
-  }).afterRunAnswer.call(fake, { runId: "run", stepKey: "/ask:size#0" }, accepted);
-  console.error = originalError;
+  let got: unknown;
+  try {
+    got = await (Manager.prototype as unknown as {
+      afterRunAnswer(this: Manager, input: { runId: string; stepKey: string }, result: unknown): Promise<unknown>;
+    }).afterRunAnswer.call(fake, { runId: "run", stepKey: "/ask:size#0" }, accepted);
+  } finally { console.error = originalError; }
   check("a failed immediate relay settle logs the failure but still reports the durably accepted answer",
     got === accepted && logged.some((line) => line.includes("relay save failed")), logged);
+}
+
+{
+  const { relay, rows, settled } = rig();
+  put(rows, pending("ordinary-goal", 1, { run: "run-reconcile", step: "/ask:size#0", ask: { token: "different-token" } }));
+  const original = relay.reconcileAnsweredAsks;
+  let durableReads = 0;
+  relay.reconcileAnsweredAsks = async () => {
+    for (const row of rows.values()) {
+      const payload = JSON.parse(row.payload) as { ask?: { token?: string } };
+      if (payload.ask?.token === row.goalId) durableReads += 1;
+    }
+  };
+  await relay.reconcileAnsweredAsks(seat);
+  relay.reconcileAnsweredAsks = original;
+  check("the pull reconciliation keeps an ask-shaped ordinary turn whose relay goal is not the attempt token",
+    durableReads === 0 && rows.has("ordinary-goal") && settled.length === 0, { durableReads, remaining: [...rows.keys()] });
+}
+
+{
+  const { relay, rows, settled } = rig();
+  put(rows, pending("ask-1", 1, { run: "run-isolation", step: "/ask:first#0", ask: { token: "ask-1" } }));
+  put(rows, pending("ask-2", 2, { run: "run-isolation", step: "/ask:second#0", ask: { token: "ask-2" } }));
+  put(rows, pending("turn-3", 3, { run: "run-isolation", step: "/turn:third#0" }));
+  const original = relay.reconcileAnsweredAsks;
+  relay.reconcileAnsweredAsks = async () => {
+    try { rows.delete("ask-1"); throw new Error("ask-1 hold expired"); } catch { /* isolate the first candidate */ }
+    await relay.settleAnsweredAsk({ runId: "run-isolation", stepKey: "/ask:second#0", token: "ask-2" });
+  };
+  await relay.reconcileAnsweredAsks(seat);
+  relay.reconcileAnsweredAsks = original;
+  check("one failing candidate does not stop a later answered ask from retiring, leaving turn 3 behind the failed ask",
+    settled.join() === "ask-2:done" && head(relay) === "turn-3",
+    { settled, head: head(relay), remaining: [...rows.keys()] });
 }
 
 {
@@ -149,15 +193,17 @@ check("the runtime resolver's accepted answer reaches the real Manager completio
     },
   } as unknown as Manager;
   Object.setPrototypeOf(fake, Manager.prototype);
-  const got = await (Manager.prototype as unknown as {
-    serveTurnPending(this: Manager, caller: typeof seat): Promise<typeof pendingReply>;
-  }).serveTurnPending.call(fake, seat);
-  console.error = originalError;
+  let got: typeof pendingReply;
+  try {
+    got = await (Manager.prototype as unknown as {
+      serveTurnPending(this: Manager, caller: typeof seat): Promise<typeof pendingReply>;
+    }).serveTurnPending.call(fake, seat);
+  } finally { console.error = originalError; }
   check("a failed answer reconcile logs the failure and still serves the pending snapshot",
     got === pendingReply && logged.some((line) => line.includes("settle read failed")), logged);
 }
 
-const expected = 7;
+const expected = 10;
 console.log(`\n${fail === 0 && pass === expected ? "ANSWERED ASK TURN SMOKE OK" : "ANSWERED ASK TURN SMOKE FAILED"} (${pass} passed, ${fail} failed)`);
 if (pass + fail !== expected) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${expected} cells`);

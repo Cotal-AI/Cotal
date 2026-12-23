@@ -1,7 +1,7 @@
 import { jetstream } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
-  EpEnvelopeError, rejectionText, digestIdToken, submissionFingerprint, goalRefOf,
+  EpEnvelopeError, rejectionText, digestIdToken, submissionFingerprint, goalRefOf, assertIdToken,
   bindGoal, createGoal, recordGoalIndex, clearGoalIndex, readGoalResult, readGoalStatus,
   readGoalSpec, commitGoalResult, requestGoalCancel, goalAlreadyTerminal, transitionGoal,
   settleGoalUncertain, GOAL_TERMINAL_STATES, MAX_SCHEDULE_MS, mintCheckpoint,
@@ -485,13 +485,17 @@ export class TurnRelay {
       let token: string | undefined;
       try {
         const payload = JSON.parse(pending.payload) as { ask?: { token?: unknown } };
-        if (typeof payload.ask?.token === "string") token = payload.ask.token;
+        if (typeof payload.ask?.token === "string" && payload.ask.token === pending.goalId) token = assertIdToken(payload.ask.token, "ask token");
       } catch { /* An opaque turn is not an ask relay. */ }
       if (token === undefined) continue;
-      const settle = await readCheckpointSettle(gw.ctx.jsm, this.deps.space, { endpoint: pending.ref.endpoint, token });
-      if (settle?.settle !== "resumed" || settle.answerId === undefined) continue;
-      const key = goalKey(pending.ref);
-      if (this.pendingTurns.get(key) === pending) await this.completeTurnOnce(key, pending, "done");
+      try {
+        const settle = await readCheckpointSettle(gw.ctx.jsm, this.deps.space, { endpoint: pending.ref.endpoint, token });
+        if (settle?.settle !== "resumed" || settle.answerId === undefined) continue;
+        const key = goalKey(pending.ref);
+        if (this.pendingTurns.get(key) === pending) await this.completeTurnOnce(key, pending, "done");
+      } catch (error) {
+        console.error(`! answered ask relay ${pending.goalId} reconciliation: ${rejectionText(error)}`);
+      }
     }
   }
   /** A seat names a turn by goal id alone when it yields, so one incarnation holding two callers'
@@ -539,7 +543,7 @@ export class TurnRelay {
     const matches = [...this.pendingTurns.entries()].filter(([, pending]) => {
       try {
         const payload = JSON.parse(pending.payload) as { run?: unknown; step?: unknown; ask?: { token?: unknown } };
-        return payload.run === args.runId && payload.step === args.stepKey && payload.ask?.token === args.token;
+        return pending.goalId === args.token && payload.run === args.runId && payload.step === args.stepKey && payload.ask?.token === args.token;
       } catch { return false; }
     });
     if (matches.length === 0) return false;
