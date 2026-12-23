@@ -15,5 +15,5 @@ for (const [name, run] of policyChangeCells) {
 }
 
 const total = suite.passed() + suite.failed();
-if (total !== 27) suite.check(`cell count: ran ${total}, expected 27`, false);
+if (total !== 29) suite.check(`cell count: ran ${total}, expected 29`, false);
 suite.finish();

@@ -12,7 +12,8 @@ export type PolicyLifecycleRun = {
   readonly missed: readonly string[];
 };
 
-export type PolicyRunProgress = { readonly step: PolicyRunStep; readonly ackAt: number | null; readonly missed: boolean };
+/** `missed` names the obligations whose own target this acknowledgement came after. Each counts from its own commit, so one acknowledgement can be late for one and in time for another. */
+export type PolicyRunProgress = { readonly step: PolicyRunStep; readonly ackAt: number | null; readonly missed: readonly string[] };
 export type PolicyRunAdvance = { readonly status: "next"; readonly run: PolicyLifecycleRun } | { readonly status: "restart" | "unchanged" };
 
 const ORDER: readonly PolicyRunStep[] = ["revoke", "evict", "consumer", "purge", "complete"];
@@ -52,7 +53,7 @@ export function parsePolicyLifecycleRun(value: unknown): PolicyLifecycleRun {
   return { v: 1, lifecycle: lifecycle(row.lifecycle), ids: runIds, readSteps: row.readSteps, step: runStep, ackAt, missed };
 }
 
-function sameIds(left: readonly string[], right: readonly string[]): boolean {
+export function sameIds(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
@@ -74,13 +75,14 @@ function nextStep(current: PolicyRunStep, readSteps: boolean): PolicyRunStep | u
 
 export function advanceRun(stored: PolicyLifecycleRun, read: PolicyLifecycleRun, record: OpenPolicyRecord, progress: PolicyRunProgress): PolicyRunAdvance {
   if (!object(progress) || Object.keys(progress).length !== 3 || !Object.hasOwn(progress, "step") || !Object.hasOwn(progress, "ackAt")
-    || !Object.hasOwn(progress, "missed") || typeof progress.missed !== "boolean") return { status: "restart" };
+    || !Object.hasOwn(progress, "missed") || !Array.isArray(progress.missed)) return { status: "restart" };
   const current = parsePolicyLifecycleRun(stored), observed = parsePolicyLifecycleRun(read), progressStep = step(progress.step);
   if (!isSameRun(current, observed) || !sameIds(observed.ids, record.ids) || observed.readSteps !== record.readSteps) return { status: "restart" };
   const allowed = nextStep(observed.step, observed.readSteps);
   if (progressStep !== observed.step && progressStep !== allowed) return { status: "restart" };
   if (ORDER.indexOf(progressStep) >= ORDER.indexOf("evict") && (progress.ackAt === null || !Number.isSafeInteger(progress.ackAt) || progress.ackAt <= 0)) return { status: "restart" };
-  const missed = progress.missed ? [...new Set([...observed.missed, ...observed.ids])].sort() : [...observed.missed];
+  if (progress.missed.length > 0 && (progress.ackAt === null || progress.missed.some(id => !observed.ids.includes(id)))) return { status: "restart" };
+  const missed = [...new Set([...observed.missed, ...progress.missed])].sort();
   const run = parsePolicyLifecycleRun({ ...observed, step: progressStep, ackAt: progress.ackAt, missed });
   return isSameRun(run, observed) ? { status: "unchanged" } : { status: "next", run };
 }

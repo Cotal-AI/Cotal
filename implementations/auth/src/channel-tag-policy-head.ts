@@ -463,10 +463,11 @@ function updateForSettlements(document: PolicyChangeDocument, runs: readonly Pol
       return { ...obligation, mark: { ...storedMark, replacement: "made" as const } };
     }
     if (run === undefined || obligation.mark.state === "closed") return obligation;
+    // A confirmed obligation has its answer. A later run on the lifecycle works for another change and cannot make it late.
+    const targetMissed = obligation.mark.state === "open" ? run.missed.includes(obligation.id) : obligation.mark.targetMissed;
     const mark = closing.has(obligation.lifecycle)
-      ? { state: "closed" as const, targetMissed: obligation.mark.state === "open" ? run.missed.includes(obligation.id) : obligation.mark.targetMissed || run.missed.includes(obligation.id),
-          close, replacement: replacementAllowed.has(obligation.lifecycle) ? "allowed" as const : "refused" as const }
-      : { state: "confirmed" as const, targetMissed: obligation.mark.state === "open" ? run.missed.includes(obligation.id) : obligation.mark.targetMissed || run.missed.includes(obligation.id) };
+      ? { state: "closed" as const, targetMissed, close, replacement: replacementAllowed.has(obligation.lifecycle) ? "allowed" as const : "refused" as const }
+      : { state: "confirmed" as const, targetMissed };
     return { ...obligation, mark };
   });
   return parsePolicyChangeDocument({ ...document, obligations });
@@ -504,6 +505,7 @@ export function settle(head: RegistrationHead, documents: PolicyDocumentBytes, i
     })) return { status: "restart" };
   }
   const servedRevision = input.servedRevision === undefined ? undefined : revision(input.servedRevision);
+  if (servedRevision !== undefined && below(policyOf(head).revision, servedRevision)) return { status: "restart" };
   if (input.runs.length === 0 && servedRevision === undefined && replacements.length === 0) return { status: "unchanged" };
   const closing = new Set(parsedRuns.flatMap(run => {
     const record = openRecord(allDocuments, run.lifecycle) ?? fail("settlement record disappeared");

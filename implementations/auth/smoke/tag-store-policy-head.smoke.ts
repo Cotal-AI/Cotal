@@ -495,7 +495,7 @@ function settlementSteps() {
   assert.deepEqual(recordOf(late, uid).ids, recordOf(joined, uid).ids, "and the record stays open with every id");
   assert.equal(status(settled(closed, run)), "restart", "an absent record writes nothing");
   assert.equal(status(settled(head, { ...run, lifecycle: lifecycle(2) })), "restart", "a run of a lifecycle with no record writes nothing");
-  const begun = startRun(undefined, record), moved = advanceRun(begun, begun, record, { step: "evict", ackAt: 1_700_000_000_500, missed: false });
+  const begun = startRun(undefined, record), moved = advanceRun(begun, begun, record, { step: "evict", ackAt: 1_700_000_000_500, missed: [] });
   assert.ok(moved.status === "next");
   assert.deepEqual(moved.run, { ...begun, step: "evict", ackAt: 1_700_000_000_500 }, "progress changes the step and the acknowledgement and nothing else");
   assert.equal(status(settled(head, moved.run)), "restart", "a run that is not complete settles nothing");

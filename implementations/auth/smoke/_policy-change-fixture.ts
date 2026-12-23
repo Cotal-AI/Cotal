@@ -27,20 +27,20 @@ export function recordIn(documents: readonly PolicyChangeDocument[], lifecycle: 
   return record;
 }
 
-/** A run of the record at each of its steps, first to last, each step through the shipped function. `late` marks the acknowledgement of its kick as too late. */
-export function runSteps(record: OpenPolicyRecord, stored?: PolicyLifecycleRun, late = false): [PolicyLifecycleRun, ...PolicyLifecycleRun[]] {
+/** A run of the record at each of its steps, first to last, each step through the shipped function. `late` names the obligations that the acknowledgement of its kick comes too late for. */
+export function runSteps(record: OpenPolicyRecord, stored?: PolicyLifecycleRun, late: readonly string[] = []): [PolicyLifecycleRun, ...PolicyLifecycleRun[]] {
   const steps: readonly PolicyRunStep[] = record.readSteps ? ["evict", "consumer", "purge", "complete"] : ["evict", "complete"];
   let run = startRun(stored, record);
   const runs: [PolicyLifecycleRun, ...PolicyLifecycleRun[]] = [run];
   for (const step of steps) {
-    const moved = advanceRun(run, run, record, { step, ackAt: ACKNOWLEDGED, missed: late && step === "evict" });
+    const moved = advanceRun(run, run, record, { step, ackAt: ACKNOWLEDGED, missed: step === "evict" ? late : [] });
     if (moved.status !== "next") throw new Error(`the run answered ${moved.status} at ${step}`);
     run = moved.run;
     runs.push(run);
   }
   return runs;
 }
-export const completeRun = (record: OpenPolicyRecord, stored?: PolicyLifecycleRun, late = false): PolicyLifecycleRun => {
+export const completeRun = (record: OpenPolicyRecord, stored?: PolicyLifecycleRun, late: readonly string[] = []): PolicyLifecycleRun => {
   const runs = runSteps(record, stored, late);
   return runs[runs.length - 1] ?? runs[0];
 };

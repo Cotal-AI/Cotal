@@ -1,7 +1,7 @@
 import type { RegistrationHead } from "./channel-tag-store.js";
 import { changeKey, type PolicyChangeEntry } from "./channel-tag-policy-head.js";
-import { openRecord, readPolicyChangeDocument, type CutChangeDocument, type PolicyChangeDocument, type PolicyDocumentBytes } from "./policy-change-document.js";
-import type { PolicyLifecycleRun } from "./policy-lifecycle-run.js";
+import { openRecord, readPolicyChangeDocument, type CutChangeDocument, type PolicyChangeDocument, type PolicyDocumentBytes, type PolicyObligation } from "./policy-change-document.js";
+import { sameIds, type PolicyLifecycleRun } from "./policy-lifecycle-run.js";
 
 export type CutWaiting = "eviction" | "consumer" | "purge" | "decision" | "earlier-narrowing";
 export type CutStanding =
@@ -21,15 +21,27 @@ function readChange(head: RegistrationHead, documents: PolicyDocumentBytes, chan
   return read.status === "read" ? read.document : read;
 }
 
-function ownWaiting(document: CutChangeDocument, runs: Readonly<Record<string, PolicyLifecycleRun>>): CutWaiting[] {
+const runNaming = (runs: Readonly<Record<string, PolicyLifecycleRun>>, obligation: PolicyObligation): PolicyLifecycleRun | undefined => {
+  const run = runs[obligation.lifecycle];
+  return run?.ids.includes(obligation.id) === true ? run : undefined;
+};
+
+/**
+ * The steps left before a settle can take each open obligation in. They are the steps of its whole record, because one run does the
+ * work of every change on the lifecycle. A complete run needs only its settle, so its last step stays named until then. Any other run
+ * from before a join starts again.
+ */
+function ownWaiting(document: CutChangeDocument, documents: readonly PolicyChangeDocument[], runs: Readonly<Record<string, PolicyLifecycleRun>>): CutWaiting[] {
   const waiting: CutWaiting[] = [];
   for (const obligation of document.obligations) {
     if (obligation.mark.state !== "open") continue;
-    const run = runs[obligation.lifecycle];
-    const names = run?.ids.includes(obligation.id) === true;
-    if (!names || run.step === "revoke" || run.step === "evict" || !obligation.readSteps && run.step === "complete") waiting.push("eviction");
-    if (obligation.readSteps && (!names || ["revoke", "evict", "consumer"].includes(run.step))) waiting.push("consumer");
-    if (obligation.readSteps) waiting.push("purge");
+    const record = openRecord(documents, obligation.lifecycle), named = runNaming(runs, obligation);
+    if (record === undefined || "status" in record) return fail("an open obligation has no readable record");
+    const run = named !== undefined && (named.step === "complete" || sameIds(named.ids, record.ids)) ? named : undefined;
+    const step = run?.step ?? "revoke", reads = run?.readSteps ?? record.readSteps;
+    if (step === "revoke" || step === "evict" || !reads) waiting.push("eviction");
+    if (reads && step !== "purge" && step !== "complete") waiting.push("consumer");
+    if (reads) waiting.push("purge");
   }
   if (!document.decisionsServed && document.decisions.length > 0) waiting.push("decision");
   return waiting;
@@ -76,11 +88,11 @@ export function cutStanding(head: RegistrationHead, documents: PolicyDocumentByt
       return results.some(row => !waitSatisfied([row.id], row.lifecycle, source.revision, all))
         || end.decisions.some(row => row.principal.kind === wait.principal.kind && row.principal.id === wait.principal.id) && !end.decisionsServed;
     });
-  const waiting = [...new Set([...ownWaiting(source, runs), ...(earlier ? ["earlier-narrowing" as const] : [])])];
+  const waiting = [...new Set([...ownWaiting(source, all, runs), ...(earlier ? ["earlier-narrowing" as const] : [])])];
   const reissued = new Set(source.obligations.filter(row => {
     const mark = row.mark;
     return mark.state === "closed" && mark.replacement === "made";
   }).map(row => row.lifecycle)).size;
   return { status: "read", affected: source.affected, reissued,
-    targetMissed: source.obligations.some(row => row.mark.state !== "open" && row.mark.targetMissed), waiting, inForce: waiting.length === 0 };
+    targetMissed: source.obligations.some(row => row.mark.state === "open" ? runNaming(runs, row)?.missed.includes(row.id) === true : row.mark.targetMissed), waiting, inForce: waiting.length === 0 };
 }

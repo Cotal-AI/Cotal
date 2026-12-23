@@ -108,7 +108,7 @@ function world(extra: Record<string, unknown> = {}) {
   const resolve = (head: RegistrationHead, n: number, ...results: EndResult[]): RegistrationHead => landed(extended(head, n, { results }));
   const sweep = (head: RegistrationHead, n: number): RegistrationHead => landed(extended(head, n, { swept: true }));
   const finishedEnd = (head: RegistrationHead, n: number): RegistrationHead => sweep(end(head, n, { person: person(n) }), n);
-  const runOf = (head: RegistrationHead, n: number, stored?: PolicyLifecycleRun, late = false): PolicyLifecycleRun => completeRun(recordOf(head, lifecycle(n)), stored, late);
+  const runOf = (head: RegistrationHead, n: number, stored?: PolicyLifecycleRun, late: readonly string[] = []): PolicyLifecycleRun => completeRun(recordOf(head, lifecycle(n)), stored, late);
   const settled = (head: RegistrationHead, edit: Partial<Parameters<typeof settle>[2]>, held: PolicyDocumentBytes = documents): Built =>
     settle(head, held, { token: nextToken(), runs: [], ...edit });
   const taken = (head: RegistrationHead, run: PolicyLifecycleRun): RegistrationHead => landed(settled(head, { runs: [run] }));
@@ -182,7 +182,7 @@ function lateAdditionCell(ck: Ck): void {
 }
 
 function joinsCell(ck: Ck): void {
-  const w = world(), uid = lifecycle(1), one = w.cut(w.start, 1, { obligations: [obligation(TARGET, 1, { readSteps: false })] }), run1 = w.runOf(one, 1, undefined, true);
+  const w = world(), uid = lifecycle(1), one = w.cut(w.start, 1, { obligations: [obligation(TARGET, 1, { readSteps: false })] }), run1 = w.runOf(one, 1, undefined, w.recordOf(one, uid).ids);
   const two = w.cut(one, 2, { obligations: [obligation(TARGET, 1)] }), run2 = w.runOf(two, 1, run1);
   const three = w.cut(two, 3, { obligations: [obligation(TARGET, 1)] }), exact = w.runOf(three, 1, run2), firstId = w.recordOf(one, uid).ids;
   const enforced = (head: RegistrationHead): string => w.recordOf(head, uid).enforced;
@@ -270,6 +270,7 @@ function waitsCell(ck: Ck): void {
   const decided = w.cut(w.cut(w.start, 1, { decisions: [agentOf(2)] }), 2);
   ck.eq("an older change's own decision holds that change only", [w.waiting(decided, 1), w.waiting(decided, 2)], [["decision"], []]);
   ck.eq("until its revision is served", [w.settled(decided, { servedRevision: "5" }).status, w.waiting(w.landed(w.settled(decided, { servedRevision: "6" })), 1)], ["unchanged", []]);
+  ck.eq("the head's own revision counts as served, and one that no head has committed yet does not", [policyOf(decided).revision, w.waiting(w.landed(w.settled(decided, { servedRevision: "7" })), 1), w.settled(decided, { servedRevision: "8" }).status], ["7", [], "restart"]);
   ck.eq("a change committed later is never counted", w.waiting(w.cut(w.cut(w.start, 1), 2, { obligations: [obligation(TARGET, 1)] }), 1), []);
 
   const pending = w.end(w.start, 1, { unresolved: [TARGET] }), beside = w.cut(w.cut(pending, 2, { obligations: [obligation(TARGET, 1)] }), 3), closed = w.close(beside, 1);
@@ -395,14 +396,16 @@ function runStepsCell(ck: Ck): void {
   const w = world(), head = w.cut(w.start, 1, { obligations: [obligation(TARGET, 1), obligation(agentOf(2), 2, { readSteps: false })] });
   const reading = w.recordOf(head, lifecycle(1)), plain = w.recordOf(head, lifecycle(2)), runs = runSteps(reading), short = runSteps(plain);
   ck.eq("a run with read steps takes all five steps, and one without skips the two middle ones", [runs.map(run => run.step), short.map(run => run.step)], [["revoke", "evict", "consumer", "purge", "complete"], ["revoke", "evict", "complete"]]);
-  const move = (from: PolicyLifecycleRun | undefined, step: PolicyRunStep, ackAt: number | null = AT, record = reading): string => from === undefined ? "absent" : advanceRun(from, from, record, { step, ackAt, missed: false }).status;
+  const move = (from: PolicyLifecycleRun | undefined, step: PolicyRunStep, ackAt: number | null = AT, record = reading): string => from === undefined ? "absent" : advanceRun(from, from, record, { step, ackAt, missed: [] }).status;
   ck.eq("a step is never skipped and never goes back", [move(runs[0], "consumer"), move(runs[1], "purge"), move(runs[1], "complete"), move(runs[2], "evict"), move(short[1], "consumer", AT, plain)], range(5).map(() => "restart"));
   ck.eq("control: the next needed step is taken", [move(runs[0], "evict"), move(runs[1], "consumer"), move(short[1], "complete", AT, plain)], ["next", "next", "next"]);
   ck.eq("eviction needs an acknowledgement", [move(runs[0], "evict", null), move(runs[0], "evict", 0)], ["restart", "restart"]);
   ck.eq("the same value again changes nothing", move(runs[1], "evict", runs[1]?.ackAt ?? null), "unchanged");
-  const evicting = runs[1] ?? runs[0], progress = { step: "consumer", ackAt: AT, missed: false } as const, grown = w.recordOf(w.cut(head, 2, { obligations: [obligation(TARGET, 1)] }), lifecycle(1));
+  const evicting = runs[1] ?? runs[0], progress = { step: "consumer", ackAt: AT, missed: [] } as const, grown = w.recordOf(w.cut(head, 2, { obligations: [obligation(TARGET, 1)] }), lifecycle(1));
   ck.eq("a stale read and a record that gained an id restart", [advanceRun(evicting, runs[0], reading, progress).status, advanceRun(evicting, evicting, grown, progress).status], ["restart", "restart"]);
-  ck.eq("a run keeps its miss to the last step", runSteps(reading, undefined, true).map(run => run.missed.length), [0, 1, 1, 1, 1]);
+  ck.eq("a run keeps its miss to the last step", runSteps(reading, undefined, reading.ids).map(run => run.missed), [[], ...range(4).map(() => reading.ids)]);
+  const missing = (from: PolicyLifecycleRun, step: PolicyRunStep, ackAt: number | null, missed: readonly string[]): string => advanceRun(from, from, reading, { step, ackAt, missed }).status;
+  ck.eq("a miss is of an id the run names, and of an acknowledgement; with both it is taken", [missing(runs[0], "evict", AT, plain.ids), missing(runs[0], "revoke", null, reading.ids), missing(runs[0], "evict", AT, reading.ids)], ["restart", "restart", "next"]);
   ck.ok("a run with no ids is refused, and the same run with its ids is read", refused(() => parsePolicyLifecycleRun({ ...runs[0], ids: [] })) && !refused(() => parsePolicyLifecycleRun(runs[0])));
 }
 
@@ -472,6 +475,37 @@ function ownStepsCell(ck: Ck): void {
   ck.eq("once a settle takes the run in, the cut is in force", [w.standing(w.taken(head, last), 1), w.waiting(w.taken(head, last), 1)], [{ status: "read", affected: 1, reissued: 0, targetMissed: false, waiting: [], inForce: true }, []]);
 }
 
+function sharedStepsCell(ck: Ck): void {
+  const w = world(), uid = lifecycle(1), plain = { obligations: [obligation(TARGET, 1, { readSteps: false })] }, reading = { obligations: [obligation(TARGET, 1)] };
+  const both = (words: readonly (readonly string[])[]): unknown[] => words.map(names => [names, names]);
+  for (const [order, first, second] of [["without read steps is joined by one with them", plain, reading], ["with read steps is joined by one without them", reading, plain]] as const) {
+    const head = w.cut(w.cut(w.start, 1, first), 2, second), runs = runSteps(w.recordOf(head, uid)), last = runs[runs.length - 1] ?? runs[0];
+    const answers = (on: RegistrationHead, run: PolicyLifecycleRun): unknown[] => [w.waiting(on, 1, run), w.waiting(on, 2, run)];
+    ck.eq(`a cut ${order}: both name every step of the shared run that is not done, and are pending at each`, runs.map(run => answers(head, run)), both([OWN, OWN, ["consumer", "purge"], ["purge"], ["purge"]]));
+    ck.eq(`a cut ${order}: both are in force once a settle takes the run in`, answers(w.taken(head, last), last), [[], []]);
+  }
+  const alone = w.cut(w.start, 1, plain), joined = w.cut(alone, 2, reading), runs = runSteps(w.recordOf(alone, uid));
+  ck.eq("a run from before the join starts again, unless it is complete and needs only its settle", runs.map(run => w.waiting(joined, 1, run)), [OWN, OWN, ["eviction"]]);
+  ck.eq("control: before the join the same run names the eviction at each step", runs.map(run => w.waiting(alone, 1, run)), range(3).map(() => ["eviction"]));
+}
+
+function missedCell(ck: Ck): void {
+  const w = world(), uid = lifecycle(1), work = { obligations: [obligation(TARGET, 1)] }, one = w.cut(w.start, 1, work), two = w.cut(one, 2, work), [firstId] = w.recordOf(one, uid).ids;
+  if (firstId === undefined) throw new Error("the first change opened no obligation");
+  const later = w.recordOf(two, uid).ids.filter(id => id !== firstId);
+  const missed = (head: RegistrationHead, n: number, run?: PolicyLifecycleRun): unknown => { const found = w.standing(head, n, run === undefined ? {} : { [uid]: run }); return found.status === "read" ? found.targetMissed : found.status; };
+  const pair = (head: RegistrationHead, run?: PolicyLifecycleRun): unknown[] => [missed(head, 1, run), missed(head, 2, run)];
+  for (const [label, late, answer] of [["late for the first change", [firstId], [true, false]], ["late for the second", later, [false, true]], ["late for both", [firstId, ...later].sort(), [true, true]], ["in time for both", [], [false, false]]] as const) {
+    const runs = runSteps(w.recordOf(two, uid), undefined, late), last = runs[runs.length - 1] ?? runs[0];
+    ck.eq(`one acknowledgement ${label}: each pending answer says so from that step on`, runs.map(run => pair(two, run)), [[false, false], ...range(4).map(() => answer)]);
+    ck.eq(`one acknowledgement ${label}: the same after the settle`, pair(w.taken(two, last)), answer);
+  }
+  const lateRun = w.runOf(one, 1, undefined, [firstId]), again = w.runOf(two, 1, lateRun);
+  ck.eq("a miss from before a join stays with its own change while the joined run works and after it", [pair(two, lateRun), pair(two, startRun(lateRun, w.recordOf(two, uid))), pair(w.taken(two, again))], range(3).map(() => [true, false]));
+  const confirmed = w.taken(two, w.runOf(one, 1)), all = w.runOf(confirmed, 1, undefined, [firstId, ...later].sort());
+  ck.eq("a change that was confirmed in time stays so when the later run is late", [w.states(confirmed, 1, 2), pair(confirmed, all), pair(w.taken(confirmed, all))], [["confirmed", "open"], [false, true], [false, true]]);
+}
+
 function resolvedWaitCell(ck: Ck): void {
   const w = world(), pending = w.end(w.start, 1, { unresolved: [TARGET] }), result = narrowed(TARGET, obligation(TARGET, 1)), later = { obligations: [obligation(TARGET, 1)] };
   const opened = w.resolve(w.cut(pending, 2), 1, result), joined = w.cut(opened, 3, later), late = w.taken(joined, w.runOf(opened, 1));
@@ -505,7 +539,7 @@ function revisionWidthCell(ck: Ck): void {
   ck.eq("control: one digit below, both land at 20 digits", [near.cut(near.start, 1), near.end(near.start, 1)].map(head => policyOf(head).revision), [`1${"0".repeat(19)}`, `1${"0".repeat(19)}`]);
   const head = near.cut(near.start, 1, { decisions: [TARGET] });
   ck.ok("a served revision of 21 digits or with a leading zero is refused", [over, "07"].every(servedRevision => refused(() => near.settled(head, { servedRevision }))));
-  ck.eq("control: one of 20 digits is taken", near.settled(head, { servedRevision: last }).status, "next");
+  ck.eq("control: the head's own of 20 digits is taken, and a higher one of 20 digits is not committed", [policyOf(head).revision, last].map(servedRevision => near.settled(head, { servedRevision }).status), ["next", "restart"]);
   const plan = (base: string) => encodePolicyPlanDocument({ v: 1, space: SPACE, incarnation: INCARNATION, changeId: hex(1), kind: "cut", base, altered: [], reach: [], unresolved: [] }, hex(1)).document.base;
   ck.eq("a plan holds a base of 20 digits and not one of 21", [plan(last), refused(() => plan(over))], [last, true]);
 }
@@ -592,6 +626,8 @@ export const policyChangeCells: readonly (readonly [string, (ck: Ck) => void])[]
   ["A settle writes only the documents it alters", oneDocumentCell],
   ["The ninth reservation and the ninth intent are full", fullTablesCell],
   ["The steps a cut names for its own work", ownStepsCell],
+  ["A cut on a shared lifecycle is pending at every step of the shared run", sharedStepsCell],
+  ["A miss belongs to the change it was late for, before and after the settle", missedCell],
   ["A name that was unresolved at the commit", resolvedWaitCell],
   ["One lifecycle has one principal", onePrincipalCell],
   ["A policy revision never passes 20 digits", revisionWidthCell],
