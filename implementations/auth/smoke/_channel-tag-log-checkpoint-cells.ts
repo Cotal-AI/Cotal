@@ -971,12 +971,25 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
     assert(allocation?.recovery);
     const recovery = await f.manager.streams.getMessage(f.stream, { seq: allocation.recovery.position });
     const terminal = await f.manager.streams.getMessage(f.stream, { seq: allocation.recovery.position + 1 });
-    assert.equal(recovery?.header?.get(eventHeader)?.split(":", 1)[0], "recovery");
-    assert.equal(terminal?.header?.get(eventHeader)?.split(":", 1)[0], "terminal");
+    assert(marker?.header && recovery?.header && terminal?.header);
+    assert.equal(recovery.header.get(eventHeader)?.split(":", 1)[0], "recovery");
+    assert.equal(terminal.header.get(eventHeader)?.split(":", 1)[0], "terminal");
+    const terminalHead = terminal.json();
     await forceCheckpoint(f);
     const checkpoint = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
-    assert.equal(checkpoint?.header?.get(eventHeader)?.split(":", 1)[0], "checkpoint");
+    assert(checkpoint?.header);
+    assert.equal(checkpoint.header.get(eventHeader)?.split(":", 1)[0], "checkpoint");
     assert.equal(checkpoint.header?.get("Nats-Rollup"), "sub");
+    const body = checkpoint.json<RequestCheckpoint>();
+    const row = body.rows.find(current => current.attempt === original.attempt);
+    assert(row?.marker && row.recovery);
+    assert.deepEqual({ position: row.marker.position, id: row.marker.id, digest: row.marker.digest },
+      { position: marker.seq, id: marker.header.get("Nats-Msg-Id"), digest: marker.header.get(eventHeader)?.split(":").at(-1) });
+    assert.deepEqual({ position: row.recovery.position, id: row.recovery.id, digest: row.recovery.digest },
+      { position: recovery.seq, id: recovery.header.get("Nats-Msg-Id"), digest: recovery.header.get(eventHeader)?.split(":").at(-1) });
+    assert.deepEqual({ position: body.before.position, id: body.before.id },
+      { position: terminal.seq, id: terminal.header.get("Nats-Msg-Id") });
+    assert.deepEqual(body.head, terminalHead);
     const second = await secondHistory(f);
     assert.deepEqual(second.snapshot?.head, (await f.pinnedStore.read())?.head);
     assert.deepEqual([...second.rows], [...(await readRequestLog(await openRequestLog({ ...f.openOptions, ...f.writer }))).rows]);
