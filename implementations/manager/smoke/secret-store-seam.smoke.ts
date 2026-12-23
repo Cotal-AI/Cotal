@@ -184,7 +184,8 @@ try {
       serving!.creds = stagedServe;
       await store.put(credKey, stagedStatic);
       const renewAt = Math.max(inspectCredHealth(stagedServe).renewAt!, inspectCredHealth(stagedStatic).renewAt!);
-      await wait(Math.max(0, renewAt * 1000 - Date.now()));
+      // A timer can end up to a millisecond early, which still reads as the second before.
+      await wait(Math.max(0, renewAt * 1000 - Date.now() + 25));
       check(`${label}: both staged credentials are near expiry`,
         inspectCredHealth(stagedServe).state === "near-expiry" && inspectCredHealth(stagedStatic).state === "near-expiry");
       await M.renewDaemonCreds();

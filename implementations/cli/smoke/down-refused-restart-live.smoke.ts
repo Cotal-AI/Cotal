@@ -32,7 +32,7 @@ import { encodeUser } from "@nats-io/jwt";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { connect } from "@nats-io/transport-node";
 import { makeScratch, assertScratchHeld } from "../../../bin/smoke/_scratch.js";
-import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, freePort, recordSmokeSandbox, privateUserHome } from "@cotal-ai/smoke-kit";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const scratch = makeScratch("cotal-down-refused-restart-");
@@ -42,6 +42,7 @@ const caller = mkdtempSync(join(scratch, "caller-"));
 const configDir = join(home, "xdg");
 const sandbox = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: configDir });
 process.env.COTAL_HOME = home;
+privateUserHome(); // The inventory read turns telemetry on, and `COTAL_HOME` does not move its settings.
 
 const WT = resolvePath(import.meta.dirname, "..", "..", "..");
 const CLI = join(WT, "bin", "cotal.ts");
