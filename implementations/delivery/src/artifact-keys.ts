@@ -9,10 +9,8 @@
  *
  * Key families (plan section 4):
  *  - attachment, channel first: `<channel>.<digestToken>`, so `<channel>.*` lists exactly one channel;
- *  - a share with one lifecycle: `=to.<ref>.<digestToken>`. `=to.<ref>`, and a channel above, is the
- *    attachment's *place*; everything below takes either;
- *  - the attachment digest index: `=d.<digestToken>.<place>`; `=` cannot start a channel token, so
- *    the families never collide and the list filter never matches a row of another;
+ *  - the attachment digest index: `=d.<digestToken>.<channel>`; `=` cannot start a channel token, so
+ *    the two families never collide and the list filter never matches an index row;
  *  - possession and reservation: `<digestToken>.<owner>.<actor>.<lifecycleUid>`.
  *
  * `digestToken` is the 64 lowercase hex digits of the sha256: one subject token, and the digest is
@@ -43,27 +41,9 @@ export function concreteChannel(channel: string): string {
   return channel;
 }
 
-const REF = /^[0-9a-f]{32}$/;
-
-/** The place of one share, by its ref. */
-export function sharePlace(ref: string): string {
-  if (!REF.test(ref)) throw new Error("that is not the ref of a share");
-  return `=to.${ref}`;
-}
-
-/** The filter that lists every share of one digest, ended ones included. */
-export function digestSharesFilter(digest: string): string {
-  return `=to.*.${digestToken(digest)}`;
-}
-
-/** An attachment's place, validated: a concrete channel, or one {@link sharePlace} built. */
-function attachmentPlace(place: string): string {
-  return place.startsWith("=to.") ? sharePlace(place.slice("=to.".length)) : concreteChannel(place);
-}
-
-/** The attachment row of one digest in one place. */
-export function attachmentKey(place: string, digest: string): string {
-  return `${attachmentPlace(place)}.${digestToken(digest)}`;
+/** The attachment row of one digest in one channel. */
+export function attachmentKey(channel: string, digest: string): string {
+  return `${concreteChannel(channel)}.${digestToken(digest)}`;
 }
 
 /** The filter that lists exactly one channel's attachment rows: a row has one token more than its
@@ -80,9 +60,9 @@ export function attachmentKeyDigest(channel: string, key: string): string {
   return digestOfToken(key.slice(prefix.length));
 }
 
-/** The digest-index row of one digest in one place. */
-export function attachmentIndexKey(digest: string, place: string): string {
-  return `=d.${digestToken(digest)}.${attachmentPlace(place)}`;
+/** The digest-index row of one digest in one channel. */
+export function attachmentIndexKey(digest: string, channel: string): string {
+  return `=d.${digestToken(digest)}.${concreteChannel(channel)}`;
 }
 
 /** The filter that lists every digest-index row of one digest. */
@@ -90,12 +70,12 @@ export function digestIndexFilter(digest: string): string {
   return `=d.${digestToken(digest)}.>`;
 }
 
-/** The place a digest-index row key found under {@link digestIndexFilter} names. Throws on a key that
+/** The channel a digest-index row key found under {@link digestIndexFilter} names. Throws on a key that
  *  is not an index row of `digest`. */
-export function indexKeyPlace(digest: string, key: string): string {
+export function indexKeyChannel(digest: string, key: string): string {
   const prefix = `=d.${digestToken(digest)}.`;
   if (!key.startsWith(prefix)) throw new Error(`index key ${key} is not an index row of ${digest}`);
-  return attachmentPlace(key.slice(prefix.length));
+  return concreteChannel(key.slice(prefix.length));
 }
 
 /** The filter that lists every possession or reservation row of one digest. */
@@ -103,18 +83,18 @@ export function digestPrincipalFilter(digest: string): string {
   return `${digestToken(digest)}.>`;
 }
 
-/** Whether a key in the attachment bucket is a digest-index row rather than an attachment. */
+/** Whether a key in the attachment bucket is a digest-index row rather than a channel row. */
 export function isIndexKey(key: string): boolean {
   return key.startsWith("=d.");
 }
 
-/** The place and digest an attachment row key names (its last token is the digest). Throws on a key
- *  that is not an attachment this module would have built. */
-export function parseAttachmentKey(key: string): { place: string; digest: string } {
+/** The channel and digest an attachment row key names (its last token is the digest). Throws on a key
+ *  that is not a channel row this module would have built. */
+export function parseAttachmentKey(key: string): { channel: string; digest: string } {
   if (isIndexKey(key)) throw new Error(`attachment key ${key} is a digest-index row`);
   const dot = key.lastIndexOf(".");
-  if (dot <= 0) throw new Error(`attachment key ${key} names no place`);
-  return { place: attachmentPlace(key.slice(0, dot)), digest: digestOfToken(key.slice(dot + 1)) };
+  if (dot <= 0) throw new Error(`attachment key ${key} names no channel`);
+  return { channel: concreteChannel(key.slice(0, dot)), digest: digestOfToken(key.slice(dot + 1)) };
 }
 
 /** A caller's possession or reservation row for one digest. */
@@ -206,10 +186,10 @@ export function parsePrincipalKey(key: string): { digest: string; owner: string 
   try { return { digest: digestOfToken(parts[0]!), owner: parts[1]! }; } catch { return undefined; }
 }
 
-/** Every digest-index row, of every digest and place. */
+/** Every digest-index row, of every digest and channel. */
 export const DIGEST_INDEX_ALL = "=d.>";
 
-/** Every attachment row, in a channel or of a share. */
+/** Every channel attachment row: any key of the attachment bucket that is not a digest-index row. */
 export function isAttachmentRowKey(key: string): boolean {
-  return !key.startsWith("=") || key.startsWith("=to.");
+  return !isIndexKey(key) && !key.startsWith("=");
 }

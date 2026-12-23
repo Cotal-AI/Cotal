@@ -175,15 +175,29 @@ function accountSignInHint(idpUrl: string): string {
   return ` Sign in on this computer again with ${codeSpan(loginRecoveryCommand(url) === "cotal login" ? "cotal login" : `cotal login --idp ${word}`)}.`;
 }
 
+/** What the person can change in a request its authority did not accept. It describes the request, since
+ *  the authority's own text is never shown. */
+function unacceptedRequest(record: SavedIdentity): string {
+  const { channels = [], capabilities = [] } = record.selection ?? {};
+  const asked = [`a name of ${record.label.length} characters`,
+    ...(channels.length ? [`${channels.length} channel${channels.length === 1 ? "" : "s"}`] : []),
+    ...(capabilities.length ? [`the permissions ${capabilities.join(", ")}`] : [])];
+  return `the space answered HTTP 400. The request asked for ${new Intl.ListFormat("en-GB").format(asked)}. ` +
+    `Connect again with a shorter name${asked.length > 1 ? " or fewer permissions" : ""}`;
+}
+
 /** What one creation answer proves. A selection refusal, a recorded denial, expiry or cap refusal,
- *  and a pending approval each prove that nothing was issued. Any other answer than an exact issued identity
- *  leaves the outcome unknown, so it throws and the request stays saved. */
+ *  and a pending approval each prove that nothing was issued. A JSON HTTP 400 answer to the `only` send
+ *  this client made of the request also ends it. After a replay it does not, since the outcome of the
+ *  earlier send is unknown. Any other answer than an exact issued identity leaves the outcome unknown,
+ *  so it throws and the request stays saved. */
 function creationOutcome(
   record: SavedIdentity, authority: ConversationAuthority, response: { status: number; body: unknown }, what: "creation" | "recovery",
-  heldName = HELD_APPROVAL_NAME,
+  heldName = HELD_APPROVAL_NAME, only = false,
 ): { refused: string; decision: ConversationRefusal["decision"] } | { pending: ConversationPending } | { material: ConversationMaterial } {
   const remote = record.remote!;
   if (!remote.material) {
+    if (only && response.status === 400) return { refused: unacceptedRequest(record), decision: "refused" };
     const nameTaken = nameTakenRefusal(response.status, response.body, record.requestId);
     if (nameTaken) return { refused: heldName, decision: "refused" };
     const cap = agentCapRefusal(response.status, response.body, authority, record.requestId);
@@ -204,7 +218,8 @@ function creationOutcome(
   if (response.status !== 200 && response.status !== 201) {
     if (legacyNameTakenRefusal(response.status, response.body)) throw new ConversationRequestError(heldName, false);
     const explanation = response.status === 401 ? accountRefusalExplanation(response.body) : undefined;
-    const hint = explanation ? `. ${explanation}${accountSignInHint(remote.idpUrl)}` : "";
+    const hint = explanation ? `. ${explanation}${accountSignInHint(remote.idpUrl)}`
+      : response.status === 400 ? ". The space does not accept that request now. A new conversation can ask again" : "";
     throw new ConversationRequestError(legacyAgentCapRefusal(response.status, response.body) ??
       `conversation identity ${what} answered HTTP ${response.status}; its original request was retained${hint}`,
       response.status >= 500 || [408, 425, 429].includes(response.status));
@@ -402,7 +417,8 @@ async function provisionRequest(
   const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
   try {
     let record: SavedIdentity;
-    if (existsSync(join(dir, RECORD))) {
+    const only = !existsSync(join(dir, RECORD));
+    if (!only) {
       record = read(dir);
       if (record.session !== session || record.trust !== trust(target) || record.label !== name)
         throw new Error("this conversation has a saved identity under different mesh pins or a different name; disconnect it before connecting again");
@@ -445,7 +461,7 @@ async function provisionRequest(
         throw new Error("the selected mesh does not advertise connection approval v1; the saved request was retained and not sent");
       markUnderApproval(dir, record);
       const response = await requestForRecord(provider, record)({ url: authority.url, idpUrl: record.remote.idpUrl, method: "POST", body: creationBody(record) });
-      const outcome = creationOutcome(record, authority, response, "creation", heldName);
+      const outcome = creationOutcome(record, authority, response, "creation", heldName, only);
       if ("refused" in outcome) {
         discard(dir);
         throw new ConversationRefusal(outcome.decision, outcome.refused);

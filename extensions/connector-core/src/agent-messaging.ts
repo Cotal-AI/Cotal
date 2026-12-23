@@ -3,12 +3,11 @@
  *  remembers who asked what. The mesh agent keeps one forwarder per public member. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
-  normalizeMentions, parsePrincipalKey, principalKey, assertLifecycleToken,
+  normalizeMentions, principalKey, assertLifecycleToken,
   isConcreteChannel,
   resolvePeer as resolvePeerInRoster,
   shownPeerName,
   type AnycastStatus,
-  type ArtifactsShareRecipient,
   assertValidRole,
   type Part,
   type Presence,
@@ -81,22 +80,6 @@ export interface AgentMessagingDeps {
   requireConnected: (...args: Parameters<MeshAgent["requireConnected"]>) => ReturnType<MeshAgent["requireConnected"]>;
   roleHolders: (...args: Parameters<MeshAgent["roleHolders"]>) => ReturnType<MeshAgent["roleHolders"]>;
   unanswered: () => MeshAgent["unanswered"];
-}
-
-/** `parts` builds the message's parts once the recipient is known and before anything is sent, so a file is
- *  shared first. If it throws, no DM goes out. */
-export interface DmOptions { replyTo?: string; parts?: (recipient: ArtifactsShareRecipient) => Promise<Part[]> }
-
-/** The peer was started again after it was picked, so the message was held back before it was published. */
-export class PeerStartedAgain extends Error {
-  constructor(name: string) { super(`"${name}" was started again in the meantime, so the message was not sent`); }
-}
-
-/** The recipient of a DM, with the lifecycle it shows in its presence. One that is away shows none. */
-function asRecipient(id: string, lifecycleUid: string | undefined): ArtifactsShareRecipient {
-  const who = parsePrincipalKey(id);
-  if (who === null) throw new Error(`"${id}" names no agent of a signed-in space, so no file can be shared with it`);
-  return { owner: who.owner, actor: who.actor, ...(lifecycleUid === undefined ? {} : { lifecycleUid }) };
 }
 
 /** The messaging members of a mesh agent, over the agent's own inputs. */
@@ -442,7 +425,7 @@ export class AgentMessaging {
   async dm(
     target: string,
     text: string,
-    opts: DmOptions = {},
+    opts: { replyTo?: string } = {},
   ): Promise<{
     msg: CotalMessage;
     /** The roster row the target resolved to; absent when it resolved to an unrostered sender. */
@@ -486,15 +469,7 @@ export class AgentMessaging {
     return this.publishDm(peer ? { id: peer.card.id, name: peer.card.name } : held!, text, opts, peer?.status ?? "unrostered", peer);
   }
 
-  /** Refuse when presence shows that a peer was started again since it was picked: what was made for the run it
-   *  had then is no use to the new one. */
-  private async requireSameRun({ id, name }: { id: string; name: string }, lifecycleUid: string): Promise<void> {
-    const now = (await this.readRoster()).roster.find((p) => p.card.id === id)?.lifecycleUid;
-    if (now !== undefined && now !== lifecycleUid) throw new PeerStartedAgain(name);
-  }
-
-  private async publishDm(recipient: { id: string; name: string }, text: string,
-    opts: DmOptions,
+  private async publishDm(recipient: { id: string; name: string }, text: string, opts: { replyTo?: string },
     recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved", peer?: Presence, addressFence?: { lifecycleUid: string; sequence: number }) {
     // A DM back to a peer answers the message `replyTo` names, or the oldest one it sent us that no
     // DM has answered yet (see answering()). It counts as answered only once the DM is published,
@@ -505,9 +480,7 @@ export class AgentMessaging {
     this.recordQuestion(own, { peerId: recipient.id });
     if (entry) entry.pending = true;
     try {
-      const parts = await opts.parts?.(asRecipient(recipient.id, addressFence?.lifecycleUid ?? peer?.lifecycleUid));
-      if (parts && peer?.lifecycleUid) await this.requireSameRun(recipient, peer.lifecycleUid);
-      const { msg, ack } = await this.port.publish.unicast(recipient.id, text, { ...stamp, ...(parts ? { parts } : {}), ...(addressFence ? { addressFence } : {}) });
+      const { msg, ack } = await this.port.publish.unicast(recipient.id, text, addressFence ? { ...stamp, addressFence } : stamp);
       this.recordSentExcerpt(msg, text);
       if (answered) this.unanswered.delete(answered.id);
       return { msg, peer, recipient, ack, recipientStatusAtSend };

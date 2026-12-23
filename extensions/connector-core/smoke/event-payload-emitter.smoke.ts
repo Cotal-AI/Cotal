@@ -193,9 +193,6 @@ const ownToolNames = [
   "cotal_artifact_send",
   "mcp__cotal__cotal_artifact_send",
   "mcp__plugin_cotal_cotal__cotal_artifact_send",
-  "cotal_artifact_unshare",
-  "mcp__cotal__cotal_artifact_unshare",
-  "mcp__plugin_cotal_cotal__cotal_artifact_unshare",
 ];
 const ownToolRails = [];
 for (const name of ownToolNames) {

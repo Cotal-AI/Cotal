@@ -181,14 +181,9 @@ const ANNOTATIONS = {
       "The file lands at `<workspace>/.cotal/attachments/<hex>/<name>`, where `<hex>` is the digest without its `sha256:` prefix and `<name>` is the artifact's name reduced to one safe file name. The workspace is the root the manager launched you in, usually your project folder. For a chat it is the Cotal home, `~/.cotal`. The attachments folder carries its own `.gitignore`, so `git add -A` does not pick up fetched files. Fetching the same artifact again writes the same file. An image of up to 2 MiB comes back as an image in Claude Code, Codex, Jcode and pi; other hosts, and larger images, give only the path.",
   },
   cotal_artifact_send: {
-    effect: "uploads a file, and posts it to a channel or shares it with one peer in a direct message",
-    availability: "requires the `artifacts` capability, a workspace root, and, for a channel, permission to post there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
-    notes: "Paths that resolve outside the workspace are refused, including symlink escapes. A chat's workspace is the folder it works in. A chat can also send an attachment it fetched, by its saved path, and nothing else from the Cotal home. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case. For a peer, nothing is uploaded until the peer is found. If the direct message has no receipt, the share stands and the peer may have the message. If the peer was started again in the meantime, the share stands and no message was sent. If the share's own answer was lost, no message was sent and the share may stand. Each of these errors gives the `ref` that ends the share. Sending again makes a new share.",
-  },
-  cotal_artifact_unshare: {
-    effect: "ends one share of a file",
-    availability: "requires the `artifacts` capability. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
-    notes: "The sending agent and the recipient can each end a share, only as the same run of the agent that sent or received it. Ending it again succeeds for 14 days, unless the space moved to another store. A file attached in a channel has no `ref` and stays until its attachment lapses.",
+    effect: "uploads a file and posts one attachment reference",
+    availability: "requires the `artifacts` capability, a workspace root, and permission to post to the named chat channel. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
+    notes: "Paths that resolve outside the workspace are refused, including symlink escapes. A chat's workspace is the folder it works in. A chat can also send an attachment it fetched, by its saved path, and nothing else from the Cotal home. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case.",
   },
 };
 
