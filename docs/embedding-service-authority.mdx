@@ -87,8 +87,8 @@ Auth startup checks at most one historical native receipt before opening HTTP li
 continues in batches of at most 64 rows, including deletion markers. Each plane remembers
 where to resume and when each live receipt expires. Later walks schedule another read of a checked
 receipt only after it has expired, and check new revisions, including replacements. If a scheduled
-receipt is already gone, the read returns the next receipt, which can still be live. A new plane, a
-new stream or a sequence rollback starts a fresh walk. `nativeIssuancePruneMs` sets the delay between walks
+receipt is already gone, the read returns the next receipt, if there is one, which can still be live.
+A new plane, a new stream or a sequence rollback starts a fresh walk. `nativeIssuancePruneMs` sets the delay between walks
 (60 seconds by default). Invalid evidence refuses startup if found in its check,
 or fences the running service when a background batch reaches it. Transient store failures retry
 with backoff. Closing cancels the walk between store operations and waits for any in-flight IO.

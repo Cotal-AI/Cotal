@@ -203,7 +203,10 @@ export class NativeIssuanceWalk {
     this.tail = Math.max(this.tail, seq + 1);
   }
 
+  // The read at `seq` found nothing there or later, so any receipt remembered from there on is gone.
   finish(): void {
+    const { seq } = this;
+    for (const remembered of this.live.keys()) if (remembered >= seq) this.live.delete(remembered);
     this.starting = true;
   }
 }
