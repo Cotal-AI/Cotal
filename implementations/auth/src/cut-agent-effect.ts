@@ -145,6 +145,7 @@ function livePrincipals(records: Records): AccessPrincipal[] {
 const endpointKey = (endpoint: readonly [string, string]): string => JSON.stringify(endpoint);
 
 const validRequestSubject = (row: string): boolean => !row.split(".").slice(0, -1).includes(">");
+const patternRows = (rows: readonly string[]): string[] => rows.filter(row => !isConcreteChannel(row));
 
 function checkFacts(records: Records, facts: CutComparisonFacts, requestRows: ReadonlyMap<string, CutRequestRows>, eventReadRows: ReadonlyMap<string, CutRequestRows>): void {
   for (const endpoint of facts.boundEndpoints) {
@@ -395,7 +396,7 @@ function rowAllows(rows: ChannelRows["read"], name: string, plugin: boolean): bo
 }
 
 function closureOfRows(rows: ChannelRows["read"], plugin: boolean): string[] | undefined {
-  return joinedClosure(rows.patterns, rows.deny.filter(row => !isConcreteChannel(row)), plugin);
+  return joinedClosure(rows.patterns, patternRows(rows.deny), plugin);
 }
 
 function checkRowClosure(principal: AccessPrincipal, action: "read" | "post", side: "R" | "R'", rows: ChannelRows["read"], plugin: boolean): CutEffectResult | undefined {
@@ -406,18 +407,20 @@ function checkRowClosure(principal: AccessPrincipal, action: "read" | "post", si
 function railNames(before: ChannelRows["read"], after: ChannelRows["read"], plugin: boolean): string[] {
   const denies = [...before.deny, ...after.deny];
   const names = sorted([...before.exact, ...before.literals, ...after.exact, ...after.literals, ...denies.filter(isConcreteChannel)]);
-  const patterns = joinedClosure([...before.patterns, ...before.deny.filter(row => !isConcreteChannel(row))],
-    [...after.patterns, ...after.deny.filter(row => !isConcreteChannel(row))], plugin);
+  const patterns = joinedClosure([...before.patterns, ...patternRows(before.deny)],
+    [...after.patterns, ...patternRows(after.deny)], plugin);
   if (patterns === undefined) throw new Error("row closure passed the comparison limit after its limit check");
   return sampleNames(names, patterns, plugin);
 }
 
-function channelDelta(before: ChannelRows["read"], after: ChannelRows["read"], plugin: boolean): { lost: boolean; gained: boolean } {
-  let lost = false, gained = false;
+type Delta = { readonly lost: readonly string[]; readonly gained: readonly string[] };
+
+function channelDelta(before: ChannelRows["read"], after: ChannelRows["read"], plugin: boolean): Delta {
+  const lost: string[] = [], gained: string[] = [];
   for (const name of railNames(before, after, plugin)) {
     const l = rowAllows(before, name, plugin), r = rowAllows(after, name, plugin);
-    lost ||= l && !r;
-    gained ||= !l && r;
+    if (l && !r) lost.push(name);
+    if (!l && r) gained.push(name);
   }
   return { lost, gained };
 }
@@ -436,18 +439,17 @@ function allowNotCovered(before: ChannelRows["read"], after: ChannelRows["read"]
 function denyCoverageFailure(before: ChannelRows["read"], after: ChannelRows["read"], plugin: boolean): string | undefined {
   const denies = [...before.deny, ...after.deny];
   const literals = sorted([...before.exact, ...before.literals, ...after.exact, ...after.literals, ...denies.filter(isConcreteChannel)]);
-  const closure = joinedClosure([...before.deny.filter(row => !isConcreteChannel(row)), ...after.patterns],
-    after.deny.filter(row => !isConcreteChannel(row)), plugin);
-  if (closure === undefined) return "the deny comparison passed its pattern limit";
+  const closure = joinedClosure([...patternRows(before.deny), ...after.patterns], patternRows(after.deny), plugin);
+  if (closure === undefined) throw new Error("deny closure passed the comparison limit after its limit check");
   for (const name of sampleNames(literals, closure, plugin)) {
     if (channelInAllow(before.deny, name, plugin) && rawAllows(after, name, plugin) && !channelInAllow(after.deny, name, plugin)) return name;
   }
   return undefined;
 }
 
-function setDelta(before: readonly string[], after: readonly string[]): { lost: boolean; gained: boolean } {
+function setDelta(before: readonly string[], after: readonly string[]): Delta {
   const l = new Set(before), r = new Set(after);
-  return { lost: [...l].some(item => !r.has(item)), gained: [...r].some(item => !l.has(item)) };
+  return { lost: [...l].filter(item => !r.has(item)), gained: [...r].filter(item => !l.has(item)) };
 }
 
 /** A request row covers only rows on its own request form. */
@@ -495,20 +497,20 @@ function suppliedSamples(before: CutRequestRows, after: CutRequestRows): string[
   return sorted(patterns.flatMap(pattern => suppliedDepthSamples(pattern, patterns, fresh)));
 }
 
-function suppliedDelta(before: CutRequestRows, after: CutRequestRows): { lost: boolean; gained: boolean } {
+function suppliedDelta(before: CutRequestRows, after: CutRequestRows): Delta {
   const subjects = suppliedSamples(before, after);
-  let lost = false, gained = false;
+  const lost: string[] = [], gained: string[] = [];
   for (const subject of subjects) {
     const left = suppliedEffective(before, subject), right = suppliedEffective(after, subject);
-    lost ||= left && !right;
-    gained ||= !left && right;
+    if (left && !right) lost.push(subject);
+    if (!left && right) gained.push(subject);
   }
   return { lost, gained };
 }
 
 const suppliedAllowsAt = (rows: CutRequestRows, subject: string): CutRequestAllow[] => rows.allow.filter(row => requestAllowCovers(row.subject, subject));
 
-function listDeltas(before: CutLoweredLists, after: CutLoweredLists, plugin: boolean): Record<keyof CutLoweredLists, { lost: boolean; gained: boolean }> {
+function listDeltas(before: CutLoweredLists, after: CutLoweredLists, plugin: boolean): Record<keyof CutLoweredLists, Delta> {
   return {
     // The plugin-aware matcher keeps chat and plugin rails disjoint for every sampled name.
     read: channelDelta(before.read, after.read, plugin),
@@ -607,8 +609,8 @@ function compareOne(before: Prepared, after: Prepared, principal: AccessPrincipa
     const right = checkRowClosure(principal, action, "R'", r.compiled.lists[action], before.records.pluginChannelsEnabled);
     if (right !== undefined) return right;
     const joined = joinedClosure(
-      [...l.compiled.lists[action].patterns, ...l.compiled.lists[action].deny.filter(row => !isConcreteChannel(row))],
-      [...r.compiled.lists[action].patterns, ...r.compiled.lists[action].deny.filter(row => !isConcreteChannel(row))],
+      [...l.compiled.lists[action].patterns, ...patternRows(l.compiled.lists[action].deny)],
+      [...r.compiled.lists[action].patterns, ...patternRows(r.compiled.lists[action].deny)],
       before.records.pluginChannelsEnabled,
     );
     if (joined === undefined) return unsupported(principal, action, "both together");
@@ -630,23 +632,12 @@ function narrowingFailure(comparison: PrincipalComparison, plugin: boolean): Cut
   const eventRead = suppliedNarrowingFailure(comparison.before.lists.eventReadRows, comparison.after.lists.eventReadRows);
   if (eventRead !== undefined) return { principal: comparison.principal, check: "narrowing", list: "eventReadRows", item: eventRead };
   const deltas = listDeltas(comparison.before.lists, comparison.after.lists, plugin);
-  for (const list of Object.keys(deltas) as (keyof CutLoweredLists)[]) if (deltas[list].gained) {
-    const item = gainedItem(comparison.before.lists, comparison.after.lists, list, plugin);
+  for (const list of Object.keys(deltas) as (keyof CutLoweredLists)[]) if (deltas[list].gained.length > 0) {
+    const item = deltas[list].gained[0];
+    if (item === undefined) throw new Error("a gained list has no item");
     return { principal: comparison.principal, check: "narrowing", list, item };
   }
   return undefined;
-}
-
-function gainedItem(before: CutLoweredLists, after: CutLoweredLists, list: keyof CutLoweredLists, plugin: boolean): string {
-  if (list === "read" || list === "post") return railNames(before[list], after[list], plugin)
-    .find(name => !rowAllows(before[list], name, plugin) && rowAllows(after[list], name, plugin)) ?? list;
-  if (list === "requestRows" || list === "eventReadRows") return suppliedSamples(before[list], after[list])
-    .find(subject => !suppliedEffective(before[list], subject) && suppliedEffective(after[list], subject)) ?? list;
-  if (list === "foreignPayloadRows" || list === "ownEventRows" || list === "eventActors") {
-    const left = new Set(before[list]);
-    return after[list].find(item => !left.has(item)) ?? list;
-  }
-  return list;
 }
 
 function suppliedNarrowingFailure(before: CutRequestRows, after: CutRequestRows): string | undefined {
@@ -658,8 +649,8 @@ function suppliedNarrowingFailure(before: CutRequestRows, after: CutRequestRows)
     before.deny.some(deny => subjectPatternCovers(deny, subject)) && suppliedEffective(after, subject)
     && !after.deny.some(deny => subjectPatternCovers(deny, subject)));
   if (uncovered !== undefined) return uncovered;
-  if (suppliedDelta(before, after).gained) return suppliedSamples(before, after)
-    .find(subject => !suppliedEffective(before, subject) && suppliedEffective(after, subject)) ?? "unknown subject";
+  const [gained] = suppliedDelta(before, after).gained;
+  if (gained !== undefined) return gained;
   return undefined;
 }
 
@@ -668,7 +659,7 @@ function exactnessFailure(before: Records, after: Records, comparison: Principal
   if (lost !== undefined) return findingForDecision(comparison.principal, "exactness", lost);
   const deltas = listDeltas(comparison.before.lists, comparison.after.lists, before.pluginChannelsEnabled);
   for (const list of Object.keys(deltas) as (keyof CutLoweredLists)[]) {
-    if (!deltas[list].lost) continue;
+    if (deltas[list].lost.length === 0) continue;
     const item = unexplainedLoss(before, after, comparison.principal, list, comparison);
     if (item === undefined) continue;
     return {
@@ -703,12 +694,14 @@ function payloadLossExplained(before: Records, after: Records, principal: Access
   const beforePayload = payloadHolders(before, query.object, event.owner);
   const afterPayload = payloadHolders(after, query.object, event.owner);
   const lostPayload = (who: AccessPrincipal): boolean => beforePayload.has(principalKey(who)) && !afterPayload.has(principalKey(who));
-  const spawner = spawnerOf(before, principal);
-  return rules.some(rule => lostPayload(rule.author)
-    || (principal.kind === "agent" && lostPayload({ kind: "person", id: ownerOf(before, principal) }))
-    || (spawner !== undefined && lostPayload(spawner))
+  const represented = principal.kind === "agent" ? { kind: "person" as const, id: ownerOf(before, principal) } : undefined;
+  const ruleAuthorityLost = rules.some(rule => lostPayload(rule.author) || (represented !== undefined && lostPayload(represented))
     || forbids(after, rule.author, "access", principalObject(principal))
     || tagWriters(before, rule, query).some(writer => accessLost(before, after, writer, query)));
+  const spawner = spawnerOf(before, principal);
+  const launchAuthorityLost = grants.some(grant => grant.source === "launch"
+    && ((represented !== undefined && lostPayload(represented)) || (spawner !== undefined && lostPayload(spawner))));
+  return ruleAuthorityLost || launchAuthorityLost;
 }
 
 function suppliedLossExplained(
@@ -738,37 +731,32 @@ function suppliedLossExplained(
 }
 
 function unexplainedLoss(before: Records, after: Records, principal: AccessPrincipal, list: keyof CutLoweredLists, comparison: PrincipalComparison): string | undefined {
+  const delta = listDeltas(comparison.before.lists, comparison.after.lists, before.pluginChannelsEnabled)[list];
   if (list === "read" || list === "post") {
-    const left = comparison.before.lists[list], right = comparison.after.lists[list];
-    return railNames(left, right, before.pluginChannelsEnabled).find(name => rowAllows(left, name, before.pluginChannelsEnabled)
-      && !rowAllows(right, name, before.pluginChannelsEnabled)
-      && !exactDecisionLoss(before, after, lossPair(before, after, principal, list, name)));
+    return delta.lost.find(name => !exactDecisionLoss(before, after, lossPair(before, after, principal, list, name)));
   }
   if (list === "foreignPayloadRows")
-    return comparison.before.lists.foreignPayloadRows.find(name => !comparison.after.lists.foreignPayloadRows.includes(name)
-      && !payloadLossExplained(before, after, principal, name));
-  if (list === "eventActors") return comparison.before.lists.eventActors.find(actor => !comparison.after.lists.eventActors.includes(actor)
+    return delta.lost.find(name => !payloadLossExplained(before, after, principal, name));
+  if (list === "eventActors") return delta.lost.find(actor => !comparison.after.lists.eventActors.includes(actor)
     && !exactDecisionLoss(before, after, lossPair(before, after, principal, "read", `events.${ownerOf(before, principal)}.${actor}`)));
-  if (list === "ownEventRows") return comparison.before.lists.ownEventRows.find(row => {
-    const afterRows = comparison.after.lists.ownEventRows;
-    return !afterRows.some(cap => patternCovers(cap, row, before.pluginChannelsEnabled))
-      && !comparison.after.lists.read.deny.some(deny => patternsOverlap(deny, row, before.pluginChannelsEnabled));
-  });
+  if (list === "ownEventRows") return delta.lost.find(() =>
+    !comparison.after.lists.read.deny.some(deny => patternsOverlap(deny, `events.${ownerOf(after, principal)}.*`, before.pluginChannelsEnabled)));
   if (list !== "requestRows" && list !== "eventReadRows") return undefined;
   const left = comparison.before.lists[list], right = comparison.after.lists[list];
-  return suppliedSamples(left, right).find(subject => suppliedEffective(left, subject) && !suppliedEffective(right, subject)
-    && !suppliedLossExplained(before, after, principal, subject, left, right));
+  const lostSubject = delta.lost.find(subject => !suppliedLossExplained(before, after, principal, subject, left, right));
+  if (lostSubject === undefined) return undefined;
+  return suppliedAllowsAt(left, lostSubject)[0]?.subject ?? lostSubject;
 }
 
 function changedPrincipal(comparison: PrincipalComparison, plugin: boolean): CutChangedPrincipal | undefined {
   const decisionChanged = comparison.decisions.some(pair => pair.before !== pair.after);
   const deltas = listDeltas(comparison.before.lists, comparison.after.lists, plugin);
-  const listChanged = Object.values(deltas).some(delta => delta.lost || delta.gained);
+  const listChanged = Object.values(deltas).some(delta => delta.lost.length > 0 || delta.gained.length > 0);
   if (!decisionChanged && !listChanged) return undefined;
-  const narrowed = Object.values(deltas).some(delta => delta.lost);
+  const narrowed = Object.values(deltas).some(delta => delta.lost.length > 0);
   const readDecisionLost = comparison.decisions.some(pair => pair.query.action === "read" && pair.before && !pair.after);
-  const readNarrowed = readDecisionLost || deltas.read.lost || deltas.foreignPayloadRows.lost
-    || deltas.ownEventRows.lost || deltas.eventActors.lost;
+  const readNarrowed = readDecisionLost || deltas.read.lost.length > 0 || deltas.foreignPayloadRows.lost.length > 0
+    || deltas.ownEventRows.lost.length > 0 || deltas.eventActors.lost.length > 0;
   // Event-read is a subscribe rail but does not trigger the retained channel-read steps.
   // History reader rows follow the same channel allows and denies, so they are not compared again.
   return {
