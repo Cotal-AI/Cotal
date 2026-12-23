@@ -106,7 +106,13 @@ try {
   });
   await daemon.start();
   let revision = await daemon.acquireDeliveryLease(0);
-  renew = setInterval(() => void daemon.renewDeliveryLease(0, revision).then((next) => { revision = next; }, () => {}), 5_000);
+  let ready = true;
+  let writing = Promise.resolve();
+  /** The holder's lease writes, one at a time, so each carries the revision the last one returned. */
+  const writeLease = () => (writing = writing.catch(() => {}).then(async () => {
+    revision = await (ready ? daemon.renewDeliveryLease(0, revision) : daemon.markDeliveryLeaseNotReady(0, revision));
+  }));
+  renew = setInterval(() => void writeLease().catch(() => {}), 5_000);
   let answer: "gone" | "refuse" | "silent" = "gone";
   const serve = () => daemon.serveControl(CONTROL_DELIVERY_ADMIN, (req) => {
     if (answer === "silent") return new Promise<never>(() => {});
@@ -138,7 +144,7 @@ try {
 
   answer = "refuse";
   const refused = await diagnosed();
-  check("one attempt, as the operator reconcile passes it: a refused query makes two record reads, one before the query and one after, and names the held lease",
+  check("one attempt, with the reconcile command's options (the probe only, not the command): a refused query makes two record reads, one before the query and one after, and names the held lease",
     refused.verdict.state === "unestablishable" && /lease\.0 is held by/.test(refused.verdict.detail) && !refused.verdict.detail.includes("did not finish")
       && refused.requests === 2 && refused.queries === 1 && refused.observers.length === 2 && refused.reads.every((c) => c.alongside === 1) && refused.closed, summary(refused));
   counts("refused query", refused);
@@ -222,6 +228,39 @@ try {
       && /the diagnosis did not finish, an abandoned attempt is still running; last read: lease\.0 is held by/.test(lastUnsent.verdict.detail)
       && apart(lastUnsent) && lastUnsent.closed, summary(lastUnsent));
   counts("last attempt unsent", lastUnsent);
+
+  // The retry reads a lease that changed after the first query was sent.
+  const changedLease = async (holdRetryQuery: boolean) => {
+    let reads = 0;
+    let queries = 0;
+    let changed = Promise.resolve();
+    control.recordRead = () => {
+      if (++reads !== 2) return undefined;
+      ready = false;
+      changed = writeLease();
+      return 1_000;
+    };
+    if (holdRetryQuery) control.hold = (name) => name.includes("manager-holder-liveness") && queries++ > 0;
+    // A held connection is closed by its own connect timeout, so the cell waits past it.
+    const d = await diagnosed(4_000, holdRetryQuery ? 22_000 : 1_000);
+    control.recordRead = undefined;
+    control.hold = undefined;
+    await changed;
+    ready = true;
+    await writeLease();
+    return d;
+  };
+  const paired = await changedLease(true);
+  check("one query sent, then a retry that reads a changed lease and sends none: the lease before the sent query and the last reading are reported apart",
+    paired.queries === 1 && paired.requests === 2
+      && paired.verdict.detail.includes("the last attempt's liveness query was not sent; an earlier one was sent")
+      && /before the last sent query: lease\.0 is held by [^;]*\), ready, /.test(paired.verdict.detail)
+      && /last read: lease\.0 is held by [^;]*\), NOT ready, /.test(paired.verdict.detail) && paired.closed, summary(paired));
+  counts("changed lease, retry unsent", paired);
+  const resent = await changedLease(false);
+  check("control: the same change with the retry's query sent reports the changed lease before the last sent query",
+    resent.queries >= 2 && /before the last sent query: lease\.0 is held by [^;]*\), NOT ready, /.test(resent.verdict.detail) && resent.closed, summary(resent));
+  counts("changed lease, retry sent", resent);
   rail = serve();
 
   console.log("an unanswered rail and a missing lease bucket");

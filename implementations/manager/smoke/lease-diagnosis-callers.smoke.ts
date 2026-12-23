@@ -1,15 +1,16 @@
 /**
- * The two callers that retry the holder liveness probe for a boot budget, Manager boot and a daemon
- * endpoint registration, driven over a frozen gate. The record read of the final diagnosis, which
- * runs after the budget, never answers: the refusal says the diagnosis did not finish and keeps the
- * lease as the attempts read it. A query that never left is reported as not sent.
+ * The callers of the holder liveness probe, each driven over a frozen gate. Manager boot and a daemon
+ * endpoint registration retry it for a boot budget: the record read of their final diagnosis, which
+ * runs after that budget, never answers, so the refusal says the diagnosis did not finish and keeps
+ * the lease as the attempts read it, and a query that never left is reported as not sent. `cotal
+ * manager reconcile` makes one attempt, and its two record reads are counted through the command.
  *
- * Broker-backed. A stand-in delivery daemon holds the lease and never answers the rail. Each caller
- * spends its real retry budget. Elapsed times are printed as observations; no cell asserts a bound
+ * Broker-backed. A stand-in delivery daemon holds the lease and never answers the rail. Each
+ * retrying caller spends its real retry budget. Elapsed times are printed as observations; no cell asserts a bound
  * on them.
  * Run with: pnpm smoke:lease-diagnosis-callers
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -24,13 +25,18 @@ import {
   principalKey,
   provisionEndpointGateOpen,
   recordsBucket,
+  registry,
   standaloneConnectOpts,
+  type Command,
 } from "@cotal-ai/core";
-import { DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_ADMIN_BOOT_WAIT_MS, registerDaemonEndpoint } from "@cotal-ai/workspace";
+import {
+  DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_ADMIN_BOOT_WAIT_MS, putSpaceAuth, recordMesh, registerDaemonEndpoint, workspaceSecretStore,
+} from "@cotal-ai/workspace";
 import { Kvm } from "@nats-io/kv";
 import { connect } from "@nats-io/transport-node";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { Manager } from "../src/manager.js";
+import "../src/commands.js";
 import { MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { startLeaseRelay } from "./_lease-relay.js";
@@ -132,7 +138,7 @@ try {
     console.log(`  observed, not a bound: the call took ${answered.took}ms; record-read-requests=${answered.requests} rail-queries=${answered.queries}`);
 
     console.log(`${caller}: the rail query's connection never completes`);
-    relay.control.hold = "manager-holder-liveness";
+    relay.control.hold = (name) => name.includes("manager-holder-liveness");
     const unsent = await refusal(endpoint, run);
     relay.control.hold = undefined;
     check(`${caller}: a query that never left is reported as not sent, not as ignored by the daemon`,
@@ -140,6 +146,31 @@ try {
         && !unsent.message.includes("sent on the ctl.delivery-admin rail") && unsent.queries === 0, unsent);
     console.log(`  observed, not a bound: the call took ${unsent.took}ms`);
   }
+
+  console.log("cotal manager reconcile: one attempt, through the command");
+  const root = join(home, "ws");
+  mkdirSync(join(root, ".cotal"), { recursive: true });
+  await putSpaceAuth(workspaceSecretStore(root), auth);
+  recordMesh({ space, server: relay.servers, root, mode: "auth", ts: new Date().toISOString() });
+  const command = registry.resolve<Command>("command", "reconcile-gate");
+  const reconcile = async (gate: Gate) => {
+    const from = process.cwd();
+    process.chdir(root);
+    try {
+      await command.run({ values: { space, server: relay.servers, instance: gate.instanceId, yes: true, json: true }, positionals: [], raw: [] });
+    } catch (e) {
+      // The command keeps the guard's own sentence as its cause.
+      const detail = (e as { native?: { detail?: unknown } }).native?.detail;
+      throw typeof detail === "string" ? new Error(detail) : e;
+    } finally {
+      process.chdir(from);
+    }
+  };
+  const once = await refusal(MANAGER_ENDPOINT, reconcile);
+  check("cotal manager reconcile: its one attempt makes two record reads and sends one query (no elapsed bound asserted)",
+    once.requests === 2 && once.queries === 1 && once.alone && once.message.includes("a liveness query was sent on the ctl.delivery-admin rail and got no answer")
+      && /final lease diagnosis: lease\.0 is held by/.test(once.message), once);
+  console.log(`  observed, not a bound: the command took ${once.took}ms; record-read-requests=${once.requests} rail-queries=${once.queries}`);
 } finally {
   if (renew) clearInterval(renew);
   relay.close();

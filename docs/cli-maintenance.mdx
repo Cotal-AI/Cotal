@@ -247,7 +247,8 @@ what is blocking the rail:
 | changed hands | The holder took the shard after the query was sent, so it was never asked. Re-run before stopping anything |
 
 The refusal reports that second read as the final lease diagnosis. If it does not finish, the refusal
-says so and keeps what an earlier read showed. It also says whether no query was sent, the last
+says so and keeps what an earlier read showed. When a query was sent, it also reports the lease read
+before the last one sent. It also says whether no query was sent, the last
 attempt's query was not sent, or a query was sent and got no answer. A sent query is not known to
 have reached a daemon.
 

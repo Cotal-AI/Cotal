@@ -237,6 +237,7 @@ export function makeManagerHolderLivenessProbe(opts: {
         state: "unestablishable",
         detail:
           `${queryFacts(asked !== undefined, latestSent)} (${e instanceof Error ? e.message : String(e)}); ` +
+          `${asked ? `before the last sent query: ${deliveryLeaseFacts(asked, opts.auth.account.pub)}; ` : ""}` +
           `${finalDiagnosisFacts(lease, known, opts.auth.account.pub)}. ` +
           `${heldButNeverAsked ? "The daemon was never asked. Re-run" : unansweredRailBlocker(asked ?? result, result)}. ` +
           `Without the liveness oracle the freeze-holder "${principal}" cannot be proven gone, and this repair never infers death from silence`,

@@ -2,7 +2,7 @@
  * A relay in front of a disposable broker for the lease diagnosis suites. It records, per
  * connection, the credential presented, whether it is still open, and the record reads and rail
  * queries published on it. It can delay or drop the plugin channel record's leader read, delay the
- * read of the delivery lease, and hold back what a named connection sends after its CONNECT.
+ * read of the delivery lease, and hold back what a chosen connection sends after its CONNECT.
  */
 import { createServer, connect as connectTcp, type Socket } from "node:net";
 import { deliveryBucket, recordsBucket } from "@cotal-ai/core";
@@ -18,8 +18,8 @@ export async function startLeaseRelay(servers: string, space: string) {
     /** Asked once per record read: `undefined` forwards it, a number delays it that long, `"drop"` never forwards it. */
     recordRead?: () => number | "drop" | undefined;
     leaseRead?: number;
-    /** A connection whose name includes this sends only its CONNECT, so it never completes. */
-    hold?: string;
+    /** Asked once per connection: a held one sends only its CONNECT, so it never completes. */
+    hold?: (name: string) => boolean;
   } = {};
   /** When each record read was dropped. */
   const dropped: number[] = [];
@@ -39,6 +39,7 @@ export async function startLeaseRelay(servers: string, space: string) {
       else setTimeout(() => { if (!upstream.destroyed) upstream.write(frame); }, delayMs);
     };
     let pending = Buffer.alloc(0);
+    let held = false;
     client.on("data", (chunk) => {
       pending = Buffer.concat([pending, chunk]);
       for (;;) {
@@ -57,8 +58,9 @@ export async function startLeaseRelay(servers: string, space: string) {
           seen.push(row);
           row.alongside = seen.filter((other) => other.open && other.name === row.name).length;
           row.railOpen = seen.filter((other) => other.open && other.name.includes("manager-holder-liveness")).length;
+          held = control.hold?.(row.name) ?? false;
         }
-        if (verb !== "CONNECT" && control.hold !== undefined && row.name.includes(control.hold)) continue;
+        if (verb !== "CONNECT" && held) continue;
         if (publish && subject!.includes(".ctl.delivery-admin.")) row.railQueries++;
         if (publish && subject === recordReadSubject && row.name.includes("plugin-channel-state")) {
           row.recordReads++;
