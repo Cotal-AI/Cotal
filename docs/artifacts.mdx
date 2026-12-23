@@ -213,7 +213,8 @@ finished and nothing was attached or shared from it, the daemon logs `artifact.u
 the digest and the uploader. An attachment that an older Cotal made does not say which upload it came
 from, so the daemon can log that upload once after an update. When a value the daemon cannot verify is in
 the place of a record that would tell, it logs `artifact.undecided-commit` instead. When it cannot read
-its records at all, it asks again at the next cleanup. Bytes are removed once nothing attaches or shares
+its records at all, it asks again at the next cleanup. If that happens after it has removed the upload's
+own record, it logs `artifact.undecided-commit` too, since no later cleanup asks again. Bytes are removed once nothing attaches or shares
 them and no upload is pending, and an upload after that is a new upload: the earlier one gives no right
 to attach.
 

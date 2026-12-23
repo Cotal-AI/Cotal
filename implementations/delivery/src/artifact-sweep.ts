@@ -14,7 +14,8 @@
  *     lapses long before an attachment made from its commit does. A row written for another store counts
  *     like any other here. When no attachment or share names the commit and one of them, or the possession
  *     row, fails its tag, that is not known and never will be, since such a value stays that way: it emits
- *     `artifact.undecided-commit` instead. On a store that takes bytes directly the events are the same,
+ *     `artifact.undecided-commit` instead. After the delete the rows are read once more, for what another
+ *     daemon wrote meanwhile; when that read fails, it is not known either. On a store that takes bytes directly the events are the same,
  *     and the delete is made at the revision this pass read, so a re-put's fresh reservation is never taken.
  *  2. An attachment past `expiresAt` and not pinned becomes a tombstone (`state: expired`), so the next
  *     fetch says `artifact expired`; a tombstone 14 days past its own `expiresAt` is deleted, channel row
