@@ -943,7 +943,7 @@ export class Preservation {
         capabilities: launch.capabilities,
         ...(launch.endpoints?.length ? { endpoints: copyPersonaEndpoints(launch.endpoints) } : {}),
         events: launch.events,
-        eventPayloads: launch.eventPayloads,
+        eventPayloads: this.config.eventPayloadsWithheld ? false : launch.eventPayloads,
         ...optInLaunchFields(launch),
         shareTools: launch.shareTools,
         forkSource: launch.forkSource,
