@@ -121,7 +121,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; statusErrorDetail?: () => Record<string, unknown> | undefined; statusOnlyError?: string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown; taken?: "startup" | "late"; attempt?: string }; sessionStorageThrows?: boolean; holdResultRead?: boolean; legacyStartup?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean | "unknown"; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; statusErrorDetail?: () => Record<string, unknown> | undefined; statusOnlyError?: string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown; taken?: "startup" | "late"; attempt?: string }; sessionStorageThrows?: boolean; holdResultRead?: boolean; legacyStartup?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -303,6 +303,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       if (["agent-stop", "agent-terminal", "logout-review", "logout-repair", "service-disconnect-review", "service-disconnect"].includes(r.op) && serviceControl?.error) {
         return { v: 1, event: "result", ok: false, error: serviceControl.error as Frame["error"] } satisfies Frame;
       }
+      if (r.op === "update-policy" && serviceControl?.error) return { v: 1, event: "result", ok: false, error: serviceControl.error as Frame["error"] } satisfies Frame;
       if (serviceControl) return ok(serviceControl);
       const send = (frame: Frame, index: number) => callbacks.get(args.onEvent!.id)!({ message: frame, index });
       if (r.op === "update-policy") { if (options.policyPending) await new Promise(() => {}); if (options.policyHold) await new Promise<void>(resolve => { releasePolicy = resolve; }); if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
@@ -682,6 +683,47 @@ test("an unreadable automatic update preference is not off and does not block ex
   } finally { a.dom.window.close(); }
 });
 
+// The saved settings are damaged, and the service answers that the choice is unknown. Predictions: the switch is not
+// shown, one button is, nothing is installed by itself, one press sends one set to on, and the switch comes back on.
+test("a lost automatic update choice offers one button that turns automatic updates on", async () => {
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "available", version: "0.165.0" }, autoUpdates: "unknown" });
+  try {
+    await a.emit("desktop-open-settings");
+    const sets = () => JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "update-policy" && (call.auto !== undefined || call.notify !== undefined))));
+    const button = a.node<HTMLButtonElement>("update-preference-on");
+    assert.equal(a.node("update-policy").textContent, "Cotal couldn't read your automatic update setting, so it isn't installing updates by itself.");
+    assert.equal(button.hidden, false);
+    assert.equal(button.textContent, "Turn on automatic updates");
+    assert.equal(a.node("update-preference-switch").hidden, true, "a choice nobody made is not shown as a switch");
+    assert.equal(a.node("settings-update-summary").textContent, "Version 0.165.0 is available. Choose Download update.");
+    assert.equal(a.node("check-updates").textContent, "Check now", "another check cannot repair the setting, so none is suggested");
+    await a.emit("desktop-hidden");
+    assert.deepEqual(a.applyArgs, [], "a lost choice never counts as on");
+    assert.deepEqual(sets(), [], "showing the page saves nothing");
+    await a.click("update-preference-on");
+    assert.deepEqual(sets(), [{ op: "update-policy", auto: true }]);
+    assert.equal(button.hidden, true);
+    assert.equal(a.node("update-preference-switch").hidden, false);
+    assert.equal(a.node<HTMLInputElement>("update-preference").checked, true);
+    assert.notEqual(a.node("update-policy").textContent, "Cotal couldn't read your automatic update setting, so it isn't installing updates by itself.");
+  } finally { a.dom.window.close(); }
+});
+
+test("turning automatic updates on over a lost choice keeps the button and says why when it was not saved", async () => {
+  const refused = "Cotal was saving the update settings at the same moment, so your choice wasn't saved. Try again.";
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "current", checkedAt: 1 }, autoUpdates: "unknown",
+    serviceControl: r => r.op === "update-policy" && r.auto !== undefined ? { error: { code: "CONFLICT", message: refused } } : undefined });
+  try {
+    await a.emit("desktop-open-settings");
+    await a.click("update-preference-on");
+    assert.equal(a.calls.filter(call => call.op === "update-policy" && call.auto !== undefined).length, 1);
+    assert.equal(a.node("settings-message").textContent, refused);
+    assert.equal(a.node("update-preference-on").hidden, false);
+    assert.equal(a.node<HTMLButtonElement>("update-preference-on").disabled, false, "the person can press again");
+    assert.equal(a.node("update-preference-switch").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
 const policyReads = (a: { calls: Request[] }) => a.calls.filter(call => call.op === "update-policy").length;
 const WAITING: AppUpdate = { phase: "available", version: "0.165.0" };
 
@@ -711,6 +753,27 @@ test("an unreadable automatic update preference is read again on the tick while 
     a.advance(60_000);
     await a.tick();
     assert.equal(policyReads(a) - before, 1, "no further read once it answers");
+  } finally { a.dom.window.close(); }
+});
+
+test("a lost automatic update choice is read again on the tick while an update waits, and installs nothing until a read answers on", async () => {
+  let auto: boolean | "unknown" = "unknown";
+  const a = await app({ installed: true, connected: true, appUpdate: WAITING, serviceControl: r => r.op === "update-policy" && r.auto === undefined && r.notify === undefined ? { v: 1, auto, notify: "unknown" } : undefined });
+  try {
+    await a.emit("desktop-hidden");
+    for (let i = 0; i < 3; i++) {
+      const before = policyReads(a);
+      a.advance(60_000);
+      await a.tick();
+      assert.equal(policyReads(a) - before, 1, "one read per tick while the choice is unknown and an update waits");
+    }
+    assert.deepEqual(a.applyArgs, []);
+    auto = true;
+    const before = policyReads(a);
+    a.advance(60_000);
+    await a.tick();
+    assert.equal(policyReads(a) - before, 1);
+    assert.deepEqual(a.applyArgs, [{ explicit: false }], "a choice made outside the window is picked up by the next read");
   } finally { a.dom.window.close(); }
 });
 

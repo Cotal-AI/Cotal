@@ -203,7 +203,7 @@ export function nativeStub(scenario) {
         if (state.policyError) throw new Error("Preference unavailable");
         if (request.auto !== undefined) state.autoUpdates = request.auto;
         if (request.notify !== undefined) state.update = { ...state.update, notify: request.notify };
-        return ok({ auto: state.autoUpdates !== false, notify: state.update?.notify !== false });
+        return ok({ auto: state.autoUpdates === "unknown" ? "unknown" : state.autoUpdates !== false, notify: state.update?.notify !== false });
       }
       // The bridge answers update-latest before it looks for the service, as bin/daemon/desktop.ts does.
       if (request.op === "update-latest") {
@@ -2590,6 +2590,35 @@ export const scenarios = [
       await page.waitForFunction(() => window.__renderState.browserOpens === 1);
       assert.equal(await page.evaluate(() => window.__renderState.openedUrls.at(-1)), "https://github.com/Cotal-AI/Cotal/releases/tag/v0.161.0");
       assert.equal(await read("#settings-last-check"), "Cotal couldn't tell how it was installed, so it opened the release page. Choose the .deb or .rpm there.");
+    } },
+  { name: "app-updater-lost-preference", state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: "unknown",
+      appUpdate: { phase: "current", checkedAt: Date.now() } },
+    act: page => page.getByRole("tab", { name: "Settings" }).click(),
+    expect: async page => {
+      const turnOn = page.getByRole("button", { name: "Turn on automatic updates", exact: true });
+      await turnOn.waitFor();
+      assert.equal(await page.locator("#update-policy").innerText(), "Cotal couldn't read your automatic update setting, so it isn't installing updates by itself.");
+      assert.equal(await page.locator("#settings-update-summary").innerText(), "You are up to date.");
+      assert.equal(await page.locator("#check-updates").innerText(), "Check now");
+      assert.equal(await page.locator("#update-preference-switch").isVisible(), false);
+      assert.equal(await page.evaluate(() => window.__renderState.policyWrites ?? 0), 0);
+    } },
+  { name: "app-updater-lost-preference-turned-on", state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: "unknown",
+      appUpdate: { phase: "current", checkedAt: Date.now() } },
+    act: async page => {
+      await page.getByRole("tab", { name: "Settings" }).click();
+      const turnOn = page.getByRole("button", { name: "Turn on automatic updates", exact: true });
+      await turnOn.focus();
+      await page.keyboard.press("Enter");
+      await turnOn.waitFor({ state: "hidden" });
+    },
+    expect: async page => {
+      assert.equal(await page.evaluate(() => window.__renderState.policyWrites), 1, "one press saves one choice");
+      assert.equal(await page.evaluate(() => window.__renderState.autoUpdates), true);
+      assert.equal(await page.locator("#update-preference-switch").isVisible(), true);
+      assert.equal(await page.locator("#update-preference").isChecked(), true);
+      assert.equal(await page.evaluate(() => document.activeElement?.id), "update-preference", "keyboard focus moves to the switch that replaced the button");
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
     } },
   { name: "app-updater-unreadable-preference", state: { installed: true, signedIn: true, connected: true, policyError: true,
       appUpdate: { phase: "available", version: "0.161.0" } },
