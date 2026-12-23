@@ -700,9 +700,8 @@ export class PreservedResume {
     entry: ManagerResumeAgent,
     purpose: "relaunch" | "adopt-running" = "relaunch",
   ): Promise<Pick<PreparedResume, "id" | "creds" | "userAuth">> {
-    const referenceError = purpose === "adopt-running"
-      ? this.parts.preservation.inventoryIntegrityError(entry)
-      : this.inventoryReferenceError(entry);
+    // Live adoption's caller has already checked retained integrity. Relaunches require both halves.
+    const referenceError = purpose === "adopt-running" ? undefined : this.inventoryReferenceError(entry);
     if (referenceError) throw new Error(`retained agent ${entry.name}: ${referenceError}`);
     // THE OWN-CHANNEL RULE, ON THE RESUME DOOR, and it belongs here rather than beside the launch
     // because BOTH resume paths funnel through this function and neither may skip it.

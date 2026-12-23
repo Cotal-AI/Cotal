@@ -38,14 +38,6 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
         reason: { type: "string" },
       },
     },
-    adoptionHealth: {
-      type: "object", additionalProperties: false, required: ["state", "reason", "remedy"],
-      properties: {
-        state: { type: "string", const: "pending" },
-        reason: { type: "string" },
-        remedy: { type: "string" },
-      },
-    },
     // The roster's harness-reported condition beside `mesh` (SPEC §6), its four fields projected. Optional:
     // absent when the connector reported none, and on rows from managers that predate it.
     condition: {

@@ -157,8 +157,8 @@ async function verifyAdoptedSeats(d: MoverDeps, l: Live, space: string, instance
   }
 }
 
-export function pendingAdoptionMessage(space: string, names: readonly string[]): string {
-  return `machine daemon: hosted Manager for ${space} has not adopted released seat(s) ${names.join(", ")} yet; it keeps retrying adoption in the background`;
+function pendingAdoptionMessage(space: string, names: readonly string[]): string {
+  return `machine daemon: hosted Manager for ${space} has not adopted released seat(s) ${names.join(", ")} yet (reason adoption-pending); it keeps retrying in the background`;
 }
 
 async function runCustodiedPreflight(d: MoverDeps, space: string): Promise<boolean> {

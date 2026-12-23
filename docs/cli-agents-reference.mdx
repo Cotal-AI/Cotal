@@ -416,8 +416,6 @@ refused before anything is provisioned; on a managed spawn the manager refuses i
 A managed spawn is an **action**: the manager accepts it and allocates the identity. The CLI waits
 for the manager's readiness result before it reports or attaches. The readiness window can vary by
 connector. See [the control surface](control-surface.mdx#spawn-is-a-goal).
-After a hosted Manager update, `cotal ps` also lists a released seat that is still running but has
-not been adopted. The row names the failure and says what to correct while the Manager retries.
 Launch option values stay out of the seat record. They can block a later process relaunch, but they
 do not block adoption of the process that is already running.
 On a user-auth mesh the manager enrolls the agent with the host first. When the host refuses that

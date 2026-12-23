@@ -223,18 +223,6 @@ const STATUS_OUTPUT_SCHEMA = {
     terminalSessions: { type: "boolean" },
     /** How many agents this manager currently supervises. */
     agentCount: { type: "integer", minimum: 0 },
-    pendingAdoptions: {
-      type: "array",
-      items: {
-        type: "object", additionalProperties: false,
-        required: ["state", "name", "lifecycleUid", "runtime", "reason", "remedy"],
-        properties: {
-          state: { const: "running-not-adopted" },
-          name: { type: "string" }, lifecycleUid: { type: "string" }, runtime: { type: "string" },
-          reason: { type: "string" }, remedy: { type: "string" },
-        },
-      },
-    },
     slotLimit: {
       type: "object", additionalProperties: false, required: ["maxAgents", "aboveLimit"],
       properties: { maxAgents: { type: "integer", minimum: 1 }, aboveLimit: { type: "boolean" }, warning: { type: "string" } },
@@ -339,7 +327,6 @@ export interface ManagerStatus {
   runHosting: boolean;
   terminalSessions: boolean;
   agentCount: number;
-  pendingAdoptions?: Array<{ state: "running-not-adopted"; name: string; lifecycleUid: string; runtime: string; reason: string; remedy: string }>;
   slotLimit?: { maxAgents: number; aboveLimit: boolean; warning?: string };
   uptimeMs: number;
   connectors: ManagerConnectorStatus[];
@@ -1201,11 +1188,9 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  65 = a `run-status` step row names the agents the step produced or addressed (`agents`). The
  *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it.
  *
- *  66 = `agent-apps` reads installed application versions from the owning service.
- *
- *  67 = `status` and `ps` name released seats still awaiting adoption and the action to take. */
+ *  66 = `agent-apps` reads installed application versions from the owning service. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 67, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 66, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
