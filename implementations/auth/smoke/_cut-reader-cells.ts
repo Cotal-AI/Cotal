@@ -378,7 +378,7 @@ function outlivingCell(ck: CutReaderCheck): void {
 
   const unknown = "u_zzzzzzzzzzzzzzzzzzzzzzzzzz";
   const unrecorded: AccessRule = { ...cutRule(targetWorld, targetAuthor, action, hex(604)), author: person(unknown), authorOwner: unknown };
-  ck.eq("R6 control: an unrecorded author still makes the rule unreadable", throwsMessage(() => readOneRule(targetWorld, unrecorded)), `unreadable-rule: rule ${unrecorded.id}: authorOwner has no recorded membership`);
+  ck.eq("R6 control: an author whose person has no recorded membership still makes the rule unreadable", throwsMessage(() => readOneRule(targetWorld, unrecorded)), `unreadable-rule: rule ${unrecorded.id}: authorOwner has no recorded membership`);
 }
 
 type TargetCase = {
@@ -387,23 +387,24 @@ type TargetCase = {
   readonly which: AccessSelector;
   readonly matching: AccessObject;
   readonly other: AccessObject;
+  readonly separates: "which" | "same";
 };
 
 function targetCases(w: World): readonly TargetCase[] {
   const endpointOwner = w.spaceOwner;
   return [
-    { label: "a channel ID", action: "read", which: channelId("forms.id"), matching: channelObject("forms.id"), other: channelObject("forms.other") },
-    { label: "a channel pattern", action: "read", which: { kind: "channel", pattern: "forms.pattern.>" }, matching: channelObject("forms.pattern.one"), other: channelObject("forms.other") },
-    { label: "channel tags", action: "read", which: { kind: "channel", tags: ["selected:yes"] }, matching: channelObject("forms.tagged"), other: channelObject("forms.other") },
-    { label: "an agent for tags", action: "tags", which: { kind: "agent", tags: ["selected:yes"] }, matching: agentObject(w.child), other: agentObject(w.sibling) },
-    { label: "a person for tags", action: "tags", which: { kind: "person", tags: ["selected:yes"] }, matching: { kind: "person", id: w.targetOwner }, other: { kind: "person", id: w.manager } },
-    { label: "an endpoint for tags", action: "tags", which: { kind: "endpoint", tags: ["selected:yes"] }, matching: { kind: "endpoint", id: ["billing", endpointOwner] }, other: { kind: "endpoint", id: ["other", endpointOwner] } },
-    { label: "an exact agent ID", action: "access", which: { kind: "agent", id: w.child }, matching: agentObject(w.child), other: agentObject(w.sibling) },
-    { label: "an exact person ID", action: "tags", which: { kind: "person", id: w.targetOwner }, matching: { kind: "person", id: w.targetOwner }, other: { kind: "person", id: w.manager } },
-    { label: "an exact endpoint ID", action: "tags", which: { kind: "endpoint", id: ["billing", endpointOwner] }, matching: { kind: "endpoint", id: ["billing", endpointOwner] }, other: { kind: "endpoint", id: ["other", endpointOwner] } },
-    { label: "every agent", action: "access", which: { kind: "agent" }, matching: agentObject(w.child), other: agentObject(w.sibling) },
-    { label: "every person", action: "tags", which: { kind: "person" }, matching: { kind: "person", id: w.targetOwner }, other: { kind: "person", id: w.manager } },
-    { label: "every endpoint", action: "tags", which: { kind: "endpoint" }, matching: { kind: "endpoint", id: ["billing", endpointOwner] }, other: { kind: "endpoint", id: ["other", endpointOwner] } },
+    { label: "a channel ID", action: "read", which: channelId("forms.id"), matching: channelObject("forms.id"), other: channelObject("forms.other"), separates: "which" },
+    { label: "a channel pattern", action: "read", which: { kind: "channel", pattern: "forms.pattern.>" }, matching: channelObject("forms.pattern.one"), other: channelObject("forms.other"), separates: "which" },
+    { label: "channel tags", action: "read", which: { kind: "channel", tags: ["selected:yes"] }, matching: channelObject("forms.tagged"), other: channelObject("forms.other"), separates: "which" },
+    { label: "an agent for tags", action: "tags", which: { kind: "agent", tags: ["selected:yes"] }, matching: agentObject(w.child), other: agentObject(w.sibling), separates: "which" },
+    { label: "a person for tags", action: "tags", which: { kind: "person", tags: ["selected:yes"] }, matching: { kind: "person", id: w.targetOwner }, other: { kind: "person", id: w.manager }, separates: "which" },
+    { label: "an endpoint for tags", action: "tags", which: { kind: "endpoint", tags: ["selected:yes"] }, matching: { kind: "endpoint", id: ["billing", endpointOwner] }, other: { kind: "endpoint", id: ["other", endpointOwner] }, separates: "which" },
+    { label: "an exact agent ID", action: "access", which: { kind: "agent", id: w.child }, matching: agentObject(w.child), other: agentObject(w.sibling), separates: "which" },
+    { label: "an exact person ID", action: "tags", which: { kind: "person", id: w.targetOwner }, matching: { kind: "person", id: w.targetOwner }, other: { kind: "person", id: w.manager }, separates: "which" },
+    { label: "an exact endpoint ID", action: "tags", which: { kind: "endpoint", id: ["billing", endpointOwner] }, matching: { kind: "endpoint", id: ["billing", endpointOwner] }, other: { kind: "endpoint", id: ["other", endpointOwner] }, separates: "which" },
+    { label: "every agent", action: "access", which: { kind: "agent" }, matching: agentObject(w.child), other: agentObject(w.sibling), separates: "same" },
+    { label: "every person", action: "tags", which: { kind: "person" }, matching: { kind: "person", id: w.targetOwner }, other: { kind: "person", id: w.manager }, separates: "same" },
+    { label: "every endpoint", action: "tags", which: { kind: "endpoint" }, matching: { kind: "endpoint", id: ["billing", endpointOwner] }, other: { kind: "endpoint", id: ["other", endpointOwner] }, separates: "same" },
   ];
 }
 
@@ -433,7 +434,7 @@ function targetFormsCell(ck: CutReaderCheck): void {
     addTag(w.f, agentObject(w.target), "scope:red", w.chainPerson);
     addTag(w.f, target.matching, "scope:red", w.chainPerson);
     addTag(w.f, target.matching, "selected:yes", w.chainPerson);
-    addTag(w.f, target.other, "scope:blue", w.chainPerson);
+    addTag(w.f, target.other, target.separates === "which" ? "scope:red" : "scope:blue", w.chainPerson);
     standing(w.f, agent(w.target), target.action, exactTarget(target.matching));
     standing(w.f, agent(w.target), target.action, exactTarget(target.other));
     w.f.rules.push(rule);
@@ -442,7 +443,7 @@ function targetFormsCell(ck: CutReaderCheck): void {
       { subject: agent(w.target), action: target.action, object: target.other },
     ]));
     ck.eq(`R7 ${target.label}: the matching object is forbidden by the rule`, decisionSummary(decisions)[0], { reason: "forbidden", by: [rule.id] });
-    ck.eq(`R7 ${target.label}: the non-matching object stays granted`, decisions[1]?.reason, "granted");
+    ck.eq(`R7 ${target.label}: ${target.separates} alone keeps the other object granted`, decisions[1]?.reason, "granted");
   }
 }
 
@@ -452,6 +453,6 @@ export const cutReaderCells: readonly (readonly [string, (ck: CutReaderCheck) =>
   ["R3: each permitted author and accepted action survives the policy-head round trip", roundTripReadersCell],
   ["R4: read and post cuts compile to complete deny rows for only their action", compiledRowsCell],
   ["R5: grants, people, missing identities and invalid agent authors remain unreadable beside readable cuts", refusalPairsCell],
-  ["R6: a cut outlives its author and target while an unrecorded author remains unreadable", outlivingCell],
+  ["R6: a cut outlives its author and target while an author whose person has no recorded membership remains unreadable", outlivingCell],
   ["R7: every request target form parses and forbids only its matching object", targetFormsCell],
 ];

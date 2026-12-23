@@ -1059,10 +1059,18 @@ function reachFaults({ alice, ag1, good }: E10Base): Fault[] {
   const elsewhere = { people: [recorded(other)], agents: [theirs] };
   const aboutPerson = { ...copy, who: { kind: "person", id: alice } };
   const aboutTheirs: AccessRule = { ...copy, who: { kind: "agent", id: theirs.agentUid }, effect: "may" };
+  const personQuery: AccessQuery = { subject: asPerson(alice), action: "read", object: channel("k.secret") };
+  const theirsQuery: AccessQuery = { subject: asAgent(theirs.agentUid), action: "read", object: channel("k.secret") };
+  const heldSecret: AccessBaseGrant[] = [alice, other].map(principal => ({ source: "standing", principal: asPerson(principal), action: "read", which: { kind: "channel", id: "k.secret" } }));
+  const agentAuthored: AccessRule = { ...copy, which: { kind: "channel", id: "k.agent-author" }, author: asAgent(ag1) };
+  const agentQuery: AccessQuery = { subject: asAgent(ag1), action: "read", object: channel("k.agent-author") };
   return [
-    fault("rule: an owner-reach exact who naming a person", RULE, { rules: [aboutPerson] }, { rules: [{ ...aboutPerson, reach: "space" }] }),
-    fault("rule: an owner-reach exact who grant naming another owner's agent", RULE, { ...elsewhere, rules: [aboutTheirs] }, { ...elsewhere, rules: [{ ...aboutTheirs, reach: "space" }] }),
-    fault("rule: an agent author with space reach", RULE, { rules: [{ ...copy, author: asAgent(ag1), reach: "space" }] }, { rules: [{ ...copy, author: asAgent(ag1) }] }),
+    fault("rule: an owner-reach exact who naming a person", RULE, { rules: [aboutPerson], queries: [personQuery] }, { rules: [{ ...aboutPerson, reach: "space" }], queries: [personQuery] }, ["forbidden"]),
+    fault("rule: an owner-reach exact who grant naming another owner's agent", RULE,
+      { ...elsewhere, rules: [aboutTheirs], grants: heldSecret, queries: [theirsQuery] },
+      { ...elsewhere, rules: [{ ...aboutTheirs, reach: "space" }], grants: heldSecret, queries: [theirsQuery] }, ["granted"]),
+    fault("rule: an agent author with space reach", RULE, { rules: [{ ...agentAuthored, reach: "space" }], queries: [agentQuery] },
+      { rules: [agentAuthored], queries: [agentQuery] }, ["forbidden"]),
   ];
 }
 
