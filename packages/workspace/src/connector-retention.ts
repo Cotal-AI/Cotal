@@ -18,6 +18,7 @@ import { restoreManifestAccess } from "./manifest-access.js";
 // extensions.js imports this module too; both only call each other's functions at run time, never while loading.
 import { localWriterGapBatchWin32, localWriterGapWin32 } from "./windows-writer-check.js";
 import { bootIdentity, holderDead, holderStart, type ConnectorHolder } from "./connector-holder-identity.js";
+import { createConnectorHolderFile } from "./connector-holder-file.js";
 import { claimDowngradeSource, sameConnectorTree } from "./connector-copy-source.js";
 import { hostedConnectorExecution, restoreHostedSelection } from "./hosted-connector-selection.js";
 import { parseSelection, UnreadableConnectorSelection, type Selection } from "./connector-selection-record.js";
@@ -80,8 +81,7 @@ function recordSeatHolder(set: string, root: string | undefined, manager: string
   const directory = join(set, "holders");
   mkdirSync(directory, { mode: 0o700, recursive: true });
   ownedAncestors(directory);
-  const file = join(directory, `${randomBytes(16).toString("hex")}.json`);
-  writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+  const file = createConnectorHolderFile(directory, holder);
   return {
     active: true,
     launched(pid) {
@@ -1248,15 +1248,15 @@ function pinTo(id: { path: string }, root: string, held = false, holderSet = id.
   }
   const boot = bootIdentity(), start = holderStart(process.pid);
   if (processPin?.set === id.path && processPin.holder) {
-    const file = processPin.holder;
+    const file = processPin.holder, pending = `${file}.${randomBytes(8).toString("hex")}`;
     try {
       const holder = JSON.parse(readFileSync(file, "utf8")) as ConnectorHolder;
-      const pending = `${file}.${randomBytes(8).toString("hex")}`;
       writeFileSync(pending, JSON.stringify({ ...holder, root }), { flag: "wx", mode: 0o600 });
       renameSync(pending, file);
       processPin = { ...processPin, root };
       return;
     } catch { /* fall through to a fresh holder */ }
+    finally { try { rmSync(pending, { force: true }); } catch { /* Stale holders retain the set. */ } }
   }
   if (!boot || !start) {
     if (held) throw new Error("this process's identity can't be read, so no holder can keep its connector copy");
@@ -1277,9 +1277,8 @@ function writeProcessHolder(set: string, root: string, custody: ConnectorHolder[
   const directory = join(set, "holders");
   mkdirSync(directory, { mode: 0o700, recursive: true });
   ownedAncestors(directory);
-  const file = join(directory, `${randomBytes(16).toString("hex")}.json`);
   const holder: ConnectorHolder = { v: 1, manager: "process", agent: String(process.pid), root, custody };
-  writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+  const file = createConnectorHolderFile(directory, holder);
   process.once("exit", () => { try { rmSync(file, { force: true }); } catch { /* A stale holder keeps the copy until proven dead. */ } });
   return file;
 }
