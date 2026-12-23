@@ -78,10 +78,10 @@ function authors(w: World): readonly Author[] {
 
 function actionCases(w: World): readonly ActionCase[] {
   return [
-    { name: "read", action: "read", which: channelId("cut.read"), object: channelObject("cut.read") },
-    { name: "post", action: "post", which: channelId("cut.post"), object: channelObject("cut.post") },
-    { name: "tags", action: "tags", which: channelId("cut.tags"), object: channelObject("cut.tags") },
-    { name: "access", action: "access", which: agentId(w.sibling), object: agentObject(w.sibling) },
+    { name: "read", action: "read", which: { kind: "channel", id: "cut.read" }, object: channelObject("cut.read") },
+    { name: "post", action: "post", which: { kind: "channel", id: "cut.post" }, object: channelObject("cut.post") },
+    { name: "tags", action: "tags", which: { kind: "channel", id: "cut.tags" }, object: channelObject("cut.tags") },
+    { name: "access", action: "access", which: { kind: "agent", id: w.sibling }, object: agentObject(w.sibling) },
   ];
 }
 
@@ -283,8 +283,8 @@ function rowsFor(w: World): ChannelRows {
 function compiledRowsCell(ck: CutReaderCheck): void {
   for (const cutAction of ["read", "post"] as const) {
     const w = makeWorld();
-    const read: ActionCase = { name: "read", action: "read", which: channelId("rows.read"), object: channelObject("rows.read") };
-    const post: ActionCase = { name: "post", action: "post", which: channelId("rows.post"), object: channelObject("rows.post") };
+    const read: ActionCase = { name: "read", action: "read", which: { kind: "channel", id: "rows.read" }, object: channelObject("rows.read") };
+    const post: ActionCase = { name: "post", action: "post", which: { kind: "channel", id: "rows.post" }, object: channelObject("rows.post") };
     seedGrants(w, read);
     seedGrants(w, post);
     const baseline = rowsFor(w), selected = cutAction === "read" ? read : post;
@@ -300,7 +300,7 @@ function compiledRowsCell(ck: CutReaderCheck): void {
 }
 
 function readOneRule(w: World, rule: unknown): ReturnType<typeof evaluateAccess> {
-  const action: ActionCase = { name: "read", action: "read", which: channelId("fault.read"), object: channelObject("fault.read") };
+  const action: ActionCase = { name: "read", action: "read", which: { kind: "channel", id: "fault.read" }, object: channelObject("fault.read") };
   seedGrants(w, action);
   return evaluateAccess({ ...accessInput(w.f, [{ subject: agent(w.target), action: "read", object: action.object }]), rules: [rule] });
 }
@@ -338,7 +338,7 @@ function refusalPairsCell(ck: CutReaderCheck): void {
   ck.eq("R5 control: all five refused forms are present beside their readable twins", cases.length, 5);
   for (let i = 0; i < cases.length; i++) {
     const test = itemAt(cases, i, "the refusal fixture");
-    const w = makeWorld(), action: ActionCase = { name: "read", action: "read", which: channelId("fault.read"), object: channelObject("fault.read") };
+    const w = makeWorld(), action: ActionCase = { name: "read", action: "read", which: { kind: "channel", id: "fault.read" }, object: channelObject("fault.read") };
     const author = itemAt(authors(w), 2, "the chain author");
     const good = cutRule(w, author, action, hex(500 + i)), bad = test.bad(w, good);
     ck.eq(`R5 ${test.label}: the readable twin forbids`, readOneRule(w, good)[0]?.reason, "forbidden");
@@ -359,7 +359,7 @@ function replacePerson(w: World, id: string, active: boolean): void {
 }
 
 function outlivingCell(ck: CutReaderCheck): void {
-  const action: ActionCase = { name: "read", action: "read", which: channelId("fault.read"), object: channelObject("fault.read") };
+  const action: ActionCase = { name: "read", action: "read", which: { kind: "channel", id: "fault.read" }, object: channelObject("fault.read") };
   const personWorld = makeWorld(), personAuthor = itemAt(authors(personWorld), 2, "the person author");
   replacePerson(personWorld, personWorld.chainPerson, false);
   ck.eq("R6: the cut still forbids after its person author's membership ended", readOneRule(personWorld, cutRule(personWorld, personAuthor, action, hex(601)))[0]?.reason, "forbidden");
