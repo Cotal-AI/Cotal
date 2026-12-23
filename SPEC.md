@@ -9421,8 +9421,9 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
   `pending` the declared size of each of the owner's uploads that has begun and not ended. The begun
   uploads are read before the scan: one of them whose commit lands during the scan can be in both sums
   and is never in neither, and one that begins after that read can be in neither. While the endpoint
-  serves, `pending` includes every unfinished upload that was admitted under limits replaced before the
-  request. While nothing serves, what has begun is not known: `pending` is null, and an owner that has
+  serves, `pending` includes every unfinished upload that the serving server admitted, under limits
+  replaced before the request too, and every one whose record it found when it took over. While nothing
+  serves, what has begun is not known: `pending` is null, and an owner that has
   only begun uploads is not named. An owner is an account key, not always one person. Fields are closed.
 
 **Residuals (named).**

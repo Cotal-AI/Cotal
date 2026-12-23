@@ -159,7 +159,7 @@ export class ArtifactVerbs {
     const tooSmall = objects.admits(args.size);
     if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${tooSmall}; nothing was staged`);
     const direct = this.deps.direct?.();
-    if (direct !== undefined) directPutChecks(direct, args, sctx.replyFits !== undefined);
+    if (direct !== undefined) directPutChecks(args, sctx.replyFits !== undefined);
     const begin = async (): Promise<ArtifactsPutBeginOutput> => {
       if (direct !== undefined) {
         const fence = writeFence(scope);
