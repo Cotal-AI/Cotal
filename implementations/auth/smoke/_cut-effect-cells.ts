@@ -10,7 +10,7 @@ import {
   compareSnapshots, cutEffect,
   type CutComparisonFacts, type CutEffectInput, type CutEffectResult, type CutRecords, type CutRequestRows,
 } from "../src/cut-agent-effect.js";
-import type { AccessAction, AccessCall, AccessRule, AccessTarget } from "../src/access-evaluator.js";
+import { compileChannelRows, type AccessAction, type AccessCall, type AccessRule, type AccessTarget } from "../src/access-evaluator.js";
 import type { Ck } from "./_access-history-live.js";
 
 type Cell = (name: string, body: (ck: Ck) => Promise<void> | void) => Promise<void>;
@@ -761,6 +761,26 @@ function cellB16(ck: Ck): void {
   ck.eq("control: a supplier that still stands keeps the loss unexplained", compare(["run", "stop"], cuts.slice(0, 1), [run, stop]), "internal, exactness, eventReadRows");
 }
 
+/** T reads work.> through U, who is refused work.pay.>, and work.pay.ok.> by its own grant. No row can hold work.> with that deny, so a name no record gives is readable with no row. */
+function cellB17(ck: Ck): void {
+  const f = emptyFixture(), owner = addPerson(f), u = addAgent(f, owner), t = addAgent(f, owner);
+  for (const who of [person(owner), agent(u)]) standing(f, who, "read", { kind: "channel", pattern: "work.>" });
+  addRule(f, { who: agentId(t), action: "read", which: channelPattern("work.>"), effect: "may", author: agent(u), authorOwner: owner });
+  forbid(f, owner, u, "read", channelPattern("work.pay.>"));
+  standing(f, agent(t), "read", { kind: "channel", pattern: "work.pay.ok.>" });
+  standing(f, agent(t), "tags", { kind: "channel", pattern: "work.>" });
+  const before = compileChannelRows(compileInput(f), agent(t));
+  if (before.kind !== "partial") throw new Error(`the compile is ${before.kind}, not partial`);
+  const { exact, literals, patterns } = before.narrower.read;
+  ck.eq("before the cut only the inner pattern has a read row", [exact, literals, patterns], [[], [], ["work.pay.ok.>"]]);
+  const lost = resultEffect(effect(f, owner, t, "read", channelId("work.new")));
+  ck.eq("a lost read decision that no row carried is its own kind of change and read-narrowed", changes(lost), [[t, "read-lost", true]]);
+  ck.eq("and its read rows are the ones before the cut", lost.principals.map(({ lists: { read } }) => [read.exact, read.literals, read.patterns]), [[exact, literals, patterns]]);
+  ck.eq("control: a read cut that takes a row is narrowed", changes(resultEffect(effect(f, owner, t, "read", channelPattern("work.pay.ok.>")))), [[t, "narrowed", true]]);
+  ck.eq("control: a lost tags decision on the same name is decision-only", changes(resultEffect(effect(f, owner, t, "tags", channelId("work.new")))), [[t, "decision-only", false]]);
+  ck.eq("control: a read cut on a name T could not read changes nobody", changes(resultEffect(effect(f, owner, t, "read", channelId("play.new")))), []);
+}
+
 export async function cutEffectCells(cell: Cell): Promise<void> {
   await cell("B1 ordinary read, post, tags and access cuts", cellB1);
   await cell("B2 changed principals and decision-only changes", cellB2);
@@ -781,4 +801,5 @@ export async function cutEffectCells(cell: Cell): Promise<void> {
   await cell("B14 supplied rows are read for everyone live on either side", cellB14);
   await cell("B15 a lost row needs a cause for each of its sources", cellB15);
   await cell("B16 a lost supplied row needs a cause for each of its calls", cellB16);
+  await cell("B17 a lost read decision with no lost row is told apart from both other changes", cellB17);
 }

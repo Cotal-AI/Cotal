@@ -67,9 +67,15 @@ export type CutLoweredLists = {
   readonly eventReadRows: CutRequestRows;
 };
 
+/**
+ * `narrowed`: a lowered set lost a member. `read-lost`: every lowered set is the same, and a `read`
+ * that no row carried went from allowed to refused. Both take an enforcement record, `read-lost`
+ * because copies and consumers made while a trusted reader served that read can remain.
+ * `decision-only`: every lowered set is the same and no `read` was lost. It takes no record.
+ */
 export type CutChangedPrincipal = {
   readonly principal: AccessPrincipal;
-  readonly change: "narrowed" | "decision-only";
+  readonly change: "narrowed" | "read-lost" | "decision-only";
   readonly readNarrowed: boolean;
   readonly lists: CutLoweredLists;
   readonly gaps: readonly ChannelGap[];
@@ -753,7 +759,7 @@ function changedPrincipal(comparison: PrincipalComparison, plugin: boolean): Cut
   // History reader rows follow the same channel allows and denies, so they are not compared again.
   return {
     principal: comparison.principal,
-    change: narrowed ? "narrowed" : "decision-only",
+    change: narrowed ? "narrowed" : readDecisionLost ? "read-lost" : "decision-only",
     readNarrowed,
     lists: comparison.after.lists,
     gaps: comparison.after.gaps,
