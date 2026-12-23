@@ -27,10 +27,22 @@ function rig(): {
   relay: TurnRelay;
   rows: Map<string, PendingTurn>;
   settled: string[];
+  settles: Map<string, "answered" | "throw">;
+  reads: string[];
 } {
+  const settles = new Map<string, "answered" | "throw">();
+  const reads: string[] = [];
   const deps = {
     goalWriter: () => undefined,
     serviceServe: () => undefined,
+    readCheckpointSettle: async (checkpoint: { token: string }) => {
+      reads.push(checkpoint.token);
+      if (settles.get(checkpoint.token) === "throw") throw new Error(`${checkpoint.token} settle read failed`);
+      return settles.get(checkpoint.token) === "answered"
+        ? { v: 1 as const, token: checkpoint.token, settle: "resumed" as const, generation: 1,
+          holder: { id: "manager", lifecycleUid: "manager-instance" }, answerId: `${checkpoint.token}-answer`, ts: Date.now() }
+        : undefined;
+    },
     space: "smoke",
     managerInstanceId: () => "manager-instance",
     execution: "runtime",
@@ -61,7 +73,7 @@ function rig(): {
     internals.pendingTurns.delete(key);
     return { goalId: row.goalId, state: "succeeded" };
   };
-  return { relay, rows: internals.pendingTurns, settled };
+  return { relay, rows: internals.pendingTurns, settled, settles, reads };
 }
 
 const put = (rows: Map<string, PendingTurn>, row: PendingTurn): void => { rows.set(row.goalId, row); };
@@ -148,37 +160,33 @@ check("the runtime resolver's accepted answer reaches the real Manager completio
 }
 
 {
-  const { relay, rows, settled } = rig();
+  const { relay, rows, settled, settles, reads } = rig();
   put(rows, pending("ordinary-goal", 1, { run: "run-reconcile", step: "/ask:size#0", ask: { token: "different-token" } }));
-  const original = relay.reconcileAnsweredAsks;
-  let durableReads = 0;
-  relay.reconcileAnsweredAsks = async () => {
-    for (const row of rows.values()) {
-      const payload = JSON.parse(row.payload) as { ask?: { token?: string } };
-      if (payload.ask?.token === row.goalId) durableReads += 1;
-    }
-  };
+  put(rows, pending("real-ask", 2, { run: "run-reconcile", step: "/ask:real#0", ask: { token: "real-ask" } }));
+  settles.set("different-token", "answered");
+  settles.set("real-ask", "answered");
   await relay.reconcileAnsweredAsks(seat);
-  relay.reconcileAnsweredAsks = original;
-  check("the pull reconciliation keeps an ask-shaped ordinary turn whose relay goal is not the attempt token",
-    durableReads === 0 && rows.has("ordinary-goal") && settled.length === 0, { durableReads, remaining: [...rows.keys()] });
+  check("the real pull reconciliation skips a mismatched relay identity and retires a matching answered ask",
+    reads.join() === "real-ask" && rows.has("ordinary-goal") && !rows.has("real-ask") && settled.join() === "real-ask:done",
+    { reads, settled, remaining: [...rows.keys()] });
 }
 
 {
-  const { relay, rows, settled } = rig();
+  const { relay, rows, settled, settles, reads } = rig();
   put(rows, pending("ask-1", 1, { run: "run-isolation", step: "/ask:first#0", ask: { token: "ask-1" } }));
   put(rows, pending("ask-2", 2, { run: "run-isolation", step: "/ask:second#0", ask: { token: "ask-2" } }));
   put(rows, pending("turn-3", 3, { run: "run-isolation", step: "/turn:third#0" }));
-  const original = relay.reconcileAnsweredAsks;
-  relay.reconcileAnsweredAsks = async () => {
-    try { rows.delete("ask-1"); throw new Error("ask-1 hold expired"); } catch { /* isolate the first candidate */ }
-    await relay.settleAnsweredAsk({ runId: "run-isolation", stepKey: "/ask:second#0", token: "ask-2" });
-  };
-  await relay.reconcileAnsweredAsks(seat);
-  relay.reconcileAnsweredAsks = original;
-  check("one failing candidate does not stop a later answered ask from retiring, leaving turn 3 behind the failed ask",
-    settled.join() === "ask-2:done" && head(relay) === "turn-3",
-    { settled, head: head(relay), remaining: [...rows.keys()] });
+  settles.set("ask-1", "throw");
+  settles.set("ask-2", "answered");
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (...parts: unknown[]) => { logged.push(parts.map(String).join(" ")); };
+  try { await relay.reconcileAnsweredAsks(seat); }
+  finally { console.error = originalError; }
+  check("the real reconciliation isolates a failed first candidate and retires a later answered ask",
+    reads.join() === "ask-1,ask-2" && settled.join() === "ask-2:done" && head(relay) === "ask-1"
+      && rows.has("ask-1") && rows.has("turn-3") && logged.some((line) => line.includes("ask-1 settle read failed")),
+    { reads, settled, head: head(relay), remaining: [...rows.keys()], logged });
 }
 
 {

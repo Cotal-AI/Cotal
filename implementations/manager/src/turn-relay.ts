@@ -179,6 +179,8 @@ export interface TurnRelayDeps {
   goalWriter(): { ctx: ActionContext } | undefined;
   /** Returns the current serving connection and its active issuance epoch. */
   serviceServe(): { nc: NatsConnection; grant: { epoch: number } } | undefined;
+  /** Reads one checkpoint settle; injectable so focused cells drive the real reconciliation. */
+  readCheckpointSettle?(ref: { endpoint: string; token: string }): Promise<CheckpointSettleFact | undefined>;
   /** The configured space is fixed before the relay is constructed. */
   readonly space: string;
   /** Reads the current persisted instance id, which startup resolves after manager construction. */
@@ -274,6 +276,13 @@ export class TurnRelay {
   private get goalWriter(): ReturnType<TurnRelayDeps["goalWriter"]> { return this.deps.goalWriter(); }
   private get serviceServe(): ReturnType<TurnRelayDeps["serviceServe"]> { return this.deps.serviceServe(); }
   private get goalReconcileDone(): boolean { return this.deps.goalReconcileDone(); }
+  private checkpointSettle(ref: { endpoint: string; token: string }): Promise<CheckpointSettleFact | undefined> {
+    const read = this.deps.readCheckpointSettle;
+    if (read !== undefined) return read(ref);
+    const gw = this.goalWriter;
+    if (!gw) return Promise.resolve(undefined);
+    return readCheckpointSettle(gw.ctx.jsm, this.deps.space, ref);
+  }
 
   markReconciled(at: number): void { this.goalReconcileDoneAt = at; }
 
@@ -477,8 +486,7 @@ export class TurnRelay {
    *  head. The settle is shared by every answer route, including the runtime resolver. A resumed
    *  checkpoint with no accepted answer and every non-ask relay remain pending. */
   async reconcileAnsweredAsks(c: { owner: string; actor: string; uid: string }): Promise<void> {
-    const gw = this.goalWriter;
-    if (!gw) return;
+    if (!this.goalWriter && this.deps.readCheckpointSettle === undefined) return;
     const candidates = [...this.pendingTurns.values()].filter((pending) =>
       pending.seat.owner === c.owner && pending.seat.actor === c.actor && pending.seat.uid === c.uid);
     for (const pending of candidates) {
@@ -489,7 +497,7 @@ export class TurnRelay {
       } catch { /* An opaque turn is not an ask relay. */ }
       if (token === undefined) continue;
       try {
-        const settle = await readCheckpointSettle(gw.ctx.jsm, this.deps.space, { endpoint: pending.ref.endpoint, token });
+        const settle = await this.checkpointSettle({ endpoint: pending.ref.endpoint, token });
         if (settle?.settle !== "resumed" || settle.answerId === undefined) continue;
         const key = goalKey(pending.ref);
         if (this.pendingTurns.get(key) === pending) await this.completeTurnOnce(key, pending, "done");
