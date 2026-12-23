@@ -26,7 +26,7 @@ import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartTo
 import { codeSpan, CommandFailure, executionIdentity, homeCotalDir, isCommandFailure, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import { checkDir, daemonUnitName, daemonUserServiceEnv, EndpointRefusal, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "./endpoint.js";
-import { ClosedPeerRefusal, isDaemonConnectBusy, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
+import { ClosedPeerRefusal, daemonConnectionLost, isDaemonConnectBusy, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
 import { excludeLifetime, processBirth, readLifetimeRecord, type DaemonPeerLifetime } from "./lifetime.js";
 import { darwinLaunchdJob, lockExclusiveNb, windowsUserSid } from "@cotal-ai/seat";
 import { encode, type DaemonResponse } from "./protocol.js";
@@ -1341,9 +1341,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
         // Native End/bootout may close the pinned transport just before the process
         // disappears. These observed transport losses are not a refusal or absence:
         // continue to the bounded process + endpoint + lifetime checks below.
-        const code = (error as NodeJS.ErrnoException).code;
-        const ended = error instanceof Error && error.message === "daemon closed the connection without a reply";
-        if (code !== "EPIPE" && code !== "ECONNRESET" && !ended && processBirth(owner.pid) === owner.start) throw error;
+        if (!daemonConnectionLost(error) && processBirth(owner.pid) === owner.start) throw error;
       }
     }
     socket?.destroy();
