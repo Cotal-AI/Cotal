@@ -3,7 +3,7 @@ import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { createDiskFullState } from "./disk-state.js";
 import { DAEMON_WORKER_PROTOCOLS, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
-import type { ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, RegisterResult, ServiceConnectionResult } from "./protocol.js";
+import type { AgentAppApproval, ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator } from "./login.js";
 import { connectCheck } from "./connect.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
@@ -27,6 +27,7 @@ import { runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { createSignInAttempts } from "./agent-app-sign-in-attempts.js";
+import { ElsewhereSignInFailure } from "./agent-app-sign-in-elsewhere.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
 import type { ManagerControl } from "./manager-unit.js";
 
@@ -87,6 +88,7 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
   write: (frame: DaemonResponse) => Promise<void>): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
   const attempt = req.op === "agent-app-sign-in" ? signIns.begin() : undefined;
+  const elsewhere = req.op === "agent-app-sign-in" && req.elsewhere;
   try {
     if (req.appVersion !== opts.version) {
       await write({ ...base, ok: false, error: { code: "CONFLICT", message: "This app and the background service have different versions." } });
@@ -108,18 +110,25 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
         void write({ ...base, ok: true, event: "agent-app-progress", line, ...(named ? {} : { attempt: attempt!.attempt }) });
         named = true;
       };
-      if (attempt) progress("Starting the sign-in");
+      if (attempt && !elsewhere) progress("Starting the sign-in");
+      const approve = elsewhere && attempt ? (approval: AgentAppApproval) => {
+        void write({ ...base, ok: true, event: "agent-app-progress", line: "Finish signing in on your other device.", attempt: attempt.attempt, approval });
+      } : undefined;
       return agentAppRequest(req, "service", progress, {
         paths: opts.paths,
         runningAgents: async app => {
           const inventory = await managers.agents(false);
           return runningAgentCount(inventory, app);
         },
-      }, attempt);
+      }, attempt, approve);
     };
     const result = await (req.op === "agent-apps" ? run() : withAppMutation(opts.paths, run));
     await write({ ...base, ok: true, result });
   } catch (error) {
+    if (elsewhere && error instanceof ElsewhereSignInFailure) {
+      await write({ ...base, ok: false, error: { code: error.code, message: error.message } });
+      return;
+    }
     if ((req.op === "agent-app-update" || req.op === "agent-app-remove") && isCommandFailure(error)) {
       await write({ ...base, ok: false, error: { code: error.native?.code === "SEATS_ACTIVE" ? "SEATS_ACTIVE" : error.code, message: error.message,
         ...(error.remedy === undefined ? {} : { remedy: error.remedy }),

@@ -39,7 +39,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "agent-app-install": { required: ["appVersion", "name"], optional: [] },
   "agent-app-update": { required: ["appVersion", "name"], optional: [] },
   "agent-app-remove": { required: ["appVersion", "name"], optional: [] },
-  "agent-app-sign-in": { required: ["appVersion", "name"], optional: [] },
+  "agent-app-sign-in": { required: ["appVersion", "name"], optional: ["elsewhere"] },
   "agent-app-sign-in-cancel": { required: ["appVersion", "attempt"], optional: [] },
   "agent-app-setup": { required: ["appVersion", "name"], optional: ["space"] },
   "update-settings": { required: [], optional: ["auto", "notify"] },
@@ -356,13 +356,16 @@ export type AgentAppVersions = { apps: Array<{ name: string } & (
   | { state: "installed"; version: string }
   | { state: "missing" | "unreported" }
 )> };
+export type AgentAppApproval = { readonly kind: "device-code"; readonly url: string; readonly userCode: string };
 export type DaemonResponse =
   | (Envelope & { readonly ok: true; readonly result: AgentAppVersions | AgentAppResult | HostedManager | DaemonSpaces | DaemonStatus | ServiceHoldResult | LogoutResult | CancelResult | ConnectCheckResult | RegisterResult | ServiceConnectionResult | { readonly argv: readonly string[] } })
   | (Envelope & { readonly ok: false; readonly error: { readonly code: ProtocolErrorCode | import("@cotal-ai/workspace").CommandFailure["code"]; readonly message: string; readonly file?: string; readonly remedy?: string; readonly outcome?: "failed" | "refused" | "unknown" | "partial"; readonly changed?: readonly LogoutChange[]; readonly agents?: readonly LogoutRunningAgent[]; readonly detail?: Record<string, unknown> } })
   | (Envelope & { readonly ok: true; readonly event: "login-prompt"; readonly attempt: string; readonly prompt: LoginPrompt })
   | (Envelope & { readonly ok: true; readonly event: "login-result"; readonly attempt: string; readonly result: LoginResult })
   /** `attempt` comes on a service sign-in's first progress frame: the id `agent-app-sign-in-cancel` names. */
-  | (Envelope & { readonly ok: true; readonly event: "agent-app-progress"; readonly line: string; readonly attempt?: string })
+  | (Envelope & { readonly ok: true; readonly event: "agent-app-progress"; readonly line: string } & (
+    { readonly attempt?: string; readonly approval?: never } | { readonly attempt: string; readonly approval: AgentAppApproval }
+  ))
   | (Envelope & { readonly ok: true; readonly event: "logout-cleanup" })
   | (Envelope & { readonly ok: true; readonly event: "status"; readonly result: DaemonStatus });
 
@@ -440,6 +443,10 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
   }
   if (op === "agent-app-install" || op === "agent-app-update" || op === "agent-app-remove" || op === "agent-app-sign-in") {
     if (!appVersion || typeof obj.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(obj.name)) return bad(id, "invalid desktop version or application name");
+    if (op === "agent-app-sign-in" && obj.elsewhere !== undefined) {
+      if (obj.elsewhere !== true) return bad(id, "elsewhere must be true when present");
+      return { ok: true, request: { v, id, op, appVersion, name: obj.name, elsewhere: true } };
+    }
     return { ok: true, request: { v, id, op, appVersion, name: obj.name } };
   }
   if (op === "agent-app-setup") {

@@ -100,7 +100,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   const simple = ["command-line", "status", "status-watch", "log", "service", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "manager-start"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
-  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "install" ? ["op", "acceptsPending"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-sign-in" ? ["op", "name"] : o.op === "agent-app-setup" ? ["op", "name", "space"] : [];
+  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "install" ? ["op", "acceptsPending"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-sign-in" ? ["op", "name", "elsewhere"] : o.op === "agent-app-setup" ? ["op", "name", "space"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
   if (o.op === "update-release") {
     if (typeof o.version !== "string" || !/^\d+\.\d+\.\d+$/.test(o.version)) throw new Error("invalid release version");
@@ -126,7 +126,8 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   }
   if (o.op === "agent-app-sign-in") {
     if (typeof o.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(o.name)) throw new Error("invalid application name");
-    return { op: o.op, name: o.name };
+    if (o.elsewhere !== undefined && o.elsewhere !== true) throw new Error("invalid sign-in mode");
+    return { op: o.op, name: o.name, ...(o.elsewhere === true ? { elsewhere: true } : {}) };
   }
   if (o.op === "agent-app-setup") {
     if (typeof o.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(o.name)) throw new Error("invalid application name");
@@ -875,7 +876,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     }
     if (req.op === "agent-apps" || req.op === "agent-app-install" || req.op === "agent-app-update" || req.op === "agent-app-remove" || req.op === "agent-app-sign-in" || req.op === "agent-app-setup") {
       const result = await desktopAppRequest({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req,
-        (line, attempt) => emit({ v: 1, event: "agent-app-progress", ...(req.op === "agent-apps" ? {} : { name: req.name }), line, ...(attempt ? { attempt } : {}) }));
+        (line, attempt, approval) => emit({ v: 1, event: "agent-app-progress", ...(req.op === "agent-apps" ? {} : { name: req.name }), line,
+          ...(attempt ? { attempt } : {}), ...(approval ? { approval } : {}) }));
       emit({ v: 1, event: "result", ok: true, result });
       return;
     }

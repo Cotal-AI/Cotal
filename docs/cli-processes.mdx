@@ -1973,14 +1973,24 @@ service names each such sign-in by an attempt on its first `agent-app-progress` 
 `agent-app-sign-in-cancel` with `appVersion` and that `attempt` cancels it. The answer is
 `cancelled`, `completed` or `not-found`, with the attempt it names. It is sent only after the named
 attempt has settled: its provider's login process, if it started, has exited, and the change it
-held is released. On Linux and macOS a cancel that comes before Cotal has seen the login exit kills
-the login's whole process group first. On Windows the answer does not wait for processes the login
+held is released. On Linux and macOS a cancel that comes before Cotal has seen the ordinary browser
+login exit kills the login's whole process group first. On Windows the answer does not wait for processes the login
 started to end. A cancel
 naming an attempt that isn't running stops nothing: it answers that attempt's remembered outcome,
 or `not-found`. The outcome is remembered only by the service process that ran the attempt; once
 that process is replaced, a cancel for an attempt that ended there answers `not-found`. A cancel
 for an attempt still running in a process that is being replaced still reaches it. A cancelled
 sign-in refuses `USAGE_INVALID` (`CANCELLED`).
+
+To sign in to Codex with a browser on another device, use `elsewhere: true` on
+`agent-app-sign-in`. This requires Codex 0.118.0 or later and device sign-in enabled in your
+ChatGPT security settings. Apps without this option refuse the request before starting sign-in.
+The service sends the approval link and one-time code to the requesting app in one progress
+frame. Its `approval` has kind `device-code` and the fields `url` and `userCode`. Open the link
+and enter the code on the other device. The service reports success after a fresh Codex status
+check confirms sign-in. When you cancel by `attempt` or reach the ten-minute limit, the service
+asks Codex to cancel, gives it a moment to reply, and stops its login process. The service does
+not save the approval link or code.
 
 An unreadable `idp-sessions.json` or `space-catalogs.json` refuses sign-in with
 `DEPENDENCY_UNAVAILABLE` (`LOCAL-STATE-ERROR`) before contacting the provider or saving a session.

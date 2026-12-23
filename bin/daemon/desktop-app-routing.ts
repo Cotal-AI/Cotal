@@ -6,7 +6,8 @@ import { ClosedPeerRefusal, EmptyLifetimeRefusal, openVerified, queryDaemon, typ
 import { DAEMON_PROTOCOL_VERSION, EndpointRefusal, ensureStateDir, MAX_LINE_BYTES } from "./endpoint.js";
 import { installationOwner, installedDaemonIdentity, installedDaemonActivity, nativeDaemonPresence, preflightInstalledDaemon } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
-import { encode, type CancelResult, type DaemonResponse } from "./protocol.js";
+import { encode, type AgentAppApproval, type CancelResult, type DaemonResponse } from "./protocol.js";
+import { isCodexDeviceApproval } from "./agent-app-sign-in-elsewhere.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
@@ -117,6 +118,8 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
     const lost = () => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service did not confirm the result. Choose Check again before trying again."));
     const timeout = setTimeout(lost, req.op === "agent-apps" ? 90_000 : 1050_000);
     let pending = "";
+    const elsewhere = req.op === "agent-app-sign-in" && req.elsewhere;
+    let approved = false;
     socket.setEncoding("utf8").on("data", (chunk: string) => {
       pending += chunk;
       for (let eol = pending.indexOf("\n"); eol >= 0; eol = pending.indexOf("\n")) {
@@ -132,6 +135,8 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
             return finish(new CommandFailure("refused", "USAGE_INVALID", SIGN_IN_CANCELLED, { native: { code: "CANCELLED" } }));
           if (req.op === "agent-app-setup" && (frame.error.code === "OPERATION_FAILED" || frame.error.code === "TARGET_NOT_FOUND") && typeof frame.error.message === "string")
             return finish(new CommandFailure(frame.error.code === "OPERATION_FAILED" ? "failed" : "refused", frame.error.code, frame.error.message, typeof frame.error.remedy === "string" ? { remedy: frame.error.remedy } : {}));
+          if (elsewhere && frame.error.code === "OPERATION_FAILED" && typeof frame.error.message === "string")
+            return finish(new CommandFailure("failed", "OPERATION_FAILED", frame.error.message));
           return finish(replyFailure(frame.error.code, frame.error.message, frame.error.outcome, req.op === "agent-app-update" || req.op === "agent-app-remove"));
         }
         if (frame.ok !== true) return lost();
@@ -139,7 +144,11 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
           if (frame.event !== "agent-app-progress" || typeof frame.line !== "string") return lost();
           // Only a sign-in's frames may name its attempt, and only in the form the service mints.
           const attempt = req.op === "agent-app-sign-in" && typeof frame.attempt === "string" && /^[A-Za-z0-9_-]{22}$/.test(frame.attempt) ? frame.attempt : undefined;
-          progress(frame.line, attempt);
+          if (elsewhere) {
+            if (approved || req.name !== "codex" || !attempt || !isCodexDeviceApproval(frame.approval)) return lost();
+            approved = true;
+            progress(frame.line, attempt, frame.approval);
+          } else progress(frame.line, attempt);
         } else {
           const result = frame.result as ServiceAppResult;
           if (!result || typeof result !== "object") return lost();
@@ -159,7 +168,7 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
   });
 }
 
-type Progress = (line: string, attempt?: string) => void;
+type Progress = (line: string, attempt?: string, approval?: AgentAppApproval) => void;
 
 function publicResult(result: ServiceAppResult): AgentAppResult {
   if ("apps" in result) return { apps: result.apps, management: result.management };
