@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { logoutReviewCopy, reviewedLogout, reviewFor } from "../src/logout-review.ts";
+import { accessResultCopy, accessTargetCopy, logoutReviewCopy, readAccessTarget, reviewedLogout, reviewFor } from "../src/logout-review.ts";
 
 const provider = "https://cotal.cloud/api/auth";
 const account = { kind: "signed-in", owner: "a".repeat(64) };
@@ -22,6 +22,32 @@ for (const [label, spaces, expected] of cases) test(`sign-out review wording for
   const review = reviewFor({ ...base, spaces }, { provider });
   assert.ok(review);
   assert.equal(logoutReviewCopy(review, undefined, spaceName), expected);
+});
+
+test("the access question describes only the bits added and names the Cotal folder", () => {
+  for (const [kind, path, from, to, copy] of [
+    ["file", "account.json", "2200", "2600", "account.json: your account can read it again"],
+    ["file", "account.json", "0000", "0600", "account.json: your account can read and change it again"],
+    ["folder", ".", "0200", "0700", "Cotal folder: your account can open it again"],
+    ["folder", "daemon", "0000", "0700", "daemon: your account can open and change it again"],
+    ["file", "account.json", "0400", "0600", "account.json: access changes from 0400 to 0600"],
+  ] as const) {
+    const target = readAccessTarget({ kind, path, from, to });
+    assert.ok(target);
+    assert.equal(accessTargetCopy(target), copy);
+  }
+  for (const path of ["", "/etc/a", "a/../b", "..", "a\nb", "C:/a", "a\\b"]) {
+    assert.equal(readAccessTarget({ path, kind: "file", from: "0200", to: "0600" }), undefined);
+  }
+});
+
+test("repair reports the first unconfirmed change and leaves subsequent files in Not changed", () => {
+  const first = { path: "daemon", kind: "folder", from: "0000", to: "0700" } as const;
+  const second = { path: "daemon/settings", kind: "file", from: "0200", to: "0600" } as const;
+  const result = { kind: "logout-repair", targets: [{ ...first, outcome: "changed-not-confirmed" }, { ...second, outcome: "not-changed" }] };
+  assert.equal(accessResultCopy(result, [first, second]), "Changed, but Cotal still can’t open it\ndaemon\n\nNot changed\ndaemon/settings");
+  assert.throws(() => accessResultCopy(result, [second, first]));
+  assert.equal(accessResultCopy({ kind: "logout-repair", targets: [{ ...first, outcome: "changed" }] }, [first]), undefined);
 });
 
 test("reviewed logout forwards ids only, keeping unknown and empty spaces distinct", () => {

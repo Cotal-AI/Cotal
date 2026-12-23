@@ -21,8 +21,9 @@ import type { UnconfirmedConversation } from "@cotal-ai/workspace";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
+import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
 
-const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-update", "agent-app-remove", "agent-app-sign-in", "agent-app-sign-in-cancel", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout-review", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
+const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-update", "agent-app-remove", "agent-app-sign-in", "agent-app-sign-in-cancel", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout-review", "logout-repair", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
 
 export const DAEMON_MANAGER_START_READ_TIMEOUT_MS = 730_000;
 /** How long after a final frame the requester has to acknowledge it before the outcome counts as unacknowledged. */
@@ -65,6 +66,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   spaces: { required: [], optional: ["refresh"] },
   "login-start": { required: ["idp"], optional: ["clientId", "discoveryPins"] },
   "logout-review": { required: ["idp"], optional: ["local", "localOnly"] },
+  "logout-repair": { required: ["idp", "targets"], optional: [] },
   logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "cleanupProgress", "reviewed"] },
   "login-cancel": { required: ["attempt"], optional: [] },
   "connect-check": { required: ["space"], optional: [] },
@@ -83,7 +85,7 @@ const TAKES_ACK: Record<DaemonOp, boolean> = {
   "daemon-stop": false, "daemon-retain-stop": false, "restore-lifetime": false, "service-hold-admission": false, "space-recover": true, "space-intent": true,
   "agent-stop": true, "agent-terminal": false, status: false, "status-watch": false, spaces: false, "manager-start": true,
   "manager-status": false, "manager-repair-cleanup": true, "managers-stop": true, "managers-prepare-restart": true,
-  "managers-abort-restart": true, "connectors-repair": true, "login-start": true, "login-cancel": false, "logout-review": false, logout: true,
+  "managers-abort-restart": true, "connectors-repair": true, "login-start": true, "login-cancel": false, "logout-review": false, "logout-repair": false, logout: true,
   "connect-check": false, register: true, "register-again": true, "service-connect": true, "service-disconnect": true,
   "service-status": false, "daemon-handoff": false, ack: false,
 };
@@ -143,6 +145,7 @@ export type DaemonRequest =
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly appVersion: string } & AgentAppRequest)
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string } & AgentRowRequest)
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout-review"; readonly idp: string; readonly local?: boolean; readonly localOnly?: boolean }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout-repair"; readonly idp: string; readonly targets: readonly FileAccessTarget[] }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly cleanupProgress?: true; readonly reviewed?: ReviewedLogout }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-check" }
@@ -389,8 +392,8 @@ export type AgentAppVersions = { apps: Array<{ name: string } & (
   | { state: "missing" | "unreported" }
 )> };
 export type DaemonResponse =
-  | (Envelope & { readonly ok: true; readonly result: AgentAppVersions | AgentAppResult | HostedManager | DaemonSpaces | DaemonStatus | ServiceHoldResult | LogoutResult | LogoutReview | CancelResult | ConnectCheckResult | RegisterResult | ServiceConnectionResult | { readonly argv: readonly string[] } })
-  | (Envelope & { readonly ok: false; readonly error: { readonly code: ProtocolErrorCode | import("@cotal-ai/workspace").CommandFailure["code"]; readonly message: string; readonly file?: string; readonly remedy?: string; readonly outcome?: "failed" | "refused" | "unknown" | "partial"; readonly changed?: readonly LogoutChange[]; readonly agents?: readonly LogoutRunningAgent[]; readonly detail?: Record<string, unknown>; readonly review?: LogoutReview } })
+  | (Envelope & { readonly ok: true; readonly result: AgentAppVersions | AgentAppResult | HostedManager | DaemonSpaces | DaemonStatus | ServiceHoldResult | LogoutResult | LogoutReview | FileAccessResult | CancelResult | ConnectCheckResult | RegisterResult | ServiceConnectionResult | { readonly argv: readonly string[] } })
+  | (Envelope & { readonly ok: false; readonly error: { readonly code: ProtocolErrorCode | import("@cotal-ai/workspace").CommandFailure["code"]; readonly message: string; readonly file?: string; readonly remedy?: string; readonly outcome?: "failed" | "refused" | "unknown" | "partial"; readonly changed?: readonly LogoutChange[]; readonly agents?: readonly LogoutRunningAgent[]; readonly detail?: Record<string, unknown>; readonly review?: LogoutReview; readonly repair?: { readonly targets: readonly FileAccessTarget[] } } })
   | (Envelope & { readonly ok: true; readonly event: "login-prompt"; readonly attempt: string; readonly prompt: LoginPrompt })
   | (Envelope & { readonly ok: true; readonly event: "login-result"; readonly attempt: string; readonly result: LoginResult })
   /** `attempt` comes on a service sign-in's first progress frame: the id `agent-app-sign-in-cancel` names. */
@@ -432,7 +435,7 @@ export function parseRequest(line: string): ParsedRequest {
   const op = typeof obj.op === "string" && (DAEMON_OPS as readonly string[]).includes(obj.op) ? (obj.op as DaemonOp) : undefined;
   const fields = op ? OP_FIELDS[op] : { required: [], optional: [] };
   for (const k of Object.keys(obj)) {
-    if (!ENVELOPE_KEYS.has(k) && !fields.required.includes(k) && !fields.optional.includes(k)) return { ok: false, id, code: "UNKNOWN_FIELD", message: `unknown request field ${JSON.stringify(k)}` };
+    if (!ENVELOPE_KEYS.has(k) && !fields.required.includes(k) && !fields.optional.includes(k)) return op === "logout-repair" ? bad(id, "unexpected logout-repair field") : { ok: false, id, code: "UNKNOWN_FIELD", message: `unknown request field ${JSON.stringify(k)}` };
   }
   if (obj.v !== DAEMON_PROTOCOL_VERSION) return { ok: false, id, code: "BAD_VERSION", message: `unsupported protocol version ${JSON.stringify(obj.v)}; this daemon speaks ${DAEMON_PROTOCOL_VERSION}` };
   if (id === null) return { ok: false, id: null, code: "BAD_ID", message: "request id must be 1-64 characters of [A-Za-z0-9_-]" };
@@ -556,6 +559,10 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
   if (op === "logout-review") {
     if ([obj.local, obj.localOnly].some(value => value !== undefined && typeof value !== "boolean")) return bad(id, "local and localOnly must be booleans");
     return { ok: true, request: { v, id, op, idp, local: obj.local as boolean | undefined, localOnly: obj.localOnly as boolean | undefined } };
+  }
+  if (op === "logout-repair") {
+    if (!isFileAccessTargets(obj.targets)) return bad(id, "targets must name unique file access changes");
+    return { ok: true, request: { v, id, op, idp, targets: obj.targets } };
   }
   if (op === "logout") {
     if (obj.fixPermissions === true) return { ok: true, request: { v, id, op, idp, fixPermissions: true } };

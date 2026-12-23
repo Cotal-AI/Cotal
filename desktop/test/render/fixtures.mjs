@@ -416,6 +416,9 @@ export function nativeStub(scenario) {
         return ok({ state: state.accountAction && state.account.spaces.some(row => row.space === request.space && row.desired) ? "connected" : state.serviceState ?? "disconnected" });
       }
       if (request.op === "logout-review") {
+        if (state.logoutAccessTargets) return { v: 1, event: "result", ok: false, error: {
+          code: "DEPENDENCY_UNAVAILABLE", detail: { file: "session", fix: "permissions" }, repair: { targets: state.logoutAccessTargets },
+        } };
         if (state.holdLogoutReview) await new Promise(() => {});
         return ok({ kind: "logout-review", idp: request.idp, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: state.logoutReviewSpaces ?? [] });
       }
@@ -3755,6 +3758,20 @@ export const scenarios = [
     assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "problem");
     assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: false, label: "Needs you" });
     assert.equal(await page.locator("#dashboard").isVisible(), false);
+  } },
+  { name: "account-fix-access", state: {
+    installed: true, signedIn: true, connected: true, platform: "linux",
+    account: { idpUrl: "https://cloud.cotal.ai/api/auth", mode: "account", hostSupport: "supported", spaces: [] },
+    logoutAccessTargets: [{ path: `daemon/${"saved-state-".repeat(14)}file.json`, kind: "file", from: "0200", to: "0600" }],
+  }, act: async page => {
+    await page.click("#view-settings"); await page.click("#settings-signout");
+    await page.locator("#account-confirm-spaces li").waitFor();
+  }, expect: async page => {
+    const row = page.locator("#account-confirm-spaces li");
+    assert.match(await row.textContent(), /file\.json: your account can read it again$/);
+    assert.equal(await row.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+    assert.equal(await page.locator("#account-cancel").evaluate(node => document.activeElement === node), true);
+    assert.equal(await page.evaluate(() => window.__renderState.accountRequests.length), 0);
   } },
   ...[
     { name: "checking", hold: true, copy: "Checking which agents are running…" },

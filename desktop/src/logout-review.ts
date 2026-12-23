@@ -1,13 +1,107 @@
 import { applicationName, shownAgentName } from "./agents";
 import { progressCopy } from "./action-progress";
-import { approvalUrl, DaemonRefusal, isCotalCloudIdp, logoutFailureOutcome, type LogoutAccount, type LogoutFile, type Request, type ReviewedLogout } from "./model";
+import { approvalUrl, DaemonRefusal, isCotalCloudIdp, logoutFailureOutcome, type AccessTarget, type LogoutAccount, type LogoutFile, type Request, type ReviewedLogout } from "./model";
 
 type SpaceReview = { space: string; agents: { id: string; name: string; application: string }[] | null };
+type AccessOutcome = "changed" | "changed-not-confirmed" | "not-changed";
 type LogoutReview = Omit<ReviewedLogout, "spaces"> & { kind: "logout-review"; spaces: SpaceReview[] };
 type ReviewTarget = { provider: string; localFile?: LogoutFile };
 
 const reviewRequired = "Review which agents will stop before you sign out. Nothing was stopped or signed out.";
 const serviceRestart = "Cotal can’t show what signing out stops until its background service restarts. Restart it, then sign out again. Nothing was stopped or signed out.";
+export const accessRestored = "Cotal can read its files again. You’re still signed in.";
+export const accessMore = "Cotal found more items it can’t open.";
+export const accessChanged = "These items changed since you were asked. Nothing was changed.";
+
+export function readAccessTarget(value: unknown): AccessTarget | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const { path, kind, from, to, ...extra } = value as Record<string, unknown>;
+  if (Object.keys(extra).length || typeof path !== "string" || !path || path.length > 4096
+    || /[\\\p{Cc}]/u.test(path) || /^[A-Za-z]:/.test(path) || path !== "." && path.split("/").some(part => !part || part === "." || part === "..")
+    || kind !== "file" && kind !== "folder" || typeof from !== "string" || typeof to !== "string"
+    || from.length !== 4 || to.length !== 4 || !/^[0-7]{4}$/.test(from) || !/^[0-7]{4}$/.test(to)) return;
+  const before = parseInt(from, 8), after = parseInt(to, 8);
+  if ((before & after) !== before || ((before ^ after) & ~0o700) !== 0 || before === after) return;
+  return { path, kind, from, to };
+}
+
+export function accessTargets(error: unknown, platform: string): AccessTarget[] | undefined {
+  if (platform !== "linux" && platform !== "darwin" || !(error instanceof DaemonRefusal)
+    || error.code !== "REVIEW_REQUIRED" && error.detail?.fix !== "permissions") return;
+  const repair = error.repair as { targets?: unknown } | undefined;
+  if (!repair || Object.keys(repair).length !== 1 || !Array.isArray(repair.targets) || !repair.targets.length) return;
+  const targets = repair.targets.map(readAccessTarget);
+  if (targets.some(target => !target) || new Set(targets.map(target => target?.path)).size !== targets.length) return;
+  return targets as AccessTarget[];
+}
+
+function accessPath({ path }: AccessTarget): string { return path === "." ? "Cotal folder" : path; }
+
+export function accessTargetCopy(target: AccessTarget): string {
+  const added = parseInt(target.from, 8) ^ parseInt(target.to, 8);
+  const open = target.kind === "folder" && (added & 0o500) !== 0;
+  const change = open ? `your account can open${added & 0o200 ? " and change" : ""} it again`
+    : target.kind === "file" && added === 0o400 ? "your account can read it again"
+      : target.kind === "file" && added === 0o600 ? "your account can read and change it again"
+        : `access changes from ${target.from} to ${target.to}`;
+  return `${accessPath(target)}: ${change}`;
+}
+
+export function openAccessQuestion(targets: readonly AccessTarget[], lead = ""): string {
+  const copy = [lead, "Cotal can’t open these items, so it can’t sign out. This changes who can open them on this computer. It doesn’t sign you out."].filter(Boolean).join(" ");
+  document.getElementById("account-confirm-title")!.textContent = "Let Cotal read its files again?";
+  document.getElementById("account-confirm-copy")!.textContent = copy;
+  const rows = targets.map(target => Object.assign(document.createElement("li"), { textContent: accessTargetCopy(target) }));
+  const list = document.getElementById("account-confirm-spaces")!;
+  list.setAttribute("aria-label", "Items whose access would change");
+  list.replaceChildren(...rows);
+  document.getElementById("account-confirm")!.textContent = "Fix access";
+  return [copy, ...rows.map(row => row.textContent)].join(" ");
+}
+
+export function bindLocalAccessRecovery(onPress: () => void): void {
+  const button = Object.assign(document.createElement("button"), {
+    id: "account-outcome-local", className: "text-button", type: "button", textContent: "Sign out on this computer only", hidden: true,
+  });
+  document.getElementById("account-outcome-retry")!.after(button);
+  button.addEventListener("click", onPress);
+}
+
+export function renderLocalAccessRecovery(show: boolean, busy: boolean): void {
+  const button = document.querySelector<HTMLButtonElement>("#account-outcome-local")!;
+  button.hidden = !show;
+  button.disabled = busy;
+}
+
+export function accessResultCopy(result: Record<string, unknown>, expected: readonly AccessTarget[]): string | undefined {
+  if (result.kind !== "logout-repair" || !Array.isArray(result.targets) || result.targets.length !== expected.length) throw new Error();
+  const groups: Record<AccessOutcome, string[]> = { changed: [], "changed-not-confirmed": [], "not-changed": [] };
+  let stopped = false;
+  for (const [i, target] of expected.entries()) {
+    const raw = result.targets[i];
+    if (!raw || typeof raw !== "object") throw new Error();
+    const { outcome, ...rest } = raw;
+    const row = readAccessTarget(rest);
+    if (!row || row.path !== target.path || row.kind !== target.kind || row.from !== target.from || row.to !== target.to
+      || (outcome !== "changed" && outcome !== "changed-not-confirmed" && outcome !== "not-changed")
+      || stopped && outcome !== "not-changed") throw new Error();
+    groups[outcome as AccessOutcome].push(accessPath(target));
+    if (outcome !== "changed") stopped = true;
+  }
+  if (!stopped) return;
+  return ([
+    ["Changed", groups.changed], ["Changed, but Cotal still can’t open it", groups["changed-not-confirmed"]], ["Not changed", groups["not-changed"]],
+  ] as const).filter(([, paths]) => paths.length).map(([label, paths]) => [label, ...paths].join("\n")).join("\n\n");
+}
+
+export function accessFailureCopy(error: unknown): string {
+  if (error instanceof DaemonRefusal) {
+    if (error.detail?.stateChanged === true) return "Cotal can read its files again. Nothing was changed. Check again before signing out.";
+    if (error.code === "LOGIN_IN_PROGRESS") return "Another sign-in or sign-out is in progress. Check again when it finishes.";
+  }
+  return "Cotal couldn’t confirm whether it changed access. Check again to see what it can open now.";
+}
+
 
 function invalidReview(): never { throw new Error("Cotal couldn’t read the sign-out review. Nothing was stopped or signed out."); }
 
