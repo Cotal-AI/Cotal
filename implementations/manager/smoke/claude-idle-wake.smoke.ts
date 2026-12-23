@@ -25,7 +25,7 @@ import { controlWakeStatus, reconcileControlWakeChannel } from "../src/control-w
 const observe = process.argv.includes("--observe");
 if (process.platform !== "linux") throw new Error("the scripted Claude observation needs the Linux pty runtime");
 
-type LogEntry = { seat?: string; hook?: string; reply?: string; channel?: unknown; commandWake?: boolean; commandReaderDropped?: boolean };
+type LogEntry = { seat?: string; hook?: string; reply?: string; channel?: unknown; commandWake?: boolean; commandReaderDropped?: boolean; readerGatePresent?: boolean };
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 const here = dirname(fileURLToPath(import.meta.url));
@@ -76,7 +76,7 @@ try {
   writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
   chmodSync(claude, 0o700);
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
-  const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel", "idle-command-late-no-channel"];
+  const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel", "idle-command-late-no-channel", "idle-command-pending-no-channel"];
   for (const name of names) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -136,7 +136,23 @@ try {
       } finally { await new Promise<void>((resolve) => standIn.server.close(() => resolve())); }
     }
     const started = new Map<string, Awaited<ReturnType<Manager["startAgent"]>>>();
-    for (const name of names) started.set(name, await manager.startAgent({ name, agent: "claude", events: false }));
+    for (const name of names.filter((item) => item !== "idle-command-late-no-channel"))
+      started.set(name, await manager.startAgent({ name, agent: "claude", events: false }));
+    const lateStart = manager.startAgent({ name: "idle-command-late-no-channel", agent: "claude", events: false });
+    const liveAgents = (manager as unknown as { agents: Map<string, { control?: Parameters<typeof controlWakeStatus>[0] }> }).agents;
+    let beforeLateAttach: Awaited<ReturnType<typeof controlWakeStatus>> | undefined;
+    assert.ok(await until(async () => {
+      const control = liveAgents.get("idle-command-late-no-channel")?.control;
+      if (!control) return false;
+      beforeLateAttach = await controlWakeStatus(control, 250).catch(() => undefined);
+      return beforeLateAttach !== undefined;
+    }, 10_000), "the late-reader seat answers status before its reader attaches");
+    assert.equal(beforeLateAttach?.channelActive, false);
+    assert.equal(beforeLateAttach?.commandReaderAttached, false);
+    assert.equal(beforeLateAttach?.commandReaderAwaiting, true);
+    assert.ok(entries().some((entry) => entry.seat === "idle-command-late-no-channel" && entry.readerGatePresent === false), "the stand-in started before the suite released its reader gate");
+    writeFileSync(join(root, "attach-reader-idle-command-late-no-channel"), "");
+    started.set("idle-command-late-no-channel", await lateStart);
     for (const name of names.slice(0, 4)) assert.equal(started.get(name)?.ok, true, `${name} starts with an available idle-wake route`);
     assert.equal(started.get("idle-command-old-no-channel")?.ok, false);
     assert.match(started.get("idle-command-old-no-channel")?.error ?? "", /older than 2\.1\.330.*Upgrade Claude Code/s);
@@ -147,6 +163,7 @@ try {
     assert.equal(started.get("idle-channel-no-reader")?.ok, true, "a confirmed Channel needs no command reader");
     assert.equal(started.get("idle-command-drop-no-channel")?.ok, true);
     assert.equal(started.get("idle-command-late-no-channel")?.ok, true, "a reader that attaches inside the existing deadline keeps the seat");
+    assert.equal(started.get("idle-command-pending-no-channel")?.ok, true, "a pending startup keeps its prior behavior instead of claiming Channels are off");
 
     for (const name of names.slice(0, 4)) assert.ok(await until(() => row(name)?.status === "idle", 10_000), `${name} is idle`);
     await sent("idle-command-no-channel", "one idle message");
@@ -202,6 +219,13 @@ try {
     const lateWake = await controlWakeStatus(lateControl);
     assert.equal(lateWake.channelActive, false, "the final Channel state remains off after the late reader attaches");
     assert.equal(lateWake.commandReaderAttached, true);
+    const pending = managerView.list().find((item) => item.name === "idle-command-pending-no-channel")!;
+    assert.equal(pending.startupDiagnostics?.startupOutcome, "pending");
+    const pendingControl = managerView.agents.get("idle-command-pending-no-channel")?.control;
+    assert.ok(pendingControl);
+    const pendingWake = await controlWakeStatus(pendingControl);
+    assert.equal(pendingWake.channelActive, true, "pending did not establish a final Channel state");
+    assert.equal(pendingWake.commandReaderAttached, true);
     writeFileSync(join(root, "drop-reader-idle-command-drop-no-channel"), "");
     assert.ok(await until(() => readerGone("idle-command-drop-no-channel"), 10_000), "the command server observes its reader leave");
     const dropped = managerView.agents.get("idle-command-drop-no-channel")!;

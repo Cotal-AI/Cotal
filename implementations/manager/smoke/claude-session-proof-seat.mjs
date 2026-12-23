@@ -40,6 +40,7 @@ log({ argv: args });
 const config = flag("--mcp-config");
 const server = JSON.parse(config.startsWith("{") ? config : readFileSync(config, "utf8")).mcpServers.cotal;
 const name = process.env.COTAL_NAME ?? "";
+log({ readerGatePresent: name === "idle-command-late-no-channel" && existsSync(join(process.cwd(), `attach-reader-${name}`)) });
 const resumed = flag("--resume");
 const launched = resumed ? basename(resumed, ".jsonl") : flag("--session-id") ?? randomUUID();
 // A stray seat runs under a session its launch did not name, as a misrouted start would.
@@ -51,14 +52,16 @@ const picks = name.startsWith("picker-");
 const held = name === "late-start" || picks;
 const channelsOff = name.includes("no-channel");
 const commandReader = name.startsWith("idle-command-");
-const commandReaderDelay = name === "idle-command-late-no-channel" ? 5_000 : 0;
+const commandReaderHeld = name === "idle-command-late-no-channel";
+const startupPending = name === "idle-command-pending-no-channel";
+const readerGo = join(process.cwd(), `attach-reader-${name}`);
 
 if (!channelsOff) {
   process.stdout.write("WARNING: Loading development channels\r\n");
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
   await new Promise((resolve) => process.stdin.on("data", (chunk) => { if (String(chunk).includes("\r")) resolve(); }));
 }
-process.stdout.write(picks ? "Resume Session\r\n" : "? for shortcuts\r\n");
+process.stdout.write(picks ? "Resume Session\r\n" : startupPending ? "starting session\r\n" : "? for shortcuts\r\n");
 
 const hook = (event) => {
   const run = spawnSync(process.execPath, [join(flag("--plugin-dir"), "dist", "hook.cjs")], {
@@ -144,8 +147,7 @@ if (commandReader) {
     reader.on("error", () => {});
     return true;
   };
-  const readerAfter = Date.now() + commandReaderDelay;
-  const scan = setInterval(() => { if (Date.now() >= readerAfter && attachReader()) clearInterval(scan); }, 100);
+  const scan = setInterval(() => { if ((!commandReaderHeld || existsSync(readerGo)) && attachReader()) clearInterval(scan); }, 100);
 }
 
 const start = () => {

@@ -189,7 +189,7 @@ export class SeatStart {
     let wake = managed.control && startup === "ready" && reconciled && !reconciled.commandReaderAttached
       ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS))
       : reconciled ?? (managed.control ? await controlWakeStatus(managed.control).catch(() => undefined) : undefined);
-    if (!channelUpdate || !("error" in channelUpdate)) {
+    if (channelUpdate && !("error" in channelUpdate)) {
       const expected = startup === "confirmed";
       if (managed.control) try { wake = await controlWakeStatus(managed.control); }
       catch (error) { channelUpdate = { error: `the final Channel state could not be read: ${rejectionText(error)}` }; }
