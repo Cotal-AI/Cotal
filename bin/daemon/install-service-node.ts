@@ -194,7 +194,7 @@ function isCreatedUninstallHome(state: string, created: HomeIdentity): boolean {
 
 function removeEmptyUninstallHome(state: string, created: HomeIdentity): void {
   try { if (isCreatedUninstallHome(state, created)) rmdirSync(state); }
-  catch { /* The name or contents changed, or the filesystem no longer permits cleanup. */ }
+  catch { /* The name or contents changed, or the filesystem refuses the cleanup. */ }
 }
 
 /** The real install's decision read, refused like the command's, compared with the command's read, and hardened once it
