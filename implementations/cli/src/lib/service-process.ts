@@ -122,6 +122,19 @@ export async function settleRetainedNativeStop(definition: ServiceDefinitionSnap
   return transition(row, { state: "stopped", requestId: retained.requestId, readiness: "not-checked", nativeStop: result });
 }
 
+/** Settle the published native stop this record retains, under the definition's writer lock, before a
+ *  start, stop, restart or removal reads the record. A stopper that exited after the adapter wrote its
+ *  receipt and before it recorded the result leaves the record `stopping`, and a service outside a
+ *  stack has no `up` or `down` to settle it. Any other record is returned as read, with no lock taken. */
+export async function settlePublishedStop(definition: ServiceDefinitionSnapshot, row: ServiceInstanceSnapshot, held?: DefinitionHold): Promise<ServiceInstanceSnapshot> {
+  if (retainedStopRequest(row.record.value)?.publication !== "published") return row;
+  const { space } = definition.record.value, hold = held ?? serviceDefinitionStore(space).pin(definition);
+  try {
+    const current = serviceInstanceStore(space).read(row.name);
+    return current ? await settleRetainedNativeStop(definition, current) : row;
+  } finally { if (!held) hold.release(); }
+}
+
 /** Whether {@link settleRetainedNativeStop} may change this record before a classification reads it:
  *  a native `stopping` record that published no request, a signal stop whose process still runs, or a
  *  published native stop, which only its adapter's receipts decide. */
@@ -623,11 +636,12 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
       if (rows.some((row) => row.record.value.state !== "stopped" || !row.record.value.kernelStop || !gone(observeServiceProcess(row.record.value)))) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "another record of this broker definition is not a stopped one with its own kernel-exit receipt; no new broker instance was allocated");
     }
     if (options.replacement && rows.length) throw new CommandFailure("refused", "CONFLICT", "the definition already has an instance record; the journaled replacement was not launched beside it", { target: { space: value.space, definition: definition.name, candidates: rows.map((row) => row.name) } });
-    const chosen = options.newInstance || options.brokerInstance || options.replacement ? undefined : selectServiceInstance(rows, { space: value.space, name: definition.name }, options.instance, true);
-    const retained = chosen && retainedStopRequest(chosen.record.value);
+    let chosen = options.newInstance || options.brokerInstance || options.replacement ? undefined : selectServiceInstance(rows, { space: value.space, name: definition.name }, options.instance, true);
+    let retained = chosen && retainedStopRequest(chosen.record.value);
     const rebootedManager = chosen && !options.attempt && declaredAdapter?.pin.name === STACK_ADAPTER.manager && definition.name !== STACK_DEFINITION.manager
       && chosen.record.value.nativeStopRequired && chosen.record.value.process && observeServiceProcess(chosen.record.value) === "previous-boot"
       && (retained?.publication === "published" || (!retained && (chosen.record.value.state === "stopping" || chosen.record.value.state === "stopped" && !chosen.record.value.nativeStop)));
+    if (chosen && retained && !rebootedManager && !options.attempt) retained = retainedStopRequest((chosen = await settlePublishedStop(definition, chosen, hold)).record.value);
     if (chosen && retained && !rebootedManager) throw retainedNativeStop(definition, chosen, retained);
     // A crash or failed start is settled from its own evidence before the relaunch checks below.
     const selected = chosen && (rebootedManager ? chosen : settleExitedInstance(chosen));
@@ -1130,6 +1144,13 @@ export function removableServiceInstances(space: string, name: string, instanceI
   for (const row of rows) if (row.record.value.nativeStopRequired && row.record.value.process && !row.record.value.nativeStop && !exitedWithoutStop(row.record.value)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the native service has no confirmed terminal stop; its launch and unknown request cannot be forgotten merely because the process disappeared", { target: instanceProjection(row), ...settle(row) });
   for (const row of rows) if (row.record.value.kernelStopRequired && row.record.value.process && !row.record.value.kernelStop && !exitedWithoutStop(row.record.value)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the broker has no recorded exact-exit stop from this controller; its launch cannot be forgotten merely because the process disappeared", { target: instanceProjection(row), ...settle(row) });
   return rows;
+}
+
+/** Settle each selected record's published stop, then make the checks {@link removableServiceInstances} makes. */
+export async function settleRemovableInstances(definition: ServiceDefinitionSnapshot, instanceId?: string): Promise<void> {
+  const { space } = definition.record.value;
+  for (const row of serviceInstances(space, definition.name)) if (instanceId === undefined || row.name === instanceId) await settlePublishedStop(definition, row);
+  removableServiceInstances(space, definition.name, instanceId);
 }
 
 /** Forget one stopped instance record of a kept definition, under the definition writer lock and

@@ -22,6 +22,8 @@ const TURN_SWEEP_MS = 5_000;
 export const TURN_ANSWER_RETENTION_MS = 5 * 60_000;
 /** The cancel reason of an inherited once task whose spawn has no succeeded terminal. */
 const NEVER_SERVED = "never served: the manager restarted before the spawn's readiness verdict";
+/** Why a turn ended `uncertain`: its seat answered in time, and no save of that answer succeeded. */
+const ANSWER_NOT_SAVED = "the seat answered before the deadline, but the answer was not saved; the work may have been done in part or in full";
 /** Said by every settle of an inherited once task whose seat this manager does not hold. */
 const UNHELD_SEAT = "the manager does not hold the seat; it may still be running";
 
@@ -66,6 +68,9 @@ export interface PendingTurn {
    *  hold is only owner-expirable once due - SPEC 13.6 item 7), so the entry rides to its
    *  deadline; this stamp makes the deadline terminal say what actually happened. */
   seatDiedAt?: number;
+  /** Set once the turn sweep has read, past the deadline, that an answer claimed the hold. The hold
+   *  settles once, so it is not read again. */
+  holdClaimed?: true;
 }
 
 /** The turn relay's durable half of a pending entry, riding the goal-index `note` (opaque to
@@ -244,6 +249,7 @@ export class TurnRelay {
   /** The deadline sweep behind {@link pendingTurns}: takes the hold's fire into an expired
    *  settle and commits the deadline terminal. Unref'd; idle when no turn is pending. */
   private turnSweepTimer?: ReturnType<typeof setInterval>;
+  private turnSettling?: Promise<void>;
   /** Once tasks whose ending is owed, by {@link goalKey}: the task can no longer run (its seat's
    *  exit is proved, or it was never served), so it is cancelled if it has no terminal and its index
    *  entry is dropped. A settle that fails stays here and the turn sweep retries it. */
@@ -654,11 +660,13 @@ export class TurnRelay {
     this.maybeStopTurnSweep();
     return { goalId, state: fact.state };
   }
-  /** Commit the deadline terminal for one pending turn whose hold settled EXPIRED: the deny's
-   *  predicate is that recorded settle, verified by core against the spec's goal binding. The map
-   *  delete is the idempotency latch (yield-loss and sweep race here); a commit failure after it
-   *  converges through the goal index at the next boot, the same narrow leg spawn leaves open. */
-  private async commitTurnDeadline(p: PendingTurn): Promise<void> {
+  /** Commit the deadline terminal for one pending turn. A hold that settled EXPIRED ends it `failed`:
+   *  the deny's predicate is that recorded settle, verified by core against the spec's goal binding.
+   *  With `unsaved`, the hold was claimed by an answer that never became a terminal, so the turn ends
+   *  `uncertain` (SPEC 13.6 item 6). The map delete is the idempotency latch (yield-loss and sweep
+   *  race here); a commit failure after it converges through the goal index at the next boot, the
+   *  same narrow leg spawn leaves open. */
+  private async commitTurnDeadline(p: PendingTurn, unsaved = false): Promise<void> {
     const gw = this.goalWriter;
     if (!gw) return;
     const key = goalKey(p.ref);
@@ -668,7 +676,10 @@ export class TurnRelay {
     const epoch = this.serviceServe?.grant.epoch ?? 0;
     try {
       await this.deps.assertGoalWriterEpochCurrent(epoch);
-      const { fact } = await commitGoalResult(gw.ctx, { ref: p.ref, now: Date.now(), cause: "deny", denial: { kind: "hold-expired", token: p.holdToken! }, data: { reason: "turn-deadline", ...(p.seatDiedAt !== undefined ? { agentDownAt: p.seatDiedAt } : {}), ...(p.handoffFrom !== undefined ? { handoffFrom: p.handoffFrom } : {}), ...(this.onceSeatUnheld(p) ? { seat: UNHELD_SEAT } : {}) }, committer: { instanceId: this.deps.managerInstanceId(), epoch } });
+      const committer = { instanceId: this.deps.managerInstanceId(), epoch };
+      const data = { reason: unsaved ? ANSWER_NOT_SAVED : "turn-deadline", ...(p.seatDiedAt !== undefined ? { agentDownAt: p.seatDiedAt } : {}), ...(p.handoffFrom !== undefined ? { handoffFrom: p.handoffFrom } : {}), ...(this.onceSeatUnheld(p) ? { seat: UNHELD_SEAT } : {}) };
+      const commit = { ref: p.ref, now: Date.now(), data, committer };
+      const { fact } = await commitGoalResult(gw.ctx, unsaved ? { ...commit, cause: "readiness" } : { ...commit, cause: "deny", denial: { kind: "hold-expired", token: p.holdToken! } });
       this.deps.emitGoalProgress(p.ref, epoch, { phase: "terminal", state: fact.state, ...(fact.data !== undefined ? { data: fact.data } : {}) });
       // Remember BEFORE the index clear: a late yield that arrives after the pending latch
       // (the delete at the top of this function) and after this CAS has to name this terminal.
@@ -752,7 +763,8 @@ export class TurnRelay {
     this.turnSweepTimer = undefined;
   }
   /** Drive every elapsed pending turn to its deadline terminal. Only entries at/past their own
-   *  `deadlineAt` are read at all; a `resumed` settle is a yield mid-commit and is left alone. */
+   *  `deadlineAt` are read at all. A `resumed` settle is a yield that claimed the hold: its save, or
+   *  the seat's retry of it, has until {@link TURN_ANSWER_RETENTION_MS} past the deadline to land. */
   private async sweepTurnDeadlines(): Promise<void> {
     const now = Date.now();
     // A settled answer is kept only as long as a lost reply could still be retried under it.
@@ -780,12 +792,23 @@ export class TurnRelay {
     for (const p of heads.values()) if (p.pulledAt === undefined) this.deps.noticeSeatTurns(p.seat);
     for (const stop of this.onceStops.values()) if (!stop.told) this.deps.noticeSeatTurns(stop);
     for (const owed of [...this.onceSettles.values()]) if (!owed.flight) void this.settleOnceTurn(owed.ref, owed.reason);
+    this.turnSettling ??= this.settleElapsedTurns(now).finally(() => { this.turnSettling = undefined; });
+    await this.turnSettling;
+  }
+  /** One pass at a time: it reads each turn over the goal-writer connection in turn, so over a slow
+   *  link it can outlast the sweep interval, and overlapping passes would only repeat its reads. */
+  private async settleElapsedTurns(now: number): Promise<void> {
     if (this.onceInherited.size > 0) await this.settleInheritedOnce().catch((e) => console.error(`! inherited once tasks: ${rejectionText(e)}`));
     for (const p of [...this.pendingTurns.values()]) {
       if (p.deadlineAt === undefined || now < p.deadlineAt) continue;
       try {
-        const settle = await this.expireTurnHold(p);
-        if (settle?.settle === "expired") await this.commitTurnDeadline(p);
+        if (!p.holdClaimed) {
+          const settle = await this.expireTurnHold(p);
+          if (settle?.settle === "expired") await this.commitTurnDeadline(p);
+          if (settle?.settle !== "resumed") continue;
+          p.holdClaimed = true;
+        }
+        if (now - p.deadlineAt >= TURN_ANSWER_RETENTION_MS) await this.commitTurnDeadline(p, true);
       } catch (e) { console.error(`! turn deadline sweep for ${p.goalId}: ${rejectionText(e)}`); }
     }
   }
