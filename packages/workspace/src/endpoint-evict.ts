@@ -86,13 +86,29 @@ export async function untilDeliveryAdminAnswers<T>(
  *  place the evictors, the liveness probe and spawn onboarding decide how they connect. The lifetime
  *  is 60s, which bounds a copied credential to a minute, unless the caller names a longer window; the
  *  profile default is never used because `observer` has none. A failed stop never replaces the
- *  outcome. */
+ *  outcome. Only an `observer` takes the space's plugin channel mode. */
+export function withScopedEndpoint<T>(
+  opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean },
+  profile: "observer",
+  name: string,
+  work: (ep: CotalEndpoint) => Promise<T>,
+  expiresInSeconds: number,
+  pluginChannelsEnabled: boolean,
+): Promise<T>;
+export function withScopedEndpoint<T>(
+  opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean },
+  profile: "endpoint-evictor" | "observer" | "provisioner",
+  name: string,
+  work: (ep: CotalEndpoint) => Promise<T>,
+  expiresInSeconds?: number,
+): Promise<T>;
 export async function withScopedEndpoint<T>(
   opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean },
   profile: "endpoint-evictor" | "observer" | "provisioner",
   name: string,
   work: (ep: CotalEndpoint) => Promise<T>,
   expiresInSeconds = 60,
+  pluginChannelsEnabled?: boolean,
 ): Promise<T> {
   const id = newIdentity();
   let ep: CotalEndpoint | undefined;
@@ -101,7 +117,7 @@ export async function withScopedEndpoint<T>(
       space: opts.space,
       servers: opts.servers,
       tls: opts.tlsRequired,
-      creds: await mintCreds(opts.auth, id, profile, { expiresInSeconds }),
+      creds: await mintCreds(opts.auth, id, profile, { expiresInSeconds, pluginChannelsEnabled }),
       card: { id: id.id, name, kind: "endpoint" },
       channels: [],
       consume: false,
@@ -121,8 +137,8 @@ export async function withScopedEndpoint<T>(
 export type ScopedPluginChannelState = PluginChannelSpaceSnapshot & { readonly space: string };
 
 /** Read the space's plugin channel record on a `provisioner` credential that lives 60s. Only this
- *  function sees the connection, and the endpoint stops before it returns. A failed read throws; it
- *  never reads as a space with plugin channels off. */
+ *  function sees the connection, and the endpoint stops before it returns. The connect and the read
+ *  each give up after 5s. A failed read throws; it never reads as a space with plugin channels off. */
 export async function readScopedPluginChannelState(
   opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean },
 ): Promise<ScopedPluginChannelState> {
@@ -141,12 +157,13 @@ export async function readScopedPluginChannelState(
       watchChannels: false,
       watchPresence: false,
       registerPresence: false,
+      transportConnectTimeoutMs: 5_000,
       onConnection: (nc) => { connection = nc; },
     });
     ep.on("error", () => {});
     await ep.start();
     if (!connection) throw new Error("the provisioner connection is not available");
-    const read = await readPluginChannelSpaceState(await jetstreamManager(connection, { checkAPI: false }), opts.space);
+    const read = await readPluginChannelSpaceState(await jetstreamManager(connection, { checkAPI: false, timeout: 5_000 }), opts.space);
     return { space: opts.space, ...read };
   } catch (error) {
     throw new Error(`plugin-channel-state-unavailable: ${rejectionText(error)}`, { cause: error });

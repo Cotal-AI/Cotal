@@ -42,6 +42,7 @@ import { calloutPermissions, ensureCalloutAuth, findManagedActor, ledgerAclResol
 import { agentSecretKeyForFile, materializeSecretToFile, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { Manager } from "../src/manager.js";
+import { launchAgentToStartOpts, materializePersona } from "../src/launch.js";
 import { RunHosting } from "../src/run-hosting.js";
 import { renewSleepingStaticCredIfNeeded } from "../src/sleep-relaunch.js";
 import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
@@ -131,6 +132,13 @@ const need = async (name: string): Promise<Seat> => {
   const { reply, seat } = await spawn(name);
   if (!seat) throw new Error(`setup: ${name} did not spawn: ${reply.error}`);
   return seat;
+};
+/** A manifest launch, which carries its resolved lists and reads no persona file for them. */
+const launch = async (lists: { subscribe: string[]; allowSubscribe: string[] }): Promise<{ reply: ControlReply; seat?: Seat }> => {
+  const agent: Parameters<typeof materializePersona>[2] = { name: "launched", agent: "smoke-mode", body: "body", events: false, allowPublish: [], hash: "h", ...lists };
+  const reply: ControlReply = await mgr.startAgent(launchAgentToStartOpts(agent, materializePersona(staticRoot, "moderun", agent)));
+  const spawned = (reply.data as { name?: string } | undefined)?.name;
+  return { reply, seat: reply.ok && spawned ? mgr.agents.get(spawned) as Seat : undefined };
 };
 const fileCreds = (seat: Seat) => readFileSync(seat.secretPaths.creds, "utf8");
 const shapeOfSeat = (seat: Seat | undefined) => seat ? shapeOf(fileCreds(seat)) : "not minted";
@@ -320,6 +328,11 @@ try {
   check("run start, record on: the mediator takes the isolated shape", onRun.shape === "isolated", onRun);
   check("run renewal, record on: the mediator is re-signed in the isolated shape", await resignRun("run-on-renew") === "isolated");
 
+  const launched = await launch({ subscribe: ["review"], allowSubscribe: ["review"] });
+  check("manifest launch, record on: the isolated shape", shapeOfSeat(launched.seat) === "isolated", launched.reply);
+  const launchedPlugin = await launch({ subscribe: ["ext.fixture.issue"], allowSubscribe: ["ext.fixture.issue"] });
+  check("manifest launch, record on: a named plugin channel is subscribed on its own rail", reads(launchedPlugin.seat, "ext.fixture.issue"), launchedPlugin.reply);
+
   console.log("spawn bound");
   const enabledLead = await need("lead");
   const crossedLists = { subscribe: ["ext.fixture.issue"], allowSubscribe: [">"] };
@@ -405,6 +418,10 @@ try {
   check("run start, record unreadable: no mediator credential is minted", badRun.shape === "not minted" && unreadable.test(badRun.error), badRun);
   const badResign = await resignRun("run-unreadable-renew");
   check("run renewal, record unreadable: the existing credential is left as it was", badResign === "last-good", badResign);
+  const launchBadBefore = effects.count;
+  const badLaunch = await launch({ subscribe: ["review"], allowSubscribe: ["review"] });
+  check("manifest launch, record unreadable: refused before any reservation or mint",
+    badLaunch.reply.ok === false && unreadable.test(badLaunch.reply.error ?? "") && effects.count === launchBadBefore, badLaunch.reply);
   const lateRenewal = await renewPeriodic(enabledPeriodic);
   check("a renewal reads no current mode, so it succeeds while the record is unreadable", lateRenewal === "isolated", lateRenewal);
 } finally {

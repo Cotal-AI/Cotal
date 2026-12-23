@@ -25,7 +25,7 @@
  * advising a restart (#1062). Those reads are diagnostic only: they change the copy, never the verdict.
  */
 import { parsePrincipalLivenessResult, type ControlReply, type DeliveryLeaseInfo, type HolderLiveness, type SpaceAuth } from "@cotal-ai/core";
-import { untilDeliveryAdminAnswers, withScopedEndpoint } from "./endpoint-evict.js";
+import { untilDeliveryAdminAnswers, readScopedPluginChannelState, withScopedEndpoint } from "./endpoint-evict.js";
 
 /**
  * Map a delivery-admin reply to the reconciler's verdict — the whole trust-boundary decision, as
@@ -60,7 +60,8 @@ export function holderLivenessFromReply(data: unknown, principal: string): Holde
  *  evidence that nobody holds the shard. */
 type DeliveryLeaseReading =
   | { state: "absent" }
-  | { state: "unreadable"; error: string }
+  /** `remedy` replaces the advice to fix the lease read where the lease read is not what failed. */
+  | { state: "unreadable"; error: string; remedy?: string }
   | { state: "held"; lease: DeliveryLeaseInfo };
 
 /** A lease time the diagnosis can print. Finite is not enough: `Date` stops at ±8.64e15 ms, and
@@ -104,7 +105,7 @@ function sameLeaseHolder(before: DeliveryLeaseReading, after: DeliveryLeaseReadi
 function unansweredRailBlocker(before: DeliveryLeaseReading, after: DeliveryLeaseReading): string {
   if (after.state === "absent") return "Start the delivery daemon (`cotal up` runs it) and re-run";
   if (after.state === "unreadable")
-    return "The daemon that should answer cannot be named, so do not assume none is running: fix the lease read, then re-run";
+    return `The daemon that should answer cannot be named, so do not assume none is running: ${after.remedy ?? "fix the lease read, then re-run"}`;
   const { holder, ready } = after.lease;
   if (!sameLeaseHolder(before, after)) {
     const was = before.state === "held" ? `held by "${before.lease.holder}" (incarnation ${before.lease.incarnation ?? "unknown"})` : before.state;
@@ -116,10 +117,21 @@ function unansweredRailBlocker(before: DeliveryLeaseReading, after: DeliveryLeas
 }
 
 /** Read `lease.0` under a per-call read-only `observer` credential, the profile `cotal status` reads
- *  it with; the evictor credential holds no lease read by design. Never throws: a failed read is
- *  itself a reading. */
-async function readDeliveryLeaseForDiagnosis(opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean }): Promise<DeliveryLeaseReading> {
+ *  it with; the evictor credential holds no lease read by design. The observer is minted in the shape
+ *  the plugin channel record, read first, asks for. `stillWanted` throws once the caller has given up
+ *  waiting, and no observer is minted after it. Never throws: a failed read is itself a reading. */
+async function readDeliveryLeaseForDiagnosis(
+  opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean },
+  stillWanted: () => void,
+): Promise<DeliveryLeaseReading> {
+  let enabled: boolean;
   try {
+    enabled = (await readScopedPluginChannelState(opts)).state.enabled;
+  } catch (e) {
+    return { state: "unreadable", error: e instanceof Error ? e.message : String(e), remedy: "fix the plugin channel record read, then re-run" };
+  }
+  try {
+    stillWanted();
     return await withScopedEndpoint(opts, "observer", "manager-lease-diagnosis", async (ep): Promise<DeliveryLeaseReading> => {
       const entry = await ep.readDeliveryLeaseEntry(0);
       if (!entry) return { state: "absent" };
@@ -127,7 +139,7 @@ async function readDeliveryLeaseForDiagnosis(opts: { space: string; servers: str
       if (typeof holder !== "string" || typeof ready !== "boolean" || !isLeaseTime(since) || (acquiredAt !== undefined && !isLeaseTime(acquiredAt)))
         return { state: "unreadable", error: `row is not a lease record: ${JSON.stringify(entry.info)}` };
       return { state: "held", lease: entry.info };
-    });
+    }, 60, enabled);
   } catch (e) {
     const error = e instanceof Error ? e.message : String(e);
     // No lease bucket means no daemon can hold the shard, the reading `cotal status --components` gives it.
@@ -151,8 +163,21 @@ export function makeManagerHolderLivenessProbe(opts: {
     // Read before each query so a failed query can be pinned to the holder it could have reached.
     // Unknown until an attempt reads it: the wait can abandon an attempt before its read finishes.
     let leaseBefore: DeliveryLeaseReading = { state: "unreadable", error: "the wait ended before it was read" };
+    // One diagnosis at a time: the wait can abandon an attempt while it is still reading.
+    let reading = false;
+    const diagnose = async (stillWanted: () => void = () => {}): Promise<DeliveryLeaseReading> => {
+      if (reading) return { state: "unreadable", error: "an abandoned attempt is still reading it", remedy: "re-run" };
+      reading = true;
+      try {
+        return await readDeliveryLeaseForDiagnosis(opts, stillWanted);
+      } finally {
+        reading = false;
+      }
+    };
     const ask = async (requestMs: (capMs: number) => number): Promise<ControlReply> => {
-      leaseBefore = await readDeliveryLeaseForDiagnosis(opts);
+      // `requestMs` throws once the wait is over, so an abandoned attempt mints nothing more.
+      leaseBefore = await diagnose(() => { requestMs(1); });
+      requestMs(1);
       return withScopedEndpoint(opts, "endpoint-evictor", "manager-holder-liveness", (ep) =>
         ep.requestDeliveryAdmin("principalLiveness", { principal }, requestMs(15_000)));
     };
@@ -162,7 +187,7 @@ export function makeManagerHolderLivenessProbe(opts: {
       if (!r.ok)
         return {
           state: "unestablishable",
-          detail: `the delivery daemon refused the liveness query: ${r.error ?? "(no error copy)"}; ${deliveryLeaseFacts(await readDeliveryLeaseForDiagnosis(opts), opts.auth.account.pub)}`,
+          detail: `the delivery daemon refused the liveness query: ${r.error ?? "(no error copy)"}; ${deliveryLeaseFacts(await diagnose(), opts.auth.account.pub)}`,
         };
       const verdict = holderLivenessFromReply(r.data, principal);
       opts.log(`manager-holder-liveness: ${principal}: ${verdict.state} (${verdict.detail})`);
@@ -173,7 +198,7 @@ export function makeManagerHolderLivenessProbe(opts: {
       // assume-dead-on-timeout, and it is the reason the reconciler refuses instead of proceeding.
       // Taken now, so an abandoned attempt that finishes its read later cannot pass for "before".
       const before = leaseBefore;
-      const lease = await readDeliveryLeaseForDiagnosis(opts);
+      const lease = await diagnose();
       return {
         state: "unestablishable",
         detail:
