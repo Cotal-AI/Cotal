@@ -15,9 +15,12 @@ export interface ArtifactSource {
 /** The most bytes a put asks a source for at once. */
 export const ARTIFACT_SOURCE_READ_MAX = 1024 * 1024;
 
-/** `bytes` as a source; a source as it is. */
-export const sourceOf = (bytes: Uint8Array | ArtifactSource): ArtifactSource =>
-  bytes instanceof Uint8Array ? { size: bytes.byteLength, read: async (offset, length) => bytes.subarray(offset, offset + length) } : bytes;
+/** `bytes` as a source; a source as it is, if its size is one. */
+export function sourceOf(bytes: Uint8Array | ArtifactSource): ArtifactSource {
+  if (bytes instanceof Uint8Array) return { size: bytes.byteLength, read: async (offset, length) => bytes.subarray(offset, offset + length) };
+  if (!Number.isSafeInteger(bytes.size) || bytes.size < 0) throw new EpEnvelopeError("bad-request", `putArtifact: ${bytes.size} is not a size in bytes`);
+  return bytes;
+}
 
 /** The bytes of `source` from `offset`, `length` of them. Throws when it gives another number of bytes. */
 export async function readFrom(source: ArtifactSource, offset: number, length: number): Promise<Uint8Array> {

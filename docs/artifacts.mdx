@@ -244,7 +244,9 @@ store. Cotal ships no such store; one comes from an installed extension or from 
 the space.
 
 - **Put.** `put-begin` returns a link for one upload, unless the file is larger than the store takes. The upload is
-  held for an hour, and longer for a large file: an hour more for each 900 MiB. The declared SHA-256 and length are signed into
+  held for an hour, and longer for a large file: an hour more for each 900 MiB. One that is never finished
+  counts against a [storage limit](#storage-limits) until a cleanup ends it, an hour or more after that.
+  The declared SHA-256 and length are signed into
   it, so the store refuses any other bytes. The client sends the bytes, then calls `put-commit`.
   Commit asks the store for its own record of the upload: its SHA-256, which must be a full-object
   checksum, and its length. Anything else is refused by name and the upload ends. Only then does the
@@ -261,8 +263,9 @@ the space.
 - **Large files.** `putArtifact` also takes a source in place of the bytes, such as an open file: its size,
   and a function that reads a part of it. It reads the source twice, at most 1 MiB at a time.
   `fetchArtifactTo` hands on each piece as it arrives and checks the digest after the last one, so throw
-  the pieces away if it rejects. `cotal_artifact_send` and `cotal_artifact_fetch` work this way, and hold no
-  file in memory. A fetch that is cut off can leave a `.cotal-part.*` file in the attachment's folder.
+  the pieces away if it rejects. `fetchArtifact` holds the whole file, so it refuses one of more than 256 MiB.
+  `cotal_artifact_send` and `cotal_artifact_fetch` read and write a file a piece at a time, and hold only an
+  image that they also show. A fetch that is cut off can leave a `.cotal-part.*` file in the attachment's folder.
 - **Cancelling.** `fetchArtifact`, `beginPut` and `commitPut` take an optional `{ signal }`. When the
   signal aborts, the call rejects with the signal's reason and sends no further request, including a
   range request still waiting on the store.

@@ -231,10 +231,11 @@ function writeBytes(path: string, data: string | Buffer, exclusive: boolean): vo
 /** A private file that is written in pieces and appears under its name only once it is whole. */
 export interface PrivateFileParts {
   write(bytes: Uint8Array): void;
-  /** Put the file at its name, in place of a private file of this user that is there. Refuses, and leaves the
-   *  name as it was, for anything else {@link writeSecretFile} would refuse. */
+  /** Put the file at its name, in place of a private file of this user that is there, which is set to 0600 first.
+   *  Refuses, and leaves the name as it was, for anything else {@link writeSecretFile} would refuse. */
   publish(): void;
-  /** Remove what was written. Does nothing after {@link publish}. */
+  /** Remove what was written, as far as the system lets it. Does nothing after {@link publish}. The bytes go even
+   *  when the file's folder was moved meanwhile; an empty file then stays in it. */
   discard(): void;
 }
 
@@ -247,7 +248,9 @@ export function createPrivateFileParts(path: string): PrivateFileParts {
   const close = () => { if (state === "open") { state = "closed"; closeSync(fd); } };
   const discard = () => {
     if (state === "done") return;
-    try { close(); } catch { /* the file goes either way */ }
+    // Through the descriptor, which still names the file when its path does not.
+    try { if (state === "open") ftruncateSync(fd, 0); } catch { /* it is unlinked below */ }
+    try { close(); } catch { /* it is unlinked below */ }
     state = "done";
     try { unlinkSync(tmp); } catch { /* already gone */ }
   };
@@ -256,9 +259,9 @@ export function createPrivateFileParts(path: string): PrivateFileParts {
   return {
     write: (bytes) => { for (let at = 0; at < bytes.byteLength;) at += writeSync(fd, bytes, at); },
     publish: () => orDiscard(() => {
-      close();
       try { closeSync(openPrivate(path, constants.O_RDONLY)); }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+      close();
       renameSync(tmp, path);
       state = "done";
     }),

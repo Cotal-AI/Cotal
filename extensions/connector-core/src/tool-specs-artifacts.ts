@@ -90,7 +90,7 @@ export function attachmentFileName(name: string): string {
  *  swapped in on the way since the directories were made. Call right before a write into `dir`. */
 function assertContained(root: string, dir: string, ...segments: string[]): void {
   if (realpathSync.native(dir) !== join(realpathSync.native(root), ...segments))
-    throw new Error(`${dir} no longer resolves inside the workspace (a link was put on the way); nothing was written`);
+    throw new Error(`${dir} no longer resolves inside the workspace (a link was put on the way); no file was saved there`);
 }
 
 /** Make the folders an artifact is saved in, and the attachments folder's ignore file, and return where

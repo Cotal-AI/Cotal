@@ -51,8 +51,8 @@ export const ARTIFACT_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000;
 export const ARTIFACT_STAGE_TTL_MS = 60 * 60 * 1000;
 /** The slowest upload to a direct store that is waited for, in bytes a second. */
 const DIRECT_UPLOAD_MIN_RATE = 256 * 1024;
-/** How long a begun upload of `size` bytes to a direct store is held: long enough to send them. */
-export const artifactUploadTtlMs = (size: number): number => ARTIFACT_STAGE_TTL_MS + Math.ceil(size / DIRECT_UPLOAD_MIN_RATE) * 1000;
+/** How long sending `size` bytes to a direct store may take. */
+export const artifactSendMs = (size: number): number => Math.ceil(size / DIRECT_UPLOAD_MIN_RATE) * 1000;
 /** The largest raw chunk one `put-chunk` or `fetch-chunk` carries, before fitting it to the broker. */
 export const ARTIFACT_CHUNK_MAX = 128 * 1024;
 

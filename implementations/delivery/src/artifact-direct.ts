@@ -10,7 +10,7 @@
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import {
-  ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ACCEPT_LINK, artifactUploadTtlMs,
+  ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS, ARTIFACT_STAGE_TTL_MS, ARTIFACTS_ACCEPT_LINK, artifactSendMs,
   EpEnvelopeError, type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput, type ArtifactStoreDirect, type ArtifactStoreDirectAt,
   type ArtifactStoreRecord, type ArtifactStoreSpace, type ArtifactStoredObject,
 } from "@cotal-ai/core";
@@ -22,13 +22,16 @@ type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precon
 const notExecuted = (code: Code, message: string): EpEnvelopeError => new EpEnvelopeError(code, message, undefined, "not-executed");
 const unknown = (code: Code, message: string): EpEnvelopeError => new EpEnvelopeError(code, message, undefined, "unknown");
 
-/** How long past `linkExpiresAt` a request that started in time may still land. */
+/** How long past the time its bytes take a request that started in time may still land. */
 export const LATE_ARRIVAL_MS = 5 * 60 * 1000;
 
-/** Whether an upload's stage may be deleted at `now`. While its link can still start a request, the
+/** Until when an upload may still land: a request may start until its link expires, and then sends all its bytes. */
+const landsBy = (row: Pick<UploadRow, "linkExpiresAt" | "size">): number => row.linkExpiresAt + artifactSendMs(row.size) + LATE_ARRIVAL_MS;
+
+/** Whether an upload's stage may be deleted at `now`. While a request on its link can still land, the
  *  stage stays: `if-none-match: *` refuses a second use only while the key exists, so deleting it early
  *  would let the same link store the bytes again. The stray pass removes it once the link is spent. */
-export const stageRemovable = (row: Pick<UploadRow, "linkExpiresAt">, now: number): boolean => now >= row.linkExpiresAt + LATE_ARRIVAL_MS;
+export const stageRemovable = (row: Pick<UploadRow, "linkExpiresAt" | "size">, now: number): boolean => now >= landsBy(row);
 /** How long past `deadline` an `open` or `finalizing` row is left before the sweep fails it. */
 export const RECOVERY_WINDOW_MS = 60 * 60 * 1000;
 /** How old a `publishing` row is before the reconciler resumes it. */
@@ -145,7 +148,7 @@ export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { n
     const ttl = Math.min(deps.objects.direct.linkTtlSeconds, ARTIFACT_LINK_MAX_TTL_SECONDS);
     const row: UploadRow = {
       state: "open", digest: args.digest, owner: caller.owner, actor: caller.actor, uid: caller.uid, size: args.size,
-      name: args.name, mediaType: args.mediaType, linkExpiresAt: now + ttl * 1000, deadline: now + artifactUploadTtlMs(args.size),
+      name: args.name, mediaType: args.mediaType, linkExpiresAt: now + ttl * 1000, deadline: now + ARTIFACT_STAGE_TTL_MS + artifactSendMs(args.size),
       configId: deps.objects.direct.configId, generation: generation!,
     };
     const created = await deps.index.writeUpload(uploadId, { value: undefined, expect: 0 }, row, (w) => { guard(w); rowSent = true; }, "the upload row");
@@ -244,7 +247,7 @@ async function openStep(deps: DirectDeps, at: ArtifactStoreDirectAt, uploadId: s
   try { staged = await at.staged(uploadId); }
   catch { return { code: "unavailable", message: DIRECT.noAnswer, wrote: false }; }
   if (staged === "absent") {
-    if (now < row.linkExpiresAt + LATE_ARRIVAL_MS) return { code: "failed-precondition", message: DIRECT.notArrived, wrote: false };
+    if (now < landsBy(row)) return { code: "failed-precondition", message: DIRECT.notArrived, wrote: false };
     await failUpload(deps, uploadId, guard);
     return { code: "failed-precondition", message: DIRECT.linkExpired, wrote: true };
   }

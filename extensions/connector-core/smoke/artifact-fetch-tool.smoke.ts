@@ -170,6 +170,8 @@ if (process.platform !== "win32") {
     const r = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, swapping, { digest, channel: "general" });
     assert.ok(swapped && r.isError === true, "a link swapped in for the attachments folder while the bytes arrive refuses");
     assert.deepEqual(readdirSync(outside), [], "and nothing is written in the link's target");
+    const moved = join(root, ".cotal", "attachments-real", hexOf(digest));
+    assert.ok(readdirSync(moved).every((name) => name.startsWith(".cotal-part.") && lstatSync(join(moved, name)).size === 0), "and the folder that was moved away keeps no byte of the file");
   }
   // A link swapped in after the folders are made and checked, before the write: only the containment
   // check right before the write sees it. Driven through attachmentPath and its beforeWrite, the two

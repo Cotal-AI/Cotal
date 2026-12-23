@@ -62,7 +62,7 @@ import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 42;
+const EXPECTED_CELLS = 44;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -748,6 +748,37 @@ try {
     clock += 11 * 60 * 1000;
     const r = await refusal(commit(carol, b.uploadId));
     check("a commit after the link expired and nothing arrived: refused as expired, and the upload ends", /link expired before the bytes arrived/.test(r) && (await row(b.uploadId))?.state === "failed", r);
+  }
+
+  // ---- a large upload that is still on its way after the link expired ----
+  {
+    // 16 MiB take 64 s at the slowest rate that is waited for.
+    const bytes = randomBytes(16 * 1024 * 1024);
+    const b = await begin(carol, bytes);
+    clock += 10 * 60 * 1000 + 60_000;
+    const early = await refusal(commit(carol, b.uploadId));
+    const sent = await send(b, bytes);
+    const late = await refusal(commit(carol, b.uploadId));
+    await dsweep();
+    const kept = await keys(`staging/${seg}/`);
+    clock += 5_000;
+    await dsweep();
+    const left = await keys(`staging/${seg}/`);
+    check("an upload may land for as long as its bytes take after the link expired: a commit before that says it has not arrived, a commit after it lands is done, and the stage stays until then",
+      /has not arrived at the store/.test(early) && sent === 200 && late === "ok" && kept.some((k) => k.endsWith(b.uploadId)) && !left.some((k) => k.endsWith(b.uploadId)), { early, sent, late });
+  }
+
+  // ---- a large upload that never comes ----
+  {
+    const size = 1024 * 1024 * 1024, sendMs = 4096_000, dora = who("dora", "d");
+    const declared = () => { const sums = new Map<string, number>(); charges.addTo(sums); return sums.get(dora.owner) ?? 0; };
+    const before = declared();
+    const b = await verbs.putBegin(s)(ctx(dora, { name: "f.bin", mediaType: "x/y", size, digest: sha(randomBytes(8)), accept: ["link"] })) as { uploadId: string };
+    const counted: number[] = [];
+    // Its hold ends after an hour and the time its bytes take; the sweep ends it an hour later.
+    for (const ms of [60_000, 60 * 60_000 + sendMs, 60 * 60_000 - 120_000, 120_000]) { clock += ms; await dsweep(); counted.push(declared() - before); }
+    check("an upload that never comes counts against the storage limit until the sweep ends it, an hour after its hold",
+      JSON.stringify(counted) === JSON.stringify([size, size, size, 0]) && (await row(b.uploadId))?.state === "failed" && charges.countOf(dora) === 0, { counted });
   }
 
   // ---- the receipt window ----

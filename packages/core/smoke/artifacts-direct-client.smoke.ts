@@ -251,6 +251,24 @@ for (const [label, answers, want, commits] of [
   check(`a commit is asked for again ${label}`, want.test(r) && n === commits, { r, n });
 }
 {
+  // The link was good when the PUT began and is not when its answer is lost. The store has the bytes a little later.
+  let puts = 0, commits = 0;
+  handler = (_q, _b, res) => { puts++; res.socket?.destroy(); };
+  const notYet = { code: "failed-precondition", message: "put-commit: the upload has not arrived at the store; send it, then commit again" };
+  const ep = fakeEndpoint({ begin: () => ({ uploadId: "5".repeat(32), upload: { ...upload(), expiresAt: new Date(Date.now() - 1000).toISOString() } }), commit: () => { if (++commits < 3) throw notYet; return receipt; } });
+  const r = await err(putArtifact(ep, bytes, { name: "f", mediaType: "x/y" }));
+  check("an upload whose answer was lost after its link expired is not sent again, and is committed once the store has it", r === "ok" && puts === 1 && commits === 3, { r, puts, commits });
+}
+{
+  const size = 256 * 1024 * 1024 + 1;
+  const ep = fakeEndpoint({ head: { size }, chunk: () => { throw { code: "internal", message: "nothing may be read" }; } });
+  const whole = await err(fetchArtifact(ep, cdigest, "c"));
+  const short = await err(fetchArtifactTo(fakeEndpoint({ head: { size: content.length + 1 }, chunk: () => ({ data: content.toString("base64"), complete: true }) }), cdigest, "c", () => () => {}));
+  const noSize = await err(putArtifact(ep, { size: 1.5, read: async () => bytes }, { name: "f", mediaType: "x/y" }));
+  check("fetchArtifact refuses a file too large to hold before it reads any of it, a fetch that ends early is refused, and so is a source without a size in bytes",
+    /over the 268435456 bytes that it holds in memory; read the file with fetchArtifactTo/.test(whole) && ep.calls.length === 1 && /ended after 3000 of the 3001 bytes/.test(short) && /1\.5 is not a size/.test(noSize), { whole, short, noSize });
+}
+{
   // The second range breaks off once.
   let broke = false;
   handler = (req, b, res) => { if (!broke && String(req.headers.range).startsWith("bytes=1000-")) { broke = true; res.socket?.destroy(); return; } ranged()(req, b, res); };

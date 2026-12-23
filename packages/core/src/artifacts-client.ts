@@ -10,8 +10,9 @@
  *    (`ArtifactSource`), and are then read a piece at a time.
  *  - `fetchArtifact` reads chunks until the daemon says the artifact is complete, then verifies the
  *    digest of what arrived. Bytes that do not hash to the digest asked for are never returned.
- *  - `fetchArtifactTo` is the same for a file too large to hold: it hands on each piece as it arrives, and
- *    the digest is verified after the last one.
+ *    It holds the whole file, so it refuses one of more than 256 MiB before it reads any of it.
+ *  - `fetchArtifactTo` is the same for a file of any size: it hands on each piece as it arrives, and the
+ *    digest is verified after the last one.
  *  - `beginPut` and `commitPut` are the two ends of a put for a caller that hashed the bytes itself and
  *    sends them to the upload link `beginPut` returns, such as a browser. Neither hashes anything.
  *  - `shareArtifact` gives one file to one agent's lifecycle, under the `ref` a direct message carries. It asks
@@ -27,7 +28,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { piecesOf, readFrom, sourceOf, type ArtifactSource } from "./artifact-source.js";
 import {
-  ARTIFACT_CHUNK_MAX, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND,
+  ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND,
   ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND,
   type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkReply, type ArtifactsListInput, type ArtifactsListOutput,
   ARTIFACTS_SHARE_COMMAND, ARTIFACTS_UNSHARE_COMMAND,
@@ -99,8 +100,8 @@ export function fitPutChunk(frame: (raw: number) => number, budget: number, maxR
 /** Commit `bytes` to the artifact store. Returns the digest and size the daemon verified. The bytes are
  *  not yet visible to anyone: publish a reference with `multicastWithAck` and confirm it.
  *
- *  A source is read twice, once for its digest and once to send it. How large it may be is the store's to
- *  say, and `put-begin` refuses past it.
+ *  A source is read twice, once for its digest and once to send it, and again if it has to be sent again. How
+ *  large it may be is the store's to say, and `put-begin` refuses past it.
  *
  *  Each `put-chunk` is sized INSIDE its own attempt (E21): the call layer hands {@link fitPutChunk} the
  *  frame that attempt would send (its route, bind, caller, nonce and deadline) and the connection's
@@ -176,32 +177,41 @@ async function commitDirect(ep: ArtifactsCaller, uploadId: string, size: number)
   }
 }
 
+/** How long an upload whose answer was lost, and that cannot be sent again, is still waited for. */
+const ARRIVAL_WAIT_MS = 30_000;
+
 /** The direct put: the bytes go to the store, and the commit decides what landed. */
 async function putDirect(ep: ArtifactsCaller, uploadId: string, upload: ArtifactsLink, source: ArtifactSource): Promise<ArtifactsPutCommitOutput> {
-  const first = await putToLink(upload, source);
-  const commit = () => commitDirect(ep, uploadId, source.size);
-  const notArrived = (e: unknown) => e instanceof EpEnvelopeError && /has not arrived at the store/.test(e.message);
-  try {
-    return await commit();
-  } catch (e) {
-    if (!notArrived(e)) throw e;
-    // A definite refusal means nothing landed: say so, never "not arrived".
-    if (first.kind === "refused") throw new EpEnvelopeError("failed-precondition", `putArtifact: the store refused the upload (HTTP ${first.status})`);
-    // A lost or failed send: once more while the link is still good, then commit again.
-    if (Date.parse(upload.expiresAt) <= Date.now()) throw e;
-    const again = await putToLink(upload, source);
-    try { return await commit(); }
-    catch (e2) {
-      if (notArrived(e2) && again.kind === "refused") throw new EpEnvelopeError("failed-precondition", `putArtifact: the store refused the upload (HTTP ${again.status})`);
-      throw e2;
+  let sent = await putToLink(upload, source);
+  let sentAgain = false, until: number | undefined;
+  for (;;) {
+    try { return await commitDirect(ep, uploadId, source.size); }
+    catch (e) {
+      if (!(e instanceof EpEnvelopeError && /has not arrived at the store/.test(e.message))) throw e;
+      // The store answered this PUT with a definite refusal, so nothing is coming.
+      if (sent.kind === "refused") throw new EpEnvelopeError("failed-precondition", `putArtifact: the store refused the upload (HTTP ${sent.status})`);
+      // A lost or failed send: once more while the link is still good. After that, what was sent may still land.
+      if (!sentAgain && Date.parse(upload.expiresAt) > Date.now()) {
+        sentAgain = true;
+        sent = await putToLink(upload, source);
+        continue;
+      }
+      until ??= Date.now() + ARRIVAL_WAIT_MS;
+      if (Date.now() >= until) throw e;
     }
+    await delay(2000);
   }
 }
 
-/** The bytes of `digest`, verified against the digest: as attached in a channel, or as shared under a ref. */
+/** The bytes of `digest`, verified against the digest: as attached in a channel, or as shared under a ref. A file
+ *  of more than {@link ARTIFACT_MAX_BYTES} is refused, since it is held in memory: read it with
+ *  {@link fetchArtifactTo}. */
 export async function fetchArtifact(ep: ArtifactsCaller, digest: string, from: string | { ref: string }, opts: ArtifactsCallOptions = {}): Promise<{ name: string; mediaType: string; bytes: Uint8Array }> {
   const parts: Uint8Array[] = [];
-  const { name, mediaType } = await fetchArtifactTo(ep, digest, from, () => (piece) => { parts.push(piece); }, opts);
+  const { name, mediaType } = await fetchArtifactTo(ep, digest, from, ({ size }) => {
+    if (size > ARTIFACT_MAX_BYTES) throw new EpEnvelopeError("resource-exhausted", `fetchArtifact: ${size} bytes is over the ${ARTIFACT_MAX_BYTES} bytes that it holds in memory; read the file with fetchArtifactTo`);
+    return (piece) => { parts.push(piece); };
+  }, opts);
   return { name, mediaType, bytes: new Uint8Array(Buffer.concat(parts)) };
 }
 
@@ -242,6 +252,8 @@ export async function fetchArtifactTo(ep: ArtifactsCaller, digest: string, from:
     await take(piece);
     if (complete) break;
   }
+  signal?.throwIfAborted();
+  if (offset !== head.size) throw new EpEnvelopeError("internal", `fetch ended after ${offset} of the ${head.size} bytes it announced`);
   const got = `sha256:${hash.digest("hex")}`;
   if (got !== digest) throw new EpEnvelopeError("internal", `the fetched bytes hash to ${got}, not ${digest}; they were discarded`);
   return head;
