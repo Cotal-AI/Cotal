@@ -369,23 +369,22 @@ package_key_check() {
   printf '%s\n' 'PASS: the package key is exactly one public key holding the signing subkey'
 }
 
-# The key a person makes once for the real repository (create-linux-repository-key.sh), made here with a throwaway passphrase.
-# The script checks its own files with the release's checks. This holds the rest: what it prints and leaves behind, what it
-# refuses, that the encrypted backup opens only with the passphrase, and that the repository builder signs with the subkey
-# in a way this system's package manager accepts.
+# The key a person makes for the real repository (create-linux-repository-key.sh), made here with a throwaway passphrase. The
+# script checks its own files with the release's checks. This holds the rest: what it prints and leaves behind, what it refuses,
+# that the encrypted backup opens only with the passphrase, and that this system's package manager accepts what the subkey signs.
 created_key_check() {
   local script=${builder%/*}/create-linux-repository-key.sh out=$root/created log=$root/created.log home=$root/created-home
-  local passphrase='only for this disposable check' before sums sub primary answer package arch dists
+  local passphrase='  only for  this disposable check  ' before sums sub primary answer line
   no() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
   left() { find /dev/shm "${TMPDIR:-/tmp}" -mindepth 1 -maxdepth 1 | sort; }
-  create() { printf '%s\n' "$1" | bash "$script" "$2"; }
+  create() { printf '%s\n' "$1" | bash "$script" "${@:2}"; }
+  private_files() { [[ $(cd "$1" && stat -c '%a %n' . *) == $'700 .\n600 primary-backup.asc\n600 public-key.asc\n600 signing-subkey.asc' ]]; }
 
   before=$(left)
   create "$passphrase" "$out" > "$log" 2>&1 || { cat "$log" >&2; no 'the key was not made'; }
   [[ $(left) == "$before" ]] || no 'making the key left a temporary folder behind'
-  [[ $(cd "$out" && stat -c '%a %n' . *) == $'700 .\n600 primary-backup.asc\n600 public-key.asc\n600 signing-subkey.asc' ]] \
-    || no 'the folder does not hold exactly the three private files'
-  if grep -Fq "$passphrase" "$log" || grep -q 'PRIVATE KEY' "$log"; then no 'the script printed a secret'; fi
+  private_files "$out" || no 'the folder does not hold exactly the three private files'
+  if grep -Fq "${passphrase// /}" <<< "$(tr -d ' ' < "$log")" || grep -q 'PRIVATE KEY' "$log"; then no 'the script printed a secret'; fi
   sub=$(awk '/^Signing fingerprint: / { print $3 }' "$log")
   primary=$(gpg --batch --with-colons --show-keys "$out/public-key.asc" | awk -F: '$1 == "fpr" && !seen++ { print $10 }')
   [[ $sub =~ ^[0-9A-F]{40}$ && $primary =~ ^[0-9A-F]{40}$ && $sub != "$primary" ]] || no 'the printed fingerprint does not name a subkey'
@@ -393,40 +392,91 @@ created_key_check() {
   printf '%s\n' 'PASS: the repository key is three private files, no secret is printed and nothing is left behind'
 
   sums=$(cd "$out" && sha256sum *)
+  # Each line: the passphrase, then a part of the reason the script gives.
+  while IFS='|' read -r line answer; do
+    if create "$line" "$root/refused" > "$root/refused.log" 2>&1; then no "a passphrase was accepted that should give: $answer"; fi
+    grep -Fq "$answer" "$root/refused.log" || no "a refused passphrase does not give: $answer"
+    [[ ! -e $root/refused ]] || no 'a refused passphrase left a folder'
+  done <<< $'fifteen letters|at least 16 characters\n|at least 16 characters\nééééééééé|Use only unaccented letters\nlong enough but naïve|Use only unaccented letters\nlong enough with a\ttab|Use only unaccented letters'
   if create "$passphrase" "$out" > "$root/again.log" 2>&1; then no 'a second run replaced an existing key'; fi
   grep -Fq 'already exists. Nothing was made.' "$root/again.log" || no 'the refused second run gives another reason'
   [[ $(cd "$out" && sha256sum *) == "$sums" ]] || no 'the refused second run changed the key'
-  if create 'too short' "$root/short" > "$root/short.log" 2>&1; then no 'a short passphrase was accepted'; fi
-  grep -Fq 'at least 16 characters' "$root/short.log" || no 'the refused passphrase gives another reason'
-  [[ ! -e $root/short ]] || no 'the refused passphrase left a folder'
-  printf '%s\n' 'PASS: an existing folder and a short passphrase are refused, and the existing key is unchanged'
+  printf '%s\n' 'PASS: an existing folder and a short, accented or tabbed passphrase are refused, and the existing key is unchanged'
 
-  mkdir -m 700 "$home" "$home/open" "$home/wrong" "$home/release" "$home/reader"
-  open_backup() { gpg --homedir "$home/$1" --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt "$out/primary-backup.asc" 3< <(printf '%s\n' "$2"); }
-  if open_backup wrong 'not the passphrase of this key' > "$root/wrong-backup" 2> /dev/null; then no 'the backup opens with another passphrase'; fi
-  [[ ! -s $root/wrong-backup ]] || no 'the backup gave text to another passphrase'
-  open_backup open "$passphrase" 2> /dev/null | gpg --homedir "$home/open" --batch --import
+  mkdir -m 700 "$home" "$home/open" "$home/wrong"
+  open_backup() { gpg --homedir "$home/$1" --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt "$2" 3< <(printf '%s\n' "$3") < /dev/null; }
+  # Another passphrase, and this one without its outer spaces or its double space: the spaces typed are part of it.
+  while IFS= read -r line; do
+    if open_backup wrong "$out/primary-backup.asc" "$line" > "$root/wrong-backup" 2> /dev/null; then no 'the backup opens with another passphrase'; fi
+    [[ ! -s $root/wrong-backup ]] || no 'the backup gave text to another passphrase'
+  done <<< $'not the passphrase of this key\nonly for  this disposable check\n  only for this disposable check  '
+  open_backup open "$out/primary-backup.asc" "$passphrase" 2> /dev/null | gpg --homedir "$home/open" --batch --import
   answer=$(gpg --homedir "$home/open" --batch --with-colons --list-secret-keys | awk -F: '$1 == "sec" { stub = $15; next } $1 == "fpr" && !seen++ { print $10, stub }')
   [[ $answer == "$primary "* && $answer != *'#' ]] || no 'the backup does not hold the primary secret key'
-  printf '%s\n' 'PASS: the backup opens only with the passphrase and holds the primary key'
+  printf '%s\n' 'PASS: the backup opens only with the exact passphrase and holds the primary key'
 
-  GNUPGHOME=$home/release bash "${builder%/*}/check-linux-signing-subkey.sh" "$out/public-key.asc" "$sub" < "$out/signing-subkey.asc"
-  gpg --homedir "$home/reader" --batch --import "$out/public-key.asc"
-  if [[ $kind == apt ]]; then
-    package=$root/cotal-new.deb dists=$root/created-repo/apt/dists/stable
-    GNUPGHOME=$home/release COTAL_LINUX_REPO_SIGNING_FINGERPRINT=$sub bash "$builder" "$root/created-repo" "$package"
-    gpg --homedir "$home/reader" --batch --verify "$dists/InRelease"
-    gpg --homedir "$home/reader" --batch --verify "$dists/Release.gpg" "$dists/Release"
-  else
-    arch=$(rpm --eval '%{_arch}')
-    package=$root/rpmbuild/RPMS/$arch/cotal-1.0.1-1.$arch.rpm dists=$root/created-repo/rpm/$arch/repodata
-    GNUPGHOME=$home/release COTAL_LINUX_REPO_SIGNING_FINGERPRINT=$sub bash "$builder" "$root/created-repo" "$package"
-    mkdir "$root/created-rpmdb"
-    rpmkeys --dbpath "$root/created-rpmdb" --import "$out/public-key.asc"
-    rpmkeys --dbpath "$root/created-rpmdb" --define '_pkgverify_level signature' --checksig "$root/created-repo/rpm/$arch/${package##*/}"
-    gpg --homedir "$home/reader" --batch --verify "$dists/repomd.xml.asc" "$dists/repomd.xml"
-  fi
+  if [[ $kind == apt ]]; then typed_passphrase_check; fi
+  signed_repository "$home/first" "$out/public-key.asc" "$sub" "$out/signing-subkey.asc" "$root/first-repo"
+  accepts "$root/first-repo" "$out/public-key.asc" || no 'the made public key does not verify a repository signed with the made subkey'
   printf 'PASS: a repository signed with the made subkey verifies with the made public key (%s)\n' "$kind"
+  changed_key_check
+}
+
+# On a terminal the passphrase is typed twice and not shown. script(1) gives the key script a terminal here.
+typed_passphrase_check() {
+  typed() { printf '%s\n%s\n' "$1" "$2" | script -qec "bash $script $3" /dev/null > "$3.log" 2>&1; }
+  if typed "$passphrase" "$passphrase " "$root/typed-differently"; then no 'two different passphrases were accepted'; fi
+  grep -Fq 'The two passphrases differ. Nothing was made.' "$root/typed-differently.log" || no 'two different passphrases give another reason'
+  [[ ! -e $root/typed-differently ]] || no 'two different passphrases left a folder'
+  typed "$passphrase" "$passphrase" "$root/typed" || no 'a passphrase typed twice was refused'
+  open_backup open "$root/typed/primary-backup.asc" "$passphrase" > /dev/null 2>&1 || no 'the backup does not open with the passphrase as typed'
+  printf '%s\n' 'PASS: on a terminal the passphrase is typed twice, a difference is refused, and its spaces are kept'
+}
+
+# signed_repository <home> <public key> <subkey fingerprint> <subkey file> <output>: what a release does with these files.
+signed_repository() {
+  local package=$root/cotal-new.deb
+  if [[ $kind == rpm ]]; then package=$(printf '%s\n' "$root"/rpmbuild/RPMS/*/cotal-1.0.1-1.*.rpm); fi
+  mkdir -m 700 "$1"
+  GNUPGHOME=$1 bash "${builder%/*}/check-linux-signing-subkey.sh" "$2" "$3" < "$4"
+  bash "${builder%/*}/check-linux-package-key.sh" "$2" "$3"
+  GNUPGHOME=$1 COTAL_LINUX_REPO_SIGNING_FINGERPRINT=$3 bash "$builder" "$5" "$package"
+}
+
+# accepts <repository> <public key>...: does a computer that got these public keys, in this order, accept the repository?
+accepts() {
+  local repository=$1 reader; shift
+  reader=$(mktemp -d -p "$root"); chmod 700 "$reader"; mkdir "$reader/rpmdb"
+  gpg --homedir "$reader" --batch --quiet --import "$@"
+  if [[ $kind == apt ]]; then
+    gpg --homedir "$reader" --batch --verify "$repository/apt/dists/stable/InRelease" \
+      && gpg --homedir "$reader" --batch --verify "$repository/apt/dists/stable/Release.gpg" "$repository/apt/dists/stable/Release"
+  else
+    local key
+    for key in "$@"; do rpmkeys --dbpath "$reader/rpmdb" --import "$key"; done
+    rpmkeys --dbpath "$reader/rpmdb" --define '_pkgverify_level signature' --checksig "$repository"/rpm/*/cotal-1.0.1-1.*.rpm \
+      && gpg --homedir "$reader" --batch --verify "$repository"/rpm/*/repodata/repomd.xml.asc "$repository"/rpm/*/repodata/repomd.xml
+  fi
+}
+
+# Changing the signing subkey, as desktop/README.md describes it. The new public key goes out in a release the old subkey signs.
+# A computer that installed that release accepts the new subkey after it, and one that skipped it does not.
+changed_key_check() {
+  local next=$root/changed second
+  if create 'not the passphrase of this key' "$next" "$out/primary-backup.asc" > "$root/changed.log" 2>&1; then no 'a new subkey was made without the backup passphrase'; fi
+  grep -Fq 'The passphrase does not open that backup. Nothing was made.' "$root/changed.log" || no 'the refused backup gives another reason'
+  create "$passphrase" "$next" "$out/primary-backup.asc" > "$root/changed.log" 2>&1 || { cat "$root/changed.log" >&2; no 'the new subkey was not made'; }
+  private_files "$next" || no 'the changed key is not exactly three private files'
+  second=$(awk '/^Signing fingerprint: / { print $3 }' "$root/changed.log")
+  [[ $second =~ ^[0-9A-F]{40}$ && $second != "$sub" ]] || no 'the changed key names no new subkey'
+  [[ $(gpg --batch --with-colons --show-keys "$next/public-key.asc" | awk -F: '$1 == "fpr" { print $10 }') == "$primary"$'\n'"$sub"$'\n'"$second" ]] \
+    || no 'the changed public key does not hold the same primary, the old subkey and the new one'
+  signed_repository "$home/carry" "$next/public-key.asc" "$sub" "$out/signing-subkey.asc" "$root/carry-repo"
+  signed_repository "$home/second" "$next/public-key.asc" "$second" "$next/signing-subkey.asc" "$root/second-repo"
+  accepts "$root/carry-repo" "$out/public-key.asc" || no 'an installed computer refuses the release that carries the changed public key'
+  accepts "$root/second-repo" "$out/public-key.asc" "$next/public-key.asc" || no 'a computer that got the changed public key refuses the new subkey'
+  if accepts "$root/second-repo" "$out/public-key.asc"; then no 'control: a computer with only the old public key accepts the new subkey'; fi
+  printf 'PASS: a changed key reaches computers through a release the old subkey signs, and only those computers follow (%s)\n' "$kind"
 }
 
 case $kind in apt) apt_check ;; rpm) rpm_check ;; *) exit 2 ;; esac
