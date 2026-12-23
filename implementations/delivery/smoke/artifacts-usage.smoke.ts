@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, artifactPossessBucket, composeSpaceAuth,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, artifactPossessBucket, artifactsClusterArtifacts, composeSpaceAuth,
   confirmAttach, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, fetchArtifact, idFromCreds, isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid,
   mintMembershipObserverCreds, newIdentity, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig, setupSpaceStreams, type SecretStore,
 } from "@cotal-ai/core";
@@ -33,11 +33,12 @@ import { referenceServer, stopReferenceServers } from "@cotal-ai/reference-direc
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { IndexRows } from "../src/artifact-index-rows.js";
 import { StorageAdmission } from "../src/artifact-usage.js";
+import { DaemonEndpointBinder } from "../src/endpoint-bind.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 17;
+const EXPECTED_CELLS = 18;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -229,6 +230,14 @@ try {
     check("a check that gets no answer refuses its upload in bounded time and lets the next one run; a scan that fails is refused without its words, which go to the log",
       /^unavailable not-executed put-begin: .*not be checked in time/.test(got[0]!) && got[1] === "unavailable not-executed put-begin: what this space stores cannot be read; nothing was staged, retry"
         && lines.length === 1 && /3 of 9 rows/.test(lines[0]!) && await one() === "ok", { got, lines });
+  }
+
+  {
+    // The lease was lost and is held again, and no credential has been adopted since: a set is still installed.
+    const binder = new DaemonEndpointBinder({ space, servers, tls: false, log: () => {},
+      endpoint: { endpoint: ARTIFACTS_ENDPOINT, cluster: artifactsClusterArtifacts(), defs: () => [], usage: async (serves) => ({ serves }) } });
+    binder.leaseRegained();
+    check("a daemon whose endpoint is not bound asks for the usage as one that does not serve", (await binder.indexRead("usage") as { serves: boolean }).serves === false);
   }
 
   // ---- a limit for the space ----
