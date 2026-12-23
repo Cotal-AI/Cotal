@@ -35,6 +35,7 @@ import {
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { AgentConfig } from "./config.js";
 import { CONNECTOR_VERSION } from "./version.generated.js";
+import { staticSelfManagerInstance } from "./static-manager-route.js";
 
 type ManagerConfig = Pick<AgentConfig, "space" | "servers" | "tls" | "lifecycleUid" | "userAuth" | "managerInstanceId">;
 type UserAuth = NonNullable<AgentConfig["userAuth"]>;
@@ -239,8 +240,9 @@ export class AgentManagerCalls {
         });
       } else {
         const selfLifecycle = opts.target?.mode === "self" && isBaselineSelfLifecycleCommand(command);
-        const pinnedInstanceId = this.config.creds && this.config.staticManagerInstancePinned === true && selfLifecycle
-          ? this.config.managerInstanceId : undefined;
+        const pinnedInstanceId = selfLifecycle
+          ? staticSelfManagerInstance(this.config, BASELINE_LIFECYCLE_ENDPOINT, command, opts.target, opts.instanceId)
+          : undefined;
         // The six self lifecycle commands of a newly issued managed static seat have only this
         // instance route. Old class-only credentials omit the pin and keep their current route.
         // Other launch-local class calls retain their attributed bind fence.

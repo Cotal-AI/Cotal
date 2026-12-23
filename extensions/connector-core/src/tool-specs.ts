@@ -425,7 +425,7 @@ const ENDPOINT_TOOL_SPECS: CotalToolSpecDecl[] = [
     async run(agent, config, { endpoint, instance, refresh }: { endpoint: string; instance?: string; refresh?: boolean }) {
       try {
         const staticManager = endpoint === "manager" && config.staticManagerInstancePinned === true;
-        const instanceId = staticManager ? config.managerInstanceId : instance ?? (endpoint === "manager" && !isAuthed(config) ? config.managerInstanceId : undefined);
+        const instanceId = instance ?? (staticManager || endpoint === "manager" && !isAuthed(config) ? config.managerInstanceId : undefined);
         const svc = await logicPortOf(agent).call.describeService(endpoint, { refresh, ...(instanceId !== undefined ? { instanceId } : {}) });
         const commands = [...svc.commands.values()]
           .sort((a, b) => a.command.localeCompare(b.command))
@@ -461,7 +461,7 @@ const ENDPOINT_TOOL_SPECS: CotalToolSpecDecl[] = [
     async run(agent, config, { endpoint, instance, command, args, self, timeoutMs }: { endpoint: string; instance?: string; command: string; args?: Record<string, unknown>; self?: boolean; timeoutMs?: number }) {
       try {
         const staticSelf = endpoint === "manager" && self && isBaselineSelfLifecycleCommand(command) && config.staticManagerInstancePinned === true;
-        const instanceId = staticSelf ? config.managerInstanceId : instance ?? (endpoint === "manager" && self && !isAuthed(config) ? config.managerInstanceId : undefined);
+        const instanceId = instance ?? (staticSelf || endpoint === "manager" && self && !isAuthed(config) ? config.managerInstanceId : undefined);
         const r = await agent.invokeEndpoint(endpoint, command, args, { deadlineMs: timeoutMs ?? 30_000, ...(self ? { target: { mode: "self" as const } } : {}), ...(instanceId !== undefined ? { instanceId } : {}) });
         if (r.reply.ok !== true) {
           const e = r.reply.error;

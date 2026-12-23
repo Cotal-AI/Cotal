@@ -38,6 +38,7 @@ import { eventPlaneArmed, isAuthed, type AgentConfig } from "./config.js";
 import { checkEventStartup, EventStateConflictError } from "./event-startup.js";
 import { claimOnceHandoff } from "./once.js";
 import { AgentManagerCalls, invokeUserManager } from "./manager-call.js";
+import { staticSelfManagerInstance } from "./static-manager-route.js";
 import { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";
 import { AutoNaming } from "./agent-naming.js";
 import { takeFirstCommand } from "./first-command.js";
@@ -1154,7 +1155,7 @@ export class MeshAgent extends EventEmitter {
     const staticSelfLifecycle = this.config.creds !== undefined && this.config.staticManagerInstancePinned === true && this.config.managerInstanceId !== undefined &&
       endpoint === BASELINE_LIFECYCLE_ENDPOINT && opts.target?.mode === "self" && isBaselineSelfLifecycleCommand(command);
     if (staticSelfLifecycle) {
-      ownerInstance = this.config.managerInstanceId;
+      ownerInstance = staticSelfManagerInstance(this.config, endpoint, command, opts.target, opts.instanceId);
       opts = { ...opts, instanceId: ownerInstance };
     }
     const seatRead = endpoint === BASELINE_LIFECYCLE_ENDPOINT &&

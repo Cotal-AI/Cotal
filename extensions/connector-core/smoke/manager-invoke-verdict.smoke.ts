@@ -202,12 +202,18 @@ check("an existing explicit open persona selector stays explicit", selfCalls.at(
 {
   const config = { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" };
   const agent = selfAgent(config) as unknown as {
-    managerCalls: { managerInvoke(command: string, args: Record<string, unknown> | undefined, opts: { target: { mode: "self" } }): Promise<unknown> };
+    managerCalls: { managerInvoke(command: string, args: Record<string, unknown> | undefined, opts: { target: { mode: "self" }; instanceId?: string }): Promise<{ ok: boolean; error?: string }> };
   };
   for (const command of ["stop", "turn-participate", "turn-pending", "turn-yield", "turn-unconfirmed", "run-answer"]) {
     await agent.managerCalls.managerInvoke(command, undefined, { target: { mode: "self" } });
     check(`managerInvoke pins static self ${command} to the launching manager`, selfCalls.at(-1)?.opts.instanceId === instanceId);
   }
+  await agent.managerCalls.managerInvoke("turn-pending", undefined, { target: { mode: "self" }, instanceId });
+  check("managerInvoke accepts the matching launcher instance", selfCalls.at(-1)?.opts.instanceId === instanceId);
+  const beforeMismatch = selfCalls.length;
+  const mismatch = await agent.managerCalls.managerInvoke("turn-pending", undefined, { target: { mode: "self" }, instanceId: "b".repeat(26) });
+  check("managerInvoke refuses a conflicting explicit instance before dispatch",
+    !mismatch.ok && mismatch.error?.includes("conflicts with this static seat's launching Manager") === true && selfCalls.length === beforeMismatch, mismatch);
   await (agent as unknown as MeshAgent).run("answer", { runId: "run-1", stepKey: "/ask#0", value: "yes" });
   check("the run-answer convenience path pins the launching manager", selfCalls.at(-1)?.command === "run-answer" && selfCalls.at(-1)?.opts.instanceId === instanceId);
 }
@@ -251,9 +257,14 @@ for (const [label, config, expected] of [
   check(`${label} an explicit instance pins a third-party describe`, calls.at(-1)?.endpoint === "com.example.orders" && calls.at(-1)?.opts.instanceId === pin);
   await tools.find(t => t.name === "cotal_invoke")!.run(agent, config, { endpoint: "com.example.orders", command: "list", instance: pin });
   check(`${label} an explicit instance pins a third-party invoke`, calls.at(-1)?.opts.instanceId === pin);
-  await tools.find(t => t.name === "cotal_invoke")!.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: pin });
-  const expectedSelfPin = "staticManagerInstancePinned" in config && config.staticManagerInstancePinned === true ? instanceId : pin;
-  check(`${label} an explicit self instance follows its credential routing`, calls.at(-1)?.opts.instanceId === expectedSelfPin && calls.at(-1)?.opts.target?.mode === "self");
+  const callsBeforeSelfPin = calls.length;
+  const selfPin = await tools.find(t => t.name === "cotal_invoke")!.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: pin });
+  if ("staticManagerInstancePinned" in config && config.staticManagerInstancePinned === true) {
+    check(`${label} a conflicting explicit self instance is refused before dispatch`,
+      selfPin.isError && selfPin.text.includes("conflicts with this static seat's launching Manager") && calls.length === callsBeforeSelfPin, selfPin);
+  } else {
+    check(`${label} an explicit self instance follows its credential routing`, calls.at(-1)?.opts.instanceId === pin && calls.at(-1)?.opts.target?.mode === "self");
+  }
 }
 {
   const calls: Array<{ command: string; opts: { instanceId?: string; target?: { mode: string } } }> = [];
@@ -273,8 +284,13 @@ for (const [label, config, expected] of [
   (agent as unknown as { _connected: boolean })._connected = true;
   const tool = cotalToolSpecs(config).find(t => t.name === "cotal_invoke")!;
   const describe = cotalToolSpecs(config).find(t => t.name === "cotal_describe")!;
-  await describe.run(agent, config, { endpoint: "manager", instance: "p".repeat(26), refresh: true });
-  check("cotal_describe cannot redirect a static seat away from its credential's launcher pin", calls.at(-1)?.opts.instanceId === instanceId);
+  const explicitInstance = "p".repeat(26);
+  await describe.run(agent, config, { endpoint: "manager", refresh: true });
+  check("cotal_describe without an instance uses the credential's launcher", calls.at(-1)?.opts.instanceId === instanceId);
+  await describe.run(agent, config, { endpoint: "manager", instance: instanceId, refresh: true });
+  check("cotal_describe accepts the matching launcher instance", calls.at(-1)?.opts.instanceId === instanceId);
+  await describe.run(agent, config, { endpoint: "manager", instance: explicitInstance, refresh: true });
+  check("cotal_describe keeps a conflicting explicit instance on its own route", calls.at(-1)?.opts.instanceId === explicitInstance);
   for (const command of ["stop", "turn-participate", "turn-pending", "turn-yield", "turn-unconfirmed", "run-answer"]) {
     await tool.run(agent, config, { endpoint: "manager", command, self: true });
     check(`cotal_invoke pins static self ${command} to the launching manager`,
@@ -282,9 +298,12 @@ for (const [label, config, expected] of [
   }
   await tool.run(agent, config, { endpoint: "manager", command: "status" });
   check("cotal_invoke leaves unrelated static manager commands on their existing route", calls.at(-1)?.opts.instanceId === undefined);
-  const explicitInstance = "p".repeat(26);
-  await tool.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: explicitInstance });
-  check("cotal_invoke cannot redirect a static self command away from its credential's launcher pin", calls.at(-1)?.opts.instanceId === instanceId);
+  await tool.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: instanceId });
+  check("cotal_invoke accepts the matching launcher instance", calls.at(-1)?.command === "turn-pending" && calls.at(-1)?.opts.instanceId === instanceId);
+  const beforeMismatch = calls.length;
+  const mismatch = await tool.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: explicitInstance });
+  check("cotal_invoke refuses a conflicting explicit instance before dispatch",
+    mismatch.isError && mismatch.text.includes("conflicts with this static seat's launching Manager") && calls.length === beforeMismatch, mismatch);
 }
 {
   const config = { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" };
@@ -537,7 +556,7 @@ for (const [label, config, expected] of [
   );
 }
 
-const EXPECTED_CELLS = 124;
+const EXPECTED_CELLS = 129;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"} — ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
