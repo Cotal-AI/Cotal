@@ -1,5 +1,16 @@
 # @cotal-ai/manager
 
+## 0.224.6
+
+### Patch Changes
+
+- 3e2e6bb: A space stays connected more reliably over a slow network. Renewing its credentials now has 30 seconds instead of 10.
+- ee56490: A space connects sooner over a poor network. When the connection a start uses goes silent or becomes very slow, the start now moves to a new one instead of waiting on the old one.
+- Updated dependencies [6d074e1]
+  - @cotal-ai/core@0.224.6
+  - @cotal-ai/workspace@0.224.6
+  - @cotal-ai/seat@0.224.6
+
 ## 0.224.5
 
 ### Patch Changes
