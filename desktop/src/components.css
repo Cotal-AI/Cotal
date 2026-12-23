@@ -126,7 +126,7 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .settings-row > div, .settings-row > p { min-width: 0; }
 .settings-row p, .preferences p { margin: 0; overflow-wrap: anywhere; }
 .settings-row > button { flex-shrink: 0; max-width: 44%; }
-#settings-download-copy:not([data-reason]), #settings-message:empty, #account-confirm-spaces:empty, #account-outcome:empty { display: none; }
+#settings-download-copy:not([data-reason]), #settings-message:empty, #account-confirm-copy:empty, #account-confirm-spaces:empty, #account-outcome:empty { display: none; }
 #settings-download-copy[data-reason] { flex: 1; color: var(--dim); font-size: 12px; }
 #settings-message { margin-top: 8px; }
 .account-actions { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -196,7 +196,7 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .app-facts dt { font-weight: 600; }
 .app-facts dd { margin: 0; color: var(--dim); text-align: right; overflow-wrap: anywhere; }
 .app-detail-note { margin: 0 0 12px; color: var(--dim); font-size: 12px; }
-.app-detail .app-action { margin-top: 12px; }
+.app-detail .app-action { margin: 12px 0; }
 .app-logo { display: grid; place-items: center; flex: none; overflow: hidden; background: var(--card); border: 1px solid var(--rule); font-weight: 700; }
 .app-logo-row { width: 32px; height: 32px; border-radius: 8px; }
 .app-logo-tile { width: 26px; height: 26px; border-radius: 6px; font-size: 12px; }
@@ -251,8 +251,8 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
   animation: spin 1s linear infinite;
 }
 /* A row's last action keeps its idle box while busy: every row shares its column, so a wider button reflows them all. */
-.space-actions > button:last-child[data-progress-control] { position: relative; }
-.space-actions > button:last-child[data-progress-control]::after { position: absolute; margin: 0; inset-inline-end: -7px; box-sizing: border-box; }
+.space-actions > button:last-child[data-progress-control] { position: relative; padding-inline: 3px 17px; }
+.space-actions > button:last-child[data-progress-control]::after { position: absolute; margin: 0; inset-inline-end: 2px; box-sizing: border-box; }
 .switch:has(input[data-progress-control]) > span::before {
   border: 2px solid currentColor;
   border-inline-end-color: transparent;

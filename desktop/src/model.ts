@@ -2,7 +2,16 @@ import { SPACE_ACCESS_UNCONFIRMED, WITHDRAWAL_NEEDED } from "../../bin/daemon/ac
 import { CONNECTION_COPY, ROW_COPY, ROW_STATE, SILENCE_FIX, SURFACE_COPY, spacesNeedYouTitle, surfaceOf, type SurfaceCause } from "./surface-copy.js";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; fixPermissions?: boolean; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; handover?: { target: string; until: number } };
+type LogoutMode = "ordinary" | "local" | "local-only";
+export type LogoutAccount = { kind: "signed-in"; owner: string } | { kind: "absent" };
+export type LogoutFile = "account-spaces" | "meshes" | "daemon" | "session";
+export type ReviewedLogout = {
+  idp: string; mode: LogoutMode; account: LogoutAccount;
+  spaces: { space: string; agents: string[] | null }[];
+};
+export type AccessTarget = { path: string; kind: "file" | "folder"; from: string; to: string };
+export type ReviewedDisconnect = { agents: readonly string[] | null };
+export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; reviewed?: ReviewedLogout | ReviewedDisconnect; targets?: readonly AccessTarget[]; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; handover?: { target: string; until: number } };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
 /** One sentence family for a Mac copy that runs from a temporary place: setup's refusal and the update
  *  path both name the same place and the same fix, the one Move to Applications command. */
@@ -11,10 +20,10 @@ export function isCotalCloudIdp(provider: string | undefined): boolean {
   return provider === COTAL_CLOUD_IDP || provider === "https://cloud.cotal.ai/api/auth";
 }
 export interface SetupProgress { step: "install" | "sign-in" | "discover" | "manager" | "applications" | "register" | "connect"; outcome: string; detail: string; applications?: readonly string[] }
-export interface Frame { v: 1; event: "result" | "login-prompt" | "setup-progress" | "repair-progress" | "logout-cleanup" | "status"; watchMode?: string; progress?: SetupProgress; line?: string; ok?: boolean; result?: Record<string, unknown>; prompt?: Record<string, unknown>; error?: { code: string; message?: string; remedy?: string; changed?: readonly { kind: string; idp: string; cleared?: boolean; revoked?: boolean }[]; agents?: readonly { space: string; name: string; application: string }[]; native?: { code: string; detail?: Record<string, unknown> }; detail?: Record<string, unknown> }; code?: string; message?: string }
+export interface Frame { v: 1; event: "result" | "login-prompt" | "setup-progress" | "repair-progress" | "logout-cleanup" | "status"; watchMode?: string; progress?: SetupProgress; line?: string; ok?: boolean; result?: Record<string, unknown>; prompt?: Record<string, unknown>; error?: { code: string; message?: string; remedy?: string; changed?: readonly { kind: string; idp: string; cleared?: boolean; revoked?: boolean }[]; agents?: readonly { space: string; name: string; application: string }[]; native?: { code: string; detail?: Record<string, unknown> }; detail?: Record<string, unknown>; review?: unknown; repair?: unknown }; code?: string; message?: string }
 
 export class DaemonRefusal extends Error {
-  constructor(readonly code: string, message: string, readonly native?: string, readonly remedy?: string, readonly detail?: Record<string, unknown>, readonly result?: Record<string, unknown>, readonly agents?: readonly { space: string; name: string; application: string }[], readonly changed?: NonNullable<Frame["error"]>["changed"]) { super(message); }
+  constructor(readonly code: string, message: string, readonly native?: string, readonly remedy?: string, readonly detail?: Record<string, unknown>, readonly result?: Record<string, unknown>, readonly agents?: readonly { space: string; name: string; application: string }[], readonly changed?: NonNullable<Frame["error"]>["changed"], readonly review?: unknown, readonly repair?: unknown) { super(message); }
 }
 
 export function reportReadFailure<T>(error: unknown, report: (error: unknown) => T): T | undefined {
@@ -94,6 +103,11 @@ export function approvalFailure(code: string): SpaceRowRefusal {
 export function closedApproval(row: ComputerSpace): boolean {
   return row.lastRefusal === "proposal-expired" || row.lastRefusal === "proposal-refused";
 }
+/** A closed approval needs the person. The approval is optional, so beside a working agent host the row says the space is connected. */
+export function closedApprovalView(row: ComputerSpace, ready: boolean, fix: SpaceRowRefusal): { word: SurfaceWord; text: string; fix: SpaceRowRefusal } {
+  const works = ready && row.observed === "connected" && fix.action === "ask-again";
+  return { word: "Needs you", text: works ? `Connected. ${fix.text}` : fix.text, fix };
+}
 export function spaceConnectionRefused(row: ComputerSpace | undefined): boolean {
   return Boolean(row?.lastRefusal) && row !== undefined && !(row.observed === "connected" && closedApproval(row));
 }
@@ -152,6 +166,7 @@ export function spacePresentation(row: ComputerSpace, ready = false): { word?: S
     // Restart belongs in Settings. A deferred update alone says nothing about readiness.
     if (fix.action === "restart-service") return ready ? { word: "Working", text: ROW_COPY.updatingConnected }
       : { word: "Reconnecting", text: ROW_COPY.updatingSpace };
+    if (fix.action === "ask-again") return closedApprovalView(row, ready, fix);
     return fix.retrying ? { word: "Reconnecting", text: fix.text } : { word: "Needs you", text: fix.text, fix };
   }
   if (keepsStopping(row)) return { word: "Reconnecting", text: ROW_COPY.keepsStopping };
@@ -323,28 +338,14 @@ export function isSignedOutComputerAccount(account: ComputerAccount | undefined)
   return account?.mode === "signed-out" && typeof account.idpUrl === "string" && account.idpUrl.length > 0;
 }
 
-export function logoutConfirmationCopy(agents: readonly string[]): string {
-  if (agents.length > 0) {
-    const list = new Intl.ListFormat("en", { type: "conjunction" }).format(agents);
-    return `Signing out stops ${agents.length === 1 ? `1 running agent (${list})` : `${agents.length} running agents (${list})`} and disconnects this computer from your spaces. Your spaces come back automatically when you sign in again.`;
-  }
-  return "Signing out disconnects this computer from your spaces and ends your sign-in here. Your spaces come back automatically when you sign in again.";
-}
-
 export type LogoutRecoveryAction =
   | { readonly kind: "retry"; readonly label: "Try again" }
+  | { readonly kind: "check-access"; readonly label: "Check again"; readonly localFile?: LogoutFile }
   | { readonly kind: "sign-out"; readonly label: "Sign out" }
   | { readonly kind: "repair"; readonly label: "Repair" }
-  | { readonly kind: "fix-permissions"; readonly label: "Fix and sign out" }
-  | { readonly kind: "local-only"; readonly label: "Sign out on this computer only"; readonly file: "account-spaces" | "meshes" | "daemon" | "session" }
+  | { readonly kind: "restart-service"; readonly label: "Restart background service" }
+  | { readonly kind: "local-only"; readonly label: "Sign out on this computer only"; readonly file: LogoutFile }
   | { readonly kind: "none" };
-
-export function localOnlyLogoutConfirmationCopy(provider: string | undefined, file: "account-spaces" | "meshes" | "daemon" | "session"): string {
-  const hostName = isCotalCloudIdp(provider) ? "Cotal Cloud" : provider ? new URL(provider).host : "your account";
-  const local = "This disconnects your spaces on this computer and stops any agents running in them.";
-  const remote = `It does not revoke your sign-in at ${hostName}.`;
-  return file === "session" ? `${local} ${remote}` : `${local} Those spaces stay listed at ${hostName} until you remove this computer there. ${remote}`;
-}
 
 export function localOnlyLogoutNotice(result: Record<string, unknown>): string {
   const uncertain = result.conversationCheck === "unavailable" || (typeof result.unconfirmedConversationCount === "number" && result.unconfirmedConversationCount > 0);
@@ -380,15 +381,10 @@ function cleanDetailText(text: string): string {
     .trim();
 }
 
-export function canFixLocalPermissions(platform: string | undefined): boolean {
-  return platform === "linux" || platform === "darwin";
-}
-
 export function logoutFailureOutcome(
   error: unknown,
   spaceLabel: (space: string) => string,
   agentLabel: (agent: { name: string; application: string }) => string,
-  platform: string | undefined = typeof process !== "undefined" ? process.platform : undefined,
 ): { summary: string; detail: string; action: LogoutRecoveryAction } {
   const raw = error instanceof Error ? error.message : String(error);
   const detailObj = error instanceof DaemonRefusal ? error.detail : undefined;
@@ -425,7 +421,6 @@ export function logoutFailureOutcome(
       };
     }
     if (detailObj?.fix === "permissions") {
-      const canFix = detailObj.canFixPermissions !== false && canFixLocalPermissions(platform);
       return {
         summary: cleanMsg || (file === "account-spaces"
           ? "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out."
@@ -435,9 +430,7 @@ export function logoutFailureOutcome(
           ? "Cotal can't read Cotal's background service folder on this computer, so it couldn't sign out."
           : "Cotal can't read Cotal's saved sign-in on this computer, so it couldn't sign out."),
         detail: "",
-        action: canFix
-          ? { kind: "fix-permissions", label: "Fix and sign out" }
-          : { kind: "local-only", label: "Sign out on this computer only", file },
+        action: { kind: "local-only", label: "Sign out on this computer only", file },
       };
     }
     if (detailObj?.fix === "damaged") {
@@ -590,6 +583,7 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "SAVED_SERVICE_IDENTITY": return repair("This computer's saved registration for this space can't be used. Repair registers it again.", "");
     case "SAVED_SERVICE_REQUEST": return { title: "Cotal couldn't read this computer's earlier registration request for this space, so it can't safely make a new one.", description: "", action: "none", label: "" };
     case "SIGN_IN_UNREACHABLE": return { title: "The sign-in service isn't answering.", description: "Try signing in again.", action: "login", label: "Try again" };
+    case "AUTHORIZATION_REFUSED": return { title: "The sign-in service refused the request.", description: "Check the sign-in address or ask your account administrator for help.", action: "login", label: "Try again" };
     case "NO_AVAILABLE_CONNECTOR": return { title: "No agent app is installed", description: `Set up ${applications.length ? new Intl.ListFormat("en", { type: "disjunction" }).format(applications) : "an agent app"}. Cotal checks again when you return.`, action: "apps", label: "Set up agent apps" };
     case "SERVICE_MANAGER_SILENT": return { title: "The agent host can't start yet", description: "This computer's service manager didn't answer in time, so the agent host for this space can't start yet.", action: "refresh", label: "Check again" };
     // The daemon refused an explicit Manager start because Cotal was still starting up. The start never began, so nothing needs fixing.
@@ -604,6 +598,8 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "SETUP_RUNNING": return { title: "Cotal is being updated", description: "Setup is still replacing Cotal's files. Check again once it finishes.", action: "refresh", label: "Check again" };
     // Repair was refused because an update is handing the service over: nothing is broken and nothing was changed.
     case "HANDOVER_PENDING": return { title: "Cotal is being updated", description: "Cotal is finishing an update and restarts the background service itself, so Repair changed nothing. Check again once the update is done.", action: "refresh", label: "Check again" };
+    // Repair was refused because another Cotal process is changing the service: nothing is broken and nothing was changed.
+    case "SERVICE_CHANGE_RUNNING": return { title: "The background service is being changed", description: "Another change to the background service is still running, so Repair changed nothing. Check again once it finishes.", action: "refresh", label: "Check again" };
     case "NOT_RUNNING": return { title: "The background service is not running", description: "Start it again to continue.", action: "install", label: "Start service" };
     case "SERVICE_STOPPED": return { title: "The background service is stopped", description: "Start it to manage agents on this computer.", action: "start", label: "Start service" };
     case "TASK_REGISTRATION_REFUSED": return { title: "The background service couldn't be set up again", description: "Its scheduled task is missing and Windows refused to add it back, so the service can't start. Nothing else was changed. If this keeps happening, something on this PC is stopping Cotal from adding scheduled tasks.", action: "start", label: "Try again" };
@@ -682,7 +678,7 @@ export function requireResult(frame: Frame, power = false): Record<string, unkno
     const native = frame.error?.native;
     const socketInUse = native?.code === "SOCKET_IN_USE" || native?.code === "NOT_ANSWERING" && native.detail?.startupReason === "SOCKET_IN_USE";
     const shown = socketInUse ? SERVICE_START_SOCKET_IN_USE : forTerminal(message) ? power ? "" : "The background service refused this request. Repair shows what it found." : message;
-    throw new DaemonRefusal(frame.error?.code ?? "OPERATION_FAILED", [shown, remedy ? `Next: ${remedy}` : ""].filter(Boolean).join("\n"), frame.error?.native?.code, remedy, frame.error?.native?.detail ?? frame.error?.detail, frame.result, frame.error?.agents, frame.error?.changed);
+    throw new DaemonRefusal(frame.error?.code ?? "OPERATION_FAILED", [shown, remedy ? `Next: ${remedy}` : ""].filter(Boolean).join("\n"), frame.error?.native?.code, remedy, frame.error?.native?.detail ?? frame.error?.detail, frame.result, frame.error?.agents, frame.error?.changed, frame.error?.review, frame.error?.repair);
   }
   if (!frame.result || typeof frame.result !== "object" || Array.isArray(frame.result)) throw new Error("The daemon returned an unsupported result.");
   return frame.result;

@@ -152,6 +152,11 @@ try {
         destination = join(home, ".config", "cotal", "preferences.json");
         before = readFileSync(destination);
       } else {
+        // The first space in a home also saves the project trust seed. This one takes that write, so
+        // the next command's first rename is the prepared record.
+        const first = join(home, "first");
+        mkdirSync(first, { mode: 0o700 });
+        assert.equal(run(home, ["space", "create", "first", "--root", first, "--json"]).status, 0);
         args = ["space", "create", "s", "--root", project, "--json"];
         destination = join(home, ".cotal", "prepared", "space.73.json");
       }

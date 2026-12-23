@@ -1051,17 +1051,17 @@ function agentFaults({ alice, ag1 }: E10Base): Fault[] {
   ];
 }
 
-/** A rule's exact `who` lies inside the author owner's reach, and an agent author never has space reach. */
+/** An exact person and an exact agent grant lie inside the author owner's reach, and an agent author never has space reach. */
 function reachFaults({ alice, ag1, good }: E10Base): Fault[] {
   const other = nextToken("u_");
   const theirs = freshAgent(other);
   const copy: AccessRule = { ...good, id: "c".repeat(32) };
   const elsewhere = { people: [recorded(other)], agents: [theirs] };
   const aboutPerson = { ...copy, who: { kind: "person", id: alice } };
-  const aboutTheirs = { ...copy, who: { kind: "agent", id: theirs.agentUid } };
+  const aboutTheirs: AccessRule = { ...copy, who: { kind: "agent", id: theirs.agentUid }, effect: "may" };
   return [
     fault("rule: an owner-reach exact who naming a person", RULE, { rules: [aboutPerson] }, { rules: [{ ...aboutPerson, reach: "space" }] }),
-    fault("rule: an owner-reach exact who naming another owner's agent", RULE, { ...elsewhere, rules: [aboutTheirs] }, { ...elsewhere, rules: [{ ...aboutTheirs, reach: "space" }] }),
+    fault("rule: an owner-reach exact who grant naming another owner's agent", RULE, { ...elsewhere, rules: [aboutTheirs] }, { ...elsewhere, rules: [{ ...aboutTheirs, reach: "space" }] }),
     fault("rule: an agent author with space reach", RULE, { rules: [{ ...copy, author: asAgent(ag1), reach: "space" }] }, { rules: [{ ...copy, author: asAgent(ag1) }] }),
   ];
 }
@@ -1852,8 +1852,8 @@ cell("E12 with the plugin route enabled, > is the chat rail only: it neither gra
 pair("E12", "the same space with the plugin route off lets > cover ext.slack.x", () => nearMiss(e12Rail(true), e12Rail(false), 9, [0, 4, 5, 7]));
 cell("E13 with the plugin route enabled, a channel ID or pattern that covers nothing (ext, ext.>, ext.*.x) is refused", () => faultCell(PLUGIN_SET));
 pair("E13", "the same records with the plugin route off are readable and decide", () => faultPair(PLUGIN_SET));
-cell("E14 an owner-reach rule whose exact who is outside the author owner's reach, and an agent author with space reach, are refused", () => faultCell(REACH_SET));
-pair("E14", "the same rule inside the author owner's reach, or with owner reach, is readable and decides", () => faultPair(REACH_SET));
+cell("E14 an owner-reach rule naming a person, an owner-reach grant naming another owner's agent, and an agent author with space reach are refused", () => faultCell(REACH_SET));
+pair("E14", "the same rule with space reach, or the agent author with owner reach, is readable and decides", () => faultPair(REACH_SET));
 cell("E15 a grant is validated: closed, recorded, fitted to its action, and never a bare channel which", () => faultCell(GRANT_SET));
 pair("E15", "the same grant made valid lets the space decide", () => faultPair(GRANT_SET));
 cell("E16 a person key stored twice is refused", () => faultCell(PERSON_SET));

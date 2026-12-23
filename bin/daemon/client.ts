@@ -14,13 +14,15 @@ import { validAccountComputerStatus } from "./account-state.js";
 import { randomUUID } from "node:crypto";
 import { connectPipe, windowsUserSid, type PipePeer } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSupportedPlatform, checkDir, checkSocket, defaultPeerPid, defaultPeerUid, type DaemonPaths, type PeerPid, type PeerUid } from "./endpoint.js";
-import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, type ConnectCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedManager, type LoginPrompt, type LoginResult, type LogoutChange, type LogoutResult, type LogoutRunningAgent, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
+import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, type ConnectCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedManager, type LoginPrompt, type LoginResult, type LogoutChange, type LogoutResult, type LogoutReview, type LogoutRunningAgent, type RegisterResult, type ReviewedLogout, type ServiceConnectionResult } from "./protocol.js";
 import { observeLifetimeRecord, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { runningTimer } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
+import type { FileAccessResult, FileAccessTarget } from "./logout-entry-permissions.js";
+import { DISCONNECT_REVIEW_UNREADABLE, readServiceDisconnectReview, type ReviewedServiceDisconnect, type ServiceDisconnectReview } from "./protocol.js";
 
-export type LogoutDaemonReply =
-  | { readonly ok: true; readonly result: LogoutResult }
+export type LogoutDaemonReply<Result = LogoutResult> =
+  | { readonly ok: true; readonly result: Result }
   | {
       readonly ok: false;
       readonly code: string;
@@ -29,6 +31,9 @@ export type LogoutDaemonReply =
       readonly outcome?: "failed" | "refused" | "unknown" | "partial";
       readonly changed?: readonly LogoutChange[];
       readonly agents?: readonly LogoutRunningAgent[];
+      readonly review?: LogoutReview;
+      readonly repair?: { readonly targets: readonly FileAccessTarget[] };
+      readonly detail?: Record<string, unknown>;
     };
 
 /** Ask the daemon to disconnect this account's spaces and sign out its session. */
@@ -37,34 +42,50 @@ export async function logoutViaDaemon(
     readonly idp: string;
     readonly local?: boolean;
     readonly stopAgents?: boolean;
+    readonly fixPermissions?: boolean;
+    readonly reviewed?: ReviewedLogout;
   },
 ): Promise<LogoutDaemonReply> {
+  const { idp, local, stopAgents, fixPermissions, reviewed } = opts;
+  const reply = await exchangeLogout(opts, { op: "logout", idp, local, ...(stopAgents ? { stopAgents } : {}), fixPermissions, reviewed });
+  if (!reply.ok) return reply;
+  if (!("kind" in reply.result) || reply.result.kind !== "logout") throw new Error("the daemon answered logout with something else");
+  return { ok: true, result: reply.result };
+}
+
+export async function logoutReviewViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid"> & {
+  readonly idp: string;
+  readonly local?: boolean;
+  readonly localOnly?: boolean;
+}): Promise<LogoutDaemonReply<LogoutReview>> {
+  const { idp, local, localOnly } = opts;
+  const reply = await exchangeLogout(opts, { op: "logout-review", idp, local, localOnly });
+  if (!reply.ok) return reply;
+  if (!("kind" in reply.result) || reply.result.kind !== "logout-review") throw new Error("the daemon answered logout-review with something else");
+  return { ok: true, result: reply.result };
+}
+
+export async function logoutRepairViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid"> & { idp: string; targets: readonly FileAccessTarget[] }): Promise<LogoutDaemonReply<FileAccessResult>> {
+  const reply = await exchangeLogout(opts, { op: "logout-repair", idp: opts.idp, targets: opts.targets });
+  if (!reply.ok) return reply;
+  if (!("kind" in reply.result) || reply.result.kind !== "logout-repair") throw new Error("the daemon answered logout-repair with something else");
+  return { ok: true, result: reply.result };
+}
+
+type LogoutRequestFields = Omit<Extract<DaemonRequest, { op: "logout" }>, "v" | "id"> | Omit<Extract<DaemonRequest, { op: "logout-review" }>, "v" | "id"> | Omit<Extract<DaemonRequest, { op: "logout-repair" }>, "v" | "id">;
+
+async function exchangeLogout(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">, request: LogoutRequestFields): Promise<LogoutDaemonReply<Extract<DaemonResponse, { result: unknown }>["result"]>> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
   try {
     const id = randomUUID().replaceAll("-", "");
-    sock.write(encode({
-      v: DAEMON_PROTOCOL_VERSION,
-      id,
-      op: "logout",
-      idp: opts.idp,
-      ...(opts.local !== undefined ? { local: opts.local } : {}),
-      ...(opts.stopAgents !== undefined ? { stopAgents: opts.stopAgents } : {}),
-    }));
-    const reply = JSON.parse(await readLine(sock, 160_000)) as DaemonResponse;
-    if (reply.id !== id || "event" in reply) throw new Error("the daemon answered logout with an unexpected frame");
+    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, ...request }));
+    const line = await readLine(sock, 160_000);
+    const reply = JSON.parse(line) as DaemonResponse;
+    if (reply.id !== id || reply.v !== DAEMON_PROTOCOL_VERSION || "event" in reply) throw new Error("the daemon answered logout with an unexpected frame");
+    if ((request.op !== "logout" || (!reply.ok && reply.error.review)) && Buffer.byteLength(line, "utf8") + 1 > MAX_LINE_BYTES) throw new Error("daemon reply exceeds the line limit");
     if (!reply.ok) {
-      return {
-        ok: false,
-        code: reply.error.code,
-        message: reply.error.message,
-        ...(reply.error.remedy ? { remedy: reply.error.remedy } : {}),
-        ...(reply.error.outcome ? { outcome: reply.error.outcome } : {}),
-        ...(reply.error.changed ? { changed: reply.error.changed } : {}),
-        ...(reply.error.agents ? { agents: reply.error.agents } : {}),
-      };
-    }
-    if (!("kind" in reply.result) || reply.result.kind !== "logout") {
-      throw new Error("the daemon answered logout with something else");
+      const { review, ...error } = reply.error;
+      return { ok: false, ...error, ...(review?.kind === "logout-review" ? { review } : {}) };
     }
     return { ok: true, result: reply.result };
   } finally {
@@ -170,16 +191,30 @@ export async function pendingHostedWorkflow(paths: DaemonPaths, hold = false): P
 }
 
 /** Ask the daemon to connect, disconnect or report its own service connection to `space`. */
-export async function serviceViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid"> & { readonly space: string; readonly op: "service-connect" | "service-disconnect" | "service-status" }): Promise<
-  { readonly ok: true; readonly result: ServiceConnectionResult } | { readonly ok: false; readonly code: string; readonly message: string }> {
+type ServiceEndpoint = Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">;
+type ServiceReply<Result> = { readonly ok: true; readonly result: Result } | { readonly ok: false; readonly code: string; readonly message: string; readonly outcome?: string; readonly review?: ServiceDisconnectReview };
+
+export function serviceViaDaemon(opts: ServiceEndpoint & { readonly space: string; readonly op: "service-disconnect-review" }): Promise<ServiceReply<ServiceDisconnectReview>>;
+export function serviceViaDaemon(opts: ServiceEndpoint & { readonly space: string; readonly op: "service-connect" | "service-disconnect" | "service-status"; readonly reviewed?: ReviewedServiceDisconnect }): Promise<ServiceReply<ServiceConnectionResult>>;
+export async function serviceViaDaemon(opts: ServiceEndpoint & { readonly space: string; readonly op: "service-connect" | "service-disconnect" | "service-status" | "service-disconnect-review"; readonly reviewed?: ReviewedServiceDisconnect }): Promise<ServiceReply<ServiceConnectionResult | ServiceDisconnectReview>> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
   try {
-    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id: randomUUID().replaceAll("-", ""), op: opts.op, space: opts.space }));
+    const id = randomUUID().replaceAll("-", "");
+    const request = { v: DAEMON_PROTOCOL_VERSION, id, op: opts.op, space: opts.space } as const;
+    sock.write(encode(opts.op === "service-disconnect" ? { ...request, op: opts.op, reviewed: opts.reviewed } : request));
     // A connect adds cold readiness's token exchange to the register replay, first renewal,
     // broker connection and `ready` (30 s each); allow for all of them.
     const reply = JSON.parse(await readLine(sock, 160_000)) as DaemonResponse;
-    if (!reply.ok) return { ok: false, code: reply.error.code, message: reply.error.message };
-    if ("event" in reply || !("state" in reply.result) || !("space" in reply.result)) return { ok: false, code: "BAD_REPLY", message: "the daemon answered the service request with something else" };
+    if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || "event" in reply) return { ok: false, code: "BAD_REPLY", message: "the daemon answered the service request with something else" };
+    if (!reply.ok) {
+      const { code, message, outcome } = reply.error, review = readServiceDisconnectReview(reply.error.review, opts.space);
+      return { ok: false, code, message, ...(outcome ? { outcome } : {}), ...(review ? { review } : {}) };
+    }
+    if (opts.op === "service-disconnect-review") {
+      const result = readServiceDisconnectReview(reply.result, opts.space);
+      return result ? { ok: true, result } : { ok: false, code: "BAD_REPLY", message: DISCONNECT_REVIEW_UNREADABLE };
+    }
+    if (!("state" in reply.result) || !("space" in reply.result)) return { ok: false, code: "BAD_REPLY", message: "the daemon answered the service request with something else" };
     return { ok: true, result: reply.result as ServiceConnectionResult };
   } finally {
     sock.destroy();

@@ -9,7 +9,10 @@ export const SURFACE_DOT: Record<SurfaceWord, "ok" | "waiting" | "problem"> = { 
 /** The one question every Remove on a space row asks, before it removes. */
 export const removeConfirmationCopy = {
   title: (space: string): string => `Remove ${space} from this computer?`,
-  body: "Its agents on this computer will stop.",
+  checking: "Checking which agents are running…",
+  unknown: "Cotal couldn't check which agents are running. Any that are running from this space stop.",
+  changed: "The running agents changed. Check the list again.",
+  older: "Cotal can't show which agents stop until its background service restarts. Restart it, then remove the space again. Nothing was stopped or removed.",
   cancel: "Cancel",
   remove: "Remove",
 } as const;
@@ -67,7 +70,7 @@ export function spacesNeedYouTitle(count: number, working: boolean): string {
 /** What a space row says, by the sentence the row's state or saved refusal gives it. */
 export const ROW_COPY = {
   spaceAccessUnconfirmed: "Cotal couldn't confirm this computer's access to this space. Your agents there keep running. Cotal keeps trying.",
-  spaceOwnerMustAllow: "The space owner needs to allow this computer to start agents in this space. Cotal starts it as soon as they do.",
+  spaceOwnerMustAllow: "The space owner needs to allow this computer to start agents in this space. When they have, choose Check again.",
   starting: `Starting this space. ${KEEPS_TRYING}`,
   keepsStopping: `This space's agent host keeps stopping while it starts. ${KEEPS_TRYING}`,
   unreachable: `Can't reach this space. ${KEEPS_TRYING}`,

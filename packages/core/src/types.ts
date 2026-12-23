@@ -502,9 +502,6 @@ interface ArtifactPartShape {
   digest: string;
   /** Size in bytes. A publisher's claim: a receiver must never preallocate from it. */
   size: number;
-  /** The share the recipient opens the file with, on a message to one agent (SPEC §13.23). Absent on a channel.
-   * @pattern ^[0-9a-f]{32}$ */
-  ref?: string;
 }
 
 /** Any JSON value (SPEC §5): `null`, a boolean, a number, a string, an array, or an object whose

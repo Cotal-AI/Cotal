@@ -43,6 +43,8 @@
  * names a seat, space, lifecycle, instance or path.
  */
 import { spawn, spawnSync } from "node:child_process";
+import assert from "node:assert/strict";
+import { createServer } from "node:net";
 import { createHash } from "node:crypto";
 import { promises as fsp, appendFileSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, loadavg, tmpdir } from "node:os";
@@ -52,6 +54,8 @@ import { bootToken, processStartToken, seatId } from "@cotal-ai/seat";
 import { smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { newIdentity } from "@cotal-ai/core";
 import { MAX_MANAGER_MAX_AGENTS, spaceKey, spaceSegment } from "@cotal-ai/workspace";
+import { daemonPathsFor } from "../daemon/endpoint.js";
+import { processBirth } from "../daemon/lifetime.js";
 
 if (process.platform !== "linux") {
   console.log("GATED the suite drives the Linux recording systemd stand-in; nothing was started");
@@ -492,7 +496,90 @@ function recordings(): void {
   grade(line, named.length === 0 && dropped === 0, { recorded: recorded.length, dropped, named: named.join("+") || "none" });
 }
 
-try { await cases(); recordings(); }
+async function runningCommand(setup: Setup, args: string[], input?: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [bridge, "daemon", ...args, "--daemon-home", setup.home], {
+      cwd: setup.cotalHome, env: setup.env, stdio: ["pipe", "pipe", "ignore"], timeout: 15_000,
+    });
+    let stdout = "";
+    child.stdout.on("data", chunk => { stdout += chunk.toString(); });
+    child.once("error", reject);
+    child.once("close", code => code === 0 ? resolve(stdout) : reject(new Error(`fixture command exited ${code}`)));
+    child.stdin.end(input);
+  });
+}
+
+async function runningFixture(setup: Setup, use: () => Promise<void>): Promise<void> {
+  assert.equal(setup.installed, true);
+  const paths = daemonPathsFor(setup.home, setup.env);
+  assert.ok(paths.socket.startsWith(runtime + "/"));
+  ready(paths.parent!); ready(paths.dir!);
+  writeFileSync(paths.lock, JSON.stringify({ v: 1, pid: process.pid, start: processBirth(process.pid), startedAt: new Date().toISOString() }), { mode: 0o600 });
+  const server = createServer(socket => {
+    let buffer = "";
+    socket.on("data", chunk => {
+      buffer += chunk.toString();
+      if (!buffer.includes("\n")) return;
+      const request = JSON.parse(buffer.split("\n")[0]!);
+      socket.end(JSON.stringify({ v: 1, id: request.id, ok: true, result: {
+        state: "ready", protocol: 1, version: "0.223.0", pid: process.pid, startedAt: "2026-12-23T00:00:00Z", uptimeMs: 1,
+        managers: [{ space: "another-space", state: "running", restarts: 0 }], agents: [A.space, "another-space"].map(space => ({ space, state: "read", observedAt: "2026-12-23T00:00:00Z", agents: [] })),
+      } }) + "\n");
+    });
+  });
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(paths.socket, resolve); });
+  chmodSync(paths.socket, 0o600);
+  try { await use(); }
+  finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+}
+
+async function runningCases(): Promise<void> {
+  for (const count of [0, 1, 2, null]) {
+    const seats = count === null ? [{ child: "live", unreadable: true } as const]
+      : Array.from({ length: count }, (_, n) => held(INSTANCE, lifecycleOf(n)));
+    const label = count === null ? "unknown" : `known-${count}`;
+    const setup = place(`running-${label}`, { registrations: [A], seats });
+    await runningFixture(setup, async () => {
+      const ask = async (op: string) => frameOf(await runningCommand(setup, ["desktop"], JSON.stringify({ op }) + "\n"));
+      const expected = count === null ? { state: "unknown" } : { state: "known", count };
+      const frame = await ask("service");
+      assert.equal(frame?.result?.availability, "running");
+      assert.deepEqual(frame?.result?.heldAgents, expected);
+      assert.deepEqual(frame?.result?.agents, []);
+      assert.deepEqual(frame?.result?.lines, []);
+      assert.equal(JSON.stringify(frame).includes(LIFECYCLE) || JSON.stringify(frame).includes(SEAT) || JSON.stringify(frame).includes(setup.seatRoot), false);
+      const json = JSON.parse(await runningCommand(setup, ["status", "--json"]));
+      assert.deepEqual(json.result.heldAgents, expected);
+      const text = await runningCommand(setup, ["status", "--plain"]);
+      assert.equal(text.split("No agents listed.").length - 1, count === 0 ? 0 : 2);
+      assert.equal(text.split("No agents running.").length - 1, count === 0 ? 2 : 0);
+      const note = count === 1 ? "1 agent is running, but Cotal isn’t managing it right now."
+        : "2 agents are running, but Cotal isn’t managing them right now.";
+      assert.equal(text.split(note).length - 1, count === 1 || count === 2 ? 1 : 0);
+      // The agents are in the first space. Asked for the other one, the count stays and is named as the whole computer's.
+      const other = ["status", "--space", "another-space"];
+      const otherJson = JSON.parse(await runningCommand(setup, [...other, "--json"]));
+      assert.deepEqual(otherJson.result.agents.map((row: { space: string }) => row.space), ["another-space"]);
+      assert.deepEqual(otherJson.result.heldAgents, expected);
+      const otherText = await runningCommand(setup, [...other, "--plain"]);
+      const title = "Agents without a Manager (all spaces on this computer)";
+      for (const shown of [text, otherText]) assert.equal(shown.split(title).length - 1, count === 1 || count === 2 ? 1 : 0);
+      assert.equal(otherText.split(note).length - 1, count === 1 || count === 2 ? 1 : 0);
+      const stop = await ask("stop");
+      assert.deepEqual(stop?.result?.heldAgents, expected);
+      assert.equal(stop?.result?.state, "needs-confirm");
+      if (count !== 0) {
+        const before = operations(setup).length;
+        assert.equal((await ask("remove-service"))?.result?.state, "needs-confirm");
+        assert.ok(!operations(setup).slice(before).some(op => ["stop", "disable"].includes(op)));
+      }
+    });
+    console.log(`PASS running ${label}: service, CLI text/JSON, and confirmation`);
+  }
+  console.log("running-portrait-held-seat: 4 passed, 0 failed");
+}
+
+try { await cases(); recordings(); await runningCases(); }
 catch (error) { console.log(`FATAL ${error instanceof Error ? error.name : "error"}`); process.exitCode = 1; }
 finally {
   rmSync(scratch, { recursive: true, force: true });

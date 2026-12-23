@@ -1,6 +1,6 @@
-// How the Linux repository scripts name the signing subkey and check signatures, read from the scripts themselves. The
-// behaviour of each runs in desktop.yml's "Verify Linux package repository signatures" step (check-linux-repository.sh), which
-// has gpg and rpm; these cells hold the parts that step cannot reach, such as the refresh, which needs the bucket.
+// How the Linux repository scripts name the signing subkey and check signatures, read from the scripts themselves. Their
+// behaviour runs in desktop.yml's "Verify Linux package repository signatures" and "Verify the published Linux package
+// repository" steps (check-linux-repository.sh, check-linux-repository-site.sh), which have gpg and rpm.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -16,11 +16,11 @@ test('every gpg signature and rpmsign names the signing subkey exactly, with the
   }
 });
 
-test('the refresh verifies both new APT signatures with the pinned key before it publishes them', () => {
+test('the refresh verifies both new APT signatures with the pinned key before they enter the site', () => {
   const extend = script('refresh-linux-repository.sh').split('\nextend() {')[1].split('\n}\n')[0];
-  const upload = extend.indexOf('put-object');
-  assert.ok(upload > 0);
-  const before = extend.slice(0, upload);
+  const moved = extend.indexOf('mv -- "$out/$name" "$dists/$name"');
+  assert.ok(moved > 0);
+  const before = extend.slice(0, moved);
   assert.match(before, /gpgv --keyring "\$work\/pinned\.gpg" "\$out\/InRelease"/);
   assert.match(before, /gpgv --keyring "\$work\/pinned\.gpg" "\$out\/Release\.gpg" "\$out\/Release"/);
 });

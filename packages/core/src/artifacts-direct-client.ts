@@ -3,31 +3,49 @@
  * one key or one range: it is used once, never logged, and never put in an error. Every failure here
  * carries the HTTP status at most.
  */
+import { pipeline } from "node:stream/promises";
+import { piecesOf, type ArtifactSource } from "./artifact-source.js";
 import { ARTIFACT_RANGE_MAX, type ArtifactsLink } from "./artifacts-contract.js";
 import { EpEnvelopeError } from "./endpoint-error.js";
 
-/** How long one link request may take. */
+/** How long one range may take, and how long an upload may go without a byte moving. */
 const LINK_TIMEOUT_MS = 120_000;
 
 /** What a PUT to an upload link came to. `landed` is false only when the store definitely refused. */
 export type DirectPutOutcome = { kind: "sent"; status: number } | { kind: "refused"; status: number } | { kind: "unknown" };
 
-/** PUT `bytes` to `link` with exactly the signed headers. Never throws on the network: the commit
- *  decides what happened. A definite `4xx` other than `412` means nothing landed. */
-export async function putToLink(link: ArtifactsLink, bytes: Uint8Array): Promise<DirectPutOutcome> {
-  const headers = { ...link.headers };
-  delete headers["content-length"];
-  let r: Response;
-  try {
-    // A Blob of known size, so the length sent is the length signed.
-    const body = new Blob([bytes as Uint8Array<ArrayBuffer>]);
-    r = await fetch(link.url, { method: "PUT", headers, body, redirect: "error", signal: AbortSignal.timeout(LINK_TIMEOUT_MS) });
-    await r.arrayBuffer().catch(() => undefined);
-  } catch {
-    return { kind: "unknown" };
-  }
-  if (r.status >= 400 && r.status < 500 && r.status !== 412) return { kind: "refused", status: r.status };
-  return { kind: "sent", status: r.status };
+/** PUT the bytes of `source` to `link` with exactly the signed headers, reading them as they go out. Never
+ *  throws on the network: the commit decides what happened. A definite `4xx` other than `412` means nothing
+ *  landed. Throws when the source cannot be read. */
+export async function putToLink(link: ArtifactsLink, source: ArtifactSource): Promise<DirectPutOutcome> {
+  let unread: { error: unknown } | undefined;
+  const body = async function* () {
+    try { yield* piecesOf(source); } catch (error) { unread = { error }; throw error; }
+  };
+  // `fetch` sends a stream without its length, which a store refuses, so this is a plain request. It follows
+  // no redirect. `node:http` is loaded here because an import of it makes Node load its whole `fetch`
+  // client, 1.7 MB of heap, into every process that imports this package.
+  const { request } = new URL(link.url).protocol === "https:" ? await import("node:https") : await import("node:http");
+  const req = request(link.url, {
+    method: "PUT", headers: { ...link.headers, "content-length": String(source.size) }, timeout: LINK_TIMEOUT_MS,
+  });
+  const answer = new Promise<number | undefined>((resolve) => {
+    req.on("error", () => {});
+    req.once("timeout", () => req.destroy());
+    req.once("close", () => resolve(undefined));
+    req.once("response", (res) => {
+      res.on("error", () => {});
+      res.resume();
+      resolve(res.statusCode);
+      // A store that answers before it has the bytes wants none of the rest.
+      if (!req.writableFinished) req.destroy();
+    });
+  });
+  await pipeline(body(), req).catch(() => {});
+  if (unread !== undefined) { req.destroy(); throw unread.error; }
+  const status = await answer;
+  if (status === undefined) return { kind: "unknown" };
+  return { kind: status >= 400 && status < 500 && status !== 412 ? "refused" : "sent", status };
 }
 
 /** GET `length` bytes from `offset` through `link`. Requires `206`, the asked `Content-Range`, the
