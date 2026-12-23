@@ -1,11 +1,26 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { approvedAlready, readResult, resultScreen, type RepairPlanView, type RepairStepView } from "../src/repair.ts";
+import { approvedAlready, consents, readPlan, readResult, resultScreen, type RepairPlanView, type RepairStepView } from "../src/repair.ts";
 
 /** The screen after Repair: one line for what was fixed, then one row per step and space that still
  *  needs the person, each with its one button. Done steps and steps that needed no change aren't listed. */
 const stale = (space: string): RepairStepView => ({ step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space, found: `An old copy of this computer's agent host is still registered in ${space}.`, change: "Remove the old registration and start the agent host again." });
 const ok = (step: string): RepairStepView => ({ step, outcome: "ok", found: `${step} is fine.` });
+
+test("Repair asks again when the cleanup access change differs, and keeps an unchanged approval", () => {
+  const access = { path: "daemon", kind: "folder", from: "0000", to: "0500" };
+  const step = { step: "sign-out-cleanup", outcome: "fix", found: "An item needs access.", consent: "fix-file-access", access };
+  const plan = (row = step, digest = "a") => readPlan({ digest: digest.repeat(64), steps: [row] }, "linux");
+  const shown = plan();
+  assert.deepEqual(consents(shown), ["fix-file-access"]);
+  assert.equal(approvedAlready(plan(), shown), true);
+  assert.equal(approvedAlready(plan(step, "b"), shown), false, "another file or sign-out that looks the same");
+  for (const [field, value] of [["path", "state"], ["kind", "file"], ["from", "0100"], ["to", "0700"]]) {
+    assert.equal(approvedAlready(plan({ ...step, access: { ...access, [field!]: value } }), shown), false, field);
+  }
+  assert.throws(() => plan({ ...step, access: { ...access, path: "/etc/private" } }), /unsupported file access step/);
+  assert.throws(() => plan({ ...step, consent: "takeover" }), /unsupported file access step/);
+});
 
 test("a reported result: the fixed step is the line, the step left in demo is one row with Repair again", () => {
   const running: RepairStepView = { step: "service-running", outcome: "fix", found: "The background service runs a different version than this app.", change: "Restart the background service with this version." };

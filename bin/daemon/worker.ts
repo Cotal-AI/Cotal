@@ -23,7 +23,7 @@ import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
 import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
 import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
-import { logoutConsentRefusal, readDaemonLogoutReview, runDaemonLogout } from "./logout-computer.js";
+import { logoutConsentRefusal, readDaemonLogoutReview, repairLogoutAccess, runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { createSignInAttempts } from "./agent-app-sign-in-attempts.js";
@@ -130,8 +130,8 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       await write({ ...base, ok: false, error: { code: error.code, message: "The background service could not be confirmed. Nothing was changed." } });
       return;
     }
-    if (attempt && isCommandFailure(error) && error.native?.code === "CANCELLED") {
-      await write({ ...base, ok: false, error: { code: "USAGE_INVALID", message: error.message, detail: { cause: "CANCELLED" } } });
+    if (attempt && isCommandFailure(error) && (error.native?.code === "CANCELLED" || error.native?.code === "TIMED_OUT")) {
+      await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: error.native.code } } });
       return;
     }
     if (req.op === "agent-app-setup" && isCommandFailure(error) && (error.code === "OPERATION_FAILED" || error.code === "TARGET_NOT_FOUND")) {
@@ -152,7 +152,7 @@ async function cancelAgentAppSignIn(req: { id: string; appVersion: string; attem
   await write({ ...base, ok: true, result: await signIns.cancel(req.attempt) });
 }
 
-type IdentityRequest = Extract<WorkerRequest, { op: "login-start" | "login-cancel" | "logout" | "logout-review" }>;
+type IdentityRequest = Extract<WorkerRequest, { op: "login-start" | "login-cancel" | "logout" | "logout-review" | "logout-repair" }>;
 type ServiceRequest = Extract<WorkerRequest, { op: "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" }>;
 type RunManagerResult = (run: () => ManagerResult | Promise<ManagerResult>) => void;
 
@@ -185,7 +185,7 @@ function identityRequests({ machineHome, services, counters, notifyStatusWatcher
       }));
       return;
     }
-    if (req.op === "logout" || req.op === "logout-review") {
+    if (req.op === "logout" || req.op === "logout-review" || req.op === "logout-repair") {
       const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
       const missing = req.op === "logout" ? logoutConsentRefusal(req) : undefined;
       if (missing) {
@@ -194,6 +194,14 @@ function identityRequests({ machineHome, services, counters, notifyStatusWatcher
         return;
       }
       if (loginActive || logoutActive) { void refuse(req.id, "LOGIN_IN_PROGRESS", "an account operation is already in progress on this daemon; wait for its result"); return; }
+      if (req.op === "logout-repair") {
+        logoutActive = true;
+        replyTask(reconciler.serial(async () => repairLogoutAccess(machineHome, req.idp, req.targets)).then(outcome => {
+          if (!outcome.ok) counters.requestsRefused++;
+          return outcome.ok ? write({ ...base, ok: true, result: outcome.result }) : write({ ...base, ok: false, error: outcome.error });
+        }, () => write({ ...base, ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "Cotal couldn't check which files need access restored." } })).finally(() => { logoutActive = false; }));
+        return;
+      }
       if (req.op === "logout-review") {
         replyTask(readDaemonLogoutReview({ ...req, home: machineHome, managers, services, reconciler }).then(outcome => {
           if (!outcome.ok) counters.requestsRefused++;

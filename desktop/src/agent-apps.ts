@@ -497,14 +497,13 @@ export class AgentApps {
         this.host.announce(codexUpdateStatus(line).replace(/…$/, "."));
       }
       const url = kind === "signing-in" ? signInUrl(line) : undefined;
-      const displayed = line.length > 200 && url ? `${line.slice(0, 199)}…` : line;
       const kept = { ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) };
       if (kind === "signing-in") {
         // The first attempt the service names stays: a later frame never replaces it.
         const was = current?.kind === "signing-in" ? current : undefined;
         const named = was?.service ?? service;
-        this.activity.set(name, { kind, line: displayed, attempt, ...kept, ...(named ? { service: named } : {}), ...(was?.cancelling ? { cancelling: true } : {}) });
-      } else this.activity.set(name, { kind, line: displayed, attempt, ...kept });
+        this.activity.set(name, { kind, line, attempt, ...kept, ...(named ? { service: named } : {}), ...(was?.cancelling ? { cancelling: true } : {}) });
+      } else this.activity.set(name, { kind, line, attempt, ...kept });
       this.host.changed();
     };
   }

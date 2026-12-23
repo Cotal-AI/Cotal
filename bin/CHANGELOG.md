@@ -1,5 +1,32 @@
 # cotal-ai
 
+## 0.224.4
+
+### Patch Changes
+
+- e97c8aa: While an agent app waits for you to sign in, Cotal Desktop no longer shows the long sign-in link. It tells you to choose Open sign-in page if the page didn’t open. Pressing Agent apps in the sidebar now takes you from an app’s own page back to the list.
+- 119027d: The desktop app shows **Open sign-in page** for Claude Code again while its sign-in waits. If nobody finishes an agent app's sign-in within 10 minutes, the app says so.
+- b9b62cc: On Linux app packages, Settings now says why an update was refused: the computer’s package settings blocked that version, automatic updates were off, or Cotal couldn’t confirm the result of an earlier update. It used to say only that the update didn’t start.
+- 5ab7bea: In the desktop app, screen readers hear a message again when you repeat the action that caused it, such as copying the approval code twice.
+  
+  The **Copy** button beside the sign-in code has its icon again after it said "Copied".
+- e7f23dc: When Cotal can't open some of its own files, the desktop app now shows which ones and asks before it restores access. Your agents, spaces and sign-in stay as they are.
+- 8a068bd: In the desktop app, keyboard focus stays in the Background service settings when Restart or Remove disappears after a service check.
+- 7b710b4: Cotal Desktop and `cotal daemon status` now show when agents are still running without a Manager on Linux.
+- 77a7125: On Linux, Cotal Desktop also finds programs on the PATH that Bash adds for a terminal. If a login startup file hands over to another program before Cotal can read PATH, the app explains how to adjust that startup file.
+- Updated dependencies [c7deb32]
+  - @cotal-ai/runtime@0.224.4
+  - @cotal-ai/manager@0.224.4
+  - @cotal-ai/connector-core@0.224.4
+  - @cotal-ai/auth@0.224.4
+  - @cotal-ai/cli@0.224.4
+  - @cotal-ai/delivery@0.224.4
+  - @cotal-ai/registry@0.224.4
+  - @cotal-ai/core@0.224.4
+  - @cotal-ai/owner-session@0.224.4
+  - @cotal-ai/seat@0.224.4
+  - @cotal-ai/workspace@0.224.4
+
 ## 0.224.3
 
 ### Patch Changes

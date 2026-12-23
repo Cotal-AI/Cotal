@@ -128,6 +128,8 @@ pub enum DesktopRequest {
         #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
         local_only: Option<bool>,
     },
+    #[serde(rename = "logout-repair")]
+    LogoutRepair { idp: String, targets: Vec<AccessTarget> },
     #[serde(rename = "logout", rename_all = "camelCase")]
     Logout {
         idp: String,
@@ -208,6 +210,36 @@ pub enum DesktopRequest {
 pub struct Handover {
     pub target: String,
     pub until: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AccessKind { File, Folder }
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessTarget {
+    path: String,
+    kind: AccessKind,
+    from: String,
+    to: String,
+}
+
+impl AccessTarget {
+    fn valid(&self) -> bool {
+        let path = &self.path;
+        if path.is_empty() || path.len() > 4096 || path.chars().any(|c| c.is_control() || c == '\\')
+            || matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+            || path != "." && path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return false;
+        }
+        let mode = |value: &str| {
+            if value.len() != 4 || !value.bytes().all(|c| (b'0'..=b'7').contains(&c)) { return None; }
+            u16::from_str_radix(value, 8).ok()
+        };
+        matches!((mode(&self.from), mode(&self.to)), (Some(from), Some(to))
+            if from != to && (from & to) == from && ((from ^ to) & !0o700) == 0)
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -303,6 +335,7 @@ impl DesktopRequest {
             Self::Spaces { .. } => "spaces",
             Self::Login { .. } => "login",
             Self::LogoutReview { .. } => "logout-review",
+            Self::LogoutRepair { .. } => "logout-repair",
             Self::Logout { .. } => "logout",
             Self::Setup { .. } => "setup",
             Self::SpaceRecover { .. } => "space-recover",
@@ -353,7 +386,7 @@ impl DesktopRequest {
                     return Err("Invalid release version.".into());
                 }
             }
-            Self::Login { idp } | Self::LogoutReview { idp, .. } | Self::Logout { idp, .. } | Self::Setup { idp, .. } => {
+            Self::Login { idp } | Self::LogoutReview { idp, .. } | Self::LogoutRepair { idp, .. } | Self::Logout { idp, .. } | Self::Setup { idp, .. } => {
                 let u = browser_url(idp)?;
                 if u.query().is_some() || u.fragment().is_some() {
                     return Err("A provider URL cannot contain a query or fragment.".into());
@@ -393,6 +426,13 @@ impl DesktopRequest {
             }
             reviewed.validate()?;
         }
+        if let Self::LogoutRepair { targets, .. } = self {
+            let mut paths = std::collections::HashSet::new();
+            if targets.is_empty() || targets.iter().any(|target| !target.valid() || !paths.insert(&target.path))
+                || serde_json::to_vec(self).map_err(|_| "The file access request could not be encoded.")?.len() >= 64 * 1024 {
+                return Err("Invalid file access request.".into());
+            }
+        }
         // The bridge owns installer selection; the webview can only name an app and consent to replacing Codex.
         if let Self::AgentAppInstall { name, .. } | Self::AgentAppSignIn { name } | Self::AgentAppSetup { name, .. } = self {
             let bytes = name.as_bytes();
@@ -421,8 +461,8 @@ impl DesktopRequest {
         if let Self::RepairApply { digest, consent, .. } = self {
             if digest.len() != 64
                 || !digest.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                || consent.len() > 4
-                || !consent.iter().all(|item| matches!(item.as_str(), "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration"))
+                || consent.len() > 4 + (consent.iter().any(|item| item == "fix-file-access") as usize)
+                || !consent.iter().all(|item| matches!(item.as_str(), "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration" | "fix-file-access"))
             {
                 return Err("Invalid repair approval.".into());
             }
@@ -768,6 +808,32 @@ mod tests {
             let request = serde_json::from_value::<DesktopRequest>(json!({"op":"logout","idp":idp,"stopAgents":true,"reviewed":reviewed})).unwrap();
             assert!(request.validate().is_err(), "invalid {field}");
         }
+    }
+
+    #[test]
+    fn logout_repair_forwards_only_a_closed_list_of_relative_targets() {
+        use serde_json::json;
+        let target = json!({"path":".","kind":"folder","from":"2010","to":"2510"});
+        let input = json!({"op":"logout-repair","idp":"https://example.com/api/auth","targets":[target]});
+        assert_native_logout_forwards(input.clone());
+        let mut extra = input.clone();
+        extra["localOnly"] = json!(true);
+        assert!(serde_json::from_value::<DesktopRequest>(extra).is_err());
+        let mut extra = input.clone();
+        extra["targets"][0]["owner"] = json!(true);
+        assert!(serde_json::from_value::<DesktopRequest>(extra).is_err());
+        for path in ["", "/etc/a", "a/../b", "..", "a\nb", "C:/a", "a\\b"] {
+            let mut invalid = input.clone();
+            invalid["targets"][0]["path"] = json!(path);
+            assert!(serde_json::from_value::<DesktopRequest>(invalid).unwrap().validate().is_err(), "{path:?}");
+        }
+        let mut invalid = input.clone();
+        invalid["targets"][0]["to"] = json!("2800");
+        assert!(serde_json::from_value::<DesktopRequest>(invalid).unwrap().validate().is_err());
+        let mut invalid = input.clone();
+        invalid["targets"] = json!([target, target]);
+        assert!(serde_json::from_value::<DesktopRequest>(invalid).unwrap().validate().is_err());
+        assert!(serde_json::from_value::<DesktopRequest>(json!({"op":"repair-apply","digest":"a".repeat(64),"consent":["fix-file-access"]})).unwrap().validate().is_ok());
     }
 
     #[test]

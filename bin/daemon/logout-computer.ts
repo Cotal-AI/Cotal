@@ -17,7 +17,6 @@ import {
   acquireLock,
   COTAL_CLOUD_IDP,
   isCommandFailure,
-  isMeshRegistryError,
   readMeshRegistry,
   removeCatalogAccount,
   shellPath,
@@ -41,6 +40,10 @@ import { managerLogin, matchesManagerInvocation, readManagerWithdrawal, writeMan
 import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
 import { encode, isAgentLifecycleUid, LOGOUT_REVIEW_CHANGED, LOGOUT_REVIEW_MISSING, type LogoutChange, type LogoutMode, type LogoutResult, type LogoutReview, type LogoutRunningAgent, type ReviewedLogout } from "./protocol.js";
 import { createServiceConnections } from "./service.js";
+import { accessDenied, applyLogoutAccessPlan, planOwnedFileAccess, type AccessBlock, type FileAccessResult, type FileAccessTarget, type PlannedFileAccess } from "./logout-entry-permissions.js";
+
+import { classifyLogoutSessionReadError, logoutRetryCommand, LogoutLocalStateError, readLogoutLocalInputs, unusedBackupPath, withScopedCotalHome } from "./logout-local-inputs.js";
+export { assertLogoutDaemonDirectoryReadable, LogoutLocalStateError, unusedBackupPath } from "./logout-local-inputs.js";
 
 export { canFixOwnedEntryModeOnPlatform, fixSingleOwnedEntryMode } from "./logout-entry-permissions.js";
 
@@ -53,6 +56,7 @@ export type LogoutErrorEnvelope = {
   readonly agents?: readonly LogoutRunningAgent[];
   readonly detail?: Record<string, unknown>;
   readonly review?: LogoutReview;
+  readonly repair?: { readonly targets: readonly FileAccessTarget[] };
 };
 
 type LogoutConsent = { stopAgents?: boolean; fixPermissions?: boolean; reviewed?: ReviewedLogout };
@@ -77,82 +81,11 @@ export type LogoutLocalStateDetail = {
   readonly stateChanged?: true;
 };
 
-export class LogoutLocalStateError extends Error {
-  constructor(
-    override readonly message: string,
-    readonly remedy: string,
-    readonly detail: LogoutLocalStateDetail,
-    readonly targetPath?: string,
-  ) {
-    super(message);
-    this.name = "LogoutLocalStateError";
-  }
-}
-
-type SavedAccountSpaceMap = Record<string, { owner: string; id: string; removedAt?: number }>;
-
 function accountOwnsLogoutSpace(owner: string | undefined, idp: string, savedOwner: string | undefined, entry: MeshEntry | undefined, held: boolean): boolean {
   if (savedOwner !== undefined && savedOwner !== owner) return false;
   if (entry?.catalogOwner !== undefined && entry.catalogOwner !== owner) return false;
   if (owner !== undefined && (owner === savedOwner || owner === entry?.catalogOwner || held)) return true;
   return entry?.mode === "user" && !!entry.userAuth?.idp.url && normalizeIdpUrl(entry.userAuth.idp.url) === idp;
-}
-
-function logoutRetryCommand(normalized: string): string {
-  return normalized === COTAL_CLOUD_IDP ? "cotal logout" : `cotal logout --idp ${normalized}`;
-}
-
-function withScopedCotalHome<T>(home: string, fn: () => T): T {
-  const resolved = resolve(home);
-  if (process.env.COTAL_HOME === resolved) return fn();
-  const prev = process.env.COTAL_HOME;
-  process.env.COTAL_HOME = resolved;
-  try {
-    return fn();
-  } finally {
-    if (prev === undefined) delete process.env.COTAL_HOME;
-    else process.env.COTAL_HOME = prev;
-  }
-}
-
-function pathOccupied(target: string): boolean {
-  try {
-    lstatSync(target);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ENOENT";
-  }
-}
-
-export function unusedBackupPath(filePath: string, reserved?: Set<string>): string {
-  for (let n = 0; ; n++) {
-    const candidate = n === 0 ? `${filePath}.bak` : `${filePath}.bak.${n}`;
-    if (!reserved?.has(candidate) && !pathOccupied(candidate)) {
-      reserved?.add(candidate);
-      return candidate;
-    }
-  }
-}
-
-export function classifyLogoutSessionReadError(home: string, error: unknown): {
-  readonly message: string;
-  readonly detail: LogoutLocalStateDetail;
-} {
-  const sessionFile = join(home, "idp-sessions.json");
-  const code = (error as NodeJS.ErrnoException)?.code;
-  let perm = code === "EACCES" || code === "EPERM";
-  if (!perm) {
-    try {
-      readFileSync(sessionFile, "utf8");
-    } catch (probeError) {
-      const probeCode = (probeError as NodeJS.ErrnoException).code;
-      if (probeCode === "EACCES" || probeCode === "EPERM") perm = true;
-    }
-  }
-  return {
-    message: "the cached login could not be read; nothing was cleared",
-    detail: { file: "session", fix: perm ? "permissions" : "damaged" },
-  };
 }
 
 function probeCurrentLogoutLocalStateFailure(home: string, normalized: string): LogoutErrorEnvelope | undefined {
@@ -174,11 +107,51 @@ function probeCurrentLogoutLocalStateFailure(home: string, normalized: string): 
   return probeAccountManagerRecordFailure(home, normalized, session?.sub, inputs);
 }
 
+function collectLogoutAccess(home: string, normalized: string): { blocked: boolean; planned?: PlannedFileAccess[] } {
+  const blocks: AccessBlock[] = [];
+  let session: IdpSession | undefined;
+  try { session = loadIdpSession(home, normalized); }
+  catch (error) {
+    const failure = classifyLogoutSessionReadError(home, error);
+    if (failure.blocked) blocks.push(failure.blocked);
+    else return { blocked: true };
+  }
+  if (blocks.some(row => row.path === home && row.folder)) return planLogoutAccessBlocks(home, blocks);
+  const failures: AccessBlock[] = [];
+  try {
+    const inputs = readLogoutLocalInputs(home, normalized, failures);
+    if ((!blocks.length || session) && !failures.some(row => row.path === join(home, "daemon"))
+      && probeAccountManagerRecordFailure(home, normalized, session?.sub, inputs, failures)?.detail?.fix === "damaged") return { blocked: true };
+  } catch (error) {
+    if (!(error instanceof LogoutLocalStateError) || !error.blocked) return { blocked: true };
+    failures.push(...error.blocked);
+  }
+  return planLogoutAccessBlocks(home, [...blocks, ...failures]);
+}
+
+function planLogoutAccessBlocks(home: string, blocks: AccessBlock[]): { blocked: boolean; planned?: PlannedFileAccess[] } {
+  const planned = [...new Map(blocks.map(block => [block.path, block])).values()]
+    .map(block => planOwnedFileAccess(home, block.path, block.bits, block.folder));
+  if (!planned.every(row => row !== undefined)) return { blocked: true };
+  const depth = ({ target }: PlannedFileAccess) => target.path === "." ? 0 : target.path.split("/").length;
+  planned.sort((left, right) => depth(left) - depth(right));
+  return { blocked: planned.length > 0, planned };
+}
+
+function withLogoutAccess(home: string, normalized: string, error: LogoutErrorEnvelope): LogoutErrorEnvelope {
+  if (error.detail?.fix !== "permissions") return error;
+  const targets = collectLogoutAccess(home, normalized).planned?.map(row => row.target);
+  if (!targets?.length) return error;
+  const refusal = { ...error, repair: { targets } };
+  return repairAnswerFits({ ok: false, error: refusal }) ? refusal : error;
+}
+
 function probeAccountManagerRecordFailure(
   home: string,
   normalized: string,
   sub: string | undefined,
   inputs: ReturnType<typeof readLogoutLocalInputs>,
+  blocked?: AccessBlock[],
 ): LogoutErrorEnvelope | undefined {
   const owner = sub ? ownerKeyFor(normalized, sub) : undefined;
   const entries = new Map(inputs.entries.map(entry => [entry.space, entry]));
@@ -186,8 +159,8 @@ function probeAccountManagerRecordFailure(
   for (const space of [...candidateSpaces].sort()) {
     const saved = inputs.savedSpaces[space];
     if (saved?.removedAt !== undefined || !accountOwnsLogoutSpace(owner, normalized, saved?.owner, entries.get(space), false)) continue;
-    const recordFailure = validateHostedSpaceRecordsForLogout(home, space, normalized);
-    if (recordFailure) return recordFailure;
+    const recordFailure = validateHostedSpaceRecordsForLogout(home, space, normalized, blocked);
+    if (recordFailure && (!blocked || recordFailure.detail?.fix !== "permissions")) return recordFailure;
   }
   return undefined;
 }
@@ -271,122 +244,6 @@ function hasServiceArtifacts(home: string, space: string, services: ReturnType<t
     .some(name => existsSync(join(dir, name)));
 }
 
-export function assertLogoutDaemonDirectoryReadable(home: string, idp: string): string[] {
-  const normalized = normalizeIdpUrl(idp);
-  const retryCmd = logoutRetryCommand(normalized);
-  const daemonRoot = join(home, "daemon");
-  try {
-    return readdirSync(daemonRoot);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return [];
-    if (code === "ENOTDIR") {
-      const backup = unusedBackupPath(daemonRoot);
-      throw new LogoutLocalStateError(
-        `this computer's daemon directory at ${daemonRoot} could not be read before sign-out; nothing was disconnected or cleared`,
-        `move ${daemonRoot} aside with \`mv ${shellPath(daemonRoot)} ${shellPath(backup)}\`, then retry \`${retryCmd}\``,
-        { file: "daemon", fix: "damaged" },
-        daemonRoot,
-      );
-    }
-    throw new LogoutLocalStateError(
-      `this computer's daemon directory at ${daemonRoot} could not be read before sign-out; nothing was disconnected or cleared`,
-      `run \`chmod u+rwx ${shellPath(daemonRoot)}\`, then retry \`${retryCmd}\``,
-      { file: "daemon", fix: "permissions" },
-      daemonRoot,
-    );
-  }
-}
-
-export function readLogoutLocalInputs(home: string, idp: string): {
-  readonly normalized: string;
-  readonly daemonEntries: readonly string[];
-  readonly savedSpaces: SavedAccountSpaceMap;
-  readonly entries: readonly MeshEntry[];
-} {
-  const normalized = normalizeIdpUrl(idp);
-  const retryCmd = logoutRetryCommand(normalized);
-  const daemonEntries = assertLogoutDaemonDirectoryReadable(home, normalized);
-  const savedFile = join(home, "daemon", "account-spaces.json");
-  let savedSpaces: SavedAccountSpaceMap = {};
-  if (existsSync(savedFile)) {
-    let text: string;
-    try {
-      text = readFileSync(savedFile, "utf8");
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      const perm = code === "EACCES" || code === "EPERM";
-      const backup = perm ? undefined : unusedBackupPath(savedFile);
-      const remedy = perm
-        ? `run \`chmod u+r ${shellPath(savedFile)}\`, then retry \`${retryCmd}\``
-        : `move ${savedFile} aside with \`mv ${shellPath(savedFile)} ${shellPath(backup!)}\` (or restore it from backup), then retry \`${retryCmd}\``;
-      throw new LogoutLocalStateError(
-        `this computer's saved space state at ${savedFile} could not be read before sign-out; nothing was disconnected or cleared`,
-        remedy,
-        { file: "account-spaces", fix: perm ? "permissions" : "damaged" },
-        savedFile,
-      );
-    }
-    let raw: { v?: unknown; spaces?: Record<string, { owner?: unknown; id?: unknown; revision?: unknown; removedAt?: unknown }> } | undefined;
-    try {
-      raw = JSON.parse(text) as typeof raw;
-    } catch {
-      raw = undefined;
-    }
-    if (!raw || raw.v !== 1 || !raw.spaces || typeof raw.spaces !== "object" || Array.isArray(raw.spaces)
-      || Object.values(raw.spaces).some(row => !row || typeof row.owner !== "string" || typeof row.id !== "string" || !Number.isSafeInteger(row.revision) || Number(row.revision) < 0 || (row.removedAt !== undefined && (!Number.isSafeInteger(row.removedAt) || Number(row.removedAt) < 0)))) {
-      const backup = unusedBackupPath(savedFile);
-      throw new LogoutLocalStateError(
-        `this computer's saved space state at ${savedFile} could not be read before sign-out; nothing was disconnected or cleared`,
-        `move ${savedFile} aside with \`mv ${shellPath(savedFile)} ${shellPath(backup)}\` (or restore it from backup), then retry \`${retryCmd}\``,
-        { file: "account-spaces", fix: "damaged" },
-        savedFile,
-      );
-    }
-    savedSpaces = raw.spaces as SavedAccountSpaceMap;
-  }
-
-  let entries: MeshEntry[];
-  let unusable: ReturnType<typeof readMeshRegistry>["unusable"];
-  try {
-    ({ entries, unusable } = withScopedCotalHome(home, () => readMeshRegistry()));
-  } catch (error) {
-    const meshPath = isMeshRegistryError(error) ? error.file : join(home, "meshes");
-    const perm = isMeshRegistryError(error) && error.refusal === "PERMISSION_DENIED";
-    const backup = perm ? undefined : unusedBackupPath(meshPath);
-    const remedy = perm
-      ? `run \`chmod u+rx ${shellPath(meshPath)}\`, then retry \`${retryCmd}\``
-      : `move ${meshPath} aside with \`mv ${shellPath(meshPath)} ${shellPath(backup!)}\`, then retry \`${retryCmd}\``;
-    throw new LogoutLocalStateError(
-      `the local space registry at ${meshPath} could not be read before sign-out; nothing was disconnected or cleared`,
-      remedy,
-      { file: "meshes", fix: perm ? "permissions" : "damaged" },
-      meshPath,
-    );
-  }
-  if (unusable.length > 0) {
-    const first = unusable[0]!;
-    const allPermission = unusable.every(u => u.refusal === "PERMISSION_DENIED");
-    const reserved = new Set<string>();
-    const step = unusable
-      .map(u => u.refusal === "PERMISSION_DENIED"
-        ? `chmod u+r ${shellPath(u.file)}`
-        : `mv ${shellPath(u.file)} ${shellPath(unusedBackupPath(u.file, reserved))}`)
-      .join(" && ");
-    const remedy = allPermission
-      ? `run \`${step}\`, then retry \`${retryCmd}\``
-      : `move ${first.file} aside with \`${step}\` (or restore it from backup), then retry \`${retryCmd}\``;
-    throw new LogoutLocalStateError(
-      `the local space registry record at ${first.file} could not be read before sign-out; nothing was disconnected or cleared`,
-      remedy,
-      { file: "meshes", fix: allPermission ? "permissions" : "damaged" },
-      first.file,
-    );
-  }
-
-  return { normalized, daemonEntries, savedSpaces, entries };
-}
-
 export function readStoppedLogoutHoldings(home: string, idp: string, sub: string | undefined): {
   readonly heldSpaces: readonly string[];
   readonly hasOwnerSavedRows: boolean;
@@ -428,6 +285,7 @@ function classifyManagerSpaceRecordError(
   space: string,
   normalized: string,
   error: unknown,
+  blocked?: AccessBlock[],
 ): LogoutErrorEnvelope {
   const retryCmd = logoutRetryCommand(normalized);
   const spaceDir = join(home, "daemon", spaceSegment(space));
@@ -450,6 +308,7 @@ function classifyManagerSpaceRecordError(
     }
   }
   const backup = perm ? undefined : unusedBackupPath(targetFile);
+  if (perm) blocked?.push({ path: targetPath, folder: expectDir, bits: expectDir ? 0o700 : 0o600 });
   return {
     code: "MANAGER_UNAVAILABLE",
     outcome: "refused",
@@ -465,6 +324,7 @@ function validateHostedSpaceRecordsForLogout(
   home: string,
   space: string,
   normalized: string,
+  blocked?: AccessBlock[],
 ): LogoutErrorEnvelope | undefined {
   const spaceDir = join(home, "daemon", spaceSegment(space));
   try {
@@ -474,12 +334,13 @@ function validateHostedSpaceRecordsForLogout(
     }
     if (dirStat) readdirSync(spaceDir);
   } catch (error) {
-    return classifyManagerSpaceRecordError(home, space, normalized, error);
+    return classifyManagerSpaceRecordError(home, space, normalized, error, blocked);
   }
   try {
     readManagerCleanup(home, space);
   } catch (error) {
-    return classifyManagerSpaceRecordError(home, space, normalized, error);
+    const failure = classifyManagerSpaceRecordError(home, space, normalized, error, blocked);
+    if (!blocked || failure.detail?.fix !== "permissions") return failure;
   }
   for (const [name, isRefusal] of [["manager-host.json", false], ["manager-refusal.json", true]] as const) {
     const file = join(spaceDir, name);
@@ -490,7 +351,8 @@ function validateHostedSpaceRecordsForLogout(
         throw new Error(`invalid hosted Manager record: ${file}`);
       }
     } catch (error) {
-      return classifyManagerSpaceRecordError(home, space, normalized, new Error(`invalid hosted Manager record: ${file}`, { cause: error }));
+      const failure = classifyManagerSpaceRecordError(home, space, normalized, new Error(`invalid hosted Manager record: ${file}`, { cause: error }), blocked);
+      if (!blocked || failure.detail?.fix !== "permissions") return failure;
     }
   }
   return undefined;
@@ -686,7 +548,7 @@ export async function readDaemonLogoutReview(opts: Omit<LogoutScope, "normalized
   const read = async (): Promise<LogoutReviewOutcome> => {
     if (opts.localOnly && !probeCurrentLogoutLocalStateFailure(opts.home, scope.normalized)) return localOnlyStateChanged();
     const outcome = await makeLogoutReview(scope);
-    if (!outcome.ok) return outcome;
+    if (!outcome.ok) return { ok: false, error: withLogoutAccess(opts.home, scope.normalized, outcome.error) };
     const tooLarge = reviewTooLarge(outcome.result);
     return tooLarge ? { ok: false, error: tooLarge } : { ok: true, result: outcome.result };
   };
@@ -1460,9 +1322,9 @@ export async function readStoppedDaemonLogoutReview(opts: {
   const normalized = normalizeIdpUrl(opts.idp);
   if (!opts.localOnly) {
     try { loadIdpSession(home, normalized); }
-    catch (error) { return { ok: false, error: sessionReadRefusal(home, error) }; }
+    catch (error) { return { ok: false, error: withLogoutAccess(home, normalized, sessionReadRefusal(home, error)) }; }
     try { readLogoutLocalInputs(home, normalized); }
-    catch (error) { return { ok: false, error: logoutInspectionRefusal(normalized, error) }; }
+    catch (error) { return { ok: false, error: withLogoutAccess(home, normalized, logoutInspectionRefusal(normalized, error)) }; }
   }
   const retryCmd = logoutRetryCommand(normalized);
   const probe = () => verifyStoppedDaemonQuiescence(paths, daemonHome, retryCmd, "observe");
@@ -1492,4 +1354,62 @@ export async function readStoppedDaemonLogoutReview(opts: {
   }
   try { const after = await probe(); return after ? { ok: false, error: after } : outcome; }
   finally { exclusion?.release(); }
+}
+
+type LogoutRepairOutcome = { ok: true; result: FileAccessResult } | { ok: false; error: LogoutErrorEnvelope };
+
+function repairAnswerFits(outcome: LogoutRepairOutcome): boolean {
+  return Buffer.byteLength(encode({ v: DAEMON_PROTOCOL_VERSION, id: "x".repeat(64), ...outcome })) <= MAX_LINE_BYTES;
+}
+
+export function repairLogoutAccess(home: string, idp: string, reviewed: readonly FileAccessTarget[], beforeWrite?: () => void): LogoutRepairOutcome {
+  const { blocked, planned } = collectLogoutAccess(home, normalizeIdpUrl(idp));
+  if (!blocked) return localOnlyStateChanged();
+  const targets = planned?.map(row => row.target);
+  const submitted = new Map(reviewed.map(row => [row.path, row]));
+  if (!planned || !targets || targets.length !== submitted.size || targets.some(row => {
+    const previous = submitted.get(row.path);
+    return !previous || previous.kind !== row.kind || previous.from !== row.from || previous.to !== row.to;
+  })) {
+    const error = { code: "REVIEW_REQUIRED", outcome: "refused", message: "Review which files need access restored before making changes." } as const;
+    const refusal = { ok: false, error: { ...error, ...(targets?.length ? { repair: { targets } } : {}) } } as const;
+    return repairAnswerFits(refusal) ? refusal : { ok: false, error };
+  }
+  if (!repairAnswerFits({ ok: true, result: { kind: "logout-repair", targets: targets.map(row => ({ ...row, outcome: "changed-not-confirmed" })) } })) {
+    return { ok: false, error: { code: "LINE_TOO_LONG", outcome: "refused", message: "The file access repair exceeds the local response limit." } };
+  }
+  beforeWrite?.();
+  return { ok: true, result: applyLogoutAccessPlan(home, planned) };
+}
+
+export async function repairStoppedLogoutAccess(opts: { paths: DaemonPaths; home: string; daemonHome?: string; idp: string; targets: readonly FileAccessTarget[] }): Promise<LogoutRepairOutcome> {
+  const { paths, home, daemonHome, idp, targets } = opts;
+  const retry = logoutRetryCommand(normalizeIdpUrl(idp));
+  let exclusion: ReturnType<typeof excludeLifetime> | undefined;
+  try {
+    try { exclusion = excludeLifetime(paths.lock, false); } catch (error) {
+      if (error instanceof EndpointRefusal && error.code === "LOCK_HELD") return { ok: false, error: stoppedLogoutBusy() };
+      if (!accessDenied(error) && (error as NodeJS.ErrnoException).code !== "ENOENT") return stoppedLocalOnlyLockFailure(paths.lock);
+    }
+    const refusal = await verifyStoppedDaemonQuiescence(paths, daemonHome, retry, "observe");
+    if (refusal) return { ok: false, error: refusal };
+    let outcome: LogoutRepairOutcome;
+    try {
+      outcome = repairLogoutAccess(home, idp, targets, () => {
+        if (exclusion) return;
+        try { exclusion = excludeLifetime(paths.lock); }
+        catch (error) { if (!accessDenied(error) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      });
+    } catch (error) {
+      if (error instanceof EndpointRefusal && error.code === "LOCK_HELD") return { ok: false, error: stoppedLogoutBusy() };
+      return stoppedLocalOnlyLockFailure(paths.lock);
+    }
+    if (outcome.ok && !exclusion) {
+      try {
+        exclusion = excludeLifetime(paths.lock);
+        await verifyStoppedDaemonQuiescence(paths, daemonHome, retry, "observe");
+      } catch { /* An attempted write must still report its exact result. */ }
+    }
+    return outcome;
+  } finally { exclusion?.release(); }
 }

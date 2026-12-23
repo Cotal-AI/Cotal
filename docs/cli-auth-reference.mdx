@@ -653,6 +653,10 @@ session stays valid until it expires or is revoked at the provider, and the rece
 `logout` does not seed or refresh connectors, so a connector
 install problem does not keep the cached login.
 
+If local permissions prevent sign-out, the terminal shows the command to restore access. In the
+desktop app, you can review which files and folders need access restored and approve that change
+separately. After restoring access, review sign-out again.
+
 Signing out on a computer logs that computer out. If agents are running for the account's
 spaces on this computer, `cotal logout` shows the list and asks for confirmation in a terminal.
 Without a terminal, it refuses unless `--stop-agents` is passed. That flag shows the list and
