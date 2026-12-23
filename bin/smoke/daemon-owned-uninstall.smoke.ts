@@ -40,10 +40,11 @@
  * ROW lost home with a foreign lock | dry run and real: CONFLICT: the daemon service has an unfinished repair; run `cotal daemon status` to finish it | native writes: none | home: 0700 service-repair.lock | unit and saved receipt: unchanged
  * ROW lost home disable fails | dry run: would-remove | real: OPERATION_UNKNOWN: the native disable request did not confirm completion; its exact user-unit state must be inspected before reconciliation | remedy: check the service with `systemctl --user status <unit>`. Uninstall left <home> in place and may refuse it on another try | native: stop, stop, disable | home: 0700 daemon.lock | unit and saved receipt: unchanged | another try: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed
  * ROW lost home disable fails with another file | dry run: would-remove | real: OPERATION_UNKNOWN: the native disable request did not confirm completion; its exact user-unit state must be inspected before reconciliation | remedy: check the service with `systemctl --user status <unit>`. Uninstall left <home> in place and may refuse it on another try | native: stop, stop, disable | home: 0700 daemon.lock and marker | unit and saved receipt: unchanged | another try: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed
+ * ROW lost home unit changes after the stop | dry run: would-remove | real: OPERATION_UNKNOWN: the service was stopped, but its installation could not be verified again; uninstall did not continue and the unit file was kept | remedy: inspect `cotal daemon status` and the native service for that daemon, then retry the original uninstall command only if removal is still needed. Uninstall left <home> in place and may refuse it on another try | native: stop, stop, disable | home: 0700 daemon.lock | unit: kept with the change | saved receipt: unchanged | another try: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed
  * The recording supervisor stops the exact fixture daemon and observes the unit and receipt at each native stop or disable.
  * The race hook creates the home immediately before uninstall's exclusive mkdir. The foreign lock is held by the live smoke
  * process, so both commands refuse it as an unfinished repair; neither command can use that lock as recovery evidence.
- * Check total: 30 (23 existing checks and 7 lost-home rows).
+ * Check total: 31 (23 existing checks and 8 lost-home rows).
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -68,7 +69,7 @@ import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
 if (process.platform !== "linux") skipSuite("owned uninstall: recording Linux supervisor required");
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const entry = join(repo, "bin/dist/cotal.js");
-const EXPECTED_CHECKS = 30;
+const EXPECTED_CHECKS = 31;
 let checks = 0;
 function pass(line: string): void { checks++; console.log(line); }
 
@@ -410,7 +411,9 @@ catch (error) { process.exit(error.status ?? 1); }
 for (const race of ["R1", "R2", "R3", "R4"] as const)
   pass(`ROW ${race} recovery race | ${recoveryRace(race, true)} | no-swap control: ${recoveryRace(race, false)}`);
 
-type LostUninstall = "absent" | "empty" | "created before the lock" | "with an entry" | "with a foreign lock" | "disable fails" | "disable fails with another file" | "intact";
+type LostUninstall = "absent" | "empty" | "created before the lock" | "with an entry" | "with a foreign lock" | "disable fails" | "disable fails with another file" | "unit changes after the stop" | "intact";
+
+const UNIT_CHANGE = "# changed by hand\n";
 
 function lostUninstallHooks(root: string, fixture: ReturnType<typeof linkedHomeFixture>, pid: number) {
   const { home, unit, env } = fixture;
@@ -429,6 +432,8 @@ if (verb === 'disable' && JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTUR
   writeFileSync(${JSON.stringify(join(home, "marker"))}, 'preserve me\\n');
 try { execFileSync(${JSON.stringify(original)}, args, { stdio: 'inherit' }); }
 catch (error) { process.exit(error.status ?? 1); }
+if (verb === 'disable' && JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, 'utf8')).changeUnitOnDisable)
+  appendFileSync(${JSON.stringify(unit)}, ${JSON.stringify(UNIT_CHANGE)});
 if (verb === 'stop' && !existsSync(${JSON.stringify(join(home, "service-unit.json"))})) {
   try { process.kill(${pid}, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
   const end = Date.now() + 5000;
@@ -491,8 +496,8 @@ async function checkLostUninstall(kind: LostUninstall, fixture: ReturnType<typeo
   source: Buffer, daemon: ReturnType<typeof spawn>, exited: Promise<unknown>) {
   const { home, folder, unit, calls, invoke, invokeWhileReaping } = fixture;
   const intact = kind === "intact";
-  const disableFails = kind === "disable fails" || kind === "disable fails with another file";
-  const initiallyAbsent = kind === "absent" || kind === "created before the lock" || disableFails;
+  const failsAfterStop = kind === "disable fails" || kind === "disable fails with another file" || kind === "unit changes after the stop";
+  const initiallyAbsent = kind === "absent" || kind === "created before the lock" || failsAfterStop;
   const receipt = join(home, "service-unit.json"), savedReceipt = intact ? receipt : join(folder, "service-unit.json");
   const receiptBytes = readFileSync(savedReceipt);
   if (!intact && !initiallyAbsent) mkdirSync(home, { mode: 0o700 });
@@ -513,7 +518,7 @@ async function checkLostUninstall(kind: LostUninstall, fixture: ReturnType<typeo
     const outcome = (reply: ServiceReply) => reply.error ? `${reply.error.code}: ${reply.error.message}` : reply.result?.state;
     const refusal = `${refused.code}: ${refused.message}`;
     assert.equal(outcome(dry), initiallyAbsent || intact ? "would-remove" : refusal);
-    if (disableFails) return await checkLostUninstallRetry(fixture, hooks, source, receiptBytes, exited, kind === "disable fails with another file");
+    if (failsAfterStop) return await checkLostUninstallRetry(fixture, hooks, source, receiptBytes, exited, kind);
     const race = kind === "created before the lock", beforeReal = calls().length;
     const real = await invokeWhileReaping(["uninstall", "--yes"], race ? hooks.extraEnv : undefined);
     if (kind === "absent" || intact) {
@@ -553,20 +558,25 @@ async function checkLostUninstall(kind: LostUninstall, fixture: ReturnType<typeo
 }
 
 async function checkLostUninstallRetry(fixture: ReturnType<typeof linkedHomeFixture>, hooks: ReturnType<typeof lostUninstallHooks>,
-  source: Buffer, receiptBytes: Buffer, exited: Promise<unknown>, anotherFile: boolean) {
-  const { home, folder, unit, context, invoke } = fixture;
+  source: Buffer, receiptBytes: Buffer, exited: Promise<unknown>, kind: LostUninstall) {
+  const { home, folder, unit, context, invoke, invokeWhileReaping } = fixture;
+  const anotherFile = kind === "disable fails with another file", unitChanges = kind === "unit changes after the stop";
+  const unitLeft = unitChanges ? Buffer.concat([source, Buffer.from(UNIT_CHANGE)]) : source;
   const savedReceipt = join(folder, "service-unit.json"), receipt = join(home, "service-unit.json");
   const native = readFileSync(context, "utf8");
-  writeFileSync(context, JSON.stringify({ ...JSON.parse(native), failDisable: true, addMarkerOnDisable: anotherFile }));
-  const real = invoke(["uninstall", "--yes"]);
+  writeFileSync(context, JSON.stringify({ ...JSON.parse(native), failDisable: !unitChanges, addMarkerOnDisable: anotherFile, changeUnitOnDisable: unitChanges }));
+  const real = await invokeWhileReaping(["uninstall", "--yes"]);
   assert.equal(real.error?.code, "OPERATION_UNKNOWN");
-  assert.equal(real.error?.message, "the native disable request did not confirm completion; its exact user-unit state must be inspected before reconciliation");
-  assert.equal(real.error?.remedy, `check the service with \`systemctl --user status ${basename(unit)}\`. Uninstall left ${home} in place and may refuse it on another try`);
+  assert.equal(real.error?.message, unitChanges ? "the service was stopped, but its installation could not be verified again; uninstall did not continue and the unit file was kept"
+    : "the native disable request did not confirm completion; its exact user-unit state must be inspected before reconciliation");
+  const advice = unitChanges ? "inspect `cotal daemon status` and the native service for that daemon, then retry the original uninstall command only if removal is still needed"
+    : `check the service with \`systemctl --user status ${basename(unit)}\``;
+  assert.equal(real.error?.remedy, `${advice}. Uninstall left ${home} in place and may refuse it on another try`);
   const trace = () => readFileSync(hooks.trace, "utf8").trim().split("\n").map(line => JSON.parse(line) as unknown);
   const expected = [["stop", true, false, true], ["stop", true, false, true], ["disable", true, false, true]];
   assert.deepEqual(trace(), expected);
   await exited;
-  assert.deepEqual(readFileSync(unit), source);
+  assert.deepEqual(readFileSync(unit), unitLeft);
   assert.deepEqual(readFileSync(savedReceipt), receiptBytes);
   assert.equal(existsSync(receipt), false);
   assert.equal(lstatSync(home).mode & 0o777, 0o700);
@@ -578,16 +588,16 @@ async function checkLostUninstallRetry(fixture: ReturnType<typeof linkedHomeFixt
   assert.equal(refusal, "CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed");
   assert.deepEqual(trace(), expected);
   assert.deepEqual(folderContents(home), left);
-  assert.deepEqual(readFileSync(unit), source);
+  assert.deepEqual(readFileSync(unit), unitLeft);
   assert.deepEqual(readFileSync(savedReceipt), receiptBytes);
   if (anotherFile) assert.equal(readFileSync(join(home, "marker"), "utf8"), "preserve me\n");
-  return `dry run: would-remove | real: ${real.error.code}: ${real.error.message} | remedy: ${real.error.remedy} | native: stop, stop, disable | home: 0700 daemon.lock${anotherFile ? " and marker" : ""} | unit and saved receipt: unchanged | another try: ${refusal}`;
+  return `dry run: would-remove | real: ${real.error.code}: ${real.error.message} | remedy: ${real.error.remedy} | native: stop, stop, disable | home: 0700 daemon.lock${anotherFile ? " and marker" : ""} | ${unitChanges ? "unit: kept with the change | saved receipt: unchanged" : "unit and saved receipt: unchanged"} | another try: ${refusal}`;
 }
 
 const recoveredStops = await lostUninstallTrial("absent");
 const intactStops = await lostUninstallTrial("intact");
 pass(`ROW lost home absent | dry run: would-remove | real: removed | native: ${recoveredStops} | home: 0700 daemon.lock | unit and receipt: absent | intact control: would-remove, removed, ${intactStops}`);
-for (const kind of ["empty", "created before the lock", "with an entry", "with a foreign lock", "disable fails", "disable fails with another file"] as const)
+for (const kind of ["empty", "created before the lock", "with an entry", "with a foreign lock", "disable fails", "disable fails with another file", "unit changes after the stop"] as const)
   pass(`ROW lost home ${kind} | ${await lostUninstallTrial(kind)}`);
 
 const barrierRoot = mkdtempSync(join(tmpdir(), "dou-lock-"));

@@ -161,7 +161,8 @@ export async function applyDecidedHome<T>(paths: DaemonPaths, daemonHome: string
 }
 
 /** Take the repair lock in the home this uninstall creates. Exclusive creation refuses a home that arrived after the absent read.
- *  A failure keeps its own advice. One that has none, and leaves this folder behind, says what to inspect. */
+ *  A failure that leaves this folder behind keeps its own advice, or says what to inspect when it has none, and adds that another
+ *  try may refuse the folder. */
 export async function withCreatedUninstallHome<T>(state: string, unit: string, apply: (held: HeldRead) => Promise<T>): Promise<T> {
   const hardened = hardenHome(state, { kind: "absent" });
   if (!hardened) throw changedHome(state);
@@ -175,10 +176,11 @@ export async function withCreatedUninstallHome<T>(state: string, unit: string, a
       removeEmptyUninstallHome(state, hardened);
     }
   } catch (error) {
-    if (!isCommandFailure(error) || error.remedy !== undefined || !isCreatedUninstallHome(state, hardened)) throw error;
+    if (!isCommandFailure(error) || !isCreatedUninstallHome(state, hardened)) throw error;
+    const advice = error.remedy ?? `check the service with ${codeSpan(`systemctl --user status ${unit}`)}`;
     throw new CommandFailure(error.outcome, error.code, error.message, {
       ...error, cause: error.cause,
-      remedy: `check the service with ${codeSpan(`systemctl --user status ${unit}`)}. Uninstall left ${state} in place and may refuse it on another try`,
+      remedy: `${advice.replace(/\.$/, "")}. Uninstall left ${state} in place and may refuse it on another try`,
     });
   } finally { closeSync(hardened.fd); }
 }
