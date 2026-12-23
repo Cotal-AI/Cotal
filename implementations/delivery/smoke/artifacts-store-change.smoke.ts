@@ -40,7 +40,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference, referenceBinding } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 25;
+const EXPECTED_CELLS = 26;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -364,6 +364,27 @@ try {
     const done = await readArtifactStoreResidue(store, space);
     check("with the material fixed, the next start finishes the pending change",
       finished === "ok" && done !== undefined && done !== "does not parse" && done.state === "done" && (await marker()) === undefined, { finished, done });
+  }
+
+  // ---- an ended upload whose bytes the store did not let go: the space can still leave that store ----
+  {
+    await share(alice, randomBytes(10_000));
+    const m = (await marker())!, own = await servedIndex(nc, space, store, m.configId);
+    for (const k of await keys(kv.attach)) await kv.attach.delete(k);
+    for (const k of await keys(kv.reserve)) if (!k.startsWith("=u.")) await kv.reserve.delete(k);
+    const uploads = await own.reserve.live("=u.*"), ended = uploads[0]!, earlier = "1".repeat(16);
+    await own.reserve.put(ended.key, { ...ended.json<object>(), left: true }, unfenced);
+    await own.reserve.put(`=u.${"2".repeat(32)}`, { ...ended.json<object>(), left: true, generation: earlier }, unfenced);
+    const holders = await ask("artifactHolders"), from = daemonLog.length;
+    await bindTo(store, B);
+    const moved = await start();
+    const rec = await readArtifactStoreResidue(store, space);
+    const lines = daemonLog.slice(from).filter((l) => /leaves/.test(l));
+    check("an ended upload that left bytes does not hold the space at its store: the store change removes its row, and names each generation in which bytes stay",
+      holders.live === 0 && moved === "ok" && rec !== undefined && rec !== "does not parse" && rec.state === "done" && rec.generation === m.generation
+        && rec.completed?.uploads === uploads.length + 1 && (await own.reserve.live("=u.*")).length === 0
+        && serverA.list("objects/").some((o) => o.key.includes(`/${m.generation}/`)) && lines.some((l) => l.includes(m.generation)) && lines.some((l) => l.includes(earlier)),
+      { holders, moved, rec, uploads: uploads.length, lines });
   }
 
   // ---- no link anywhere ----

@@ -68,6 +68,11 @@ export class DigestLocks {
       if (this.tails.get(digest) === tail) this.tails.delete(digest);
     }
   }
+  /** Run `work` now, or not at all while any other work holds or awaits `digest`: then this answers undefined at once.
+   *  A sweep takes its turns this way, so a request that a store keeps waiting holds up its own digest only. */
+  async ifFree<T>(digest: string, work: () => Promise<T>): Promise<T | undefined> {
+    return this.tails.has(digest) ? undefined : this.run(digest, work);
+  }
 }
 
 /** One request's view of the serve fence: checks before each write, and says `unknown` once any write
@@ -153,12 +158,13 @@ export class ArtifactVerbs {
   putBegin = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsPutBeginOutput> => {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "put-begin");
     const args = sctx.request.args as unknown as ArtifactsPutBeginInput;
-    if (args.size > ARTIFACT_MAX_BYTES) throw notExecuted("resource-exhausted", `put-begin: ${args.size} bytes is over the ${ARTIFACT_MAX_BYTES}-byte artifact limit; nothing was staged`);
     if (args.size === 0) throw notExecuted("bad-request", "put-begin: an artifact holds at least one byte; nothing was staged");
     const { objects } = this.stores("put-begin");
+    const direct = this.deps.direct?.();
+    // Without a direct store the upload is held in this process until its commit.
+    if (direct === undefined && args.size > ARTIFACT_MAX_BYTES) throw notExecuted("resource-exhausted", `put-begin: ${args.size} bytes is over the ${ARTIFACT_MAX_BYTES}-byte artifact limit; nothing was staged`);
     const tooSmall = objects.admits(args.size);
     if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${tooSmall}; nothing was staged`);
-    const direct = this.deps.direct?.();
     if (direct !== undefined) directPutChecks(args, sctx.replyFits !== undefined);
     const begin = async (): Promise<ArtifactsPutBeginOutput> => {
       if (direct !== undefined) {

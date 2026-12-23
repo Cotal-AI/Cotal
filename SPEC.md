@@ -9300,8 +9300,12 @@ as revision 2, whether or not `accept` is sent. No command is added and no capab
 Revision 2 callers are unchanged on a store without the direct path. On a direct store they are
 refused by name, never served through the server.
 
+**Revision 4 (contract note).** The schemas of revision 4 bound `size` and `offset` only as integers of at
+most 2^53 - 1. How large an artifact may be is not part of the contract: the server refuses one it cannot take
+at `put-begin`. No command is added and no capability changes.
+
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
-constant: cluster URN `ai.cotal.artifacts`, revision 3, every input schema closed. Every command is
+constant: cluster URN `ai.cotal.artifacts`, revision 4, every input schema closed. Every command is
 ephemeral and untargeted. The reference serves it from the delivery daemon, only when asked
 (`cotal up --serve artifacts`); a daemon not asked serves nothing new.
 
@@ -9400,19 +9404,24 @@ direct store:
   this space's store needs a client that uploads directly; nothing was staged`. With it, the server
   writes the upload's record before it signs, and the reply carries `upload: {url, headers,
   expiresAt}`: one PUT, with the declared SHA-256, the length, create-only and
-  `content-type: application/octet-stream` signed in.
+  `content-type: application/octet-stream` signed in. The per-artifact limit is the store's own, the
+  largest object that one PUT and one copy can make. The bound on the bytes a lifecycle has staged does not
+  apply, because the server holds none of them; the bound on the number of its uploads does.
 - `put-chunk` is refused: `put-chunk: this space's store takes uploads directly; nothing was staged`.
 - `put-commit` asks the store for its own record of the upload and commits only when it holds a
-  full-object SHA-256 equal to the declared digest and the declared length. A missing upload while its
-  link may still be used is `put-commit: the upload has not arrived at the store; send it, then commit
+  full-object SHA-256 equal to the declared digest and the declared length. While a request on its link may
+  still land, a missing upload is `put-commit: the upload has not arrived at the store; send it, then commit
   again` (`not-executed`), and the upload stays open. An ambiguous answer is `put-commit: the store did
   not answer; retry` (`not-executed`). A mismatch is a named refusal (`… the store holds <n> bytes, not
   the declared <m>`, `… the store recorded no SHA-256 for the upload`, `… the store did not record a
   full-object SHA-256 for the upload`, `… the store does not hold the declared bytes`), the upload
-  ends, and the refusal carries `outcome: unknown` because that is a write. The uploaded object is
-  removed only once its link can no longer start a request, so the link cannot store it again. A store-side `412` or a
+  ends, and the refusal carries `outcome: unknown` because that is a write. When an upload ends, the server
+  empties its uploaded object, and removes the object's key only once no request on the link can land, so the
+  link cannot store the bytes again. An ended upload whose bytes the server could not remove counts for the bound
+  on the number of the lifecycle's uploads until they are gone, or until the space changes its store. A store-side `412` or a
   lost reply to the PUT is not proof of anything: only the store's record decides. A commit retried
-  after a lost reply returns the same `{digest, size}` for at least 7 days. Possession is written only
+  after a lost reply returns the same `{digest, size}` for at least 7 days, or until the space changes its
+  store. Possession is written only
   after the server read back a durable copy of this caller's own upload with the declared SHA-256.
 - `fetch-chunk` without `accept: ["link"]` is refused after the read check: `fetch-chunk: this
   space's store needs a client that downloads directly`. With it, the reply is `{link: {url, headers,
@@ -12154,6 +12163,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-23 | **An artifact as large as the store takes (§13.23), additive.** The `artifacts` cluster advances to revision 4, which bounds `size` and `offset` only as integers of at most 2^53 - 1. On a store that takes bytes directly, the per-artifact limit is the store's own, and the per-lifecycle bound on staged bytes does not apply. A server that holds an upload itself keeps both of its limits. |
 | 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |
 | 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 18. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, first OpenCode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
 | 2026-12-19 | **The auth service sweeps expired sessions, and the ledger's store is named correctly (§13.6, §13.9, §13.12).** The session ledger lives in the dedicated `cotal_sessions_<space>` store, which §13.9 and §13.12 named as the auth store; the store table gains its row and the auth store's row no longer claims the family. The expiry sweep is the auth service's, not the serving manager's, because a manager that crashed is exactly the case the sweep exists for. It walks `session.>` with the leader-served `STREAM.MSG.GET` and holds no consumer on that stream in any form, re-reads each key before it acts, pins each write to the revision it read, revokes a credential before it marks the row, and never deletes a row: a deletion marker under `session.>` is corruption and is reported, because a deleted row takes both credential ids with it. The idle-work census reads the same store the same way. |

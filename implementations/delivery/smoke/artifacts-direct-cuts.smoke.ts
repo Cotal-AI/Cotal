@@ -42,7 +42,7 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
   ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ENDPOINT,
-  artifactAttachBucket, artifactReserveBucket, artifactsClusterArtifacts, EpEnvelopeError, isReachable, principalKey, setupSpaceStreams, type EpServeContext, type SecretStore,
+  artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, artifactsClusterArtifacts, EpEnvelopeError, isReachable, principalKey, setupSpaceStreams, type EpServeContext, type SecretStore,
 } from "@cotal-ai/core";
 import { readDirectMaterialSnapshot, snapshotMaterialReader } from "@cotal-ai/workspace";
 import { referenceDirectStore, referenceServer, stopReferenceServers, type ReferenceDirect } from "@cotal-ai/reference-direct-store";
@@ -55,14 +55,14 @@ import { DirectIndex } from "../src/artifact-direct-index.js";
 import { DirectCharges } from "../src/artifact-direct-charges.js";
 import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
-import { sweepOnce } from "../src/artifact-sweep.js";
+import { sweepOnce, UNCONFIRMED_COMMIT_EVENT } from "../src/artifact-sweep.js";
 import { currentGeneration, directPutCommit, type DirectDeps, type DirectHoldPoint } from "../src/artifact-direct.js";
 import { attachmentIndexKey, attachmentKey, directGenerationKey, directPointerKey, principalDigestKey } from "../src/artifact-keys.js";
 import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 42;
+const EXPECTED_CELLS = 58;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -190,11 +190,11 @@ try {
     const firstPut = await send(b, bytes);
     await commit(alice, b.uploadId);
     const secondPut = await send(b, bytes);
-    const stageKeys = (await keys(`staging/${seg}/`)).filter((k) => k.endsWith(b.uploadId));
-    check("an upload link used again after its commit, before it expires, is refused (412) and stores nothing",
-      firstPut === 200 && secondPut === 412 && stageKeys.length <= 1, { firstPut, secondPut, stageKeys: stageKeys.length });
+    const stageKeys = objectServer.list(`staging/${seg}/`).filter((o) => o.key.endsWith(b.uploadId));
+    check("an upload link used again after its commit, before it expires, is refused (412) and stores nothing: the key stays, without its bytes",
+      firstPut === 200 && secondPut === 412 && stageKeys.length === 1 && stageKeys[0]!.size === 0, { firstPut, secondPut, stageKeys });
     // Once the link is spent, the stray pass removes the stage.
-    clock += 11 * 60 * 1000;
+    clock += 12 * 60 * 1000;
     await dsweep();
     const after = (await keys(`staging/${seg}/`)).filter((k) => k.endsWith(b.uploadId));
     check("once the link is spent, the stray pass removes the committed upload's stage", stageKeys.length === 1 && after.length === 0, { before: stageKeys.length, after: after.length });
@@ -210,6 +210,38 @@ try {
     const committed = await refusal(commit(erin, b.uploadId));
     check("a verified upload commits while its caller's other uploads fill the staging bound: its charge was taken at begin and is not counted again",
       fill.every((r) => r === "ok") && /resource-exhausted/.test(over) && committed === "ok", { fill, over, committed });
+  }
+
+  // ---- what ended uploads leave in the store ----
+  {
+    const fred = who("fred", "f"), bytes = randomBytes(8765), d = sha(bytes);
+    const ids: string[] = [];
+    const held = (prefix: string) => objectServer.list(`${prefix}/${seg}/`).filter((o) => ids.some((id) => o.key.endsWith(id))).reduce((n, o) => n + o.size, 0);
+    for (let i = 0; i < 6; i++) ids.push((await putAll(fred, bytes)).uploadId);
+    check("the same file put and committed six times under one lifecycle leaves the store one copy of it, and no charge",
+      held("staging") === 0 && held("objects") === bytes.length && (await pointer(d))?.uploadId === ids[0] && charges.countOf(fred) === 0, { staged: held("staging"), kept: held("objects"), charged: charges.countOf(fred) });
+
+    // The store stops taking the daemon's writes over a stage.
+    const empty = ref.empty.bind(ref);
+    (ref as unknown as { empty: typeof empty }).empty = () => { throw new Error("the store did not answer"); };
+    const declared = (c: DirectCharges) => { const sums = new Map<string, number>(); c.addTo(sums); return sums.get(fred.owner) ?? 0; };
+    const before = declared(charges);
+    const more = await Promise.all(Array.from({ length: 4 }, () => putAll(fred, bytes)));
+    for (const m of more) ids.push(m.uploadId);
+    const fifth = await refusal(begin(fred, bytes));
+    await dsweep();
+    // A daemon that starts now finds them in the index.
+    const { attachDirect } = await import("../src/artifact-direct-wire.js");
+    const state = { charges: undefined as DirectCharges | undefined, proofFailedFor: undefined, restored: false };
+    await attachDirect({ objects, sweepKv: kv }, kv, state, (await dindex.generation()).value);
+    objects.bindIndex(dindex);
+    const stuck = { staged: held("staging"), charged: charges.countOf(fred), restarted: state.charges!.countOf(fred, "ended"), declared: declared(charges) - before };
+    (ref as unknown as { empty: typeof empty }).empty = empty;
+    await dsweep();
+    const sixth = await refusal(begin(fred, bytes));
+    check("ended uploads whose bytes the store still holds stay charged, across a restart too, so a fifth is refused; the sweep that clears them ends that, and they count for no storage limit",
+      more.every((m) => (m.receipt as { digest: string }).digest === d) && /4 of them ended ones that the store has yet to clear/.test(fifth)
+        && stuck.staged === 4 * bytes.length && stuck.charged === 4 && stuck.restarted === 4 && stuck.declared === 0 && held("staging") === 0 && sixth === "ok", { fifth, stuck, sixth, staged: held("staging") });
   }
 
   // ---- crash after the marker, before finalizing ----
@@ -254,7 +286,7 @@ try {
     await cut.reached; cut.crash();
     await first;
     const mid = await row(b.uploadId);
-    clock += 11 * 60 * 1000;
+    clock += 12 * 60 * 1000;
     const rep = await dsweep();
     const after = await row(b.uploadId);
     const retry = await commit(bob, b.uploadId);
@@ -743,9 +775,311 @@ try {
   {
     const bytes = randomBytes(19_000);
     const b = await begin(carol, bytes);
-    clock += 11 * 60 * 1000;
+    clock += 12 * 60 * 1000;
     const r = await refusal(commit(carol, b.uploadId));
     check("a commit after the link expired and nothing arrived: refused as expired, and the upload ends", /link expired before the bytes arrived/.test(r) && (await row(b.uploadId))?.state === "failed", r);
+  }
+
+  // ---- a large upload that is still on its way after the link expired ----
+  {
+    // 16 MiB take 64 s at the slowest rate that is waited for.
+    const bytes = randomBytes(16 * 1024 * 1024);
+    const b = await begin(carol, bytes);
+    clock += 12 * 60 * 1000;
+    const early = await refusal(commit(carol, b.uploadId));
+    const sent = await send(b, bytes);
+    const late = await refusal(commit(carol, b.uploadId));
+    await dsweep();
+    const kept = await keys(`staging/${seg}/`);
+    clock += 5_000;
+    await dsweep();
+    const left = await keys(`staging/${seg}/`);
+    check("an upload may land for as long as its bytes take after the link expired: a commit before that says it has not arrived, a commit after it lands is done, and the stage stays until then",
+      /has not arrived at the store/.test(early) && sent === 200 && late === "ok" && kept.some((k) => k.endsWith(b.uploadId)) && !left.some((k) => k.endsWith(b.uploadId)), { early, sent, late });
+  }
+
+  // ---- a large upload that never comes ----
+  {
+    const size = 1024 * 1024 * 1024, sendMs = 4096_000, dora = who("dora", "d");
+    const declared = () => { const sums = new Map<string, number>(); charges.addTo(sums); return sums.get(dora.owner) ?? 0; };
+    const before = declared();
+    const b = await verbs.putBegin(s)(ctx(dora, { name: "f.bin", mediaType: "x/y", size, digest: sha(randomBytes(8)), accept: ["link"] })) as { uploadId: string };
+    const counted: number[] = [];
+    // Its hold ends after an hour and the time its bytes take; the sweep ends it an hour later.
+    for (const ms of [60_000, 60 * 60_000 + sendMs, 60 * 60_000 - 120_000, 120_000]) { clock += ms; await dsweep(); counted.push(declared() - before); }
+    check("an upload that never comes counts against the storage limit until the sweep ends it, an hour after its hold",
+      JSON.stringify(counted) === JSON.stringify([size, size, size, 0]) && (await row(b.uploadId))?.state === "failed" && charges.countOf(dora) === 0, { counted });
+  }
+
+  // ---- an upload that is committed while a sweep runs, and one whose second copy stays past the receipt window ----
+  {
+    const gina = who("gina", "g"), bytes = randomBytes(9876), store = ref as unknown as { at: typeof ref.at; empty: typeof ref.empty; remove: typeof ref.remove };
+    const real = { at: ref.at.bind(ref), empty: ref.empty.bind(ref), remove: ref.remove.bind(ref) };
+    const refuse = () => { throw new Error("the store did not answer"); };
+    const late = await begin(gina, bytes);
+    store.at = (g) => { const at = real.at(g); return { ...at, inventory: async () => {
+      const before = await at.inventory();
+      store.at = real.at; store.empty = refuse;
+      await send(late, bytes); await commit(gina, late.uploadId);
+      return before;
+    } }; };
+    await dsweep();
+    const during = { ended: charges.countOf(gina, "ended"), row: await row(late.uploadId) };
+    store.empty = real.empty;
+    await dsweep();
+    check("an upload committed after a sweep listed the store stays charged when the store does not let its bytes go, and the next sweep ends that",
+      during.ended === 1 && during.row?.state === "committed" && during.row.left === true && charges.countOf(gina) === 0 && (await row(late.uploadId))?.left === undefined, { during, after: charges.countOf(gina) });
+
+    store.remove = refuse;
+    const copy = await putAll(gina, bytes);
+    clock += 8 * 24 * 60 * 60 * 1000;
+    const sweep = await refusal(dsweep());
+    const copies = () => objectServer.list(`objects/${seg}/`).filter((o) => o.key.endsWith(copy.uploadId)).length;
+    const stuck = { sweep, copies: copies(), row: await row(copy.uploadId), ended: charges.countOf(gina, "ended") };
+    store.remove = real.remove;
+    await dsweep();
+    const cleared = { copies: copies(), row: await row(copy.uploadId), ended: charges.countOf(gina) };
+    await dsweep();
+    check("the row of an upload whose second copy the store keeps outlives the receipt window, and goes after the copy went",
+      stuck.copies === 1 && stuck.row?.left === true && stuck.ended === 1 && cleared.copies === 0 && cleared.row !== undefined && cleared.row.left === undefined && cleared.ended === 0
+        && (await row(copy.uploadId)) === undefined, { stuck, cleared });
+
+    // Another writer moves the row while its bytes go, so the clearing is not recorded.
+    store.empty = (key, guard) => { store.empty = real.empty; real.empty(key, guard); return moved(); };
+    let moving = "";
+    const moved = async () => { const r = await dindex.upload(moving); await dindex.writeUpload(moving, r, r.value!, () => {}, "the same row again"); };
+    const raced = await begin(gina, bytes);
+    moving = raced.uploadId;
+    await send(raced, bytes); await commit(gina, raced.uploadId);
+    const unrecorded = { left: (await row(raced.uploadId))?.left, ended: charges.countOf(gina, "ended") };
+    await dsweep();
+    check("an upload whose row moved while it was cleared stays charged until a sweep records that its bytes are gone",
+      unrecorded.left === true && unrecorded.ended === 1 && (await row(raced.uploadId))?.left === undefined && charges.countOf(gina) === 0, { unrecorded, after: charges.countOf(gina) });
+
+    // The pointer that would say which copy is the kept one is not the service's own.
+    store.remove = refuse;
+    const second = await putAll(gina, bytes), pointerKey = directPointerKey(sha(bytes));
+    store.remove = real.remove;
+    const own = (await kv.possess.get(pointerKey))!.json<object>();
+    await (await new Kvm(nc).open(artifactPossessBucket(space))).put(pointerKey, JSON.stringify(own));
+    await dsweep();
+    const kept = () => objectServer.list(`objects/${seg}/`).filter((o) => o.key.endsWith(second.uploadId)).length;
+    const unsure = { copies: kept(), left: (await row(second.uploadId))?.left, ended: charges.countOf(gina, "ended") };
+    await kv.possess.put(pointerKey, own, unfenced);
+    await dsweep();
+    check("while the pointer cannot say which copy is kept, a second copy stays and its upload stays charged; both end once it can",
+      unsure.copies === 1 && unsure.left === true && unsure.ended === 1 && kept() === 0 && (await row(second.uploadId))?.left === undefined && charges.countOf(gina) === 0,
+      { unsure, copies: kept(), after: charges.countOf(gina) });
+  }
+
+  // ---- a link that ends later than its row says ----
+  {
+    const ivan = who("ivan", "i"), bytes = randomBytes(2345), store = ref as unknown as { at: typeof ref.at }, real = ref.at.bind(ref);
+    const signed = await begin(ivan, bytes), named = (await row(signed.uploadId))!.linkExpiresAt;
+    const shifted = (ms: number) => { store.at = (g) => { const at = real(g); return { ...at, uploadLink: async (...a) => {
+      const link = await at.uploadLink(...a);
+      return { ...link, expiresAt: new Date(clock + 300_000 + ms).toISOString() };
+    } }; }; };
+    shifted(59_000);
+    const slow = await refusal(begin(ivan, bytes));
+    shifted(61_000);
+    const late = await refusal(begin(ivan, bytes));
+    store.at = real;
+    check("a row never says that its link ends before it does: a link that ends later than the row allows for is not handed out, and its upload keeps no place",
+      named >= Date.parse((signed as unknown as { upload: { expiresAt: string } }).upload.expiresAt) && slow === "ok" && /could not sign an upload link/.test(late) && charges.countOf(ivan) === 2, { named, slow, late, charged: charges.countOf(ivan) });
+  }
+
+  // ---- a store that takes the bytes and then never answers while the uploads are cleared ----
+  {
+    const jana = who("jana", "j"), store = ref as unknown as { empty: typeof ref.empty }, real = ref.empty.bind(ref);
+    let asked = 0;
+    store.empty = () => { asked++; return new Promise<void>(() => {}) as unknown as void; };
+    const files = [randomBytes(1111), randomBytes(2222)], started = Date.now();
+    const puts = await Promise.all(files.map((bytes) => putAll(jana, bytes)));
+    const replied = Date.now() - started, before = asked;
+    const never = await begin(jana, randomBytes(3333));
+    clock += 3 * 60 * 60 * 1000;
+    // Emptying is not asked for once the link is spent, so the rows are kept young for this sweep.
+    for (const p of puts) { const r = await dindex.upload(p.uploadId); await dindex.writeUpload(p.uploadId, r, { ...r.value!, linkExpiresAt: clock }, () => {}, "a younger link"); }
+    const from = Date.now();
+    await dsweep();
+    const swept = { ms: Date.now() - from, asked: asked - before, never: (await row(never.uploadId))?.state, charged: charges.countOf(jana, "ended") };
+    store.empty = real;
+    await dsweep();
+    check("a store that never answers holds up a commit's reply and a sweep for seconds: the sweep asks twice and goes on, and the uploads stay charged until it answers",
+      puts.every((p, i) => (p.receipt as { digest: string }).digest === sha(files[i]!)) && replied < 9_000 && swept.ms < 14_000 && swept.asked === 2 && swept.never === "failed" && swept.charged >= 2 && charges.countOf(jana) === 0,
+      { replied, swept, after: charges.countOf(jana) });
+  }
+
+  // ---- removals that never answer, or are refused, sweep after sweep, beside ones that work ----
+  {
+    const kate = who("kate", "k"), store = ref as unknown as { empty: typeof ref.empty; remove: typeof ref.remove }, real = { empty: ref.empty.bind(ref), remove: ref.remove.bind(ref) };
+    const bytes = randomBytes(4444), d = sha(bytes), unheld = [randomBytes(555), randomBytes(666)];
+    await putAll(kate, bytes); await confirm(kate, "team.kate", d);
+    const [silent, refused] = [await putAll(kate, unheld[0]!), await putAll(kate, unheld[1]!)];
+    const refuse = () => { throw new Error("the store did not answer"); };
+    store.empty = store.remove = refuse;
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) ids.push((await putAll(kate, bytes)).uploadId);
+    // Their links are spent and nothing holds the other two files any more.
+    clock += ARTIFACT_RESERVATION_TTL_MS + 60_000;
+    store.empty = real.empty;
+    const never = (key: string) => key.endsWith(silent.uploadId) || (key.startsWith("staging/") && key.endsWith(ids[0]!)) || (key.startsWith("objects/") && key.endsWith(ids[1]!));
+    let asked: string[] = [];
+    store.remove = (key, guard) => {
+      if (never(key)) { asked.push(key); return new Promise<void>(() => {}) as unknown as void; }
+      if (key.startsWith("objects/") && key.endsWith(refused.uploadId)) refuse();
+      real.remove(key, guard);
+    };
+    const states = async () => Promise.all(ids.map(async (id) => (await row(id))?.left === true));
+    const copies = () => ids.map((id) => objectServer.list(`objects/${seg}/`).filter((o) => o.key.endsWith(id)).length);
+    const log: string[] = [];
+    const pass = async () => {
+      asked = [];
+      const from = Date.now(), report = await dsweep({ log: (l) => log.push(l) }).then(() => "ok", (e: Error) => e.message);
+      return { report, ms: Date.now() - from, asked: asked.length, twice: asked.length - new Set(asked).size, left: await states(), copies: copies(), charged: charges.countOf(kate, "ended") };
+    };
+    const one = await pass(), two = await pass();
+    const pointers = async () => Promise.all(unheld.map(async (b) => (await pointer(sha(b)))?.state));
+    const during = await pointers(), fits = await refusal(begin(kate, bytes));
+    store.remove = real.remove;
+    const three = await pass();
+    check("removals that never answer cost a sweep seconds and are asked for once in it; the next sweep clears the others, a second copy goes although its upload's stage does not, and a refused removal ends no sweep",
+      one.report === "ok" && two.report === "ok" && one.ms < 25_000 && two.ms < 25_000 && one.asked >= 3 && one.twice === 0 && two.twice === 0 && one.charged === 4 && JSON.stringify(one.copies) === "[0,1,1,1]" && JSON.stringify(two.copies) === "[0,1,0,0]"
+        && JSON.stringify(two.left) === "[true,true,false,false]" && two.charged === 2 && fits === "ok" && JSON.stringify(during) === '["deleting","deleting"]' && log.some((l) => /refused to remove a file that nothing holds/.test(l))
+        && three.left.every((l) => !l) && three.charged === 0 && (await pointers()).every((p) => p === undefined) && (await pointer(d))?.state === "kept",
+      { one, two, three, during, after: await pointers(), fits, log });
+  }
+
+  // ---- a store that throws before it makes a request ----
+  {
+    const mona = who("mona", "m"), store = ref as unknown as { at: typeof ref.at; empty: typeof ref.empty; remove: typeof ref.remove };
+    const real = { at: ref.at.bind(ref), empty: ref.empty.bind(ref), remove: ref.remove.bind(ref) };
+    const bytes = randomBytes(3131), d = sha(bytes), unheld = randomBytes(1313);
+    await putAll(mona, bytes); await confirm(mona, "team.mona", d);
+    const dropped = await putAll(mona, unheld);
+    store.empty = store.remove = () => { throw new Error("the store did not answer"); };
+    const second = await putAll(mona, bytes);
+    store.empty = real.empty; store.remove = real.remove;
+    clock += ARTIFACT_RESERVATION_TTL_MS + 60_000;
+    const unconfigured = (): never => { throw new Error("the store is not configured"); };
+    store.at = (g) => { const at = real.at(g); return { ...at, removeStaged: unconfigured, removeDurable: (digest, id, guard) => (id === dropped.uploadId ? unconfigured() : at.removeDurable(digest, id, guard)) }; };
+    const copies = () => objectServer.list(`objects/${seg}/`).filter((o) => o.key.endsWith(second.uploadId)).length;
+    const log: string[] = [], had = copies();
+    const one = await dsweep({ log: (l) => log.push(l) }).then(() => "ok", (e: Error) => e.message);
+    const during = { copies: copies(), left: (await row(second.uploadId))?.left, dropped: (await pointer(sha(unheld)))?.state, charged: charges.countOf(mona, "ended") };
+    store.at = real.at;
+    await dsweep();
+    check("a removal that throws before it makes a request counts as refused: the sweep goes on, and a second copy goes although its upload's stage does not",
+      one === "ok" && had === 1 && during.copies === 0 && during.left === true && during.dropped === "deleting" && during.charged === 1 && log.some((l) => /refused to remove a file that nothing holds \(the store is not configured\)/.test(l))
+        && (await row(second.uploadId))?.left === undefined && (await pointer(sha(unheld))) === undefined && charges.countOf(mona) === 0 && (await pointer(d))?.state === "kept",
+      { one, had, during, log, after: charges.countOf(mona) });
+  }
+
+  // ---- a commit that the store keeps waiting, while the sweep runs beside it with the daemon's own lock ----
+  {
+    const nora = who("nora", "n"), store = ref as unknown as { at: typeof ref.at; empty: typeof ref.empty; remove: typeof ref.remove };
+    const real = { at: ref.at.bind(ref), empty: ref.empty.bind(ref), remove: ref.remove.bind(ref) };
+    const bytes = randomBytes(5151), d = sha(bytes), other = randomBytes(1515);
+    await putAll(nora, bytes); await confirm(nora, "team.nora", d);
+    store.empty = store.remove = () => { throw new Error("the store did not answer"); };
+    const [ended, free] = [await putAll(nora, bytes), await putAll(nora, other)];
+    store.empty = real.empty; store.remove = real.remove;
+    clock += ARTIFACT_RESERVATION_TTL_MS + 60_000;
+    const waiting = await begin(nora, bytes); await send(waiting, bytes);
+    let answer!: () => void, reached!: () => void;
+    const answered = new Promise<void>((r) => { answer = r; }), asked = new Promise<void>((r) => { reached = r; });
+    store.at = (g) => { const at = real.at(g); return { ...at, staged: async (id) => { if (id === waiting.uploadId) { reached(); await answered; } return at.staged(id); } }; };
+    const committing = commit(nora, waiting.uploadId);
+    await asked;
+    const from = Date.now();
+    const outcome = await Promise.race([
+      sweepOnce({ space, objects, kv: sweepKv, locks, fence: () => {}, emit: () => {}, now, direct: (_now, given) => dsweep({ locks: given }) }).then(() => "ok", (e: Error) => e.message),
+      new Promise<string>((r) => setTimeout(() => r("the sweep still waits"), 20_000)),
+    ]);
+    const during = { outcome, ms: Date.now() - from, ended: (await row(ended.uploadId))?.left, free: (await row(free.uploadId))?.left, other: await pointer(sha(other)) };
+    answer();
+    const receipt = await committing as { digest: string };
+    store.at = real.at;
+    await dsweep({ locks });
+    check("a commit that the store keeps waiting holds up its own file only: the sweep passes that file by and does the rest, and a sweep after the commit clears it",
+      outcome === "ok" && during.ended === true && during.free === undefined && during.other === undefined && receipt.digest === d && (await row(ended.uploadId))?.left === undefined
+        && (await pointer(d))?.state === "kept" && charges.countOf(nora) === 0, { during, receipt, after: charges.countOf(nora) });
+  }
+
+  // ---- a request that holds a digest only while a sweep looks for lapsed reservations ----
+  {
+    const omar = who("omar", "o"), bytes = randomBytes(2718), d = sha(bytes);
+    await putAll(omar, bytes);
+    clock += ARTIFACT_RESERVATION_TTL_MS + 60_000;
+    const events: string[] = [];
+    const sweep = (locks: DigestLocks, before = async () => {}) => sweepOnce({ space, objects, kv: sweepKv, locks, fence: () => {}, emit: (e) => { if (e.digest === d) events.push(e.event); }, now,
+      direct: async (_now, given) => { await before(); return dsweep({ locks: given }); } });
+    const locks = new DigestLocks();
+    let release!: () => void;
+    const held = locks.run(d, () => new Promise<void>((r) => { release = r; }));
+    await sweep(locks, async () => { release(); await held; });
+    const rows = await callerRows(d, omar);
+    const passedBy = { events: [...events], state: (await pointer(d))?.state, reservation: rows.reservation.value !== undefined, possession: rows.possession.value !== undefined };
+    await sweep(locks);
+    check("a request that holds a file only while a sweep looks for lapsed reservations costs no audit event: that sweep leaves the file and its rows, and the next gives the event once and removes them",
+      passedBy.events.length === 0 && passedBy.state === "kept" && passedBy.reservation && passedBy.possession
+        && JSON.stringify(events) === JSON.stringify([UNCONFIRMED_COMMIT_EVENT]) && (await pointer(d)) === undefined, { passedBy, events, after: (await pointer(d))?.state });
+  }
+
+  // ---- spent stage keys and stray copies whose removals fail, while new ones keep coming ----
+  {
+    const lena = who("lena", "l"), store = ref as unknown as { remove: typeof ref.remove }, real = ref.remove.bind(ref);
+    const spent = async (n: number) => { const ids: string[] = []; for (let i = 0; i < n; i++) ids.push((await putAll(lena, randomBytes(700 + i))).uploadId); clock += 20 * 60 * 1000; return ids; };
+    const silent = new Set<string>(), refused = new Set<string>();
+    store.remove = (key, guard) => {
+      const id = key.split("/").at(-1)!;
+      if (silent.has(id)) return new Promise<void>(() => {}) as unknown as void;
+      if (refused.has(id)) throw new Error("the store refused");
+      real(key, guard);
+    };
+    const left = (ids: string[]) => ids.filter((id) => objectServer.list(`staging/${seg}/`).some((o) => o.key.endsWith(id))).length;
+    const old = await spent(5);
+    silent.add(old[0]!); silent.add(old[1]!); refused.add(old[2]!);
+    await dsweep();
+    await dsweep();
+    const kept = [left(old.slice(0, 2)), left(old.slice(2, 3)), left(old.slice(3))];
+    // The first one would go now, but two new ones do not answer either.
+    const fresh = await spent(2);
+    silent.delete(old[0]!); for (const id of fresh) silent.add(id);
+    await dsweep();
+    const turn = [left(old.slice(0, 1)), left(old.slice(1, 2)), left(fresh)];
+    // One request a line: the refused one uses up its own turn, and no turn of a stray copy.
+    silent.clear();
+    const generation = (await dindex.generation()).value!.generation, stray = `objects/${seg}/${generation}/${"ab".repeat(32)}/${"c".repeat(32)}`;
+    ref.server.write(stray, randomBytes(10), {});
+    await dsweep({ strayBatch: 1 });
+    const copyGone = (await keys(stray)).length === 0;
+    for (let i = 0; i < 3; i++) await dsweep({ strayBatch: 1 });
+    const last = [left(old.slice(2, 3)), left([...old.slice(0, 2), ...old.slice(3), ...fresh])];
+    store.remove = real;
+    await dsweep();
+    check("spent stage keys whose removals fail keep neither the others nor an old one from their turn, also while new ones fail, and use up no turn of a stray copy",
+      JSON.stringify(kept) === "[2,1,0]" && JSON.stringify(turn) === "[0,1,2]" && copyGone && JSON.stringify(last) === "[1,0]" && left([...old, ...fresh]) === 0, { kept, turn, copyGone, last, end: left([...old, ...fresh]) });
+  }
+
+  // ---- an upload so large that a request on its link can land after the receipt window ----
+  {
+    const hugo = who("hugo", "h"), bytes = randomBytes(3456), day = 24 * 60 * 60 * 1000;
+    const b = await putAll(hugo, bytes);
+    const r = await dindex.upload(b.uploadId);
+    // 200 GiB at 256 KiB a second is nine and a half days.
+    await dindex.writeUpload(b.uploadId, r, { ...r.value!, size: 200 * 1024 ** 3 }, () => {}, "a larger upload");
+    const stage = () => objectServer.list(`staging/${seg}/`).filter((o) => o.key.endsWith(b.uploadId)).map((o) => o.size);
+    clock += 8 * day;
+    await dsweep(); await dsweep();
+    const early = { row: (await row(b.uploadId))?.state, stage: stage(), charged: charges.countOf(hugo), again: await send(b, bytes),
+      receipt: await commit(hugo, b.uploadId).then((o) => (o as { digest: string }).digest, (e: Error) => e.message) };
+    clock += 2 * day;
+    await dsweep(); await dsweep();
+    check("the row of an ended upload and its stage's empty key stay past the receipt window while a request on its link can still land, uncharged, a retried commit gets its receipt, and both go after that",
+      early.row === "committed" && JSON.stringify(early.stage) === "[0]" && early.charged === 0 && early.again === 412 && early.receipt === sha(bytes) && (await row(b.uploadId)) === undefined && stage().length === 0,
+      { early, row: await row(b.uploadId), stage: stage() });
   }
 
   // ---- the receipt window ----
@@ -780,14 +1114,14 @@ try {
     const setLike = { objects, sweepKv: kv, directIndex: dindex };
     const origProve = ref.prove.bind(ref);
     (ref as unknown as { prove: typeof origProve }).prove = async () => { throw new Error("the store refused"); };
-    const hook = directSweepFor(setLike, state, new DigestLocks(), () => {}, () => {});
-    await hook.direct!(clock);
-    await hook.direct!(clock + 25 * 60 * 60 * 1000);
+    const hook = directSweepFor(setLike, state, () => {}, () => {});
+    await hook.direct!(clock, new DigestLocks());
+    await hook.direct!(clock + 25 * 60 * 60 * 1000, new DigestLocks());
     const failedNow = state.proofFailedFor === ref.configId;
     // What serveState reports for this bound set, through the function it uses.
     const reportedFailed = proofFailedOf(referenceDirectStore, objects, state);
     (ref as unknown as { prove: typeof origProve }).prove = origProve;
-    await hook.direct!(clock + 25 * 60 * 60 * 1000 + 5 * 60 * 1000);
+    await hook.direct!(clock + 25 * 60 * 60 * 1000 + 5 * 60 * 1000, new DigestLocks());
     const reportedCleared = proofFailedOf(referenceDirectStore, objects, state);
     check("a failed daily proof refuses new links for that store, and serveState reports proofFailed true; the next passing proof clears both",
       failedNow && state.proofFailedFor === undefined && reportedFailed.proofFailed === true && reportedCleared.proofFailed === false,

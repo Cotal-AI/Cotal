@@ -2,7 +2,10 @@
  * The artifacts sweep (A1, plan section 6). Runs on the `artifact-sweeper` connection of the lease
  * holder only, every pass under the per-digest lock the request path also takes, and re-checks the serve
  * fence before every write. Each step is a delete keyed by digest, so a crash between any two is
- * finished by the next pass.
+ * finished by the next pass. Passes 1 and 2 leave a digest that a request holds to the next sweep: on a store
+ * that takes bytes directly, that request may wait for the store for any time. Where pass 2 left a lapsed
+ * reservation, a direct store's own passes leave the digest too, or they would delete the rows that its audit
+ * event is judged by.
  *
  *  1. An attachment past `expiresAt` and not pinned becomes a tombstone (`state: expired`), so the next
  *     fetch says `artifact expired`; a tombstone 14 days past its own `expiresAt` is deleted, channel row
@@ -45,8 +48,8 @@ export interface SweepDeps {
   /** Throws when the serving generation this sweep runs under has ended. Called immediately before
    *  every write (E18). */
   fence: (what: string) => void;
-  /** On a direct store, its passes (`artifact-direct-sweep.ts`), run in place of passes 3 and 4. */
-  direct?: (now: number) => Promise<DirectSweepReport>;
+  /** On a direct store, its passes (`artifact-direct-sweep.ts`), run in place of passes 3 and 4 with the locks given. */
+  direct?: (now: number, locks: Pick<DigestLocks, "ifFree">) => Promise<DirectSweepReport>;
   /** One `artifact.unconfirmed-commit` event. */
   emit: (event: { event: typeof UNCONFIRMED_COMMIT_EVENT; digest: string; principal: string; lifecycleUid: string }) => void;
   now?: () => number;
@@ -82,7 +85,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
     if (isIndexKey(e.key)) continue;
     let channel: string, digest: string;
     try { ({ channel, digest } = parseAttachmentKey(e.key)); } catch { continue; }
-    await deps.locks.run(digest, async () => {
+    await deps.locks.ifFree(digest, async () => {
       // The sweeper holds no `STREAM.MSG.GET` (plan section 1): every point read here is an exact-key scan.
       const cur = await deps.kv.attach.one(e.key);
       if (cur?.operation !== "PUT") return;
@@ -107,10 +110,13 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   }
 
   // Pass 2: lapsed reservations.
+  const unsettled = new Set<string>();
   for (const e of await deps.kv.reserve.live()) {
     const k = splitPrincipalKey(e.key);
     if (k === undefined || e.json<ReservationRow>().deadline > now) continue;
-    await deps.locks.run(k.digest, async () => {
+    let reached = false;
+    await deps.locks.ifFree(k.digest, async () => {
+      reached = true;
       const cur = await deps.kv.reserve.one(e.key);
       if (cur?.operation !== "PUT") return;
       const live = cur.json<ReservationRow>();
@@ -129,11 +135,12 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         report.unconfirmedCommits++;
       }
     });
+    if (!reached) unsettled.add(k.digest);
   }
 
   // A direct store reclaims through its own passes, claim first.
   if (deps.direct !== undefined) {
-    report.direct = await deps.direct(now);
+    report.direct = await deps.direct(now, { ifFree: async (digest, work) => (unsettled.has(digest) ? undefined : deps.locks.ifFree(digest, work)) });
     return report;
   }
 
