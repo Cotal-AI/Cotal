@@ -904,6 +904,7 @@ export class RunHosting {
   private async takeBack(retrying = false): Promise<boolean> {
     if (this.stopping || this.ctx.canClaimInternally?.() === false) return false;
     let inherited: { runId: string; revision: number; epoch: number; fencingToken: number; source: string; file?: string; admission: RunAdmissionView }[] = [];
+    let elsewhere = 0;
     try {
       inherited = await this.withOperator({}, async (planes, kv) => {
         const out: typeof inherited = [];
@@ -946,6 +947,9 @@ export class RunHosting {
             this.ctx.log(`! run ${runId} stays parked: it was started with --local; resume it from a terminal with \`cotal run resume ${runId} --local\``);
             continue;
           }
+          // Every manager of the space records its runs on this endpoint. The issuing host gives a signerless manager authority only over
+          // runs admitted on its own instance, so asking for another manager's run would refuse and end the scan before this one's runs.
+          if (this.remote && admission.admission.instanceId !== this.ctx.instanceId) { elsewhere++; continue; }
           const activation = await this.withOperator({ runId }, async (reader, _kv, takeoverId) =>
             lastActivation((await replayRunJournal(reader.js, reader.jsm, this.ctx.space, runId, takeoverId)).records), this.stopSignal);
           out.push({ runId, revision: note.revision, epoch: Math.max(status.epoch, activation?.epoch ?? 0) + 1, fencingToken: Math.max(status.fencingToken, activation?.fencingToken ?? 0) + 1, source: program.source, ...(program.file !== undefined ? { file: program.file } : {}), admission });
@@ -959,6 +963,7 @@ export class RunHosting {
       return false;
     }
     if (this.stopping) return true;
+    if (elsewhere > 0) this.ctx.log(`workflow-run boot reconcile: left ${elsewhere} run(s) recorded running to the managers that admitted them`);
     if (inherited.length === 0) {
       await this.continueInterruptedRecovery();
       return true;
