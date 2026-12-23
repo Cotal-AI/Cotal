@@ -2082,6 +2082,20 @@ for (const statusError of ["NOT_RUNNING", "SERVICE_STOPPED", "DAEMON_LOST", "NOT
   });
 }
 
+test("Windows app-only update finishes without pretending to restart a service", async () => {
+  const a = await app({ installed: true, platform: "win32", appVersion: "0.214.1", statusError: "NOT_RUNNING",
+    appReceipt: { schema: 1, from: "0.214.0", target: "0.214.1", phase: "installed", reopen: false, code: 0, outcome: "updated-app-only" } });
+  try {
+    assert.doesNotMatch(a.node("connection-description").textContent ?? "", /Restarting|Checking the background service/);
+    a.advance(31_000);
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("applied-update").hidden, false);
+    assert.equal(a.node("applied-update").textContent, "Updated to Cotal 0.214.1.");
+    assert.equal(a.node("update-repair").hidden, true);
+    assert.doesNotMatch(a.node("settings-update-summary").textContent ?? "", /Restarting|Checking the background service/);
+  } finally { a.dom.window.close(); }
+});
+
 // After an applied update, a status read the bridge marks as finding no service set up is the update finished: there is no
 // service to restart. A mark of true, or none, keeps the restart wait; so does a read made while the window runs an action.
 // Every status read is refused with NOT_RUNNING carrying the row's mark. The harness's own refusal for a computer with no
@@ -3218,6 +3232,44 @@ test("a clipboard failure leaves the approval link selectable until its code exp
   } finally { a.dom.window.close(); }
 });
 
+for (const signedIn of [true, false]) test(`a cold-start space link while ${signedIn ? "signed in" : "signed out"}`, async () => {
+  const link = `cotal://connect?idp=${encodeURIComponent(COTAL_CLOUD_IDP)}&space=sp_other`;
+  const account = signedIn ? { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] } : undefined;
+  const a = await app({ installed: true, connected: signedIn, count: 2, account, link });
+  try {
+    assert.equal(a.calls.some(request => request.op === "login" || request.op === "setup"), false);
+    assert.equal(a.node("link-context").hidden, signedIn);
+    if (signedIn) {
+      assert.equal(a.node<HTMLSelectElement>("space").value, "other");
+      assert.equal(a.node("space-panel").hidden, false);
+      assert.equal(a.node<HTMLButtonElement>("connect").disabled, false);
+      assert.equal(a.node("connect").textContent, "Add to Other team");
+    } else {
+      assert.equal(a.node("sign-in-panel").hidden, false);
+      assert.match(a.node("link-context").textContent ?? "", /Sign in below to continue\./);
+    }
+  } finally { a.dom.window.close(); }
+});
+
+for (const target of ["sp_other", "missing_space"]) test(`a signed-in space link gives a visible result for ${target}`, async () => {
+  const account = { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] };
+  const a = await app({ installed: true, connected: true, count: 2, account });
+  try {
+    await a.emit("deep-link://new-url", [`cotal://connect?idp=${encodeURIComponent(COTAL_CLOUD_IDP)}&space=${target}`]);
+    assert.equal(a.calls.some(request => request.op === "login" || request.op === "setup"), false);
+    if (target === "sp_other") {
+      assert.equal(a.node<HTMLSelectElement>("space").value, "other");
+      assert.equal(a.node("add-space-panel").hidden, false);
+      assert.equal(a.node("connect").textContent, "Add to Other team");
+      await a.click("connect");
+      assert.ok(a.calls.some(request => request.op === "setup" && request.space === "other"));
+    } else {
+      assert.equal(a.node("notice").hidden, false);
+      assert.equal(a.node("notice").textContent, "The requested space is not available to this account. Ask its owner for access, then open the link again.");
+    }
+  } finally { a.dom.window.close(); }
+});
+
 test("linked first run needs sign-in approval then connect, with one panel and structured progress", async () => {
   const a = await app({ link: `cotal://connect?idp=${encodeURIComponent(COTAL_CLOUD_IDP)}&space=sp_team`, count: 2 });
   try {
@@ -4331,6 +4383,18 @@ test("Enter invokes the visible primary and Escape closes Details", async () => 
   } finally { a.dom.window.close(); }
 });
 
+for (const [status, reason, message, title] of [
+  [400, "authorization-refused", "the provider refused device authorization; check --idp uses the auth base URL and --client-id is accepted by the provider", "The sign-in service refused the request."],
+  [503, "unreachable", "the provider could not be reached", "The sign-in service isn't answering."],
+] as const) test(`device-code HTTP ${status} gives plain sign-in copy and Details`, async () => {
+  const a = await app({ installed: true, serviceControl: request => request.op === "login" ? { outcome: "failed", reason, message } : undefined });
+  try {
+    await a.click("login");
+    assert.doesNotMatch(a.node("refusal-detail").textContent ?? "", /--idp|--client-id/);
+    assert.equal(a.node("connection-title").textContent, title);
+    assert.equal(a.calls.filter(request => request.op === "login").length, 1);
+  } finally { a.dom.window.close(); }
+});
 for (const reason of ["denied", "expired", "unreachable"]) test(`sign-in ${reason} has a designed recovery`, async () => {
   const a = await app({ loginReason: reason });
   try {

@@ -272,6 +272,11 @@ export function serviceNotConfirmed(receipt: AppUpdateReceipt | undefined): bool
   return receipt?.phase === "installed" && receipt.outcome === SERVICE_NOT_CONFIRMED.outcome && receipt.code === SERVICE_NOT_CONFIRMED.code;
 }
 
+/** Windows setup updated the app and found no background service, so there is none to wait for. */
+export function appOnlyUpdate(receipt: AppUpdateReceipt | undefined): boolean {
+  return receipt?.phase === "installed" && receipt.code === 0 && receipt.outcome === "updated-app-only";
+}
+
 export function continuityLoss(receipt: AppUpdateReceipt | undefined): string | undefined {
   if (receipt?.phase !== "installed" || receipt.outcome !== "updated-with-loss" || receipt.continuity?.state !== "lost") return;
   const lost = receipt.continuity.lost ?? [];

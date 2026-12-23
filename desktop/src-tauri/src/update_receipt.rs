@@ -197,6 +197,8 @@ pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Re
     if outcome == "updated" && code == 0 && app_version == receipt.target {
         receipt.phase = "installed".into();
         receipt.reason = None;
+        // Setup found no background service, so there is none to wait for.
+        if result["service"].as_str() == Some("none") { receipt.outcome = Some("updated-app-only".into()); }
         return (receipt, None);
     }
     if matches!(outcome, "started-unconfirmed" | "updated-with-loss") && code == 23 && app_version == receipt.target {
@@ -471,6 +473,12 @@ mod tests {
         let (installed, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&updated)));
         assert_eq!(installed.phase, "installed");
         assert!(installed.reason.is_none());
+        assert!(reason.is_none());
+        let app_only = serde_json::json!({"schema":1,"outcome":"updated","code":0,"service":"none","toVersion":"0.164.9"});
+        let (installed_app_only, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&app_only)));
+        assert_eq!(installed_app_only.phase, "installed");
+        assert_eq!(installed_app_only.outcome.as_deref(), Some("updated-app-only"));
+        assert_eq!(installed_app_only.code, Some(0));
         assert!(reason.is_none());
         let unconfirmed = serde_json::json!({"schema":1,"outcome":"started-unconfirmed","code":23,"message":"Cotal 0.164.9 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status.","toVersion":"0.164.9"});
         let (code23, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&unconfirmed)));
