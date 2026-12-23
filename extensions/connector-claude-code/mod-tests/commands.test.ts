@@ -707,6 +707,15 @@ describe('prompt', () => {
   })
 })
 
+describe('wake', () => {
+  test('submits connector-authored text without owner attribution', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    expect(await ask({ op: 'wake', text: 'Cotal messages are waiting.' })).toEqual({ id: 'r1', op: 'wake', outcome: 'submitted' })
+    expect(record.prompts).toEqual([{ text: 'Cotal messages are waiting.', origin: { kind: 'plugin', name: 'cotal', asUser: false } }])
+  })
+})
+
 describe('steer', () => {
   const STOP = { session_id: 'sdk-session', transcript_path: '/work/session.jsonl', cwd: '/work', hook_event_name: 'Stop' as const, stop_hook_active: false }
   const note = (text: string) => ({ name: 'cotal.steer', data: { text }, content: [{ type: 'text', text: `${STEER_NOTE}\n\n${text}` }] })

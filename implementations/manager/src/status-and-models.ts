@@ -377,6 +377,9 @@ export class StatusAndModels {
       const presenceIdentityVerified = this.parts.seatStop.isOwnPresence(a, seen);
       const providerMeta = seen?.card.meta?.provider;
       const provider = typeof providerMeta === "string" && providerMeta ? providerMeta : undefined;
+      const connectorVersionMeta = seen?.card.meta?.["claudeConnectorVersion"];
+      const claudeVersionMeta = seen?.card.meta?.["claudeVersion"];
+      const commandReaderMeta = seen?.card.meta?.["claudeCommandReader"];
       // The harness-reported condition beside the mesh status (#618): a turn that died upstream reads
       // `waiting` with `rate_limit` here, not a bare `waiting`. Absent when the connector reported none.
       // Projected field by field like `provider`: a malformed peer row must not fail this reply's schema.
@@ -390,6 +393,22 @@ export class StatusAndModels {
               ...(typeof reported.since === "number" && Number.isFinite(reported.since) ? { since: reported.since } : {}),
             }
           : undefined;
+      const liveWakeDiagnostics = reported?.source === "claude-idle-wake"
+        ? { connectorVersion: typeof connectorVersionMeta === "string" ? connectorVersionMeta : a.startupDiagnostics?.connectorVersion ?? "unknown", commandReaderAttached: commandReaderMeta === "attached",
+            ...(a.startupDiagnostics?.startupOutcome ? { startupOutcome: a.startupDiagnostics.startupOutcome } : {}),
+            ...(a.startupDiagnostics?.promptMatched !== undefined ? { promptMatched: a.startupDiagnostics.promptMatched } : {}),
+            ...(typeof claudeVersionMeta === "string" ? { claudeVersion: claudeVersionMeta } : {}),
+            ...(typeof reported.message === "string" && reported.message ? { commandReaderReason: reported.message } : {}) }
+        : undefined;
+      const currentWakeDiagnostics = commandReaderMeta === "attached"
+        ? { connectorVersion: typeof connectorVersionMeta === "string" ? connectorVersionMeta : a.startupDiagnostics?.connectorVersion ?? "unknown",
+            commandReaderAttached: true,
+            ...(a.startupDiagnostics?.startupOutcome ? { startupOutcome: a.startupDiagnostics.startupOutcome } : {}),
+            ...(a.startupDiagnostics?.promptMatched !== undefined ? { promptMatched: a.startupDiagnostics.promptMatched } : {}),
+            ...(typeof claudeVersionMeta === "string" ? { claudeVersion: claudeVersionMeta } : {}) }
+        : liveWakeDiagnostics;
+      const liveStartupNotice = reported?.source === "claude-idle-wake" && typeof reported.message === "string"
+        ? `no proven idle wake: ${reported.message}` : undefined;
       // The seat's last harness-reported work progress (#618). `ts` is only its heartbeat, so a turn
       // that stopped advancing reads as an old `activeAt` beside a live process. Absent when none was reported.
       const activeAtReported = seen?.activeAt;
@@ -418,7 +437,8 @@ export class StatusAndModels {
         mesh: seen?.status ?? "absent",
         ...(a.joinIssue ? { joinHealth: { state: "degraded" as const, reason: a.joinIssue } } : {}),
         ...(condition ? { condition } : {}),
-        ...(a.startupNotice !== undefined ? { startupNotice: a.startupNotice } : {}),
+        ...(liveStartupNotice ?? a.startupNotice ? { startupNotice: liveStartupNotice ?? a.startupNotice } : {}),
+        ...(currentWakeDiagnostics ?? a.startupDiagnostics ? { startupDiagnostics: currentWakeDiagnostics ?? a.startupDiagnostics } : {}),
         ...(activeAt !== undefined ? { activeAt } : {}),
         // `current` is the only state in which `mesh` is a verdict; the other two are the
         // observer's own condition and travel on the row (older CLIs ignore the field).

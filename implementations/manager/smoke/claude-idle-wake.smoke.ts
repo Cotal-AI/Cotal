@@ -12,16 +12,20 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CotalEndpoint, createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams } from "@cotal-ai/core";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+import nodeAssert from "node:assert/strict";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
 import "../../../extensions/connector-claude-code/dist/index.js";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 
-if (!process.argv.includes("--observe")) throw new Error("this observation runs only with --observe");
+const observe = process.argv.includes("--observe");
 if (process.platform !== "linux") throw new Error("the scripted Claude observation needs the Linux pty runtime");
 
-type LogEntry = { hook?: string; channel?: unknown };
+type LogEntry = { seat?: string; hook?: string; reply?: string; channel?: unknown; commandWake?: boolean };
+const counted = countedAssert(nodeAssert);
+const assert: typeof nodeAssert = counted.assert;
 const here = dirname(fileURLToPath(import.meta.url));
 const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-claude-idle-wake-")));
 const space = `claude-idle-${randomUUID().slice(0, 8)}`;
@@ -50,8 +54,8 @@ try {
   writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
   chmodSync(claude, 0o700);
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
-  const name = "idle-no-channel-seat";
-  writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
+  const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-no-channel-mods-off"];
+  for (const name of names) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
 
@@ -71,21 +75,68 @@ try {
   peer.on("error", () => {});
   await peer.start();
 
-  const started = await manager.startAgent({ name, agent: "claude", events: false });
-  const target = () => peer!.getRoster().find((row) => row.card.name === name);
-  const online = await until(() => target()?.status === "idle", 30_000);
-  const before = entries().filter((entry) => entry.hook === "UserPromptSubmit").length;
-  if (target()) await peer.unicastAttributed(target()!.card.id, "observation-message");
-  await wait(2_000);
-  const after = entries();
-  console.log(JSON.stringify({
-    mode: "observation",
-    spawnAccepted: started.ok === true,
-    startupMarked: started.ok === true && typeof (started.data as { startupNotice?: unknown } | undefined)?.startupNotice === "string",
-    online,
-    channelNotifications: after.filter((entry) => entry.channel !== undefined).length,
-    idleWakePrompts: after.filter((entry) => entry.hook === "UserPromptSubmit").length - before,
-  }));
+  const row = (name: string) => peer!.getRoster().find((item) => item.card.name === name);
+  const sent = async (name: string, text: string): Promise<void> => {
+    const target = row(name);
+    assert.ok(target, `${name} is in the roster`);
+    await peer!.unicastAttributed(target.card.id, text);
+  };
+  if (observe) {
+    const name = names[0]!;
+    const started = await manager.startAgent({ name, agent: "claude", events: false });
+    const online = await until(() => row(name)?.status === "idle", 30_000);
+    const before = entries().filter((entry) => entry.hook === "UserPromptSubmit").length;
+    if (row(name)) await peer.unicastAttributed(row(name)!.card.id, "observation-message");
+    await wait(2_000);
+    const after = entries();
+    console.log(JSON.stringify({ mode: "observation", spawnAccepted: started.ok === true,
+      startupMarked: started.ok === true && typeof (started.data as { startupNotice?: unknown } | undefined)?.startupNotice === "string",
+      online, channelNotifications: after.filter((entry) => entry.channel !== undefined).length,
+      idleWakePrompts: after.filter((entry) => entry.hook === "UserPromptSubmit").length - before }));
+  } else {
+    const started = new Map<string, Awaited<ReturnType<Manager["startAgent"]>>>();
+    for (const name of names) started.set(name, await manager.startAgent({ name, agent: "claude", events: false }));
+    for (const name of names.slice(0, 4)) assert.equal(started.get(name)?.ok, true, `${name} starts with a proven idle wake`);
+    assert.equal(started.get("idle-command-old-no-channel")?.ok, false);
+    assert.match(started.get("idle-command-old-no-channel")?.error ?? "", /older than 2\.1\.330.*Upgrade Claude Code/s);
+    assert.equal(started.get("idle-no-channel-mods-off")?.ok, false);
+    assert.match(started.get("idle-no-channel-mods-off")?.error ?? "", /command reader did not attach.*Enable Claude Code modules/s);
+
+    for (const name of names.slice(0, 4)) assert.ok(await until(() => row(name)?.status === "idle", 10_000), `${name} is idle`);
+    await sent("idle-command-no-channel", "one idle message");
+    assert.ok(await until(() => entries().some((entry) => entry.seat === "idle-command-no-channel" && entry.hook === "UserPromptSubmit" && entry.reply?.includes("one idle message")), 10_000));
+    const first = entries().filter((entry) => entry.seat === "idle-command-no-channel");
+    assert.equal(first.filter((entry) => entry.commandWake).length, 1, "one idle message produces one command wake");
+    assert.equal(first.filter((entry) => entry.channel !== undefined).length, 0, "the channel is not a second wake route");
+
+    await sent("idle-command-channel", "reader and channel");
+    assert.ok(await until(() => entries().some((entry) => entry.seat === "idle-command-channel" && entry.hook === "UserPromptSubmit" && entry.reply?.includes("reader and channel")), 10_000));
+    const both = entries().filter((entry) => entry.seat === "idle-command-channel");
+    assert.equal(both.filter((entry) => entry.commandWake).length, 1, "an admitted channel plus a reader still wakes once");
+    assert.equal(both.filter((entry) => entry.channel !== undefined).length, 0);
+
+    await sent("idle-command-delayed", "first while wake pending");
+    await wait(100);
+    await sent("idle-command-delayed", "second while wake pending");
+    assert.ok(await until(() => entries().some((entry) => entry.seat === "idle-command-delayed" && entry.hook === "UserPromptSubmit" && entry.reply?.includes("second while wake pending")), 10_000));
+    assert.equal(entries().filter((entry) => entry.seat === "idle-command-delayed" && entry.commandWake).length, 1, "a second message joins the in-flight wake");
+
+    await sent("idle-command-busy", "begin busy turn");
+    assert.ok(await until(() => entries().some((entry) => entry.seat === "idle-command-busy" && entry.hook === "UserPromptSubmit"), 10_000));
+    await sent("idle-command-busy", "arrived while busy");
+    assert.ok(await until(() => entries().some((entry) => entry.seat === "idle-command-busy" && entry.hook === "UserPromptSubmit" && entry.reply?.includes("arrived while busy")), 10_000));
+    const busy = entries().filter((entry) => entry.seat === "idle-command-busy");
+    assert.equal(busy.filter((entry) => entry.commandWake).length, 2, "busy delivery waits for the next turn instead of interrupting");
+
+    type StatusRow = { name: string; startupDiagnostics?: { startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; claudeVersion?: string; connectorVersion: string } };
+    const noChannelRows = (manager as unknown as { list(): StatusRow[] }).list().filter((item) => item.name === "idle-command-no-channel");
+    assert.equal(noChannelRows[0]?.startupDiagnostics?.startupOutcome, "ready");
+    assert.equal(noChannelRows[0]?.startupDiagnostics?.promptMatched, false);
+    assert.equal(noChannelRows[0]?.startupDiagnostics?.commandReaderAttached, true);
+    assert.equal(noChannelRows[0]?.startupDiagnostics?.claudeVersion, "2.1.330");
+    assert.ok(noChannelRows[0]?.startupDiagnostics?.connectorVersion);
+    emitSentinel({ passed: counted.cells(), failed: 0 });
+  }
 } finally {
   await peer?.stop().catch(() => {});
   await provisioner?.stop().catch(() => {});

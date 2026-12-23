@@ -19,7 +19,7 @@ dual-purpose MCP server:
 | Outbound, ambient | command lifecycle hooks (`node dist/hook.cjs`) relayed to the connector over its authenticated local control socket (presence, activity) |
 | Outbound, deliberate | MCP tools `cotal_send` / `cotal_dm` / `cotal_anycast` (+ `cotal_feedback`) |
 | Inbound, pull | MCP tool `cotal_inbox` (same server) |
-| Inbound, push | Channel nudge + hook drain (below) |
+| Inbound, push | Command-module or Channel nudge + hook drain (below) |
 
 The manager launches the *real* `claude` (no wrapper):
 
@@ -113,8 +113,9 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   session, for example under a Team or Enterprise organization whose managed settings do not set
   `channelsEnabled: true`, and opens its input screen instead. The runtime then ends its watch
   without a key once the input screen's footer shows `(shift+tab to cycle)` or `? for shortcuts` on
-  two screen reads in a row. That seat gets mesh messages through its hooks only, so a message does
-  not wake it while it is idle. For a `once` seat the answered prompt is not enough: the watch then
+  two screen reads in a row. A standing seat then needs its command reader to attach inside the
+  existing startup bound. Claude Code older than 2.1.330, disabled modules, and Windows cannot supply
+  that path, so the launch fails and names the matching remedy. For a `once` seat the answered prompt is not enough: the watch then
   reads for up to 15 more seconds for Claude's notice that `server:cotal` messages reach the
   session, however many lines a narrow pane wraps it onto, and the seat is served its task only
   after it sees that notice. A seat that opened its
@@ -574,19 +575,20 @@ delivers, the other only wakes:
   surfaced again and flagged as a possible repeat. A duplicate injection is noise; a buried DM stops
   the peer answering at all. A confirmation that lands while a reconnect has the connection down
   is acknowledged once the new connection is bound, so a reconnect on its own repeats nothing.
-- **Channel nudge (wake).** An arriving message fires a `notifications/claude/channel`
-  event that wakes an *idle* session into a turn, so the drain runs *now* instead of at
-  the next prompt. The nudge never acks anything. A nudge that the host rejects is retried with a
-  bounded backoff while anything is still pending. For an idle session it is the only wake source,
-  so dropping it means silence until someone types. When the channel becomes active, the connector
+- **Idle nudge (wake).** When the command reader is attached, an arriving message submits one
+  connector-authored notice through the command module. Otherwise it fires a
+  `notifications/claude/channel` event. One policy chooses the route, so an attached reader and an
+  admitted Channel do not start two turns. The command notice carries no message body and is not an
+  owner turn. The following prompt hook injects and receipts the attributed messages. A nudge never
+  acks anything. A nudge that the host rejects is retried with a bounded backoff while anything is
+  still pending. When the channel becomes active, the connector
   first re-fires a focus mention remembered during startup, otherwise one buffered wake. A rejected
   push keeps its bounded retry, and JetStream redelivery remains the durable backstop for unacked
   inbox items. Neither a redelivery nor that retry repeats a nudge already pushed for that message,
   whether the message had its own nudge or was counted in a batch one, so a session held in a long
   tool call gets one nudge per message. Once a hook frame carries the message, or the push that
   announced it fails, its next redelivery nudges again, so a reply that never reached Claude Code
-  still recovers. If the channel cannot run at all, delivery still waits for the next hook. Live-only
-  traffic has no durable retry.
+  still recovers. Live-only traffic has no durable retry.
 
 **Two priority tiers.** A *directed* message (DM, anycast, or a channel message that
 `@mentions` us) always nudges. *Ambient* channel chatter does not nudge mid-turn; it

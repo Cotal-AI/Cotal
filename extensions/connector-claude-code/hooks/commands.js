@@ -295,6 +295,14 @@ async function prompt($, { text }) {
   return { op: 'prompt', outcome: 'submitted' };
 }
 
+// Connector-authored notice that starts an idle turn. The UserPromptSubmit hook carries the
+// attributed inbox; unlike an owner `prompt`, this is not stored as the person's words.
+async function wake($, { text }) {
+  const submitted = await $.prompt.submit({ text });
+  if (submitted.drop !== undefined) return { op: 'wake', outcome: 'refused', reason: submitted.drop || 'Claude Code dropped the wake notice' };
+  return { op: 'wake', outcome: 'submitted' };
+}
+
 // The owner's words for the turn that is running. Claude Code takes a person's prompt only between
 // turns (a prompt submitted from a `tool.call` hook is refused, and one submitted outside a hook
 // waits for the turn to end), so they join as this plugin's note: after the turn's next tool call,
@@ -530,6 +538,7 @@ async function answerFor($, request) {
     if (request.op === 'run') return await run($, request);
     if (request.op === 'interrupt') return await interrupt($, request);
     if (request.op === 'prompt') return await prompt($, request);
+    if (request.op === 'wake') return await wake($, request);
     if (request.op === 'steer') return await steer($, request);
     if (request.op === 'settle') return await settle($, request);
     if (request.op === 'usage') return await usage($);

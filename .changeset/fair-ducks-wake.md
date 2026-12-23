@@ -1,0 +1,9 @@
+---
+"@cotal-ai/core": patch
+"@cotal-ai/cli": patch
+"@cotal-ai/manager": patch
+"@cotal-ai/connector-core": patch
+"@cotal-ai/connector-claude-code": patch
+---
+
+Managed Claude Code agents now wake from idle messages when Channels are unavailable. The connector uses one command-module or Channel wake per delivery, and launch fails with a specific remedy when neither path is available.

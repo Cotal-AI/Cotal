@@ -251,6 +251,7 @@ type AgentRow = {
   /** The connector's clause when the seat's startup showed that mesh traffic does not wake it while
    *  idle; absent when it does, or when the manager could not tell. */
   startupNotice?: string;
+  startupDiagnostics?: { connectorVersion: string; startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; claudeVersion?: string; commandReaderReason?: string };
   /** Epoch ms of the seat's last reported work progress; absent when none was reported. */
   activeAt?: number;
   /** The manager's own presence-view state when it built the row; absent from older managers. */
@@ -309,7 +310,8 @@ function agentStatusProjection(row: AgentRow, managerInstanceId: string | null) 
       providerSource: row.provider ? exactPresence ? "exact-principal-lifecycle" : "name-match-unverified" : null, cwd: row.cwd ?? null,
       uptimeMs: row.uptimeMs, spawner: row.spawner ?? null, presenceView: row.meshView ?? null, presenceIdentityVerified: row.presenceIdentityVerified ?? null,
       presenceObservedAt: row.presenceObservedAt ?? null, offlineSince: row.offlineSince ?? null,
-      authHealth: row.authHealth ?? null, authReason: row.authReason ?? null, joinHealth: row.joinHealth ?? null, resume: row.resume ?? null },
+      authHealth: row.authHealth ?? null, authReason: row.authReason ?? null, joinHealth: row.joinHealth ?? null,
+      startupDiagnostics: row.startupDiagnostics ?? null, resume: row.resume ?? null },
   };
 }
 
@@ -474,9 +476,15 @@ const authTone = (r: AgentRow): Tone => (r.authHealth === "auth-renewal-failed" 
  *  in the compact identity, so repeating them here would make wide output noisier without adding
  *  provenance. Only fields the manager actually recorded appear; lifecycle uid is required on every
  *  row. */
-function wideFields(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "lifecycleUid" | "instanceId" | "host" | "resume" | "startupNotice">): [string, string][] {
+function wideFields(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "lifecycleUid" | "instanceId" | "host" | "resume" | "startupNotice" | "startupDiagnostics">): [string, string][] {
   const fields: [string, string][] = [];
   if (r.startupNotice) fields.push(["idle wake", `off: ${r.startupNotice}`]);
+  if (r.startupDiagnostics) {
+    const d = r.startupDiagnostics;
+    fields.push(["startup", [d.startupOutcome, `connector ${d.connectorVersion}`, d.claudeVersion ? `Claude ${d.claudeVersion}` : undefined,
+      d.promptMatched === undefined ? undefined : `prompt ${d.promptMatched ? "matched" : "not matched"}`,
+      `command reader ${d.commandReaderAttached ? "attached" : "not attached"}`].filter(Boolean).join(" · ")]);
+  }
   if (r.provider) fields.push(["provider", r.provider]);
   if (r.cwd) fields.push(["cwd", r.cwd]);
   if (r.pid !== undefined) fields.push(["pid", String(r.pid)]);
@@ -492,7 +500,7 @@ function wideFields(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "
 }
 
 /** {@link wideFields} as one line of facts. */
-export function agentWideFacts(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "lifecycleUid" | "instanceId" | "host" | "resume" | "startupNotice">): string[] {
+export function agentWideFacts(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "lifecycleUid" | "instanceId" | "host" | "resume" | "startupNotice" | "startupDiagnostics">): string[] {
   return wideFields(r).map(([label, value]) => `${label} ${value}`);
 }
 

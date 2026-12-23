@@ -8,6 +8,7 @@ import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
 import { writeRetainedControlRecord } from "./control-custody.js";
+import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus } from "./control-wake-status.js";
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
@@ -1225,8 +1226,33 @@ export class SeatStart {
           return { ok: false, error };
         }
         if (startup === "ready") {
-          managed.startupNotice = connector.idleWakeNeedsConfirmed;
-          console.error(`! ${name}: ${connector.idleWakeNeedsConfirmed}`);
+          const wake = managed.control ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS)) : undefined;
+          managed.startupDiagnostics = {
+            connectorVersion: wake?.connectorVersion ?? "unknown",
+            startupOutcome: startup,
+            promptMatched: false,
+            commandReaderAttached: wake?.commandReaderAttached === true,
+            ...(wake?.claudeVersion ? { claudeVersion: wake.claudeVersion } : {}),
+            ...(wake?.commandReaderReason ? { commandReaderReason: wake.commandReaderReason } : {}),
+          };
+          if (!wake?.commandReaderAttached) {
+            const reason = wake?.commandReaderReason ?? "the command reader did not attach before the startup bound ended";
+            const error = `${name} joined, but it has no proven idle wake: channels were not confirmed and ${claudeWakeRemedy(reason)}`;
+            this.watchExit(managed);
+            this.stopAndTrack(managed, "launch-failed");
+            await hooks?.onOutcome?.({ kind: "failed", data: { error } });
+            return { ok: false, error };
+          }
+        } else {
+          const wake = managed.control ? await controlWakeStatus(managed.control).catch(() => undefined) : undefined;
+          managed.startupDiagnostics = {
+            connectorVersion: wake?.connectorVersion ?? "unknown",
+            startupOutcome: startup,
+            promptMatched: startup === "confirmed",
+            commandReaderAttached: wake?.commandReaderAttached === true,
+            ...(wake?.claudeVersion ? { claudeVersion: wake.claudeVersion } : {}),
+            ...(wake?.commandReaderReason ? { commandReaderReason: wake.commandReaderReason } : {}),
+          };
         }
       }
       if (managed.launch.carried) {
@@ -1269,7 +1295,7 @@ export class SeatStart {
       // "no role", so dropping the key preserves the reply (surfaced by readiness:live).
       // A host that granted other channels than this spawn asked for: the receipt carries both.
       const acl = enrolled ? enrolledAcl({ allowSubscribe, allowPublish }, enrolled.material) : undefined;
-      const okData = { name, agent, id: managed.id, mode: handle.kind, streamsTerminal: runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
+      const okData = { name, agent, id: managed.id, mode: handle.kind, streamsTerminal: runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
       // The task is served once the succeeded terminal is written, so a served task always has it
       // and a successor reads it as the readiness verdict. Every failure arm above ran before it. A
       // terminal this call did not commit never served the task: the seat is stopped, which cancels it.

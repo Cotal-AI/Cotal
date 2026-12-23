@@ -550,8 +550,7 @@ try {
   check("...and its task is cancelled `launch-failed` once goal writes land again",
     rLost?.state === "cancelled" && reasonOf(rLost) === "launch-failed" && (await readGoalResult(actx, refOf(lostId)))?.state !== "succeeded", rLost);
 
-  console.log("\n15. a plain spawn on that connector: a startup without the prompt succeeds and says the seat is not woken (#5737)");
-  const WAKE = "its startup did not show the channel, so mesh traffic does not wake it while idle";
+  console.log("\n15. a plain spawn on that connector: a startup without the prompt needs another proven idle wake");
   const rowsOf = (r: Reply): Array<{ name?: string; startupNotice?: string }> =>
     Array.isArray(r.data) ? r.data as Array<{ name?: string; startupNotice?: string }> : [];
   const despawnPlain = async (name: string | undefined) => {
@@ -568,9 +567,9 @@ try {
   };
   startupMode = "ready";
   const plainReady = await plainSpawn(goalId("plain-ready"));
-  check("the spawn succeeds, and its result carries the connector's clause as startupNotice",
-    plainReady.terminal?.state === "succeeded" && plainReady.notice === WAKE, { terminal: plainReady.terminal });
-  check("...and the seat's ps row carries the same clause", plainReady.row?.startupNotice === WAKE, { name: plainReady.name, ps: plainReady.ps });
+  check("the spawn fails when neither its channel nor another idle wake is proven",
+    plainReady.terminal?.state === "failed" && /no proven idle wake/.test(errorOf(plainReady.terminal) ?? ""), { terminal: plainReady.terminal });
+  check("...and the unusable seat is absent from ps", plainReady.row === undefined, { name: plainReady.name, ps: plainReady.ps });
   await despawnPlain(plainReady.name);
   startupMode = "confirmed";
   const plainConfirmed = await plainSpawn(goalId("plain-confirmed"));

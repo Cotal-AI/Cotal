@@ -1,0 +1,55 @@
+import { controlCall, type ControlEndpoint } from "@cotal-ai/core";
+
+const MAX_REPLY_BYTES = 16 * 1024;
+
+export interface ClaudeWakeStatus {
+  connectorVersion: string;
+  channelActive: boolean;
+  commandReaderAttached: boolean;
+  commandReaderAwaiting: boolean;
+  claudeVersion?: string;
+  commandReaderReason?: string;
+}
+
+export const CLAUDE_WAKE_STATUS_MAX_WAIT_MS = 1_000;
+export const CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS = 35_000;
+
+/** Read non-secret Claude idle-wake capability facts from its authenticated local control endpoint. */
+export async function controlWakeStatus(endpoint: ControlEndpoint, timeoutMs = CLAUDE_WAKE_STATUS_MAX_WAIT_MS): Promise<ClaudeWakeStatus> {
+  const raw = await controlCall(endpoint, { op: "wake-status" }, { timeoutMs, maxReplyBytes: MAX_REPLY_BYTES });
+  let reply: Record<string, unknown>;
+  try { reply = JSON.parse(raw) as Record<string, unknown>; }
+  catch { throw new Error("idle-wake status returned malformed JSON"); }
+  if (reply.ok !== true || typeof reply.connectorVersion !== "string" || !reply.connectorVersion ||
+      typeof reply.channelActive !== "boolean" || typeof reply.commandReaderAttached !== "boolean" ||
+      typeof reply.commandReaderAwaiting !== "boolean" ||
+      (reply.claudeVersion !== undefined && typeof reply.claudeVersion !== "string") ||
+      (reply.commandReaderReason !== undefined && typeof reply.commandReaderReason !== "string"))
+    throw new Error("idle-wake status returned invalid fields");
+  return {
+    connectorVersion: reply.connectorVersion,
+    channelActive: reply.channelActive,
+    commandReaderAttached: reply.commandReaderAttached,
+    commandReaderAwaiting: reply.commandReaderAwaiting,
+    ...(typeof reply.claudeVersion === "string" ? { claudeVersion: reply.claudeVersion } : {}),
+    ...(typeof reply.commandReaderReason === "string" ? { commandReaderReason: reply.commandReaderReason } : {}),
+  };
+}
+
+/** Wait within the launch's existing 35-second outcome window for a reader to attach or refuse. */
+export async function awaitControlWakeStatus(endpoint: ControlEndpoint, deadline: number): Promise<ClaudeWakeStatus | undefined> {
+  for (;;) {
+    const left = deadline - Date.now();
+    if (left <= 0) return undefined;
+    const status = await controlWakeStatus(endpoint, Math.min(left, CLAUDE_WAKE_STATUS_MAX_WAIT_MS)).catch(() => undefined);
+    if (status?.commandReaderAttached || status?.commandReaderReason) return status;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))));
+  }
+}
+
+/** One unsupported cause and its one operator action. */
+export function claudeWakeRemedy(reason: string): string {
+  if (/older than 2\.1\.330/.test(reason)) return `${reason}. Upgrade Claude Code to 2.1.330 or later`;
+  if (/Windows/.test(reason)) return `${reason}. Use a macOS or Linux host for this managed seat`;
+  return `${reason}. Enable Claude Code modules and reopen the seat`;
+}

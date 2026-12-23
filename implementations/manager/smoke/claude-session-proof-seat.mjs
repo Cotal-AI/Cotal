@@ -25,9 +25,11 @@
 // it was written.
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
 
 const args = process.argv.slice(2);
 const flag = (name) => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
@@ -46,7 +48,8 @@ let transcript = resumed ?? transcriptOf(sessionId);
 const picks = name.startsWith("picker-");
 // The suite, not a clock, says when a held seat starts its session.
 const held = name === "late-start" || picks;
-const channelsOff = name.startsWith("idle-no-channel-");
+const channelsOff = name.includes("no-channel");
+const commandReader = name.startsWith("idle-command-");
 
 if (!channelsOff) {
   process.stdout.write("WARNING: Loading development channels\r\n");
@@ -61,9 +64,9 @@ const hook = (event) => {
   });
   log({ hook: event.hook_event_name, reply: run.stdout });
 };
-const row = (text) => {
+const row = (text, origin) => {
   mkdirSync(dirname(transcript), { recursive: true, mode: 0o700 });
-  appendFileSync(transcript, `${JSON.stringify({ type: "user", sessionId, cwd: process.cwd(), message: { role: "user", content: text } })}\n`, { mode: 0o600 });
+  appendFileSync(transcript, `${JSON.stringify({ type: "user", sessionId, cwd: process.cwd(), ...(origin ? { origin } : {}), message: { role: "user", content: text } })}\n`, { mode: 0o600 });
 };
 
 const lateJoin = name.startsWith("late-join-") && resumed;
@@ -74,15 +77,20 @@ const send = (message) => mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ..
 let started = false;
 const turns = [];
 let turning = false;
-const turn = () => {
+let turnCount = 0;
+let dispatchCommandWake = () => {};
+const turn = async () => {
   if (turning || !started || !turns.length) return;
   turning = true;
-  const text = turns.shift();
-  row(text);
+  const { text, origin } = turns.shift();
+  turnCount++;
+  row(text, origin);
   hook({ hook_event_name: "UserPromptSubmit", prompt: text });
+  if (name === "idle-command-busy" && turnCount === 1) await new Promise((resolve) => setTimeout(resolve, 1_000));
   hook({ hook_event_name: "Stop" });
   turning = false;
-  turn();
+  dispatchCommandWake();
+  void turn();
 };
 createInterface({ input: mcp.stdout }).on("line", (line) => {
   let message;
@@ -90,18 +98,57 @@ createInterface({ input: mcp.stdout }).on("line", (line) => {
   if (message.method === "notifications/claude/channel") {
     log({ channel: message.params });
     if (channelsOff) return;
-    turns.push(String(message.params?.content ?? "channel"));
-    turn();
+    turns.push({ text: String(message.params?.content ?? "channel") });
+    void turn();
   }
 });
 send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: { experimental: { "claude/channel": {} } }, clientInfo: { name: "scripted-claude", version: "0" } } });
 send({ method: "notifications/initialized" });
 
+if (commandReader) {
+  const commandDir = join(tmpdir(), `cotal-claude-cmd-${process.getuid()}`);
+  const connectorVersion = JSON.parse(readFileSync(join(flag("--plugin-dir"), ".claude-plugin", "plugin.json"), "utf8")).version;
+  const claudeVersion = name === "idle-command-old-no-channel" ? "2.1.329" : "2.1.330";
+  const commandWakes = [];
+  const answer = (route, frame) => {
+    const socket = createConnection(route, () => socket.write(`${JSON.stringify(frame)}\n`));
+    socket.on("error", () => {});
+  };
+  dispatchCommandWake = () => {
+    if (turning || !commandWakes.length) return;
+    const { route, request } = commandWakes.shift();
+    const submit = () => {
+      log({ commandWake: true });
+      answer(route, { id: request.id, op: "wake", outcome: "submitted" });
+      turns.push({ text: request.text, origin: { kind: "plugin", name: "cotal", asUser: false } });
+      void turn();
+    };
+    if (name === "idle-command-delayed") setTimeout(submit, 1_000);
+    else submit();
+  };
+  const attachReader = () => {
+    if (!existsSync(commandDir)) return false;
+    const entry = readdirSync(commandDir).find((file) => file.startsWith(`${process.pid}-`) && file.endsWith(".sock"));
+    if (!entry) return false;
+    const route = join(commandDir, entry);
+    const reader = createConnection(route, () => reader.write(`${JSON.stringify({ op: "hello", mod: connectorVersion, claude: claudeVersion })}\n`));
+    createInterface({ input: reader }).on("line", (line) => {
+      const request = JSON.parse(line);
+      if (request.op !== "wake") return;
+      commandWakes.push({ route, request });
+      dispatchCommandWake();
+    });
+    reader.on("error", () => {});
+    return true;
+  };
+  const scan = setInterval(() => { if (attachReader()) clearInterval(scan); }, 100);
+}
+
 const start = () => {
   hook({ hook_event_name: "SessionStart", source: resumed ? "resume" : "startup" });
   started = true;
   process.stdout.write(picks ? "? for shortcuts\r\nsession started\r\n" : "session started\r\n");
-  turn();
+   void turn();
 };
 const go = join(process.cwd(), `go-${name}`);
 const stuck = name === "never-start" || (name.startsWith("stuck-resume-") && resumed);

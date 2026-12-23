@@ -79,9 +79,9 @@ export function claudeFloorRefusal(claude: string): string | undefined {
 /** Why the server refuses a reader's hello, or undefined when it accepts it. */
 function helloRefusal({ mod, claude }: ModHello): Refusal | undefined {
   if (mod !== CONNECTOR_VERSION)
-    return { state: "refused", versionMismatch: true, reason: `the mod is ${mod} and the server is ${CONNECTOR_VERSION}; reload the plugin or restart the session` };
+    return { state: "refused", versionMismatch: true, claude, reason: `the mod is ${mod} and the server is ${CONNECTOR_VERSION}; reload the plugin or restart the session` };
   const reason = claudeFloorRefusal(claude);
-  return reason === undefined ? undefined : { state: "refused", versionMismatch: false, reason };
+  return reason === undefined ? undefined : { state: "refused", versionMismatch: false, claude, reason };
 }
 
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
@@ -107,7 +107,7 @@ function firstLine(s: Socket, drop: (why: string) => void, onLine: (line: string
   });
 }
 
-type Refusal = { state: "refused"; reason: string; versionMismatch: boolean };
+type Refusal = { state: "refused"; reason: string; versionMismatch: boolean; claude: string };
 type Reader =
   | { state: "absent" }
   | Refusal
@@ -129,6 +129,8 @@ export interface CommandFeed {
   readonly versionMismatch?: boolean;
   /** The Claude Code version the accepted reader reported, or undefined while none is accepted. */
   claudeVersion?(): string | undefined;
+  /** Non-secret command-reader capability facts, including a refused reader's reported version. */
+  readerStatus(): { attached: boolean; awaiting: boolean; claudeVersion?: string; reason?: string };
   /** True from the feed's opening until a reader says hello, accepted or refused, or the feed closes. A
    *  reader that leaves later does not make it true again. */
   awaiting(): boolean;
@@ -166,6 +168,16 @@ class CommandSocket implements CommandFeed {
   constructor(private readonly warn: (msg: string) => void) {}
 
   readonly claudeVersion = (): string | undefined => (this.reader.state === "ready" ? this.reader.claude : undefined);
+
+  readonly readerStatus = (): { attached: boolean; awaiting: boolean; claudeVersion?: string; reason?: string } => {
+    const reader = this.reader;
+    return {
+      attached: reader.state === "ready",
+      awaiting: this.waiting,
+      ...(reader.state === "ready" || reader.state === "refused" ? { claudeVersion: reader.claude } : {}),
+      ...(reader.state === "refused" ? { reason: reader.reason } : {}),
+    };
+  };
 
   readonly unsupported = (): string | undefined =>
     this.reader.state === "ready" ? undefined : this.reader.state === "refused" ? this.reader.reason : NO_READER;
@@ -338,7 +350,7 @@ class CommandSocket implements CommandFeed {
 /** Serve this process's command socket for the Claude Code process `claudePid`. */
 export async function openCommandFeed(claudePid: number, opts: { warn(msg: string): void }): Promise<CommandFeed> {
   if (process.platform === "win32") {
-    return { unsupported: () => WINDOWS_UNSUPPORTED, awaiting: () => false, request: () => Promise.reject(new Error(WINDOWS_UNSUPPORTED)), watch: () => () => {}, stream: () => {}, streamCompactions: () => () => {}, close: () => {} };
+    return { unsupported: () => WINDOWS_UNSUPPORTED, awaiting: () => false, readerStatus: () => ({ attached: false, awaiting: false, reason: WINDOWS_UNSUPPORTED }), request: () => Promise.reject(new Error(WINDOWS_UNSUPPORTED)), watch: () => () => {}, stream: () => {}, streamCompactions: () => () => {}, close: () => {} };
   }
   removeDeadSockets();
   const feed = new CommandSocket(opts.warn);
