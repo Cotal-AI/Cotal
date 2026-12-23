@@ -425,8 +425,39 @@ try {
     assert.match(String(bare.error), /has a saved approval that it would not resume/);
     assert.equal(posts.length, before, "nothing was requested");
   });
+  await check("a replacement that a plain connect asked for is not a bare request's either, pending or approved, and stays the plain connect's own", async () => {
+    let checked = 0;
+    for (const approved of [false, true]) {
+      const session = `session-replaced-${approved}`;
+      await connect("before", session, TEAM_FILES, true);
+      const plain = await provisionUserApp(target, "after", session, true, undefined, true, true);
+      assert("pending" in plain);
+      const sent = posts.at(-1)!;
+      assert(sent.selectionVersions, "the replacement says that it reads version 2");
+      const saved = () => savedFor(session).find((r) => r.requestId === plain.pending.requestId);
+      assert(saved()?.replaces, "the request replaces the saved approval");
+      if (!approved) {
+        const bare = await first("after", session, false);
+        assert("pending" in bare && bare.pending.requestId !== plain.pending.requestId, "a bare request is a new one");
+        assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS, "and says nothing");
+      } else {
+        approve(plain.pending.requestId, TEAM_FILES);
+        await provisionUserApp(target, "after", session, true, undefined, true, true);
+        assert(saved()?.remote.material, "the watcher saved the approval");
+        const before = posts.length;
+        await assert.rejects(first("after", session, false), /saved identity with a different suggestion/);
+        assert.equal(posts.length, before, "nothing was sent");
+        assert.equal(saved()!.state, "creating", "the approved identity was not claimed");
+        const claimed = await first("after", session, true);
+        assert(!("pending" in claimed) && claimed.env.COTAL_CAPABILITIES === "artifacts-read", "the plain connect claims its own");
+        assert.equal(saved()!.state, "ready");
+      }
+      checked++;
+    }
+    assert.equal(checked, 2);
+  });
   suggestions = "v1";
-  assert.equal(assertions, 36);
+  assert.equal(assertions, 37);
   console.log(`conversation-suggest-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

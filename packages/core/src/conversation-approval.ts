@@ -71,7 +71,7 @@ function approvalId(value: unknown): string {
   return value;
 }
 
-/** `null`, or a well-formed selection v1 that selects something. */
+/** `null`, or a well-formed selection, version 1 or 2, that selects something. */
 export function checkConversationProposal(value: unknown): ConversationProposal {
   return value === null ? null : checkConversationSelection(value);
 }

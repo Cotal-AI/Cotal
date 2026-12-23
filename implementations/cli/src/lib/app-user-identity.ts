@@ -129,6 +129,11 @@ const wireSelection = (record: SavedIdentity): ConversationSelection | undefined
  *  the mesh took them, is replayed as it was. */
 const saidMore = (record: SavedIdentity, bare: boolean): boolean => bare && record.selection === undefined && record.selectionVersions !== undefined;
 
+/** Whether a saved request, pending or approved and not claimed yet, is not the one this caller makes, for what it
+ *  suggests or says it reads. A replacement never carries a suggestion, so only an original can differ in that. */
+const suggestionDiffers = (record: SavedIdentity, expected: { suggested?: ConversationSuggested; bare: boolean }): boolean => saidMore(record, expected.bare) ||
+  (record.replaces === undefined && canonicalJson(record.suggested ?? null) !== canonicalJson(expected.suggested ?? null));
+
 /** The creation body. A replay sends the same one, so its digest names the same request. */
 function creationBody(record: SavedIdentity) {
   const selection = wireSelection(record);
@@ -444,8 +449,7 @@ async function provisionRequest(
         throw new Error("this conversation has a saved identity under different mesh pins or a different name; disconnect it before connecting again");
       if (resumed !== record.requestId && canonicalJson(record.selection ?? null) !== canonicalJson(selection ?? null))
         throw new Error("this conversation has a saved identity with a different selection; connect with that selection to resume it, then disconnect before choosing another");
-      if (resumed !== record.requestId && record.state === "creating" && record.remote?.material && record.replaces === undefined &&
-          (canonicalJson(record.suggested ?? null) !== canonicalJson(expected.suggested ?? null) || saidMore(record, expected.bare)))
+      if (resumed !== record.requestId && record.state === "creating" && record.remote?.material && suggestionDiffers(record, expected))
         throw new Error("this conversation has a saved identity with a different suggestion; connect with that suggestion to resume it, then disconnect before choosing another");
       if (record.state === "retiring") throw new Error("this conversation's prior identity is still retiring; retry disconnect before connecting again");
       if (record.consumer.pid !== process.ppid && !consumerGone(record.consumer))
@@ -585,11 +589,8 @@ async function prepareSavedIdentity(dir: string, expected: {
     throw new Error(RESUME_UNAVAILABLE);
   }
   if (previous.session !== expected.session || previous.trust !== expected.trust) return {};
-  // A replacement request never carries a suggestion, so only an original request can differ in it.
-  const suggestionChanged = saidMore(previous, expected.bare) ||
-    (previous.replaces === undefined && canonicalJson(previous.suggested ?? null) !== canonicalJson(expected.suggested ?? null));
   // Resolve the old request before replacing it. If approval raced us, retire the exact identity.
-  if ((changed || suggestionChanged) && previous.state === "creating" && previous.remote && !previous.remote.material) {
+  if ((changed || suggestionDiffers(previous, expected)) && previous.state === "creating" && previous.remote && !previous.remote.material) {
     if (previous.consumer.pid !== process.ppid && !consumerGone(previous.consumer))
       throw new Error("this native conversation still has a live inbox consumer; its pending request was not replaced");
     await retire(dir, (record) => record.state === "creating" && !record.remote?.material);
