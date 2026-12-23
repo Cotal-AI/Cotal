@@ -54,7 +54,7 @@
  },
  "unsupportedSentences": {
   "image-based": "This Linux system is updated as one image, so Cotal can’t update itself. Update it with your system’s own update tool.",
-  "no-systemd": "Cotal needs systemd to update itself, and didn’t find it running on this computer. To update, install the newest Cotal package.",
+  "no-systemd": "Cotal needs systemd and its systemctl tool to update itself, but couldn’t find both on this computer. To update, install the newest Cotal package.",
   "no-polkit": "Cotal needs polkit to update itself, and didn’t find it on this computer. An administrator can install it.",
   "no-apt": "Cotal needs APT to update itself, and didn’t find it on this computer. An administrator can install it.",
   "no-dnf": "Cotal needs DNF to update itself, and didn’t find it on this computer. An administrator can install it.",

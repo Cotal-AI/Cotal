@@ -334,7 +334,7 @@ async function linuxPolicyParser(): Promise<(value: unknown) => { policy: "on" |
 test("Linux unsupported says for each reason what is missing and what the person can do", () => {
   const says: Record<string, RegExp> = {
     "image-based": /updated as one image.*your system’s own update tool/,
-    "no-systemd": /needs systemd.*install the newest Cotal package/,
+    "no-systemd": /needs systemd and its systemctl tool.*couldn’t find both.*install the newest Cotal package/,
     "no-polkit": /needs polkit.*An administrator can install it/,
     "no-apt": /needs APT.*An administrator can install it/,
     "no-dnf": /needs DNF.*An administrator can install it/,

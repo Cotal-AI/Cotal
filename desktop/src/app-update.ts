@@ -69,7 +69,7 @@ const NON_LINUX_PHASES = new Set<string>([
 /** What this computer lacks for the updater, and what the person can do about it. The keys are the only words native sends. */
 const LINUX_UNSUPPORTED_SENTENCES: Record<string, string> = {
   "image-based": "This Linux system is updated as one image, so Cotal can’t update itself. Update it with your system’s own update tool.",
-  "no-systemd": "Cotal needs systemd to update itself, and didn’t find it running on this computer. To update, install the newest Cotal package.",
+  "no-systemd": "Cotal needs systemd and its systemctl tool to update itself, but couldn’t find both on this computer. To update, install the newest Cotal package.",
   "no-polkit": "Cotal needs polkit to update itself, and didn’t find it on this computer. An administrator can install it.",
   "no-apt": "Cotal needs APT to update itself, and didn’t find it on this computer. An administrator can install it.",
   "no-dnf": "Cotal needs DNF to update itself, and didn’t find it on this computer. An administrator can install it.",
