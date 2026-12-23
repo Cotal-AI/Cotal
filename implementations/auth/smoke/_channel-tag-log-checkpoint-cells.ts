@@ -511,52 +511,77 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
 
   await byteLimitedRegistration(broker, account);
 
-  for (const limit of [{ maxRetainedMessages: 9 }, await measuredFullByteLimit(broker, account)]) {
-    const blocked = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
+  const blocked = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 9 });
+  try {
+    assert(blocked.pinnedStore);
+    for (let count = 0; count < 6; count++) await appendControl(blocked.pinnedStore);
+    const retained = await retainRemovedPrefix(blocked, 2);
     try {
-      assert(blocked.pinnedStore);
-      for (let count = 0; count < 6; count++) await appendControl(blocked.pinnedStore);
-      const byBytes = "maxRetainedBytes" in limit;
-      const retained = await retainRemovedPrefix(blocked, byBytes ? 64 : 2);
-      try {
-        let checkpoints = 0;
-        for (;;) {
-          const current = await blocked.pinnedStore.read();
-          assert(current);
-          const result = await blocked.pinnedStore.append(current, { ...current.head, fence: current.head.fence + 1 });
-          if (result === "unavailable") break;
-          assert.equal(result, "moved");
-          checkpoints++;
-          if (!byBytes && checkpoints === 2) break;
-        }
-        assert(byBytes ? checkpoints >= 2 : checkpoints === 2);
-        const bound = await openRequestLog({ ...blocked.openOptions, ...blocked.writer });
-        const history = await readRequestLog(bound);
-        const nc = blocked.writer.nc, request = nc.request;
-        let publishes = 0;
-        nc.request = function(subject, data, options) {
-          if (subject === blocked.subject) publishes++;
-          return request.call(this, subject, data, options);
-        };
-        const state = (await blocked.manager.streams.info(blocked.stream)).state;
-        try {
-          const snapshot = await blocked.pinnedStore.read();
-          assert(snapshot);
-          assert.equal(await blocked.pinnedStore.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 }), "unavailable");
-          assert.equal(await checkpointRequestLog(bound, history, { ...snapshot.head, fence: snapshot.head.fence + 1 },
-            { kind: "control", epoch: bound.epoch }), "unavailable");
-          assert.deepEqual(await submitAs(blocked, "full", operation(61), "9007199254740993"), reply("full", "V"));
-        } finally { nc.request = request; }
-        assert.equal(publishes, 0);
-        assert.equal((await blocked.manager.streams.info(blocked.stream)).state.last_seq, state.last_seq);
-      } finally { retained.restore(); }
-    } finally { await blocked.close(); }
-  }
+      for (let count = 0; count < 2; count++) {
+        const current = await blocked.pinnedStore.read();
+        assert(current);
+        assert.equal(await blocked.pinnedStore.append(current, { ...current.head, fence: current.head.fence + 1 }), "moved");
+      }
+      await assertFullRefusals(blocked);
+    } finally { retained.restore(); }
+  } finally { await blocked.close(); }
+
+  await byteFullRefusals(broker, account);
 }
 
 async function measuredFullByteLimit(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const measured = await measureRegistrationCharges(broker, account);
-  return { maxHeadBytes: 8192, maxRetainedMessages: 64, maxRetainedBytes: measured.k + measured.r + 7 * measured.m };
+  // The margin covers longer decimal positions after repeated checkpoints.
+  return { maxHeadBytes: 8192, maxRetainedMessages: 64, maxRetainedBytes: measured.k + measured.r + 7 * measured.m + 64 };
+}
+
+async function assertFullRefusals(blocked: Fixture) {
+  assert(blocked.pinnedStore);
+  const bound = await openRequestLog({ ...blocked.openOptions, ...blocked.writer }), history = await readRequestLog(bound);
+  const snapshot = await blocked.pinnedStore.read();
+  assert(snapshot);
+  const nc = blocked.writer.nc, request = nc.request;
+  let publishes = 0;
+  nc.request = function(subject, data, options) {
+    if (subject === blocked.subject) publishes++;
+    return request.call(this, subject, data, options);
+  };
+  const state = (await blocked.manager.streams.info(blocked.stream)).state;
+  try {
+    assert.equal(await blocked.pinnedStore.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 }), "unavailable");
+    assert.equal(await checkpointRequestLog(bound, history, { ...snapshot.head, fence: snapshot.head.fence + 1 },
+      { kind: "control", epoch: bound.epoch }), "unavailable");
+    assert.deepEqual(await submitAs(blocked, "full", operation(61), "9007199254740993"), reply("full", "V"));
+  } finally { nc.request = request; }
+  assert.equal(publishes, 0);
+  assert.equal((await blocked.manager.streams.info(blocked.stream)).state.last_seq, state.last_seq);
+}
+
+async function byteFullRefusals(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const limits = await measuredFullByteLimit(broker, account), f = await fixture(broker, account, { capacity: 8, ...limits });
+  try {
+    assert(f.pinnedStore);
+    const retained = await retainRemovedPrefix(f, 64), bound = await openRequestLog({ ...f.openOptions, ...f.writer });
+    let checkpoints = 0, history: RequestLogHistory | undefined;
+    try {
+      for (;;) {
+        history = await readRequestLog(bound);
+        const snapshot = history.snapshot;
+        assert(snapshot);
+        const result = await checkpointRequestLog(bound, history, { ...snapshot.head, fence: snapshot.head.fence + 1 },
+          { kind: "control", epoch: bound.epoch });
+        if (result === "unavailable") break;
+        assert.equal(result, "moved");
+        checkpoints++;
+      }
+      assert(checkpoints >= 2);
+      assert(history);
+      assert(history.retained + 1 <= 64);
+      await assertFullRefusals(f);
+    } finally { retained.restore(); }
+    const positive = await submitAs(f, "after-old-entries", operation(64), "9007199254740993");
+    assert.equal(positive.kind, "registered");
+  } finally { await f.close(); }
 }
 
 async function measureRegistrationCharges(broker: HostedAuthFixture, account: HostedAuthAccount) {
