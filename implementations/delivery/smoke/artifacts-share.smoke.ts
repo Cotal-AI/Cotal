@@ -623,8 +623,8 @@ async function run(kind: Kind): Promise<void> {
   const unswept = await indexed();
   await sweep(2 * HOUR);
   const swept = await indexed(), askedAgain = await refusal(verbs.share(scope)(ctx(ann, half)));
-  cell(`an index row that a stopped daemon left with no attachment behind it ${direct ? "stays, since what holds a file is found by these rows" : "goes with a sweep an hour later and not before, one whose attachment stands or cannot be read stays"}, and the share can be asked for again under its ref`,
-    cutShort.every((c) => c.endsWith("the daemon stopped")) && unswept === "half halfPosted rowGone stands unreadable" && swept === (direct ? unswept : "stands unreadable") && askedAgain === "ok" && await opens(ben, half.digest, half.ref) && await opens(ben, stands.d, stands.o.ref),
+  cell(`an index row that a stopped daemon left with no attachment behind it goes with a sweep an hour later and not before${direct ? ", except a channel's, by which that store finds what holds a file" : ""}; one whose attachment stands or cannot be read stays, and the share can be asked for again under its ref`,
+    cutShort.every((c) => c.endsWith("the daemon stopped")) && unswept === "half halfPosted rowGone stands unreadable" && swept === (direct ? "halfPosted stands unreadable" : "stands unreadable") && askedAgain === "ok" && await opens(ben, half.digest, half.ref) && await opens(ben, stands.d, stands.o.ref),
     { cutShort, unswept, swept, askedAgain });
 
   // ---- an index row that belongs to another write ----
@@ -750,8 +750,9 @@ async function run(kind: Kind): Promise<void> {
       await new Promise<void>((decided) => {
         const untilAnswered = async () => { between = (await sweepKv.attach.one(key))?.operation; decided(); await answer; };
         // The direct store's pass reads the attachments first, and the file's index rows right before it removes the file.
+        // Once the file is attached, that read breaks off, and the sweep with it.
         if (pass !== undefined) directPass = (now, locks) => {
-          sweepKv.attach.scan = async (filter, how) => { if (filter === digestIndexFilter(d)) { sweepKv.attach.scan = scanRows; await untilAnswered(); } return scanRows(filter, how); };
+          sweepKv.attach.scan = async (filter, how) => { if (filter === digestIndexFilter(d)) { sweepKv.attach.scan = scanRows; await untilAnswered(); throw new Error("the scan broke off"); } return scanRows(filter, how); };
           return pass(now, locks);
         };
         sweeping = sweep(lapsed, undefined, async (point, file) => { if (point === "reclaim-decided" && file === d) await untilAnswered(); }).finally(decided);
@@ -759,17 +760,18 @@ async function run(kind: Kind): Promise<void> {
     });
     chat = { subject: { sender: principalKey(ann.who.owner, ann.who.actor).key, rest: channel }, artifactDigests: [d] } as unknown as ChatEntryForConfirm;
     const written = await refusal(where === "share" ? verbs.share(scope)(ctx(ann, o)) : where === "channel" ? verbs.confirmAttach(scope)(ctx(ann, { digest: d, channel, seq: 1 })) : asBefore());
-    const reads = () => refusal(fetchArtifact(ben.ep, d, where === "share" ? { ref: o.ref } : channel)), meanwhile = await reads();
+    const reads = () => refusal(fetchArtifact(ben.ep, d, where === "share" ? { ref: o.ref } : channel)), opened = [await reads()];
     answered();
-    await sweeping;
+    const swept = await refusal(sweeping!);
+    opened.push(await reads());
     sweepKv.attach.scan = scanRows;
     directPass = pass;
     await sweep(lapsed);
-    const after = { index: (await sweepKv.attach.one(key))?.operation, unclaimed: await claimedAt() === unclaimed, reads: [meanwhile, await reads()].join(), holds: await refusal(share(ann, op(d, ben))) };
+    const after = { index: (await sweepKv.attach.one(key))?.operation, unclaimed: await claimedAt() === unclaimed, opened: [...opened, await reads()].join(), swept, holds: await refusal(share(ann, op(d, ben))) };
     // The built-in store's sweep removes the index row, which an earlier release does not write again. A direct store's
-    // leaves it, so the file is found held and is never claimed.
+    // leaves a channel's, so the file is found held and is never claimed.
     cell(`a file that another daemon attaches while the sweep decides about it stays, opens, and its holder still holds it: ${where}`,
-      written === "ok" && between === (direct ? "PUT" : "DEL") && after.index === (!direct && where === "channel of an earlier release" ? "DEL" : "PUT") && after.unclaimed && after.reads === "ok,ok" && after.holds === "ok", { written, between, after });
+      written === "ok" && between === (direct && where !== "share" ? "PUT" : "DEL") && after.index === (!direct && where === "channel of an earlier release" ? "DEL" : "PUT") && after.unclaimed && after.opened === "ok,ok,ok" && after.swept.endsWith(direct ? "the scan broke off" : "ok") && after.holds === "ok", { written, between, after });
   }
 
   // ---- the record of an old attachment goes while another daemon attaches the file again in its place ----

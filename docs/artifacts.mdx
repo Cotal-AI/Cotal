@@ -59,7 +59,8 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
   either, also when somebody puts the same file again, so be prepared to send it again. If a cleanup was
   interrupted before the change, an agent can lose its hold on a file it uploaded and has to put it again. When a
   channel message names a file with a `ref`, that release attaches it once the sender confirms it. Do not
-  change the space's store while the earlier release runs: it leaves the rows of shares behind. Once the new
+  change the space's store while the earlier release runs: it leaves the rows of shares and of an
+  interrupted cleanup behind. Once the new
   store has rows too, later store changes are refused until `cotal clean store` has run.
 - **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
   space's store and trust before it writes the broker's configuration. It saves the account claim that

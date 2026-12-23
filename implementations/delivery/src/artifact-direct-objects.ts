@@ -1,13 +1,13 @@
 /**
  * What the fetch gate, `confirm-attach` and `pin` see as `objects` on a direct store. The digest
- * mapping is the daemon's: `stat` and `statAttached` read the kept pointer and nothing in the store, and return the store
+ * mapping is the daemon's: `stat` reads the kept pointer and nothing in the store, and returns the store
  * contract's full record plus the pointer's epoch, upload id and generation. Removal on a direct store
  * runs in `artifact-direct-sweep.ts`, so the digest-keyed removal methods refuse.
  */
 import {
   ARTIFACT_MAX_BYTES, type ArtifactStore, type ArtifactStoreDirect, type ArtifactStoreGuard, type ArtifactStoreRecord, type ArtifactStoreSpace,
 } from "@cotal-ai/core";
-import type { DirectIndex, PointerRow } from "./artifact-direct-index.js";
+import type { DirectIndex } from "./artifact-direct-index.js";
 
 /** The record `stat` returns on a direct store. */
 export type DirectRecord = ArtifactStoreRecord & { epoch: string; uploadId: string; generation: string };
@@ -40,17 +40,10 @@ export class DirectObjects implements ArtifactStoreSpace {
     return size > max ? `${size} bytes is over the ${max}-byte artifact limit` : undefined;
   }
 
-  stat(digest: string): Promise<DirectRecord | undefined> { return this.recordOf(digest, ["kept"]); }
-
-  /** {@link stat} for reading through an attachment that stands. It also finds a file that a removal has claimed and not
-   *  decided about: the bytes are there until then, and an attachment that stands decides against the removal. Whatever
-   *  makes or keeps an attachment asks {@link stat}: a claimed file takes no new one. */
-  statAttached(digest: string): Promise<DirectRecord | undefined> { return this.recordOf(digest, ["kept", "claiming"]); }
-
-  private async recordOf(digest: string, states: readonly PointerRow["state"][]): Promise<DirectRecord | undefined> {
+  async stat(digest: string): Promise<DirectRecord | undefined> {
     if (this.index === undefined) throw new Error("artifacts: the direct index is not bound");
     const p = await this.index.pointer(digest);
-    if (p.value === undefined || !states.includes(p.value.state)) return undefined;
+    if (p.value === undefined || p.value.state !== "kept") return undefined;
     const v = p.value;
     return {
       digest, size: v.size, blocks: Math.ceil(v.size / this.blockBytes), name: v.name, mediaType: v.mediaType,
@@ -75,10 +68,6 @@ export class DirectObjects implements ArtifactStoreSpace {
   /** Release what the store's proof opened. */
   close(): void { this.inner.close?.(); }
 }
-
-/** What is stored under `digest` for a reader whose attachment stands. */
-export const statAttached = (objects: ArtifactStoreSpace, digest: string): Promise<ArtifactStoreRecord | undefined> =>
-  isDirect(objects) ? objects.statAttached(digest) : objects.stat(digest);
 
 /** Whether `objects` is a direct store's adapter. */
 export const isDirect = (objects: ArtifactStoreSpace): objects is DirectObjects => objects instanceof DirectObjects;

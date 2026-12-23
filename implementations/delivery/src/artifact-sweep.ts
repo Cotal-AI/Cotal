@@ -37,7 +37,7 @@
 import { ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_INDEX_MARKER_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
-import { attachmentIndexKey, attachmentKey, digestOfToken, digestPrincipalFilter, isIndexKey, parseAttachmentKey, parseIndexKey } from "./artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestOfToken, digestPrincipalFilter, isIndexKey, isSharePlace, parseAttachmentKey, parseIndexKey } from "./artifact-keys.js";
 import { attachedFrom, attachmentsByDigest, channelHolds, dropIndexRow, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
@@ -213,9 +213,9 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
     let place: string, digest: string;
     if (isIndexKey(e.key)) {
       try { ({ place, digest } = parseIndexKey(e.key)); } catch { continue; }
-      // Not on a direct store: what holds a file is found by these rows there, also while a daemon of an earlier
-      // release is writing the attachment.
-      if (deps.direct === undefined && !stored.has(attachmentKey(place, digest))) await dropOrphanIndexRow(deps, e.key, now);
+      // Not a channel's on a direct store: what holds a file is found by these rows there, also while a daemon of an
+      // earlier release is writing the attachment. No such release writes a share.
+      if ((deps.direct === undefined || isSharePlace(place)) && !stored.has(attachmentKey(place, digest))) await dropOrphanIndexRow(deps, e.key, now);
       continue;
     }
     try { ({ place, digest } = parseAttachmentKey(e.key)); } catch { continue; }

@@ -278,15 +278,19 @@ async function claimIfUnheld(deps: Pass, digest: string): Promise<boolean> {
  *  attachment can stay. An attachment that landed before that is seen here: the pointer goes back to
  *  `kept` and nothing is removed. Otherwise it becomes `deleting`, and only then may anything be removed.
  *  The attachments themselves are read, all of them: the last word does not depend on their index rows.
+ *  When they cannot be read, the pointer goes back too, since the file opens for nobody while it is claimed.
  *  Returns whether the pointer is now `deleting`. */
 async function resolveClaim(deps: Pass, digest: string): Promise<boolean> {
   const key = directPointerKey(digest);
   const claim = await liveRow<PointerRow>(deps.kv.possess, key);
   if (claim === undefined || claim.value.state !== "claiming") return claim?.value.state === "deleting";
-  const back = holding(await channelHolds(deps.kv.attach), digest, claim.value.epoch);
+  let back = true, unread: { why: unknown } | undefined;
+  try { back = holding(await channelHolds(deps.kv.attach), digest, claim.value.epoch); }
+  catch (why) { unread = { why }; }
   const { claimedAt: _c, ...kept } = claim.value;
   const next: PointerRow = back ? { ...kept, state: "kept" } : { ...claim.value, state: "deleting" };
-  if ((await writeAt(deps.kv.possess, key, claim, next, deps.fence, back ? "returning the removal claim" : "confirming the removal claim")) === undefined) return false;
+  if ((await writeAt(deps.kv.possess, key, claim, next, deps.fence, back ? "returning the removal claim" : "confirming the removal claim")) === undefined) back = true;
+  if (unread !== undefined) throw unread.why;
   return !back;
 }
 

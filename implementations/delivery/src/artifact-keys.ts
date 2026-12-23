@@ -51,6 +51,9 @@ export function sharePlace(ref: string): string {
   return `=to.${ref}`;
 }
 
+/** Whether an attachment's place is a share's rather than a channel. */
+export const isSharePlace = (place: string): boolean => place.startsWith("=to.");
+
 /** The filter that lists every share of one digest, ended ones included. */
 export function digestSharesFilter(digest: string): string {
   return `=to.*.${digestToken(digest)}`;
@@ -58,7 +61,7 @@ export function digestSharesFilter(digest: string): string {
 
 /** An attachment's place, validated: a concrete channel, or one {@link sharePlace} built. */
 function attachmentPlace(place: string): string {
-  return place.startsWith("=to.") ? sharePlace(place.slice("=to.".length)) : concreteChannel(place);
+  return isSharePlace(place) ? sharePlace(place.slice("=to.".length)) : concreteChannel(place);
 }
 
 /** The attachment row of one digest in one place. */

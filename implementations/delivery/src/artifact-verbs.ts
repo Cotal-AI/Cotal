@@ -40,7 +40,7 @@ import type { ChatEntryForConfirm } from "./artifact-chat-read.js";
 import { stagedBlocks, StagingLedger } from "./artifact-staging.js";
 import type { ServeScope } from "./endpoint-bind.js";
 import { directFetchChunk, directPutBegin, directPutChecks, directPutCommit, DIRECT, ownedGeneration, type DirectDeps } from "./artifact-direct.js";
-import { statAttached, type DirectRecord } from "./artifact-direct-objects.js";
+import type { DirectRecord } from "./artifact-direct-objects.js";
 
 type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precondition" | "not-found" | "resource-exhausted" | "conflict" | "expired";
 const notExecuted = (code: Code, message: string): EpEnvelopeError => new EpEnvelopeError(code, message, undefined, "not-executed");
@@ -309,7 +309,7 @@ export class ArtifactVerbs {
     if (row === undefined) throw notExecuted("not-found", `${command}: ${FETCH_UNKNOWN}`);
     if (row.value.state !== "attached" || (!row.value.pinned && row.value.expiresAt <= this.now()))
       throw notExecuted("not-found", `${command}: ${FETCH_EXPIRED}`);
-    const meta = await statAttached(objects, digest);
+    const meta = await objects.stat(digest);
     // An attachment gives the stored object it was made for, never a later one under the same digest.
     const gone = () => notExecuted("not-found", `${command}: ${FETCH_EXPIRED}`);
     if (meta === undefined || row.value.objectEpoch !== meta.epoch) throw gone();
@@ -326,7 +326,7 @@ export class ArtifactVerbs {
     const gone = () => notExecuted("not-found", `${command}: ${SHARE_CLOSED}`);
     const row = await index.readAttachment(sharePlace(ref), digest);
     if (row === undefined || endOf(row.value, caller) === undefined || row.value.state !== "attached" || row.value.expiresAt <= this.now()) throw gone();
-    const meta = await statAttached(objects, digest);
+    const meta = await objects.stat(digest);
     if (meta === undefined || !madeFor(row.value, meta)) throw gone();
     return { row: row.value, meta, objects, gone };
   }
