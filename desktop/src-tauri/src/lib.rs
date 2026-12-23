@@ -5,6 +5,8 @@ use url::{Host, Url};
 #[cfg(feature = "desktop")]
 pub mod app;
 #[cfg(feature = "desktop")]
+mod announcement;
+#[cfg(feature = "desktop")]
 mod native_presence;
 #[cfg(feature = "desktop")]
 pub mod updater;

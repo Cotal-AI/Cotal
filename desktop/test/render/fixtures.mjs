@@ -105,6 +105,7 @@ export function nativeStub(scenario) {
       if (command === "app_update_service_record") { state.serviceRecordReads = (state.serviceRecordReads ?? 0) + 1; return state.serviceRecord ?? null; }
       if (command === "app_platform") return state.platform ?? "darwin";
       if (command === "linux_package_format") return state.linuxPackage ?? null;
+      if (command === "say_to_screen_reader") { state.said = [...(state.said ?? []), args.text]; return null; }
       // The resolve command takes no arguments: the system updater's administrator install, and nothing else. This runs in
       // the page, where Node's assert does not exist, so the arguments are recorded and a cell checks them from Node.
       if (command === "app_update_resolve") {
