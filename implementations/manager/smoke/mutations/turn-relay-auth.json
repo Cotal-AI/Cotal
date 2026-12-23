@@ -58,8 +58,8 @@
     {
       "name": "the sweep never expires the hold it owns",
       "file": "implementations/manager/src/turn-relay.ts",
-      "find": "        const settle = await this.expireTurnHold(p);\n        if (settle?.settle === \"expired\") await this.commitTurnDeadline(p);",
-      "replace": "        void p;",
+      "find": "          const settle = await this.expireTurnHold(p);\n          if (settle?.settle === \"expired\") await this.commitTurnDeadline(p);\n          if (settle?.settle !== \"resumed\") continue;",
+      "replace": "          continue;",
       "expectRed": "the goal's terminal is the deadline deny, reason `turn-deadline`",
       "cell": "the goal's terminal is the deadline deny, reason `turn-deadline`",
       "note": "The manager is the hold's owner and the only party that drives the deny; with the expiry gone the goal never terminalizes."
