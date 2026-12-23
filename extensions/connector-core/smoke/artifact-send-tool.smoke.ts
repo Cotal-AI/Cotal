@@ -213,7 +213,7 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
   const notStored = await send({ path: "private.bin", to: "reader" }), itsShare = notStored.structured as { digest: string; ref: string };
   sender.ep.unicastAttributed = unicast;
   check("when the broker did not take the message for a peer that is away, the reply says that no message was sent, and gives the share that stands",
-    notStored.isError === true && /but no message was sent\. The share stands/.test(notStored.text) && !/no receipt/.test(notStored.text) && !(await unshare({ digest: itsShare.digest, ref: itsShare.ref })).isError, notStored);
+    notStored.isError === true && /but no message was sent\. The share stands\. End it/.test(notStored.text) && !/no receipt|the run that/.test(notStored.text) && !(await unshare({ digest: itsShare.digest, ref: itsShare.ref })).isError, notStored);
   const left = unsent.structured as { digest: string; ref: string };
   const stands = await fetch({ digest: left.digest, ref: left.ref }), ended = await unshare({ digest: left.digest, ref: left.ref }), after = await fetch({ digest: left.digest, ref: left.ref }), first = await fetch({ digest, ref });
   check("when the message has no receipt the reply says the share stands and gives its ref; taking it back ends that share and no other",

@@ -67,7 +67,7 @@ function refusedLine(space: string, n: number): string | undefined {
  *  (`lostMarker`). A marker of the service's own is never replaced. When the rows name several generations,
  *  new files go under a new one: each kept pointer names its own. */
 export async function restoreMarker(c: StoreChangeContext): Promise<void> {
-  const lost = lostMarker(await readIndex(c.kv, c.now()));
+  const lost = lostMarker(await readIndex(c.kv));
   if (lost === undefined) return;
   const index = new DirectIndex(await c.writable(lost.configId));
   const at = await index.generation();
@@ -81,7 +81,7 @@ export async function restoreMarker(c: StoreChangeContext): Promise<void> {
 /** Read-only: classify the index against the bound store. Refuses (throws) only for a consistent index
  *  whose owner is not the bound store and that holds something. Logs an inconsistent index. */
 export async function checkOwnership(c: StoreChangeContext): Promise<OwnershipCheck> {
-  const ix = await readIndex(c.kv, c.now());
+  const ix = await readIndex(c.kv);
   const h = holdersOf(ix, c.now());
   const refused = refusedLine(c.space, ix.refused);
   if (refused !== undefined) c.log(`! artifacts: ${refused}`);
@@ -109,7 +109,7 @@ export async function pendingTakeover(c: StoreChangeContext): Promise<ArtifactSt
   if (rec === "does not parse")
     throw new StoreChangeRefused(`space ${c.space}'s store-change record does not parse, so the store it left is not known; nothing was removed. Run \`cotal artifacts store show --space ${c.space}\``);
   if (rec === undefined || rec.state !== "pending") return undefined;
-  checkPendingScope(c, await readIndex(c.kv, c.now()), rec);
+  checkPendingScope(c, await readIndex(c.kv), rec);
   return rec;
 }
 
@@ -121,14 +121,14 @@ function checkPendingScope(c: StoreChangeContext, ix: IndexSnapshot, rec: Artifa
 
 /** Finish a pending takeover, after the proofs: a fresh scan, checked again, then the removals. */
 export async function finishPending(c: StoreChangeContext, rec: ArtifactStoreResidueRecord): Promise<void> {
-  const ix = await readIndex(c.kv, c.now());
+  const ix = await readIndex(c.kv);
   checkPendingScope(c, ix, rec);
   await removeAll(c, ix, rec);
 }
 
 /** The takeover itself: fresh scan, the record first, then the removals, then `done`. */
 export async function takeOver(c: StoreChangeContext): Promise<void> {
-  const ix = await readIndex(c.kv, c.now());
+  const ix = await readIndex(c.kv);
   const h = holdersOf(ix, c.now());
   if (h.live > 0 || !h.consistent || owns(h, c.bound))
     throw new StoreChangeRefused(`space ${c.space}'s artifact index changed during the bind (${h.live > 0 ? "it holds live artifacts now" : !h.consistent ? "it holds rows of two stores now" : "it belongs to the bound store now"}); nothing was removed or served. The daemon looks again at its next start`);
@@ -160,7 +160,7 @@ async function removeAll(c: StoreChangeContext, ix: IndexSnapshot, rec: Artifact
       throw new StoreChangeRefused(`space ${c.space}'s artifact index changed while a store change ran (${(e as Error).message}); the rest was not removed`);
     }
   }
-  const remaining = countKinds(leftRows(await readIndex(c.kv, c.now()), leaving));
+  const remaining = countKinds(leftRows(await readIndex(c.kv), leaving));
   if (Object.keys(remaining).length > 0)
     throw new StoreChangeRefused(`space ${c.space}'s artifact index still holds rows of the store it left (${counts(remaining)}); the daemon finishes at its next start`);
   const completed = Object.fromEntries(Object.entries(rec.planned).map(([k, n]) => [k, n - (remaining[k] ?? 0)]));

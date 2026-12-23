@@ -41,7 +41,7 @@ import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { ArtifactIndex, type AttachmentRow } from "../src/artifact-index.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
-import { attachmentIndexKey, attachmentKey, digestPrincipalFilter, digestSharesFilter, principalDigestKey, shareHoldKey, sharePlace } from "../src/artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestSharesFilter, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
 import { sweepOnce, UNCONFIRMED_COMMIT_EVENT, UNDECIDED_COMMIT_EVENT } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ServeScope } from "../src/endpoint-bind.js";
@@ -53,7 +53,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 87;
+const EXPECTED_CELLS = 75;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -344,51 +344,7 @@ async function run(kind: Kind): Promise<void> {
   const as = (a: Agent) => ({ owner: a.who.owner, actor: a.who.actor, uid: a.who.lifecycleUid });
   const ctx = (a: Agent, args: object) => ({ identity: {}, subject: { caller: as(a) }, request: { args }, replyFits: () => true }) as unknown as EpServeContext;
   {
-    // A daemon of a release before sharing reads no share. It keeps a file for a reservation: one that is stored,
-    // before its deadline and, on a direct store, made for the object kept now.
-    const file = await put(ann, randomBytes(44)), o = op(file, ben);
-    const holds = async () => (await sweepKv.reserve.scan(digestPrincipalFilter(file))).filter((e) => e.operation === "PUT").map((e) => e.json<{ deadline: number; pointerEpoch?: string }>());
-    const { expiresAt } = await verbs.share(scope)(ctx(ann, o)), epoch = (await objects.stat(file))?.epoch, during = await holds();
-    await sweep(2 * 86_400_000);
-    const kept = await holds();
-    await verbs.unshare(scope)(ctx(ben, { digest: file, ref: o.ref }));
-    const ended = await holds();
-    cell("a shared file keeps a reservation until the share lapses, which a daemon from before sharing respects; it goes when the share ends, and no sweep reports it",
-      during.length === 1 && during[0]!.deadline === expiresAt && during[0]!.pointerEpoch === epoch && kept.length === 1 && ended.length === 0 && !events.some((e) => e.includes(file)), { during, epoch, expiresAt, kept, ended });
-
-    // The row beside a share has a key of its own, also where the share's ref could be a lifecycle's id.
-    const own = shareHoldKey(file, ann.who, o.ref), upload = principalDigestKey(file, { owner: ann.who.owner, actor: ann.who.actor, uid: o.ref });
-    cell("the row beside a share never has the key of an upload, and a daemon from before sharing reads it as one of the file's reservations",
-      own !== upload && own.split(".").length === upload.split(".").length && own.startsWith(digestPrincipalFilter(file).replace(/[*>].*$/, "")), { own, upload });
-
-    const rows = async (digest: string) => (await sweepKv.reserve.scan(digestPrincipalFilter(digest))).filter((e) => e.operation === "PUT").map((e) => e.key).sort();
-    const free = () => {}, row = (heldSince: number) => ({ deadline: heldSince + 14 * 86_400_000, heldSince });
-    const waiting = await put(ann, randomBytes(45)), orphan = op(waiting, ben).ref;
-    await index.holdForShare(waiting, ann.who, orphan, row(Date.now()), free);
-    await sweep(0);
-    const early = await rows(waiting);
-    await sweep(2 * 3_600_000);
-    const late = await rows(waiting);
-    cell("a row whose share is not written yet stays for the time a daemon that lost its lease may still write it, and goes after that",
-      early.includes(shareHoldKey(waiting, ann.who, orphan)) && !late.includes(shareHoldKey(waiting, ann.who, orphan)), { early, late });
-
-    const second = await put(ann, randomBytes(46)), p = op(second, ben), mine = shareHoldKey(second, ann.who, p.ref), other = shareHoldKey(second, eve.who, p.ref);
-    const given = await verbs.share(scope)(ctx(ann, p));
-    await index.dropShareHold(second, ann.who, p.ref, free);
-    await index.holdForShare(second, eve.who, p.ref, row(Date.now()), free);
-    const without = await rows(second);
-    await sweep(0);
-    const again = await rows(second), restored = (await sweepKv.reserve.one(mine))?.json<{ deadline: number; pointerEpoch?: string; heldFor?: string }>();
-    cell("a share that stands and lost its row gets it back, with the share's end and the kept object's epoch",
-      !without.includes(mine) && again.includes(mine) && restored?.deadline === given.expiresAt && restored.heldFor === p.ref && restored.pointerEpoch === (await objects.stat(second))?.epoch, { without, again, restored });
-    cell("a row that another agent's losing attempt left under the same ref goes", without.includes(other) && !again.includes(other), { without, again });
-    await index.holdForShare(second, ann.who, p.ref, { deadline: given.expiresAt - HOUR, heldSince: Date.now(), pointerEpoch: "another-object" }, free);
-    await sweep(0);
-    const mended = (await sweepKv.reserve.one(mine))?.json<{ deadline: number; pointerEpoch?: string }>();
-    cell("a row that a losing attempt of the same agent wrote over the share's becomes the share's again, its end and the kept object's epoch",
-      mended?.deadline === given.expiresAt && mended.pointerEpoch === (await objects.stat(second))?.epoch, { mended, given });
-    await verbs.unshare(scope)(ctx(ben, { digest: second, ref: p.ref }));
-
+    const free = () => {}, second = await put(ann, randomBytes(46));
     // What a request says once it has written: the possession that goes while the share is made, and another daemon's
     // share, for another recipient, that lands first.
     const { attachIfAbsent } = index, third = await put(ann, randomBytes(48));
@@ -402,23 +358,22 @@ async function run(kind: Kind): Promise<void> {
       };
       let answer: ArtifactsShareOutput | undefined;
       const said = await refusal(verbs.share(scope)(ctx(ann, o)).then((a) => { answer = a as ArtifactsShareOutput; }));
-      return { said, answer, left: (await rows(o.digest)).filter((k) => k === shareHoldKey(o.digest, ann.who, o.ref)).length, row: await index.readShare(sharePlace(o.ref), o.digest) };
+      return { said, answer, row: await index.readShare(sharePlace(o.ref), o.digest) };
     };
     const beaten = op(third, ben), taken = await during2(beaten, (row) => attachIfAbsent.call(index, sharePlace(beaten.ref), third, { ...row, share: { ...row.share!, to: as(eve) } }, free), false);
     const lost = op(third, ben), gone = await during2(lost, () => sweepKv.possess.delete(principalDigestKey(third, as(ann)), { guard: free }), true);
-    cell("a share that is refused after it wrote something says unknown, not that nothing ran; one that is taken back takes its row with it",
-      taken.said.startsWith("conflict unknown") && taken.row !== undefined && gone.said === "permission-denied unknown share: not authorized for that file" && gone.left === 0 && gone.row === undefined, { taken, gone });
+    cell("a share that finds another one before it writes anything says that nothing ran; one that is refused after it wrote says unknown, and leaves no row",
+      taken.said.startsWith("conflict not-executed") && taken.row !== undefined && gone.said === "permission-denied unknown share: not authorized for that file" && gone.row === undefined, { taken, gone });
 
-    // The same share, made by another daemon first and with an earlier end: this request wrote its own hold over that one's.
+    // The same share, made by another daemon first and with an earlier end.
     const twice = await put(ann, randomBytes(51)), same = op(twice, ben), earlier = await during2(same, (row) => attachIfAbsent.call(index, sharePlace(same.ref), twice, { ...row, expiresAt: row.expiresAt - HOUR }, free), false);
-    const itsHold = (await sweepKv.reserve.one(shareHoldKey(twice, ann.who, same.ref)))?.json<{ deadline: number; heldFor?: string }>();
-    cell("when another daemon made the same share first, its share is the answer, and the file's reservation has that share's end at once, before any sweep",
-      earlier.said === "ok" && typeof earlier.row === "object" && earlier.answer?.expiresAt === earlier.row.expiresAt && itsHold?.deadline === earlier.row.expiresAt && itsHold.heldFor === same.ref, { earlier, itsHold });
+    cell("when another daemon made the same share first, its share is the answer",
+      earlier.said === "ok" && typeof earlier.row === "object" && earlier.answer?.expiresAt === earlier.row.expiresAt, earlier);
     // Taken back after another daemon has ended it: what that daemon wrote stays, so the ref is not free again.
     const fourth = await put(ann, randomBytes(49)), theirs = op(fourth, ben);
     const endedThere = await during2(theirs, async () => { await unshareArtifact(ben.ep, { digest: fourth, ref: theirs.ref }); await sweepKv.possess.delete(principalDigestKey(fourth, as(ann)), { guard: free }); }, true);
     cell("a share that another daemon ended while it was being taken back stays ended",
-      endedThere.said === "permission-denied unknown share: not authorized for that file" && typeof endedThere.row === "object" && endedThere.row.state === "expired" && endedThere.left === 0, endedThere);
+      endedThere.said === "permission-denied unknown share: not authorized for that file" && typeof endedThere.row === "object" && endedThere.row.state === "expired", endedThere);
     // The kept object is another one than the share was made for.
     const fifth = await put(ann, randomBytes(50)), was = op(fifth, ben), madeOnce = await refusal(verbs.share(scope)(ctx(ann, was))), at5 = attachmentKey(sharePlace(was.ref), fifth);
     await sweepKv.attach.put(at5, { ...(await sweepKv.attach.one(at5))!.json<AttachmentRow>(), objectEpoch: "another-object" }, { guard: free });
@@ -437,8 +392,8 @@ async function run(kind: Kind): Promise<void> {
     };
     const refused = () => ({ reply: { ok: false, error: { code: "permission-denied", message: "refused here", outcome: "not-executed" } } });
     const first = await giveWhile({ 1: refused }), then = await giveWhile({ 2: refused });
-    cell("a file that is given says not-executed only when the first request was refused; refused later in the upload, something was done",
-      first === "permission-denied not-executed refused here" && then === "permission-denied executed refused here", { first, then });
+    cell("a file that is given says not-executed only when the first request was refused; refused later in the upload, what was done is open",
+      first === "permission-denied not-executed refused here" && then === "permission-denied unknown refused here", { first, then });
     const thrown = (outcome: "not-executed" | "unknown") => () => { throw new EpEnvelopeError("permission-denied", "stopped here", undefined, outcome); };
     const older = () => { throw new EpEnvelopeError("bad-request", "accept is not declared", [{ kind: EP_UNDECLARED_ARG, property: "accept" }], "not-executed"); };
     const atOnce = await giveWhile({ 1: thrown("not-executed") }), later = await giveWhile({ 2: thrown("not-executed") }),
@@ -446,17 +401,12 @@ async function run(kind: Kind): Promise<void> {
     // A direct store refuses the retry itself: that client could not upload to it, and nothing was staged.
     const refusedRetry = "failed-precondition not-executed put-begin: this space's store needs a client that uploads directly; nothing was staged";
     cell("and the same when the call itself fails before it sends anything: at once, after a request that ran, on the retry for an older daemon, and after that retry; one that may have run stays unknown",
-      atOnce === "permission-denied not-executed stopped here" && later === "permission-denied executed stopped here" && retried === atOnce && afterRetry === (direct ? refusedRetry : later) && open === "permission-denied unknown stopped here", { atOnce, later, retried, afterRetry, open });
-    const noAnswer = () => { throw new EpEnvelopeError("unavailable", "no answer came", undefined, "unknown"); };
-    // Only a direct store's commit is asked for again. On the default store the second request is the bytes.
-    const unanswered = await giveWhile({ 2: noAnswer, 3: refused }, eve);
-    cell("a request that went unanswered keeps the outcome unknown, also when a later one is refused before it does anything",
-      unanswered === (direct ? "permission-denied unknown refused here" : "unavailable unknown no answer came"), unanswered);
+      atOnce === "permission-denied not-executed stopped here" && later === "permission-denied unknown stopped here" && retried === atOnce && afterRetry === (direct ? refusedRetry : later) && open === "permission-denied unknown stopped here", { atOnce, later, retried, afterRetry, open });
     /** A file that cannot be read any more once it was read `times` times. */
-    const broken = (times: number): ArtifactSource => { let reads = 0; return { size: 60, read: async () => { if (reads++ >= times) throw new Error("the disk failed"); return Buffer.alloc(60, 7); } }; };
-    const unreadAtFirst = await giveWhile({}, eve, broken(0)), unreadLater = await giveWhile({}, eve, broken(1));
-    cell("a file that cannot be read says not-executed before the first request, and after one what that request did",
-      unreadAtFirst === "unavailable not-executed the disk failed" && unreadLater === "unavailable executed the disk failed", { unreadAtFirst, unreadLater });
+    const broken = (times: number, why: unknown = new Error("the disk failed")): ArtifactSource => { let reads = 0; return { size: 60, read: async () => { if (reads++ >= times) throw why; return Buffer.alloc(60, 7); } }; };
+    const unreadAtFirst = await giveWhile({}, eve, broken(0)), noError = await giveWhile({}, eve, broken(0, null)), unreadLater = await giveWhile({}, eve, broken(1));
+    cell("a file that cannot be read says not-executed before the first request, also when what it throws is no error, and unknown after one that ran",
+      unreadAtFirst === "unavailable not-executed the disk failed" && noError === "unavailable not-executed null" && unreadLater === "unavailable unknown the disk failed", { unreadAtFirst, noError, unreadLater });
   }
   {
     const waited = await put(ann, randomBytes(40)), moved = op(waited, ben), unnamed = { ...op(waited, ben), to: { owner: ben.who.owner, actor: ben.who.actor } };
@@ -488,6 +438,10 @@ async function run(kind: Kind): Promise<void> {
     cell("asked for again with the lifecycle it names, a share is refused by name when that recipient was replaced, when none runs, and when the share lapsed, before or while the recipient was read",
       first === "ok" && replaced.startsWith("conflict not-executed") && nobody.startsWith("failed-precondition not-executed share: that agent does not run") && lapsed === "failed-precondition not-executed share: the share under that ref has ended; use a new ref" && over === lapsed && stands === "ok", { first, replaced, nobody, lapsed, over, stands });
     cell("asked for again while another daemon ends the share, it is refused as ended", endedMeanwhile === lapsed, endedMeanwhile);
+    const later = op(file, ben), again = () => refusal(verbs.share(scope)(ctx(ann, later))), madeIt = await again();
+    at["recipient-read"] = async () => { await sweepKv.possess.delete(principalDigestKey(file, as(ann)), { guard: () => {} }); };
+    const goneMeanwhile = await again();
+    cell("asked for again while the file stops being the caller's, a share that stands is no answer", madeIt === "ok" && goneMeanwhile === "permission-denied not-executed share: not authorized for that file", { madeIt, goneMeanwhile });
   }
   {
     const ended = { generation: 0, fence: { check: (_generation: number, what: string, outcome?: "not-executed" | "unknown") => { throw new EpEnvelopeError("unavailable", `the serving generation moved before ${what}`, undefined, outcome); } } } as unknown as ServeScope;

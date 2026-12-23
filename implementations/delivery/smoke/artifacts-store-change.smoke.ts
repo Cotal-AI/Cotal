@@ -35,14 +35,12 @@ import {
 } from "@cotal-ai/reference-direct-store";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
-import { attachmentKey, sharePlace } from "../src/artifact-keys.js";
-import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference, referenceBinding } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 27;
+const EXPECTED_CELLS = 26;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -377,11 +375,6 @@ try {
     const uploads = await own.reserve.live("=u.*"), ended = uploads[0]!, earlier = "1".repeat(16);
     await own.reserve.put(ended.key, { ...ended.json<object>(), left: true }, unfenced);
     await own.reserve.put(`=u.${"2".repeat(32)}`, { ...ended.json<object>(), left: true, generation: earlier }, unfenced);
-    // Shares that are over, written for a store that the space left before: an earlier release did not remove them.
-    const before = await servedIndex(nc, space, store, JETSTREAM_ARTIFACT_STORE), over = { confirmerLifecycleUid: "a", name: "f.bin", mediaType: "x/y", size: 1, createdAt: 0, pinned: false, share: { from: { owner: DEV_OWNER, actor: "alice" }, to: { owner: DEV_OWNER, actor: "bob", uid: "b" } } };
-    await before.attach.put(attachmentKey(sharePlace("3".repeat(32)), sha(Buffer.from("lapsed"))), { ...over, state: "attached", expiresAt: 1 }, unfenced);
-    await before.attach.put(attachmentKey(sharePlace("4".repeat(32)), sha(Buffer.from("ended"))), { ...over, state: "expired", expiresAt: Date.now() + 1_000_000 }, unfenced);
-    const planted = (await keys(kv.attach)).length;
     const holders = await ask("artifactHolders"), from = daemonLog.length;
     await bindTo(store, B);
     const moved = await start();
@@ -392,9 +385,6 @@ try {
         && rec.completed?.uploads === uploads.length + 1 && (await own.reserve.live("=u.*")).length === 0
         && serverA.list("objects/").some((o) => o.key.includes(`/${m.generation}/`)) && lines.some((l) => l.includes(m.generation)) && lines.some((l) => l.includes(earlier)),
       { holders, moved, rec, uploads: uploads.length, lines });
-    const left = await keys(kv.attach);
-    check("shares that are over and were written for an earlier store do not make the index one of two stores, and the store change removes them",
-      planted === 2 && holders.consistent === true && left.length === 0, { planted, holders, left });
   }
 
   // ---- no link anywhere ----

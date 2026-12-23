@@ -54,13 +54,11 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
   serve files.
 - **The broker's version** has to be nats-server 2.12.6 or later. Cotal installs a later one.
 - **Going back** to an earlier release works without a change to the broker. That release does not check
-  who published a request. It cannot open a file shared with one agent, and it attaches a file also when the
-  channel message names it with a `ref`. It keeps a shared file only through the reservation beside the share.
-  That reservation has to be the one the share calls for. When a daemon stopped while it made the share, or two
-  daemons made it at once, it may not be until a request or a sweep has repaired it. A sweep leaves the repair to a
-  later one when the file is locked, the reservation cannot be read or another write comes first. With the
-  reservation right, the newer daemon stopped before the earlier one starts and the same store, the file is kept,
-  and after the next update the share opens it again until it lapses. In any other case the file may be gone.
+  who published a request. It cannot open a file shared with one agent, and it may delete a file that only
+  such a share keeps. After the next update that share opens nothing, so be prepared to send the file again. It
+  also attaches a file when the channel message names it with a `ref`. Do not change the space's store while the
+  earlier release runs: it leaves the rows of shares behind, and later store changes are then refused until
+  `cotal clean store` has run.
 - **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
   space's store and trust before it writes the broker's configuration. It saves the account claim that
   comes back and preloads the request account beside the space's own. On a broker with the full account
@@ -117,7 +115,7 @@ The sender needs the `artifacts` capability. The recipient needs `artifacts` or 
 A share lasts 14 days. [`cotal_artifact_unshare`](mcp-tools.mdx#cotal_artifact_unshare) ends it before that:
 the sender takes the file back, or the recipient gives it up, for which the recipient needs `artifacts` too. It
 does not recall a copy somebody already saved. A download under way stops at the next part it asks for. On a store
-that sends the bytes by link, a link the recipient already has still opens its part until it runs out. The message
+that sends the bytes by link, a link the recipient already has may still open its part until it runs out. The message
 stays, with the file's name, type, size and digest.
 
 A share belongs to the two agents as they run now. If the recipient is replaced by a new start of the same
@@ -125,11 +123,13 @@ agent, the new one cannot open the file: send it again. The message itself goes 
 every direct message. If the sender goes away, the recipient keeps the file until the share lapses, and
 nobody can take it back.
 
-The share gives access by itself, sent or not, so an error of the tool gives its `ref` in three cases:
+The share gives access by itself, sent or not, so an error of the tool gives its `ref` in four cases:
 
 - The direct message has no receipt. The share stands, and the agent may have the message.
 - The agent was started again before the message went out. No message was sent, and the share stands for the
   run that ended.
+- The agent was away, and the broker refused the message because the agent's address had changed. No message
+  was sent, and the share stands.
 - The answer to the share was lost. No message was sent, and the share may stand.
 
 In each, `cotal_artifact_unshare` with the digest and the `ref` ends the share. When it says that nothing is
@@ -138,8 +138,8 @@ complete after it. Sending the file again makes a new share and another message.
 
 In `@cotal-ai/core`, `giveArtifact` uploads the file, shares it and returns the `artifact` part for the
 direct message. `putArtifact` and `shareArtifact` are its two steps, and `unshareArtifact` ends the share. Every
-call makes a new share with a new `ref`. When the answer is lost and asking once more does not
-settle it, it throws `ShareUnconfirmed`, whose `share` `unshareArtifact` takes. An agent whose credential
+call makes a new share with a new `ref`. Unless the answer says that nothing ran, it asks once more. When that
+does not settle it, it throws `ShareUnconfirmed`, whose `share` `unshareArtifact` takes. An agent whose credential
 holds `artifacts` from before revision 5 of the endpoint can fetch with a `ref` once its Cotal is updated, and
 cannot share until its credential is issued again.
 
@@ -171,10 +171,12 @@ open it.
 
 - Take the recipient from `subject.caller`, never from an argument. `giveArtifact` does not check it.
 - A file the store refuses, and a caller that is gone, are errors of `giveArtifact`. Its outcome is
-  `not-executed` only when the upload never began. A handler that lets the error through answers its command with
+  `not-executed` only when the upload never began, `executed` when the file was uploaded and the share refused,
+  and `unknown` in between. A handler that lets the error through answers its command with
   it, so one that did other work before has to state the outcome of the whole command itself.
 - After `ShareUnconfirmed` the share may stand. End it with `unshareArtifact` and answer with an error. A handler that
-  lets it through answers `unknown`, with the digest and the `ref` in the error's details.
+  lets it through answers `unknown`, with the digest and the `ref` in the error's details. The caller can end the
+  share with them only when its credential covers `unshare`: `artifacts` does, `artifacts-read` does not.
 
 ## Reading
 
@@ -380,8 +382,7 @@ new generation. The old generation's objects are not read, signed or swept again
 
 A space leaves a store only once nothing there is live: no attachment that is still `attached`
 (expired or not, since its confirmer can still pin it), no share that stands, no reservation before its
-deadline, and no upload in progress. A share that is over holds nothing, and the change removes its row.
-`cotal artifacts store unbind` refuses otherwise, and so does the delivery daemon
+deadline, and no upload in progress. `cotal artifacts store unbind` refuses otherwise, and so does the delivery daemon
 at its start, for a binding that changed while something was live. This keeps every artifact a
 channel still references reachable, and keeps each store's sweep from running over the other store's
 rows. The daemon's refusal says what puts the binding back, and the rest of the daemon keeps serving.

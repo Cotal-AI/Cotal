@@ -33,11 +33,11 @@
  * The sweep reaches the bytes only through the artifact store it is handed: its inventory, and its
  * two removal steps. It reads no object bytes and writes none.
  */
-import { ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_STAGE_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
+import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
-import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyPlace, isIndexKey, parseAttachmentKey, shareHoldKey, sharePlace } from "./artifact-keys.js";
-import { attachedFrom, attachmentsByDigest, channelHolds, settleHold, type AttachmentRow, type PossessionRow, type ReservationRow, type ShareHold } from "./artifact-index.js";
+import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyPlace, isIndexKey, parseAttachmentKey } from "./artifact-keys.js";
+import { attachedFrom, attachmentsByDigest, channelHolds, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
 
@@ -87,24 +87,8 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   const now = deps.now?.() ?? Date.now();
   const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0 };
 
-  // Before pass 1: what stands beside a share for an older daemon goes once the share is over. Without a share it
-  // stays for as long as a daemon that lost its lease could still have the share's write under way.
-  const reserved = await deps.kv.reserve.live(), held = new Map(reserved.map((e) => [e.key, e]));
-  for (const e of reserved) {
-    const k = splitPrincipalKey(e.key), ref = e.json<ReservationRow>().heldFor;
-    if (k === undefined || ref === undefined) continue;
-    await deps.locks.ifFree(k.digest, async () => {
-      const cur = await deps.kv.reserve.one(e.key), row = await deps.kv.attach.one(attachmentKey(sharePlace(ref), k.digest));
-      if (cur?.operation !== "PUT" || row?.operation === "REFUSED") return;
-      if (row?.operation !== "PUT" && now - cur.json<ShareHold>().heldSince < ARTIFACT_STAGE_TTL_MS) return;
-      const at = row?.operation === "PUT" ? row.json<AttachmentRow>() : undefined;
-      const stands = at?.state === "attached" && at.expiresAt > now && at.share !== undefined && shareHoldKey(k.digest, at.share.from, ref) === e.key;
-      if (!stands) await deleteAt(deps.kv.reserve, e.key, cur.revision, deps.fence, "the ended share's hold");
-    });
-  }
-
   // Pass 1: lapsed reservations.
-  const lapsed = reserved.filter((e) => { const r = e.json<ReservationRow>(); return r.heldFor === undefined && r.deadline <= now; });
+  const lapsed = (await deps.kv.reserve.live()).filter((e) => e.json<ReservationRow>().deadline <= now);
   const attachments = lapsed.length === 0 ? undefined : await attachmentsByDigest(deps.kv.attach);
   const unsettled = new Set<string>();
   for (const e of lapsed) {
@@ -122,7 +106,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         : possession?.operation === "PUT" && possession.json<PossessionRow>().reservationId === live.reservationId;
       const used = finished === false ? undefined : await attachedFrom(deps.kv.attach, k.digest, live.reservationId, attachments?.get(k.digest) ?? []);
       const guard = () => deps.fence("the reservation delete");
-      // Deleted at the revision observed, so a re-put's fresh hold is never taken.
+      // Deleted at the revision observed, so a re-put's fresh reservation is never taken.
       try { await deps.kv.reserve.delete(e.key, { guard, previousSeq: cur.revision }); }
       catch (err) { if (isCasLoss(err)) return; throw err; }
       report.reservationsDeleted++;
@@ -159,9 +143,6 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         if (!(await deleteAt(deps.kv.attach, e.key, cur.revision, deps.fence, "the tombstone delete"))) return;
         await dropIndexRow("the tombstone's index row delete");
         report.tombstonesDeleted++;
-      } else if (live.state === "attached" && live.share !== undefined) {
-        const ref = place.slice("=to.".length);
-        await settleHold(deps.kv.reserve, (key) => deps.kv.reserve.one(key), digest, ref, live, now, deps.fence, held.get(shareHoldKey(digest, live.share.from, ref)));
       }
     });
   }

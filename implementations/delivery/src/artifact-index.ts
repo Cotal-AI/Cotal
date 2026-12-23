@@ -26,19 +26,12 @@
  */
 import { ARTIFACT_ATTACHMENT_TTL_MS, EpEnvelopeError, isCasLoss } from "@cotal-ai/core";
 import { isStored, type IndexEntry, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
-import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, indexKeyPlace, isIndexKey, parseAttachmentKey, principalDigestKey, shareHoldKey } from "./artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, indexKeyPlace, isIndexKey, parseAttachmentKey, principalDigestKey } from "./artifact-keys.js";
 
 export interface Caller { owner: string; actor: string; uid: string }
 
 export interface PossessionRow { size: number; name: string; mediaType: string; committedAt: number; reservationId: string }
-export interface ReservationRow {
-  deadline: number;
-  reservationId: string;
-  /** The `ref` of the share this row stands beside ({@link ShareHold}). It reserves nothing itself. */
-  heldFor?: string;
-}
-/** {@link ArtifactIndex.holdForShare}'s row. `pointerEpoch` is the kept object's on a direct store. */
-export interface ShareHold extends ReservationRow { heldFor: string; heldSince: number; pointerEpoch?: string }
+export interface ReservationRow { deadline: number; reservationId: string }
 export interface AttachmentRow {
   state: "attached" | "expired";
   confirmerLifecycleUid: string;
@@ -115,25 +108,6 @@ export async function attachedFrom(attach: IndexRows, digest: string, reservatio
 /** Called immediately before one write; throws to stop it. */
 export type WriteGuard = (what: string) => void;
 
-/** Make the hold beside a share that stands the one it calls for: its end, and its object's epoch. It is missing after
- *  a cut, and is a losing attempt's when two daemons made the share at once. `read` reads the hold as the caller's
- *  credential may, and `seen` is the hold as a scan just read it. A hold that cannot be read keeps the bytes as it
- *  stands, and one that another write takes meanwhile is left to the next sweep. */
-export async function settleHold(reserve: IndexRows, read: (key: string) => Promise<IndexEntry | null | undefined>, digest: string, ref: string, row: AttachmentRow, now: number, guard: WriteGuard, seen?: IndexEntry): Promise<void> {
-  if (row.state !== "attached" || row.share === undefined) return;
-  const key = shareHoldKey(digest, row.share.from, ref);
-  const right = (e: IndexEntry | null | undefined) => {
-    const h = e?.operation === "PUT" ? e.json<ShareHold>() : undefined;
-    return h?.heldFor === ref && h.deadline === row.expiresAt && h.pointerEpoch === row.objectEpoch;
-  };
-  if (right(seen)) return;
-  const at = await read(key);
-  if (right(at) || at?.operation === "REFUSED") return;
-  const hold = { deadline: row.expiresAt, heldSince: now, reservationId: ref, heldFor: ref, ...(row.objectEpoch === undefined ? {} : { pointerEpoch: row.objectEpoch }) } satisfies ShareHold;
-  try { await reserve.put(key, hold, { guard: () => guard("the share's hold"), previousSeq: at?.revision ?? 0 }); }
-  catch (err) { if (!isCasLoss(err)) throw err; }
-}
-
 /** The index stores over one `artifact-data` connection's three bound handles. */
 export class ArtifactIndex {
   constructor(private readonly kv: IndexSet) {}
@@ -182,24 +156,6 @@ export class ArtifactIndex {
    *  lifetime. */
   async deleteReservation(digest: string, caller: Caller, guard: WriteGuard): Promise<void> {
     await this.kv.reserve.delete(principalDigestKey(digest, caller), { guard: () => guard("consuming the reservation") });
-  }
-
-  /** Hold a shared file's bytes for a daemon of a release before sharing, which reads no share and would remove
-   *  them. It does read reservations. This one stands beside the share, under a key no upload has, until the share
-   *  lapses. Written before the share, by every attempt at it; {@link settleHold} makes it the one the share calls
-   *  for. This release judges by the share alone and removes the row with it. Returns the row's revision. */
-  holdForShare(digest: string, from: { owner: string; actor: string }, ref: string, row: Omit<ShareHold, "reservationId" | "heldFor">, guard: WriteGuard): Promise<number> {
-    return this.kv.reserve.put(shareHoldKey(digest, from, ref), { ...row, reservationId: ref, heldFor: ref } satisfies ShareHold, { guard: () => guard("the share's hold") });
-  }
-  /** {@link settleHold} for the share stored under `ref`, if one stands there. */
-  async settleShareHold(place: string, digest: string, ref: string, now: number, guard: WriteGuard): Promise<void> {
-    const row = await this.readShare(place, digest);
-    if (row !== undefined && row !== "refused") await settleHold(this.kv.reserve, (key) => this.kv.reserve.get(key), digest, ref, row, now, guard);
-  }
-  /** Remove a share's hold: whatever it is, or with `revision` only the one written then. */
-  async dropShareHold(digest: string, from: { owner: string; actor: string }, ref: string, guard: WriteGuard, revision?: number): Promise<void> {
-    try { await this.kv.reserve.delete(shareHoldKey(digest, from, ref), { guard: () => guard("the ended share's hold"), ...(revision === undefined ? {} : { previousSeq: revision }) }); }
-    catch (err) { if (revision === undefined || !isCasLoss(err)) throw err; }
   }
 
   /** Delete the caller's reservation only when it carries `reservationId` and, on a direct store, `epoch`,

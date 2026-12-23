@@ -399,12 +399,10 @@ export class ArtifactVerbs {
   /** Attach `digest`, which the caller possesses with live bytes (`held`), at `place`: what a channel and a share
    *  have in common. Run under the digest's lock. Answers when the attachment lapses, or undefined when something
    *  stood there already. `sharing` says who a share is between, or refuses it. It is asked last. */
-  private async attach(command: string, caller: Caller, digest: string, place: string, { possession, record }: Held, refused: () => EpEnvelopeError, guard: WriteGuard, sharing?: { ref: string; ends: () => Promise<ShareEnds> }): Promise<number | undefined> {
+  private async attach(command: string, caller: Caller, digest: string, place: string, { possession, record }: Held, refused: () => EpEnvelopeError, guard: WriteGuard, sharing?: () => Promise<ShareEnds>): Promise<number | undefined> {
     const { index, objects } = this.stores(command);
-    const share = await sharing?.ends();
+    const share = await sharing?.();
     const now = this.now(), expiresAt = now + ARTIFACT_ATTACHMENT_TTL_MS;
-    const hold = share === undefined ? undefined
-      : await index.holdForShare(digest, share.from, sharing!.ref, { deadline: expiresAt, heldSince: now, ...(record.epoch === undefined ? {} : { pointerEpoch: record.epoch }) }, guard);
     const inserted = await index.attachIfAbsent(place, digest, {
       state: "attached", confirmerLifecycleUid: caller.uid, name: possession.value.name, mediaType: possession.value.mediaType,
       size: possession.value.size, createdAt: now, expiresAt, pinned: false, reservationId: possession.value.reservationId,
@@ -419,7 +417,6 @@ export class ArtifactVerbs {
         || ((after?.value as { pointerEpoch?: string } | undefined)?.pointerEpoch === record.epoch && (await objects.stat(digest))?.epoch === record.epoch);
       if (after === undefined || !stillKept) {
         await index.rollbackAttach(place, digest, inserted, guard);
-        if (share !== undefined) await index.dropShareHold(digest, share.from, sharing!.ref, guard, hold);
         throw refused();
       }
     } else if (share !== undefined) return undefined;
@@ -432,9 +429,9 @@ export class ArtifactVerbs {
 
   /** The caller's share that stands under `ref` and `digest`: when it lapses, or undefined when nothing is stored
    *  there. Refuses when what is stored is another share, one that has ended or was made for another object than
-   *  the one kept now (`epoch`), or no row of this service. The recipient is read again, so a share with an earlier
-   *  run of it is another one. */
-  private async standing(index: ArtifactIndex, caller: Caller, { ref, digest, to }: ArtifactsShareInput, epoch: string | undefined): Promise<number | undefined> {
+   *  the one kept now, or no row of this service. The recipient is read again, so a share with an earlier run of it
+   *  is another one. */
+  private async standing(index: ArtifactIndex, caller: Caller, { ref, digest, to }: ArtifactsShareInput): Promise<number | undefined> {
     const other = () => notExecuted("conflict", "share: that ref names a share between other agents, or other runs of them; use a new ref");
     const ended = () => notExecuted("failed-precondition", "share: the share under that ref has ended; use a new ref");
     const read = async () => {
@@ -442,12 +439,13 @@ export class ArtifactVerbs {
       if (row === undefined) return undefined;
       if (row === "refused") throw notExecuted("failed-precondition", "share: what is stored under that ref cannot be read; use a new ref");
       if (row.share === undefined || !same({ ...row.share.from, uid: row.confirmerLifecycleUid }, caller)) throw other();
-      if (row.state !== "attached" || row.expiresAt <= this.now() || row.objectEpoch !== epoch) throw ended();
+      const { record } = await this.possessed("share", caller, digest, notYourFile);
+      if (row.state !== "attached" || row.expiresAt <= this.now() || row.objectEpoch !== record.epoch) throw ended();
       return { expiresAt: row.expiresAt, share: row.share };
     };
     if (await read() === undefined) return undefined;
     const uid = await this.deps.liveLifecycle({ owner: to.owner, actor: to.actor }, "share");
-    // Read again: that took time, and another daemon may have ended the share meanwhile.
+    // All of it is read again: that took time, and another daemon may have ended the share or begun to remove the file.
     const row = await read();
     if (row === undefined) throw ended();
     if (uid === undefined) throw notRunning();
@@ -472,13 +470,10 @@ export class ArtifactVerbs {
     const expiresAt = await fence.refusals(() => this.locked("share", args.digest, async () => {
       // First, so a caller without the file never learns what stands under a ref.
       const held = await this.possessed("share", caller, args.digest, notYourFile);
-      const place = sharePlace(args.ref), epoch = held.record.epoch;
-      const expiresAt = await this.standing(index, caller, args, epoch)
-        ?? await this.attach("share", caller, args.digest, place, held, notYourFile, fence.guard, { ref: args.ref, ends: () => this.shareEnds(caller, args.to) });
-      if (expiresAt !== undefined) return expiresAt;
-      // Another daemon wrote there meanwhile. Its share answers, and gets the hold back that this request wrote over.
-      await index.settleShareHold(place, args.digest, args.ref, this.now(), fence.guard);
-      return this.standing(index, caller, args, epoch);
+      return await this.standing(index, caller, args)
+        ?? await this.attach("share", caller, args.digest, sharePlace(args.ref), held, notYourFile, fence.guard, () => this.shareEnds(caller, args.to))
+        // Another daemon wrote there meanwhile: its share answers.
+        ?? await this.standing(index, caller, args);
     }));
     if (expiresAt === undefined) throw new EpEnvelopeError("unavailable", "share: the share changed underneath this request; ask again with the same ref");
     fence.reply("the share reply");
@@ -496,7 +491,6 @@ export class ArtifactVerbs {
       const row = await index.readAttachment(place, args.digest);
       if (row === undefined || endOf(row.value, caller) === undefined) throw notExecuted("not-found", `unshare: ${SHARE_CLOSED}`);
       if (row.value.state === "attached") await index.end(place, args.digest, row, this.now(), fence.guard);
-      await index.dropShareHold(args.digest, row.value.share!.from, args.ref, fence.guard);
     });
     fence.reply("the unshare reply");
     return {};

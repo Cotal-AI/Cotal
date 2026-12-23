@@ -117,11 +117,6 @@ export function parseAttachmentKey(key: string): { place: string; digest: string
   return { place: attachmentPlace(key.slice(0, dot)), digest: digestOfToken(key.slice(dot + 1)) };
 }
 
-/** Where the reservation that stands beside a share is kept. `share-<ref>` is no lifecycle, so no upload has this key. */
-export function shareHoldKey(digest: string, from: { owner: string; actor: string }, ref: string): string {
-  if (!REF.test(ref)) throw new Error("that is not the ref of a share");
-  return `${digestToken(digest)}.${principalKey(from.owner, from.actor).key}.share-${ref}`;
-}
 /** A caller's possession or reservation row for one digest. */
 export function principalDigestKey(digest: string, caller: { owner: string; actor: string; uid: string }): string {
   return `${digestToken(digest)}.${principalKey(caller.owner, caller.actor).key}.${assertLifecycleToken(caller.uid, "lifecycleUid")}`;
