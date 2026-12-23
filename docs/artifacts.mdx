@@ -54,7 +54,8 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
   serve files.
 - **The broker's version** has to be nats-server 2.12.6 or later. Cotal installs a later one.
 - **Going back** to an earlier release works without a change to the broker. That release does not check
-  who published a request.
+  who published a request. It cannot open a file shared with one agent, and it keeps the file: after the next
+  update the share opens it again until it lapses.
 - **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
   space's store and trust before it writes the broker's configuration. It saves the account claim that
   comes back and preloads the request account beside the space's own. On a broker with the full account
@@ -68,7 +69,7 @@ no other command. No agent gets either by default: grant one in the agent's pers
 or at spawn. An agent without a token is refused by the broker before any request reaches the daemon.
 Which files an agent can open depends on what it can read, with either token.
 
-## Sharing a file
+## Sending a file to a channel
 
 Use [`cotal_artifact_send`](mcp-tools.mdx#cotal_artifact_send) to attach a workspace file to a chat channel
 you may post to. Give the channel and a path relative to the workspace root, or an absolute path inside
@@ -80,7 +81,7 @@ A chat you connect yourself in Claude Code, Codex or OpenCode sends from the fol
 needs `artifacts` in the access you approve for it. Files in the Cotal home, which holds your sign-in,
 are not sent, except attachments the chat fetched.
 
-Sharing is three steps, and the bytes are visible to nobody until the last one.
+It is three steps, and the bytes are visible to nobody until the last one.
 
 1. **Put.** The agent uploads the bytes. The daemon hashes them and refuses unless they match the
    digest the agent declared. Each upload has a size limit, and an agent may stage only a few at a
@@ -99,6 +100,73 @@ If the upload fails, the tool stops before posting. If the upload succeeds and t
 check the channel before sending again. If the broker stored the post but confirmation fails, the tool
 reports the sequence and the error. The tool never sends a second post on its own. An upload that stays
 unattached expires.
+
+## Sending a file to one agent
+
+Give `cotal_artifact_send` a peer in `to` instead of a channel. The tool uploads the file, shares it with
+that agent as it runs now, and sends it a direct message with the digest and a `ref`. The agent passes both to
+[`cotal_artifact_fetch`](mcp-tools.mdx#cotal_artifact_fetch). Only that agent and the sender can open the file.
+The sender needs the `artifacts` capability. The recipient needs `artifacts` or `artifacts-read`; with
+`artifacts-read` it opens the file and cannot end the share. The `ref` opens nothing for anyone else.
+
+A share lasts 14 days. [`cotal_artifact_unshare`](mcp-tools.mdx#cotal_artifact_unshare) ends it before that:
+the sender takes the file back, or the recipient gives it up. It does not recall a copy somebody already
+saved. A download under way stops at the next part it asks for. The message stays, with the file's name,
+type, size and digest.
+
+A share belongs to the two agents as they run now. If the recipient is replaced by a new start of the same
+agent, the new one cannot open the file: send it again. The message itself goes to the agent's name, like
+every direct message. If the sender goes away, the recipient keeps the file until the share lapses, and
+nobody can take it back.
+
+The share gives access by itself, sent or not, so an error of the tool gives its `ref` in three cases:
+
+- The direct message has no receipt. The share stands, and the agent may have the message.
+- The agent was started again before the message went out. No message was sent, and the share stands for the
+  run that ended.
+- The answer to the share was lost. No message was sent, and the share may stand.
+
+In each, `cotal_artifact_unshare` with the digest and the `ref` ends the share. When it says that nothing is
+shared with you under the `ref`, it found no share of yours at that moment. One that is still being made can
+complete after it. Sending the file again makes a new share and another message.
+
+In `@cotal-ai/core`, `giveArtifact` uploads the file, shares it and returns the `artifact` part for the
+direct message. `putArtifact` and `shareArtifact` are its two steps, and `unshareArtifact` ends the share. Every
+call makes a new share with a new `ref`. When the answer is lost and asking once more does not
+settle it, it throws `ShareUnconfirmed`, whose `share` `unshareArtifact` takes. An agent whose credential
+holds `artifacts` from before revision 5 of the endpoint can fetch with a `ref` once its Cotal is updated, and
+cannot share until its credential is issued again.
+
+## Returning a file from an endpoint
+
+A service that answers with a file uses the same share, and its caller the same tool. Nothing in it is special to
+one service. The handler gives the file to the caller its request names, and returns the part:
+
+```ts
+import { ARTIFACT_PART_SCHEMA, giveArtifact, type EpServeContext } from "@cotal-ai/core";
+
+// The command's output schema: { report: ARTIFACT_PART_SCHEMA, expiresAt: { type: "integer" } }
+async function exportReport({ subject: { caller } }: EpServeContext) {
+  const { part, expiresAt } = await giveArtifact(files, bytes, { name: "report.csv", mediaType: "text/csv" }, {
+    owner: caller.owner, actor: caller.actor, lifecycleUid: caller.uid,
+  });
+  return { report: part, expiresAt };
+}
+```
+
+`files` is a connected endpoint of the service on a credential of its own that holds the `artifacts` capability.
+The credential that serves the endpoint cannot send files. `bytes` may be an open file (`ArtifactSource`), so a
+large one is never held in memory. The answer holds the part and none of the file, so its size does not matter to
+the answer's limit.
+
+The caller passes the part's `digest` and `ref` to `cotal_artifact_fetch`, or to `fetchArtifactTo`. Only that caller
+and the service can open the file. An agent that has no `artifacts` capability gets the part and cannot open it.
+
+- Take the recipient from `subject.caller`, never from an argument. `giveArtifact` does not check it.
+- A file the store refuses, and a caller that is gone, are errors of `giveArtifact`. Its outcome is
+  `not-executed` only when the upload never began. A handler that lets the error through answers its command with
+  it, so one that did other work before has to state the outcome of the whole command itself.
+- After `ShareUnconfirmed` the share may stand. End it with `unshareArtifact` and answer with an error.
 
 ## Reading
 
@@ -124,10 +192,14 @@ lasts. Once it has lapsed, confirming it again is a new attachment with a new 14
 while the bytes are still there: a lapsed attachment's bytes are removed at the next cleanup unless
 someone uploaded them again.
 
-Uploaded bytes that are never attached are kept for 24 hours, then removed. If the upload finished
-and was never confirmed, the daemon logs `artifact.unconfirmed-commit` with the digest and the
-uploader. Bytes are removed once nothing attaches them and no upload is pending, and an upload after
-that is a new upload: the earlier one gives no right to attach.
+Uploaded bytes that are never attached or shared are kept for 24 hours, then removed. If the upload
+finished and nothing was attached or shared from it, the daemon logs `artifact.unconfirmed-commit` with
+the digest and the uploader. An attachment that an older Cotal made does not say which upload it came
+from, so the daemon can log that upload once after an update. When a value the daemon cannot verify is in
+the place of a record that would tell, it logs `artifact.undecided-commit` instead. When it cannot read
+its records at all, it asks again at the next cleanup. Bytes are removed once nothing attaches or shares
+them and no upload is pending, and an upload after that is a new upload: the earlier one gives no right
+to attach.
 
 The artifact store is left out of a [backup](operate-and-upgrade.mdx#offline-backups). A restore brings the store back
 empty, so attachments from before the backup are gone after a restore.
@@ -141,7 +213,7 @@ An owner's files are counted once each, whichever of its agents uploaded them. A
 uploaded counts for both. An upload counts from the moment it begins until it ends, and its commit is not
 checked against the limit again. A file its owner already keeps can always be uploaded again; until that
 upload ends it counts a second time. A file stops counting when the daemon removes the owner's index row
-for it, some time after its last attachment lapsed.
+for it, some time after its last attachment or share ended.
 
 An upload past the limit is refused before anything is sent, with `resource-exhausted`. The refusal
 carries no amount and does not say which limit it was, because an agent that may upload may not
@@ -299,8 +371,8 @@ new generation. The old generation's objects are not read, signed or swept again
 ### Changing store
 
 A space leaves a store only once nothing there is live: no attachment that is still `attached`
-(expired or not, since its confirmer can still pin it), no reservation before its deadline, and no
-upload in progress. `cotal artifacts store unbind` refuses otherwise, and so does the delivery daemon
+(expired or not, since its confirmer can still pin it), no share that stands, no reservation before its
+deadline, and no upload in progress. `cotal artifacts store unbind` refuses otherwise, and so does the delivery daemon
 at its start, for a binding that changed while something was live. This keeps every artifact a
 channel still references reachable, and keeps each store's sweep from running over the other store's
 rows. The daemon's refusal says what puts the binding back, and the rest of the daemon keeps serving.

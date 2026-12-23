@@ -13,7 +13,7 @@
  * expired or not (its confirmer can still pin it back), a reservation before its deadline, a direct
  * upload that has not ended and its pending marker, and a kept pointer that a removal has claimed but
  * not finished. An ended upload that left bytes in the store (`left`) is not live: nobody can open them, and a
- * store that no longer lets go of bytes must not keep the space from leaving it. They stay in that store with
+ * store that refuses to delete bytes must not keep the space from leaving it. They stay in that store with
  * the rest of the generation, which the store change names for the operator.
  *
  * A refused value is no row of any store: it names no owner, is not counted as live and is never removed
@@ -95,7 +95,7 @@ const directRows = (ix: IndexSnapshot): Row[] =>
 /** How many rows still name bytes at `now`. */
 function liveRowsOf(ix: IndexSnapshot, now: number): number {
   return ix.attachments.filter((a) => a.value.state === "attached").length
-    + ix.principals.filter((p) => p.bucket === "reserve" && typeof p.value.deadline === "number" && p.value.deadline > now).length
+    + ix.principals.filter((p) => p.bucket === "reserve" && p.value.heldFor === undefined && typeof p.value.deadline === "number" && p.value.deadline > now).length
     + ix.uploads.filter((u) => UPLOAD_LIVE.has(String(u.value.state))).length
     + ix.pending.length
     + ix.pointers.filter((k) => k.value.state === "claiming" || k.value.state === "deleting").length;

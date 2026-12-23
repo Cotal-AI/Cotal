@@ -15,21 +15,26 @@
  *    digest is verified after the last one.
  *  - `beginPut` and `commitPut` are the two ends of a put for a caller that hashed the bytes itself and
  *    sends them to the upload link `beginPut` returns, such as a browser. Neither hashes anything.
- *  - `listArtifacts`, `confirmAttach`, `pinArtifact`: one call each.
+ *  - `shareArtifact` gives one file to one agent's lifecycle, under the `ref` a direct message carries. It asks
+ *    again under the same `ref` when an answer is lost, so it never makes two.
+ *  - `giveArtifact` is a put and a share in one, and returns the message part that names both.
+ *  - `listArtifacts`, `confirmAttach`, `pinArtifact`, `unshareArtifact`: one call each.
  *
  * `fetchArtifact`, `fetchArtifactTo`, `beginPut` and `commitPut` take an optional `signal`. Once it aborts, the call rejects
  * with the signal's reason and sends nothing more; a request already in flight settles unobserved.
  *
  * A refusal is thrown as the daemon sent it (`EpEnvelopeError` with its code and outcome).
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { ARTIFACT_PART_KIND, type ArtifactPart } from "./artifact.js";
 import { piecesOf, readFrom, sourceOf, type ArtifactSource } from "./artifact-source.js";
 import {
   ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND,
   ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND,
   type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkReply, type ArtifactsListInput, type ArtifactsListOutput,
-  type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput,
+  ARTIFACTS_SHARE_COMMAND, ARTIFACTS_UNSHARE_COMMAND,
+  type ArtifactsFetchFrom, type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput, type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsShareRecipient,
 } from "./artifacts-contract.js";
 import type { EpArgsFit, EpAttributedReply } from "./endpoint-call.js";
 import { EP_ERROR_CODES, EP_UNDECLARED_ARG, EpEnvelopeError, type EpErrorCode } from "./endpoint-error.js";
@@ -201,11 +206,12 @@ async function putDirect(ep: ArtifactsCaller, uploadId: string, upload: Artifact
   }
 }
 
-/** The bytes of `digest` as attached in `channel`, verified against the digest. A file of more than
- *  {@link ARTIFACT_MAX_BYTES} is refused, since it is held in memory: read it with {@link fetchArtifactTo}. */
-export async function fetchArtifact(ep: ArtifactsCaller, digest: string, channel: string, opts: ArtifactsCallOptions = {}): Promise<{ name: string; mediaType: string; bytes: Uint8Array }> {
+/** The bytes of `digest`, verified against the digest: as attached in a channel, or as shared under a ref. A file
+ *  of more than {@link ARTIFACT_MAX_BYTES} is refused, since it is held in memory: read it with
+ *  {@link fetchArtifactTo}. */
+export async function fetchArtifact(ep: ArtifactsCaller, digest: string, from: string | { ref: string }, opts: ArtifactsCallOptions = {}): Promise<{ name: string; mediaType: string; bytes: Uint8Array }> {
   const parts: Uint8Array[] = [];
-  const { name, mediaType } = await fetchArtifactTo(ep, digest, channel, ({ size }) => {
+  const { name, mediaType } = await fetchArtifactTo(ep, digest, from, ({ size }) => {
     if (size > ARTIFACT_MAX_BYTES) throw new EpEnvelopeError("resource-exhausted", `fetchArtifact: ${size} bytes is over the ${ARTIFACT_MAX_BYTES} bytes that it holds in memory; read the file with fetchArtifactTo`);
     return (piece) => { parts.push(piece); };
   }, opts);
@@ -215,16 +221,17 @@ export async function fetchArtifact(ep: ArtifactsCaller, digest: string, channel
 /** How long to wait before a piece is asked for again, each time. */
 const PIECE_RETRY_MS = [1000, 4000];
 
-/** Read `digest` as attached in `channel`, in order and a piece at a time, for a file too large to hold in
- *  memory. `open` gets what the file is and returns what takes each piece. The digest is verified after the
- *  last piece, so what was taken counts for nothing until this resolves, and the caller throws it away when
- *  this rejects. A piece that did not arrive is asked for again, twice at most. */
-export async function fetchArtifactTo(ep: ArtifactsCaller, digest: string, channel: string,
+/** Read `digest` in order, a piece at a time, for a file too large to hold in memory. `open` gets what the file is
+ *  and returns what takes each piece. The digest is verified after the last piece, so what was taken counts
+ *  for nothing until this resolves, and the caller throws it away when this rejects. A piece that did not
+ *  arrive is asked for again, twice at most. */
+export async function fetchArtifactTo(ep: ArtifactsCaller, digest: string, from: string | { ref: string },
   open: (head: ArtifactsFetchBeginOutput) => (piece: Uint8Array) => void | Promise<void>, opts: ArtifactsCallOptions = {}): Promise<ArtifactsFetchBeginOutput> {
   const { signal } = opts;
-  const head = await call<ArtifactsFetchBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, channel }, undefined, signal);
+  const at: ArtifactsFetchFrom = typeof from === "string" ? { channel: from } : { ref: from.ref };
+  const head = await call<ArtifactsFetchBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, ...at }, undefined, signal);
   const pieceAt = async (offset: number): Promise<{ piece: Uint8Array; complete: boolean }> => {
-    const r = await withAccept((accept) => call<ArtifactsFetchChunkReply>(ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest, channel, offset, ...accept }, undefined, signal), signal);
+    const r = await withAccept((accept) => call<ArtifactsFetchChunkReply>(ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest, ...at, offset, ...accept }, undefined, signal), signal);
     return { piece: "link" in r ? await getFromLink(r.link, offset, r.length, head.size, signal) : Buffer.from(r.data, "base64"), complete: r.complete };
   };
   const take = open(head);
@@ -263,6 +270,67 @@ export function listArtifacts(ep: ArtifactsCaller, input: ArtifactsListInput): P
 /** Attach `digest` to `channel`, proving the caller published the post acknowledged at `seq`. */
 export async function confirmAttach(ep: ArtifactsCaller, args: { digest: string; channel: string; seq: number }): Promise<void> {
   await call(ep, ARTIFACTS_CONFIRM_ATTACH_COMMAND, { ...args });
+}
+
+/** A share whose answer was lost, and that a second request did not settle: whether it stands is not known.
+ *  {@link unshareArtifact} with `share` ends it if it does. */
+export class ShareUnconfirmed extends Error {
+  constructor(readonly share: ArtifactsShareInput, cause: unknown) {
+    super(`whether the file was shared is not known: ${(cause as Error).message}`, { cause });
+    this.name = "ShareUnconfirmed";
+  }
+}
+
+/** Give `digest` to one agent as it runs now, for a direct message to it. The answer's `ref` opens the file for
+ *  that agent and for the caller, whether or not a message with it is ever sent; {@link unshareArtifact} takes
+ *  it back. Every call makes a new share. When the answer is lost, the same share is asked for once more. A
+ *  refusal of that second request says nothing about the first, so unless it succeeds
+ *  {@link ShareUnconfirmed} is thrown with what names the share. */
+export async function shareArtifact(ep: ArtifactsCaller, { digest, to: { owner, actor, lifecycleUid } }: Omit<ArtifactsShareInput, "ref">): Promise<{ ref: string; expiresAt: number }> {
+  const ref = randomBytes(16).toString("hex");
+  const share: ArtifactsShareInput = { ref, digest, to: { owner, actor, ...(lifecycleUid === undefined ? {} : { lifecycleUid }) } };
+  const ask = async () => ({ ref, expiresAt: (await call<ArtifactsShareOutput>(ep, ARTIFACTS_SHARE_COMMAND, { ...share })).expiresAt });
+  try { return await ask(); }
+  catch (e) { if (e instanceof EpEnvelopeError && e.outcome === "not-executed") throw e; }
+  try { return await ask(); }
+  catch (e) { throw new ShareUnconfirmed(share, e); }
+}
+
+/** Give a file to one agent as it runs now: {@link putArtifact}, then {@link shareArtifact}. `part` is the `artifact`
+ *  part (SPEC section 5) that opens it: hand it to that agent as it is, in a direct message or in a command's
+ *  answer. `expiresAt` is when the share ends. It throws what the two throw, with an outcome that is true of both
+ *  together: `not-executed` only when no request of the call did anything, and `executed` for a refusal after
+ *  one did. A recipient that does not run is refused that late, and the file is then the caller's alone. It does not check
+ *  where `to` comes from: an endpoint passes the caller of the request, never an argument. */
+export async function giveArtifact(ep: ArtifactsCaller, bytes: Uint8Array | ArtifactSource, meta: { name: string; mediaType: string }, to: ArtifactsShareRecipient): Promise<{ part: ArtifactPart & { ref: string }; expiresAt: number }> {
+  // Whether any request so far did something, or may have: each says that only about itself, in its answer or in
+  // what the call throws.
+  let ran = false, uploaded = false;
+  const asked: ArtifactsCaller = { space: ep.space, invokeService: async (...request) => {
+    let nothingRan = false;
+    try {
+      const answer = await ep.invokeService(...request);
+      nothingRan = !answer.reply.ok && answer.reply.error?.outcome === "not-executed";
+      return answer;
+    } catch (e) {
+      nothingRan = e instanceof EpEnvelopeError && e.outcome === "not-executed";
+      throw e;
+    } finally { ran ||= !nothingRan; }
+  } };
+  const whole = (e: unknown): never => {
+    if (!(e instanceof EpEnvelopeError)) throw e;
+    throw new EpEnvelopeError(e.code, uploaded ? `the file was uploaded and not shared: ${e.message}` : e.message, e.details, e.outcome === "not-executed" && ran ? "executed" : e.outcome);
+  };
+  const { digest, size } = await putArtifact(asked, bytes, meta).catch(whole);
+  uploaded = true;
+  const { ref, expiresAt } = await shareArtifact(asked, { digest, to }).catch(whole);
+  return { part: { kind: ARTIFACT_PART_KIND, name: meta.name, mediaType: meta.mediaType, digest, size, ref }, expiresAt };
+}
+
+/** End a share the caller made, or one made for it. `not-found` when none of this lifecycle's was found under that
+ *  `ref` at that moment: a share still being made can complete after it. */
+export async function unshareArtifact(ep: ArtifactsCaller, args: { digest: string; ref: string }): Promise<void> {
+  await call(ep, ARTIFACTS_UNSHARE_COMMAND, { digest: args.digest, ref: args.ref });
 }
 
 /** Clear the expiry of `digest`'s attachment in `channel`. */
