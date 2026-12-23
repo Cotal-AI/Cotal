@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { enterChannelTagWrite } from "../src/channel-tag-entry.js";
 import { openRequestLog, readRequestLog, type RequestLogHistory } from "../src/channel-tag-log-broker.js";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import { recoverChannelTagEntries, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
@@ -93,6 +94,11 @@ async function kinds(f: Fixture) {
 }
 
 const operation = (index: number) => operationId.slice(0, -4) + index.toString(16).padStart(4, "0");
+
+const submitAs = (f: Fixture, transportId: string, id: string, expectedRevision: string) => enterChannelTagWrite(f.authority, {
+  requester: person, transportId,
+  raw: Buffer.from(JSON.stringify({ form: "submit", operationId: id, channel: "build", tag: "team:eng", expectedRevision })),
+});
 
 async function finishSave(f: Fixture, index: number) {
   const creator = await f.register(person, "7", "team:eng", operation(index));
@@ -581,19 +587,11 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
         assert(policyModule && f.pinnedStore);
         const expected = kind === "prepare" ? "9007199254740992" : "7";
         const original = await f.register(person, expected), basis = await pin(f);
-        const nc = f.writer.nc, request = nc.request;
         if (kind === "recovery") {
           f.loseOwner();
           assert.equal((await decide(f, original, basis)).kind, "unresolved");
         }
-        nc.request = function(subject, data, options) {
-          const transition = options?.headers?.get(eventHeader);
-          if (subject === f.subject && (kind === "prepare-save" ? transition?.startsWith("save:") : transition?.startsWith("terminal:"))) {
-            throw new Error("withheld terminal");
-          }
-          return request.call(this, subject, data, options);
-        };
-        try {
+        await withholdAndDrain(f, kind === "prepare-save" ? "save" : "terminal", async () => {
           if (kind === "recovery") {
             const ticket = f.abandoned[0];
             assert(ticket);
@@ -601,19 +599,22 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
           } else {
             assert.equal((await decide(f, original, basis)).kind, "unresolved");
           }
-        } finally { nc.request = request; }
+        });
         assert.equal((await kinds(f)).result.at(-1), kind);
+        const owner = "fixture-successor";
+        const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector,
+          withExclusiveSelection: run => run(() => owner) });
+        const live = { ...f, authority: { ...f.authority, owner, store: other } };
         if (overtaken) {
-          const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
           await appendControl(other);
           const before = await f.read();
-          const result = await f.call(person, "submit", `${kind}-overtaken`, operationId.replace(/1$/, "2"), expected);
+          const result = await submitAs(live, `${kind}-overtaken`, operationId.replace(/1$/, "2"), expected);
           assert.equal(result.kind, "registered");
           assert((await f.read()).position > before.position + 1, "the overtaken marker needs a checkpoint before registration");
           assert.equal((await firstRetained(f)).kind, "checkpoint");
         } else {
           const before = await f.read();
-          assert.deepEqual(await f.call(person, "submit", `${kind}-blocked`, operationId.replace(/1$/, "2"), expected), reply(`${kind}-blocked`, "V"));
+          assert.deepEqual(await submitAs(live, `${kind}-blocked`, operationId.replace(/1$/, "2"), expected), reply(`${kind}-blocked`, "V"));
           assert.deepEqual(await f.read(), before);
         }
       } finally { await f.close(); }
