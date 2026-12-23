@@ -21,13 +21,15 @@ import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
-import { artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, isCasLoss, isReachable, setupSpaceStreams } from "@cotal-ai/core";
+import { artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, isCasLoss, isReachable, setupSpaceStreams, type ArtifactStoreSpace } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { IndexSeal, IndexTails, openIndex, type IndexBucket, type IndexRows, type IndexStream } from "../src/artifact-index-rows.js";
+import { startSweeps } from "../src/artifact-sweep.js";
+import { DigestLocks } from "../src/artifact-verbs.js";
 import { TEST_INDEX_KEY, testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 25;
+const EXPECTED_CELLS = 26;
 const DAY = 24 * 60 * 60 * 1000;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
@@ -192,7 +194,7 @@ try {
     const keptThere = await stored(oldSpace), notYet = await before2.attach.expireOldMarkers(Date.now() + DAY, unfenced.guard);
     await setupSpaceStreams({ servers, space: oldSpace });
     const upgraded = await open(oldSpace), all3 = [upgraded.attach, upgraded.possess, upgraded.reserve];
-    const young = await upgraded.attach.expireOldMarkers(Date.now() - TTL, unfenced.guard), rewritten = [];
+    const young = await upgraded.attach.expireOldMarkers(Date.now() - DAY, unfenced.guard), rewritten = [];
     for (const rows of all3) rewritten.push(await rows.expireOldMarkers(Date.now(), unfenced.guard));
     await wait(TTL + 2500);
     check("in a bucket from before, a delete works as it did; once setup has changed the bucket, its old markers get a lifetime and go, and the rows stay",
@@ -206,6 +208,32 @@ try {
     const itsMarker = (await upgraded.attach.get("live.c"))?.operation, reads = (await upgraded.attach.get("live.a"))?.json<{ name: string }>().name;
     const later = await upgraded.attach.expireOldMarkers(Date.now(), unfenced.guard);
     check("a daemon that opened the bucket before setup changed it works on, and the next one gives its markers a lifetime", itsMarker === "DEL" && reads === "h" && later === 1, { itsMarker, reads, later });
+
+    // The daemon's own schedule, over one set of buckets that it opened before setup changed them. A marker from right
+    // before the change is too young for the first pass, and an older daemon writes another one after it.
+    {
+      const sp = await make("idxmarkssched"), names3 = bucketsOf(sp);
+      for (const name of names3) {
+        await jsm.streams.delete(`KV_${name}`);
+        await kvm.create(name, { history: 1, max_bytes: -1, maxValueSize: 4096, allow_direct: false, storage: "file" });
+      }
+      const older = await open(sp), set = await open(sp);
+      for (const rows of [older.attach, older.possess, older.reserve]) { await rows.put("kept", row, unfenced); await rows.put("early", row, unfenced); await rows.delete("early", unfenced); }
+      await setupSpaceStreams({ servers, space: sp });
+      const lines: string[] = [];
+      const stop = startSweeps({
+        intervalMs: 200, tidyMs: 500, log: (line) => lines.push(line),
+        current: () => ({ space: sp, objects: { digests: async () => [] } as unknown as ArtifactStoreSpace, kv: set, locks: new DigestLocks(), fence: () => {}, emit: () => {} }),
+      });
+      await wait(1000);
+      const young2 = await stored(sp);
+      for (const rows of [older.attach, older.possess, older.reserve]) { await rows.put("late", row, unfenced); await rows.delete("late", unfenced); }
+      await wait(2 * TTL + 1000 + TTL + 2500);
+      stop();
+      await stop.settled();
+      check("the daemon's own schedule gives a lifetime to markers that were too young at its first pass, and to those that an older daemon writes later, without opening the buckets again",
+        young2 === "2,2,2" && await stored(sp) === "1,1,1" && (await set.attach.get("kept"))?.operation === "PUT" && lines.length === 0, { young2, now: await stored(sp), lines });
+    }
 
     // The bytes of a row that is gone, marker and all.
     const rawNew = await kvm.open(artifactAttachBucket(newSpace));

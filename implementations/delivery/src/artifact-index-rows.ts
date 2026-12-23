@@ -94,6 +94,8 @@ export class IndexSeal {
  *  in. One write at a time, so each can name the next sequence. */
 class StreamTail {
   last: number | undefined;
+  /** Whether setup has let deletion markers expire here. Until then the broker refuses a message with a lifetime. */
+  markersExpire = false;
   private order: Promise<unknown> = Promise.resolve();
   run<T>(work: () => Promise<T>): Promise<T> {
     const next = this.order.then(work, work);
@@ -120,9 +122,8 @@ interface Bound {
   name: string;
   tail: StreamTail;
   seal: IndexSeal;
-  /** How long a deletion marker stays, in ms. Undefined on a bucket where setup has not let markers expire yet: the
-   *  broker refuses a message with a lifetime there. */
-  markerTtlMs: number | undefined;
+  /** How long a deletion marker stays, in ms, on a bucket where markers expire. */
+  markerTtlMs: number;
 }
 
 /** One index bucket on one connection. */
@@ -184,14 +185,17 @@ export class IndexRows {
     await this.publish(key, opts, undefined);
   }
 
-  /** Give a lifetime to every deletion marker that has none: one written before the bucket let markers expire. Any
-   *  other is gone long before twice its lifetime. Returns how many it wrote again. */
+  /** Give a lifetime to every deletion marker that has none: one written before setup let markers expire here, or by
+   *  an earlier version since. Any other is gone long before twice its lifetime, so a younger one is left to a later
+   *  call. Reads the bucket's setting again, which setup may have changed under this service. Returns how many it
+   *  wrote again. */
   async expireOldMarkers(now: number, guard: Guard): Promise<number> {
-    const ttl = this.o.markerTtlMs;
-    if (ttl === undefined) return 0;
+    const { jsm, kv, name, tail, markerTtlMs } = this.o;
+    tail.markersExpire = (await jsm.streams.info(`KV_${name}`)).config.allow_msg_ttl === true;
+    if (!tail.markersExpire) return 0;
     let written = 0;
-    for (const e of (await scanKvEntries(this.o.kv)).entries) {
-      if (e.operation === "PUT" || now - e.created.getTime() < 2 * ttl) continue;
+    for (const e of (await scanKvEntries(kv)).entries) {
+      if (e.operation === "PUT" || now - e.created.getTime() < 2 * markerTtlMs) continue;
       try { await this.delete(e.key, { guard, previousSeq: e.revision }); written++; }
       catch (err) { if (!isCasLoss(err)) throw err; }
     }
@@ -213,7 +217,7 @@ export class IndexRows {
         try {
           const ack = await js.publish(subject, payload === undefined ? new Uint8Array(0) : payload(last! + 1), {
             headers: h,
-            ...(payload === undefined && markerTtlMs !== undefined ? { ttl: `${Math.ceil(markerTtlMs / 1000)}s` } : {}),
+            ...(payload === undefined && tail.markersExpire ? { ttl: `${Math.ceil(markerTtlMs / 1000)}s` } : {}),
             expect: {
               ...(last === undefined ? {} : { lastSequence: last }),
               ...(opts.previousSeq === undefined ? {} : { lastSubjectSequence: opts.previousSeq }),
@@ -249,7 +253,8 @@ export async function openIndex(nc: NatsConnection, space: string, seal: IndexSe
   const bind = async (bucket: IndexBucket) => {
     const name = BUCKETS[bucket](space);
     const { created, config } = await jsm.streams.info(`KV_${name}`);
-    return new IndexRows({ kv: await kvm.open(name), js, jsm, at: { bucket, made: created }, name, tail: tails[bucket], seal, markerTtlMs: config.allow_msg_ttl === true ? markerTtlMs : undefined });
+    tails[bucket].markersExpire = config.allow_msg_ttl === true;
+    return new IndexRows({ kv: await kvm.open(name), js, jsm, at: { bucket, made: created }, name, tail: tails[bucket], seal, markerTtlMs });
   };
   return { attach: await bind("attach"), possess: await bind("possess"), reserve: await bind("reserve") };
 }

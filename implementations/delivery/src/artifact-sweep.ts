@@ -28,7 +28,7 @@
  * The sweep reaches the bytes only through the artifact store it is handed: its inventory, and its
  * two removal steps. It reads no object bytes and writes none.
  */
-import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
+import { ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_INDEX_MARKER_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
 import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyChannel, isIndexKey, parseAttachmentKey } from "./artifact-keys.js";
@@ -176,7 +176,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   return report;
 }
 
-/** Let the deletion markers expire that an earlier version left for good. */
+/** Let the deletion markers expire that an earlier version left for good, except those of the last two days. */
 export async function expireOldMarkers(deps: Pick<SweepDeps, "kv" | "fence" | "now">): Promise<number> {
   const now = deps.now?.() ?? Date.now(), guard = () => deps.fence("the old deletion marker");
   let written = 0;
@@ -186,21 +186,27 @@ export async function expireOldMarkers(deps: Pick<SweepDeps, "kv" | "fence" | "n
 
 /** Run {@link sweepOnce} every `intervalMs` while `current()` names an installed set and a bound
  *  generation, one sweep at a time. A pass that fails part way is finished by the next one. After the first
- *  one over a set, {@link expireOldMarkers} runs once. Returns the
+ *  one over a set, and every `tidyMs` from then on, {@link expireOldMarkers} runs. Returns the
  *  function that stops it, with `settled()`: the pass running now (on whichever set it began with),
  *  finished. */
 export function startSweeps(opts: {
   intervalMs: number;
+  tidyMs?: number;
   current: () => (Omit<SweepDeps, "emit" | "now"> & { emit: SweepDeps["emit"] }) | undefined;
   log: (line: string) => void;
 }): (() => void) & { settled: () => Promise<void> } {
   let pass: Promise<void> | undefined;
-  const tidied = new WeakSet<IndexSet>();
+  const tidied = new WeakMap<IndexSet, number>(), tidyMs = opts.tidyMs ?? ARTIFACT_INDEX_MARKER_TTL_MS;
   const timer = setInterval(() => {
     const deps = opts.current();
     if (pass !== undefined || deps === undefined) return;
     pass = sweepOnce(deps)
-      .then(async () => { if (!tidied.has(deps.kv)) { await expireOldMarkers(deps); tidied.add(deps.kv); } })
+      .then(async () => {
+        const last = tidied.get(deps.kv), now = performance.now();
+        if (last !== undefined && now - last < tidyMs) return;
+        await expireOldMarkers(deps);
+        tidied.set(deps.kv, now);
+      })
       .catch((e: unknown) => opts.log(`! artifacts: the sweep stopped part way (${(e as Error).message}); the next pass finishes it`))
       .finally(() => { pass = undefined; });
   }, opts.intervalMs);
