@@ -1,5 +1,14 @@
 # @cotal-ai/runtime
 
+## 0.224.4
+
+### Patch Changes
+
+- c7deb32: `cotal run` on a Manager with too many recorded runs for one reply names the command that reads the list page by page. Before, it only said that the broker's payload limit is too small.
+- @cotal-ai/core@0.224.4
+  - @cotal-ai/lang@0.224.4
+  - @cotal-ai/workspace@0.224.4
+
 ## 0.224.3
 
 ### Patch Changes
