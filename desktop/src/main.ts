@@ -658,9 +658,9 @@ async function openInstaller(): Promise<void> {
     }
     const link = installerLink(version, appPlatform, appArch, releaseVersion === version ? releaseAssets : [], linuxPackage);
     installerMessage = link.available ? "Opening the installer download in your browser." : linuxFormatUnknown() ? `${UNKNOWN_INSTALL}, so it opened the release page. Choose the .deb or .rpm there.` : releaseFailed === version ? "Cotal couldn't confirm the installer. Opening the release page." : "No installer for this platform is on this release. Opening its release page.";
-    text("settings-last-check", installerMessage); announce(installerMessage);
+    text("settings-last-check", installerMessage); announce(installerMessage, { again: true });
     await invoke("open_browser", { url: link.url });
-  } catch (error) { installerMessage = error instanceof Error ? error.message : String(error); text("settings-last-check", installerMessage); announce(installerMessage); notice("The release could not be checked. Try again.", true); }
+  } catch (error) { installerMessage = error instanceof Error ? error.message : String(error); text("settings-last-check", installerMessage); announce(installerMessage, { again: true }); notice("The release could not be checked. Try again.", true); }
   finally { endProgress(); }
 }
 function openBrowser(url: string): Promise<void> {
@@ -1611,14 +1611,14 @@ function updateCountdown(): void {
 function showCopied(id: "copy-code" | "copy-link", write: () => Promise<void>, success: () => void, failure: () => void): void {
   const button = el<HTMLButtonElement>(id);
   if (button.textContent === "Copied") return;
-  const label = button.textContent ?? "";
+  const label = [...button.childNodes];
   text(id, "Copied");
-  const restore = () => { if (button.textContent === "Copied") text(id, label); };
+  const restore = () => { if (button.textContent === "Copied") button.replaceChildren(...label); };
   const timer = window.setTimeout(restore, 1500);
   void write().then(success, () => { window.clearTimeout(timer); restore(); failure(); });
 }
 el("copy-code").addEventListener("click", () => {
-  showCopied("copy-code", () => navigator.clipboard.writeText(el("approval-code").textContent ?? ""), () => announce("Approval code copied."), () => notice("The code could not be copied. Select the code and copy it manually.", true));
+  showCopied("copy-code", () => navigator.clipboard.writeText(el("approval-code").textContent ?? ""), () => announce("Approval code copied.", { again: true }), () => notice("The code could not be copied. Select the code and copy it manually.", true));
 });
 async function openApprovalPage(clicked = false): Promise<void> {
   const url = approval, expires = approvalExpires, signingIn = loginActive;
@@ -2792,7 +2792,7 @@ async function settingsAction(body: Request): Promise<void> {
         autoUpdates = result.auto;
       }
     } else updateStatus = result.update as UpdateStatus | undefined;
-    announce("Update preference saved.");
+    announce("Update preference saved.", { again: true });
     text("settings-message", "");
   } catch (error) {
     if (body.op === "update-policy" && linuxManagedUpdater()) {
@@ -3171,7 +3171,7 @@ document.addEventListener("click", event => {
   control.setAttribute("data-click-feedback", "");
   controlFeedback.set(control, setTimeout(() => control.removeAttribute("data-click-feedback"), 180));
   // A control that announces its own reason (a blocked Agent apps action) is not given the generic sentence as well.
-  if (control.getAttribute("aria-disabled") === "true" && !("reasonAnnounced" in control.dataset)) announce("This action is unavailable right now.");
+  if (control.getAttribute("aria-disabled") === "true" && !("reasonAnnounced" in control.dataset)) announce("This action is unavailable right now.", { again: true });
 }, { capture: true });
 document.addEventListener("keydown", event => {
   if (event.key === "," && !event.altKey && !event.shiftKey && (appPlatform === "darwin" ? event.metaKey : event.ctrlKey)) {
