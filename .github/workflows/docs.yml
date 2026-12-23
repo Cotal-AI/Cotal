@@ -10,8 +10,10 @@ name: Docs
 #                                             letters, digits and `-` turned into `-`, so
 #                                             v1.2.3 is v1-2-3.cotal-docs.pages.dev)
 # Needs repo secrets CLOUDFLARE_API_TOKEN (Pages:Edit + Account Settings:Read)
-# and CLOUDFLARE_ACCOUNT_ID. Only the `docs` job reads them, and it never runs for a pull
+# and CLOUDFLARE_ACCOUNT_ID. Only the `docs` job here reads them, and it never runs for a pull
 # request: a pull request's own build scripts run in `pull-request-build`, which holds no secret.
+# The jobs that publish the Linux package repository (desktop.yml, linux-repository-refresh.yml)
+# deploy with the same two, from the linux-repository environment.
 
 on:
   push:
@@ -115,8 +117,9 @@ jobs:
     runs-on: ubuntu-latest
     # The condition above lives in this file, so a pull request that edits the file can remove
     # it. The lasting boundary is this environment: once the Cloudflare secrets are stored on it
-    # with a deployment rule that admits only `main` and release tags, no pull request run can
-    # read them, whatever its copy of this file says.
+    # (and on linux-repository, whose jobs need them too) with a deployment rule that admits only
+    # `main` and release tags, no pull request run can read them, whatever its copy of this file
+    # says.
     environment: docs-deploy
     steps:
       # A release builds the tagged commit with the deploy credentials in this job, so the tag

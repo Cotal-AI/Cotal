@@ -33,14 +33,16 @@ import type { AgentAppResult } from "./desktop-agent-apps.js";
 import type { DaemonStatus, HostedManager } from "./protocol.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { StaleCleanupRefusal, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
-import { finishLogoutCleanup, pendingLogoutCleanups } from "./logout-cleanup.js";
+import { finishLogoutCleanup, pendingLogoutCleanups, planLogoutCleanupAccess } from "./logout-cleanup.js";
+import type { FileAccessTarget, PlannedFileAccess } from "./logout-entry-permissions.js";
 import { readDesktopHandover } from "./desktop-handover.js";
 
 /** Which Cotal copy runs the background service. Only its kind is public, never its path. */
 export type ServiceOwner = ReturnType<typeof installationOwner>;
 
 export type RepairStepName = "service-owner" | "service-running" | "agent-apps" | "connectors" | "spaces" | "stale-registration" | "service-registration" | "sign-out-cleanup" | "space-reconnect" | "account";
-export const REPAIR_CONSENTS = ["takeover", "start-stopped", "remove-old-registration", "replace-service-registration"] as const;
+export const REPAIR_CONSENTS = ["takeover", "start-stopped", "remove-old-registration", "replace-service-registration", "fix-file-access"] as const;
+const cleanupAccess = new WeakMap<RepairStep, { planned: PlannedFileAccess; changed: boolean }>();
 export type RepairConsent = (typeof REPAIR_CONSENTS)[number];
 export type RepairOutcome = "ok" | "fix" | "needs-you" | "cannot" | "unchecked";
 
@@ -53,6 +55,7 @@ export interface RepairStep {
   readonly change?: string;
   /** A fix that stops something the person may be using or removes a registration. Apply must name it in `consent`. */
   readonly consent?: RepairConsent;
+  readonly access?: FileAccessTarget;
   /** The space a per-space step acts on. */
   readonly space?: string;
   /** The state the daemon reported for the hosted Manager of `space`, on a spaces row that only reports it. */
@@ -451,7 +454,10 @@ function digestRows(steps: readonly RepairStep[]): readonly RepairStep[] {
 }
 
 function digestOf(steps: readonly RepairStep[], recordDigest?: string): string {
-  return createHash("sha256").update(JSON.stringify(digestRows(steps).map(({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity }) => ({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity })))).update(recordDigest ?? "").digest("hex");
+  return createHash("sha256").update(JSON.stringify(digestRows(steps).map(row => {
+    const { step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, access } = row;
+    return { step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, access, accessIdentity: cleanupAccess.get(row)?.planned.identity };
+  }))).update(recordDigest ?? "").digest("hex");
 }
 
 /** The spaces and the account one request may act on. */
@@ -522,10 +528,18 @@ function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
   const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
   if (probe.handoverPending) return plan;
   if (opts.repairSpace === undefined) {
-    const cleanup = pendingLogoutCleanups(opts.daemonHome ?? homeCotalDir()).map((space): RepairStep => ({
-      step: "sign-out-cleanup", outcome: "fix", space,
-      found: "Some of your spaces still need cleaning up after you signed out.", change: "Finish cleaning up after sign-out.",
-    }));
+    const home = opts.daemonHome ?? homeCotalDir();
+    const pending = pendingLogoutCleanups(home);
+    const planned = pending.length ? planLogoutCleanupAccess(home) : undefined;
+    const access = planned ? { planned, changed: false } : undefined;
+    const cleanup = pending.map((space): RepairStep => {
+      const step: RepairStep = { step: "sign-out-cleanup", outcome: "fix", space,
+        found: "Some of your spaces still need cleaning up after you signed out.", change: "Finish cleaning up after sign-out.",
+        ...(access ? { consent: "fix-file-access", access: access.planned.target } : {}),
+      };
+      if (access) cleanupAccess.set(step, access);
+      return step;
+    });
     if (!cleanup.length) return plan;
     const steps = [...plan.steps, ...cleanup];
     return recordConnectorFailures({ steps, digest: digestOf(steps, plan.digest) }, probe.status);
@@ -663,7 +677,9 @@ export function pickupOutcome(result: AgentAppResult): string {
 
 async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["service"], scope?: RepairScope): Promise<string> {
   if (step.step === "sign-out-cleanup") {
-    finishLogoutCleanup(opts.daemonHome ?? homeCotalDir(), step.space!);
+    const planned = cleanupAccess.get(step);
+    if (step.access && !planned) throw new Error("Cotal couldn't verify the planned file access change.");
+    finishLogoutCleanup(opts.daemonHome ?? homeCotalDir(), step.space!, planned);
     return "Cotal finished cleaning up after you signed out.";
   }
   if (step.step === "space-reconnect") {

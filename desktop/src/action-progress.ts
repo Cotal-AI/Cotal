@@ -21,7 +21,7 @@ export const progressCopy = {
   disconnectAccount: "Disconnecting your spaces from this computer…",
   signOut: "Signing out…",
   signOutLocal: "Signing out on this computer…",
-  retrySignOutPermissions: "Finishing sign-out…",
+  reviewSignOut: "Checking which agents are running…",
   readService: "Checking the background service…",
   reviewStop: "Checking the background service…",
   restartService: "Restarting the background service…",

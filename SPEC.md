@@ -1369,7 +1369,9 @@ operator-facing views of this section: [docs/identity-authority.mdx](docs/identi
 [docs/channels-and-permissions.mdx](docs/channels-and-permissions.mdx); the threat model is
 [docs/security.mdx](docs/security.mdx).)*
 
-- **Account = space, user = agent.** A space is one NATS account. The **broker's** operator signs
+- **Account = space, user = agent.** A space is one NATS account. A space that serves an endpoint whose
+  requests the broker attributes has a second one, the request account, which holds no user of a
+  member (§13.2). The **broker's** operator signs
   the account; an account signing key mints per-agent user JWTs. A broker (one nats-server trust
   root: one operator, one system account) MAY host several spaces — one account per space, every
   account signed by that one operator. Broker trust is therefore per-broker, never per-space: a
@@ -3531,6 +3533,38 @@ narrow a request the subject already routed, and attribution still comes from th
 a refusal attributed to the very incarnation the caller bound is incoherent and MUST be rejected
 (`internal`) rather than honored. A responder that does not implement the fence ignores the field
 (§5) and executes; the caller-side check remains the only protection in that skewed pair.
+
+**A publisher stated by the broker.** The caller triple in a request subject is forge-locked for
+what a client publishes, because the client's grant allows only its own. An endpoint whose section
+requires more takes its requests through a **request account** and runs one only when the broker states
+that a client connection of the caller's principal published it:
+
+- The request account is a second NATS account of the space, signed by the broker's operator. It
+  exports the endpoint's request subjects, every `one`, `all` and `inst` form on both rails, as a
+  private service. It has no JetStream, no leaf node and no import. Its only users are the endpoint's
+  serving instances, each with a **request credential** that subscribes the instance's serve rows
+  (§13.9) and publishes nothing.
+- The space's data account imports that service on the same subjects with `share` set. It MUST NOT
+  import any other service: the broker keeps the header of a message that came through an earlier import.
+- The serving instance subscribes requests in the request account alone, and publishes replies in the
+  data account. A caller's subjects, grants and reply rail do not change.
+- For each request the instance MUST check the broker's header `Nats-Request-Info` before it reads the
+  body. There is exactly one, and it parses. Its `kind` is `Client`, its `acc` is the space's data
+  account, and it has no `svc`. Its principal is the owner and actor in the request subject: the one
+  `principal:` tag in `tags` of a credential the space's signer minted, or the dash-form (§2) in `user`
+  of one the auth callout issued. If both are there, they agree.
+- A request that fails one of these checks MUST NOT run and gets no reply, because the broker statement
+  did not establish the named caller as publisher.
+- The header does not carry the lifecycle UID or the generation. The caller's publish grant pins them,
+  and the broker checks that grant before the import. The endpoint still checks that the lifecycle is
+  the live one.
+- The broker MUST be one that replaces such a header when a client sends it: nats-server 2.12.6 or
+  later. On an earlier one, or without the import, the endpoint MUST refuse to serve. It MUST NOT take
+  requests in the data account instead.
+- Registering the endpoint again ends every request credential issued before. A registration that cannot
+  confirm this at the broker MUST fail.
+
+An open mesh has no accounts, so no endpoint there has this property.
 
 The **caller's** process epoch is
 deliberately NOT encoded in the rails: reply consumption binds to the requesting process
@@ -9287,6 +9321,10 @@ ephemeral and untargeted. The reference serves it from the delivery daemon, only
 | `confirm-attach` | `{digest, channel, seq}` | `{}` | no |
 | `pin` | `{digest, channel}` | `{}` | no |
 
+**Requests.** Every command runs only for a publisher the broker states (§13.2). The reference makes the
+space's request account when the space first serves this endpoint, and ends a bind that no request of the
+space has reached within 60 seconds.
+
 **Callers.** An agent holds the request rows for these commands only when minted with the capability
 token `artifacts`; no agent's baseline credential carries them, and no grant is made implicitly. A
 caller without the token is refused by the broker (`permission-denied`, `not-executed`).
@@ -9418,8 +9456,10 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
 
 **Operator reads (delivery-admin).** All are read-only, on the delivery-admin rail, for `{endpoint:
 "artifacts"}`:
-- `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. On a direct store, `state`
-  carries `proofFailed: boolean`, true while the bound store's last daily proof failed.
+- `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. `state` carries `reached:
+  boolean`, true once a request whose publisher the broker stated has arrived since this bind. On a
+  direct store it also carries `proofFailed: boolean`, true while the bound store's last daily proof
+  failed.
 - `artifactHolders` answers, from a scan made for the request by the server that holds the space's
   lease, `{marker: {configId, generation} | null, live, capped, consistent, serving}`, with `refused`
   set to the reason only while nothing serves because the last bind was refused. `live` counts live rows as above, at most a bound, with `capped`
@@ -12016,6 +12056,10 @@ single-function profiles, each granting only the verbs its function needs and no
   completeness-proven scans, flow control, and value publishes for deletes and tombstones; on the
   object store: `STREAM.INFO` and `STREAM.PURGE`. No message get or direct get anywhere and no `$O`
   publish, so it reads no object bytes. Never issuable to a peer.
+- request credential (draft): the one kind of user in a space's request account (§13.2), held by the
+  daemon that serves the endpoint. It subscribes the serve rows of its instance's commands and
+  `describe`, publishes nothing and expires after 24 hours. It holds no row in the data account. Never
+  issuable to a peer.
 - `membership-rw`: the derived channel-membership graph feed reader/writer.
 - `operator`, `purger`, `teardown`, `channel-writer`, `control-caller-*`, `deployer`, `probe`: the
   human-CLI and maintenance surfaces, each scoped to its verbs. `teardown` also lists stream names,

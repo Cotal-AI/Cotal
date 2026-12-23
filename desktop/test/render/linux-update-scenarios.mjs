@@ -258,9 +258,9 @@ export const linuxUpdateScenarios = [
       assert.equal(got.policyWrites, 0, "Off stays Off");
       assert.equal(await page.locator("#update-preference").isChecked(), false);
 
-      // A confirmed package hold / non-available view wins over any prior offer.
-      await page.evaluate(() => window.__emitTauri("desktop-update", { phase: "failed", reason: "unsupported", policy: "off" }));
-      await page.waitForFunction(expected => document.querySelector("#settings-update-summary")?.textContent === expected, failureSentence("unsupported"));
+      // A confirmed package hold wins over any prior offer.
+      await page.evaluate(() => window.__emitTauri("desktop-update", { phase: "failed", reason: "held", policy: "off" }));
+      await page.waitForFunction(expected => document.querySelector("#settings-update-summary")?.textContent === expected, failureSentence("held"));
       assert.equal(await page.locator("#restart-update").isVisible(), false);
     },
   },

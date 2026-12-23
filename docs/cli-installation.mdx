@@ -409,6 +409,9 @@ while paused names the same way out.
 The command reads each run file and the last-installed record whole, through one read bounded at 4096 bytes. It says installs are
 paused only when the reported run was refused for that reason or the last-installed record is damaged.
 
+When the updater refuses an update in the app, Settings says why: the computer's package settings blocked that version,
+automatic updates were off, or Cotal couldn't confirm the result of an earlier update. A refused update changes nothing.
+
 On a `.deb` package, the updater installs through `apt-get`, which waits up to five minutes for another software update to
 release the package lock. If the lock is still held, the run starts no install, writes its receipt and its run record, and
 leaves the install pointers (last-install.json and last-installed.json) as they were. It is recorded as `busy`, which adds no

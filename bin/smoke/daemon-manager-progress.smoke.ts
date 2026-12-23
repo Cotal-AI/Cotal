@@ -24,9 +24,14 @@ writeFileSync(stamp, JSON.stringify({ generation: JSON.parse(readFileSync(resolv
 const quiet = join(home, "quiet");
 const repeated = "startup-repeat";
 const reading = "startup-reading";
-const registrationProgress = pathToFileURL(resolve("implementations/manager/src/registration-progress.ts")).href;
+const managerSource = (file: string) => pathToFileURL(resolve("implementations/manager/src", file)).href;
+const registrationProgress = managerSource("registration-progress.ts");
+// What the Manager's own stamping puts in front of each line.
+const stamped = String.raw`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z `;
 const fixture = `if (process.argv.includes('__machine-manager')) {
   const { existsSync } = await import('node:fs');
+  // A real Manager stamps its console before it writes any line.
+  (await import(${JSON.stringify(managerSource("stamp-console.ts"))})).stampConsole();
   process.once('disconnect', () => process.exit(0));
   process.on('message', frame => {
     if (frame.kind === 'machine-generation') process.send({ ...frame, kind: 'machine-generation-result', ok: true, seats: 0 });
@@ -63,14 +68,14 @@ try {
   const observed = await Promise.race([launched.then(view => ({ view, completed: true })),
     pause(96_000, undefined, { ref: false }).then(() => ({ view: managers.status(space), completed: false }))]);
   const log = readFileSync(join(daemonManagerRoot(space, home), "manager.log"), "utf8");
-  const ticks = [...log.matchAll(/revoked (\d+) of 200/g)];
+  const ticks = [...log.matchAll(new RegExp(`${stamped}manager registration: revoked (\\d+) of 200 superseded credential rows$`, "gm"))];
   console.log(JSON.stringify({ elapsedMs: Math.round(performance.now() - created), latestProgress: ticks.at(-1)?.[0], ...observed }));
   assert.ok(ticks.length >= 25, "the child kept reporting completed work close to the old deadline");
   assert.equal(observed.completed, false, "the daemon stopped a Manager that kept making startup progress");
   assert.equal(observed.view.state, "starting");
   assert.equal(observed.view.pid, pid);
   assert.ok((observed.view.startup?.elapsedSeconds ?? 0) >= 90);
-  assert.match(observed.view.startup?.lastLine ?? "", /revoked \d+ of 200/);
+  assert.match(observed.view.startup?.lastLine ?? "", /^manager registration: revoked \d+ of 200 superseded credential rows$/);
   // Its launch began after the first one, so give it the same time past the limit.
   const readingPid = managers.status(reading).pid;
   while (managers.status(reading).state === "starting" && (managers.status(reading).startup?.elapsedSeconds ?? 0) < 95) await pause(250);
@@ -85,7 +90,7 @@ try {
   const [stalled, stalledRead] = await Promise.race([Promise.all([launched, readingLaunch]), pause(105_000, undefined, { ref: false }).then(() => assert.fail("silent child did not stop"))]);
   assert.ok(performance.now() - quietAt >= 86_000, "the stall wait began at the last progress, not at launch");
   const repeatedLog = readFileSync(join(daemonManagerRoot(repeated, home), "manager.log"), "utf8");
-  assert.ok([...repeatedLog.matchAll(/^manager startup: binding the service endpoint$/gm)].length >= 25, "the repeated line was still being emitted");
+  assert.ok([...repeatedLog.matchAll(new RegExp(`${stamped}manager startup: binding the service endpoint$`, "gm"))].length >= 25, "the repeated line was still being emitted");
   for (const [view, evidence] of [[repeatResult, /binding the service endpoint/], [stalled, /revoked \d+ of 200/],
     [stalledRead, /read \d+ of 22162 retained credential rows/]] as const) {
     assert.equal(view.state, "restarting");
