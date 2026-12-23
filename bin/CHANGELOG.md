@@ -1,5 +1,38 @@
 # cotal-ai
 
+## 0.224.5
+
+### Patch Changes
+
+- a071967: On Linux, Cotal no longer trusts an update record that says a check for updates reached the install step. A check never gets that far, so the record is damaged, and Cotal says it couldn’t check.
+- 98ec88b: The background service can help you sign in to Codex with a browser on another device. This requires Codex 0.118.0 or later and device sign-in enabled in your ChatGPT security settings.
+- e44289b: A credential's recorded source is accepted only in the three forms the protocol allows: the root on its own, a chain of handles with none twice, or one session. A mixed or repeated chain, such as the root together with a session, is now refused when the credential is recorded and when the record is read. No released version writes such a chain.
+- 4206024: The desktop app on Linux now tells a screen reader what changes, such as an install that starts or fails. The web view it uses on Linux sends a screen reader nothing for these messages, so they were silent. The window now sends them itself. This was heard with Orca 50 on Ubuntu 26.04. Orca 46, which Ubuntu 24.04 has, receives them but does not speak them.
+- 6a7e96e: On Linux app packages, Settings now says what the updater is missing on your computer and what you can do about it. It also says that updates are paused when automatic updates are off.
+- deebdb6: On Linux app packages, `cotal update --check` and `cotal update --self` now say when installs are paused and name the command an administrator runs to resume them. With `--json`, the result has it as `installs`.
+- 74d35e0: `cotal stop`, `cotal input` and `cotal attach` answer correctly in three cases they got wrong. When the manager's answer to the name lookup is lost, the command now says the request was not sent and exits 2; `stop` and `input` exited 3, as if something might have happened. An agent that was renamed is found by the name the roster shows. With `--on <instance>`, the command takes the agent that manager runs, even when an agent elsewhere shows the same name.
+- 396c91c: Running agents remain manageable after a hosted Manager update when their original launch used imperative connector options.
+  
+  Released-seat adoption keeps authority, identity, privacy, integrity and ACL checks, but defers launch-option completeness until a process relaunch is requested. The machine daemon names any seat that is still awaiting adoption in its local warning.
+- 3228023: Sign out in the desktop app shows a spinner while it checks which agents are running.
+- Updated dependencies [a071967]
+- Updated dependencies [98ec88b]
+- Updated dependencies [e44289b]
+- Updated dependencies [deebdb6]
+- Updated dependencies [74d35e0]
+- Updated dependencies [396c91c]
+  - @cotal-ai/cli@0.224.5
+  - @cotal-ai/core@0.224.5
+  - @cotal-ai/workspace@0.224.5
+  - @cotal-ai/auth@0.224.5
+  - @cotal-ai/manager@0.224.5
+  - @cotal-ai/connector-core@0.224.5
+  - @cotal-ai/delivery@0.224.5
+  - @cotal-ai/registry@0.224.5
+  - @cotal-ai/runtime@0.224.5
+  - @cotal-ai/owner-session@0.224.5
+  - @cotal-ai/seat@0.224.5
+
 ## 0.224.4
 
 ### Patch Changes
