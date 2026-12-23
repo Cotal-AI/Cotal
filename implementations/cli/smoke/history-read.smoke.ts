@@ -107,7 +107,8 @@ writeFileSync(openConfig, openServerConfig({ transport: { kind: "plaintext" }, p
 const openBroker = spawn("nats-server", ["-c", openConfig], { stdio: "ignore" });
 const releaseOpenBroker = teardownOnSignal(openBroker, openStore);
 
-const home = mkdtempSync(join(tmpdir(), "cotal-history-home-"));
+// The physical path: macOS reaches its temp folder through /var, a link, and cotal refuses a root it reads through one.
+const home = mkdtempSync(join(realpathSync.native(tmpdir()), "cotal-history-home-"));
 const releaseHome = teardownPathOnSignal(home);
 mkdirSync(join(home, ".cotal"), { recursive: true, mode: 0o700 });
 const xdg = join(home, "xdg");
