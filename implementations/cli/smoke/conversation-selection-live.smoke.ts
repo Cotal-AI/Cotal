@@ -224,7 +224,7 @@ try {
   createMode = "unsupported";
   await check("an unsupported answer is reported as the HTTP status, distinct from a denial", async () => {
     await assert.rejects(provisionUserApp(target, "odd", "session-odd", true, selection), (e: Error) => /HTTP 400/.test(e.message) && !/exceeds/.test(e.message) &&
-      /a name of 3 characters, 2 channels and the permissions role:default, run, spawn; no identity was issued\. .* or fewer permissions$/.test(e.message));
+      /a name of 3 characters, 2 channels and the permissions role:default, run, spawn\. .* or fewer permissions$/.test(e.message));
   });
   createMode = "exact";
   for (const dir of [s.retire.dir, plain.retire.dir, recovered.retire.dir, narrower.retire.dir]) await retireUserApp(dir);

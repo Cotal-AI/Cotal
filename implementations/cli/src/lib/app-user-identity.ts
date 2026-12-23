@@ -182,8 +182,8 @@ function unacceptedRequest(record: SavedIdentity): string {
   const asked = [`a name of ${record.label.length} characters`,
     ...(channels.length ? [`${channels.length} channel${channels.length === 1 ? "" : "s"}`] : []),
     ...(capabilities.length ? [`the permissions ${capabilities.join(", ")}`] : [])];
-  return `the space answered HTTP 400: it does not accept a request with ${new Intl.ListFormat("en-GB").format(asked)}; ` +
-    `no identity was issued. Connect again with a shorter name${asked.length > 1 ? " or fewer permissions" : ""}`;
+  return `the space answered HTTP 400. The request asked for ${new Intl.ListFormat("en-GB").format(asked)}. ` +
+    `Connect again with a shorter name${asked.length > 1 ? " or fewer permissions" : ""}`;
 }
 
 /** What one creation answer proves. A selection refusal, a recorded denial, expiry or cap refusal,

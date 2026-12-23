@@ -516,7 +516,7 @@ try {
     const r = await cli({ name: "n".repeat(107), space: SPACE, session: "session-unaccepted", events: true });
     assert.equal(posts.length, sent + 1);
     assert.equal(r.reply.refused, "refused", r.reply.error);
-    assert.match(r.reply.error, /HTTP 400: it does not accept a request with a name of 107 characters; no identity was issued\. Connect again with a shorter name$/);
+    assert.match(r.reply.error, /HTTP 400\. The request asked for a name of 107 characters\. Connect again with a shorter name$/);
     assert(!r.out.includes("String must contain"));
     assert.equal(identities().length, before);
   });
