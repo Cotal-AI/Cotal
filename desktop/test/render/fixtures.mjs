@@ -1030,6 +1030,14 @@ const appsScenarios = [
   { name: "agent-apps-install-signs-in", state: { ...accountOnly, agentApps: noApps, signInHold: true }, act: async page => { await installClaude(page); await page.locator('[data-app="claude"] .app-status:has-text("Finish signing in")').waitFor(); }, expect: async page => {
     assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["agent-app-install:claude", "agent-app-sign-in:claude"]);
     assert.equal(await appButton(page, "Open sign-in page: Claude Code").isVisible(), true);
+    assert.equal(await page.locator('[data-app="claude"] .app-line').textContent(), "If the page didn’t open, choose Open sign-in page.");
+    assert.doesNotMatch(await page.locator("#apps-panel").textContent(), /https:/, "the link itself is not shown");
+    // On Claude Code's own page the message below the button keeps its distance, and the sidebar goes back to the list.
+    await appButton(page, "Open Claude Code setup").click();
+    await page.locator("#app-detail").waitFor();
+    assert.ok(await page.evaluate(() => document.querySelector("#apps-message").getBoundingClientRect().top - document.querySelector("#app-detail .app-action").getBoundingClientRect().bottom) >= 12, "a gap below the button");
+    await page.click("#view-apps");
+    assert.equal(await page.locator("#app-detail").isVisible(), false);
     await appButton(page, "Open sign-in page: Claude Code").click();
   } },
   { name: "agent-apps-install-signs-in-service-failed", state: { ...accountOnly, agentApps: noApps, appService: { state: "pending", reason: "unconfirmed" } }, act: async page => { await installClaude(page); await page.locator('[data-app="claude"][data-state="ready"]').waitFor(); }, expect: async page => {
