@@ -35,7 +35,6 @@ import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.j
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { DirectCharges } from "../src/artifact-direct-charges.js";
 import { DirectIndex } from "../src/artifact-direct-index.js";
-import { sweepOnce } from "../src/artifact-sweep.js";
 import { DigestLocks } from "../src/artifact-verbs.js";
 import { servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
@@ -335,9 +334,7 @@ try {
   const objs = new DirectObjects(referenceDirectStore.open(space, { material }), referenceDirectStore);
   await objs.prove();
   objs.bindIndex(index);
-  // The whole sweep as the daemon runs it: lapsed reservations and attachments first, then the direct passes.
-  const sweep = async (offsetMs: number) => (await sweepOnce({ space, objects: objs, kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: () => {}, now: () => Date.now() + offsetMs,
-    direct: (now) => directSweep({ objects: objs, index, kv: sweepKv, charges: new DirectCharges(), locks: new DigestLocks(), fence: () => {}, now, log: (l) => daemonLog.push(l) }) })).direct!;
+  const sweep = (offsetMs: number) => directSweep({ objects: objs, index, kv: sweepKv, charges: new DirectCharges(), locks: new DigestLocks(), fence: () => {}, now: Date.now() + offsetMs, log: (l) => daemonLog.push(l) });
 
   const s1 = await sweep(2 * 60 * 60 * 1000 + 60_000);
   const copiesAfter = (await listKeys(`objects/${seg}/`)).filter((k) => k.includes(a1.digest.slice(7)));

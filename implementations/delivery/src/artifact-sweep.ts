@@ -9,8 +9,8 @@
  *     made from that commit: a daemon that stopped between an attachment and its last step leaves the
  *     reservation too. Both are read before the delete, and before pass 2 removes any row: a reservation
  *     lapses long before an attachment made from its commit does. When none of the
- *     rows says so and one cannot be read, that one may, and the reservation waits for a later sweep. So it
- *     does while the possession row cannot be read. On a store that takes bytes directly
+ *     rows says so and one of them, or the possession row, cannot be read, that is not known and never will
+ *     be, since a value that fails its tag stays that way: it emits `artifact.undecided-commit` instead. On a store that takes bytes directly
  *     the event is the same, and the delete is made at the revision this pass read, so a re-put's fresh
  *     reservation is never taken.
  *  2. An attachment past `expiresAt` and not pinned becomes a tombstone (`state: expired`), so the next
@@ -40,6 +40,8 @@ import type { DirectSweepReport } from "./artifact-direct-sweep.js";
 
 /** The audit event a lapsed reservation of a finished commit emits. */
 export const UNCONFIRMED_COMMIT_EVENT = "artifact.unconfirmed-commit";
+/** Emitted in its place when a row that would tell cannot be read. */
+export const UNDECIDED_COMMIT_EVENT = "artifact.undecided-commit";
 
 export interface SweepDeps {
   space: string;
@@ -53,7 +55,7 @@ export interface SweepDeps {
   /** On a direct store, its passes (`artifact-direct-sweep.ts`), run in place of passes 3 and 4. */
   direct?: (now: number) => Promise<DirectSweepReport>;
   /** One `artifact.unconfirmed-commit` event. */
-  emit: (event: { event: typeof UNCONFIRMED_COMMIT_EVENT; digest: string; principal: string; lifecycleUid: string }) => void;
+  emit: (event: { event: typeof UNCONFIRMED_COMMIT_EVENT | typeof UNDECIDED_COMMIT_EVENT; digest: string; principal: string; lifecycleUid: string }) => void;
   now?: () => number;
   /** Ordered test barriers, awaited under the digest lock: after the reclaim decision, and between the
    *  commit record's removal and the bytes'. Absent in a running daemon. */
@@ -92,10 +94,9 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       const live = cur.json<ReservationRow>();
       if (live.deadline > now) return;
       const possession = await deps.kv.possess.one(e.key);
-      if (possession?.operation === "REFUSED") return;
       const held = possession?.operation === "PUT" ? possession.json<PossessionRow>() : undefined;
-      const used = held?.reservationId === live.reservationId ? await attachedFrom(deps.kv.attach, k.digest, live.reservationId) : true;
-      if (used === undefined) return;
+      const finished = possession?.operation === "REFUSED" ? undefined : held?.reservationId === live.reservationId;
+      const used = finished === true ? await attachedFrom(deps.kv.attach, k.digest, live.reservationId) : finished === false ? true : undefined;
       const guard = () => deps.fence("the reservation delete");
       // A direct store deletes at the revision observed, so a re-put's fresh hold is never taken.
       if (deps.direct !== undefined) {
@@ -103,10 +104,8 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         catch (err) { if (isCasLoss(err)) return; throw err; }
       } else await deps.kv.reserve.delete(e.key, { guard });
       report.reservationsDeleted++;
-      if (!used) {
-        deps.emit({ event: UNCONFIRMED_COMMIT_EVENT, digest: k.digest, principal: k.principal, lifecycleUid: k.lifecycleUid });
-        report.unconfirmedCommits++;
-      }
+      if (used !== true) deps.emit({ event: used === false ? UNCONFIRMED_COMMIT_EVENT : UNDECIDED_COMMIT_EVENT, digest: k.digest, principal: k.principal, lifecycleUid: k.lifecycleUid });
+      if (used === false) report.unconfirmedCommits++;
     });
   }
 

@@ -41,7 +41,7 @@ import { directSweep } from "../src/artifact-direct-sweep.js";
 import { ArtifactIndex, type AttachmentRow } from "../src/artifact-index.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
 import { attachmentKey, digestSharesFilter, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
-import { sweepOnce } from "../src/artifact-sweep.js";
+import { sweepOnce, UNCONFIRMED_COMMIT_EVENT } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ServeScope } from "../src/endpoint-bind.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
@@ -307,8 +307,8 @@ async function run(kind: Kind): Promise<void> {
     objects = o;
     directPass = (now) => directSweep({ objects: o, index, kv: sweepKv, charges: new DirectCharges(), locks: new DigestLocks(), fence: () => {}, now, log: () => {} });
   } else objects = new ArtifactObjects(data, space, sweeper);
-  const unconfirmed: string[] = [];
-  const sweep = (offset: number) => sweepOnce({ space, objects, kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: (e) => { unconfirmed.push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
+  const unconfirmed: string[] = [], undecided: string[] = [];
+  const sweep = (offset: number) => sweepOnce({ space, objects, kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: (e) => { (e.event === UNCONFIRMED_COMMIT_EVENT ? unconfirmed : undecided).push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
 
   // ---- the handlers, held inside the digest's lock ----
   const index = new ArtifactIndex(await servedIndex(data, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE));
@@ -390,23 +390,17 @@ async function run(kind: Kind): Promise<void> {
   const held = await put(ann, randomBytes(900)), dropped = await put(ann, randomBytes(901));
   const holds = await share(ann, op(held, ben)), drops = await share(ann, op(dropped, ben));
   await unshareArtifact(ben.ep, { digest: dropped, ref: drops.ref });
-  const unread = await stopped(), unreadKey = attachmentKey(sharePlace(unread.o.ref), unread.d), readable = (await sweepKv.attach.one(unreadKey))!.json<AttachmentRow>();
-  await shares.put(unreadKey, "not a row");
-  // The same for the possession of an upload that nothing used, and it is reported once it can be read.
-  const possessed = await put(ann, randomBytes(45)), possessionKey = principalDigestKey(possessed, as(ann)), possession = (await sweepKv.possess.one(possessionKey))!.json<object>();
-  await (await new Kvm(sweeper).open(artifactPossessBucket(space))).put(possessionKey, "not a row");
+  // A value that the daemon did not write in the place of a share, beside a share that can be read, and in the place of a possession.
+  const noShare = await stopped(), oneOfTwo = await stopped(), noPossession = await put(ann, randomBytes(45));
+  for (const [ref, d] of [[noShare.o.ref, noShare.d], ["cd".repeat(16), oneOfTwo.d]] as const) await shares.put(attachmentKey(sharePlace(ref), d), "not a row");
+  await (await new Kvm(sweeper).open(artifactPossessBucket(space))).put(principalDigestKey(noPossession, as(ann)), "not a row");
   await sweep(ARTIFACT_RESERVATION_TTL_MS + HOUR);
-  const unreadable = async () => Promise.all([unread.d, possessed].map(async (d) => ({ reservation: await index.readReservation(d, as(ann)) !== undefined, reported: unconfirmed.filter((u) => u === d).length })));
-  const waits = await unreadable();
-  await sweepKv.attach.put(unreadKey, readable, { guard: () => {} });
-  await sweepKv.possess.put(possessionKey, possession, { guard: () => {} });
+  cell("where the record that would tell cannot be read the sweep says that it is not known, and never that nothing used the upload; a record that can be read and tells is enough",
+    noShare.left && oneOfTwo.left && JSON.stringify([...undecided].sort()) === JSON.stringify([noShare.d, noPossession].sort()) && ![noShare.d, noPossession, oneOfTwo.d].some((d) => unconfirmed.includes(d)), { undecided, unconfirmed });
   cell("an attachment or a share whose daemon stopped before its last step is one like any other: a day later the sweep reports no unconfirmed upload for it, ended or not, and reports a later upload of the file, any other that nothing used, and one whose attachment does not name its upload",
     reported(soon) === ONLY_THE_UNUSED && await opens(ben, soon.cuts.alone.d, soon.cuts.alone.o.ref), reported(soon));
   const day = { held: await opens(ben, held, holds.ref), dropped: await objects.stat(dropped), lone: await objects.stat(lone) };
   await sweep(ARTIFACT_ATTACHMENT_TTL_MS + HOUR);
-  const settled = await unreadable();
-  cell("a value that cannot be read in a share's or a possession's place proves nothing: the sweep reports nothing and keeps the upload's reservation until it can be read, and then reports only the upload that nothing used",
-    unread.left && waits.every((w) => w.reservation && w.reported === 0) && settled.every((s) => !s.reservation) && settled[0]!.reported === 0 && settled[1]!.reported === 1, { waits, settled });
   const later = { held: await objects.stat(held), ref: await refusal(fetchArtifact(ben.ep, held, { ref: holds.ref })), lone: await objects.stat(lone) };
   cell("a share keeps the bytes past the upload's own day and until it lapses, one that was ended does not, and a value the daemon did not write in a share's place keeps them",
     day.held && day.dropped === undefined && day.lone !== undefined && later.held === undefined && later.ref === closed("fetch-begin") && later.lone !== undefined, { day, later });

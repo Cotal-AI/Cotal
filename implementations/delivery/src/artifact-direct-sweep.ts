@@ -185,10 +185,13 @@ async function claimIfUnheld(deps: Pass, digest: string): Promise<boolean> {
   const p = await liveRow<PointerRow>(deps.kv.possess, directPointerKey(digest));
   if (p === undefined || p.value.state !== "kept") return false;
   if (await attached(deps, digest, p.value.epoch)) return false;
-  // A reservation holds only at the pointer's epoch. The sweep's pass 1, which runs first, deletes a lapsed
-  // one, unless it cannot tell yet whether the upload was used.
-  for (const e of (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).filter(isStored))
-    if (e.operation === "REFUSED" || e.json<{ pointerEpoch?: string }>().pointerEpoch === p.value.epoch) return false;
+  // A reservation holds only at the pointer's epoch, and only until its deadline (the sweep's pass 2
+  // deletes a lapsed one and emits its audit event).
+  for (const e of (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).filter(isStored)) {
+    if (e.operation === "REFUSED") return false;
+    const r = e.json<{ pointerEpoch?: string; deadline?: number }>();
+    if (r.pointerEpoch === p.value.epoch && (r.deadline ?? 0) > deps.now) return false;
+  }
   for (const m of await markers(deps.kv.reserve, directPendingFilter(digest))) {
     const id = directPendingUpload(digest, m.key);
     if (id === undefined) continue;
