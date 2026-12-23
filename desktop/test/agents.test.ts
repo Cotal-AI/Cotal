@@ -143,9 +143,35 @@ const mount = () => {
   const dom = new JSDOM('<section class="connection-card"><section id="running-agents"><h2 id="agents-heading"></h2><p id="agents-empty"></p><p id="agents-unavailable"></p><ul id="agent-list"></ul></section></section>');
   const prior = globalThis.document;
   globalThis.document = dom.window.document;
-  return { root: dom.window.document.getElementById("running-agents")!, done: () => { globalThis.document = prior; dom.window.close(); } };
+  return { root: globalThis.document.getElementById("running-agents")!, done: () => { globalThis.document = prior; dom.window.close(); } };
 };
 const startingRow = (space: string) => ({ space, state: "unreadable", starting: true });
+
+test("a long list names its limit and leaves Stop on the next space's agent", () => {
+  const { root, done } = mount();
+  const calls: string[] = [];
+  const writer = { ...agent, lifecycleUid: "uid_writer" };
+  const status = { agents: [{ space: "large", state: "unreadable", reason: "list-too-long" }, read("small", [writer])] };
+  try {
+    renderAgents(status, root, { pending: new Map(), act: (_key, row, op) => calls.push(`${row.space}:${op}`) });
+    assert.equal(root.querySelector("#agents-unavailable")?.textContent, "The agent list for large is too long to show.");
+    assert.equal(root.querySelector(".agent-count")?.textContent, "(1 shown)");
+    assert.equal(runningAgentNamesInSpaces(status), undefined, "a bounded list is still incomplete for whole-computer actions");
+    const stop = root.querySelector<HTMLButtonElement>('[data-op="agent-stop"]');
+    assert.ok(stop && !stop.hidden && !stop.disabled);
+    stop.click();
+    assert.deepEqual(calls, ["small:agent-stop"]);
+  } finally { done(); }
+});
+
+test("a host that never started does not count as an unread agent list", () => {
+  const { root, done } = mount();
+  try {
+    renderAgents({ agents: [read("not-started", []), { space: "unanswered", state: "unreadable" }] }, root);
+    assert.equal(root.querySelector("#agents-unavailable")?.textContent, "Could not read agents in unanswered.");
+    assert.equal(root.querySelector(".agent-count")?.textContent, "(could not read)");
+  } finally { done(); }
+});
 
 test("the inventory names the spaces whose agent host is starting beside the ones it could not read", () => {
   const result = agentInventory({ agents: [read("team"), startingRow("slow"), { space: "offline", state: "unreadable" }] });
@@ -160,8 +186,8 @@ test("a space whose agent host is starting is told apart from one that did not a
     const view = mount();
     try {
       renderAgents({ agents }, view.root);
-      const note = view.root.querySelector("#agents-unavailable");
-      return { heading: view.root.querySelector(".agent-count")!.textContent as string, noteHidden: note.hidden as boolean, note: note.textContent as string, emptyHidden: view.root.querySelector("#agents-empty").hidden as boolean };
+      const note = view.root.querySelector<HTMLElement>("#agents-unavailable")!;
+      return { heading: view.root.querySelector(".agent-count")!.textContent!, noteHidden: note.hidden, note: note.textContent!, emptyHidden: view.root.querySelector<HTMLElement>("#agents-empty")!.hidden };
     } finally { view.done(); }
   };
   const two = shown([read("team", [agent, { ...agent, name: "second" }]), startingRow("slow")]);

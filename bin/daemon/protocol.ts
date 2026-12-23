@@ -260,7 +260,7 @@ export interface HostedAgent {
 
 export type HostedAgents = { readonly space: string; readonly observedAt: string } & (
   | { readonly state: "read"; readonly agents: readonly HostedAgent[] }
-  | { readonly state: "unreadable"; readonly message: string;
+  | { readonly state: "unreadable"; readonly message: string; readonly reason?: "list-too-long";
       /** The agent host is not running yet and the service is starting it again, so there is nothing to read. Absent when a running host did not answer. */
       readonly starting?: true }
 );
