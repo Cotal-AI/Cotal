@@ -42,7 +42,7 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
   ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ENDPOINT,
-  artifactAttachBucket, artifactReserveBucket, artifactsClusterArtifacts, EpEnvelopeError, isReachable, principalKey, setupSpaceStreams, type EpServeContext, type SecretStore,
+  artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, artifactsClusterArtifacts, EpEnvelopeError, isReachable, principalKey, setupSpaceStreams, type EpServeContext, type SecretStore,
 } from "@cotal-ai/core";
 import { readDirectMaterialSnapshot, snapshotMaterialReader } from "@cotal-ai/workspace";
 import { referenceDirectStore, referenceServer, stopReferenceServers, type ReferenceDirect } from "@cotal-ai/reference-direct-store";
@@ -62,7 +62,7 @@ import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 48;
+const EXPECTED_CELLS = 51;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -846,6 +846,51 @@ try {
     check("the row of an upload whose second copy the store keeps outlives the receipt window, and goes after the copy went",
       stuck.copies === 1 && stuck.row?.left === true && stuck.ended === 1 && cleared.copies === 0 && cleared.row !== undefined && cleared.row.left === undefined && cleared.ended === 0
         && (await row(copy.uploadId)) === undefined, { stuck, cleared });
+
+    // Another writer moves the row while its bytes go, so the clearing is not recorded.
+    store.empty = (key, guard) => { store.empty = real.empty; real.empty(key, guard); return moved(); };
+    let moving = "";
+    const moved = async () => { const r = await dindex.upload(moving); await dindex.writeUpload(moving, r, r.value!, () => {}, "the same row again"); };
+    const raced = await begin(gina, bytes);
+    moving = raced.uploadId;
+    await send(raced, bytes); await commit(gina, raced.uploadId);
+    const unrecorded = { left: (await row(raced.uploadId))?.left, ended: charges.countOf(gina, "ended") };
+    await dsweep();
+    check("an upload whose row moved while it was cleared stays charged until a sweep records that its bytes are gone",
+      unrecorded.left === true && unrecorded.ended === 1 && (await row(raced.uploadId))?.left === undefined && charges.countOf(gina) === 0, { unrecorded, after: charges.countOf(gina) });
+
+    // The pointer that would say which copy is the kept one is not the service's own.
+    store.remove = refuse;
+    const second = await putAll(gina, bytes), pointerKey = directPointerKey(sha(bytes));
+    store.remove = real.remove;
+    const own = (await kv.possess.get(pointerKey))!.json<object>();
+    await (await new Kvm(nc).open(artifactPossessBucket(space))).put(pointerKey, JSON.stringify(own));
+    await dsweep();
+    const kept = () => objectServer.list(`objects/${seg}/`).filter((o) => o.key.endsWith(second.uploadId)).length;
+    const unsure = { copies: kept(), left: (await row(second.uploadId))?.left, ended: charges.countOf(gina, "ended") };
+    await kv.possess.put(pointerKey, own, unfenced);
+    await dsweep();
+    check("while the pointer cannot say which copy is kept, a second copy stays and its upload stays charged; both end once it can",
+      unsure.copies === 1 && unsure.left === true && unsure.ended === 1 && kept() === 0 && (await row(second.uploadId))?.left === undefined && charges.countOf(gina) === 0,
+      { unsure, copies: kept(), after: charges.countOf(gina) });
+  }
+
+  // ---- an upload so large that a request on its link can land after the receipt window ----
+  {
+    const hugo = who("hugo", "h"), bytes = randomBytes(3456), day = 24 * 60 * 60 * 1000;
+    const b = await putAll(hugo, bytes);
+    const r = await dindex.upload(b.uploadId);
+    // 200 GiB at 256 KiB a second is nine and a half days.
+    await dindex.writeUpload(b.uploadId, r, { ...r.value!, size: 200 * 1024 ** 3 }, () => {}, "a larger upload");
+    const stage = () => objectServer.list(`staging/${seg}/`).filter((o) => o.key.endsWith(b.uploadId)).map((o) => o.size);
+    clock += 8 * day;
+    await dsweep(); await dsweep();
+    const early = { row: (await row(b.uploadId))?.state, stage: stage(), charged: charges.countOf(hugo), again: await send(b, bytes) };
+    clock += 2 * day;
+    await dsweep(); await dsweep();
+    check("the row of an ended upload and its stage's empty key stay past the receipt window while a request on its link can still land, uncharged, and go after that",
+      early.row === "committed" && JSON.stringify(early.stage) === "[0]" && early.charged === 0 && early.again === 412 && (await row(b.uploadId)) === undefined && stage().length === 0,
+      { early, row: await row(b.uploadId), stage: stage() });
   }
 
   // ---- the receipt window ----

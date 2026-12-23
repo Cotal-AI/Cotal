@@ -30,7 +30,7 @@ import {
 import { channelHolds, type AttachmentRow } from "./artifact-index.js";
 import type { DirectCharges } from "./artifact-direct-charges.js";
 import { deleteAt, writeAt, type DirectIndex, type PointerRow, type UploadRow } from "./artifact-direct-index.js";
-import { clearUpload, currentGeneration, endedRow, inOtherStore, LATE_ARRIVAL_MS, publish, RECEIPT_WINDOW_MS, RECONCILE_AFTER_MS, RECOVERY_WINDOW_MS, stageRemovable } from "./artifact-direct.js";
+import { clearUpload, currentGeneration, endedRow, inOtherStore, LATE_ARRIVAL_MS, publish, RECEIPT_WINDOW_MS, RECONCILE_AFTER_MS, RECOVERY_WINDOW_MS, stageRemovable, type CopyStanding } from "./artifact-direct.js";
 import { ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_STAGE_TTL_MS } from "@cotal-ai/core";
 import type { DirectObjects } from "./artifact-direct-objects.js";
 import type { DigestLocks } from "./artifact-verbs.js";
@@ -122,7 +122,7 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
   // 1. Reconcile uploads.
   const uploads = await liveRows<UploadRow>(deps.kv.reserve, DIRECT_UPLOAD_FILTER);
   const clear = (id: string, digest: string) => deps.locks.run(digest, () =>
-    clearUpload({ index: deps.index, charges: deps.charges, now: () => deps.now, objects: deps.objects as never }, id, guard, (row) => copyHeld(deps, row.digest, id)));
+    clearUpload({ index: deps.index, charges: deps.charges, now: () => deps.now, objects: deps.objects as never }, id, guard, (row) => copyStanding(deps, row.digest, id)));
   for (const u of uploads) {
     const id = directUploadId(u.key);
     if (id === undefined) continue;
@@ -140,7 +140,8 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
       }
     } else if (endedRow(row) && row.left) {
       await clear(id, row.digest);
-    } else if (endedRow(row) && deps.now - (row.endedAt ?? row.committedAt ?? row.deadline) >= RECEIPT_WINDOW_MS) {
+    } else if (endedRow(row) && stageRemovable(row, deps.now) && deps.now - (row.endedAt ?? row.committedAt ?? row.deadline) >= RECEIPT_WINDOW_MS) {
+      // Not while a request on its link can still land: only the row says how long the stage's key has to stay.
       if (await deleteAt(deps.kv.reserve, u.key, u.revision, deps.fence, "the receipt delete")) report.rowsDeleted++;
     }
   }
@@ -316,12 +317,14 @@ async function orphanMarkers(deps: DirectSweepDeps): Promise<number> {
   return n;
 }
 
-/** Whether the copy of `digest` that upload `id` made has to stay: the pointer names it, or may. With no pointer, a
- *  channel row may name it, and so may a refused value in a reservation's place. */
-async function copyHeld(deps: Pass, digest: string, id: string): Promise<boolean> {
+/** What the copy of `digest` that upload `id` made is. With no pointer, a channel row may name it, and so may a
+ *  refused value in a reservation's place. */
+async function copyStanding(deps: Pass, digest: string, id: string): Promise<CopyStanding> {
   const p = await rowAt<PointerRow>(deps.kv.possess, directPointerKey(digest));
-  if (p === "refused" || p?.value.uploadId === id) return true;
-  return p === undefined && (deps.holds.has(digest) || (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some((e) => e.operation === "REFUSED"));
+  if (p === "refused") return "unknown";
+  if (p !== undefined) return p.value.uploadId === id ? "kept" : "stray";
+  const named = deps.holds.has(digest) || (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some((e) => e.operation === "REFUSED");
+  return named ? "unknown" : "stray";
 }
 
 /** Pass 4: stage objects and durable copies with no live claim, at most {@link STRAY_BATCH} a pass. */
@@ -352,7 +355,7 @@ async function strays(deps: Pass, generation: string): Promise<number> {
       if (row === "refused") return;
       const ended = row === undefined || row.state === "committed" || row.state === "failed";
       if (!ended) return;
-      if (await copyHeld(deps, d.key.digest, d.key.uploadId)) return;
+      if ((await copyStanding(deps, d.key.digest, d.key.uploadId)) !== "stray") return;
       await at.removeDurable(d.key.digest, d.key.uploadId, (w) => deps.fence(w)).catch(() => {});
       n++;
     });

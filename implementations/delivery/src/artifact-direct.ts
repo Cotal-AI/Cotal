@@ -168,20 +168,21 @@ export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { n
   }
 }
 
-/** CAS an upload row to `failed` from whatever live state it is in. `left` is whether the store may hold bytes of it. */
-async function failRow(deps: Pick<DirectDeps, "index" | "now">, uploadId: string, guard: WriteGuard, left: boolean): Promise<void> {
+/** CAS an upload row to `failed` from whatever live state it is in. `left` is whether the store may hold bytes of it.
+ *  Returns false when others kept writing the row, so that it may still be live. */
+async function failRow(deps: Pick<DirectDeps, "index" | "now">, uploadId: string, guard: WriteGuard, left: boolean): Promise<boolean> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const r = await deps.index.upload(uploadId);
-    if (r.value === undefined || endedRow(r.value)) return;
+    if (r.value === undefined || endedRow(r.value)) return true;
     const row: UploadRow = { ...r.value, state: "failed", endedAt: deps.now(), ...(left ? { left } : {}) };
-    if ((await deps.index.writeUpload(uploadId, r, row, guard, "failing the upload")) !== undefined) return;
+    if ((await deps.index.writeUpload(uploadId, r, row, guard, "failing the upload")) !== undefined) return true;
   }
+  return false;
 }
 
 /** Fail an upload whose link never left the daemon, so the store holds nothing of it. */
 async function dropUpload(deps: Pick<DirectDeps, "index" | "charges" | "now">, uploadId: string, guard: WriteGuard): Promise<void> {
-  await failRow(deps, uploadId, guard, false);
-  deps.charges.release(uploadId);
+  if (await failRow(deps, uploadId, guard, false)) deps.charges.release(uploadId);
 }
 
 /** Fail an upload and clear what it left. */
@@ -194,11 +195,14 @@ export const endedRow = (row: UploadRow): boolean => row.state === "committed" |
 
 type ClearDeps = Pick<DirectDeps, "index" | "charges" | "now" | "objects">;
 
-/** Remove what an ended upload left in the store: the bytes of its stage, and its copy when the digest's pointer names
- *  another upload's. Its row says `left` from its end until both are gone. That long it is charged, and a later
- *  sweep, by whichever daemon, tries again. `held` says whether the copy has to stay. With no pointer only the sweep
- *  can tell, so it passes its own. */
-export async function clearUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard, held = (row: UploadRow) => namedCopy(deps, uploadId, row)): Promise<void> {
+/** What the durable copy of an upload is: `kept` when the digest's pointer names it, `stray` when nothing can name it,
+ *  and `unknown` when the index does not say. */
+export type CopyStanding = "kept" | "stray" | "unknown";
+
+/** Remove what an ended upload left in the store: the bytes of its stage, and its copy when that is a stray. Its row
+ *  says `left` from its end until both are settled. That long it is charged, and a later sweep, by whichever daemon,
+ *  tries again. `standing` judges the copy. With no pointer only the sweep can, so it passes its own. */
+export async function clearUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard, standing = (row: UploadRow) => copyByPointer(deps, uploadId, row)): Promise<void> {
   try {
     const r = await deps.index.upload(uploadId);
     if (r.value === undefined || !endedRow(r.value)) return;
@@ -207,18 +211,18 @@ export async function clearUpload(deps: ClearDeps, uploadId: string, guard: Writ
       deps.charges.end(uploadId, { owner: row.owner, actor: row.actor, uid: row.uid }, row.size, deps.now());
       const at = deps.objects.direct.at(row.generation);
       await (stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard));
-      if (row.verified !== undefined && !(await held(row))) await at.removeDurable(row.digest, uploadId, guard);
-      await deps.index.writeUpload(uploadId, r, row, guard, "the cleared upload");
+      const copy = row.verified === undefined ? undefined : await standing(row);
+      if (copy === "unknown") return;
+      if (copy === "stray") await at.removeDurable(row.digest, uploadId, guard);
+      if ((await deps.index.writeUpload(uploadId, r, row, guard, "the cleared upload")) === undefined) return;
     }
   } catch { return; }
   deps.charges.release(uploadId);
 }
 
-/** Whether the digest's pointer names the copy of this upload. Throws when there is no pointer to ask. */
-async function namedCopy(deps: Pick<DirectDeps, "index">, uploadId: string, row: UploadRow): Promise<boolean> {
-  const kept = (await deps.index.pointer(row.digest)).value;
-  if (kept === undefined) throw new Error("the sweep decides what else may name the copy");
-  return kept.uploadId === uploadId;
+async function copyByPointer(deps: Pick<DirectDeps, "index">, uploadId: string, row: UploadRow): Promise<CopyStanding> {
+  const pointer = (await deps.index.pointer(row.digest)).value;
+  return pointer === undefined ? "unknown" : pointer.uploadId === uploadId ? "kept" : "stray";
 }
 
 /** `put-commit` on a direct store. `lock` is the in-process digest lock. */
