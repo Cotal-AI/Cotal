@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Socket } from "node:net";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
-import { agentApps, agentAppRequest, SIGN_IN_CANCELLED, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
+import { agentApps, agentAppRequest, SIGN_IN_CANCELLED, SIGN_IN_TIMED_OUT, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
 import { ClosedPeerRefusal, EmptyLifetimeRefusal, openVerified, queryDaemon, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, EndpointRefusal, ensureStateDir, MAX_LINE_BYTES } from "./endpoint.js";
 import { installationOwner, installedDaemonIdentity, installedDaemonActivity, nativeDaemonPresence, preflightInstalledDaemon } from "./install.js";
@@ -130,6 +130,8 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
           if (!frame.error || typeof frame.error.code !== "string") return lost();
           if (req.op === "agent-app-sign-in" && frame.error.code === "USAGE_INVALID" && frame.error.detail?.cause === "CANCELLED")
             return finish(new CommandFailure("refused", "USAGE_INVALID", SIGN_IN_CANCELLED, { native: { code: "CANCELLED" } }));
+          if (req.op === "agent-app-sign-in" && frame.error.code === "OPERATION_FAILED" && frame.error.detail?.cause === "TIMED_OUT")
+            return finish(new CommandFailure("failed", "OPERATION_FAILED", SIGN_IN_TIMED_OUT, { native: { code: "TIMED_OUT" } }));
           if (req.op === "agent-app-setup" && (frame.error.code === "OPERATION_FAILED" || frame.error.code === "TARGET_NOT_FOUND") && typeof frame.error.message === "string")
             return finish(new CommandFailure(frame.error.code === "OPERATION_FAILED" ? "failed" : "refused", frame.error.code, frame.error.message, typeof frame.error.remedy === "string" ? { remedy: frame.error.remedy } : {}));
           return finish(replyFailure(frame.error.code, frame.error.message, frame.error.outcome, req.op === "agent-app-update" || req.op === "agent-app-remove"));
