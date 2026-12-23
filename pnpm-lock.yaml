@@ -340,9 +340,9 @@ importers:
 
   extensions/connector-claude-code:
     dependencies:
-      '@anthropic-ai/claude-agent-sdk':
-        specifier: 0.3.332
-        version: 0.3.332(@anthropic-ai/sdk@1.14.0(zod@4.4.3))(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(zod@4.4.3)
+      claude-agent-sdk-files:
+        specifier: npm:@anthropic-ai/claude-agent-sdk@0.3.332
+        version: '@anthropic-ai/claude-agent-sdk@0.3.332(@anthropic-ai/sdk@1.14.0(zod@4.4.3))(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(zod@4.4.3)'
     devDependencies:
       '@cotal-ai/connector-core':
         specifier: workspace:*

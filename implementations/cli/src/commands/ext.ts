@@ -14,6 +14,7 @@ import { npmInvocation, npmLifecycleEnvironment } from "../lib/npm-invocation.js
 import { assertExtensionCorePeer } from "../lib/extension-core-peer.js";
 import { readUpdatePending } from "../lib/update-pending.js";
 import { offlineRemovalNeedsCache } from "../lib/extension-remove-cache.js";
+import { leaveOutUnusedPrograms } from "../lib/unused-programs.js";
 import { assertSeedRemovalIdle, runSeed } from "../seed/reconcile.js";
 import { assertStageVerifier, createExtensionScratch, stageExtensions } from "../lib/extension-stage.js";
 import { connectorConfigDir, connectorInventoryOrigin, copyConnectorTree, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, startUpdatePart, withConnectorWrite } from "@cotal-ai/workspace";
@@ -138,6 +139,7 @@ async function npm(args: string[], prefix: string, seeding = false): Promise<{ s
   // The prefix verifier requires a current package-lock.json and every host-compatible dependency,
   // including native optional packages. CLI flags win over ambient package-lock=false or omit=optional,
   // also when npm removes a sibling.
+  leaveOutUnusedPrograms(prefix);
   // Select the extension prefix explicitly so Corepack never treats its ancestors as a project.
   const env = { ...process.env };
   delete env[EXT_UPDATE_PARENT_ENV];

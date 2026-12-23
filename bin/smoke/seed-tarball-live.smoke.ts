@@ -25,7 +25,6 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { resolveOnPath } from "@cotal-ai/workspace";
-import { platformExcludesHost } from "../../implementations/cli/src/seed/verify.js";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 const REPO = join(import.meta.dirname, "..", "..");
@@ -1031,11 +1030,16 @@ try {
   };
   const outside = Object.keys(lock.packages).filter(key => key.startsWith("../"));
   check("the first seed records no packages outside the selected prefix", outside.length === 0, outside.slice(0, 3));
-  const native = Object.entries(lock.packages).find(([key, entry]) =>
-    key.includes("/@anthropic-ai/claude-agent-sdk-") && entry.optional && !platformExcludesHost(entry));
-  if (!native) throw new Error("the SDK lock records no native package for this host");
-  const nativeManifest = () => join(prefixNow(), native[0], "package.json");
-  check("first seed includes the host native dependency despite omit=optional", existsSync(nativeManifest()));
+  // The Claude and Jcode connectors use SDKs that bring a whole program for each platform. No connector starts one.
+  const programs = Object.keys(lock.packages).filter(key => /\/(?:@anthropic-ai\/claude-agent-sdk|@1jehuang\/jcode)-(?!sdk)[^/]+$/.test(key));
+  check("the first seed installs no copy of the Claude Code or Jcode program", programs.length === 0, programs);
+  const readerDir = join(base, "saved-sessions");
+  mkdirSync(readerDir);
+  const reader = spawnSync(process.execPath, [join(prefixNow(), "node_modules", "@cotal-ai", "connector-claude-code", "dist", "saved-session-reader.mjs"), realpathSync(readerDir), "1"],
+    { cwd: readerDir, env: { ...seedEnv, CLAUDE_CONFIG_DIR: readerDir }, encoding: "utf8" });
+  check("the installed Claude connector lists saved sessions without that program", reader.status === 0 && reader.stdout === "[]", reader.stdout + reader.stderr);
+  const dependency = "node_modules/semver";
+  if (!lock.packages[dependency]?.version) throw new Error(`the first seed's lock records no ${dependency}`);
   const updateEnv = seedEnv;
   mkdirSync(updateEnv.HOME, { recursive: true });
   const runUpdate = (env: NodeJS.ProcessEnv, ...args: string[]) => {
@@ -1068,13 +1072,6 @@ try {
     check("the dashboard imports after self-update rebinds its peer", loaded.status === 0, loaded.stderr);
     check("a second self-update skips reconciliation", selfUpdate().includes("installed package closure is current"));
   }
-  // Real npm creates the reported existing installation while leaving its lock intact.
-  const omitted = spawnSync("npm", ["install", "--omit=optional", "--legacy-peer-deps", "--install-links", "--no-audit", "--no-fund"], {
-    cwd: prefixNow(), env: updateEnv, encoding: "utf8",
-  });
-  check("real npm with omit=optional creates the missing-native state", omitted.status === 0 && !existsSync(nativeManifest()), omitted.stderr);
-  const optionalRepair = update();
-  check("plain update repairs an omitted host native dependency", existsSync(nativeManifest()), optionalRepair);
   const standaloneCopy = join(standaloneDir, "cotal.js");
   const editedCopy = "// operator-edited standalone extension\n";
   mkdirSync(standaloneDir, { recursive: true });
@@ -1100,8 +1097,8 @@ try {
   if (cfg !== physicalConfig) {
     const lockPath = join(prefixNow(), "package-lock.json");
     const lock = JSON.parse(readFileSync(lockPath, "utf8"));
-    const stale = `../.extensions.stage-removed/config/cotal/extensions/${native[0]}`;
-    lock.packages[stale] = { version: native[1].version, extraneous: true };
+    const stale = `../.extensions.stage-removed/config/cotal/extensions/${dependency}`;
+    lock.packages[stale] = { version: lock.packages[dependency].version, extraneous: true };
     writeFileSync(lockPath, JSON.stringify(lock));
     const repaired = update();
     const repairedLock = JSON.parse(readFileSync(join(prefixNow(), "package-lock.json"), "utf8")) as { packages: Record<string, { extraneous?: boolean }> };

@@ -488,6 +488,10 @@ record:
   native packages are installed, npm still excludes packages for other platforms, and
   `package-lock.json` stays current in the extensions prefix. The operator's npm configuration is
   not rewritten.
+- The Claude connector reads saved sessions with the Claude Agent SDK, which brings a copy of the
+  Claude Code program of about 400 MB. The connector never starts that copy, so Cotal adds npm
+  `overrides` to the prefix that leave it out. Another extension that needs the same SDK still gets
+  the program.
 - It reinstalls a built-in only when something differs, so a current install pays no reinstall. An
   operator-managed entry always counts as a difference.
 

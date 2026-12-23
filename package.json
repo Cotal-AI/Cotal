@@ -1574,6 +1574,7 @@
     "smoke:seed-verify-platform": "tsx implementations/cli/smoke/seed-verify-platform.smoke.ts",
     "smoke:seed-verify-checkout-current": "tsx implementations/cli/smoke/seed-verify-checkout-current.smoke.ts",
     "smoke:seed-shared-files": "tsx implementations/cli/smoke/seed-shared-files.smoke.ts",
+    "smoke:unused-programs": "tsx implementations/cli/smoke/unused-programs.smoke.ts",
     "smoke:ext-install-copies": "tsx implementations/cli/smoke/ext-install-copies.smoke.ts",
     "smoke:update-archive-check": "tsx implementations/cli/smoke/update-archive-check.smoke.ts",
     "smoke:update-archive-interrupt": "tsx implementations/cli/smoke/update-archive-interrupt.smoke.ts",
