@@ -287,9 +287,10 @@ function deadChannel(records: Pick<Records, "pluginChannelsEnabled">, names: rea
   return undefined;
 }
 
-/** An owner-reach rule names by ID only an agent its author owner owns (SPEC 9546-9551). */
+/** Owner reach limits an exact person and an exact agent grant, while an exact agent forbid names its target whatever the reach (SPEC 15.2 and 15.3). */
 function whoInReach(records: Pick<Records, "agents">, rule: AccessRule): boolean {
   if (rule.reach !== "owner" || !("id" in rule.who)) return true;
+  if (rule.effect === "may-not" && rule.who.kind === "agent" && typeof rule.who.id === "string") return true;
   return rule.who.kind === "agent" && typeof rule.who.id === "string" && records.agents.get(rule.who.id)?.owner === rule.authorOwner;
 }
 

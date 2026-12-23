@@ -1,5 +1,21 @@
 # @cotal-ai/connector-claude-code
 
+## 0.223.1
+
+No changes in this release.
+
+## 0.223.0
+
+No changes in this release.
+
+## 0.222.0
+
+### Patch Changes
+
+- 8e4638e: Resuming a Claude Code chat with `cotal spawn --detach --resume` no longer fails because your account can't read another Claude project folder or another chat's transcript. If the chat you ask for can't be read itself, the command still refuses.
+- 872b666: A managed Claude Code agent whose start the mesh refuses, because it can't continue its recorded transcript, reports the reason again and ends its Cotal session with exit code 1. Since 0.207.0 it said it was ready and then stayed offline without giving a reason.
+- be40e0a: Two messages now show the command to run in backticks, like every other message: the one for a saved MCP server that this computer does not allow, and the one for a restore whose preserved store has plugin channels switched on.
+
 ## 0.221.0
 
 ### Minor Changes
