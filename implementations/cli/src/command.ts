@@ -235,9 +235,11 @@ function failureExit(cmd: Command, failure: CommandFailure, json: boolean, plain
   if (!json) writeReport();
   else try {
     const recognize = cmd.name === "backup" ? typographicOptions(cmd) : undefined;
-    const subcommand = cmd.name === "backup" || cmd.name === "auth" || cmd.name === "doctor" || cmd.name === "endpoint"
-      ? findSubcommand(cmd, metadataPositionals(cmd, words, recognize && { optionSpelling: (word) => recognize(word)?.spelling }).positionals[0]?.value)?.name
+    const named = cmd.name === "backup" || cmd.name === "auth" || cmd.name === "doctor" || cmd.name === "endpoint"
+      ? metadataPositionals(cmd, words, recognize && { optionSpelling: (word) => recognize(word)?.spelling }).positionals[0]?.value
       : undefined;
+    // Bare `doctor` is `doctor auth`, so its reports carry that name too.
+    const subcommand = findSubcommand(cmd, cmd.name === "doctor" ? named ?? "auth" : named)?.name;
     const command = subcommand && (cmd.name === "backup" ||
       (cmd.name === "auth" && subcommand === "mint") || (cmd.name === "doctor" && subcommand === "auth") ||
       (cmd.name === "endpoint" && (subcommand === "init" || subcommand === "check")))

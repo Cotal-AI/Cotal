@@ -11,8 +11,8 @@
  *     with no registered mesh, records an offline repair rather than the lease. It never re-signs an
  *     agent cred, so that finding stays and the run is partial. With the agent file gone the root has
  *     no findings. A daemon file the NATS client cannot parse holds no key to re-sign, so an offline
- *     `--fix` mints it again under a new identity and says so. `doctor` without `auth`, and an unknown
- *     `--space`, refuse. A `--space` registered at another root refuses too, reading no other root,
+ *     `--fix` mints it again under a new identity and says so. `doctor` without `auth` runs the same check,
+ *     but not `--fix`. An unknown `--space` refuses. A `--space` registered at another root refuses too, reading no other root,
  *     and its next step names that root.
  *
  * Run: pnpm smoke:doctor-auth
@@ -112,7 +112,7 @@ interface Envelope {
 
 /** One `doctor auth` run in the staged root: its JSON envelope when asked for, its text and its
  *  exit code. */
-async function runDoctor(values: Record<string, string | boolean>): Promise<{ envelope?: Envelope; text: string; code: number | undefined }> {
+async function runDoctor(values: Record<string, string | boolean>, positionals = ["auth"]): Promise<{ envelope?: Envelope; text: string; code: number | undefined }> {
   const out: string[] = [];
   const lines: string[] = [];
   const write = process.stdout.write.bind(process.stdout);
@@ -124,7 +124,7 @@ async function runDoctor(values: Record<string, string | boolean>): Promise<{ en
   process.exitCode = undefined;
   process.chdir(root);
   try {
-    await doctor({ values: { space: SPACE, ...values }, positionals: ["auth"], raw: [] });
+    await doctor({ values: { space: SPACE, ...values }, positionals, raw: [] });
     const code = process.exitCode as number | undefined;
     return { ...(values.json ? { envelope: JSON.parse(out.join("")) as Envelope } : {}), text: lines.join("\n").replace(/\x1b\[[0-9;]*m/g, ""), code };
   } finally {
@@ -312,11 +312,19 @@ try {
     assert.match((await runDoctor({ fix: true })).text, /membership-rw\.creds: minted again under a new identity, because it held no key to re-sign/, "the text report names the new identity");
   }
 
-  // Refusals: no `auth` word, and an unknown space that must never read as healthy or open.
+  // Bare `doctor` is the same read-only check. A repair has to be asked for by name.
   {
-    const usage = await refusal({}, []);
-    assert.equal(usage.code, "USAGE_INVALID", "`doctor` without `auth` is a usage refusal");
-    assert.match(usage.message, /doctor auth/, "it names doctor auth");
+    const named = await runDoctor({ json: true }), bare = await runDoctor({ json: true }, []);
+    assert.deepEqual(bare, named, "bare `doctor` reports what `doctor auth` reports");
+    for (const [values, positionals] of [[{ fix: true }, []], [{}, ["broker"]], [{}, ["auth", "extra"]]] as const) {
+      const usage = await refusal(values, [...positionals]);
+      assert.equal(usage.code, "USAGE_INVALID", `doctor ${positionals.join(" ")}${"fix" in values ? "--fix" : ""} is a usage refusal`);
+      assert.match(usage.message, /doctor auth \[--fix\]/, "it names doctor auth");
+    }
+  }
+
+  // Refusals: an unknown space must never read as healthy or open.
+  {
     const unknown = await refusal({ space: "nope" }, ["auth"]);
     assert.equal(unknown.code, "AUTH_REQUIRED", "an unknown --space refuses");
     assert.equal(unknown.remedy, 'Unknown space "nope". Run `cotal space` to check the name. For a new local space, run `cotal space create nope` in its project folder, then run `cotal up` there.');

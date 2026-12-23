@@ -470,8 +470,11 @@ and the grant does not expire. See [identity & auth](identity-authority.mdx).
 ## doctor [#doctor]
 
 ```bash
-cotal doctor auth [--space <space>] [--fix] [--json|--plain]
+cotal doctor [auth] [--space <space>] [--json|--plain]
+cotal doctor auth --fix [--space <space>] [--json|--plain]
 ```
+
+`cotal doctor` runs the same check as `cotal doctor auth`. `--fix` needs the word `auth`.
 
 This inspects the current root's local credential claims and recorded renewal state. It does not
 prove current broker authorization, daemon adoption, connected agents or task progress. The shared
