@@ -269,6 +269,16 @@ export class CommandDispatch {
     return true;
   }
 
+  /** The row of the one agent that shows `name` on the mesh since a rename. Its row keeps the launch
+   *  name, while a roster, and the presence lookup before a stop, give the name shown. */
+  private rowShownAs(rows: ReturnType<Manager["list"]>, name: string): ReturnType<Manager["list"]>[number] | undefined {
+    const shown = new Set([...this.agents.values()].filter((a) => a.displayName === name).map((a) => a.lifecycleUid));
+    const matches = rows.filter((row) => shown.has(row.lifecycleUid));
+    if (matches.length > 1)
+      throw new EpEnvelopeError("failed-precondition", `${matches.length} agents of this manager show the name "${name}"; name one by its launch name: ${matches.map((row) => row.name).join(", ")}`, undefined, "not-executed");
+    return matches[0];
+  }
+
   private serveStatus(ctx: EpServeContext) {
     return this.serveObservation(ctx, async () => {
       // Only a shared local Manager narrows the count by owner.
@@ -349,7 +359,8 @@ export class CommandDispatch {
       ps: (ctx) => this.serveGated(ctx, async () => this.list(await this.psOwnerFilter(ctx.subject.caller, false))),
       inspect: (ctx) => this.serveGated(ctx, async () => {
         const name = String(args(ctx).name ?? "").trim();
-        const row = this.list(await this.psOwnerFilter(ctx.subject.caller, false)).find((x) => x.name === name);
+        const rows = this.list(await this.psOwnerFilter(ctx.subject.caller, false));
+        const row = rows.find((x) => x.name === name) ?? this.rowShownAs(rows, name);
         if (!row) {
           // The live hit above stays entirely local. Only a miss widens into durable static state,
           // where `not-found` is honest only after the slot read itself succeeds and returns absent.
