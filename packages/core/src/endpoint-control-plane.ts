@@ -17,7 +17,7 @@ import { discoverService, resolveService, invokeCommand, goalFollowRefusal, subm
 import { RegistryDiscoveryError } from "./endpoint-discovery.js";
 import { ProjectedCallRefusal } from "./registry-call-coverage.js";
 import type { GoalResultFact } from "./endpoint-action.js";
-import { EpEnvelopeError, respondedButUnbound, replyRefusedBeforeEffect, replyTargetUnmapped, EP_BIND_REFUSED, type EpBindRefusedDetail, type EpEffectOutcome } from "./endpoint-envelope.js";
+import { EpEnvelopeError, respondedButUnbound, replyRefusedBeforeEffect, replyTargetUnmapped, EP_BIND_REFUSED, type EpBindRefusedDetail } from "./endpoint-envelope.js";
 import { isRepeatSafeCommand } from "./endpoint-grants.js";
 import type { EpCaller, IssuedCaller } from "./endpoint-subjects.js";
 import { REGISTRY_ENDPOINT, REGISTRY_ENDPOINTS_COMMAND, type RegistryEndpointsInput, type RegistryEndpointsOutput } from "./registry-contract.js";
@@ -474,34 +474,12 @@ export class EndpointControlPlane {
    *  within the original deadline. A second refusal stands. Responder errors and calls that may
    *  have run never trigger this repair.
    *  Errors from the responder come back structurally on the attributed reply
-   *  (`reply.ok === false`); transport/validation refusals throw {@link EpEnvelopeError}. One that
-   *  is thrown before the command was published, as while the endpoint is resolved, carries the outcome
-   *  `not-executed`. Any other error, such as the reason of an aborted `signal`, is thrown as it is. Without an
-   *  outcome an error does not say whether the command ran. */
+   *  (`reply.ok === false`); transport/validation refusals throw {@link EpEnvelopeError}. */
   async invokeService(
     endpoint: string,
     command: string,
     args?: Record<string, unknown>,
     opts: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; signal?: AbortSignal; instanceId?: string; classInstanceId?: string } = {},
-  ): Promise<EpAttributedReply> {
-    const call = { sent: false };
-    try {
-      return await this.invokeServiceRepaired(endpoint, command, args, opts, call);
-    } catch (e) {
-      if (!call.sent && e instanceof EpEnvelopeError && e !== opts.signal?.reason && e.outcome === undefined)
-        (e as { outcome?: EpEffectOutcome }).outcome = "not-executed";
-      throw e;
-    }
-  }
-
-  /** {@link invokeService}. `call.sent` is set right before the command is published, and unset again when that
-   *  attempt says that nothing ran. */
-  private async invokeServiceRepaired(
-    endpoint: string,
-    command: string,
-    args: Record<string, unknown> | undefined,
-    opts: NonNullable<Parameters<CotalEndpoint["invokeService"]>[3]>,
-    call: { sent: boolean },
   ): Promise<EpAttributedReply> {
     const deadline = Date.now() + (opts.deadlineMs ?? CONNECTION_RECOVERY_MS);
     const rebuilding = this.lifecycle.rebuildPromise;
@@ -513,10 +491,9 @@ export class EndpointControlPlane {
     const nc = this.conn.nc;
     if (!nc) throw new EpEnvelopeError("unavailable", this.notLiveMsg(), undefined, "not-executed");
     try {
-      return await this.invokeServiceOnce(endpoint, command, args, opts, call, rebuilding ? deadline : undefined);
+      return await this.invokeServiceOnce(endpoint, command, args, opts, rebuilding ? deadline : undefined);
     } catch (e) {
       if (e instanceof RegistryDiscoveryError) throw e;
-      if (e instanceof EpEnvelopeError && e.outcome === "not-executed") call.sent = false;
       let failure = e;
       // Nobody listened and nothing ran, so a handle that names no instance may point at one that
       // has since been replaced. Resolve afresh and call once more on the time left. A second
@@ -526,10 +503,9 @@ export class EndpointControlPlane {
         opts.signal?.throwIfAborted();
         this.clearResolvedService(endpoint);
         try {
-          return await this.invokeServiceOnce(endpoint, command, args, { ...opts, deadlineMs: deadline - Date.now() }, call, deadline);
+          return await this.invokeServiceOnce(endpoint, command, args, { ...opts, deadlineMs: deadline - Date.now() }, deadline);
         } catch (again) {
           if (notExecutedUnavailable(again)) this.clearResolvedService(endpoint);
-          if (again instanceof EpEnvelopeError && again.outcome === "not-executed") call.sent = false;
           failure = again;
         }
       }
@@ -553,7 +529,7 @@ export class EndpointControlPlane {
       })();
       await this.waitServiceRecovery(recovery, deadline, opts.signal, () => refusal);
       this.clearResolvedService(endpoint);
-      return this.invokeServiceOnce(endpoint, command, args, { ...opts, deadlineMs: deadline - Date.now() }, call, deadline);
+      return this.invokeServiceOnce(endpoint, command, args, { ...opts, deadlineMs: deadline - Date.now() }, deadline);
     }
   }
 
@@ -561,11 +537,10 @@ export class EndpointControlPlane {
     endpoint: string,
     command: string,
     args: Record<string, unknown> | undefined,
-    opts: NonNullable<Parameters<CotalEndpoint["invokeService"]>[3]>,
-    call: { sent: boolean },
+    opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
     retryDeadline?: number,
   ): Promise<EpAttributedReply> {
-    if (!this.conn.nc) throw new EpEnvelopeError("unavailable", this.notLiveMsg());
+    if (!this.conn.nc) throw new Error(this.notLiveMsg());
     const nc = this.conn.nc;
     const caller = this.serviceCaller();
     const assertCurrent = () => {
@@ -616,7 +591,7 @@ export class EndpointControlPlane {
       const deadlineMs = retryDeadline === undefined ? invokeOpts.deadlineMs : retryDeadline - Date.now();
       if (deadlineMs !== undefined && deadlineMs <= 0)
         throw new EpEnvelopeError("deadline-exceeded", "the invocation deadline elapsed before publish", undefined, "not-executed");
-      return withServiceReplyTracking(nc, () => invokeCommand(nc, this.identity.space, service, command, args, { ...invokeOpts, deadlineMs, signal, onPublish: () => { call.sent = true; } }));
+      return withServiceReplyTracking(nc, () => invokeCommand(nc, this.identity.space, service, command, args, { ...invokeOpts, deadlineMs, signal }));
     };
     // A `failed-precondition` from the resolve is its own refusal, raised before any command was
     // published, so resolving once more is a repair. The repair spends what is left of the same

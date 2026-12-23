@@ -443,7 +443,7 @@ export async function epCall(
   space: string,
   route: { mode: "one" } | { mode: "inst"; instanceId: string; epoch: number },
   op: EpVerbOp,
-  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; minEpoch?: number; signal?: AbortSignal; fitArgs?: EpArgsFit; projectedForms?: readonly RegistryForm[]; onPublish?: () => void },
+  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; minEpoch?: number; signal?: AbortSignal; fitArgs?: EpArgsFit; projectedForms?: readonly RegistryForm[] },
 ): Promise<EpAttributedReply> {
   opts.signal?.throwIfAborted();
   const deadlineMs = assertDeadline(opts.deadlineMs);
@@ -474,7 +474,7 @@ export async function epCall(
   // the broker's no-responders 503, which our rail subscription observes and disposes with everything
   // else — no ghost request/subscription/timer survives a successful call.
   const msg = await exchange(nc, {
-    subject: req.subject, body: req.body, requestId: req.requestId, deadlineMs, signal: opts.signal, onPublish: opts.onPublish,
+    subject: req.subject, body: req.body, requestId: req.requestId, deadlineMs, signal: opts.signal,
     replyFilter: replySubjectFor(space, op.caller, req.n),
     sentinel: noRespondersReplyTo(space, op.caller, req.n),
     what: `${op.endpoint}.${op.command}`,
@@ -566,8 +566,6 @@ async function exchange(
   nc: NatsConnection,
   x: {
     subject: string; body: Uint8Array; requestId: string; deadlineMs: number; signal?: AbortSignal;
-    /** Called right before the request is published. */
-    onPublish?: () => void;
     replyFilter: string; sentinel: string; what: string; unanswered: EpUnansweredDetail;
     refusal: () => EpEnvelopeError;
     /** The reply subjects that count. A message on the reply filter whose subject this refuses is
@@ -625,7 +623,6 @@ async function exchange(
         },
       });
       x.signal?.throwIfAborted();
-      x.onPublish?.();
       nc.publish(x.subject, x.body, { reply: x.sentinel });
       published = true;
       settleReply = trackServiceReply(nc, sub);
