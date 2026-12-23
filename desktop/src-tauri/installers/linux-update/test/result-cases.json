@@ -3278,6 +3278,87 @@
    }
   },
   {
+   "name": "rule check-never-at-install: breach while running",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "check",
+     "started": 1000,
+     "state": "running",
+     "stage": "install",
+     "outcome": null,
+     "code": null,
+     "changed": "maybe",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": null
+    }
+   },
+   "expect": {
+    "reading": "unreadable"
+   }
+  },
+  {
+   "name": "rule check-never-at-install: breach that failed",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "check",
+     "started": 1000,
+     "state": "ended",
+     "stage": "install",
+     "outcome": "failed",
+     "code": "install",
+     "changed": "maybe",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": 2000
+    }
+   },
+   "expect": {
+    "reading": "unreadable"
+   }
+  },
+  {
+   "name": "rule check-never-at-install: breach that was interrupted",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "check",
+     "started": 1000,
+     "state": "ended",
+     "stage": "install",
+     "outcome": "interrupted",
+     "code": null,
+     "changed": "maybe",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "ended": 3000
+    }
+   },
+   "expect": {
+    "reading": "unreadable"
+   }
+  },
+  {
    "name": "rule resolved-by-only-with-interrupted: breach",
    "kind": "parse",
    "input": {
@@ -4693,8 +4774,8 @@
      "sentence": "check-incomplete"
     },
     "window": {
-     "phase": "unconfirmed",
-     "reason": null,
+     "phase": "failed",
+     "reason": "unreadable-result",
      "unresolved": null
     }
    }
