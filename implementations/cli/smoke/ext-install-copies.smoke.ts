@@ -33,7 +33,9 @@ function buildOfflineFixtureTarballs(repo: string, root: string, realNpm: string
       dependencies?: Record<string, string>;
       optionalDependencies?: Record<string, string>;
     };
-    for (const [depName, range] of Object.entries({ ...meta.dependencies, ...meta.optionalDependencies })) {
+    for (const [localName, range] of Object.entries({ ...meta.dependencies, ...meta.optionalDependencies })) {
+      // npm asks for an aliased dependency (`npm:<package>@<version>`) under the package's own name.
+      const depName = /^npm:(.+)@[^@]+$/.exec(range)?.[1] ?? localName;
       if (depName.startsWith("@cotal-ai/") || out.has(depName)) continue;
       let src: string, depVer: string;
       if (depName === "yaml" || depName === "semver") {
