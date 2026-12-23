@@ -37,15 +37,19 @@ const { auth, servers, space } = fixture;
 const principal = principalKey(DEV_OWNER, newIdentity().id).key;
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-type Seen = { name: string; jwt: string; open: boolean };
+/** `alongside` is how many connections of the same name were open when this one connected, itself included. */
+type Seen = { name: string; jwt: string; open: boolean; alongside: number };
 const seen: Seen[] = [];
 const sockets = new Set<Socket>();
-/** `undefined` forwards the record read, a number delays it that long, `"drop"` never forwards it. */
+/** `undefined` forwards the record read, a number delays it that long, `"drop"` never forwards it.
+ *  `leaseRead` delays the observer's read of the lease the same way. */
 let recordRead: number | "drop" | undefined;
+let leaseRead: number | undefined;
+const isLeaseRead = (subject: string) => subject.startsWith("$JS.API.") && subject.includes(".GET.") && subject.includes(`KV_${deliveryBucket(space)}`);
 const recordReadSubject = `$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`;
 const relay = createServer((client) => {
   const upstream = connectTcp(Number(new URL(servers as string).port), "127.0.0.1");
-  const row: Seen = { name: "", jwt: "", open: true };
+  const row: Seen = { name: "", jwt: "", open: true, alongside: 0 };
   sockets.add(client).add(upstream);
   client.on("error", () => upstream.destroy());
   upstream.on("error", () => client.destroy());
@@ -69,9 +73,14 @@ const relay = createServer((client) => {
         const hello = JSON.parse(line.slice(verb.length + 1)) as { name?: string; jwt?: string };
         Object.assign(row, { name: hello.name ?? "", jwt: hello.jwt ?? "" });
         seen.push(row);
+        row.alongside = seen.filter((other) => other.open && other.name === row.name).length;
       }
       if (publish && subject === recordReadSubject && recordRead !== undefined) {
         if (recordRead !== "drop") setTimeout(() => { if (!upstream.destroyed) upstream.write(frame); }, recordRead);
+        continue;
+      }
+      if (publish && leaseRead !== undefined && isLeaseRead(subject!)) {
+        setTimeout(() => { if (!upstream.destroyed) upstream.write(frame); }, leaseRead);
         continue;
       }
       upstream.write(frame);
@@ -111,6 +120,9 @@ const diagnosed = async (waitMs?: number, settleMs = 200) => {
 };
 const summary = (d: Awaited<ReturnType<typeof diagnosed>>) =>
   ({ verdict: d.verdict, took: d.took, opened: d.opened.map((c) => `${c.name}${c.open ? " (open)" : ""}`) });
+/** The counts a cell judged, beside the record read's bounds. */
+const counts = (label: string, d: Awaited<ReturnType<typeof diagnosed>>) =>
+  console.log(`  ${label}: connections=${d.opened.length} record-reads=${d.reads.length} observers=${d.observers.length} rail-asks=${d.asks.length} most-reads-open-at-once=${Math.max(0, ...d.reads.map((c) => c.alongside))} took=${d.took}ms; record read bound: 5000ms connect, 5000ms request`);
 
 // Never runs: the smoke typecheck fails if either of these calls starts to compile.
 void (() => [
@@ -131,11 +143,12 @@ try {
   let revision = await daemon.acquireDeliveryLease(0);
   renew = setInterval(() => void daemon.renewDeliveryLease(0, revision).then((next) => { revision = next; }, () => {}), 5_000);
   let answer: "gone" | "refuse" | "silent" = "gone";
-  daemon.serveControl(CONTROL_DELIVERY_ADMIN, (req) => {
+  const serve = () => daemon.serveControl(CONTROL_DELIVERY_ADMIN, (req) => {
     if (answer === "silent") return new Promise<never>(() => {});
     if (answer === "refuse") return { ok: false, error: "refused by the stand-in" };
     return { ok: true, data: { principal: (req.args as { principal: string }).principal, state: "gone", sweepComplete: true } };
   }, { concurrent: () => true });
+  let rail = serve();
 
   console.log("one attempt, one read, one observer in the record's shape");
   await record(false);
@@ -143,6 +156,7 @@ try {
   check("record off: a successful probe makes one record read, mints one legacy observer after it, and leaves neither open",
     off.verdict.state === "gone" && off.reads.length === 1 && off.observers.length === 1 && shapeOf(off.observers[0]!.jwt) === "legacy"
       && off.opened.indexOf(off.reads[0]!) < off.opened.indexOf(off.observers[0]!) && off.closed, summary(off));
+  counts("successful probe", off);
   await record(true);
   const on = await diagnosed();
   check("record on: the observer takes the isolated shape",
@@ -154,7 +168,8 @@ try {
   answer = "refuse";
   const refused = await diagnosed();
   check("a refused query diagnoses again with its own read, and names the held lease",
-    refused.verdict.state === "unestablishable" && /lease\.0 is held by/.test(refused.verdict.detail) && refused.reads.length === 2 && refused.observers.length === 2 && refused.closed, summary(refused));
+    refused.verdict.state === "unestablishable" && /lease\.0 is held by/.test(refused.verdict.detail) && refused.reads.length === 2 && refused.observers.length === 2 && refused.reads.every((c) => c.alongside === 1) && refused.closed, summary(refused));
+  counts("refused query", refused);
 
   console.log("an unreadable record is not an absent lease");
   await fixture.writeAuthority("not-a-record");
@@ -172,10 +187,34 @@ try {
     /lease\.0 is unreadable \(plugin-channel-state-unavailable: /.test(stalled.verdict.detail) && stalled.took < 30_000 && stalled.reads.length === 2 && stalled.observers.length === 0 && stalled.closed, summary(stalled));
   recordRead = 3_500;
   const abandoned = await diagnosed(1_500, 4_000);
-  recordRead = undefined;
-  check("an attempt the wait abandons opens no second read while it is still reading, and mints no observer and asks nothing afterwards",
-    /lease\.0 is unreadable \(an abandoned attempt is still reading it\)/.test(abandoned.verdict.detail)
+  check("an attempt the wait abandons during the record read opens no second read, says the diagnosis did not finish, and mints no observer and asks nothing afterwards",
+    /lease\.0 is unreadable \(the diagnosis did not finish, /.test(abandoned.verdict.detail)
       && abandoned.reads.length === 1 && abandoned.observers.length === 0 && abandoned.asks.length === 0 && abandoned.closed, summary(abandoned));
+  counts("abandoned during the record read", abandoned);
+  answer = "gone";
+  const patient = await diagnosed(12_000);
+  check("control: the same slow record read inside the wait mints the observer and asks the daemon",
+    patient.verdict.state === "gone" && patient.reads.length === 1 && patient.observers.length === 1 && patient.asks.length === 1 && patient.closed, summary(patient));
+  recordRead = undefined;
+
+  console.log("the deadline is checked before the rail ask's mint");
+  leaseRead = 3_500;
+  const lateAsk = await diagnosed(1_500, 4_000);
+  check("an attempt the wait abandons during the lease read mints nothing for the rail and asks nothing",
+    lateAsk.observers.length === 1 && lateAsk.asks.length === 0 && lateAsk.reads.length === 1 && lateAsk.closed, summary(lateAsk));
+  const inTime = await diagnosed(12_000);
+  check("control: the same slow lease read inside the wait mints for the rail and asks once",
+    inTime.verdict.state === "gone" && inTime.asks.length === 1 && inTime.closed, summary(inTime));
+  leaseRead = undefined;
+
+  console.log("a probe of several attempts");
+  rail.unsubscribe();
+  const retried = await diagnosed(3_000, 1_000);
+  check("each attempt and the terminal diagnosis read in turn, never two reads open at once, and every connection is closed",
+    retried.asks.length >= 2 && retried.reads.length >= retried.asks.length + 1 && retried.reads.length <= retried.asks.length + 2
+      && retried.reads.every((c) => c.alongside === 1) && retried.closed, summary(retried));
+  counts("unanswered rail", retried);
+  rail = serve();
 
   console.log("an unanswered rail and a missing lease bucket");
   answer = "silent";
@@ -199,3 +238,4 @@ try {
   await fixture.close();
 }
 finish();
+process.exit(process.exitCode ?? 0);

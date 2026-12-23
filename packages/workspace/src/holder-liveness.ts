@@ -166,7 +166,7 @@ export function makeManagerHolderLivenessProbe(opts: {
     // One diagnosis at a time: the wait can abandon an attempt while it is still reading.
     let reading = false;
     const diagnose = async (stillWanted: () => void = () => {}): Promise<DeliveryLeaseReading> => {
-      if (reading) return { state: "unreadable", error: "an abandoned attempt is still reading it", remedy: "re-run" };
+      if (reading) return { state: "unreadable", error: "the diagnosis did not finish, an abandoned attempt is still running", remedy: "re-run" };
       reading = true;
       try {
         return await readDeliveryLeaseForDiagnosis(opts, stillWanted);
@@ -175,7 +175,8 @@ export function makeManagerHolderLivenessProbe(opts: {
       }
     };
     const ask = async (requestMs: (capMs: number) => number): Promise<ControlReply> => {
-      // `requestMs` throws once the wait is over, so an abandoned attempt mints nothing more.
+      // `requestMs` throws once the wait is over, on the monotonic clock: no mint starts after it.
+      requestMs(1);
       leaseBefore = await diagnose(() => { requestMs(1); });
       requestMs(1);
       return withScopedEndpoint(opts, "endpoint-evictor", "manager-holder-liveness", (ep) =>
