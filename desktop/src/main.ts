@@ -8,7 +8,7 @@ import { AgentApps } from "./agent-apps";
 import { revealInScroller } from "./reveal";
 import { computerName } from "./computer-name";
 import { prepareCommandLine, renderCommandLineNote } from "./command-line";
-import { updateNotice, updatePolicy, updateSummary, releaseUpdateRow, newerVersion, releaseUrl, latestReleaseUrl, installerLink, lastChecked, accountHost, type ReleaseCheck, type UpdateStatus } from "./updates";
+import { updateNotice, updatePolicy, updateSummary, daemonInstallResult, releaseUpdateRow, newerVersion, releaseUrl, latestReleaseUrl, installerLink, lastChecked, accountHost, type ReleaseCheck, type UpdateStatus } from "./updates";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
@@ -712,6 +712,7 @@ function renderSettings(skipPortraitLoad = false): void {
   const notify = installerOnly() ? notifyUpdates ?? updateStatus?.notify ?? false : updateStatus?.notify;
   const channel = release?.version || installerOnly() ? "desktop" : updateStatus?.channel;
   const releaseRow = release && releaseUpdateRow(release, appVersion ?? "", offered);
+  const serviceInstall = appUpdaterConfigured() ? undefined : daemonInstallResult(updateStatus);
   const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate, appPlatform) : updateNotice({ notify, channel, latest: offered }, appVersion, dismissedUpdate) : undefined;
   const noticeAllowed = configured || (initialized && installerOnly() && !setupActive && Boolean(release?.version));
   const nextTray = noticeAllowed ? latest : undefined;
@@ -796,7 +797,8 @@ function renderSettings(skipPortraitLoad = false): void {
     } else renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates, false, appPlatform);
   }
   else {
-    text("settings-update-summary", releaseRow?.summary ?? (updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : ""));
+    text("settings-update-summary", serviceInstall ? updateSummary(updateStatus, appVersion ?? "")
+      : releaseRow?.summary ?? (updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : ""));
     delete el("settings-update-summary").dataset.updateState;
   }
   const checkedAt = appUpdaterConfigured() ? appUpdate?.checkedAt === undefined ? undefined : new Date(appUpdate.checkedAt).toISOString() : updateStatus?.lastCheck;
@@ -816,15 +818,19 @@ function renderSettings(skipPortraitLoad = false): void {
   preference.checked = appUpdaterConfigured() ? (linuxManaged ? effectiveLinuxPolicy === "on" : autoUpdates === true) : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : notify !== false;
   preference.disabled = busy || unknownPreference || (installerOnly() && appCheckRunning);
   el("update-preference-switch").hidden = unknownPreference;
-  el("update-repair").hidden = !repairInRow || checking;
+  el("update-repair").hidden = (!repairInRow && serviceInstall?.kind !== "setup-incomplete") || checking;
   el<HTMLButtonElement>("update-repair").disabled = busy;
   text("check-updates", linuxManaged
     ? linuxNeedsCheckAgain(appUpdate, effectiveLinuxPolicy, linuxRequestUnconfirmed) ? "Check again" : "Check now"
     : appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
-  el("check-updates").hidden = (downloadFailed && Boolean(canUpdate)) || (repairInRow && !checking);
+  el("check-updates").hidden = !!serviceInstall || (downloadFailed && Boolean(canUpdate)) || (repairInRow && !checking);
+  el("update-release-page").hidden = serviceInstall?.kind !== "stopped";
+  el<HTMLButtonElement>("update-release-page").disabled = updateActionBusy;
+  el("update-result-details").hidden = !serviceInstall;
+  text("update-result-detail", serviceInstall ? updateStatus?.lastResult ?? "" : "");
   const available = appVersion && newerVersion(offered, appVersion);
   // The installer list is read only where a download button can be shown.
-  const showInstaller = !moveRequired && !linuxManaged && (!selfUpdating || preparing) && Boolean(available);
+  const showInstaller = !serviceInstall && !moveRequired && !linuxManaged && (!selfUpdating || preparing) && Boolean(available);
   if (showInstaller && offered && releaseVersion !== offered && !releaseLoading && releaseFailed !== offered) void loadRelease(offered);
   const download = offered && (releaseVersion === offered || releaseFailed === offered) ? installerLink(offered, appPlatform, appArch, releaseVersion === offered ? releaseAssets : [], linuxPackage) : undefined;
   for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? "Checking release…"); el<HTMLButtonElement>(id).disabled = !download; }
@@ -2894,6 +2900,10 @@ el("move-update").addEventListener("click", () => void moveForUpdate("move-updat
 el("update-move").addEventListener("click", () => void moveForUpdate("update-move"));
 el("update-repair").addEventListener("click", () => { if (!el<HTMLButtonElement>("update-repair").disabled) el("settings-repair").click(); });
 el("check-updates").addEventListener("click", () => void manualUpdateCheck());
+el("update-release-page").addEventListener("click", () => {
+  const install = !appUpdaterConfigured() && daemonInstallResult(updateStatus);
+  if (install && install.kind === "stopped" && !el<HTMLButtonElement>("update-release-page").disabled) void openBrowser(releaseUrl(install.version)).catch(refusal);
+});
 el("update-preference").addEventListener("change", () => {
   const preference = el<HTMLInputElement>("update-preference");
   if (preference.disabled) return;

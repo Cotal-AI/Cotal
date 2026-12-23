@@ -1650,6 +1650,21 @@ const earlyWindowRenderScenarios = [
 ];
 export const scenarios = [
   ...[
+    ["stopped", "Cotal couldn't install version 0.161.0 automatically and won't try this version again. Open the release page to install it yourself.", "update-release-page"],
+    ["setup-incomplete", "Cotal 0.161.0 is installed, but setup didn't finish. Choose Repair to check the background service.", "update-repair"],
+    ["retry", "Cotal couldn't install version 0.161.0 automatically. It will try again.", null],
+  ].map(([kind, copy, button]) => ({ name: `settings-service-install-${kind}`,
+    state: { installed: true, connected: true, platform: "linux", appUpdate: { phase: "unconfigured" },
+      update: { ...update, channel: "npm", installResult: { kind, version: "0.161.0" }, lastResult: "reconcile failed: test record" } },
+    act: page => page.click("#view-settings"), expect: async page => {
+      assert.equal(await page.locator("#settings-update-summary").textContent(), copy);
+      const actions = page.locator("#settings-update-summary").locator("../..").locator("button:visible");
+      assert.deepEqual(await actions.evaluateAll(items => items.map(item => item.id)), button ? [button] : []);
+      assert.equal(await page.locator("#update-result-details").isVisible(), true);
+      assert.equal(await page.locator("#update-result-detail").isVisible(), false);
+    },
+  })),
+  ...[
     ["zero", { state: "known", count: 0 }, "No agents are running."],
     ["one", { state: "known", count: 1 }, "1 agent is running, but Cotal isn’t managing it right now."],
     ["two", { state: "known", count: 2 }, "2 agents are running, but Cotal isn’t managing them right now."],
