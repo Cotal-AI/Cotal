@@ -452,13 +452,9 @@ function setDelta(before: readonly string[], after: readonly string[]): Delta {
   return { lost: [...l].filter(item => !r.has(item)), gained: [...r].filter(item => !l.has(item)) };
 }
 
-/** A request row covers only rows on its own request form. */
-function requestAllowCovers(cap: string, row: string): boolean {
-  return subjectPatternCovers(cap, row);
-}
-
 function suppliedEffective(rows: CutRequestRows, subject: string): boolean {
-  return rows.allow.some(allow => requestAllowCovers(allow.subject, subject))
+  // The request form is a literal subject token, so one form cannot cover another.
+  return rows.allow.some(allow => subjectPatternCovers(allow.subject, subject))
     && !rows.deny.some(deny => subjectPatternCovers(deny, subject));
 }
 
@@ -508,7 +504,8 @@ function suppliedDelta(before: CutRequestRows, after: CutRequestRows): Delta {
   return { lost, gained };
 }
 
-const suppliedAllowsAt = (rows: CutRequestRows, subject: string): CutRequestAllow[] => rows.allow.filter(row => requestAllowCovers(row.subject, subject));
+const suppliedAllowsAt = (rows: CutRequestRows, subject: string): CutRequestAllow[] =>
+  rows.allow.filter(row => subjectPatternCovers(row.subject, subject));
 
 function listDeltas(before: CutLoweredLists, after: CutLoweredLists, plugin: boolean): Record<keyof CutLoweredLists, Delta> {
   return {
@@ -642,7 +639,7 @@ function narrowingFailure(comparison: PrincipalComparison, plugin: boolean): Cut
 
 function suppliedNarrowingFailure(before: CutRequestRows, after: CutRequestRows): string | undefined {
   for (const allow of after.allow) {
-    const covered = before.allow.some(row => requestAllowCovers(row.subject, allow.subject));
+    const covered = before.allow.some(row => subjectPatternCovers(row.subject, allow.subject));
     if (!covered) return allow.subject;
   }
   const uncovered = suppliedSamples(before, after).find(subject =>
@@ -663,8 +660,8 @@ function exactnessFailure(before: Records, after: Records, comparison: Principal
     const item = unexplainedLoss(before, after, comparison.principal, list, comparison);
     if (item === undefined) continue;
     return {
-    principal: comparison.principal,
-    check: "exactness",
+      principal: comparison.principal,
+      check: "exactness",
       list,
       item,
     };
