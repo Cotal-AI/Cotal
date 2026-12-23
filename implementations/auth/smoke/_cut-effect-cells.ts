@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { epDescribeAllGrantRow, epGoalProgressGrantRow, epJournalGrantRow, epRequestGrantRows, permissionsFor, subjectPatternCovers, type EpCaller } from "@cotal-ai/core";
 import {
   accessInput, addAgent, addPerson, addRule, agent, agentId, channelId, channelPattern,
-  compileInput, completeRows, emptyFixture, launch, person, standing, type Fixture,
+  compileInput, completeRows, emptyFixture, launch, person, personId, standing, type Fixture,
 } from "./_access-lowering-fixture.js";
 import {
   compareSnapshots, cutEffect,
@@ -694,8 +694,9 @@ function cellB13(ck: Ck): void {
   const eventRead = (before: CutRequestRows, after: CutRequestRows): string => verdict(compareSnapshots(base, base, withEventRows(f, x, before, after)));
   const malformed = ["", ">", "a..b", ".a", "a.", "a b", "a.b*", "a.>b", "a.>.b"], wellFormed = ["a", "*", "a.*.b", "a.>", "*.>", "$JS.a"];
   for (const compare of [request, eventRead]) {
-    ck.eq("a malformed allow is unreadable", malformed.map(row => compare(supplied([row]), supplied([row]))), malformed.map(() => "unavailable, snapshot, no list"));
-    ck.eq("a malformed deny is unreadable", malformed.map(row => compare(supplied(["a"]), supplied(["a"], [row]))), malformed.map(() => "internal, snapshot, no list"));
+    const good = supplied(["a"]), eachSide = malformed.map(() => ["unavailable, snapshot, no list", "internal, snapshot, no list"]);
+    ck.eq("a malformed allow is unreadable on either side", malformed.map(row => [compare(supplied([row]), good), compare(good, supplied([row]))]), eachSide);
+    ck.eq("a malformed deny is unreadable on either side", malformed.map(row => [compare(supplied(["a"], [row]), good), compare(good, supplied(["a"], [row]))]), eachSide);
     ck.eq("control: well-formed allows and denies are read", wellFormed.map(row => compare(supplied([row], [row]), supplied([row], [row]))), wellFormed.map(() => "unchanged"));
   }
   const depths = ["cut.*", "cut.*.*", "cut.*.*.*"];
@@ -718,6 +719,13 @@ function cellB14(ck: Ck): void {
   }
   ck.eq("control: with rows read on both sides either change of liveness is compared",
     [verdict(compareSnapshots(live, ended, all)), verdict(compareSnapshots(ended, live, all))], ["unchanged", "unchanged"]);
+  const former = addPerson(f), people = records(f).people.map(item => item.key === former ? { ...item, active: false as const } : item);
+  const owned: CutRecords = { ...live, people }, moved: CutRecords = { ...ended, people, agents: ended.agents.map(item => item.agentUid === y ? { ...item, owner: former } : item) };
+  const read = facts(f), unlisted: CutComparisonFacts = { ...read, ownerActors: new Map([...read.ownerActors].filter(([key]) => key !== former)) };
+  ck.eq("a principal live on one side whose owner on the other side has no actor list read is refused for that side",
+    [verdict(compareSnapshots(owned, moved, unlisted)), verdict(compareSnapshots(moved, owned, unlisted))], ["internal, snapshot, no list", "unavailable, snapshot, no list"]);
+  ck.ok("control: with that list read both comparisons reach the principal",
+    [compareSnapshots(owned, moved, read), compareSnapshots(moved, owned, read)].every(result => result.kind === "refused" && result.finding.check !== "snapshot" && result.finding.principal !== "snapshot"));
 }
 
 /** Two sources of one row. The forbid on T stops the first for a listed cause. The second is taken away with none. */
@@ -776,9 +784,107 @@ function cellB17(ck: Ck): void {
   const lost = resultEffect(effect(f, owner, t, "read", channelId("work.new")));
   ck.eq("a lost read decision that no row carried is its own kind of change and read-narrowed", changes(lost), [[t, "read-lost", true]]);
   ck.eq("and its read rows are the ones before the cut", lost.principals.map(({ lists: { read } }) => [read.exact, read.literals, read.patterns]), [[exact, literals, patterns]]);
-  ck.eq("control: a read cut that takes a row is narrowed", changes(resultEffect(effect(f, owner, t, "read", channelPattern("work.pay.ok.>")))), [[t, "narrowed", true]]);
-  ck.eq("control: a lost tags decision on the same name is decision-only", changes(resultEffect(effect(f, owner, t, "tags", channelId("work.new")))), [[t, "decision-only", false]]);
+  ck.eq("control: a read cut inside the row T holds is narrowed", changes(resultEffect(effect(f, owner, t, "read", channelId("work.pay.ok.one")))), [[t, "narrowed", true]]);
+  ck.eq("control: a lost tags decision alone is decision-only", changes(resultEffect(effect(f, owner, t, "tags", channelPattern("work.new.>")))), [[t, "decision-only", false]]);
   ck.eq("control: a read cut on a name T could not read changes nobody", changes(resultEffect(effect(f, owner, t, "read", channelId("play.new")))), []);
+  // A row that first appears after the cut is refused, also when it carries only what T could read before.
+  const refusedAt = (result: CutEffectResult): string => `${verdict(result)}, ${result.kind === "refused" ? result.finding.item : "no item"}`;
+  ck.eq("a cut on the whole inner pattern makes the wide row fit and is refused", refusedAt(effect(f, owner, t, "read", channelPattern("work.pay.ok.>"))), "internal, narrowing, read, work.>");
+  ck.eq("a tags cut that records a name with no row gives it a read row and is refused", refusedAt(effect(f, owner, t, "tags", channelId("work.new"))), "internal, narrowing, read, work.new");
+}
+
+/** With the plugin route on, a held `>` covers no plugin channel, in the decisions and in the rows. Each case runs on the same records with the route off. */
+function cellB18(ck: Ck): void {
+  const both = (f: Fixture, target: string, owner: string, pattern: string): readonly CutEffectResult[] => {
+    const on = records(f), rule = forbid(f, owner, target, "read", channelPattern(pattern));
+    f.rules.pop();
+    return [on, { ...on, pluginChannelsEnabled: false }].map(input => cutEffect({ ...input, ...facts(f), rule }));
+  };
+  const f = emptyFixture(true), owner = addPerson(f), t = addAgent(f, owner), x = addAgent(f, owner);
+  for (const who of [person(owner), agent(t)]) standing(f, who, "read", { kind: "channel", pattern: "ext.linear.>" });
+  standing(f, agent(x), "read", { kind: "channel", pattern: ">" });
+  addRule(f, { who: agentId(x), action: "read", which: channelPattern("ext.linear.>"), effect: "may", author: agent(t), authorOwner: owner });
+  const [lost, covered] = both(f, t, owner, "ext.linear.>").map(resultEffect);
+  ck.eq("a plugin row lost beside a kept chat row is a lost row", lost && changes(lost), [[t, "narrowed", true], [x, "narrowed", true]].sort());
+  ck.eq("and the chat row is all that is left, with no deny", lost?.principals.filter(item => item.principal.kind === "agent" && item.principal.agentUid === x)
+    .map(({ lists: { read } }) => [read.patterns, read.deny]), [[[">"], []]]);
+  ck.eq("control: with the route off the wide row covers it and only T changes", covered && changes(covered), [[t, "narrowed", true]]);
+
+  const g = emptyFixture(true), o = addPerson(g), u = addAgent(g, o), y = addAgent(g, o);
+  for (const who of [person(o), agent(u)]) standing(g, who, "read", { kind: "channel", pattern: "ext.work.>" });
+  for (const pattern of [">", "ext.work.pay.ok.>"]) standing(g, agent(y), "read", { kind: "channel", pattern });
+  addRule(g, { who: agentId(y), action: "read", which: channelPattern("ext.work.>"), effect: "may", author: agent(u), authorOwner: o });
+  forbid(g, o, u, "read", channelPattern("ext.work.pay.>"));
+  const [appeared, inside] = both(g, y, o, "ext.work.pay.ok.>");
+  ck.eq("a plugin row that first appears after the cut is not covered by the held chat row", appeared?.kind === "refused" && [verdict(appeared), appeared.finding.item],
+    ["internal, narrowing, read", "ext.work.>"]);
+  ck.eq("control: with the route off the same cut is an effect", inside && verdict(inside), "changed");
+}
+
+/** X's payload row has a rule of T, who loses payload authority to the cut, and one more source of that authority. */
+function cellB19(ck: Ck): void {
+  const ids = (result: CutEffectResult): string[] => changes(resultEffect(result)).map(([id]) => id).sort();
+  const wide: AccessTarget = { kind: "channel", pattern: "events.>" };
+  const f = emptyFixture(), owner = addPerson(f), name = `events.${addPerson(f)}.bot`, exact: AccessTarget = { kind: "channel", id: name };
+  const t = addAgent(f, owner), x = addAgent(f, owner), s = addAgent(f, owner), y = addAgent(f, owner, [s]);
+  for (const who of [person(owner), agent(x), agent(s), agent(y)]) standing(f, who, "read", wide);
+  for (const who of [person(owner), agent(t)]) standing(f, who, "read", exact);
+  for (const uid of [x, s]) addRule(f, { who: agentId(uid), action: "read", which: channelId(name), effect: "may", author: agent(t), authorOwner: owner });
+  launch(f, agent(y), "read", exact);
+  const one = records(f), rule = forbid(f, owner, t, "read", channelId(name));
+  f.rules.pop();
+  const two: CutRecords = { ...one, grants: [...one.grants, { source: "standing", principal: agent(x), action: "read", which: exact }] };
+  const cut = (from: CutRecords): CutRecords => ({ ...from, rules: [...from.rules, rule] });
+  ck.eq("a standing grant taken away with no cause beside the lost rule refuses the lost row", verdict(compareSnapshots(two, cut(one), facts(f))), "internal, exactness, foreignPayloadRows");
+  ck.eq("control: with that grant kept X keeps the row", ids(compareSnapshots(two, cut(two), facts(f))), [t, s, y].sort());
+  ck.eq("control: with the rule alone X loses it, and so does a launch grant whose spawner lost it", ids(compareSnapshots(one, cut(one), facts(f))), [t, x, s, y].sort());
+
+  const g = emptyFixture(), p = addPerson(g, true), a = addPerson(g), b = addPerson(g), event = `events.${addPerson(g)}.bot`;
+  for (const id of [p, a, b]) standing(g, person(id), "read", wide);
+  standing(g, person(a), "read", { kind: "channel", id: event });
+  const byPerson = (who: string, author: string, effect: "may" | "may-not"): void =>
+    addRule(g, { who: personId(who), action: "read", which: channelId(event), effect, author: person(author), authorOwner: author, reach: "space" });
+  byPerson(p, a, "may"); byPerson(p, b, "may");
+  const before = records(g);
+  byPerson(a, b, "may-not");
+  const after = records(g);
+  const demoted = (from: CutRecords): CutRecords => ({ ...from, people: from.people.map(item => item.key === p ? { ...item, spaceOwner: false } : item) });
+  ck.eq("payload authority by ownership taken away beside the lost rule refuses the lost row", verdict(compareSnapshots(before, demoted(after), facts(g))), "internal, exactness, foreignPayloadRows");
+  ck.eq("control: a space owner keeps the row when the rule's author loses it", ids(compareSnapshots(before, after, facts(g))), [a]);
+  ck.eq("control: a person who never had it by ownership loses the row with the author", ids(compareSnapshots(demoted(before), demoted(after), facts(g))), [a, p].sort());
+}
+
+/** A forbid on the call itself, lowered by the shipped builder. It takes the decision, and in the rows it is a deny on the request forms. The progress row has no such deny and stays. */
+function cellB20(ck: Ck): void {
+  const f = emptyFixture(), owner = addPerson(f), x = addAgent(f, owner), instanceId = "a".repeat(26);
+  const endpoint: readonly [string, string] = ["manager", owner], target = { kind: "endpoint", id: endpoint } as const;
+  const spawn: AccessCall = { call: ["spawn"], endpoint, instanceId }, caller: EpCaller = { owner, actor: "caller", uid: "c".repeat(26) };
+  standing(f, person(owner), spawn, target);
+  addRule(f, { who: agentId(x), action: spawn, which: target, effect: "may", author: person(owner), authorOwner: owner });
+  const before: CutRecords = { ...records(f), instances: [{ endpoint, instanceId, commands: ["spawn"] }] };
+  const after: CutRecords = { ...before, rules: [...before.rules, forbid(f, owner, x, spawn, target)] };
+  const progress = epGoalProgressGrantRow("cut", endpoint[0], caller);
+  const lowered = (commands: readonly string[]): { readonly request: CutRequestRows; readonly progress: CutRequestRows } => {
+    const permissions = permissionsFor("agent", "cut", { owner, actor: caller.actor, connId: "conn0123456789abcdef", lifecycleUid: caller.uid },
+      { lifecycleUid: caller.uid, capabilities: ["spawn"], ...(commands.length > 0 ? { callForbids: [{ endpoint: endpoint[0], instanceId, commands }] } : {}) });
+    const rows = (side: "pub" | "sub", list: "allow" | "deny"): string[] => {
+      const lists: unknown = permissions[side], found: unknown = typeof lists === "object" && lists !== null ? Reflect.get(lists, list) : undefined;
+      return Array.isArray(found) ? found.filter((row): row is string => typeof row === "string") : [];
+    };
+    return {
+      request: supplied(rows("pub", "allow").filter(row => row.includes(".manager.spawn.")), rows("pub", "deny"), [spawn]),
+      progress: supplied(rows("sub", "allow").filter(row => row === progress), rows("sub", "deny"), [spawn]),
+    };
+  };
+  const open = lowered([]), closed = lowered(["spawn"]);
+  ck.ok("before the forbid the builder gives request rows for the call and its progress row", open.request.allow.length > 0 && open.progress.allow.length === 1);
+  ck.eq("after it the request rows are gone and the progress row is the same", [closed.request.allow, closed.progress], [[], open.progress]);
+  const compare = (request: CutRequestRows, eventRead: CutRequestRows): string => verdict(compareSnapshots(before, after, {
+    ...withEventRows(f, x, open.progress, eventRead), suppliedRows: withRequestRows(f, x, open.request, request).suppliedRows, boundEndpoints: [endpoint],
+  }));
+  ck.eq("the rows as the builder lowered them are an effect", compare(closed.request, closed.progress), "changed");
+  ck.eq("the same request rows left out with no deny are refused", compare({ allow: [], deny: open.request.deny }, closed.progress), "internal, exactness, requestRows");
+  ck.eq("the progress row left out is refused, because the forbid on the call is no deny", compare(closed.request, { allow: [], deny: closed.progress.deny }), "internal, exactness, eventReadRows");
 }
 
 export async function cutEffectCells(cell: Cell): Promise<void> {
@@ -802,4 +908,7 @@ export async function cutEffectCells(cell: Cell): Promise<void> {
   await cell("B15 a lost row needs a cause for each of its sources", cellB15);
   await cell("B16 a lost supplied row needs a cause for each of its calls", cellB16);
   await cell("B17 a lost read decision with no lost row is told apart from both other changes", cellB17);
+  await cell("B18 plugin and chat rows do not cover each other", cellB18);
+  await cell("B19 lost payload authority needs a cause for each of its sources", cellB19);
+  await cell("B20 a forbid on a call is a deny in the rows and never an omission", cellB20);
 }
