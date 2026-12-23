@@ -1,7 +1,7 @@
-import { accessSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { acquireLock, inspectLock, type HeldLock } from "@cotal-ai/core";
-import { codeSpan, CommandFailure, readLocalRecordSource, shellPath } from "@cotal-ai/workspace";
+import { acquireLock, acquireLockAsync, inspectLock, type HeldLock } from "@cotal-ai/core";
+import { codeSpan, CommandFailure, isCommandFailure, readLocalRecordSource, shellPath } from "@cotal-ai/workspace";
 import { checkDir, daemonUnitName, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
 import { systemdUserUnitDirectory } from "./install-cli-helpers.js";
@@ -13,10 +13,10 @@ export function recoverLinuxServiceNode(state: string, unitPath: string): void {
   if (isLinuxServiceNode(state, node)) retainLinuxServiceNode(state, node);
 }
 
-/** Which plan reads the home: the real install with the lock it holds and its listing under it, or the dry run, with the
+/** Which plan reads the home: real recovery with the lock it holds and its listing under it, or the install dry run, with the
  *  command's read of the home when it has one. */
 export type HomeRead = HeldRead | { readonly dryRun: true; readonly snapshot?: HomeSnapshot };
-/** The real install's read under its lock: the lock it holds, the identity of the folder it hardened, and that folder's one
+/** The read under the repair lock: the lock it holds, the identity of the folder it hardened, and that folder's one
  *  listing, taken through the hardened descriptor. */
 export type HeldRead = { readonly held: HeldLock; readonly identity: HomeIdentity; readonly entries: readonly string[] };
 /** A folder's device and inode. */
@@ -160,6 +160,50 @@ export async function applyDecidedHome<T>(paths: DaemonPaths, daemonHome: string
   finally { closeSync(hardened.fd); }
 }
 
+/** Take the repair lock in the home this uninstall creates. Exclusive creation refuses a home that arrived after the absent read.
+ *  If an error leaves only daemon.lock in that same home, tell the person how to make the absent-home retry possible. */
+export async function withCreatedUninstallHome<T>(state: string, apply: (held: HeldRead) => Promise<T>): Promise<T> {
+  const hardened = hardenHome(state, { kind: "absent" });
+  if (!hardened) throw changedHome(state);
+  try {
+    try {
+      const lock = await acquireLockAsync(join(state, LOCK));
+      try { return await apply(heldHome(state, hardened, lock, undefined)); }
+      finally { lock.release(); }
+    } finally {
+      // Remove only our empty directory. Never unlink the lifetime lock or someone else's entries.
+      removeEmptyUninstallHome(state, hardened);
+    }
+  } catch (error) {
+    if (!uninstallHomeHasOnlyLifetimeLock(state, hardened)) throw error;
+    const remedy = `inspect the native service, then delete ${state} before retrying uninstall`;
+    if (isCommandFailure(error)) throw new CommandFailure(error.outcome, error.code, error.message, {
+      ...error, remedy, remedyIsCommand: undefined, cause: error.cause,
+    });
+    // Match the CLI's classification of unstructured errors and retain the original error as its cause.
+    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", error instanceof Error ? error.message : String(error), { remedy, cause: error });
+  } finally { closeSync(hardened.fd); }
+}
+
+function uninstallHomeHasOnlyLifetimeLock(state: string, created: HardenedHome): boolean {
+  try {
+    const entries = readdirSync(`/proc/self/fd/${created.fd}`);
+    return entries.length === 1 && entries[0] === "daemon.lock" && isCreatedUninstallHome(state, created);
+  } catch { return false; }
+}
+
+function isCreatedUninstallHome(state: string, created: HomeIdentity): boolean {
+  try {
+    const named = lstatSync(state, { bigint: true, throwIfNoEntry: false });
+    return named !== undefined && same(named, created);
+  } catch { return false; }
+}
+
+function removeEmptyUninstallHome(state: string, created: HomeIdentity): void {
+  try { if (isCreatedUninstallHome(state, created)) rmdirSync(state); }
+  catch { /* The name or contents changed, or the filesystem no longer permits cleanup. */ }
+}
+
 /** The real install's decision read, refused like the command's, compared with the command's read, and hardened once it
  *  decides to go ahead. A folder another process created first, between the read and the create, is read again. */
 function decideHome(paths: DaemonPaths, daemonHome: string | undefined, early: UsableHome | undefined, plan: (decision: UsableHome) => void, again = false): { hardened: HardenedHome; decided: readonly string[] | undefined } {
@@ -194,10 +238,10 @@ function decideBeforeLock(paths: DaemonPaths, daemonHome: string | undefined, de
   return decision.entries;
 }
 
-/** The one rule for a home whose retained Node is missing. In the dry run it is lost when absent, empty, or holding only a
+/** The one rule for a home whose retained Node is missing. In the install dry run it is lost when absent, empty, or holding only a
  *  lock inspectLock reads stale, and busy when that lone lock is held by a live process or is one the lock must judge
- *  itself; with the held lock, lost only when its listing under the lock is that lock alone, held with this nonce. Anything
- *  else is state. */
+ *  itself. With a held read, the path must still name the listed folder, the listing must contain only the repair lock,
+ *  and that lock must still have this run's nonce. Anything else is state. Uninstall supplies a held read only for a home it created. */
 export function classifyHome(state: string, read: HomeRead): "lost" | "busy" | "state" {
   if ("held" in read) {
     const now = lstatSync(state, { bigint: true, throwIfNoEntry: false });
@@ -224,9 +268,9 @@ export function recoveryHomeAbsent(state: string): boolean {
 }
 
 /** Without a home read, an ENOENT from verification is tolerated only when the home itself is absent. A symbolic
- *  link there is refused. For the install's own plan (`homeRead`), a missing copy is also
- *  tolerated when classifyHome counts the home lost, from the dry run's one read or the real install's listing under its
- *  lock; any other entry is state, and it is refused. In the dry run, a lost home whose only fault is a mode that still lets
+ *  link there is refused. A missing copy is also tolerated when classifyHome counts the home lost, from the install dry run's
+ *  read or a listing under the repair lock. Real uninstall supplies that listing only after creating an absent home itself.
+ *  In the install dry run, a lost home whose only fault is a mode that still lets
  *  its owner list it, which checkDir refuses as DIR_WRONG_MODE after its symlink, type and owner checks, is tolerated too:
  *  the real install's hardening sets that mode to 0700 before its plan.
  *  An explicit --daemon-home at that mode is refused earlier, by the command's target() checkDir, so this reaches only the
