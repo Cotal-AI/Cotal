@@ -371,8 +371,7 @@ export class ManagerBoot {
     this.ep.on("roster", () => this.logSeatMeshTransitions());
     this.ep.on("presence-view", () => this.logSeatMeshTransitions());
     console.error("manager startup: connecting the supervisor endpoint");
-    // Set before the connection exists, so the first roster record carries it. As a write of its own it could time out
-    // on a slow connection and end a start that had done all its registration work.
+    // Before connecting: the first roster record carries it, so no second write can time out and end the start.
     await this.ep.setActivity(`supervisor (${this.runtimeKind})`);
     await this.ep.start();
     // Per-instance liveness lease (the old per-space singleton is DEMOTED). Acquire

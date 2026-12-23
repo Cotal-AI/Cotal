@@ -155,14 +155,18 @@ const previousHome = process.env.COTAL_HOME;
 const home = mkdtempSync(join(tmpdir(), "reply-codes-"));
 process.env.COTAL_HOME = home;
 process.env.COTAL_IDP_TIMEOUT_MS = "8000";
-let idpMode: "deny" | "token" = "deny";
+let idpMode: "deny" | "token" | "slow" = "deny";
+const proofReads = new Map<string | undefined, number>();
 let authorityStatus = 429;
-const idpServer = createServer((_req, res) => {
+const idpServer = createServer((req, res) => {
+  proofReads.set(req.headers.authorization, (proofReads.get(req.headers.authorization) ?? 0) + 1);
   if (idpMode === "deny") {
     res.writeHead(429, { "retry-after": "0" }).end("plain");
     return;
   }
-  res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token: jwt }));
+  const answer = () => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token: jwt }));
+  if (idpMode === "slow") setTimeout(answer, 32_000).unref();
+  else answer();
 });
 const authority = createServer((_req, res) => {
   res.writeHead(authorityStatus, { "content-type": "application/json", ...(authorityStatus === 429 ? { "retry-after": "2" } : {}) });
@@ -208,6 +212,39 @@ try {
     authorityStatus = status;
     const error = await refused(request);
     check(`${label} keeps main's code`, wireCode(error) === "internal" && (error as { status?: number }).status === status, String(error));
+  }
+
+  // Every proof answers after 32 s here, with no COTAL_IDP_TIMEOUT_MS set: past the ordinary 30 s and within a start's 50 s.
+  delete process.env.COTAL_IDP_TIMEOUT_MS;
+  idpMode = "slow";
+  authorityStatus = 501;
+  const signIn = (session: string) => saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: session, expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "person" });
+  const authorityCall = (operation: string, starting?: boolean) => failure(cotalAuthProvider.managerServiceAuthority!({ store, dir, request: { space, operation } as never, starting }));
+  const maintenanceCall = (starting?: boolean) => failure(cotalAuthProvider.maintainRemoteManager!({ store, dir, request: { space, operation: "evict-family-principal" } as never, starting }));
+  // Each group signs in as its own session, so only the calls inside one group can share a proof read.
+  const groups: [name: string, reaches: boolean, calls: (() => Promise<unknown>)[]][] = [
+    ["a start's prepare", true, [() => authorityCall("prepare", true)]],
+    ["a start's activate", true, [() => authorityCall("activate", true)]],
+    ["a start's maintenance", true, [() => maintenanceCall(true)]],
+    ["a renewal", false, [() => authorityCall("renew")]],
+    ["the running Manager's maintenance", false, [() => maintenanceCall()]],
+    ["a renewal that joins a start's proof read", true, [() => authorityCall("prepare", true), () => authorityCall("renew")]],
+    ["a start that joins a renewal's proof read", false, [() => authorityCall("renew"), () => authorityCall("prepare", true)]],
+  ];
+  const outcomes: Promise<unknown>[][] = [];
+  for (const [name, , calls] of groups) {
+    signIn(name.replaceAll(" ", "-"));
+    const started = [calls[0]!()];
+    for (let i = 0; i < 100 && !proofReads.has(`Bearer ${name.replaceAll(" ", "-")}`); i++) await pause(50);
+    for (const call of calls.slice(1)) { started.push(call()); await pause(500); }
+    outcomes.push(started);
+  }
+  for (const [index, [name, reaches]] of groups.entries()) {
+    const errors = await Promise.all(outcomes[index]!);
+    check(`${name} ${reaches ? "outlasts a 32 s proof and reaches the authority" : "stops at 30 s"}`, errors.every((error) => reaches
+      ? (error as { status?: number } | undefined)?.status === 501
+      : error instanceof IdpUnreachableError && /timed out after (?:30000|29[89]\d\d)ms/.test(String(error))), errors.map(String));
+    check(`${name}: one proof read`, proofReads.get(`Bearer ${name.replaceAll(" ", "-")}`) === 1, proofReads.get(`Bearer ${name.replaceAll(" ", "-")}`));
   }
 } catch (error) {
   check("reply codes match main", false, String(error));
