@@ -2719,7 +2719,7 @@ el("service-cancel").addEventListener("click", () => {
   clearStopReview(); renderServiceControls(); el("stop-service").focus();
 });
 for (const [index, tab] of viewTabs.entries()) {
-  tab.addEventListener("click", () => { if (tab.id === "view-connection") goHome(); else selectView(tab.id); tab.focus(); });
+  tab.addEventListener("click", () => { if (tab.id === "view-connection") goHome(); else { if (tab.id === "view-apps" && agentApps.detailOpen) { agentApps.leave(); renderApps(); } selectView(tab.id); } tab.focus(); });
   tab.addEventListener("keydown", event => {
     const count = viewTabs.length;
     const target = event.key === "Home" ? 0 : event.key === "End" ? count - 1
