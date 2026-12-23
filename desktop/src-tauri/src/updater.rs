@@ -295,6 +295,32 @@ mod configured {
         Ok(app.updater_builder().endpoints(vec![ENDPOINT.parse()?])?
             .configure_client(|client| client.connect_timeout(DOWNLOAD_STALL_LIMIT).read_timeout(DOWNLOAD_STALL_LIMIT)))
     }
+    /// What a person reads when the updater library's check fails. The library's own words name its parser and the address.
+    fn check_failure(error: &Error) -> String {
+        eprintln!("Desktop update check failed: {error}");
+        match error {
+            Error::Reqwest(cause) if !cause.is_decode() => "Cotal couldn't reach the update server. Nothing was installed.",
+            Error::Reqwest(_) | Error::Serialization(_) => "Cotal couldn't read the update information for this release. Nothing was installed.",
+            _ => "Cotal couldn't check for an update. Nothing was installed.",
+        }.into()
+    }
+    /// What a person reads when the library's install fails. It unpacks a Mac archive before it moves any app, so a damaged
+    /// one is a read error here. Only `PreviousAppNotRestored` leaves the app away from its place.
+    fn install_failure(error: &Error) -> String {
+        use std::io::ErrorKind;
+        eprintln!("Desktop update install failed: {error}");
+        match error {
+            Error::InvalidUpdaterFormat | Error::BinaryNotFoundInArchive => "The downloaded update isn't a valid installer. Nothing was installed.".into(),
+            Error::PreviousAppNotRestored(kept) => format!("The update couldn't be installed, and the previous app couldn't be put back. It is now at {}.", kept.display()),
+            Error::Io(cause) => match cause.kind() {
+                ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::UnexpectedEof => "The downloaded update isn't a valid installer. Nothing was installed.",
+                ErrorKind::StorageFull => "There isn't enough disk space to install the update. Nothing was installed.",
+                ErrorKind::PermissionDenied => "Cotal didn't get permission to replace the app. Nothing was installed.",
+                _ => "Cotal couldn't install the update. Nothing was installed.",
+            }.into(),
+            _ => "Cotal couldn't install the update. Nothing was installed.".into(),
+        }
+    }
     struct Pending { view: UpdateView, update: Option<Update>, bytes: Option<Vec<u8>> }
     /// What the start-up wait needs from the receipt it took: the target, and the deadline the guard also uses.
     struct Watch { target: String, until: Option<u64> }
@@ -332,8 +358,8 @@ mod configured {
         if bytes.len() > 262_144 { return Err("Desktop update cache is too large.".into()); }
         let cache: Cache = serde_json::from_slice(&bytes).map_err(|_| "Desktop update cache is invalid.")?;
         if !matches!(cache.v, 1 | 2) || cache.checked_at > now() { return Err("Desktop update cache is unsupported.".into()); }
-        let updater = updater_builder(app).and_then(|builder| builder.build()).map_err(|error| error.to_string())?;
-        let restored = cache.release.map(|release| updater.restore_update(release)).transpose().map_err(|error| error.to_string())?.flatten();
+        let updater = updater_builder(app).and_then(|builder| builder.build()).map_err(|error| check_failure(&error))?;
+        let restored = cache.release.map(|release| updater.restore_update(release)).transpose().map_err(|error| check_failure(&error))?.flatten();
         with_pending(&state, |pending| {
             pending.view.phase = match cache.phase.as_str() {
                 "current" if restored.is_none() => "current",
@@ -500,7 +526,7 @@ mod configured {
                 Err(error) => {
                     let preparing = matches!(&error, tauri_plugin_updater::Error::ReleaseNotFound);
                     pending.view.phase = if preparing { "preparing" } else { "failed" };
-                    pending.view.reason = if preparing { None } else { Some(error.to_string()) };
+                    pending.view.reason = if preparing { None } else { Some(check_failure(&error)) };
                     // A publication gap must not erase a previously verified candidate.
                 }
             }
@@ -1012,7 +1038,7 @@ mod configured {
             if let Err(error) = install {
                 receipt.phase = "failed".into(); receipt.relaunch_pending = false; if !crate::update_receipt::stopped_partway(&receipt) { receipt.reason = Some(error.to_string()); }
                 write_receipt(&app, &receipt)?;
-                return Err(error.to_string());
+                return Err(install_failure(&error));
             }
             receipt.phase = "installed".into();
             let handle = app.clone();
