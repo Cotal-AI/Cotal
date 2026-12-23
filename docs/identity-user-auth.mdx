@@ -332,8 +332,18 @@ The old name stays taken, and no command in this release frees it. The old agent
 don't move. Messages to its old name and direct messages already queued for it won't reach the new agent.
 
 For a managed seat, use the reported manager to find and stop the exact seat before spawning it
-again. An interactive actor must be re-granted by the space operator with the same scope and
-channel lists. Signing in again does not replace an expired root.
+again. An interactive actor whose root credential expired recovers it by signing in again: the exchange
+rotates the root and keeps the lifecycle UID and every record keyed on it. A re-grant by the
+space operator still retires the lifecycle and starts a new one, and does not carry the
+predecessor's endpoint caller grants, mailbox or channel memberships to the successor.
+
+Each renewal appends an audit intent with the acting principal, target owner, actor and lifecycle
+UID, time, reason, old and new credential IDs, and a correlation ID. The intent is durable before
+the head moves. A separate outcome records whether the move committed, definitely lost its head
+compare-and-set, or became unable to become current with its history unknown.
+These are separate store revisions, not one atomic write, and an intent alone is not success.
+The lifecycle `.status` record is a standalone append-only audit-detail list written only by the
+authority on renewal. It projects no `.spec` record, depends on none, and is never the authority.
 
 **Despawn tears the lifecycle down, then frees the name.** When you despawn an agent, the manager
 drives the *full* teardown of that lifecycle: it shreds the local credential files, revokes the
@@ -351,7 +361,8 @@ fully torn down before the new one takes the alias. A local file that cannot be 
 stop the rest of the teardown: the broker footprint is still deleted, the failure is reported, and
 the name stays held. If the auth service is unreachable or the standing-authority revoke fails,
 the despawn still stops the agent and *holds* the name. **A
-same-name `cotal spawn` re-drives the whole teardown** and finishes it. Retrying the despawn has no
+same-name `cotal spawn` re-drives the whole teardown** and finishes it. While the name stays held, the
+refused spawn quotes why the latest attempt failed, and the manager logs it. Retrying the despawn has no
 effect because the agent is already stopped. The operator copy tells you to recover the stack
 (`cotal supervise`) rather than reusing the name over an unretired predecessor.
 

@@ -44,7 +44,8 @@ if (process.argv.includes('__machine-manager')) {
     if (step === 0) process.stderr.write('Error: Cannot find module node-pty (synthetic crash)\\n', () => process.exit(3));
     else if (step === 1) process.send({ kind: 'manager-start-failure', code: 'space-unavailable' }, () => process.stderr.write(refused, () => process.exit(1)));
     else process.stderr.write(refused, () => process.exit(1));
-  } else if (mode() === 'outage') process.send({ kind: 'manager-start-failure', code: 'space-unavailable' }, () => process.exit(1));
+  } else if (mode().startsWith('refused:')) process.send({ kind: 'manager-refusal', reason: 'the space refused this Manager', terminal: true, status: 403, code: 'permission-denied', ...JSON.parse(mode().slice(8)) }, () => process.exit(1));
+  else if (mode() === 'outage') process.send({ kind: 'manager-start-failure', code: 'space-unavailable' }, () => process.exit(1));
   else {
     process.stderr.write('Error: Cannot find module node-pty (synthetic crash)\\n');
     const timer = setInterval(() => { if (mode() === 'crash') { clearInterval(timer); process.exit(3); } }, 50);
@@ -95,6 +96,23 @@ try {
   assert.match(crashed.lastExit ?? "", /^Manager exited \(code 3\)/);
   assert.equal(crashed.connection, undefined, "a non-network crash does not restore the previous outage");
   console.log("PASS hosted outage is cleared on relaunch and a later crash cannot restore it");
+
+  // A 403 names its next step from the host's typed reason. A host that sends none, or one this build does not
+  // know, gets a next step that is true for any refusal, never the scope one (#12663).
+  for (const [answer, next] of [
+    [{ refusal: "scope-missing" }, /^ask the space owner to grant your cli actor the supervise scope, then run `cotal daemon setup --space startup-proof`$/],
+    [{ refusal: "instance-owned-by-another" }, /^sign in with the account that registered this computer's Manager, using `cotal daemon login --idp http:\/\/127\.0\.0\.1:1`, then run /],
+    [{}, /^ask the space owner to help with this refusal, then run `cotal daemon setup --space startup-proof`$/],
+    [{ refusal: "a-later-kind" }, /^ask the space owner to help with this refusal, then run /],
+  ] as const) {
+    writeFileSync(control, `refused:${JSON.stringify(answer)}`);
+    const refused = await managers.start("startup-proof");
+    assert.equal(refused.state, "refused");
+    assert.equal(refused.reason, "the space refused this Manager", "the host's own sentence stays the reason");
+    assert.match(refused.next ?? "", next, JSON.stringify(answer));
+  }
+  writeFileSync(control, "crash");
+  console.log("PASS a refused start names the next step for the host's typed reason and a neutral one without it");
 
   // A host that exits at every start. The row says how many exits in a row, never a reason that belongs
   // to only some of them, and the agent list says the host is not running yet, not "could not read".

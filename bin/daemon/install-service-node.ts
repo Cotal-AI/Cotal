@@ -1,4 +1,4 @@
-import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { acquireLock, inspectLock, type HeldLock } from "@cotal-ai/core";
 import { codeSpan, CommandFailure, readLocalRecordSource, shellPath } from "@cotal-ai/workspace";
@@ -73,9 +73,11 @@ export function unlistableHome(state: string, mode: number): CommandFailure {
 }
 
 /** Refuse, before any change, a home that is a symbolic link, not a directory, owned by another account, or one this account
- *  cannot list. */
+ *  cannot list. The link remedy also makes sense in the desktop app, which hides the path in the message. */
 export function refuseHome(state: string, snapshot: HomeSnapshot): UsableHome {
-  if (snapshot.kind === "symlink") throw new CommandFailure("refused", "CONFLICT", `${state} is a symbolic link, not a daemon folder; nothing was changed`);
+  if (snapshot.kind === "symlink") throw new CommandFailure("refused", "CONFLICT", `${state} is a symbolic link, not a daemon folder; nothing was changed`, {
+    remedy: 'In your Cotal folder, "daemon" is a link. Put the real folder back in its place, or remove the link if that folder is gone, then try again.',
+  });
   if (snapshot.kind === "not-directory") throw new CommandFailure("refused", "CONFLICT", `${state} exists and is not a directory; nothing was changed`);
   if (snapshot.kind === "foreign") throw new CommandFailure("refused", "CONFLICT", `${state} is owned by uid ${snapshot.uid}, not this account (uid ${process.geteuid!()}); nothing was changed`);
   if (snapshot.kind === "not-listable") throw unlistableHome(state, snapshot.mode);
@@ -212,7 +214,17 @@ export function classifyHome(state: string, read: HomeRead): "lost" | "busy" | "
   catch { return "busy"; }
 }
 
-/** A missing service Node copy is tolerated while the home is absent. For the install's own plan (`homeRead`), it is also
+/** Check for absence without following links. Refuse even a broken symbolic link; an uninspectable path never proves absence. */
+export function recoveryHomeAbsent(state: string): boolean {
+  let home;
+  try { home = lstatSync(state, { throwIfNoEntry: false }); }
+  catch { return false; }
+  if (home?.isSymbolicLink()) refuseHome(state, { kind: "symlink" });
+  return home === undefined;
+}
+
+/** Without a home read, an ENOENT from verification is tolerated only when the home itself is absent. A symbolic
+ *  link there is refused. For the install's own plan (`homeRead`), a missing copy is also
  *  tolerated when classifyHome counts the home lost, from the dry run's one read or the real install's listing under its
  *  lock; any other entry is state, and it is refused. In the dry run, a lost home whose only fault is a mode that still lets
  *  its owner list it, which checkDir refuses as DIR_WRONG_MODE after its symlink, type and owner checks, is tolerated too:
@@ -231,7 +243,7 @@ export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, ren
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       const lost = () => homeRead !== undefined && classifyHome(state, homeRead) === "lost";
-      if (code === "ENOENT" && (homeRead === undefined ? !existsSync(state) : lost())) return rendered;
+      if (code === "ENOENT" && (homeRead === undefined ? recoveryHomeAbsent(state) : lost())) return rendered;
       if (code === "DIR_WRONG_MODE" && homeRead !== undefined && "dryRun" in homeRead && lost()) return rendered;
       throw error;
     }

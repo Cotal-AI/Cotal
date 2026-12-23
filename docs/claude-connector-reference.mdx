@@ -297,7 +297,7 @@ A mesh that does not advertise suggestions gets the request it always got.
 
 `cotal_connect` in a native Code session also takes a selection: `channels` to read
 (`access: "read"`) or read and post to (`"read-post"`), a `role`, and `capabilities` (`spawn`,
-`run`). The selection is a proposal. The person may approve it, change it within their own current
+`run`, `artifacts`). The selection is a proposal. The person may approve it, change it within their own current
 access, or approve nothing beyond the identity's own permissions. The issued grant must match what
 the person approved item for item, or the connection is refused. When the authority refuses an item
 outside your own grant before asking anyone, nothing is issued and the reply names every refused
@@ -310,7 +310,8 @@ or `cotal_invoke`.
 
 A connection is offered the tools its grant can use: `cotal_spawn`, `cotal_persona`,
 `cotal_personas` and `cotal_despawn` with `spawn`, and `cotal_run`,
-`cotal_turn_participate` and `cotal_yield` with `run`, plus `cotal_reconnect` and
+`cotal_turn_participate` and `cotal_yield` with `run`, `cotal_artifact_send` and
+`cotal_artifact_fetch` with `artifacts`, plus `cotal_reconnect` and
 `cotal_turn_images`, which returns the images of a turn its owner sent this conversation.
 Its manager calls exchange the conversation's own secret for a manager-call view, so they carry only
 its grant and name the manager instance when more than one could answer. A conversation is not a

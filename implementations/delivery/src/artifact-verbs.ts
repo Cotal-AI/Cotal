@@ -35,7 +35,7 @@ import { concreteChannel } from "./artifact-keys.js";
 import type { ChatEntryForConfirm } from "./artifact-chat-read.js";
 import { stagedBlocks, StagingLedger } from "./artifact-staging.js";
 import type { ServeScope } from "./endpoint-bind.js";
-import { directFetchChunk, directPutBegin, directPutCommit, DIRECT, type DirectDeps } from "./artifact-direct.js";
+import { directFetchChunk, directPutBegin, directPutCommit, DIRECT, ownedGeneration, type DirectDeps } from "./artifact-direct.js";
 import type { DirectRecord } from "./artifact-direct-objects.js";
 
 type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precondition" | "not-found" | "resource-exhausted";
@@ -134,6 +134,12 @@ export class ArtifactVerbs {
     const s = this.deps.stores();
     if (s === undefined) throw notExecuted("unavailable", `${command}: the artifacts store connection is not open; retry`);
     return s;
+  }
+
+  /** On a direct store, refuses while the generation marker does not show that the index is its own. */
+  private async owned(command: string): Promise<void> {
+    const direct = this.deps.direct?.();
+    if (direct !== undefined) await ownedGeneration(direct.index, command);
   }
 
   /** Drop every staged upload (the endpoint is closing). */
@@ -244,12 +250,14 @@ export class ArtifactVerbs {
     await this.deps.mayReadChannel(sctx.subject.caller, channel, command);
     await this.deps.hold?.("fetch-gated");
     const { index, objects } = this.stores(command);
+    await this.owned(command);
     const row = await index.readAttachment(channel, digest);
     if (row === undefined) throw notExecuted("not-found", `${command}: ${FETCH_UNKNOWN}`);
     if (row.value.state !== "attached" || (!row.value.pinned && row.value.expiresAt <= this.now()))
       throw notExecuted("not-found", `${command}: ${FETCH_EXPIRED}`);
     const meta = await objects.stat(digest);
-    if (meta === undefined) throw notExecuted("not-found", `${command}: ${FETCH_EXPIRED}`);
+    // An attachment gives the stored object it was made for, never a later one under the same digest.
+    if (meta === undefined || row.value.objectEpoch !== meta.epoch) throw notExecuted("not-found", `${command}: ${FETCH_EXPIRED}`);
     return { row: row.value, meta, objects };
   }
 
@@ -296,6 +304,7 @@ export class ArtifactVerbs {
     const fence = writeFence(scope);
     await this.deps.locks.run(args.digest, async () => {
       await this.deps.hold?.("confirm-locked");
+      await this.owned("confirm-attach");
       const possession = await index.readPossession(args.digest, caller);
       if (possession === undefined) throw confirmRefused();
       // No attachment is ever created for swept bytes (plan section 6).
@@ -307,6 +316,7 @@ export class ArtifactVerbs {
       const inserted = await index.attachIfAbsent(channel, args.digest, {
         state: "attached", confirmerLifecycleUid: caller.uid, name: possession.value.name, mediaType: possession.value.mediaType,
         size: possession.value.size, createdAt: now, expiresAt: now + ARTIFACT_ATTACHMENT_TTL_MS, pinned: false,
+        ...(record.epoch === undefined ? {} : { objectEpoch: record.epoch }),
       }, fence.guard);
       // Re-read possession after the insert, and roll back only an insert of our own (S19). On a direct
       // store removal claims the kept pointer before it deletes possession, so the pointer is read again
@@ -338,16 +348,18 @@ export class ArtifactVerbs {
     const { index } = this.stores("pin");
     const fence = writeFence(scope);
     await this.deps.locks.run(args.digest, async () => {
+      await this.owned("pin");
       const row = await index.readAttachment(channel, args.digest);
       if (row === undefined || row.value.state !== "attached") throw refused();
       // Possession at the live lifecycle, or the caller is the lifecycle that confirmed this attachment.
       // On a direct store a possession counts only at the kept object's epoch.
       const epoch = this.deps.direct?.() !== undefined ? (await this.stores("pin").objects.stat(args.digest))?.epoch : undefined;
+      if (row.value.objectEpoch !== epoch) throw refused();
       const p = await index.readPossession(args.digest, caller);
       const possessed = p !== undefined && (epoch === undefined ? this.deps.direct?.() === undefined : (p.value as { pointerEpoch?: string }).pointerEpoch === epoch);
       const holds = possessed || row.value.confirmerLifecycleUid === caller.uid;
       if (!holds) throw refused();
-      if (!(await index.pin(channel, args.digest, fence.guard))) throw refused();
+      await index.pin(channel, args.digest, row, fence.guard);
     });
     fence.reply("the pin reply");
     return {};

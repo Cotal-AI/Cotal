@@ -581,6 +581,14 @@ export const abandonRemedy = (requestId: string, root?: string): string => {
   return `once its process and the down that sent the request have exited, ${codeSpan(`${atRoot}cotal down --abandon-stop ${requestId} --yes`)} abandons it`;
 };
 
+/** What an abandoned stop of `name` leaves unconfirmed. `sender` is the command that sent the stop. */
+export function abandonNotice(name: string, manager: boolean, sender: string, abandonment: ServiceAdapterStopAbandonment): string {
+  const receipts = abandonment.receipts.length ? `only ${abandonment.receipts.join(" and ")} receipts` : "no receipt";
+  const abandoned = `stop request ${abandonment.requestId} of the ${name} was abandoned: its process exited with ${receipts}, and the ${sender} that sent it has exited.`;
+  if (!manager) return `${abandoned} Whether that stop caused the exit is not confirmed`;
+  return `${abandoned} Whether the ${name} ${abandonment.withAgents ? "stopped and deprovisioned its agents" : "stopped or released its agents' seats"} is not confirmed; a seat that runs outside the ${name} process may still run`;
+}
+
 /** The remedy a refusal over a member launch whose record names no process names. */
 export const abandonLaunchRemedy = (instanceId: string): string => `once the up that launched it has exited, \`cotal down --abandon-launch ${instanceId} --yes\` records it failed; a process that launch started without recording it is not excluded`;
 

@@ -84,7 +84,6 @@ export interface PreservedResumeDeps {
   beginLifecycle: (...args: Parameters<Manager["beginLifecycle"]>) => ReturnType<Manager["beginLifecycle"]>;
   capabilityRefusal: (...args: Parameters<Manager["capabilityRefusal"]>) => ReturnType<Manager["capabilityRefusal"]>;
   commitPreservation: (...args: Parameters<Manager["commitPreservation"]>) => ReturnType<Manager["commitPreservation"]>;
-  deprovision: (...args: Parameters<Manager["deprovision"]>) => ReturnType<Manager["deprovision"]>;
   eventsRefusal: (...args: Parameters<Manager["eventsRefusal"]>) => ReturnType<Manager["eventsRefusal"]>;
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
   forkProvenance: (...args: Parameters<Manager["forkProvenance"]>) => ReturnType<Manager["forkProvenance"]>;
@@ -134,7 +133,6 @@ export function preservedResumeDeps(m: Manager): PreservedResumeDeps {
     beginLifecycle: (...args) => m["beginLifecycle"](...args),
     capabilityRefusal: (...args) => m["capabilityRefusal"](...args),
     commitPreservation: (...args) => m["commitPreservation"](...args),
-    deprovision: (...args) => m["deprovision"](...args),
     eventsRefusal: (...args) => m["eventsRefusal"](...args),
     executionRefusal: (...args) => m["executionRefusal"](...args),
     forkProvenance: (...args) => m["forkProvenance"](...args),
@@ -193,7 +191,6 @@ export class PreservedResume {
   private beginLifecycle(...args: Parameters<Manager["beginLifecycle"]>): ReturnType<Manager["beginLifecycle"]> { return this.deps.beginLifecycle(...args); }
   private capabilityRefusal(...args: Parameters<Manager["capabilityRefusal"]>): ReturnType<Manager["capabilityRefusal"]> { return this.deps.capabilityRefusal(...args); }
   private commitPreservation(...args: Parameters<Manager["commitPreservation"]>): ReturnType<Manager["commitPreservation"]> { return this.deps.commitPreservation(...args); }
-  private deprovision(...args: Parameters<Manager["deprovision"]>): ReturnType<Manager["deprovision"]> { return this.deps.deprovision(...args); }
   private eventsRefusal(...args: Parameters<Manager["eventsRefusal"]>): ReturnType<Manager["eventsRefusal"]> { return this.deps.eventsRefusal(...args); }
   private executionRefusal(...args: Parameters<Manager["executionRefusal"]>): ReturnType<Manager["executionRefusal"]> { return this.deps.executionRefusal(...args); }
   private forkProvenance(...args: Parameters<Manager["forkProvenance"]>): ReturnType<Manager["forkProvenance"]> { return this.deps.forkProvenance(...args); }
@@ -587,7 +584,7 @@ export class PreservedResume {
         // already removed the hold, so fresh-lifecycle resume still reaches the fail-closed roster gate.
         const held = this.retirement.held(entry.name);
         if (held) {
-          void this.deprovision(held.target).catch(() => {});
+          this.retirement.redrive(held.target);
           return {
             ok: false,
             agents: [],

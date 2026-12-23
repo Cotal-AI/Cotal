@@ -36,7 +36,7 @@ import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRep
 import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
-import { applyDecidedHome, checkRecordedInstallHome, recoverLinuxServiceNode, renderRecoveredLinuxUnit, repairServiceProgram, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
+import { applyDecidedHome, checkRecordedInstallHome, hardenHome, recoverLinuxServiceNode, recoveryHomeAbsent, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, snapshotHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
@@ -438,18 +438,22 @@ export function withRecoveredVersion(plan: UninstallPlan, recoveredVersion: stri
 /** `homeRead` is given only by the install's own plan, dry run and real; every other caller keeps the absent-home rule. */
 function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: string, homeRead?: HomeRead): UnitReceipt | undefined {
   if (process.platform !== "linux") return undefined;
+  const state = daemonHome ?? join(homeCotalDir(), "daemon");
+  if (homeRead === undefined) recoveryHomeAbsent(state);
   const unitDirectory = systemdUserUnitDirectory();
   const unitPath = join(unitDirectory, daemonUnitName(daemonHome));
   try { lstatSync(unitPath); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
   // A name is not authority. Require this installation's exact protected source and loaded fragment.
-  const state = daemonHome ?? join(homeCotalDir(), "daemon");
   let rendered: RenderedUnit;
   try {
     rendered = renderRecoveredLinuxUnit(state, unitPath, node => renderDaemonUnit(unitDirectory, daemonHome, applicationPath, node), homeRead);
     assertSystemdSource(rendered.unitPath, rendered.sha256);
   }
-  catch { throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source does not match this installation's protected unit; nothing was changed"); }
+  catch {
+    if (homeRead === undefined) recoveryHomeAbsent(state);
+    throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source does not match this installation's protected unit; nothing was changed");
+  }
   const names = ["Id", "LoadState", "FragmentPath", "DropInPaths", "NeedDaemonReload"];
   const read = nativeRun("systemctl", ["--user", "show", rendered.unit, "--all", "--no-pager", ...names.map(name => `--property=${name}`)]);
   const values = new Map<string, string>();
@@ -462,6 +466,8 @@ function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: st
     throw new CommandFailure("refused", "CONFLICT", "the surviving daemon unit is modified, overridden or not loaded from this installation's exact source; nothing was changed");
   try { assertSystemdSource(rendered.unitPath, rendered.sha256); }
   catch { throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source changed during inspection; no service record was restored"); }
+  // The home may have become a link while systemctl answered.
+  if (homeRead === undefined) recoveryHomeAbsent(state);
   return { v: 1, mechanism: "systemd-user", unit: rendered.unit, unitPath: rendered.unitPath, unitSha256: rendered.sha256, installedAt: lstatSync(rendered.unitPath).birthtime.toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}) };
 }
 
@@ -1196,7 +1202,8 @@ export interface MoveResult {
 }
 
 /** Stop it, disable autostart, erase its service records under lifetime exclusion, remove the unit
- *  and receipt, and reload the user manager (on macOS and Windows, the adapter's deregistration). */
+ *  and receipt, and reload the user manager (on macOS and Windows, the adapter's deregistration).
+ *  The CLI and desktop bridge resolve and validate the daemon home before passing its paths here. */
 export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined, lockHeld = false): Promise<UninstallResult> {
   if (lockHeld) return applyUninstallUnlocked(paths, daemonHome);
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
@@ -1243,8 +1250,16 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
   finish: (plan: UninstallPlan, service: NativeService | undefined, receipt: UnitReceipt) => T | Promise<T>): Promise<T> {
   const { receipt, plan, service, recovered } = recordedUnit(paths, daemonHome, nativeRun, recover);
   if (recovered) {
+    const home = refuseHome(paths.state, snapshotHome(paths.state));
     submitSystemdUnitControl("stop", plan.unit);
-    mkSecretDir(paths.state);
+    const unconfirmedHome = (cause?: unknown) => new CommandFailure("unknown", "OPERATION_UNKNOWN",
+      `the service was told to stop, then ${paths.state} changed; uninstall did not continue and the unit file was kept`,
+      { remedy: uninstallUnconfirmedRemedy(daemonHome), ...(cause === undefined ? {} : { cause }) });
+    let hardened;
+    try { hardened = hardenHome(paths.state, home); }
+    catch (error) { throw unconfirmedHome(error); }
+    if (!hardened) throw unconfirmedHome();
+    closeSync(hardened.fd);
   }
   checkDir(paths.state);
   // Pin a kernel-authenticated connection before removing the supervisor. It can

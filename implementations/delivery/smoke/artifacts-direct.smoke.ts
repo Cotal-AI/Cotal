@@ -16,18 +16,18 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
-import { Kvm } from "@nats-io/kv";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND,
   ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS,
-  ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_LINK_MAX_TTL_SECONDS, artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, composeSpaceAuth, confirmAttach, CotalEndpoint,
+  ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_LINK_MAX_TTL_SECONDS, composeSpaceAuth, confirmAttach, CotalEndpoint,
   createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, idFromCreds, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams,
   beginPut, commitPut, principalKey, type SecretStore,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey,
-  daemonEndpointKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, readDirectMaterialSnapshot, renewDaemonEndpoint, snapshotMaterialReader,
+  daemonEndpointKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, readArtifactStoreProof, readDirectMaterialSnapshot, renewDaemonEndpoint, snapshotMaterialReader,
+  type ArtifactStoreProofRecord,
 } from "@cotal-ai/workspace";
 import { referenceDirectStore, referenceOpenFacets, referenceServer, stopReferenceServers, type ReferenceObjectServer } from "@cotal-ai/reference-direct-store";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -36,6 +36,7 @@ import { directSweep } from "../src/artifact-direct-sweep.js";
 import { DirectCharges } from "../src/artifact-direct-charges.js";
 import { DirectIndex } from "../src/artifact-direct-index.js";
 import { DigestLocks } from "../src/artifact-verbs.js";
+import { servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
@@ -261,8 +262,8 @@ try {
 
   const possessNc = await dial(servers, (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_DATA_CREDS_KIND)))!);
   conns.push(possessNc);
-  const pkv = new Kvm(possessNc);
-  const index = new DirectIndex({ possess: await pkv.open(artifactPossessBucket(space)), reserve: await pkv.open(artifactReserveBucket(space)) });
+  const configId = (await readArtifactStoreProof(store, space) as ArtifactStoreProofRecord).configId;
+  const index = new DirectIndex(await servedIndex(possessNc, space, store, configId));
   const atStage = await swapped("stage");
   check("possession: the stage holds other bytes of the same length with their real SHA-256; commit refuses by name, keeps no pointer, grants no possession",
     atStage.status === 200 && /does not hold the declared bytes/.test(atStage.out) && atStage.pointer === null && /not authorized for that artifact/.test(atStage.confirm), atStage);
@@ -327,8 +328,7 @@ try {
   const dataNc = await dial(servers, (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_DATA_CREDS_KIND)))!);
   const sweeperNc = await dial(servers, (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_SWEEPER_CREDS_KIND)))!);
   conns.push(dataNc, sweeperNc);
-  const kvmS = new Kvm(sweeperNc);
-  const sweepKv = { attach: await kvmS.open(artifactAttachBucket(space)), possess: await kvmS.open(artifactPossessBucket(space)), reserve: await kvmS.open(artifactReserveBucket(space)) };
+  const sweepKv = await servedIndex(sweeperNc, space, store, configId);
   const { DirectObjects } = await import("../src/artifact-direct-objects.js");
   const material = snapshotMaterialReader(await readDirectMaterialSnapshot(store, space, referenceDirectStore));
   const objs = new DirectObjects(referenceDirectStore.open(space, { material }), referenceDirectStore);

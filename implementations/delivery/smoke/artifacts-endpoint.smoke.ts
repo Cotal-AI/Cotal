@@ -44,7 +44,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, CotalEndpoint, accountRevocations, credentialIdOf, revokeAccountUser, serveIssuanceGateKv, endpointToken, epClassQueueGroup, epcredRowKey, markLedgerRowRevoked, recordSpecKey, spacePrefix, DEV_OWNER, RECORD_KINDS, SERVICE_READY,
-  artifactAttachBucket, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, credsClaims, credsFingerprint, idFromCreds, provisionAgentDurables,
+  composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, credsClaims, credsFingerprint, idFromCreds, provisionAgentDurables,
   isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, readSvcRecordLeader, recordStatusKey,
   serverConfig, setupSpaceStreams, epAuthBucket, epgateKey, EpEnvelopeError, endpointRegistrationBarrier, artifactsClusterArtifacts, principalKey, type SecretStore,
 } from "@cotal-ai/core";
@@ -57,6 +57,8 @@ import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.j
 import { deriveDaemonServeGrant, DaemonEndpointBinder } from "../src/endpoint-bind.js";
 import { artifactsServedEndpoint } from "../src/artifacts-endpoint.js";
 import { jetstreamArtifactStore } from "../src/stores/jetstream-store.js";
+import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
+import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
 const EXPECTED_CELLS = 48;
@@ -152,18 +154,18 @@ try {
   const digests = ["one", "two", "three"].map(digestOf).sort();
   const sweeperNc = await dial(servers, await mintCreds(auth, newIdentity(), "artifact-sweeper"));
   conns.push(sweeperNc);
-  const attach = await new Kvm(sweeperNc).open(artifactAttachBucket(space));
+  const attach = (await servedIndex(sweeperNc, space, store, JETSTREAM_ARTIFACT_STORE)).attach;
   for (const [i, d] of digests.entries())
-    await attach.put(`${channel}.${d.slice(7)}`, JSON.stringify({ state: "attached", confirmerLifecycleUid: "x", name: `f${i}.txt`, mediaType: "text/plain", size: 10 + i, createdAt: now, expiresAt: now + 86_400_000, pinned: false }));
+    await attach.put(`${channel}.${d.slice(7)}`, { state: "attached", confirmerLifecycleUid: "x", name: `f${i}.txt`, mediaType: "text/plain", size: 10 + i, createdAt: now, expiresAt: now + 86_400_000, pinned: false }, unfenced);
   // A deeper channel's row and an index row, both LIVE and well-formed (E16), must never appear in this
   // channel's list. The deeper row is a real attachment of `work.artifacts.deeper`, listed there.
-  await attach.put(`${channel}.deeper.${digests[0]!.slice(7)}`, JSON.stringify({ state: "attached", confirmerLifecycleUid: "x", name: "deeper-only.txt", mediaType: "text/plain", size: 1, createdAt: now, expiresAt: now + 86_400_000, pinned: false }));
-  await attach.put(`=d.${digests[0]!.slice(7)}.${channel}`, JSON.stringify({ channel }));
+  await attach.put(`${channel}.deeper.${digests[0]!.slice(7)}`, { state: "attached", confirmerLifecycleUid: "x", name: "deeper-only.txt", mediaType: "text/plain", size: 1, createdAt: now, expiresAt: now + 86_400_000, pinned: false }, unfenced);
+  await attach.put(`=d.${digests[0]!.slice(7)}.${channel}`, { channel }, unfenced);
   // E14: an unpinned row past its expiry, not yet swept, and a pinned row whose expiry is also past.
   const expiredDigest = digestOf("expired"), pinnedDigest = digestOf("pinned");
   const expiryChannel = "work.expiry";
-  await attach.put(`${expiryChannel}.${expiredDigest.slice(7)}`, JSON.stringify({ state: "attached", confirmerLifecycleUid: "x", name: "stale.txt", mediaType: "text/plain", size: 1, createdAt: now - 10, expiresAt: now - 1, pinned: false }));
-  await attach.put(`${expiryChannel}.${pinnedDigest.slice(7)}`, JSON.stringify({ state: "attached", confirmerLifecycleUid: "x", name: "kept.txt", mediaType: "text/plain", size: 1, createdAt: now - 10, expiresAt: now - 1, pinned: true }));
+  await attach.put(`${expiryChannel}.${expiredDigest.slice(7)}`, { state: "attached", confirmerLifecycleUid: "x", name: "stale.txt", mediaType: "text/plain", size: 1, createdAt: now - 10, expiresAt: now - 1, pinned: false }, unfenced);
+  await attach.put(`${expiryChannel}.${pinnedDigest.slice(7)}`, { state: "attached", confirmerLifecycleUid: "x", name: "kept.txt", mediaType: "text/plain", size: 1, createdAt: now - 10, expiresAt: now - 1, pinned: true }, unfenced);
 
   const agentOf = async (actor: string, allowSubscribe: string[], token = true) => {
     const uid = mintLifecycleUid();

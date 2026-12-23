@@ -56,9 +56,13 @@ export const DIRECT = Object.freeze({
   unfinished: "put-commit: the upload could not be finished; begin again",
   proofFailed: "the artifact store failed its last proof; an operator must check it",
   linkTooBig: "the link reply does not fit the broker's message limit",
+  unproved: "the daemon cannot verify right now that this space's artifacts are in the bound store; retry after it has repaired its index",
 });
 
 const SAFE = { contentType: "application/octet-stream", contentDisposition: "attachment", cacheControl: "private, no-store" } as const;
+
+/** Why a store does not serve an index whose rows were written for the store at `configId`. */
+export const inOtherStore = (configId: string): string => `this space's artifacts are in another store (${configId.slice(0, 12)}); put that store back, or clean the space's store`;
 
 /** What the direct handlers need from the endpoint. */
 export interface DirectDeps {
@@ -75,17 +79,29 @@ export interface DirectDeps {
 /** Where a test may hold the direct path. */
 export type DirectHoldPoint = "after-marker" | "after-finalizing" | "after-copy" | "after-pointer" | "after-stamp" | "after-reservation" | "after-rows" | "before-receipt";
 
-/** The generation the space's keys live under, allocating one on the first write that needs it. */
+export const newGeneration = (): string => randomBytes(8).toString("hex");
+
+/** The generation the space's marker names, read only. Undefined while the index holds nothing of a direct
+ *  store. When this daemon has read a marker and cannot read one now, the index does not say whose it is, so
+ *  nothing is served until the sweep, an upload or a restart has put the marker back. */
+export async function ownedGeneration(index: DirectIndex, command: string): Promise<string | undefined> {
+  const r = await index.generation();
+  if (r.value !== undefined) return r.value.generation;
+  if (r.otherStore !== undefined) throw notExecuted("failed-precondition", `${command}: ${inOtherStore(r.otherStore)}`);
+  if (index.known !== undefined) throw notExecuted("unavailable", `${command}: ${DIRECT.unproved}`);
+  return undefined;
+}
+
+/** The generation new uploads of the space go under, for a caller that may write. With `allocate`, the
+ *  first one is made. A marker that is gone, or that something else replaced, is written again as this daemon
+ *  last knew it. */
 export async function currentGeneration(deps: Pick<DirectDeps, "index" | "objects">, guard: WriteGuard, allocate: boolean): Promise<string | undefined> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const r = await deps.index.generation();
-    if (r.value !== undefined) {
-      if (r.value.configId !== deps.objects.direct.configId)
-        throw notExecuted("failed-precondition", `artifacts: this space's artifacts are in another store (${r.value.configId.slice(0, 12)}); put that store back, or clean the space's store`);
-      return r.value.generation;
-    }
-    if (!allocate) return undefined;
-    const row = { generation: randomBytes(8).toString("hex"), configId: deps.objects.direct.configId };
+    if (r.value !== undefined) return r.value.generation;
+    if (r.otherStore !== undefined) throw notExecuted("failed-precondition", `artifacts: ${inOtherStore(r.otherStore)}`);
+    const row = deps.index.known ?? (allocate ? { generation: newGeneration(), configId: deps.objects.direct.configId } : undefined);
+    if (row === undefined) return undefined;
     if ((await deps.index.writeGeneration(r, row, guard)) !== undefined) return row.generation;
   }
   throw notExecuted("unavailable", "artifacts: the storage generation kept changing; retry");
@@ -158,7 +174,7 @@ export async function directPutCommit(deps: DirectDeps, caller: Caller, uploadId
   const row0 = first.value;
   if (row0 === undefined || row0.owner !== caller.owner || row0.actor !== caller.actor || row0.uid !== caller.uid)
     throw notExecuted("not-found", `put-commit: no upload ${uploadId} is staged for you; begin a new one`);
-  const generation = await currentGeneration(deps, guard, false);
+  const generation = await ownedGeneration(deps.index, "put-commit");
   if (generation !== row0.generation || row0.configId !== deps.objects.direct.configId) throw notExecuted("failed-precondition", DIRECT.storeChanged);
   if (row0.state === "committed") return row0.receipt!;
   if (row0.state === "failed") throw notExecuted("failed-precondition", DIRECT.noLonger);
@@ -195,7 +211,8 @@ async function commitUnderLock(deps: DirectDeps, caller: Caller, uploadId: strin
       // The copy may have taken long: the conditions of the intent are taken again now, not from before it.
       const at2 = deps.now();
       if (at2 >= row.deadline + RECOVERY_WINDOW_MS) throw after("unavailable", DIRECT.unfinished);
-      if ((await currentGeneration(deps, g, false)) !== row.generation) throw after("failed-precondition", DIRECT.storeChanged);
+      const owned = await ownedGeneration(deps.index, "put-commit").catch((e: unknown) => { throw e instanceof EpEnvelopeError ? after(e.code as Code, e.message) : e; });
+      if (owned !== row.generation) throw after("failed-precondition", DIRECT.storeChanged);
       // The intent. Its revision orders this publication among every other: publication step 3 reads
       // it from the still-unstamped row and stamps it with the epoch, once.
       await deps.index.writeUpload(uploadId, r, { ...row, state: "publishing", publishingSince: at2 }, g, "the publishing intent");
@@ -372,7 +389,7 @@ async function abort(deps: Pick<DirectDeps, "index" | "charges" | "now">, caller
   return { kind: "aborted" };
 }
 
-/** `fetch-chunk` on a direct store, after the fetch gate. */
+/** `fetch-chunk` on a direct store, after the fetch gate, which verified that the index is this store's. */
 export async function directFetchChunk(deps: DirectDeps, record: ArtifactStoreRecord & { uploadId: string; generation: string }, args: { offset: number; accept?: string[] },
   reply: (what: string) => void, fits: ((v: unknown) => boolean) | undefined) {
   if (!(args.accept ?? []).includes(ARTIFACTS_ACCEPT_LINK)) throw notExecuted("failed-precondition", DIRECT.needsLinkFetch);
@@ -380,8 +397,6 @@ export async function directFetchChunk(deps: DirectDeps, record: ArtifactStoreRe
   if (args.offset === record.size) { reply("the chunk reply"); return { data: "", complete: true }; }
   if (deps.proofFailed()) throw notExecuted("unavailable", `fetch-chunk: ${DIRECT.proofFailed}`);
   if (fits === undefined) throw notExecuted("unavailable", "fetch-chunk: this serving connection cannot measure a reply, so no link is sent");
-  // Sign only for a pointer of the generation the bound store holds.
-  if ((await currentGeneration(deps, () => {}, false)) !== record.generation) throw notExecuted("unavailable", "fetch-chunk: the artifact store changed; retry");
   const length = Math.min(ARTIFACT_RANGE_MAX, record.size - args.offset);
   const link = await deps.objects.direct.at(record.generation).rangeLink(record.digest, record.uploadId, args.offset, length);
   const out = { link, length, complete: args.offset + length >= record.size };

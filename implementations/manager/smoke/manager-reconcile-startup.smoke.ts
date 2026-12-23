@@ -48,7 +48,9 @@ import {
   createGoal,
   digestIdToken,
   recordGoalIndex,
+  readGoalIndex,
   readGoalResult,
+  resumeCheckpoint,
   clearGoalIndex,
   type GoalRef,
   epAuthBucket,
@@ -63,6 +65,7 @@ import {
 import { authDir, createManagerInstanceIdentity, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { MANAGER_ENDPOINT, MANAGER_CONTRACTS } from "../src/manager-service-contract.js";
+import { TURN_ANSWER_RETENTION_MS } from "../src/turn-relay.js";
 import { activateStaticLifecycle, casStaticSlot, readStaticSlot, staticLifecycleTransport } from "../src/static-lifecycle.js";
 import { bootBroker } from "./_boot-broker.js";
 
@@ -410,6 +413,24 @@ try {
     check("and stops itself once the prune leaves it nothing to do: no pending turn, no answer to serve",
       turnRelayOf(sweepDoors).turnSweepTimer === undefined && turnRelayOf(retryDoors).turnAcceptances.size === 0,
       { timer: turnRelayOf(sweepDoors).turnSweepTimer !== undefined, answers: turnRelayOf(retryDoors).turnAcceptances.size });
+    // AND ONE PASS SETTLES AT A TIME. Each elapsed turn costs reads over the goal-writer connection,
+    // so over a slow link a pass outlasts the sweep interval. Overlapping passes repeated each
+    // other's reads, and the connection was never idle long enough to take a renewed credential.
+    const slowDoors = seeded as unknown as { turnRelay: { expireTurnHold: () => Promise<undefined>; sweepTurnDeadlines: () => Promise<void> } };
+    const expireTurnHold = turnRelayOf(slowDoors).expireTurnHold;
+    let reading = 0, most = 0, reads = 0;
+    turnRelayOf(slowDoors).expireTurnHold = async () => {
+      reads++;
+      most = Math.max(most, ++reading);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      reading--;
+      return undefined;
+    };
+    for (const id of ["slow-a", "slow-b"]) turnRelayOf(seeded).pendingTurns.set(id, turnRow(id, t0 - 60_000, t0 - 1_000));
+    await Promise.all([turnRelayOf(slowDoors).sweepTurnDeadlines(), turnRelayOf(slowDoors).sweepTurnDeadlines()]);
+    check("a sweep that starts during another joins its pass instead of reading the same turns beside it", most === 1 && reads === 2, { most, reads });
+    turnRelayOf(slowDoors).expireTurnHold = expireTurnHold;
+    for (const id of ["slow-a", "slow-b"]) turnRelayOf(seeded).pendingTurns.delete(id);
   }
 
   await starting;
@@ -604,8 +625,6 @@ try {
     // perturbation: the hold is minted already-due so expireCheckpoint is the shipped owner
     // expiry, and commitTurnDeadline is the shipped deny. Two goal ids, because the index
     // entry is create-only and cannot be restored after a clear.
-    const LATE_ACCEPTED = Date.now() - 5_000;
-    const LATE_DEADLINE = Date.now() - 1_000;
     const lateDoors = adopting as unknown as {
       turnRelay: {
         pendingTurns: Map<string, {
@@ -620,14 +639,15 @@ try {
       };
       serveTurnYield: (c: { owner: string; actor: string; uid: string }, raw: Record<string, unknown>) => Promise<{ goalId: string; state: string }>;
     };
-    const armLate = async (goalId: string, fingerprint: string) => {
+    const armLate = async (goalId: string, fingerprint: string, deadlineAt = Date.now() - 1_000) => {
+      const acceptedAt = deadlineAt - 4_000;
       const ref: GoalRef = { endpoint: MANAGER_ENDPOINT, caller: runner, goalId };
-      const lateNote = JSON.stringify({ payload: "too late", deadlineAt: LATE_DEADLINE, holdEpoch: serveEpoch });
+      const lateNote = JSON.stringify({ payload: "too late", deadlineAt, holdEpoch: serveEpoch });
       await bindGoal(actx, ref, fingerprint);
       await createGoal(actx, ref, {
         fingerprint, command: "turn",
         caller: { id: `${runner.owner}.${runner.actor}`, lifecycleUid: runner.uid },
-        acceptedEpoch: 0, requestId: goalId, sourceSeq: 0, acceptedAt: LATE_ACCEPTED, readinessDeadlineMs: 1_000,
+        acceptedEpoch: 0, requestId: goalId, sourceSeq: 0, acceptedAt, readinessDeadlineMs: 1_000,
         target: { owner: "local", actor: allocated.actor, lifecycleUid: seatUid, mappingRevision: 0 },
       });
       await recordGoalIndex(actx, ref, doors.managerInstanceId, allocated, lateNote);
@@ -637,19 +657,19 @@ try {
         instanceId: doors.managerInstanceId, epoch: serveEpoch,
         goal: { caller: runner, goalId },
         holder: { id: MANAGER_ENDPOINT, lifecycleUid: doors.managerInstanceId },
-        deadline: LATE_DEADLINE, now: LATE_ACCEPTED,
+        deadline: deadlineAt, now: acceptedAt,
       });
       const pending = {
         ref, goalId,
         seat: { name: allocated.name, owner: "local" as const, actor: allocated.actor, uid: seatUid },
-        payload: "too late", acceptedAt: LATE_ACCEPTED, deadlineAt: LATE_DEADLINE,
+        payload: "too late", acceptedAt, deadlineAt,
         holdToken, holdEpoch: serveEpoch,
       };
       turnRelayOf(lateDoors).pendingTurns.set(relayKey(goalId), pending);
       turnRelayOf(lateDoors).turnAcceptances.set(relayKey(goalId), {
         acceptance: {
           name: allocated.name, owner: "local", actor: allocated.actor, uid: seatUid, goalId,
-          fingerprint, deadlineAt: LATE_DEADLINE,
+          fingerprint, deadlineAt,
           executor: { lifecycleUid: doors.managerInstanceId, epoch: serveEpoch },
         },
         ref,
@@ -670,7 +690,7 @@ try {
         deniedLate);
       const stamped = turnRelayOf(lateDoors).turnAcceptances.get(relayKey(lateId));
       check("commitTurnDeadline stamps leftoverSince when the pending latch drops, not the original deadline",
-        typeof stamped?.leftoverSince === "number" && stamped.leftoverSince > LATE_DEADLINE,
+        typeof stamped?.leftoverSince === "number" && stamped.leftoverSince > pending.deadlineAt,
         stamped);
       // Ordering 1: terminal committed, index still present (we skip the clear), settled
       // answer not remembered. This is the window between pendingTurns.delete and
@@ -706,6 +726,42 @@ try {
         afterIndexDrop);
       check("and that late yield did not record a success over the deny either",
         (await readGoalResult(actx, ref))?.state === "failed", await readGoalResult(actx, ref));
+    }
+
+    // AN ANSWER THAT CLAIMED THE HOLD AND WAS NEVER SAVED. The manager died, or its save was
+    // refused, between the claim and the terminal. A claimed hold never expires, so the deadline
+    // deny can never end this turn; without an ending of its own it is pending for good, under this
+    // manager and every later one that adopts it.
+    {
+      const sweeper = adopting as unknown as { turnRelay: { sweepTurnDeadlines: () => Promise<void> } };
+      const claim = (p: { holdToken: string; deadlineAt: number }) => resumeCheckpoint(actx.kv, actx.js, actx.jsm, space, {
+        ref: { endpoint: MANAGER_ENDPOINT, token: p.holdToken },
+        presenter: { id: MANAGER_ENDPOINT, lifecycleUid: doors.managerInstanceId }, now: p.deadlineAt - 2_000,
+      });
+      const oldId = "u".repeat(43), freshId = "v".repeat(43);
+      const old = await armLate(oldId, "fp-unsaved-1", Date.now() - TURN_ANSWER_RETENTION_MS - 1_000);
+      const fresh = await armLate(freshId, "fp-unsaved-2");
+      await claim(old.pending);
+      await claim(fresh.pending);
+      const relay = turnRelayOf(lateDoors);
+      const expireTurnHold = relay.expireTurnHold;
+      const reads: string[] = [];
+      relay.expireTurnHold = function (p) { reads.push(p.goalId); return expireTurnHold.call(this, p); };
+      await turnRelayOf(sweeper).sweepTurnDeadlines();
+      await turnRelayOf(sweeper).sweepTurnDeadlines();
+      relay.expireTurnHold = expireTurnHold;
+      const ended = await readGoalResult(actx, old.ref);
+      check("a turn whose answer was claimed but never saved ends `uncertain` once a retry can no longer save it",
+        ended?.state === "uncertain" && String((ended.data as { reason?: string } | undefined)?.reason).includes("not saved")
+          && !relay.pendingTurns.has(relayKey(oldId)) && (await readGoalIndex(actx, old.ref)) === undefined, ended);
+      const lateRetry = await lateDoors.serveTurnYield(adoptedSeat, { goalId: oldId, status: "done" }).then((r) => r, asValue);
+      check("and a yield after that is told the turn ended uncertain", (lateRetry as { state?: string }).state === "uncertain", lateRetry);
+      check("inside that window the turn stays pending, and its claimed hold is read only once",
+        relay.pendingTurns.has(relayKey(freshId)) && (await readGoalResult(actx, fresh.ref)) === undefined
+          && reads.filter((id) => id === freshId).length === 1, reads);
+      const saved = await lateDoors.serveTurnYield(adoptedSeat, { goalId: freshId, status: "done" }).then((r) => r, asValue);
+      check("so the seat's retried yield still saves its answer",
+        (saved as { state?: string }).state === "succeeded" && (await readGoalResult(actx, fresh.ref))?.state === "succeeded", saved);
     }
 
     await adopting.stop({ withAgents: true }).catch(() => {});
@@ -938,7 +994,7 @@ try {
   await broker.stop().catch(() => {});
 }
 
-const EXPECTED_CELLS = 33;
+const EXPECTED_CELLS = 38;
 console.log(`\n${fail === 0 ? "MANAGER RECONCILE STARTUP SMOKE OK ✅" : "MANAGER RECONCILE STARTUP SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
