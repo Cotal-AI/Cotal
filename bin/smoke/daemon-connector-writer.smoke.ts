@@ -1,9 +1,11 @@
 /** The service's one connector writer (`connector-writer.ts`, which `manager.ts` uses): an account's repair
  *  never makes another account's launch wait on it or take its result, and its update check and hold are one
  *  step. Running agent hosts, of any account, never refuse it: the repair writes a new connector copy beside
- *  theirs. Each cell drives the real module with recording reconcile and repair functions it holds open or fails. */
+ *  theirs. Each cell drives the real module with recording reconcile and repair functions it holds open or fails.
+ *  The reason the service records for a failed connector install is the CLI's own refusal with its next step. */
 import assert from "node:assert/strict";
 import { connectorWriter, ConnectorRepairRefusal } from "../daemon/connector-writer.js";
+import { refusalLine } from "../daemon/generation.js";
 
 const failed: string[] = [];
 let cells = 0;
@@ -106,6 +108,13 @@ await cell("W6 the local repair is unchanged: it waits for a reconcile in flight
   repair.fail("connector repair failed (exit 1)");
   await assert.rejects(local, /connector repair failed/);
   await assert.rejects(after, /connector repair failed/, "as on main, a launch during the local repair takes its result");
+});
+
+await cell("R1 a failed connector install is recorded with the CLI's refusal and its next step, in one line", async () => {
+  const progress = "→ Installing 7 connectors\n";
+  assert.equal(refusalLine(`${progress}✗ the config folder is not protected\n  ↳ chmod o-w /home/a/.config\n`), "✗ the config folder is not protected. Next: chmod o-w /home/a/.config");
+  assert.equal(refusalLine(`${progress}× npm is not on PATH - fix that, then retry\r\n`), "× npm is not on PATH - fix that, then retry", "a refusal without a separate step");
+  assert.equal(refusalLine("\n"), undefined, "a child that said nothing");
 });
 
 if (failed.length) { console.log(`${failed.length} of ${cells} cells failed`); process.exit(1); }

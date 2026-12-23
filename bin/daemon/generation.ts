@@ -94,12 +94,19 @@ async function reconcileInstalledGeneration(): Promise<void> {
 }
 
 /** Repair this home's connector setup with the daemon's own installed CLI: the same repair
- *  `cotal ext seed --repair` runs, with no terminal. Any failure names the CLI's own last line. */
+ *  `cotal ext seed --repair` runs, with no terminal. Any failure names the CLI's own refusal and its next step. */
 export async function repairInstalledConnectors(version: string): Promise<void> {
   if (updateActivationBlocked()) throw new Error("an update is in progress, retry in a minute");
   const installed = installedGenerationVersion();
   if (installed !== version) throw new ReplacedDaemonGeneration(version, installed);
   await runInstalledSeed(["--repair"], "connector repair failed");
+}
+
+/** The CLI's refusal as one line: its last message and, when it printed one, the next step below it. */
+export function refusalLine(stderr: string): string | undefined {
+  const lines = stderr.trim().split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim());
+  const step = lines.at(-1)?.startsWith("↳ ") ? lines.pop()!.slice(2) : undefined;
+  return [lines.at(-1), step && `Next: ${step}`].filter(Boolean).join(". ") || undefined;
 }
 
 async function runInstalledSeed(flags: readonly string[], failure: string): Promise<void> {
@@ -119,7 +126,7 @@ async function runInstalledSeed(flags: readonly string[], failure: string): Prom
       if (code === 0) resolve();
       else {
         const cause = timedOut ? `timed out after ${timeoutMs}ms, signal ${signal ?? "unknown"}` : signal ? `signal ${signal}` : `exit ${code}`;
-        const detail = error.trim().split(/\r?\n/).at(-1)?.replace(/\s+/g, " ").trim();
+        const detail = refusalLine(error);
         reject(new Error(`${failure} (${cause})${detail ? `: ${detail}` : ""}`));
       }
     });
