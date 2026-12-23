@@ -551,6 +551,15 @@ pub fn daemon_env_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_app_version_uses_the_package_info_without_the_bridge() {
+        let source = include_str!("app.rs");
+        assert!(source.contains("fn app_version(app: AppHandle) -> String {\n    app.package_info().version.to_string()\n}"));
+        assert!(source.contains("            app_version,"));
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["version"], "../../bin/package.json");
+    }
     #[test]
     fn runtime_sidecar_matches_bundle_configuration() {
         let config: serde_json::Value = serde_json::from_str(if cfg!(windows) {

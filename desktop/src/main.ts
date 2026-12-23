@@ -89,6 +89,7 @@ let countdown: ReturnType<typeof setInterval> | undefined;
 let stage: Stage = "welcome";
 let ready = false;
 let appVersion: string | undefined;
+let nativeAppVersion: string | undefined;
 const viewTabs = Array.from(document.querySelectorAll<HTMLButtonElement>('#desktop-views [role="tab"]'));
 let activeView = "view-connection";
 let appsLoadedAt = 0;
@@ -718,8 +719,8 @@ function renderSettings(skipPortraitLoad = false): void {
   const activation = activationLine(), progress = updateProgress();
   el("update-banner").hidden = !noticeAllowed || activeView === "view-settings" || !latest || !!activation || !!progress || updateStillClosing(appliedUpdate);
   text("settings-computer", savedComputerName);
-  text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
-  el("release-notes").hidden = !appVersion;
+  text("settings-versions", `App ${nativeAppVersion ?? "Unavailable"} · Service ${daemonVersion}`);
+  el("release-notes").hidden = !nativeAppVersion;
   const applied = activation ?? continuityLoss(appliedUpdate) ?? (appliedUpdate && updateDone(appliedUpdate) ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone, appPlatform));
   // While setup is interrupted after it stopped partway, the recovery card says this with its button.
   const onCard = problem === "SETUP_INTERRUPTED" && stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) !== undefined;
@@ -2527,7 +2528,14 @@ function openDashboard(fromTray = false): void {
     if (!fromTray && spaceId && addedManager && instanceId === addedManager && verified(space)) url.searchParams.set("space", spaceId);
     void showDashboardInBrowser(url.href);
   } else if (verified(space) && spaceId && instanceId && provider) void showDashboardInBrowser(machinesUrl(provider, spaceId, instanceId));
-  else { openSettings(); notice("The dashboard needs a verified connection and the space's saved address. Refresh spaces before trying again."); }
+  else {
+    selectView("view-connection");
+    el("connection-title").focus();
+    const hasSpace = space || listedConnections().all.length > 0;
+    notice(!hasSpace ? "Connect this computer to a space first, then open the dashboard."
+      : !verified(space) ? "Cotal can’t open the dashboard until this space is connected. Its row says what it’s waiting for."
+        : "Cotal doesn’t know a dashboard page for this space.");
+  }
 }
 async function showDashboardInBrowser(url: string): Promise<void> {
   try { await openBrowser(url); }
@@ -2903,7 +2911,7 @@ el("settings-panel").addEventListener("keydown", event => {
   if (event.key === "Escape" && pendingAccountAction) { event.preventDefault(); event.stopPropagation(); closeAccountConfirmation(); }
 });
 el("update-later").addEventListener("click", () => { dismissedUpdate = offeredVersion(); if (dismissedUpdate) localStorage.setItem("dismissed-update", dismissedUpdate); renderSettings(); });
-el("release-notes").addEventListener("click", () => { if (appVersion) void openBrowser(releaseUrl(appVersion)).catch(refusal); });
+el("release-notes").addEventListener("click", () => { if (nativeAppVersion) void openBrowser(releaseUrl(nativeAppVersion)).catch(refusal); });
 el("autostart").addEventListener("change", () => void action(progressCopy.autostart, async () => {
   const checkbox = el<HTMLInputElement>("autostart");
   await setLoginPreference(checkbox.checked);
@@ -3065,6 +3073,8 @@ async function start(): Promise<void> {
     // launch offer's move, or `--relocated` typed by hand, carries no record and continues nothing.
     const relocated = await invoke<string | null>("take_relocated_setup").catch(() => null) ?? undefined;
     await onOpenUrl(receiveLinks); const initialLinks = await getCurrent(); if (initialLinks?.length) receiveLinks(initialLinks);
+    const version = await invoke<unknown>("app_version").catch(() => undefined);
+    if (typeof version === "string" && version) nativeAppVersion = version;
     // While setup is incomplete every bridge request is refused, about included. The updater does not
     // use a bridge and is the fix there, so a refused about must not stop the update path below.
     let info: Record<string, unknown> | undefined;
