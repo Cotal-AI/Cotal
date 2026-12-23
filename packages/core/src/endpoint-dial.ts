@@ -326,6 +326,17 @@ export function isAuthRejection(e: unknown): boolean {
   return e instanceof AuthorizationError || e instanceof UserAuthenticationExpiredError;
 }
 
+/** How a dial ended when the broker never answered its sign-in: it ran out of time, or the connection
+ *  closed first, which nats-core reports as `connection closed` or as the socket's own ECONNRESET or
+ *  EPIPE. Undefined for any other failure. Pass only a dial's own error: nothing was sent on a connection that never opened. */
+export function unansweredDial(e: unknown): "timeout" | "closed" | undefined {
+  if (e instanceof TimeoutError) return "timeout";
+  const code = (e as { code?: unknown } | undefined)?.code;
+  if (code === "ECONNRESET" || code === "EPIPE") return "closed";
+  const closed = (x: unknown) => x instanceof ConnectionError && x.message === "connection closed";
+  return closed(e) || (e instanceof ConnectionError && closed(e.cause)) ? "closed" : undefined;
+}
+
 /** The wait a credential source asked for with a numeric `retryAfterSeconds` on its error, in
  *  milliseconds, or 0. */
 export function retryAfterMs(e: unknown): number {

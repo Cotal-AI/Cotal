@@ -17,4 +17,4 @@
 "@cotal-ai/workspace": patch
 ---
 
-WebSocket and TCP connections now keep their original transport on reconnect even when both run in the same process. Upgrade the NATS client packages together to 3.5.0, which binds the transport to each connection.
+A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.

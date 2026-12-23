@@ -107,6 +107,10 @@ class DialedWebSocket {
     if (close) this.onclose?.({ type: "close", ...close });
   }
 
+  get opened(): boolean {
+    return this.openedAt !== undefined;
+  }
+
   get url(): string {
     return this.socket.url;
   }
@@ -158,9 +162,10 @@ export async function connectWebSocket(options: WsConnectionOptions): Promise<Na
   let socket: DialedWebSocket | undefined;
   // The native handshake can see the transport close before it sees the socket error.
   // Recover the diagnostic from the latest attempt; other errors keep their native type and cause.
+  // Only a socket that opened keeps the native error as its cause, which unansweredDial reads.
   const describe = <T>(error: T): T | ConnectionError => {
     if (error instanceof ConnectionError && error.message === "connection closed" && socket?.errorMessage)
-      return new ConnectionError(socket.errorMessage, { cause: error });
+      return new ConnectionError(socket.errorMessage, socket.opened ? { cause: error } : undefined);
     return error;
   };
   const nc = await wsconnect({

@@ -30,6 +30,7 @@ import {
   namedHistoryFilter,
 } from "@cotal-ai/workspace";
 import { credentialEnded } from "../lib/connect.js";
+import { dialEnded } from "../lib/dial-ended.js";
 import { spaceChoiceRemedy } from "../lib/choose-target.js";
 import { c } from "../ui.js";
 import { historyClear } from "./history-clear.js";
@@ -373,8 +374,9 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     await ep.start();
   } catch (e) {
     await ep.stop().catch(() => {});
-    if (!connected && e instanceof TimeoutError)
-      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the history reader's broker connection timed out", {
+    const ended = connected ? undefined : dialEnded(e);
+    if (ended)
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the history reader's broker connection ${ended}`, {
         target, cause: e, remedy: "Check the broker connection, then retry.",
       });
     throw e;

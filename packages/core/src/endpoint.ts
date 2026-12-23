@@ -111,6 +111,7 @@ export {
   defaultProbeTimeoutMs,
   dialerFor, withBrokerStartupDial,
   isAuthRejection,
+  unansweredDial,
   isReachable,
   type ProbeResult,
   probeConnect,

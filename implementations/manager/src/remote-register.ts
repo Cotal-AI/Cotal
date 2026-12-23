@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { Kvm } from "@nats-io/kv";
-import { ConnectionError, TimeoutError, UserAuthenticationExpiredError, type NatsConnection } from "@nats-io/transport-node";
+import { ConnectionError, UserAuthenticationExpiredError, type NatsConnection } from "@nats-io/transport-node";
 import {
   accountFromCreds,
   credsClaims,
@@ -22,13 +22,14 @@ import {
   registerServingInstance,
   serveIssuanceGateKv,
   standaloneConnectOpts,
+  unansweredDial,
   type EpServeGrant,
   type EpIssuanceBarrier,
 } from "@cotal-ai/core";
 import { MANAGER_ENDPOINT, managerAuthorityContractSource, managerClusterArtifacts } from "./manager-service-contract.js";
 
 function brokerDialFailed(error: unknown, server: string): boolean {
-  if (error instanceof TimeoutError) return true;
+  if (unansweredDial(error)) return true;
   const cause = error instanceof ConnectionError ? error.cause : error;
   const code = (cause as NodeJS.ErrnoException | undefined)?.code;
   return /^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|ENOTFOUND|EAI_AGAIN)$/.test(code ?? "") ||

@@ -370,6 +370,7 @@
     "smoke:cred-lifetime": "tsx packages/core/smoke/cred-lifetime-auth.smoke.ts",
     "smoke:creds-supply-expiry": "tsx packages/core/smoke/creds-supply-expiry-auth.smoke.ts",
     "smoke:reconnect-fence-close": "tsx packages/core/smoke/reconnect-fence-close.smoke.ts",
+    "smoke:unanswered-dial": "tsx packages/core/smoke/unanswered-dial.smoke.ts",
     "smoke:transport-ping-defaults": "tsx packages/core/smoke/transport-ping-defaults.smoke.ts",
     "smoke:seat-idle-version": "tsx packages/core/smoke/seat-idle-version.smoke.ts",
     "smoke:seat-idle-go-trace": "tsx packages/core/smoke/seat-idle-go-trace.smoke.ts",

@@ -1,4 +1,4 @@
-import { dialerFor, drainAndClose, standaloneConnectOpts } from "@cotal-ai/core";
+import { dialerFor, drainAndClose, standaloneConnectOpts, unansweredDial } from "@cotal-ai/core";
 import { ConnectionError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import type { ControlAuth } from "../control-target.js";
 
@@ -10,7 +10,7 @@ export function isUnexplainedDialFailure(error: unknown): error is ConnectionErr
 }
 
 export class RosterDialFailure extends Error {
-  constructor(cause: TimeoutError | ConnectionError) {
+  constructor(cause: unknown) {
     const reason = cause instanceof TimeoutError ? "timed out" : "could not be established";
     super(`the broker connection ${reason} before the manager read; no manager was asked. Check the connection to the broker and retry the read`, { cause });
   }
@@ -20,7 +20,7 @@ export class RosterDialFailure extends Error {
 async function useConnection<T>(server: string, auth: ControlAuth, fn: UseConnection<T>, roster: boolean): Promise<T> {
   const opts = standaloneConnectOpts(auth.creds ? { creds: auth.creds, tls: auth.tls === true } : auth.bearer ? { bearer: auth.bearer, sentinelCreds: auth.sentinelCreds, tls: auth.tls === true } : { tls: auth.tls === true });
   const nc = await dialerFor(server)({ servers: server, ...opts, maxReconnectAttempts: 0 }).catch((e: unknown) => {
-    if (roster && (e instanceof TimeoutError || isUnexplainedDialFailure(e))) throw new RosterDialFailure(e);
+    if (roster && (unansweredDial(e) || isUnexplainedDialFailure(e))) throw new RosterDialFailure(e);
     throw e;
   });
   try { return await fn(nc, String(opts.name)); } finally { await drainAndClose(nc); }

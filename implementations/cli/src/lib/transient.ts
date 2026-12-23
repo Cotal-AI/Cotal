@@ -1,7 +1,7 @@
 import { CotalEndpoint, DEV_OWNER, PLUGIN_CHANNEL_ROOT, type ChannelRegistryRead, channelBucket, chatStream, credsClaims, dialerFor, dmStream, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, presenceBucket, standaloneConnectOpts, subjectMatches, taskStream } from "@cotal-ai/core";
 import { CommandFailure, endpointAuth, type Connection } from "@cotal-ai/workspace";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
+import { NoRespondersError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { c } from "../ui.js";
 import { connectOrExit, connectOrThrow } from "./connect.js";
 import { brokerStoreWrite, storeWriteRepair, storeWriteRestart } from "./broker-store-health.js";
@@ -67,7 +67,7 @@ export async function chatRegistryForDisplay(conn: Connection, registry: Channel
 /** A JetStream request that no responder answered: the stream it names is not on the broker, or the
  *  broker's JetStream is stopped. */
 function noResponders(e: unknown): boolean {
-  return e instanceof Error && e.name === "JetStreamStatusError" && String((e as { code?: unknown }).code) === "503";
+  return e instanceof NoRespondersError;
 }
 
 /** Read the destination stream on a separate connection, even if the original endpoint failed to
