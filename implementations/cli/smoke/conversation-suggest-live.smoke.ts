@@ -39,6 +39,7 @@ const selectionWith = (capabilities: string[]): Selection => ({ v: 1, channels: 
 let selectionV2 = false;
 let base = "", suggestions: "v1" | "absent" | "old" = "v1", authenticated = 0, exchanges = 0;
 const posts: Record<string, any>[] = [];
+const methods: string[] = [];
 const requests = new Map<string, Entry>();
 const token = (n: number) => Array.from(randomBytes(n), (byte) => "abcdefghijklmnopqrstuvwxyz234567"[byte % 32]).join("");
 // Written out from the frozen contract rather than computed by the client's own helper.
@@ -62,6 +63,7 @@ const server = createServer({ key, cert: ca }, async (req, res) => {
     return send(200, { v: 1, lifecycleUid: conversationResume.lifecycleUid, status: "resumed" });
   }
   authenticated++;
+  methods.push(req.method!);
   assert.equal(req.headers.authorization, "Bearer isolated-fixture-human-session");
   const body = JSON.parse(raw);
   posts.push(body);
@@ -402,9 +404,14 @@ try {
     const again = await ask("same", "session-same", undefined, true);
     assert("pending" in again && again.pending.requestId === plainPending.pending.requestId, "an identical request is replayed");
     assert.deepEqual(posts.at(-1), sent);
+    const before = posts.length, calls = methods.length;
     await baselineRun("same", "session-same");
     assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
-    assert.notEqual(posts.at(-1)!.requestId, plainPending.pending.requestId);
+    const made = posts.slice(before);
+    assert.deepEqual(made[0], sent, "the pending request is asked for once more, as it was");
+    assert.equal(made.length, 2);
+    assert.notEqual(made[1]!.requestId, plainPending.pending.requestId);
+    assert.deepEqual(methods.slice(calls), ["POST", "POST"], "nothing is withdrawn on the authority: the first approval stays there until it expires");
   });
   await check("a bare request never claims a plain connect that was approved and that nobody claimed", async () => {
     const watched = await provisionUserApp(target, "watched", "session-watched", true, undefined, true, true);
