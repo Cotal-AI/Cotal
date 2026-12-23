@@ -1498,6 +1498,9 @@ export class Manager {
     return caller;
   }
 
+  /** {@link TurnRelay.afterRunAnswer}. */
+  protected afterRunAnswer(input: { runId: string; stepKey: string }, result: unknown): Promise<unknown> { return this.turnRelay.afterRunAnswer(input, result); }
+
   /** A baseline seat may answer only the pause whose relay is pending on that exact incarnation.
    *  Explicit `run` holders and unmanaged operator instruments keep the run capability's existing
    *  answer reach. The relay payload is manager-held state written by the runtime, never request
@@ -1847,16 +1850,8 @@ export class Manager {
 
   /** {@link PreservedResume.validateRetainedAuthority}. */
   protected validateRetainedAuthority(...args: Parameters<PreservedResume["validateRetainedAuthority"]>): ReturnType<PreservedResume["validateRetainedAuthority"]> { return this.preservedResumeComponent.validateRetainedAuthority(...args); }
-
-
-
   /** {@link PreservedResume.resumePreservedAgent}. */
   protected resumePreservedAgent(...args: Parameters<PreservedResume["resumePreservedAgent"]>): ReturnType<PreservedResume["resumePreservedAgent"]> { return this.preservedResumeComponent.resumePreservedAgent(...args); }
-
-
-
-
-
   protected probeStaticCredential(creds: string) {
     return probeConnect(this.config.servers ?? DEFAULT_SERVER, { creds, timeoutMs: 5_000 });
   }
@@ -1970,10 +1965,6 @@ export class Manager {
 
   /** {@link SpawnGoal.serveSpawnGoal}. */
   protected serveSpawnGoal(...args: Parameters<SpawnGoal["serveSpawnGoal"]>): ReturnType<SpawnGoal["serveSpawnGoal"]> { return this.spawnGoalComponent.serveSpawnGoal(...args); }
-
-
-
-
   // ---- the turn relay (§8 durable actions) ------------------------------------------------------
   //
   // A seat is NOT an endpoint: a run's `turn(agent, payload)` rides the manager, which accepts it
@@ -1995,9 +1986,11 @@ export class Manager {
     target: { kind: "managed"; agent: ManagedAgent; name: string } | { kind: "personal"; participant: PersonalTurnParticipant; name: string },
   ): Promise<TurnAcceptance> { return this.turnRelay.serveTurnGoal(ctx, target); }
 
-  /** The seat's pull: every pending turn addressed to the CALLER's incarnation, oldest first.
-   *  The uid is part of the address — a successor seat never receives a predecessor's turn. */
+  /** The current in-memory pending snapshot, used by answer authorization and focused relay probes. */
   protected turnPendingFor(c: { owner: string; actor: string; uid: string }): { turns: { goalId: string; payload: string; acceptedAt: number; deadlineAt?: number; once?: true }[]; notices: true; stop?: true } { return this.turnRelay.turnPendingFor(c); }
+
+  /** {@link TurnRelay.servePending}. */
+  protected serveTurnPending(c: { owner: string; actor: string; uid: string }): Promise<{ turns: { goalId: string; payload: string; acceptedAt: number; deadlineAt?: number; once?: true }[]; notices: true; stop?: true }> { return this.turnRelay.servePending(c, () => this.turnPendingFor(c)); }
 
   /** Tell a seat that its `turn-pending` answer changed (SPEC 14.3 turn notice), over the serve
    *  connection that holds this instance's reply rows. The notice carries no turn and the seat

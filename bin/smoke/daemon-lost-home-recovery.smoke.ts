@@ -107,7 +107,8 @@
  *    <home> is owned by uid <foreign>, not this account (uid <me>); nothing was changed | real install: CONFLICT: <home> is
  *    owned by uid <foreign>, not this account (uid <me>); nothing was changed | receipt: absent | mode after both: 755 |
  *    owner after both: <foreign> | foreign-owned left: 0 | control, owned by this account: recovered`. If unshare or
- *    newuidmap is missing, or the chown fails, it prints `NOT REACHED: <what> is not available` and fails;
+ *    newuidmap is missing, or the chown fails, it prints `NOT REACHED: <what> is not available` and fails. GitHub's hosted Ubuntu
+ *    refuses a chown inside a user namespace, so there the same chown and rmdir of that one empty folder run through sudo;
  *  - the remedy as one shell word: the exported unlistableHome for <root>/a b'c/daemon at 0100. Its remedy quotes the path,
  *    and the command between its backticks, run through sh, sets that folder to 0700. Its control, in the same cell: a
  *    plain path, left unquoted. Printed, the backticks and quotes being the remedy's own: `REMEDY at 0100, a path with a space
@@ -403,6 +404,13 @@ try {
     const refused = `PERMISSION_DENIED: ${home} has mode 0755, not 0700`;
     assert.equal(line, `ROW an empty home at 0755 | dry run: ${refused} | real install: ${refused} | receipt: absent | mode after: 755`);
     chmodSync(home, 0o700);
+    // Uninstall in the same explicit folder, empty at 0700: both forms name that folder in each command of the remedy.
+    for (const flag of ["--dry-run", "--yes"]) {
+      const refusedEmpty = call("uninstall", flag);
+      assert.deepEqual([refusedEmpty.error?.code, refusedEmpty.error?.message, refusedEmpty.error?.remedy], ["CONFLICT", "The daemon folder is empty. Nothing was removed.",
+        `Run \`cotal daemon install --daemon-home ${home}\` to rebuild the local state. If it succeeds, run \`cotal daemon uninstall --daemon-home ${home}\` again.`], flag);
+      assert.deepEqual([readdirSync(home), modeOf(home)], [[], "700"], flag);
+    }
     assert.equal(call("install").result?.recovered, true);
     assert.ok(existsSync(receipt));
   }
@@ -684,23 +692,26 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
         console.log(`  ${line}`);
         assert.equal(line, `ROW a default home holding its Node at 0755 | dry run: CONFLICT: ${conflict} | real install: recovered | receipt: written | mode after the dry run: 755 | mode after the real install: 700`);
       }
-      // A home owned by another account, made and removed inside one user namespace in this run's temp root: both refuse it at
-      // the command's read. Its control is a home this account owns.
+      // A home owned by another account, made and removed inside one user namespace in this run's temp root, or through sudo on a
+      // GitHub-hosted machine: both refuse it at the command's read. Its control is a home this account owns.
       {
-        const inNamespace = (command: string) => spawnSync("unshare", ["--map-root-user", "--map-auto", "sh", "-c", command], { encoding: "utf8" });
-        const tool = spawnSync("sh", ["-c", "command -v unshare && command -v newuidmap"], { encoding: "utf8" });
+        const hosted = process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
+        const how = hosted ? "sudo -n" : "unshare --map-root-user --map-auto", tools = hosted ? "sudo" : "unshare or newuidmap";
+        const asRoot = (...argv: string[]) => hosted ? spawnSync("sudo", ["-n", ...argv], { encoding: "utf8" })
+          : spawnSync("unshare", ["--map-root-user", "--map-auto", ...argv], { encoding: "utf8" });
+        const tool = spawnSync("sh", ["-c", hosted ? "command -v sudo" : "command -v unshare && command -v newuidmap"], { encoding: "utf8" });
         if (tool.status !== 0) {
-          console.log("  NOT REACHED: unshare or newuidmap is not available");
-          assert.fail("NOT REACHED: unshare or newuidmap is not available");
+          console.log(`  NOT REACHED: ${tools} is not available`);
+          assert.fail(`NOT REACHED: ${tools} is not available`);
         }
         rmSync(defaultHome, { recursive: true, force: true });
         mkdirSync(defaultHome, { mode: 0o755 });
         chmodSync(defaultHome, 0o755);
-        const chown = inNamespace(`chown 1:1 '${defaultHome}'`);
+        const chown = asRoot("chown", "1:1", defaultHome);
         const foreign = lstatSync(defaultHome).uid, me = process.geteuid!();
         if (chown.status !== 0 || foreign === me) {
-          console.log("  NOT REACHED: a chown inside unshare --map-root-user --map-auto is not available");
-          assert.fail(`NOT REACHED: a chown inside unshare --map-root-user --map-auto is not available: ${chown.stderr}`);
+          console.log(`  NOT REACHED: a chown through ${how} is not available`);
+          assert.fail(`NOT REACHED: a chown through ${how} is not available: ${chown.stderr}`);
         }
         let dry: ReturnType<typeof call>, real: ReturnType<typeof call>, afterDry: string, afterReal: string, ownerAfter: number, receiptAfter: string;
         try {
@@ -712,8 +723,8 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
           receiptAfter = receiptNow();
           assert.equal(readdirSync(defaultHome).length, 0, "the foreign-owned home stays empty");
         } finally {
-          const removed = inNamespace(`rmdir '${defaultHome}'`);
-          assert.equal(removed.status, 0, `the foreign-owned home is removed inside its namespace: ${removed.stderr}`);
+          const removed = asRoot("rmdir", defaultHome);
+          assert.equal(removed.status, 0, `the foreign-owned home is removed through ${how}: ${removed.stderr}`);
         }
         let left = 0;
         const walk = (dir: string) => {

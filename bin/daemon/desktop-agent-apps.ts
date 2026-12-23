@@ -101,7 +101,8 @@ const OUTPUT_GRACE_MS = 1_000;
 
 interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly cancelled?: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string; readonly codexRoot?: string }
 
-/** Run a child with no terminal and report each output line. On POSIX it leads its own session, so a script that looks for
+/** Run a child with no terminal and report each output line. A failed spawn rejects with Node's error without reading streams,
+ *  piping input or starting any watches. On POSIX the child leads its own session, so a script that looks for
  *  /dev/tty finds none. The first time limit, cancel or lost caller fixes the stop's cause when it comes. If Cotal has not seen
  *  the child's own exit by then, it kills the child at once: its whole process group on Linux and macOS, and on Windows as
  *  kill() below does. The run then reports a time limit as timed out and a cancel as cancelled unless the child exited with code
@@ -116,6 +117,15 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
+    child.once("error", error => {
+      if (child.pid !== undefined) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer); clearTimeout(grace); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel);
+      }
+      reject(error);
+    });
+    if (child.pid === undefined) return;
     const tail: string[] = [];
     // The stop's cause: the first time limit, cancel or lost caller, fixed when it comes.
     let stoppedBy: "time-limit" | "cancel" | "caller-gone" | undefined;
@@ -187,7 +197,6 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
       resolve({ code, timedOut: stopped && stoppedBy === "time-limit", cancelled: stopped && stoppedBy === "cancel" && code !== 0, tail: [...tail], blockedFolder });
     };
     child.once("exit", code => { exited = true; exitCode = code; if (stoppedBy) armGrace(); });
-    child.once("error", error => { if (settled) return; settled = true; clearTimeout(timer); clearTimeout(grace); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel); reject(error); });
     child.once("close", code => settle(code));
     if (opts.signal?.aborted) cancel(); else opts.signal?.addEventListener("abort", cancel, { once: true });
   });
@@ -370,6 +379,8 @@ export function serviceAgentAppBinDirs(os: "darwin" | "linux", home = userHome()
 
 /** Run the maker's installer: on macOS and Linux its script is downloaded with curl and piped to the
  *  shell the maker names, as its instructions say; on Windows PowerShell downloads and runs it.
+ *  If curl does not start, refuse the download without starting the shell. If the shell does not start,
+ *  stop the curl that was going to feed it.
  *  The installer runs with the PATH the account has once the app adds its folder (prepended on macOS
  *  and Linux as the startup line does, appended on Windows as the user PATH is), so an installer
  *  that checks the PATH it runs with does not stop to ask about it with no terminal. One that reads
@@ -409,16 +420,23 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
   const shell = resolveOnPath(installer.shell ?? "sh", env);
   if (!curl || !shell) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${!curl ? "curl" : installer.shell} is not on this account's PATH, and the installer needs it`);
   const download = spawn(curl, ["-fsSL", "--proto", "=https", "--tlsv1.2", installer.script], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const downloaded = new Promise<number | null>(resolve => {
+    download.once("error", () => resolve(-1));
+    if (download.pid !== undefined) download.once("close", resolve);
+  });
+  if (download.pid === undefined) {
+    await downloaded;
+    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}`);
+  }
   let downloadError = "";
   download.stderr.on("data", (chunk: Buffer) => { downloadError = shownLine(chunk.toString("utf8")) || downloadError; });
-  const downloaded = new Promise<number | null>(resolve => { download.once("error", () => resolve(-1)); download.once("close", resolve); });
   const waitForDownload = async () => {
     const timer = new AbortController();
     try { return await Promise.race([downloaded, delay(OUTPUT_GRACE_MS, undefined, { signal: timer.signal })]); }
     finally { timer.abort(); }
   };
   let code: number | null | undefined;
-  let ran: Ran;
+  let ran: Ran | undefined;
   let sent = false;
   try {
     ran = await run(shell, [], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}), input: download.stdout });
@@ -426,18 +444,19 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
     sent = download.stdout.readableEnded;
   } finally {
     // Curl runs outside the installer's process group, so stopping the shell does not stop the download.
+    if (ran === undefined) download.kill("SIGKILL");
     code = await waitForDownload();
-    if (code === undefined) {
+    if (code === undefined && ran !== undefined) {
       download.kill("SIGKILL");
       code = await waitForDownload();
-      if (code === undefined) {
-        download.stdout.destroy();
-        download.stderr.destroy();
-        download.unref();
-      }
+    }
+    if (code === undefined) {
+      download.stdout.destroy();
+      download.stderr.destroy();
+      download.unref();
     }
   }
-  // The installer's own result stands when a stop or another signal ended it, or when it ended by itself before the download did.
+  // The installer's own result stands when a stop or another signal ended it, or when it exited before curl's output ended.
   // Otherwise the download is refused unless curl exited 0. `code` is undefined when curl has not closed, which a process it
   // started can cause by keeping its error output open, so curl's own exit decides then.
   if (!ran.timedOut && ran.code !== null && sent && (code ?? download.exitCode) !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
@@ -622,7 +641,7 @@ export const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed 
  *  run() kills it, and the sign-in refuses as cancelled once run() settles after the login's exit, unless it exited with code
  *  0, or at once if the login had not started. A login its time limit stopped first fails as timed out. A login whose exit
  *  Cotal saw before a cancel or its time limit ends on its own exit code. With neither, the sign-in ends once the login has
- *  exited and closed its output. */
+ *  exited and closed its output. A failed spawn instead passes through Node's error. */
 async function signInAgentApp(name: string, emit: Emit, service: boolean, attempt?: SignInAttempt): Promise<AgentApp> {
   const app = declared(name);
   const login = app.install?.signIn?.login;

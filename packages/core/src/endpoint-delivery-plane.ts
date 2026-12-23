@@ -166,12 +166,13 @@ export class EndpointDeliveryPlane {
     /** Composition-root hook: the daemon-served endpoints' bind (A1). `adopt` binds a candidate
      *  serve credential for one endpoint and answers what bound; the daemon's own JetStream manager is
      *  passed for the bind's leader reads. `state` answers `serveState`. `holders` answers
-     *  `artifactHolders`, read-only, for an endpoint that keeps an artifact index. Absent means the
-     *  daemon serves no endpoint, and every op refuses loudly. */
+     *  `artifactHolders` and `usage` answers `artifactUsage`, both read-only, for an endpoint that
+     *  keeps an artifact index. Absent means the daemon serves no endpoint, and every op refuses loudly. */
     servedEndpoints?: {
       adopt: (endpoint: string, adoptionOpId: string, jsm: JetStreamManager) => Promise<unknown>;
       state: (endpoint: string) => unknown;
       holders?: (endpoint: string) => Promise<unknown>;
+      usage?: (endpoint: string) => Promise<unknown>;
     };
   };
   private deliveryLimitRead?: { at: number; stamp: string };
@@ -752,7 +753,7 @@ export class EndpointDeliveryPlane {
     // Membership inventory and exact session evictions run outside the in-order admin chain.
     this.deliveryAdminServeSub = this.parts.controlPlane.serveControl(CONTROL_DELIVERY_ADMIN, (req) => this.handleDeliveryAdmin(req), {
       boundReply: true,
-      concurrent: (req) => req.op === "lifecycleMemberships" || req.op === "evictSessionConnections",
+      concurrent: (req) => req.op === "lifecycleMemberships" || req.op === "evictSessionConnections" || req.op === "artifactUsage",
     });
   }
 
@@ -760,7 +761,8 @@ export class EndpointDeliveryPlane {
    *  endpoint's serve credential and binds it only after the daemon's own checks; `serveState` reports
    *  what is bound now, with the bound credential's fingerprint and the adoption op id, and is
    *  read-only. `artifactHolders` reports what the endpoint's artifact index holds and which store it
-   *  belongs to, from a fresh scan, and is read-only too. */
+   *  belongs to, and `artifactUsage` how many bytes of files each owner keeps there and has begun to
+   *  upload, both from a fresh scan and read-only too. */
   private async deliveryServedEndpoint(req: ControlRequest): Promise<ControlReply> {
     if (!this.plane3?.servedEndpoints)
       return { ok: false, error: `${req.op}: this daemon serves no endpoint (start it with --serve)` };
@@ -768,10 +770,11 @@ export class EndpointDeliveryPlane {
     if (!endpoint) return { ok: false, error: `${req.op}: endpoint must be a non-blank string` };
     try {
       if (req.op === "serveState") return { ok: true, data: this.plane3.servedEndpoints.state(endpoint) };
-      if (req.op === "artifactHolders") {
-        const holders = this.plane3.servedEndpoints.holders;
-        if (holders === undefined) return { ok: false, error: `artifactHolders: ${endpoint} keeps no artifact index on this daemon` };
-        return { ok: true, data: await holders(endpoint) };
+      if (req.op === "artifactHolders" || req.op === "artifactUsage") {
+        const { holders, usage } = this.plane3.servedEndpoints;
+        const read = req.op === "artifactHolders" ? holders : usage;
+        if (read === undefined) return { ok: false, error: `${req.op}: ${endpoint} keeps no artifact index on this daemon` };
+        return { ok: true, data: await read(endpoint) };
       }
       if (this.plane3.startupComplete?.() === false)
         return { ok: false, error: "adoptEndpointCreds: this daemon has not finished starting; nothing adopted" };
@@ -843,7 +846,7 @@ export class EndpointDeliveryPlane {
         : { ok: true, data: { delivery, membership } };
     }
     if (req.op === "evictSessionConnections") return this.deliveryEvictSessionConnections(req);
-    if (req.op === "adoptEndpointCreds" || req.op === "serveState" || req.op === "artifactHolders") return this.deliveryServedEndpoint(req);
+    if (req.op === "adoptEndpointCreds" || req.op === "serveState" || req.op === "artifactHolders" || req.op === "artifactUsage") return this.deliveryServedEndpoint(req);
     if (req.op === "evictPrincipal") return this.deliveryEvictPrincipal(req);
     if (req.op === "evictPrincipals") {
       // The same executor over a SET: one shared sweep instead of one request and one scan per

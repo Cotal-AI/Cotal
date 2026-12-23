@@ -20,7 +20,10 @@ import { legacyPluginChannelFilters, PLUGIN_CHANNEL_ROOT, type ChannelRoute } fr
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
 import { pluginChannelProjectionSubject } from "./provision-service-permissions.js";
 
-/** Fence the legacy reserved subjects and exact legacy history reads in routed spaces. */
+/** Fence the legacy reserved subjects and exact legacy history reads in routed spaces. With `enabled`
+ *  true it returns `permissions` with those deny rows added, and throws unless both `pub.allow` and
+ *  `sub.allow` are explicit and nonempty. With `enabled` false or undefined it returns `permissions`
+ *  unchanged. */
 export function withLegacyPluginChannelDeny(space: string, permissions: Record<string, unknown>, enabled?: boolean): Record<string, unknown> {
   if (!enabled) return permissions;
   const reserved = legacyPluginChannelFilters(space);

@@ -1,18 +1,18 @@
 /**
  * `cotal_artifact_fetch`: read an artifact attached in a channel and save it in the session's workspace.
  *
- * The bytes come through `fetchArtifact`, which verifies them against the digest asked for, so a file
- * is never written for bytes that do not match. The file goes to
- * `<workspace root>/.cotal/attachments/<digest hex>/<name>` through the private writer: mode 0600, and
+ * The bytes come through `fetchArtifactTo`, a piece at a time, into a private temporary file beside the
+ * target, so a large file is never held in memory. The file gets its name only after its bytes matched the
+ * digest asked for. It goes to `<workspace root>/.cotal/attachments/<digest hex>/<name>`: mode 0600, and
  * a symbolic link or another user's file at the target is refused. The directories are made one at a
- * time, 0700, refusing a link or a non-directory on the way (`ensureDirNoSymlink`), and right before
- * each write the directory's real path must still be that path under the real workspace root. The
- * attachments folder holds an ignore file for everything in it, so a fetched file never shows in the
- * workspace's commits.
+ * time, 0700, refusing a link or a non-directory on the way (`ensureDirNoSymlink`), and right before the
+ * temporary file is made and again before it gets its name, the directory's real path must still be that
+ * path under the real workspace root. The attachments folder holds an ignore file for everything in it, so
+ * a fetched file never shows in the workspace's commits.
  *
  * Narrow by design, as `ensureDirNoSymlink` is: this closes a pre-planted link and any link present at
  * the final check. A process of the same user that swaps a directory for a link between that check
- * and the no-follow open of the file can still redirect the write; Node has no `openat`, and the
+ * and the open or the rename can still redirect the write; Node has no `openat`, and the
  * directories are private to that user under the user's own workspace.
  *
  * The workspace root is the one the launcher passes in `COTAL_WORKSPACE_ROOT`, an absolute path. A
@@ -24,13 +24,13 @@
  * person's project, and it sends from the folder the conversation works in.
  */
 import { constants, realpathSync } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import {
-  AGENT_TURN_IMAGE_TYPES, ARTIFACT_MAX_BYTES, ARTIFACTS_CAPABILITY, assertValidChannel, channelInAllow,
-  confirmAttach, createPrivateRecord, ensureDirNoSymlink, fetchArtifact, hardenPrivate, isConcreteChannel,
-  putArtifact, writeSecretFile, type ArtifactsCaller, type Part,
+  AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, assertValidChannel, channelInAllow,
+  confirmAttach, createPrivateFileParts, createPrivateRecord, ensureDirNoSymlink, fetchArtifactTo, hardenPrivate, isConcreteChannel,
+  putArtifact, type ArtifactsCaller, type ArtifactSource, type Part,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
@@ -87,7 +87,7 @@ export function attachmentFileName(name: string): string {
  *  swapped in on the way since the directories were made. Call right before a write into `dir`. */
 function assertContained(root: string, dir: string, ...segments: string[]): void {
   if (realpathSync.native(dir) !== join(realpathSync.native(root), ...segments))
-    throw new Error(`${dir} no longer resolves inside the workspace (a link was put on the way); nothing was written`);
+    throw new Error(`${dir} no longer resolves inside the workspace (a link was put on the way); no file was saved there`);
 }
 
 /** Make the folders an artifact is saved in, and the attachments folder's ignore file, and return where
@@ -126,8 +126,8 @@ export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined, folders?: 
     title: "Cotal: fetch an attached artifact",
     description:
       "Fetch an artifact attached in a channel you may read, and save it in your workspace. Give its digest (`sha256:<64 hex>`) and the channel. " +
-      "The bytes are checked against the digest before anything is written. The file is saved private to you at `.cotal/attachments/<hex>/<name>` " +
-      `under your workspace, and the reply gives its path, name, media type and size. An image (PNG, JPEG, GIF or WebP) up to ${ARTIFACT_FETCH_IMAGE_MAX_BYTES / (1024 * 1024)} MiB ` +
+      "The file is saved private to you at `.cotal/attachments/<hex>/<name>` under your workspace, once its bytes are checked against the digest. " +
+      `The reply gives its path, name, media type and size. An image (PNG, JPEG, GIF or WebP) up to ${ARTIFACT_FETCH_IMAGE_MAX_BYTES / (1024 * 1024)} MiB ` +
       "is also returned as an image where your host shows tool images; otherwise read it from the path.",
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
     schema: {
@@ -137,24 +137,32 @@ export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined, folders?: 
     async run(agent, config, { digest, channel }: { digest: string; channel: string }): Promise<ToolResult> {
       let root: string;
       try { root = attachmentsRoot(folders ? { COTAL_WORKSPACE_ROOT: folders.save } : env ?? process.env); } catch (e) { return err(`cotal_artifact_fetch: ${(e as Error).message}`); }
-      let got: Awaited<ReturnType<typeof fetchArtifact>>;
-      try { got = await fetchArtifact(caller(agent, config.space), digest, channel); }
-      catch (e) { return err(`cotal_artifact_fetch: ${(e as Error).message}`); }
-      let path: string;
+      let saving: { path: string; beforeWrite: () => void; file: ReturnType<typeof createPrivateFileParts> } | undefined;
+      const image: Uint8Array[] = [];
+      let head: Awaited<ReturnType<typeof fetchArtifactTo>>;
       try {
-        const target = attachmentPath(root, digest, got.name);
-        path = target.path;
-        target.beforeWrite();
-        writeSecretFile(path, Buffer.from(got.bytes));
+        head = await fetchArtifactTo(caller(agent, config.space), digest, channel, ({ name, mediaType, size }) => {
+          const target = attachmentPath(root, digest, name);
+          target.beforeWrite();
+          const file = createPrivateFileParts(target.path);
+          saving = { ...target, file };
+          const shown = (AGENT_TURN_IMAGE_TYPES as readonly string[]).includes(mediaType) && size <= ARTIFACT_FETCH_IMAGE_MAX_BYTES;
+          return (piece) => { file.write(piece); if (shown) image.push(piece); };
+        });
       } catch (e) {
+        saving?.file.discard();
+        return err(`cotal_artifact_fetch: ${(e as Error).message}`);
+      }
+      const { path, beforeWrite, file } = saving!;
+      try { beforeWrite(); file.publish(); }
+      catch (e) {
+        file.discard();
         return err(`cotal_artifact_fetch: the artifact was fetched and verified but not saved: ${(e as Error).message}`);
       }
-      const result = { path, name: got.name, mediaType: got.mediaType, size: got.bytes.byteLength };
-      const image = (AGENT_TURN_IMAGE_TYPES as readonly string[]).includes(got.mediaType) && got.bytes.byteLength <= ARTIFACT_FETCH_IMAGE_MAX_BYTES;
       return {
-        text: `Saved ${JSON.stringify(got.name)} (${got.mediaType}, ${result.size} bytes) to ${path}.`,
-        structured: result,
-        ...(image ? { images: [{ data: Buffer.from(got.bytes).toString("base64"), mimeType: got.mediaType }] } : {}),
+        text: `Saved ${JSON.stringify(head.name)} (${head.mediaType}, ${head.size} bytes) to ${path}.`,
+        structured: { path, name: head.name, mediaType: head.mediaType, size: head.size },
+        ...(image.length > 0 ? { images: [{ data: Buffer.concat(image).toString("base64"), mimeType: head.mediaType }] } : {}),
       };
     },
   };
@@ -173,9 +181,11 @@ function requireWorkspaceFile(workspace: string, path: string, home: string | un
   if (home !== undefined && isInside(home, path)) throw new Error("the file is in the Cotal home, which holds the sign-in for this computer; only fetched attachments are sent from it");
 }
 
-/** Read the checked file through one descriptor, with a bound even if it grows while read. `cotalHome` is
- *  a personal app conversation's {@link AttachmentFolders.save}. */
-async function readWorkspaceFile(root: string, path: string, cotalHome?: string): Promise<Buffer> {
+/** The checked file, read through one descriptor that stays open until {@link WorkspaceFile.close}. */
+interface WorkspaceFile extends ArtifactSource { close(): Promise<void> }
+
+/** Open the file to send. `cotalHome` is a personal app conversation's {@link AttachmentFolders.save}. */
+async function openWorkspaceFile(root: string, path: string, cotalHome?: string): Promise<WorkspaceFile> {
   const workspace = await realpath(root);
   const home = cotalHome === undefined ? undefined : await realpath(cotalHome);
   const target = await realpath(isAbsolute(path) ? path : `${workspace}${sep}${path}`);
@@ -189,20 +199,40 @@ async function readWorkspaceFile(root: string, path: string, cotalHome?: string)
       throw new Error("the file changed before it could be read");
     // On Linux the descriptor's real path also detects an ancestor swapped during open.
     if (process.platform === "linux") requireWorkspaceFile(workspace, await realpath(`/proc/self/fd/${file.fd}`), home);
-    if (opened.size > ARTIFACT_MAX_BYTES) throw new Error(`the file exceeds the ${ARTIFACT_MAX_BYTES}-byte artifact limit`);
-    const bytes = Buffer.allocUnsafe(Number(opened.size) + 1);
-    let offset = 0;
-    while (offset < bytes.length) {
-      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-    }
-    if (offset === 0) throw new Error("an artifact must hold at least one byte");
-    if (offset === bytes.length) throw new Error("the file grew while it was read");
-    return bytes.subarray(0, offset);
-  } finally {
+    const size = Number(opened.size);
+    if (size === 0) throw new Error("an artifact must hold at least one byte");
+    return fileSource(file, size);
+  } catch (e) {
     await file.close();
+    throw e;
   }
+}
+
+/** The first `size` bytes of an open file. The first read that reaches their end refuses a file that grew. */
+function fileSource(file: FileHandle, size: number): WorkspaceFile {
+  let whole = false;
+  const readAt = async (offset: number, length: number): Promise<Buffer> => {
+    const bytes = Buffer.allocUnsafe(length);
+    let got = 0;
+    while (got < length) {
+      const { bytesRead } = await file.read(bytes, got, length - got, offset + got);
+      if (bytesRead === 0) break;
+      got += bytesRead;
+    }
+    return bytes.subarray(0, got);
+  };
+  return {
+    size,
+    read: async (offset, length) => {
+      const bytes = await readAt(offset, length);
+      if (!whole && offset + length === size) {
+        if ((await readAt(size, 1)).length > 0) throw new Error("the file grew while it was read");
+        whole = true;
+      }
+      return bytes;
+    },
+    close: () => file.close(),
+  };
 }
 
 type SendArtifactArgs = { channel: string; path: string; text?: string; name?: string; mediaType?: string };
@@ -228,15 +258,18 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
       if (root === undefined) return err("cotal_artifact_send: this session has no workspace root to send attachments from");
       const endpoint = caller(agent, config.space);
       let upload: Awaited<ReturnType<typeof putArtifact>>;
+      let file: WorkspaceFile | undefined;
       try {
         assertValidChannel(channel);
         if (!isConcreteChannel(channel)) throw new Error("choose one concrete channel to post to");
         if (!channelInAllow(config.allowPublish, channel)) throw new Error(`you may not post to #${channel} (outside allowPublish)`);
-        const bytes = await readWorkspaceFile(root, path, folders?.save);
+        file = await openWorkspaceFile(root, path, folders?.save);
         await agent.whenConnected();
-        upload = await putArtifact(endpoint, bytes, { name, mediaType });
+        upload = await putArtifact(endpoint, file, { name, mediaType });
       } catch (e) {
         return err(`cotal_artifact_send: no post attempted: ${(e as Error).message}`);
+      } finally {
+        await file?.close();
       }
 
       const { digest, size } = upload;

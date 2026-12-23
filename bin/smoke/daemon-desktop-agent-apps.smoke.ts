@@ -228,11 +228,24 @@
  *  next app change admitted; with the caller still present, the same stalled download reports the installer time limit. COUNT
  *      installer_download_lost_caller outcome=OPERATION_FAILED stopped=1 curl_gone=1 on_time=1 next_ok=1 control_ok=1
  *  Each download cell adds one check, bringing the Linux total from 261 to 271.
+ *  Four Linux regression cells run the shipped requests in separate processes with a lowered descriptor limit and no fixture
+ *  error listener. They exhaust descriptors at the named spawn and release descriptors in the control.
+ *  The status reader rejects, and the same status failure in an app listing reads as unknown. If the shell cannot start,
+ *  the installer reaps its already-started download and the request reports an operation failure. If curl cannot start,
+ *  the request refuses before starting a shell.
+ *      COUNT spawn_emfile_sign_in error=EMFILE survived=1 control=signed-in
+ *      COUNT spawn_emfile_status error=status-did-not-run reading=auth-unknown survived=1 control=in
+ *      COUNT spawn_emfile_shell error=OPERATION_FAILED curl_gone=1 survived=1 control=installed
+ *      COUNT spawn_emfile_curl error=DEPENDENCY_UNAVAILABLE shell_started=0 survived=1 control=installed
+ *  The fifth cell is a compatibility control: removing curl after PATH lookup already led to a prompt download refusal
+ *  at 0abfda39. Its paired trial keeps curl in place and installs normally.
+ *      COUNT spawn_enoent_curl error=DEPENDENCY_UNAVAILABLE shell_left=0 survived=1 control=installed
+ *  Each spawn cell adds one check, bringing the Linux total from 271 to 276.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpsServer } from "node:https";
 import { createConnection, createServer, type Socket } from "node:net";
 import { once } from "node:events";
@@ -495,6 +508,7 @@ async function endedInstallerCells(curlPath: string, key: Buffer, certPath: stri
       const fields = `installer_download_${cell} outcome=${result.outcome} curl=${curl}${held ? ` helper=${Number(helper)}` : ""} curl_gone=${Number(result.curlGone)} on_time=${Number(onTime)} control_ok=${Number(controlOk)}`;
       console.log(`  COUNT ${fields}`);
       check((refused ? result.outcome === "DEPENDENCY_UNAVAILABLE" && result.downloadRefusal : result.outcome === "ok" && result.version === "9.8.7")
+        && (cell !== "held_refused" || result.curlExit === 22)
         && result.shellCode === 0 && result.curlGone && onTime && controlOk && curl === expected && helper === held,
       `${fields}; curl closed ${Math.round(result.curlAfterShell ?? -1)} ms and the reply came ${Math.round(result.afterShellExit ?? -1)} ms after the shell's exit; ${result.message}`);
     }
@@ -1586,13 +1600,119 @@ const PRIVATE_ORG = "Synthetic Organisation Name";
 
 const STATUS_CELLS = 59;
 
+type SpawnCell = "sign-in" | "status" | "shell" | "curl" | "curl-missing";
+
+type NativeSpawnOptions = { file: string; args: string[] };
+
+function spawnWithFullDescriptors(control: boolean, start: () => number): number {
+  const descriptors: number[] = [];
+  try {
+    try {
+      while (descriptors.length < 64) descriptors.push(openSync("/dev/null", "r"));
+      assert.fail("descriptor limit not reached");
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EMFILE") throw error; }
+    if (control) for (const fd of descriptors.splice(-16)) closeSync(fd);
+    return start();
+  } finally { for (const fd of descriptors) closeSync(fd); }
+}
+
+async function spawnFailureWorker(cell: SpawnCell, control: boolean) {
+  assert.match(readFileSync("/proc/self/limits", "utf8"), /^Max open files\s+64\s/m);
+  const target = isolated(`spawn-${cell}`);
+  Object.assign(process.env, target.env);
+  const executable = join(target.dir, "native", "probe-harness");
+  const curlPath = join(target.dir, "native", "curl");
+  const harness = '#!/bin/sh\ncase "$1" in --version) echo 9.8.7;; login|status) exit 0;; *) exit 2;; esac\n';
+  if (cell === "sign-in" || cell === "status") writeFileSync(executable, harness, { mode: 0o700 });
+  writeFileSync(curlPath, cell === "shell" && !control ? "#!/bin/sh\nexec sleep 40\n"
+    : `#!/bin/sh\ncat <<'INSTALL'\ncat > '${executable}' <<'HARNESS'\n${harness}HARNESS\nchmod 700 '${executable}'\nINSTALL\n`, { mode: 0o700 });
+  assert(extensionsManifestPath().startsWith(`${target.dir}/`));
+  saveExtensionsManifest({ extensions: [{
+    pkg: "probe-harness", version: "1.0.0", commands: [], provides: [{ kind: "connector", name: "probe-harness" }],
+    connectors: [{ name: "probe-harness", requires: ["probe-harness"], eventPlane: false, install: {
+      title: "Probe harness", maker: "Probe", installers: { linux: {
+        script: "https://127.0.0.1/install", shell: "sh", binDir: "~/.local/bin",
+      } }, ...(cell === "sign-in" || cell === "status" ? { signIn: { login: ["probe-harness", "login", "test"], status: ["probe-harness", "status", "test"] } } : {}),
+    } }],
+  }] });
+
+  const proto = ChildProcess.prototype as ChildProcess & { spawn(options: NativeSpawnOptions): number };
+  const spawnProcess = proto.spawn;
+  let download: ChildProcess | undefined, installer: ChildProcess | undefined, attempts = 0, missingCurlPipes = false;
+  proto.spawn = function (this: ChildProcess, options) {
+    const installerShell = basename(options.file) === "sh" && options.args.length === 1;
+    const isCurl = options.file === curlPath;
+    if (installerShell) installer = this;
+    if (isCurl) download = this;
+    const failHere = cell === "shell" ? installerShell : cell === "curl" || cell === "curl-missing" ? isCurl
+      : options.file === executable && options.args[1] === (cell === "sign-in" ? "login" : "status");
+    if (!failHere) return spawnProcess.call(this, options);
+    attempts++;
+    const start = () => spawnProcess.call(this, options);
+    if (cell !== "curl-missing") return spawnWithFullDescriptors(control, start);
+    if (!control) unlinkSync(curlPath);
+    const result = start();
+    missingCurlPipes = !!this.stdout && !!this.stderr;
+    return result;
+  };
+  let error = "none", reading: string | undefined, state: string | undefined;
+  try {
+    if (cell === "status") {
+      try { state = (await statusReading(["probe-harness", "status", "test"], executable, target.env.PATH!)).reading; }
+      catch (failure) { assert.equal((failure as Error).message, "the status command did not run"); error = "status-did-not-run"; }
+      const listing = await agentAppRequest({ op: "agent-apps" }, "local", () => {});
+      reading = "apps" in listing ? listing.apps.find(app => app.name === "probe-harness")?.state : undefined;
+    } else {
+      const result = await agentAppRequest({ op: cell === "sign-in" ? "agent-app-sign-in" : "agent-app-install", name: "probe-harness" }, "local", () => {});
+      state = "app" in result ? result.app.state : undefined;
+    }
+  } catch (failure) {
+    error = (failure as NodeJS.ErrnoException).code ?? "unexpected";
+    if (cell === "curl" || cell === "curl-missing") assert.match((failure as Error).message, /^the installer could not be downloaded/);
+  }
+  finally { proto.spawn = spawnProcess; }
+  assert.equal(attempts, cell === "status" ? 2 : 1);
+  if (cell === "curl-missing" && !control) assert(missingCurlPipes, "missing curl spawn must leave pipes for this cell");
+  const pid = download?.pid;
+  const curlGone = pid !== undefined && !existsSync(`/proc/${pid}`);
+  if (cell === "shell" && pid !== undefined && !curlGone) process.kill(pid, "SIGKILL");
+  const shellLeft = installer?.pid !== undefined && existsSync(`/proc/${installer.pid}`);
+  console.log(JSON.stringify({ error, reading, state, curlGone, shellStarted: installer !== undefined, shellLeft }));
+}
+
+function spawnFailureCells() {
+  const prlimit = ["/usr/bin/prlimit", "/bin/prlimit"].find(existsSync);
+  assert(prlimit, "spawn failure cells require prlimit");
+  for (const cell of ["sign-in", "status", "shell", "curl", "curl-missing"] as const) {
+    const trial = (control: boolean) => {
+      const result = spawnSync(prlimit, ["--nofile=64:64", "--", process.execPath, ...process.execArgv,
+        fileURLToPath(import.meta.url), "--spawn-failure", cell, control ? "free" : "full"], { encoding: "utf8", timeout: 8_000 });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, `${cell} ${control ? "control" : "failed spawn"} process did not exit normally: ${result.stderr}`);
+      return JSON.parse(result.stdout.trim()) as { error: string; reading?: string; state?: string; curlGone: boolean; shellStarted: boolean; shellLeft: boolean };
+    };
+    const failed = trial(false), control = trial(true);
+    const field = cell === "status" ? ` reading=${failed.reading}` : cell === "shell" ? ` curl_gone=${Number(failed.curlGone)}`
+      : cell === "curl" ? ` shell_started=${Number(failed.shellStarted)}` : cell === "curl-missing" ? ` shell_left=${Number(failed.shellLeft)}` : "";
+    const name = cell === "curl-missing" ? "spawn_enoent_curl" : `spawn_emfile_${cell.replace("-", "_")}`;
+    const line = `${name} error=${failed.error}${field} survived=1 control=${control.state}`;
+    console.log(`  COUNT ${line}`);
+    check(control.error === "none" && (cell === "sign-in" ? failed.error === "EMFILE" && control.state === "signed-in"
+      : cell === "status" ? failed.error === "status-did-not-run" && failed.reading === "auth-unknown" && control.state === "in"
+      : cell === "shell" ? failed.error === "OPERATION_FAILED" && failed.curlGone && control.state === "installed"
+      : failed.error === "DEPENDENCY_UNAVAILABLE" && (cell === "curl-missing" ? !failed.shellLeft : !failed.shellStarted) && control.state === "installed"), line);
+  }
+}
+
 const focused = new Map([
   ["--owned-install", ownedInstall], ["--deferred-pickup", checkAgainAfterSeat],
   ["--startup-during-install", startupDuringInstall], ["--bridge-crash", bridgeDeathDuringInstall],
 ]).get(process.argv[2] ?? "");
 
 try {
-  if (process.argv[2] === "--installer-lost-caller") {
+  if (process.argv[2] === "--spawn-failure") {
+    await spawnFailureWorker(process.argv[3] as SpawnCell, process.argv[4] === "free");
+  } else if (process.argv[2] === "--installer-lost-caller") {
     const [dir, curlPath, keyPath, certPath] = process.argv.slice(3);
     await installerLostCallerWorker(dir!, curlPath!, keyPath!, certPath!);
   } else {
@@ -2088,6 +2208,7 @@ async function standardCells() {
     await ownExitVersion();
     await heldStatusCells();
     await installerDownloadCells();
+    spawnFailureCells();
     await stopAfterOwnExit();
     await stopBeforeExitSeen();
     await stopDecidedWhenItComes();

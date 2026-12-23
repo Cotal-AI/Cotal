@@ -3,6 +3,7 @@
 export {
   DELIVERY_ADMIN_BOOT_WAIT_MS,
   isUnansweredDeliveryAdmin,
+  makeHolderEvictor,
   makeManagerEndpointEvictionEvidence,
   makeManagerEndpointHolderEvictor,
   untilDeliveryAdminAnswers,

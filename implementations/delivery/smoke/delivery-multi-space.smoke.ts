@@ -68,6 +68,7 @@ import { hostKickAuthority } from "../src/kick-authority.js";
 import { REFERENCE_DIRECT_STORE, REFERENCE_MATERIAL_KIND, referenceConfigId, referenceMaterial } from "@cotal-ai/reference-direct-store";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, procMem, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
+import { withRequestAccount } from "./_request-account.js";
 import { deliveryCoverage } from "./_delivery-coverage.js";
 
 const { values } = parseArgs({ options: {
@@ -136,8 +137,10 @@ const spaceCount = MEASURE ? 16 : 4;
 const names = Array.from({ length: spaceCount }, (_, i) => `msd-${tag}-${String.fromCharCode(97 + i)}`);
 const accounts = await Promise.all(names.map((space) => createSpaceAccountAuth(brokerAuth, space)));
 const auths: SpaceAuth[] = accounts.map((account) => composeSpaceAuth(brokerAuth, account));
+const requestAccounts = await Promise.all(auths.map((auth, i) => withRequestAccount(brokerAuth, accounts[i]!, auth)));
+const extraAccounts = requestAccounts.flatMap((r) => r.extraAccounts);
 const config = join(dir, "server.conf");
-writeFileSync(config, serverConfig(brokerAuth, accounts, { transport: { kind: "plaintext" }, port, host: "127.0.0.1", storeDir: join(dir, "js") })
+writeFileSync(config, serverConfig(brokerAuth, accounts, { transport: { kind: "plaintext" }, port, host: "127.0.0.1", storeDir: join(dir, "js"), extraAccounts })
   + `\ndisable_sublist_cache: ${SUBLIST_CACHE === "off"}\n`
   + (profilePort ? `prof_port: ${profilePort}\n` : ""), { mode: 0o600 });
 const nats = spawn("nats-server", ["-c", config], { stdio: ["ignore", "ignore", "pipe"] });
@@ -160,6 +163,7 @@ async function provision(i: number, deliveryExpiresInSeconds = 3600, evictor = t
   const space = names[i]!, auth = auths[i]!;
   await setupSpaceStreams({ servers: address, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   saveSpaceAuth(authDir(root), auth);
+  await requestAccounts[i]!.save(store);
   observers[i] = await mintMembershipObserverCreds(auth, newIdentity());
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, deliveryIds[i]!, "delivery", { expiresInSeconds: deliveryExpiresInSeconds }));
   await store.put(membershipRwCredsKey(space, composition), await mintCreds(auth, newIdentity(), "membership-rw", { expiresInSeconds: 3600 }));
@@ -372,7 +376,7 @@ async function checkTransportPolicy(): Promise<void> {
   const tlsPort = await pickFreePort();
   const tlsAddress = `tls://127.0.0.1:${tlsPort}`;
   const tlsConfig = join(dir, "tls.conf");
-  writeFileSync(tlsConfig, serverConfig(brokerAuth, accounts, { port: tlsPort, storeDir: join(dir, "tls-js"), transport: { kind: "tls-required", certFile, keyFile } }));
+  writeFileSync(tlsConfig, serverConfig(brokerAuth, accounts, { port: tlsPort, storeDir: join(dir, "tls-js"), extraAccounts, transport: { kind: "tls-required", certFile, keyFile } }));
   const tlsBroker = spawn("nats-server", ["-c", tlsConfig], { stdio: "ignore" });
   const release = teardownOnSignal(tlsBroker, dir);
   const oldHome = process.env.COTAL_HOME;
