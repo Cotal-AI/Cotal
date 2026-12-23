@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { computerSpaces, withExitsInARow, withRepairFlag, spacePresentation, computerSummary, spaceRowRefusal, SERVICE_START, spaceStateKnown, surfaceInputs, surfaceState, type SurfaceWord, forTerminal } from "../src/model.ts";
+import { computerSpaces, withHostStartup, withRepairFlag, spacePresentation, computerSummary, spaceRowRefusal, SERVICE_START, spaceStateKnown, surfaceInputs, surfaceState, type SurfaceWord, forTerminal } from "../src/model.ts";
 
 test("a lost machine registration keeps one Repair action after an unconfirmed close", () => {
   const space = { space: "team", desired: true, observed: "not-requested" };
@@ -294,13 +294,13 @@ test("the headline still counts a space whose agent host keeps stopping as start
 
 test("a space row takes the count of exits in a row from its own agent host and from nothing else", () => {
   const row = { space: "slow", desired: true, observed: "starting" };
-  assert.deepEqual(withExitsInARow(row, [{ space: "slow", exitsInARow: 3 }]), { ...row, exitsInARow: 3 });
-  assert.deepEqual(withExitsInARow(row, [{ space: "slow", exitsInARow: 0 }]), { ...row, exitsInARow: 0 }, "zero is a count");
-  assert.equal(withExitsInARow(row, [{ space: "other", exitsInARow: 3 }]), row, "another space's host gives nothing");
-  assert.equal(withExitsInARow(row, [{ space: "slow" }]), row, "a host that reports no count gives nothing");
-  assert.equal(withExitsInARow(row, [{ space: "slow", exitsInARow: "3" }]), row, "only a number counts");
-  assert.equal(withExitsInARow(row, []), row);
-  assert.equal(spacePresentation(withExitsInARow({ ...row, lastRefusal: "Manager is not answering" }, [{ space: "slow", exitsInARow: 2 }])).text, "This space's agent host keeps stopping while it starts. Cotal keeps trying by itself.");
+  assert.deepEqual(withHostStartup(row, [{ space: "slow", exitsInARow: 3 }]), { ...row, exitsInARow: 3 });
+  assert.deepEqual(withHostStartup(row, [{ space: "slow", exitsInARow: 0 }]), { ...row, exitsInARow: 0 }, "zero is a count");
+  assert.equal(withHostStartup(row, [{ space: "other", exitsInARow: 3 }]), row, "another space's host gives nothing");
+  assert.equal(withHostStartup(row, [{ space: "slow" }]), row, "a host that reports no count gives nothing");
+  assert.equal(withHostStartup(row, [{ space: "slow", exitsInARow: "3" }]), row, "only a number counts");
+  assert.equal(withHostStartup(row, []), row);
+  assert.equal(spacePresentation(withHostStartup({ ...row, lastRefusal: "Manager is not answering" }, [{ space: "slow", exitsInARow: 2 }])).text, "This space's agent host keeps stopping while it starts. Cotal keeps trying by itself.");
 });
 
 test("a launch-ready space that asks for a registration repair keeps the headline Working and points the description at the row", () => {

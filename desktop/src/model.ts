@@ -66,7 +66,7 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string }; exitsInARow?: number }
+export interface ComputerSpace { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string }; exitsInARow?: number; unitUnconfirmedSince?: number }
 const SPAWN_SCOPE_REFUSAL = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 const OWN_SPACE_STATE = ["connected", "approval-pending", "removed on this computer"];
 export { CONNECTION_COPY };
@@ -115,6 +115,11 @@ export function spaceConnectionRefused(row: ComputerSpace | undefined): boolean 
 function keepsStopping(row: ComputerSpace): boolean {
   return (row.exitsInARow ?? 0) >= 2 && row.desired && row.observed !== "removed on this computer" && !networkState(row.observed);
 }
+function startupRetryCopy(row: ComputerSpace): string | undefined {
+  if (keepsStopping(row)) return ROW_COPY.keepsStopping;
+  if (row.desired && (row.observed === "starting" || row.observed === "restarting")
+    && row.unitUnconfirmedSince !== undefined && Date.now() - row.unitUnconfirmedSince >= 120_000) return ROW_COPY.cantStartYet;
+}
 const REMOVAL_COPY = {
   running: "Removing this space…",
   failed: { text: "Removing this space from this computer didn't finish. Choose Repair to finish it.", action: "repair", label: "Repair" },
@@ -141,7 +146,10 @@ export function spaceRowRefusal(row: ComputerSpace): (SpaceRowRefusal & { retryi
   if (saved === "no available application") return { text: "No agent app is installed.", action: "apps", label: "Set up agent apps" };
   if (saved === SPACE_ACCESS_UNCONFIRMED) return retrying(ROW_COPY.spaceAccessUnconfirmed);
   if (["not-signed-in", "credential-expired", "not-user-auth"].includes(saved)) return { text: "Sign in again to use this space.", action: "sign-in", label: "Sign in" };
-  if (saved === "Manager is not answering") return keepsStopping(row) ? { text: ROW_COPY.keepsStopping, action: "remove", label: "Remove", retrying: true } : retrying(ROW_COPY.starting);
+  if (saved === "Manager is not answering") {
+    const text = startupRetryCopy(row);
+    return text ? { text, action: "remove", label: "Remove", retrying: true } : retrying(ROW_COPY.starting);
+  }
   if (["unreachable", "account space is currently unavailable"].includes(saved)) return retrying(ROW_COPY.unreachable);
   if (saved.startsWith("disconnect refused")) return retrying(ROW_COPY.removeRefused);
   if (saved.startsWith("local removal could not stop")) return { text: ROW_COPY.removeStopFailed, action: "check", label: "Check again" };
@@ -169,7 +177,8 @@ export function spacePresentation(row: ComputerSpace, ready = false): { word?: S
     if (fix.action === "ask-again") return closedApprovalView(row, ready, fix);
     return fix.retrying ? { word: "Reconnecting", text: fix.text } : { word: "Needs you", text: fix.text, fix };
   }
-  if (keepsStopping(row)) return { word: "Reconnecting", text: ROW_COPY.keepsStopping };
+  const retryCopy = startupRetryCopy(row);
+  if (retryCopy) return { word: "Reconnecting", text: retryCopy };
   const pending = row.machineService === "approval-pending";
   if (row.observed === "removed on this computer") return { text: pending ? ROW_COPY.ownerWaiting : ROW_COPY.removed };
   if (row.observed === "connected" && ready) return { word: "Working", text: pending ? "Connected. Sharing computer status needs owner approval." : ROW_COPY.connected };
@@ -268,10 +277,14 @@ export function surfaceState(input: SurfaceInput): SurfaceState {
   if (!input.verified && !input.accountKnown && !input.rows.length) return surfaceOf(input.managerStarting ? "starting" : "not-set-up");
   return surfaceOf(input.verified ? "connected" : input.rows.length ? "no-space" : "account-only");
 }
-/** The row with the count of exits at start in a row that the service reports for that space's agent host, when it reports one. */
-export function withExitsInARow(row: ComputerSpace, managers: readonly { space?: unknown; exitsInARow?: unknown }[]): ComputerSpace {
-  const exitsInARow = managers.find(manager => manager.space === row.space)?.exitsInARow;
-  return typeof exitsInARow === "number" ? { ...row, exitsInARow } : row;
+/** Attach the optional startup evidence the service reports for this space's agent host. */
+export function withHostStartup(row: ComputerSpace, managers: readonly { space?: unknown; exitsInARow?: unknown; unitUnconfirmedSince?: unknown }[]): ComputerSpace {
+  const manager = managers.find(manager => manager.space === row.space);
+  const count = manager?.exitsInARow, since = manager?.unitUnconfirmedSince;
+  const exitsInARow = typeof count === "number" ? count : undefined;
+  const unitUnconfirmedSince = typeof since === "number" && Number.isFinite(since) && since >= 0 ? since : undefined;
+  if (exitsInARow === undefined && unitUnconfirmedSince === undefined) return row;
+  return { ...row, ...(exitsInARow !== undefined ? { exitsInARow } : {}), ...(unitUnconfirmedSince !== undefined ? { unitUnconfirmedSince } : {}) };
 }
 /** The row with the registration repair that the window found for it. The headline reads the service's own rows, which do not carry it. */
 export function withRepairFlag(row: ComputerSpace, shown: ReadonlyMap<string, ComputerSpace>): ComputerSpace {

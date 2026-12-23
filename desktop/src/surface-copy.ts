@@ -73,6 +73,7 @@ export const ROW_COPY = {
   spaceOwnerMustAllow: "The space owner needs to allow this computer to start agents in this space. When they have, choose Check again.",
   starting: `Starting this space. ${KEEPS_TRYING}`,
   keepsStopping: `This space's agent host keeps stopping while it starts. ${KEEPS_TRYING}`,
+  cantStartYet: `Cotal can't start this space's agent host yet. ${KEEPS_TRYING}`,
   unreachable: `Can't reach this space. ${KEEPS_TRYING}`,
   removeRefused: `Couldn't remove this space from this computer. ${KEEPS_TRYING}`,
   removeStopFailed: "Couldn't remove this space from this computer.",
