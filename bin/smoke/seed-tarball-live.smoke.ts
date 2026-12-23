@@ -293,18 +293,18 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, pro
     !/reinstalling every built-in|Reconciling built-in/.test(update.stderr), update.stderr);
 
   const lock = JSON.parse(readFileSync(join(extensionsNow(), "package-lock.json"), "utf8"));
-  const sdk = Object.keys(lock.packages).find(key => key.endsWith("node_modules/@modelcontextprotocol/sdk") && existsSync(join(extensionsNow(), key)));
-  if (!sdk) throw new Error("the packed fixture needs the retained SDK registry dependency");
-  rmSync(join(extensionsNow(), sdk), { recursive: true });
+  const retained = Object.keys(lock.packages).find(key => key.endsWith("node_modules/semver") && existsSync(join(extensionsNow(), key)));
+  if (!retained) throw new Error("the packed fixture needs a registry dependency of a built-in connector");
+  rmSync(join(extensionsNow(), retained), { recursive: true });
   const plain = refuseWithoutChanges();
   check("packed empty-cache removal with a missing retained dependency refuses before npm with one retry command",
     plain.passed && !existsSync(cursorPath()), plain.out);
   const beforeMixed = snapshot();
   const mixed = run(["update"], offline);
   check("a failed built-in and operator repair leaves the selected copy unchanged with no new cursor",
-    mixed.status === 1 && /reinstalling every built-in.*@modelcontextprotocol\/sdk/.test(mixed.stderr) &&
+    mixed.status === 1 && /reinstalling every built-in.*semver/.test(mixed.stderr) &&
     mixed.stderr.includes("ENOTCACHED") && extensionsNow() === selected && snapshot() === beforeMixed &&
-    !existsSync(join(selected, sdk)) && !existsSync(cursorPath()) && readFileSync(stampPath(), "utf8") === stamp,
+    !existsSync(join(selected, retained)) && !existsSync(cursorPath()) && readFileSync(stampPath(), "utf8") === stamp,
     mixed.stdout + mixed.stderr);
 
   // A failure already recorded in the selected copy must survive both refusal and removal.
@@ -589,7 +589,8 @@ async function checkPackageLockCellsAndUpgrade(
         && readdirSync(workProject).join(",") === ".npmrc",
         { prj1: prj1.stdout + prj1.stderr, prj2: prj2.stdout + prj2.stderr });
 
-      // Default npm configuration: compare lock package list and installed tree against main's npm flags.
+      // Default npm configuration: compare lock package list and installed tree against main's npm flags,
+      // with the same overrides, which leave out programs no connector starts.
       const defaultCase = makeCase("default-npm-config");
       defaultCase.env.npm_config_registry = overlayUrl;
       await exec(process.execPath, [entry, "ext", "seed"], { cwd: defaultCase.dir, env: defaultCase.env, timeout: 240_000 });
@@ -599,10 +600,11 @@ async function checkPackageLockCellsAndUpgrade(
       };
       const defaultPkgJson = JSON.parse(readFileSync(join(defaultExtDir, "package.json"), "utf8")) as {
         dependencies: Record<string, string>;
+        overrides: Record<string, unknown>;
       };
       const controlDir = join(defaultCase.dir, "main-control-prefix");
       mkdirSync(controlDir, { recursive: true });
-      writeFileSync(join(controlDir, "package.json"), `${JSON.stringify({ name: "cotal-extensions", private: true }, null, 2)}\n`);
+      writeFileSync(join(controlDir, "package.json"), `${JSON.stringify({ name: "cotal-extensions", private: true, overrides: defaultPkgJson.overrides }, null, 2)}\n`);
       const specs = Object.values(defaultPkgJson.dependencies).map(spec => spec.startsWith("file:") ? resolve(defaultExtDir, spec.slice(5)) : spec);
       await runNpm(["install", "--save", "--no-audit", "--no-fund", "--install-links", ...specs, "--prefix", controlDir, "--include=optional", "--legacy-peer-deps"], {
         cwd: defaultCase.dir, env: defaultCase.env, timeout: 240_000,
