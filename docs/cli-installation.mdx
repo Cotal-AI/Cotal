@@ -388,8 +388,9 @@ The setting applies to everyone who uses Cotal on the computer. From a terminal,
 `cotal-package-update@enable.service` turns it back on. With automatic installs off, the daily run still checks and reports a
 newer version, and nothing installs until someone updates.
 
-On RPM systems the updater needs DNF5: `dnf` must resolve to `dnf5` and report a DNF5 version. On a system with DNF4, such as
-CentOS Stream 10, the updater checks and installs nothing, and the update is reported as "The update didn’t start."
+On RPM systems the updater needs DNF5: `dnf` must resolve to `dnf5` and report a DNF5 version. When the updater confirms the system
+has DNF4, Settings says "Automatic updates aren’t available on this Linux system." The command line still reports
+"The update didn’t start."
 
 When the updater cannot confirm whether its last install finished, it pauses: the plain install, and the scheduled run while
 automatic installs are on, refuse `unresolved` (exit 2) and change nothing. A check, and the scheduled run while automatic
