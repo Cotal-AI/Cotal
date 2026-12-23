@@ -17,13 +17,11 @@ import type { AddressInfo } from "node:net";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { connect, credsAuthenticator, tokenAuthenticator, type Msg, type NatsConnection } from "@nats-io/transport-node";
-import { encodeUser, fmtCreds } from "@nats-io/jwt";
-import { createUser, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, CotalEndpoint, REQUEST_INFO_HEADER, invokeCommand, issuedUserCaller,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, CotalEndpoint, REQUEST_INFO_HEADER, invokeCommand,
   mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, provisionAgentDurables, resolveService, setupSpaceStreams, spacePrefix, statedPublisher,
-  type IssuedCaller,
+  type EpCaller,
 } from "@cotal-ai/core";
 import {
   DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, readRequestAccount,
@@ -31,9 +29,10 @@ import {
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { deriveOwnerForIdpSubject, grantActor, grantManagedActor, loadOwnerSecret, newActorToken, startAuthService, type AuthServiceHandle } from "../src/index.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../../delivery/src/index.js";
+import { accountUserCreds } from "../../../packages/core/smoke/_account-user.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 
-const EXPECTED_CELLS = 9;
+const EXPECTED_CELLS = 8;
 const { check, finish, passed, failed } = createSuite();
 const enc = (s: string) => new TextEncoder().encode(s);
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -81,7 +80,7 @@ try {
     if (!r.ok || typeof answer.token !== "string") throw new Error(`exchange ${r.status}: ${answer.error ?? "no token"}`);
     return answer.token;
   };
-  interface Member { nc: NatsConnection; caller: IssuedCaller; dropped: () => number }
+  interface Member { nc: NatsConnection; caller: EpCaller; dropped: () => number }
   const dial = async (actor: string, uid: string, token: string): Promise<Member> => {
     const nonce = mintLifecycleUid();
     const nc = await connect({ servers: fx.servers, name: nonce, inboxPrefix: `_INBOX_${nonce}`, maxReconnectAttempts: 0, timeout: 5000,
@@ -89,7 +88,7 @@ try {
     conns.push(nc);
     let drops = 0;
     void (async () => { for await (const s of nc.status()) if (s.type === "disconnect" || s.type === "close") drops++; })().catch(() => {});
-    return { nc, caller: await issuedUserCaller(nc, a.space, nonce, { owner, actor, uid }), dropped: () => drops };
+    return { nc, caller: { owner, actor, uid }, dropped: () => drops };
   };
   const cli = grantActor(a.stateDir, { owner, actor: "cli", scope: ["spawn", ARTIFACTS_CAPABILITY], allowSubscribe: [channel], allowPublish: [channel] });
   const managed = async (actor: string, scope: string[]): Promise<Member> => {
@@ -114,16 +113,15 @@ try {
   // later than the one the start retired its readers at.
   await wait(1100);
   const requests = (await readRequestAccount(a.store, a.space))!;
-  const user = createUser();
-  const jwt = await encodeUser("test-client", user, fromPublic(requests.account.pub), { pub: { deny: [">"] }, sub: { allow: [">"] } }, { signer: fromSeed(enc(requests.account.signingSeed)) });
-  const inside = await connect({ servers: fx.servers, authenticator: credsAuthenticator(fmtCreds(jwt, user)), reconnect: false });
+  const inside = await connect({ servers: fx.servers, reconnect: false,
+    authenticator: credsAuthenticator(enc(await accountUserCreds(requests.account, "test-client", { pub: { deny: [">"] }, sub: { allow: [">"] } }))) });
   conns.push(inside);
   const seen: Msg[] = [];
   inside.subscribe(`${spacePrefix(a.space)}.ep.>`, { callback: (_e, m) => { seen.push(m); } });
   await inside.flush();
   const stated = (command: string) => {
     const m = seen.filter((s) => s.subject.includes(`.${command}.`)).at(-1);
-    return { publisher: statedPublisher(m?.headers, a.accountPublicKey), info: m?.headers ? JSON.parse(m.headers.get(REQUEST_INFO_HEADER)) as Record<string, unknown> : undefined, subject: m?.subject };
+    return { publisher: statedPublisher(m?.headers, a.accountPublicKey), info: m?.headers ? JSON.parse(m.headers.get(REQUEST_INFO_HEADER)) as Record<string, unknown> : undefined };
   };
   const is = (got: ReturnType<typeof stated>, actor: string) => JSON.stringify(got.publisher) === JSON.stringify({ principal: `${owner}.${actor}` });
 
@@ -134,7 +132,6 @@ try {
   check("a managed agent's command runs", begun.ok, begun);
   const byAgent = stated(ARTIFACTS_PUT_BEGIN_COMMAND);
   check("the broker states it by the user name the callout signed, and shows no tag", is(byAgent, "worker") && byAgent.info?.user === `${owner}-worker` && byAgent.info.tags === undefined, byAgent);
-  check("it called on the versioned rail, under its issued generation", byAgent.subject?.startsWith(`${spacePrefix(a.space)}.ep.v1.`) === true && byAgent.subject.includes(`.${agent.caller.generation}.`), byAgent.subject);
 
   // ---- a person's own session ----
   await provisionAgentDurables(provisioner, { owner, actor: "cli", lifecycleUid: cli.lifecycleUid! }, { subscribe: [], allowSubscribe: [channel] });

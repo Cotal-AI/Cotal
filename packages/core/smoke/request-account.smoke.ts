@@ -11,7 +11,7 @@ import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import {
   createBrokerAuth, createRequestAccount, createSpaceAccountAuth, credsClaims, decodeNatsJwt, epServeSubscribeRows, importRequestAccount,
   mintRequestReaderCreds, newIdentity, requestAccountBrokerFault, requestAccountSubjects, requestImportsFault, requestReaderRows,
-  retireRequestReaders, statedPublisher, REQUEST_INFO_HEADER, type BrokerAuth, type RequestAccountAuth,
+  retireRequestReaders, statedPublisher, REQUEST_INFO_HEADER, type BrokerAuth,
 } from "@cotal-ai/core";
 
 let ok = 0, fail = 0;
@@ -36,6 +36,7 @@ console.log("1. the request account exports the endpoint's request subjects and 
   c("the subjects are the six request rails", same(requestAccountSubjects(SPACE, ENDPOINT), literal), requestAccountSubjects(SPACE, ENDPOINT));
   const { nats, iss, sub } = claimsOf(requests.account.jwt);
   c("each is a private service export", same(nats.exports?.map((e) => [e.subject, e.type, e.token_req]), literal.map((s) => [s, "service", true])), nats.exports);
+  c("the broker keeps the unused way back of a request for one second", nats.exports?.every((e) => e.response_threshold === 1e9) === true, nats.exports);
   c("the operator signed it, and it is another account than the data account", iss === signer.getPublicKey() && sub === requests.account.pub && sub !== data.account.pub);
   c("it has no JetStream, no leaf node and no import", nats.limits?.mem_storage === 0 && nats.limits.disk_storage === 0 && nats.limits.leaf === 0 && nats.limits.imports === 0 && !nats.imports?.length, nats.limits);
   c("an account for no endpoint is refused", /name at least one endpoint/.test(await refusal(createRequestAccount(broker, SPACE, []))));
@@ -98,10 +99,11 @@ console.log("4. who the broker states as the publisher");
   const acc = data.account.pub, key = "U" + "A".repeat(55);
   const header = (value: unknown, name = REQUEST_INFO_HEADER): MsgHdrs => { const h = headers(); h.append(name, typeof value === "string" ? value : JSON.stringify(value), Match.Exact); return h; };
   const minted = { acc, user: key, kind: "Client", id: 7, server: "s", tags: ["principal:local.alice", "other:x"] };
-  const signedIn = { acc, user: "u_abc-worker", kind: "Client", id: 8, server: "s" };
+  const owner = `u_${"a".repeat(26)}`;
+  const signedIn = { acc, user: `${owner}-worker`, kind: "Client", id: 8, server: "s" };
   const read = (value: unknown, account = acc) => statedPublisher(header(value), account);
   c("a minted credential is named by its tag", same(read(minted), { principal: "local.alice" }), read(minted));
-  c("a signed-in credential is named by its user name", same(read(signedIn), { principal: "u_abc.worker" }), read(signedIn));
+  c("a signed-in credential is named by its user name", same(read(signedIn), { principal: `${owner}.worker` }), read(signedIn));
   c("a tag and a user name that agree are one principal", same(read({ ...minted, user: "local-alice" }), { principal: "local.alice" }), read({ ...minted, user: "local-alice" }));
 
   const twice = header(minted); twice.append(REQUEST_INFO_HEADER, JSON.stringify(minted), Match.Exact);

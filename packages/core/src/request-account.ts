@@ -47,11 +47,16 @@ const REQUEST_ACCOUNT_LIMITS = {
   subs: -1, conn: -1, leaf: 0, imports: 0, exports: -1, data: -1, payload: -1, wildcards: true, mem_storage: 0, disk_storage: 0,
 } as const;
 
+/** How long the broker keeps the way back for a request, in nanoseconds. Replies never take it: the serving
+ *  process publishes them in the data account. The broker's default of two minutes would hold an entry for
+ *  every request of that time. */
+const RESPONSE_THRESHOLD_NS = 1_000_000_000;
+
 /** The account's claim: private service exports of the request subjects, and no JetStream, leaf node or import. */
 const requestAccountClaim = (space: string, endpoints: readonly string[], signingPub: string): Partial<Account> => ({
   signing_keys: [signingPub],
   limits: { ...REQUEST_ACCOUNT_LIMITS } as Account["limits"],
-  exports: endpoints.flatMap((endpoint) => requestAccountSubjects(space, endpoint)).map((subject) => ({ name: subject, subject, type: "service" as const, token_req: true })),
+  exports: endpoints.flatMap((endpoint) => requestAccountSubjects(space, endpoint)).map((subject) => ({ name: subject, subject, type: "service" as const, token_req: true, response_threshold: RESPONSE_THRESHOLD_NS })),
 });
 
 /** Make the request account of `space` for `endpoints`, signed by the broker's operator. */

@@ -8,6 +8,9 @@
  * logs why its takeover does not revoke at the broker. On a prepared root the controller-owned stack takes the same flag:
  * its delivery member's saved definition carries it, and up returns only after the endpoint bound.
  *
+ * On a mesh that is already up without it, the flag fails and names the one restart that the broker needs to
+ * learn of the account the requests come through (SPEC 13.2).
+ *
  * Also refused before anything starts: an unknown endpoint name, `--serve` with `--open`, and `--serve`
  * with `-f`.
  *
@@ -17,14 +20,14 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { accountRevocations, ARTIFACTS_ENDPOINT, CotalEndpoint, mintCreds, newIdentity } from "@cotal-ai/core";
+import { accountRevocations, ARTIFACTS_ENDPOINT, CotalEndpoint, isReachable, mintCreds, newIdentity } from "@cotal-ai/core";
 import {
   canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, getSpaceAuth, parsePid, readProcessCommand, REVOCATION_PRUNE_MARGIN_SEC, singleUseKeyKey, systemSigningSeedKey, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 15;
+const EXPECTED = 16;
 const wt = resolve(import.meta.dirname, "../../..");
 const cliEntry = join(wt, "bin/cotal.ts");
 const tsx = import.meta.resolve("tsx");
@@ -87,6 +90,16 @@ try {
   const manifest = await cli("manifest", ["up", "-f", "cotal.yaml", "--serve", "artifacts"], 30_000);
   check("--serve with -f is refused, since a manifest launch does not take it",
     manifest.code !== 0 && /--serve cannot be combined with --file/.test(manifest.err) && findMesh(space) === undefined, manifest.err);
+
+  // ---- asked for on a mesh that is already up: its broker never loaded the account the requests come through ----
+  const plain = await cli("plain", ["up", "--detach", "--server", server, "--space", space, "--no-manager"], 180_000);
+  started = true;
+  const late = await cli("late", ["up", "--detach", "--server", server, "--space", space, "--no-manager", "--serve", "artifacts"], 180_000);
+  check("--serve artifacts on a running mesh whose broker does not know the request account fails and names the restart; the broker keeps running",
+    plain.code === 0 && late.code !== 0 && /does not know the request account of space "up-serve"/.test(late.err) && /`cotal down`, then `cotal up`/.test(late.err) && await isReachable(server), { plain: plain.err, late: late.err, code: late.code });
+  assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });
+  logs.downPlain = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["down", "--yes"], 60_000);
+  started = false;
 
   // ---- the shipped start: daemon launched with --serve, endpoint registered and bound ----
   const up = await cli("up", ["up", "--detach", "--server", server, "--space", space, "--no-manager", "--serve", "artifacts"], 180_000);

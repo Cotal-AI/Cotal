@@ -25,8 +25,6 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, headers, Match, PermissionViolationError, type Msg, type MsgHdrs, type NatsConnection } from "@nats-io/transport-node";
-import { encodeUser, fmtCreds } from "@nats-io/jwt";
-import { createUser, fromPublic, fromSeed } from "@nats-io/nkeys";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, CotalEndpoint, DEV_OWNER, REQUEST_INFO_HEADER,
   composeSpaceAuth, confirmAttach, createBrokerAuth, createSpaceAccountAuth, deprovisionAgent, epCallerReplyFilter, idFromCreds, invokeCommand, isReachable, listArtifacts,
@@ -39,9 +37,10 @@ import {
 } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
+import { accountUserCreds } from "../../../packages/core/smoke/_account-user.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 35;
+const EXPECTED_CELLS = 32;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -112,8 +111,10 @@ const refusedPublish = async (raw: Raw, subject: string): Promise<boolean> => {
 };
 
 try {
+  // Some of the space's streams are kept in memory, so every start of the broker sets them up, as `cotal up` does.
+  const setUp = async () => setupSpaceStreams({ servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   await startBroker([]);
-  await setupSpaceStreams({ servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+  await setUp();
   const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
   const composition = { injected: true as const };
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
@@ -138,6 +139,7 @@ try {
   check("the account and its imports are saved for that restart", requests !== undefined && requestImportsFault(auth.account.jwt, requests) === undefined);
   await handle!.close();
   await startBroker([{ pub: requests!.account.pub, jwt: requests!.account.jwt }]);
+  await setUp();
   await startDaemon();
   const served = await refusal(serve());
   check("after the restart the endpoint is served", served === "ok", served);
@@ -172,14 +174,9 @@ try {
   const pinned = async (digest: string) => (await listArtifacts(alice.ep, { channel })).rows.find((r) => r.digest === digest)?.pinned;
 
   // A trusted client in the request account. It sees each request as the daemon gets it, and publishes there.
-  const testClient = async (): Promise<Raw> => {
-    const user = createUser();
-    const jwt = await encodeUser("test-client", user, fromPublic(requests!.account.pub), { pub: { allow: [">"] }, sub: { allow: [">"] } }, { signer: fromSeed(enc(requests!.account.signingSeed)) });
-    return dial(dec(fmtCreds(jwt, user)));
-  };
   // Its issue second has to be later than the one the start retired its readers at.
   await wait(1100);
-  const inside = await testClient();
+  const inside = await dial(await accountUserCreds(requests!.account, "test-client", { pub: { allow: [">"] }, sub: { allow: [">"] } }));
   const seen: Msg[] = [];
   inside.nc.subscribe(`${spacePrefix(space)}.ep.>`, { callback: (_e, m) => { seen.push(m); } });
   await inside.nc.flush();
@@ -301,21 +298,20 @@ try {
   check("and the endpoint keeps serving", (await listArtifacts(alice.ep, { channel })).rows.length === 5);
 
   // ---- no daemon ----
+  const resolved = await resolveService(aliceRaw.nc, space, ARTIFACTS_ENDPOINT, alice.caller, { deadlineMs: 10_000 });
   await handle!.close();
   handle = undefined;
   const startedAt = Date.now();
-  const nobody = await refusal(alice.ep.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel }).then((r) => { if (!r.reply.ok) throw r.reply.error; }));
+  const nobody = await refusal(invokeCommand(aliceRaw.nc, space, resolved, ARTIFACTS_LIST_COMMAND, { channel }, { deadlineMs: 10_000 }));
   check("a call while no daemon serves is answered at once, as not executed", /not-executed/.test(nobody) && Date.now() - startedAt < 3000, { nobody, ms: Date.now() - startedAt });
   {
     // What a daemon of a release without the request account does: it takes requests in the data account.
-    const user = createUser();
-    const jwt = await encodeUser("earlier-daemon", user, fromPublic(auth.account.pub), { pub: { deny: [">"] }, sub: { allow: [classRows] } }, { signer: fromSeed(enc(auth.account.signingSeed!)) });
     const inbox = `_INBOX_${idFromCreds(alice.creds)}.none`, none: Msg[] = [];
     aliceRaw.nc.subscribe(inbox, { callback: (_e, m) => { none.push(m); } });
     aliceRaw.nc.publish(pin.subject, body(digest), { reply: inbox });
     const nobodyThere = await until(() => none.length === 1 && none[0]!.headers?.code === 503, 3000);
     const got: Msg[] = [];
-    const earlier = await dial(dec(fmtCreds(jwt, user)));
+    const earlier = await dial(await accountUserCreds(auth.account, "earlier-daemon", { pub: { deny: [">"] }, sub: { allow: [classRows] } }));
     earlier.nc.subscribe(classRows, { callback: (_e, m) => { got.push(m); } });
     await earlier.nc.flush();
     aliceRaw.nc.publish(pin.subject, body(digest), { reply: inbox });
