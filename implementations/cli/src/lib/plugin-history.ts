@@ -42,7 +42,7 @@ export function pluginChannelRefusal(reason: PluginChannelRefusalReason, space: 
 export function pluginRestoreRefusal(cause: "backup history" | "preserved store switched on", space: string): CommandFailure {
   if (cause === "preserved store switched on") return pluginChannelRefusal("plugin-channels-restore-destination", space,
     "restore does not support a space whose preserved store has plugin channels switched on; nothing was restored",
-    "keep the preserved store, and run cotal up to start it again");
+    "keep the preserved store, and run `cotal up` to start it again");
   return pluginChannelRefusal("plugin-channels-restore-artifact", space,
     "restore does not support plugin channel history yet, and this backup carries it; nothing was restored",
     "keep this backup and the store it was taken from; this release cannot restore it");
