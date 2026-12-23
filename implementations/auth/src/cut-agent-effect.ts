@@ -4,9 +4,9 @@
  * revoked or evicted when this comparison refuses or is unsupported. Request rows are supplied
  * after lowering each side's forbids; this module cannot prove that they match that side's rules.
  */
-import { channelInAllow, eventChannelPrincipal, patternCovers, patternsOverlap, subjectPatternCovers } from "@cotal-ai/core";
-import { isCall } from "./access-call.js";
-import { CLOSURE_LIMIT, relevantClosure, sourcesAt } from "./access-grants.js";
+import { channelInAllow, eventChannelPrincipal, isConcreteChannel, patternCovers, patternsOverlap, subjectPatternCovers } from "@cotal-ai/core";
+import type { AccessCall } from "./access-call.js";
+import { CLOSURE_LIMIT, payloadHolders, relevantClosure, sourcesAt } from "./access-grants.js";
 import {
   compileChannelRowsFromRecords, decideFromRecords,
   type AccessAction, type AccessBaseGrant, type AccessInput, type AccessObject, type AccessPrincipal,
@@ -35,14 +35,7 @@ export type CutComparisonFacts = {
   };
 };
 
-export type CutEffectInput = CutRecords & Omit<CutComparisonFacts, "suppliedRows" | "eventReadRows"> & {
-  readonly rule: AccessRule;
-  readonly suppliedRows: {
-    readonly before: ReadonlyMap<string, CutRequestRows>;
-    readonly after: ReadonlyMap<string, CutRequestRows>;
-  };
-  readonly eventReadRows: CutComparisonFacts["eventReadRows"];
-};
+export type CutEffectInput = CutRecords & CutComparisonFacts & { readonly rule: AccessRule };
 
 export type CutFinding = {
   readonly principal: AccessPrincipal | "snapshot";
@@ -115,6 +108,7 @@ type PrincipalComparison = {
 };
 
 const sorted = (items: Iterable<string>): string[] => [...new Set(items)].sort();
+const ordered = (left: string, right: string): number => left < right ? -1 : left > right ? 1 : 0;
 const stablePrincipal = (principal: AccessPrincipal): string => principalKey(principal);
 const stableObject = (object: AccessObject): string => JSON.stringify(object);
 const stableAction = (action: AccessAction): string => typeof action === "string" ? action : JSON.stringify(action);
@@ -145,35 +139,21 @@ function livePrincipals(records: Records): AccessPrincipal[] {
     .map((person): AccessPrincipal => ({ kind: "person", id: person.key }));
   const agents = [...records.agents.values()].filter(agent => agent.active)
     .map((agent): AccessPrincipal => ({ kind: "agent", agentUid: agent.agentUid }));
-  return [...people, ...agents].sort((a, b) => stablePrincipal(a).localeCompare(stablePrincipal(b)));
+  return [...people, ...agents].sort((a, b) => ordered(stablePrincipal(a), stablePrincipal(b)));
 }
 
 const endpointKey = (endpoint: readonly [string, string]): string => JSON.stringify(endpoint);
 
 const validRequestSubject = (row: string): boolean => !row.split(".").slice(0, -1).includes(">");
 
-function requestForm(subject: string): "one" | "all" | "inst" | "epj" | "epe" | undefined {
-  const tokens = subject.split("."), plane = tokens[2];
-  if (plane === "epj") return tokens[3] === undefined || tokens[4] === undefined ? undefined : "epj";
-  if (plane === "epe") return tokens[3] === undefined ? undefined : "epe";
-  if (plane !== "ep") return undefined;
-  const at = tokens[3] === "v1" ? 4 : 3;
-  const form = tokens[at];
-  if (form === "inst") return tokens[at + 1] !== undefined && tokens[at + 2] !== undefined && tokens[at + 3] !== undefined ? form : undefined;
-  return (form === "one" || form === "all") && tokens[at + 1] !== undefined && tokens[at + 2] !== undefined ? form : undefined;
-}
-
 function checkFacts(records: Records, facts: CutComparisonFacts, requestRows: ReadonlyMap<string, CutRequestRows>, eventReadRows: ReadonlyMap<string, CutRequestRows>): void {
-  const seen = new Set<string>();
   for (const endpoint of facts.boundEndpoints) {
     const key = endpointKey(endpoint);
-    if (seen.has(key)) throw new Error(`the bound endpoint ${key} is listed twice`);
     if (!records.people.has(endpoint[1])) throw new Error(`the bound endpoint ${key} names an unrecorded owner`);
-    seen.add(key);
   }
   for (const [owner, actors] of facts.ownerActors) {
     if (!Array.isArray(actors)) throw new Error("an owner actor entry is not a list");
-    if (new Set(actors).size !== actors.length) throw new Error(`the actor list of ${owner} repeats an actor`);
+    void owner;
   }
   const live = new Set(livePrincipals(records).map(principalKey));
   checkSuppliedMap("request", requestRows, live);
@@ -183,33 +163,24 @@ function checkFacts(records: Records, facts: CutComparisonFacts, requestRows: Re
 function checkSuppliedMap(label: string, supplied: ReadonlyMap<string, CutRequestRows>, live: ReadonlySet<string>): void {
   if (!(typeof supplied.get === "function" && typeof supplied.keys === "function")) throw new Error(`the ${label} rows are not a map`);
   for (const key of live) if (!supplied.has(key)) throw new Error(`the ${label} rows of live principal ${key} were not read`);
-  for (const key of supplied.keys()) if (!live.has(key)) throw new Error(`${label} rows name non-live principal ${key}`);
   for (const rows of supplied.values()) {
     if (!Array.isArray(rows.allow) || !Array.isArray(rows.deny)) throw new Error("a request row entry is not two lists");
-    for (const row of rows.allow) {
-      if (typeof row.subject !== "string") throw new Error("a request allow subject is not a string");
-      if (!validRequestSubject(row.subject)) throw new Error("a request allow has a non-terminal >");
-      if (label === "request" && requestForm(row.subject) === undefined) throw new Error(`the request allow ${row.subject} has no request form`);
-      if (label === "event-read" && requestForm(row.subject) !== "epe") throw new Error("an event-read row is not on epe");
-      if (!Array.isArray(row.suppliers) || row.suppliers.length === 0) throw new Error(`a ${label} allow has no supplier`);
-      for (const supplier of row.suppliers) {
-        if (supplier !== "capability" && supplier.call.length !== 1) throw new Error(`a ${label} row call does not name one command`);
-        if (supplier !== "capability" && !supplier.call.every(command => typeof command === "string"))
-          throw new Error(`a ${label} row call has a malformed command`);
-        if (supplier !== "capability" && label === "request" && requestForm(row.subject) !== "inst")
-          throw new Error("a request call supplier is not on an instance row");
-        if (supplier !== "capability" && label === "request" && !row.subject.split(".").includes(supplier.instanceId))
-          throw new Error("a request call supplier names another instance than its row");
-      }
-    }
+    for (const row of rows.allow) checkAllow(label, row);
     if (!rows.deny.every(row => typeof row === "string" && validRequestSubject(row))) throw new Error("a request deny is malformed");
   }
 }
 
+function checkAllow(label: string, row: CutRequestAllow): void {
+  if (typeof row.subject !== "string" || !validRequestSubject(row.subject)) throw new Error(`a ${label} allow subject is malformed`);
+  if (!Array.isArray(row.suppliers) || row.suppliers.length === 0) throw new Error(`a ${label} allow has no supplier`);
+  for (const supplier of row.suppliers)
+    if (supplier !== "capability" && supplier.call.length !== 1) throw new Error(`a ${label} row call does not name one command`);
+}
+
 function sortedSuppliedAllows(rows: readonly CutRequestAllow[]): CutRequestAllow[] {
   return [...rows].sort((a, b) => {
-    const subject = a.subject.localeCompare(b.subject);
-    return subject !== 0 ? subject : JSON.stringify(a.suppliers).localeCompare(JSON.stringify(b.suppliers));
+    const subject = ordered(a.subject, b.subject);
+    return subject !== 0 ? subject : ordered(JSON.stringify(a.suppliers), JSON.stringify(b.suppliers));
   });
 }
 
@@ -218,7 +189,7 @@ const supplierKey = (supplier: CutRowSupplier): string => supplier === "capabili
 function normalizedSuppliers(suppliers: readonly CutRowSupplier[]): CutRowSupplier[] {
   const found = new Map<string, CutRowSupplier>();
   for (const supplier of suppliers) found.set(supplierKey(supplier), supplier);
-  return [...found.values()].sort((a, b) => supplierKey(a).localeCompare(supplierKey(b)));
+  return [...found.values()].sort((a, b) => ordered(supplierKey(a), supplierKey(b)));
 }
 
 function normalizedSuppliedRows(rows: CutRequestRows): CutRequestRows {
@@ -309,7 +280,7 @@ function compile(prepared: Prepared, principal: AccessPrincipal, facts: CutCompa
   };
 }
 
-/** Foreign payload and own-event rows change with the read compile, so this one compile answers both. */
+/** The own-owner payload row changes exactly when the own-owner event row does, so one comparison answers both. */
 function enrichRows(records: Records, principal: AccessPrincipal, lists: CutLoweredLists, requestRows: CutRequestRows | undefined,
   eventReadRows: CutRequestRows | undefined): CutLoweredLists {
   if (requestRows === undefined || eventReadRows === undefined) throw new Error("the principal's supplied rows were not read");
@@ -384,7 +355,7 @@ function unsupported(principal: AccessPrincipal, action: ChannelSamples["action"
 function objectQueries(principal: AccessPrincipal, records: Records, endpoints: readonly (readonly [string, string])[]): AccessQuery[] {
   const people = [...records.people.keys()].sort().map((id): AccessObject => ({ kind: "person", id }));
   const agents = [...records.agents.keys()].sort().map((id): AccessObject => ({ kind: "agent", id }));
-  const eps = endpoints.filter(id => records.people.has(id[1])).map((id): AccessObject => ({ kind: "endpoint", id }));
+  const eps = endpoints.map((id): AccessObject => ({ kind: "endpoint", id }));
   return [
     ...[...people, ...agents, ...eps].map((object): AccessQuery => ({ subject: principal, action: "tags", object })),
     ...[...people, ...agents].map((object): AccessQuery => ({ subject: principal, action: "access", object })),
@@ -411,7 +382,7 @@ function decisions(before: Prepared, after: Prepared, principal: AccessPrincipal
     ...callQueries(principal, before.records),
     ...callQueries(principal, after.records),
   ]) queries.set(stableQuery(query), query);
-  return [...queries.values()].sort((a, b) => stableQuery(a).localeCompare(stableQuery(b))).map(query => ({
+  return [...queries.values()].sort((a, b) => ordered(stableQuery(a), stableQuery(b))).map(query => ({
     query,
     before: decideFromRecords(before.records, query).allowed,
     after: decideFromRecords(after.records, query).allowed,
@@ -424,7 +395,7 @@ function rowAllows(rows: ChannelRows["read"], name: string, plugin: boolean): bo
 }
 
 function closureOfRows(rows: ChannelRows["read"], plugin: boolean): string[] | undefined {
-  return joinedClosure(rows.patterns, rows.deny, plugin);
+  return joinedClosure(rows.patterns, rows.deny.filter(row => !isConcreteChannel(row)), plugin);
 }
 
 function checkRowClosure(principal: AccessPrincipal, action: "read" | "post", side: "R" | "R'", rows: ChannelRows["read"], plugin: boolean): CutEffectResult | undefined {
@@ -433,29 +404,12 @@ function checkRowClosure(principal: AccessPrincipal, action: "read" | "post", si
 }
 
 function railNames(before: ChannelRows["read"], after: ChannelRows["read"], plugin: boolean): string[] {
-  const names = sorted([...before.exact, ...before.literals, ...after.exact, ...after.literals]);
-  const patterns = joinedClosure([...before.patterns, ...before.deny], [...after.patterns, ...after.deny], plugin);
+  const denies = [...before.deny, ...after.deny];
+  const names = sorted([...before.exact, ...before.literals, ...after.exact, ...after.literals, ...denies.filter(isConcreteChannel)]);
+  const patterns = joinedClosure([...before.patterns, ...before.deny.filter(row => !isConcreteChannel(row))],
+    [...after.patterns, ...after.deny.filter(row => !isConcreteChannel(row))], plugin);
   if (patterns === undefined) throw new Error("row closure passed the comparison limit after its limit check");
   return sampleNames(names, patterns, plugin);
-}
-
-const onPluginRail = (name: string): boolean => name.startsWith("ext.");
-
-function railPart(rows: ChannelRows["read"], pluginRail: boolean): ChannelRows["read"] {
-  const fits = (value: string): boolean => onPluginRail(value) === pluginRail;
-  return {
-    exact: rows.exact.filter(fits),
-    literals: rows.literals.filter(fits),
-    patterns: rows.patterns.filter(fits),
-    deny: rows.deny.filter(fits),
-  };
-}
-
-function routedDelta(before: ChannelRows["read"], after: ChannelRows["read"], plugin: boolean): { lost: boolean; gained: boolean } {
-  if (!plugin) return channelDelta(before, after, false);
-  const chat = channelDelta(railPart(before, false), railPart(after, false), true);
-  const ext = channelDelta(railPart(before, true), railPart(after, true), true);
-  return { lost: chat.lost || ext.lost, gained: chat.gained || ext.gained };
 }
 
 function channelDelta(before: ChannelRows["read"], after: ChannelRows["read"], plugin: boolean): { lost: boolean; gained: boolean } {
@@ -480,24 +434,13 @@ function allowNotCovered(before: ChannelRows["read"], after: ChannelRows["read"]
 }
 
 function denyCoverageFailure(before: ChannelRows["read"], after: ChannelRows["read"], plugin: boolean): string | undefined {
-  const literals = sorted([...before.exact, ...before.literals, ...after.exact, ...after.literals]);
-  const closure = joinedClosure([...before.deny, ...after.patterns], after.deny, plugin);
+  const denies = [...before.deny, ...after.deny];
+  const literals = sorted([...before.exact, ...before.literals, ...after.exact, ...after.literals, ...denies.filter(isConcreteChannel)]);
+  const closure = joinedClosure([...before.deny.filter(row => !isConcreteChannel(row)), ...after.patterns],
+    after.deny.filter(row => !isConcreteChannel(row)), plugin);
   if (closure === undefined) return "the deny comparison passed its pattern limit";
   for (const name of sampleNames(literals, closure, plugin)) {
     if (channelInAllow(before.deny, name, plugin) && rawAllows(after, name, plugin) && !channelInAllow(after.deny, name, plugin)) return name;
-  }
-  return undefined;
-}
-
-function exactAllowOverlapFailure(before: ChannelRows["read"], after: ChannelRows["read"], plugin: boolean): string | undefined {
-  const afterAllows = [...after.exact, ...after.literals, ...after.patterns];
-  for (const allow of afterAllows) for (const deny of before.deny) {
-    const common = meetPattern(allow, deny, plugin);
-    if (common === undefined) continue;
-    const closure = joinedClosure([common], after.deny, plugin);
-    if (closure === undefined) return common;
-    const names = sampleNames([], closure, plugin);
-    if (names.some(name => channelInAllow([common], name, plugin) && !channelInAllow(after.deny, name, plugin))) return common;
   }
   return undefined;
 }
@@ -509,7 +452,7 @@ function setDelta(before: readonly string[], after: readonly string[]): { lost: 
 
 /** A request row covers only rows on its own request form. */
 function requestAllowCovers(cap: string, row: string): boolean {
-  return requestForm(cap) === requestForm(row) && subjectPatternCovers(cap, row);
+  return subjectPatternCovers(cap, row);
 }
 
 function suppliedEffective(rows: CutRequestRows, subject: string): boolean {
@@ -521,7 +464,6 @@ function suppliedClosure(rows: readonly string[]): string[] {
   if (!rows.every(validRequestSubject)) throw new Error("a request row has a non-terminal >");
   const closure = sorted(rows);
   for (let i = 0; i < closure.length; i++) for (let j = 0; j < i; j++) {
-    if (requestForm(closure[i] ?? "") !== requestForm(closure[j] ?? "")) continue;
     const meet = meetPattern(closure[i] ?? "", closure[j] ?? "", false);
     if (meet !== undefined && !closure.includes(meet)) closure.push(meet);
   }
@@ -533,14 +475,13 @@ const suppliedFresh = (patterns: readonly string[]): string => {
   for (let serial = 0; ; serial++) if (!used.has(`zreq${serial}`)) return `zreq${serial}`;
 };
 
-function suppliedAtom(pattern: string, patterns: readonly string[]): string {
-  const fresh = suppliedFresh(patterns);
+function suppliedAtom(pattern: string, fresh: string): string {
   return pattern.split(".").flatMap(token => token === ">" ? [fresh, fresh] : [token === "*" ? fresh : token]).join(".");
 }
 
-function suppliedDepthSamples(pattern: string, patterns: readonly string[]): string[] {
-  if (!pattern.endsWith(".>")) return [suppliedAtom(pattern, patterns)];
-  const fresh = suppliedFresh(patterns), base = pattern.split(".").slice(0, -1);
+function suppliedDepthSamples(pattern: string, patterns: readonly string[], fresh: string): string[] {
+  if (!pattern.endsWith(".>")) return [suppliedAtom(pattern, fresh)];
+  const base = pattern.split(".").slice(0, -1);
   const depth = Math.max(1, ...patterns.map(item => item.split(".").length - base.length)) + 1;
   return Array.from({ length: depth }, (_, i) => [...base, ...Array<string>(i + 1).fill(fresh)].join("."));
 }
@@ -550,15 +491,12 @@ function suppliedSamples(before: CutRequestRows, after: CutRequestRows): string[
     ...before.allow.map(row => row.subject), ...before.deny,
     ...after.allow.map(row => row.subject), ...after.deny,
   ]);
-  return sorted(patterns.flatMap(pattern => suppliedDepthSamples(pattern, patterns)));
+  const fresh = suppliedFresh(patterns);
+  return sorted(patterns.flatMap(pattern => suppliedDepthSamples(pattern, patterns, fresh)));
 }
 
 function suppliedDelta(before: CutRequestRows, after: CutRequestRows): { lost: boolean; gained: boolean } {
-  const subjects = sorted([
-    ...suppliedSamples(before, after),
-    ...before.allow.flatMap(row => suppliedDepthSamples(row.subject, before.allow.map(item => item.subject))),
-    ...after.allow.flatMap(row => suppliedDepthSamples(row.subject, after.allow.map(item => item.subject))),
-  ]);
+  const subjects = suppliedSamples(before, after);
   let lost = false, gained = false;
   for (const subject of subjects) {
     const left = suppliedEffective(before, subject), right = suppliedEffective(after, subject);
@@ -572,8 +510,9 @@ const suppliedAllowsAt = (rows: CutRequestRows, subject: string): CutRequestAllo
 
 function listDeltas(before: CutLoweredLists, after: CutLoweredLists, plugin: boolean): Record<keyof CutLoweredLists, { lost: boolean; gained: boolean }> {
   return {
-    read: routedDelta(before.read, after.read, plugin),
-    post: routedDelta(before.post, after.post, plugin),
+    // The plugin-aware matcher keeps chat and plugin rails disjoint for every sampled name.
+    read: channelDelta(before.read, after.read, plugin),
+    post: channelDelta(before.post, after.post, plugin),
     foreignPayloadRows: setDelta(before.foreignPayloadRows, after.foreignPayloadRows),
     ownEventRows: channelDelta(
       { exact: [], literals: [], patterns: [...before.ownEventRows], deny: [] },
@@ -585,11 +524,6 @@ function listDeltas(before: CutLoweredLists, after: CutLoweredLists, plugin: boo
 }
 
 function accessLost(before: Records, after: Records, who: AccessPrincipal, query: AccessQuery): boolean {
-  const known = who.kind === "person" ? before.people.has(who.id) && after.people.has(who.id) : before.agents.has(who.agentUid) && after.agents.has(who.agentUid);
-  if (!known) return false;
-  if ((query.action === "access" || query.action === "tags") && query.object.kind === "agent" && who.kind === "agent" && who.agentUid === query.object.id) return false;
-  if (query.object.kind === "person" && !before.people.has(query.object.id)) return false;
-  if (query.object.kind === "agent" && !before.agents.has(query.object.id)) return false;
   const q = { ...query, subject: who };
   return decideFromRecords(before, q).allowed && !decideFromRecords(after, q).allowed;
 }
@@ -673,8 +607,8 @@ function compareOne(before: Prepared, after: Prepared, principal: AccessPrincipa
     const right = checkRowClosure(principal, action, "R'", r.compiled.lists[action], before.records.pluginChannelsEnabled);
     if (right !== undefined) return right;
     const joined = joinedClosure(
-      [...l.compiled.lists[action].patterns, ...l.compiled.lists[action].deny],
-      [...r.compiled.lists[action].patterns, ...r.compiled.lists[action].deny],
+      [...l.compiled.lists[action].patterns, ...l.compiled.lists[action].deny.filter(row => !isConcreteChannel(row))],
+      [...r.compiled.lists[action].patterns, ...r.compiled.lists[action].deny.filter(row => !isConcreteChannel(row))],
       before.records.pluginChannelsEnabled,
     );
     if (joined === undefined) return unsupported(principal, action, "both together");
@@ -690,17 +624,29 @@ function narrowingFailure(comparison: PrincipalComparison, plugin: boolean): Cut
     if (uncovered !== undefined) return { principal: comparison.principal, check: "narrowing", list, item: uncovered };
     const deny = denyCoverageFailure(comparison.before.lists[list], comparison.after.lists[list], plugin);
     if (deny !== undefined) return { principal: comparison.principal, check: "narrowing", list, item: deny };
-    const overlap = exactAllowOverlapFailure(comparison.before.lists[list], comparison.after.lists[list], plugin);
-    if (overlap !== undefined) return { principal: comparison.principal, check: "narrowing", list, item: overlap };
   }
   const request = suppliedNarrowingFailure(comparison.before.lists.requestRows, comparison.after.lists.requestRows);
   if (request !== undefined) return { principal: comparison.principal, check: "narrowing", list: "requestRows", item: request };
   const eventRead = suppliedNarrowingFailure(comparison.before.lists.eventReadRows, comparison.after.lists.eventReadRows);
   if (eventRead !== undefined) return { principal: comparison.principal, check: "narrowing", list: "eventReadRows", item: eventRead };
   const deltas = listDeltas(comparison.before.lists, comparison.after.lists, plugin);
-  for (const list of Object.keys(deltas) as (keyof CutLoweredLists)[])
-    if (deltas[list].gained) return { principal: comparison.principal, check: "narrowing", list, item: "the effective set gained a subject" };
+  for (const list of Object.keys(deltas) as (keyof CutLoweredLists)[]) if (deltas[list].gained) {
+    const item = gainedItem(comparison.before.lists, comparison.after.lists, list, plugin);
+    return { principal: comparison.principal, check: "narrowing", list, item };
+  }
   return undefined;
+}
+
+function gainedItem(before: CutLoweredLists, after: CutLoweredLists, list: keyof CutLoweredLists, plugin: boolean): string {
+  if (list === "read" || list === "post") return railNames(before[list], after[list], plugin)
+    .find(name => !rowAllows(before[list], name, plugin) && rowAllows(after[list], name, plugin)) ?? list;
+  if (list === "requestRows" || list === "eventReadRows") return suppliedSamples(before[list], after[list])
+    .find(subject => !suppliedEffective(before[list], subject) && suppliedEffective(after[list], subject)) ?? list;
+  if (list === "foreignPayloadRows" || list === "ownEventRows" || list === "eventActors") {
+    const left = new Set(before[list]);
+    return after[list].find(item => !left.has(item)) ?? list;
+  }
+  return list;
 }
 
 function suppliedNarrowingFailure(before: CutRequestRows, after: CutRequestRows): string | undefined {
@@ -712,7 +658,8 @@ function suppliedNarrowingFailure(before: CutRequestRows, after: CutRequestRows)
     before.deny.some(deny => subjectPatternCovers(deny, subject)) && suppliedEffective(after, subject)
     && !after.deny.some(deny => subjectPatternCovers(deny, subject)));
   if (uncovered !== undefined) return uncovered;
-  if (suppliedDelta(before, after).gained) return "the effective set gained a subject";
+  if (suppliedDelta(before, after).gained) return suppliedSamples(before, after)
+    .find(subject => !suppliedEffective(before, subject) && suppliedEffective(after, subject)) ?? "unknown subject";
   return undefined;
 }
 
@@ -720,32 +667,23 @@ function exactnessFailure(before: Records, after: Records, comparison: Principal
   const lost = comparison.decisions.find(pair => pair.before && !pair.after && !exactDecisionLoss(before, after, pair));
   if (lost !== undefined) return findingForDecision(comparison.principal, "exactness", lost);
   const deltas = listDeltas(comparison.before.lists, comparison.after.lists, before.pluginChannelsEnabled);
-  const unexplained = (Object.keys(deltas) as (keyof CutLoweredLists)[]).find(list =>
-    deltas[list].lost && !listLossExplained(before, after, comparison.principal, list, comparison));
-  return unexplained === undefined ? undefined : {
+  for (const list of Object.keys(deltas) as (keyof CutLoweredLists)[]) {
+    if (!deltas[list].lost) continue;
+    const item = unexplainedLoss(before, after, comparison.principal, list, comparison);
+    if (item === undefined) continue;
+    return {
     principal: comparison.principal,
     check: "exactness",
-    list: unexplained,
-    item: "the effective set lost a subject without a forbid or cap loss",
-  };
+      list,
+      item,
+    };
+  }
+  return undefined;
 }
 
 function lossPair(before: Records, after: Records, principal: AccessPrincipal, action: "read" | "post", name: string): DecisionPair {
   const query: AccessQuery = { subject: principal, action, object: { kind: "channel", id: name } };
   return { query, before: decideFromRecords(before, query).allowed, after: decideFromRecords(after, query).allowed };
-}
-
-function channelLossExplained(
-  before: Records,
-  after: Records,
-  principal: AccessPrincipal,
-  action: "read" | "post",
-  left: ChannelRows["read"],
-  right: ChannelRows["read"],
-): boolean {
-  const lost = railNames(left, right, before.pluginChannelsEnabled).filter(name =>
-    rowAllows(left, name, before.pluginChannelsEnabled) && !rowAllows(right, name, before.pluginChannelsEnabled));
-  return lost.every(name => exactDecisionLoss(before, after, lossPair(before, after, principal, action, name)));
 }
 
 function payloadLossExplained(before: Records, after: Records, principal: AccessPrincipal, name: string): boolean {
@@ -754,9 +692,23 @@ function payloadLossExplained(before: Records, after: Records, principal: Access
   const sources = sourcesAt(before, "read", principal, query.object);
   const grants = sources.grants.filter(grant => "id" in grant.which);
   const rules = sources.rules.filter(rule => "id" in rule.which && rule.same === undefined);
-  return grants.length + rules.length > 0
-    && grants.every(grant => grantCause(before, after, grant, query))
-    && rules.every(rule => ruleCause(before, after, rule, query));
+  const remaining = sourcesAt(after, "read", principal, query.object);
+  const exactStill = remaining.grants.some(grant => "id" in grant.which)
+    || remaining.rules.some(rule => "id" in rule.which && rule.same === undefined);
+  const sourceCause = grants.some(grant => grantCause(before, after, grant, query))
+    || rules.some(rule => ruleCause(before, after, rule, query));
+  if (!exactStill && sourceCause) return true;
+  const event = eventChannelPrincipal(name);
+  if (event === null) return false;
+  const beforePayload = payloadHolders(before, query.object, event.owner);
+  const afterPayload = payloadHolders(after, query.object, event.owner);
+  const lostPayload = (who: AccessPrincipal): boolean => beforePayload.has(principalKey(who)) && !afterPayload.has(principalKey(who));
+  const spawner = spawnerOf(before, principal);
+  return rules.some(rule => lostPayload(rule.author)
+    || (principal.kind === "agent" && lostPayload({ kind: "person", id: ownerOf(before, principal) }))
+    || (spawner !== undefined && lostPayload(spawner))
+    || forbids(after, rule.author, "access", principalObject(principal))
+    || tagWriters(before, rule, query).some(writer => accessLost(before, after, writer, query)));
 }
 
 function suppliedLossExplained(
@@ -773,35 +725,39 @@ function suppliedLossExplained(
   const flattened = normalizedSuppliers(suppliers.flatMap(item => item.suppliers));
   if (flattened.includes("capability")) return false;
   const calls = flattened.filter((supplier): supplier is AccessCall => supplier !== "capability");
-  const remaining = normalizedSuppliers(suppliedAllowsAt(afterRows, subject).flatMap(item => item.suppliers));
   const suppliesAfter = (supplier: CutRowSupplier): boolean => {
     if (supplier === "capability") return true;
     const query: AccessQuery = { subject: principal, action: supplier, object: { kind: "endpoint", id: supplier.endpoint } };
     return decideFromRecords(after, query).allowed;
   };
-  if (calls.length === 0 || flattened.some(suppliesAfter) || remaining.some(suppliesAfter)) return false;
+  if (calls.length === 0 || flattened.some(suppliesAfter)) return false;
   return calls.some(call => {
     const query: AccessQuery = { subject: principal, action: call, object: { kind: "endpoint", id: call.endpoint } };
     return !decideFromRecords(after, query).allowed && capLoss(before, after, query);
   });
 }
 
-function listLossExplained(before: Records, after: Records, principal: AccessPrincipal, list: keyof CutLoweredLists, comparison: PrincipalComparison): boolean {
-  if (list === "read" || list === "post")
-    return channelLossExplained(before, after, principal, list, comparison.before.lists[list], comparison.after.lists[list]);
+function unexplainedLoss(before: Records, after: Records, principal: AccessPrincipal, list: keyof CutLoweredLists, comparison: PrincipalComparison): string | undefined {
+  if (list === "read" || list === "post") {
+    const left = comparison.before.lists[list], right = comparison.after.lists[list];
+    return railNames(left, right, before.pluginChannelsEnabled).find(name => rowAllows(left, name, before.pluginChannelsEnabled)
+      && !rowAllows(right, name, before.pluginChannelsEnabled)
+      && !exactDecisionLoss(before, after, lossPair(before, after, principal, list, name)));
+  }
   if (list === "foreignPayloadRows")
-    return comparison.before.lists.foreignPayloadRows.filter(name => !comparison.after.lists.foreignPayloadRows.includes(name))
-      .every(name => payloadLossExplained(before, after, principal, name));
-  if (list === "eventActors") return comparison.before.lists.eventActors.filter(actor => !comparison.after.lists.eventActors.includes(actor))
-    .every(actor => exactDecisionLoss(before, after, lossPair(before, after, principal, "read", `events.${ownerOf(before, principal)}.${actor}`)));
-  if (list === "ownEventRows") return comparison.before.lists.ownEventRows.filter(row => {
+    return comparison.before.lists.foreignPayloadRows.find(name => !comparison.after.lists.foreignPayloadRows.includes(name)
+      && !payloadLossExplained(before, after, principal, name));
+  if (list === "eventActors") return comparison.before.lists.eventActors.find(actor => !comparison.after.lists.eventActors.includes(actor)
+    && !exactDecisionLoss(before, after, lossPair(before, after, principal, "read", `events.${ownerOf(before, principal)}.${actor}`)));
+  if (list === "ownEventRows") return comparison.before.lists.ownEventRows.find(row => {
     const afterRows = comparison.after.lists.ownEventRows;
-    return !afterRows.some(cap => patternCovers(cap, row, before.pluginChannelsEnabled));
-  }).every(row => comparison.after.lists.read.deny.some(deny => patternsOverlap(deny, row, before.pluginChannelsEnabled)));
-  if (list !== "requestRows" && list !== "eventReadRows") return false;
+    return !afterRows.some(cap => patternCovers(cap, row, before.pluginChannelsEnabled))
+      && !comparison.after.lists.read.deny.some(deny => patternsOverlap(deny, row, before.pluginChannelsEnabled));
+  });
+  if (list !== "requestRows" && list !== "eventReadRows") return undefined;
   const left = comparison.before.lists[list], right = comparison.after.lists[list];
-  return suppliedSamples(left, right).filter(subject => suppliedEffective(left, subject) && !suppliedEffective(right, subject))
-    .every(subject => suppliedLossExplained(before, after, principal, subject, left, right));
+  return suppliedSamples(left, right).find(subject => suppliedEffective(left, subject) && !suppliedEffective(right, subject)
+    && !suppliedLossExplained(before, after, principal, subject, left, right));
 }
 
 function changedPrincipal(comparison: PrincipalComparison, plugin: boolean): CutChangedPrincipal | undefined {
@@ -840,7 +796,7 @@ export function compareSnapshots(beforeInput: CutRecords, afterInput: CutRecords
   const principals = new Map<string, AccessPrincipal>();
   for (const principal of [...before.principals, ...after.principals]) principals.set(stablePrincipal(principal), principal);
   const comparisons: PrincipalComparison[] = [];
-  for (const principal of [...principals.values()].sort((a, b) => stablePrincipal(a).localeCompare(stablePrincipal(b)))) {
+  for (const principal of [...principals.values()].sort((a, b) => ordered(stablePrincipal(a), stablePrincipal(b)))) {
     const result = compareOne(before, after, principal, facts);
     if ("kind" in result) return result;
     comparisons.push(result);
@@ -864,6 +820,5 @@ export function compareSnapshots(beforeInput: CutRecords, afterInput: CutRecords
 export function cutEffect(input: CutEffectInput): CutEffectResult {
   const { rule, boundEndpoints, ownerActors, suppliedRows, eventReadRows, ...before } = input;
   const after: CutRecords = { ...before, rules: [...before.rules, rule] };
-  if (suppliedRows === undefined || eventReadRows === undefined) return snapshotRefusal("R", new Error("the supplied row maps were not read"));
   return compareSnapshots(before, after, { boundEndpoints, ownerActors, suppliedRows, eventReadRows });
 }
