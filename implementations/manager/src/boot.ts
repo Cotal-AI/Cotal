@@ -371,8 +371,10 @@ export class ManagerBoot {
     this.ep.on("roster", () => this.logSeatMeshTransitions());
     this.ep.on("presence-view", () => this.logSeatMeshTransitions());
     console.error("manager startup: connecting the supervisor endpoint");
-    await this.ep.start();
+    // Set before the connection exists, so the first roster record carries it. As a write of its own it could time out
+    // on a slow connection and end a start that had done all its registration work.
     await this.ep.setActivity(`supervisor (${this.runtimeKind})`);
+    await this.ep.start();
     // Per-instance liveness lease (the old per-space singleton is DEMOTED). Acquire
     // THIS logical instance's own key (atomic CAS create). A DIFFERENT instance (a second manager in a
     // second workspace root) has a distinct id ⇒ a distinct key ⇒ it coexists; the create THROWS only
