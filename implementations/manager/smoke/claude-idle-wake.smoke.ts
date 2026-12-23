@@ -145,8 +145,8 @@ try {
       const control = liveAgents.get("idle-command-late-no-channel")?.control;
       if (!control) return false;
       beforeLateAttach = await controlWakeStatus(control, 250).catch(() => undefined);
-      return beforeLateAttach !== undefined;
-    }, 10_000), "the late-reader seat answers status before its reader attaches");
+      return beforeLateAttach?.channelActive === false && beforeLateAttach.commandReaderAttached === false && beforeLateAttach.commandReaderAwaiting === true;
+    }, 10_000), "the late-reader seat proves Channel off while its reader is awaiting and unattached");
     assert.equal(beforeLateAttach?.channelActive, false);
     assert.equal(beforeLateAttach?.commandReaderAttached, false);
     assert.equal(beforeLateAttach?.commandReaderAwaiting, true);
