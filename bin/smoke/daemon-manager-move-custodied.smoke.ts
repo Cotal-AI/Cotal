@@ -3106,6 +3106,92 @@ try {
     }
   }
 
+  // Observation only: an imperative launch option survives release as a key, then blocks adoption
+  // before the successor reaches the still-running seat. This cell intentionally asserts nothing.
+  {
+    const root = mkdtempSync(join(tmpdir(), "cotal-adopt-options-observation-"));
+    const oldAgents = new Map<string, ManagedAgent>();
+    const successorAgents = new Map<string, ManagedAgent>();
+    let adoptCalls = 0;
+    let processRunning = true;
+    let successor: Preservation | undefined;
+    const name = "seatOptions";
+    const entry = {
+      ...seatEntry(root, name, UID_A),
+      launch: {
+        ...seatEntry(root, name, UID_A).launch,
+        connector: "claude",
+        unresolvedLaunchOptionKeys: ["permission-mode"],
+      },
+    };
+    const handle: AgentHandle = {
+      name,
+      kind: "pty",
+      reference: { kind: "pty", id: SEAT_ID_A },
+      status: () => processRunning ? "running" : "exited",
+      stop: () => { processRunning = false; },
+      interrupt: () => {},
+      release: () => {},
+      attach: () => { throw new Error("stand-in"); },
+    };
+    (handle as AgentHandle & { releaseConfirmed: () => Promise<{ state: "held"; gen: number }> }).releaseConfirmed = async () => ({ state: "held", gen: 1 });
+    oldAgents.set(name, {
+      name,
+      role: "worker",
+      agent: "claude",
+      id: `owner1.${name}`,
+      lifecycleUid: UID_A,
+      userOwner: "owner1",
+      spawner: "owner1.cli",
+      startedAt: Date.now(),
+      handle,
+      launch: {
+        runtime: "pty",
+        source: entry.launch.source,
+        cwd: root,
+        allowSubscribe: ["general"],
+        events: false,
+        unresolvedLaunchOptionKeys: ["permission-mode"],
+      },
+    });
+    const config = { workspaceRoot: root, space: "demo", execution: "local", preserveStopTimeoutMs: 5_000 } as unknown as ManagerConfig;
+    const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
+    const runtime = {
+      kind: "pty" as const,
+      adopt: async (): Promise<AgentHandle> => { adoptCalls++; return handle; },
+    };
+    const old = new Preservation(config, {
+      agents: () => oldAgents,
+      runtimeFor: () => runtime,
+      resumeEntryOf: () => entry,
+    } as unknown as PreservationDeps, state, { seatStop: {} as never });
+    const errors: string[] = [];
+    const originalError = console.error;
+    try {
+      const released = await old.releaseCustodiedSeats();
+      const deps = {
+        agents: () => successorAgents,
+        runtimeFor: () => runtime,
+        validateRetainedAuthority: async (retained: typeof entry) => {
+          const reason = successor!.inventoryReferenceError(retained);
+          if (reason) throw new Error(`retained agent ${retained.name}: ${reason}`);
+          return {};
+        },
+        watchExit: () => {},
+      } as unknown as PreservationDeps;
+      successor = new Preservation(config, deps, state, { seatStop: {} as never });
+      console.error = (...args) => { errors.push(args.map(String).join(" ")); };
+      await successor.adoptReleasedSeats();
+      console.error = originalError;
+      console.log(`OBSERVE O13570 held=${released.counts.held} record=${existsSync(seatRecordPath(root, "demo", name)) ? 1 : 0} reference=${existsSync(join(root, ".cotal", "seat-records", "demo", `${name}.runtime-ref`)) ? 1 : 0} successorAgents=${successorAgents.size} adoptCalls=${adoptCalls} processRunning=${processRunning ? 1 : 0}`);
+      console.log(`OBSERVE O13570 refusal=${errors.find((line) => line.includes(name)) ?? "<none>"}`);
+    } finally {
+      console.error = originalError;
+      successor?.stopReleasedAdoptionRetry();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
   // C9: transition source (0.206.0, no release-custody) runs load-and-auth probe, keeps idp-sessions.json byte-identical, stops cooperatively with zero SIGKILL.
   {
     const f = createMoverFixture({
