@@ -86,7 +86,7 @@ import {
 } from "@cotal-ai/core";
 import { authDir, saveExtensionsManifest, saveSpaceAuth, recordMesh } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
-import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, privateUserHome } from "@cotal-ai/smoke-kit";
 import { openTelemetryIntake } from "../../cli/smoke/_telemetry-intake.js";
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
 const repoRoot = join(import.meta.dirname, "..", "..", "..");
@@ -121,6 +121,7 @@ const home = join(dir, "home");
 mkdirSync(home, { recursive: true, mode: 0o700 });
 process.env.COTAL_HOME = home;
 process.env.DO_NOT_TRACK = "1"; // Fixture CLI calls must not create a telemetry identity or send events.
+privateUserHome(); // The cells that turn telemetry on write its settings here; `COTAL_HOME` does not move them.
 const mkRoot = (tag: string): string => {
   const r = join(dir, tag);
   mkdirSync(join(r, ".cotal", "agents"), { recursive: true });
