@@ -1,5 +1,14 @@
 # @cotal-ai/cli
 
+## 0.224.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.224.2
+  - @cotal-ai/owner-session@0.224.2
+  - @cotal-ai/seat@0.224.2
+  - @cotal-ai/workspace@0.224.2
+
 ## 0.224.1
 
 ### Patch Changes
