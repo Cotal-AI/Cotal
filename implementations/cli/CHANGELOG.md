@@ -1,5 +1,51 @@
 # @cotal-ai/cli
 
+## 0.223.0
+
+### Patch Changes
+
+- 5d7782c: After `cotal space delete`, `cotal history`, `cotal who` and `cotal channel members` say that the space's streams are gone and that `cotal up` creates them again, with the code `TARGET_UNAVAILABLE` and exit 2, as `cotal send` does. They used to answer `stream not found`, and on an open space `cotal who` showed an empty roster.
+- Updated dependencies [ce8cd2e]
+- Updated dependencies [1e6ed18]
+- Updated dependencies [81f374e]
+- Updated dependencies [5875ecb]
+  - @cotal-ai/core@0.223.0
+  - @cotal-ai/workspace@0.223.0
+  - @cotal-ai/owner-session@0.223.0
+  - @cotal-ai/seat@0.223.0
+
+## 0.222.0
+
+### Minor Changes
+
+- 2250445: The delivery daemon now tags every row of a space's artifact index with a key only that space's secret store holds, and uses no row without a valid tag.
+  
+  Files sent before this release answer `unknown digest` until their sender attaches them again: put the same file and confirm the message it was sent in, or send it in a new message. An upload that is under way during the upgrade has to start again, and so does one that finished just before it if its answer was lost. The upgrade removes no stored bytes. New files work at once, on the default store and on a direct store, with no operator step. The daemon says at its start how many older values it does not use.
+
+### Patch Changes
+
+- 2156ac9: `cotal service stop <name> --instance <id> --abandon-stop <request-id> --yes` gives up a stop that a manager started on its own never confirmed, for example because it was killed while stopping. Before, `start`, `stop`, `restart` and `remove` all refused that manager with no command to recover it. Each refusal now names the request ID and this command. It refuses while the manager or the command that sent the stop still runs, and warns that the stop's outcome is not confirmed.
+- be40e0a: Two messages now show the command to run in backticks, like every other message: the one for a saved MCP server that this computer does not allow, and the one for a restore whose preserved store has plugin channels switched on.
+- 8c56440: On Linux app packages, `cotal update --check` again says the update may have changed Cotal when the run it followed was recorded as an install. In 0.221.0 it only said it couldn’t check for updates.
+- 9867c27: A manager started on its own no longer stays stuck in `stopping` when the terminal or service that ran it, such as launchd, is killed after the manager confirmed its stop. `cotal manager start`, `cotal manager stop` and `cotal service remove` now read the manager's own stop receipt, record the stop and continue, including for a manager an earlier release left stuck. A stop the manager never confirmed is still refused.
+- 4dc7753: `watch --json`, `history --follow --json` and `channel members --follow --json` now end their stream when they are refused before they start, for example while another command holds the space catalog. They write an `error` record and then an `end` record with reason `setup-failed`, as documented. Before, they wrote one JSON object that belongs to commands without a stream, so a program that reads the records never saw the end. The exit code stays the same.
+- 64524c3: A conversation can connect again after a space gives a JSON HTTP 400 answer to the initial send of a
+  new connection request, for example because its name is longer than the space allows. Before, the
+  request stayed saved and was sent again on every later connect, so that conversation could not
+  connect under any name or after a disconnect. The request is now removed, and the refusal says what
+  it asked for.
+- Updated dependencies [2250445]
+- Updated dependencies [07c140d]
+- Updated dependencies [bd6e946]
+- Updated dependencies [fea3f61]
+- Updated dependencies [34a1a54]
+- Updated dependencies [0695e12]
+- Updated dependencies [ebaec0a]
+  - @cotal-ai/workspace@0.222.0
+  - @cotal-ai/core@0.222.0
+  - @cotal-ai/seat@0.222.0
+  - @cotal-ai/owner-session@0.222.0
+
 ## 0.221.0
 
 ### Patch Changes

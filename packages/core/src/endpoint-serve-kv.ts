@@ -46,8 +46,9 @@ export async function createRowByteIdempotent(kv: KV, key: string, value: unknow
  *  loss). Idempotent on an already-revoked row; FAILS LOUD on an absent/DEL row — a vanished
  *  never-delete ledger row is corruption, never a "never staged" idempotence case. A caller that has
  *  just read the row passes that entry as `observed` and saves the first read. The write stays pinned
- *  to the entry's revision, so a row that has changed since loses the CAS and is read again. */
-export async function markLedgerRowRevoked(kv: KV, key: string, observed?: KvEntry): Promise<"revoked" | "already-revoked"> {
+ *  to the entry's revision, so a row that has changed since loses the CAS and is read again. A failure
+ *  says what happened to the row; only a `barrier` caller has a barrier to name as what retries. */
+export async function markLedgerRowRevoked(kv: KV, key: string, observed?: KvEntry, caller?: "barrier"): Promise<"revoked" | "already-revoked"> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const entry = attempt === 0 && observed ? observed : await kv.get(key);
     if (!entry)
@@ -61,10 +62,10 @@ export async function markLedgerRowRevoked(kv: KV, key: string, observed?: KvEnt
       return "revoked";
     } catch (e) {
       if (isRawCasLoss(e)) continue;
-      throw writeRefusal(e, key, `revoking the row ${key} is ambiguous; the barrier retries (SPEC 13.1)`);
+      throw writeRefusal(e, key, `revoking the row ${key} is ambiguous${caller ? "; the barrier retries" : ""} (SPEC 13.1)`);
     }
   }
-  throw new EpEnvelopeError("unavailable", `revoking the row ${key} kept losing its pin; retry the barrier (SPEC 13.1)`);
+  throw new EpEnvelopeError("unavailable", `revoking the row ${key} kept losing its pin${caller ? "; retry the barrier" : ""} (SPEC 13.1)`);
 }
 
 /** Record, on a ledger row written before keys were recorded, the user key and issue time of its credential, once the
@@ -493,7 +494,7 @@ export function endpointRegistrationBarrier(
         throw writeRefusal(e, key, `the endpoint gate freeze CAS for ${key} is ambiguous; the registration fails closed (SPEC 13.1)`);
       }
     },
-    enumerate: async () => {
+    enumerate: async (onProgress) => {
       enumerated.clear();
       if ((await observed())?.row.serviceAuthority) {
         await assertEmptyServiceFamily();
@@ -503,7 +504,7 @@ export function endpointRegistrationBarrier(
       const prefix = `${epcredFamilyPrefix(endpoint, instanceId)}.`;
       // Read the retained family in one complete value pass, not one round trip per historical
       // credential. The shared scanner collapses revisions/tombstones and refuses partial reads.
-      for (const entry of await liveKvEntries(kv, `${prefix}>`)) {
+      for (const entry of await liveKvEntries(kv, `${prefix}>`, { onProgress })) {
         if (!entry.key.startsWith(prefix)) continue;
         const led = parseLedgerRow(entry.value, entry.key);
         if (led.state === "active") enumerated.set(entry.key, entry);
@@ -526,7 +527,7 @@ export function endpointRegistrationBarrier(
       const rowKey = epcredRowKey(endpoint, instanceId, row.credentialId);
       const entry = enumerated.get(rowKey);
       enumerated.delete(rowKey);
-      await markLedgerRowRevoked(kv, rowKey, entry);
+      await markLedgerRowRevoked(kv, rowKey, entry, "barrier");
     },
     recordRecoveredKey: async (credentialId: string, credentialKey: string, iat: number) => {
       await recordLedgerRowKey(kv, epcredRowKey(endpoint, instanceId, credentialId), credentialKey, iat);

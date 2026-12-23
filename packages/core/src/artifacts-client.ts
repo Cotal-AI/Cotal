@@ -6,27 +6,30 @@
  *    sends it (E6, E21): the envelope depends on the caller's names, the instance it binds, the deadline
  *    and a sequence that grows digits as the transfer proceeds, and a re-issue may change any of them,
  *    so the attempt measures its own frame. A call that cannot carry one raw byte under the broker's
- *    limit refuses before any publish.
+ *    limit refuses before any publish. The bytes may stay where they are, such as in an open file
+ *    (`ArtifactSource`), and are then read a piece at a time.
  *  - `fetchArtifact` reads chunks until the daemon says the artifact is complete, then verifies the
  *    digest of what arrived. Bytes that do not hash to the digest asked for are never returned.
+ *    It holds the whole file, so it refuses one of more than 256 MiB before it reads any of it.
+ *  - `fetchArtifactTo` is the same for a file of any size: it hands on each piece as it arrives, and the
+ *    digest is verified after the last one.
  *  - `beginPut` and `commitPut` are the two ends of a put for a caller that hashed the bytes itself and
  *    sends them to the upload link `beginPut` returns, such as a browser. Neither hashes anything.
- *  - `shareArtifact` gives one file to one agent's lifecycle, under the `ref` a direct message carries. It asks
- *    again under the same `ref` when an answer is lost, so it never makes two.
- *  - `listArtifacts`, `confirmAttach`, `pinArtifact`, `unshareArtifact`: one call each.
+ *  - `listArtifacts`, `confirmAttach`, `pinArtifact`: one call each.
  *
- * `fetchArtifact`, `beginPut` and `commitPut` take an optional `signal`. Once it aborts, the call rejects
+ * `fetchArtifact`, `fetchArtifactTo`, `beginPut` and `commitPut` take an optional `signal`. Once it aborts, the call rejects
  * with the signal's reason and sends nothing more; a request already in flight settles unobserved.
  *
  * A refusal is thrown as the daemon sent it (`EpEnvelopeError` with its code and outcome).
  */
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { piecesOf, readFrom, sourceOf, type ArtifactSource } from "./artifact-source.js";
 import {
-  ARTIFACT_CHUNK_MAX, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND,
+  ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND,
   ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND,
   type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkReply, type ArtifactsListInput, type ArtifactsListOutput,
-  ARTIFACTS_SHARE_COMMAND, ARTIFACTS_UNSHARE_COMMAND,
-  type ArtifactsFetchFrom, type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput, type ArtifactsShareInput, type ArtifactsShareOutput,
+  type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput,
 } from "./artifacts-contract.js";
 import type { EpArgsFit, EpAttributedReply } from "./endpoint-call.js";
 import { EP_ERROR_CODES, EP_UNDECLARED_ARG, EpEnvelopeError, type EpErrorCode } from "./endpoint-error.js";
@@ -94,18 +97,25 @@ export function fitPutChunk(frame: (raw: number) => number, budget: number, maxR
 /** Commit `bytes` to the artifact store. Returns the digest and size the daemon verified. The bytes are
  *  not yet visible to anyone: publish a reference with `multicastWithAck` and confirm it.
  *
+ *  A source is read twice, once for its digest and once to send it, and again if it has to be sent again. How
+ *  large it may be is the store's to say, and `put-begin` refuses past it.
+ *
  *  Each `put-chunk` is sized INSIDE its own attempt (E21): the call layer hands {@link fitPutChunk} the
  *  frame that attempt would send (its route, bind, caller, nonce and deadline) and the connection's
  *  limit, and a re-resolved or re-issued attempt measures again. */
-export async function putArtifact(ep: ArtifactsCaller, bytes: Uint8Array, meta: { name: string; mediaType: string }): Promise<ArtifactsPutCommitOutput> {
-  const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
-  const { uploadId, upload } = await beginPut(ep, { name: meta.name, mediaType: meta.mediaType, size: bytes.byteLength, digest });
-  if (upload !== undefined) return putDirect(ep, uploadId, upload, bytes);
+export async function putArtifact(ep: ArtifactsCaller, bytes: Uint8Array | ArtifactSource, meta: { name: string; mediaType: string }): Promise<ArtifactsPutCommitOutput> {
+  const source = sourceOf(bytes);
+  const hash = createHash("sha256");
+  for await (const piece of piecesOf(source)) hash.update(piece);
+  const digest = `sha256:${hash.digest("hex")}`;
+  const { uploadId, upload } = await beginPut(ep, { name: meta.name, mediaType: meta.mediaType, size: source.size, digest });
+  if (upload !== undefined) return putDirect(ep, uploadId, upload, source);
   let offset = 0, seq = 0;
-  while (offset < bytes.byteLength) {
+  while (offset < source.size) {
     let sent = 0;
-    const rest = Math.min(ARTIFACT_CHUNK_MAX, bytes.byteLength - offset);
-    const slice = (n: number) => Buffer.from(bytes.subarray(offset, offset + n)).toString("base64");
+    const rest = Math.min(ARTIFACT_CHUNK_MAX, source.size - offset);
+    const next = await readFrom(source, offset, rest);
+    const slice = (n: number) => Buffer.from(next.subarray(0, n)).toString("base64");
     await call(ep, ARTIFACTS_PUT_CHUNK_COMMAND, { uploadId, seq, data: slice(rest) }, (measure, budget) => {
       sent = fitPutChunk((raw) => measure({ uploadId, seq, data: slice(raw) }), budget, rest);
       return { uploadId, seq, data: slice(sent) };
@@ -147,49 +157,102 @@ async function withAccept<T>(run: (accept: { accept?: string[] }) => Promise<T>,
   }
 }
 
-/** The direct put: the bytes go to the store, and the commit decides what landed. */
-async function putDirect(ep: ArtifactsCaller, uploadId: string, upload: ArtifactsLink, bytes: Uint8Array): Promise<ArtifactsPutCommitOutput> {
-  const first = await putToLink(upload, bytes);
-  const commit = () => commitPut(ep, uploadId);
-  const notArrived = (e: unknown) => e instanceof EpEnvelopeError && /has not arrived at the store/.test(e.message);
-  try {
-    return await commit();
-  } catch (e) {
-    if (!notArrived(e)) throw e;
-    // A definite refusal means nothing landed: say so, never "not arrived".
-    if (first.kind === "refused") throw new EpEnvelopeError("failed-precondition", `putArtifact: the store refused the upload (HTTP ${first.status})`);
-    // A lost or failed send: once more while the link is still good, then commit again.
-    if (Date.parse(upload.expiresAt) <= Date.now()) throw e;
-    const again = await putToLink(upload, bytes);
-    try { return await commit(); }
-    catch (e2) {
-      if (notArrived(e2) && again.kind === "refused") throw new EpEnvelopeError("failed-precondition", `putArtifact: the store refused the upload (HTTP ${again.status})`);
-      throw e2;
-    }
+/** The store's own copy of an upload runs while its commit waits. How long that may take: a bound on how long
+ *  the commit is asked for again. */
+const copyWaitMs = (size: number): number => 20_000 + (size / (16 * 1024 * 1024)) * 1000;
+/** Whether the same request may succeed later: no answer came in time, or the server could not say. */
+const maySucceedLater = (e: unknown): boolean =>
+  e instanceof EpEnvelopeError && (e.code === "deadline-exceeded" || e.code === "unavailable") && !/begin again$/.test(e.message);
+
+/** Commit an upload to a direct store. Its commit may be repeated: it answers the same once it is done. */
+async function commitDirect(ep: ArtifactsCaller, uploadId: string, size: number): Promise<ArtifactsPutCommitOutput> {
+  const until = Date.now() + copyWaitMs(size);
+  for (;;) {
+    try { return await commitPut(ep, uploadId); }
+    catch (e) { if (!maySucceedLater(e) || Date.now() >= until) throw e; }
+    await delay(1000);
   }
 }
 
-/** The bytes of `digest`, verified against the digest: as attached in a channel, or as shared under a ref. */
-export async function fetchArtifact(ep: ArtifactsCaller, digest: string, from: string | { ref: string }, opts: ArtifactsCallOptions = {}): Promise<{ name: string; mediaType: string; bytes: Uint8Array }> {
-  const { signal } = opts;
-  const at: ArtifactsFetchFrom = typeof from === "string" ? { channel: from } : { ref: from.ref };
-  const head = await call<ArtifactsFetchBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, ...at }, undefined, signal);
-  const parts: Buffer[] = [];
-  let offset = 0;
+/** How long an upload whose answer was lost, and that cannot be sent again, is still waited for. */
+const ARRIVAL_WAIT_MS = 30_000;
+
+/** The direct put: the bytes go to the store, and the commit decides what landed. */
+async function putDirect(ep: ArtifactsCaller, uploadId: string, upload: ArtifactsLink, source: ArtifactSource): Promise<ArtifactsPutCommitOutput> {
+  const first = await putToLink(upload, source);
+  let sentAgain = false, until: number | undefined, unread: unknown;
   for (;;) {
-    const r = await withAccept((accept) => call<ArtifactsFetchChunkReply>(ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest, ...at, offset, ...accept }, undefined, signal), signal);
-    const chunk = "link" in r ? Buffer.from(await getFromLink(r.link, offset, r.length, head.size, signal)) : Buffer.from(r.data, "base64");
-    if (chunk.byteLength === 0 && !r.complete)
-      throw new EpEnvelopeError("internal", `fetch-chunk returned no bytes at offset ${offset} without completing; the transfer cannot make progress`);
-    parts.push(chunk);
-    offset += chunk.byteLength;
-    if (offset > head.size) throw new EpEnvelopeError("internal", `fetch returned more than the ${head.size} bytes it announced`);
-    if (r.complete) break;
+    try { return await commitDirect(ep, uploadId, source.size); }
+    catch (e) {
+      if (!(e instanceof EpEnvelopeError && /has not arrived at the store/.test(e.message))) throw e;
+      // The store answered the only PUT with a definite refusal, so nothing is coming.
+      if (first.kind === "refused") throw new EpEnvelopeError("failed-precondition", `putArtifact: the store refused the upload (HTTP ${first.status})`);
+      // A lost or failed send: once more while the link is still good. After that, what was sent may still land,
+      // the first one too when the second was refused or could not be read.
+      if (!sentAgain && Date.parse(upload.expiresAt) > Date.now()) {
+        sentAgain = true;
+        await putToLink(upload, source).catch((error: unknown) => { unread = error; });
+        continue;
+      }
+      until ??= Date.now() + ARRIVAL_WAIT_MS;
+      if (Date.now() >= until) throw unread ?? e;
+    }
+    await delay(2000);
   }
-  const bytes = Buffer.concat(parts);
-  const got = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
+/** The bytes of `digest` as attached in `channel`, verified against the digest. A file of more than
+ *  {@link ARTIFACT_MAX_BYTES} is refused, since it is held in memory: read it with {@link fetchArtifactTo}. */
+export async function fetchArtifact(ep: ArtifactsCaller, digest: string, channel: string, opts: ArtifactsCallOptions = {}): Promise<{ name: string; mediaType: string; bytes: Uint8Array }> {
+  const parts: Uint8Array[] = [];
+  const { name, mediaType } = await fetchArtifactTo(ep, digest, channel, ({ size }) => {
+    if (size > ARTIFACT_MAX_BYTES) throw new EpEnvelopeError("resource-exhausted", `fetchArtifact: ${size} bytes is over the ${ARTIFACT_MAX_BYTES} bytes that it holds in memory; read the file with fetchArtifactTo`);
+    return (piece) => { parts.push(piece); };
+  }, opts);
+  return { name, mediaType, bytes: new Uint8Array(Buffer.concat(parts)) };
+}
+
+/** How long to wait before a piece is asked for again, each time. */
+const PIECE_RETRY_MS = [1000, 4000];
+
+/** Read `digest` as attached in `channel`, in order and a piece at a time, for a file too large to hold in
+ *  memory. `open` gets what the file is and returns what takes each piece. The digest is verified after the
+ *  last piece, so what was taken counts for nothing until this resolves, and the caller throws it away when
+ *  this rejects. A piece that did not arrive is asked for again, twice at most. */
+export async function fetchArtifactTo(ep: ArtifactsCaller, digest: string, channel: string,
+  open: (head: ArtifactsFetchBeginOutput) => (piece: Uint8Array) => void | Promise<void>, opts: ArtifactsCallOptions = {}): Promise<ArtifactsFetchBeginOutput> {
+  const { signal } = opts;
+  const head = await call<ArtifactsFetchBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, channel }, undefined, signal);
+  const pieceAt = async (offset: number): Promise<{ piece: Uint8Array; complete: boolean }> => {
+    const r = await withAccept((accept) => call<ArtifactsFetchChunkReply>(ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest, channel, offset, ...accept }, undefined, signal), signal);
+    return { piece: "link" in r ? await getFromLink(r.link, offset, r.length, head.size, signal) : Buffer.from(r.data, "base64"), complete: r.complete };
+  };
+  const take = open(head);
+  const hash = createHash("sha256");
+  let offset = 0, failures = 0;
+  for (;;) {
+    let next: Awaited<ReturnType<typeof pieceAt>>;
+    try { next = await pieceAt(offset); }
+    catch (e) {
+      if (!maySucceedLater(e) || failures >= PIECE_RETRY_MS.length) throw e;
+      await delay(PIECE_RETRY_MS[failures++], undefined, { signal }).catch(() => signal?.throwIfAborted());
+      continue;
+    }
+    failures = 0;
+    const { piece, complete } = next;
+    if (piece.byteLength === 0 && !complete)
+      throw new EpEnvelopeError("internal", `fetch-chunk returned no bytes at offset ${offset} without completing; the transfer cannot make progress`);
+    offset += piece.byteLength;
+    if (offset > head.size) throw new EpEnvelopeError("internal", `fetch returned more than the ${head.size} bytes it announced`);
+    hash.update(piece);
+    await take(piece);
+    if (complete) break;
+  }
+  signal?.throwIfAborted();
+  if (offset !== head.size) throw new EpEnvelopeError("internal", `fetch ended after ${offset} of the ${head.size} bytes it announced`);
+  const got = `sha256:${hash.digest("hex")}`;
   if (got !== digest) throw new EpEnvelopeError("internal", `the fetched bytes hash to ${got}, not ${digest}; they were discarded`);
-  return { name: head.name, mediaType: head.mediaType, bytes: new Uint8Array(bytes) };
+  return head;
 }
 
 /** One page of the artifacts attached in `channel`. */
@@ -200,36 +263,6 @@ export function listArtifacts(ep: ArtifactsCaller, input: ArtifactsListInput): P
 /** Attach `digest` to `channel`, proving the caller published the post acknowledged at `seq`. */
 export async function confirmAttach(ep: ArtifactsCaller, args: { digest: string; channel: string; seq: number }): Promise<void> {
   await call(ep, ARTIFACTS_CONFIRM_ATTACH_COMMAND, { ...args });
-}
-
-/** A share whose answer was lost, and that a second request did not settle: whether it stands is not known.
- *  {@link unshareArtifact} with `share` ends it if it does. */
-export class ShareUnconfirmed extends Error {
-  constructor(readonly share: ArtifactsShareInput, cause: unknown) {
-    super(`whether the file was shared is not known: ${(cause as Error).message}`, { cause });
-    this.name = "ShareUnconfirmed";
-  }
-}
-
-/** Give `digest` to one agent as it runs now, for a direct message to it. The answer's `ref` opens the file for
- *  that agent and for the caller, whether or not a message with it is ever sent; {@link unshareArtifact} takes
- *  it back. Every call makes a new share. When the answer is lost, the same share is asked for once more. A
- *  refusal of that second request says nothing about the first, so unless it succeeds
- *  {@link ShareUnconfirmed} is thrown with what names the share. */
-export async function shareArtifact(ep: ArtifactsCaller, { digest, to: { owner, actor, lifecycleUid } }: Omit<ArtifactsShareInput, "ref">): Promise<{ ref: string; expiresAt: number }> {
-  const ref = randomBytes(16).toString("hex");
-  const share: ArtifactsShareInput = { ref, digest, to: { owner, actor, ...(lifecycleUid === undefined ? {} : { lifecycleUid }) } };
-  const ask = async () => ({ ref, expiresAt: (await call<ArtifactsShareOutput>(ep, ARTIFACTS_SHARE_COMMAND, { ...share })).expiresAt });
-  try { return await ask(); }
-  catch (e) { if (e instanceof EpEnvelopeError && e.outcome === "not-executed") throw e; }
-  try { return await ask(); }
-  catch (e) { throw new ShareUnconfirmed(share, e); }
-}
-
-/** End a share the caller made, or one made for it. `not-found` when none of this lifecycle's was found under that
- *  `ref` at that moment: a share still being made can complete after it. */
-export async function unshareArtifact(ep: ArtifactsCaller, args: { digest: string; ref: string }): Promise<void> {
-  await call(ep, ARTIFACTS_UNSHARE_COMMAND, { digest: args.digest, ref: args.ref });
 }
 
 /** Clear the expiry of `digest`'s attachment in `channel`. */

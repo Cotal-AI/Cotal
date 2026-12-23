@@ -1,5 +1,15 @@
 # @cotal-ai/seat
 
+## 0.223.0
+
+No changes in this release.
+
+## 0.222.0
+
+### Patch Changes
+
+- fea3f61: Building Cotal from source on macOS or Windows now retries the Node download when nodejs.org doesn't answer. The native builds try up to three times, two seconds apart. An error answer or a wrong checksum still stops the build at once.
+
 ## 0.221.0
 
 No changes in this release.

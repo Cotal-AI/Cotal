@@ -1,7 +1,8 @@
 import { peerLabel, sharedNameIds, type FlagSpec, type FlagValues, type ParsedArgs, type Presence, type PresenceCondition } from "@cotal-ai/core";
-import { CommandFailure, recordOperationSpace, isCommandFailure, isConnectRefusal, isMeshRegistryError, jsonFlag, plainFlag, presentationOf, targetFlags, writeResult, type Cell, type Column, type OutputWarning, type Report, type Styled } from "@cotal-ai/workspace";
+import { CommandFailure, recordOperationSpace, spaceStreamsExpected, isCommandFailure, isConnectRefusal, isMeshRegistryError, jsonFlag, plainFlag, presentationOf, targetFlags, writeResult, type Cell, type Column, type OutputWarning, type Report, type Styled } from "@cotal-ai/workspace";
 import { openTransient } from "../lib/transient.js";
 import { registryFailure } from "../lib/registry-errors.js";
+import { chatStreamGone, streamsAbsent } from "../lib/space-streams.js";
 import { recordTelemetryError } from "../telemetry.js";
 import { activityAge, c, presenceFacts } from "../ui.js";
 import { readSeats, type SeatCensus } from "./agents.js";
@@ -91,7 +92,7 @@ export async function who(args: ParsedArgs): Promise<void> {
   // with the warnings but do not make the run partial.
   const labels: OutputWarning[] = [];
   const errors: string[] = [];
-  const { ep, space } = await openTransient(v, "who", {
+  const { ep, space, connection } = await openTransient(v, "who", {
     throwOnRefusal: true,
     // Keep the presence watch states and permission diagnostics on credentialed meshes. On an open
     // mesh, the transient endpoint reads presence once without creating its bucket.
@@ -115,6 +116,8 @@ export async function who(args: ParsedArgs): Promise<void> {
     const pv = ep.presenceView();
     view = pv.state;
     roster = ep.getRoster();
+    // An open space is read once, and that read takes a bucket a space delete removed for an empty one.
+    if (connection.mode === "open" && spaceStreamsExpected(space, "open") && await chatStreamGone(ep)) throw streamsAbsent(connection);
     if (pv.state === "unpopulated")
       warnings.push({ code: "ROSTER_INCOMPLETE", target, message: `the roster snapshot did not finish within ${SNAPSHOT_MS / 1000}s, so rows may be missing` });
     if (pv.state === "stale")

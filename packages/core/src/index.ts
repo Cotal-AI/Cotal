@@ -124,6 +124,7 @@ export * from "./fs-safe.js";
 // publish primitive of the code that writes secrets. Everything a consumer legitimately needs is
 // named here; the seam stays reachable from the suite via a deep import of the module itself.
 export {
+  createPrivateFileParts,
   createPrivateRecord,
   hardenPrivate,
   hardenPrivateAsync,
@@ -133,6 +134,7 @@ export {
   writeSecretFile,
   writeSecretFileAtomic,
   writeSecretFileCreateOnly,
+  type PrivateFileParts,
 } from "./secret-fs.js";
 export * from "./launch-material.js";
 export * from "./fixed-options.js";
@@ -168,6 +170,7 @@ export * from "./artifact.js";
 export * from "./artifact-index-stores.js";
 export * from "./artifacts-contract.js";
 export * from "./artifact-store.js";
+export { type ArtifactSource } from "./artifact-source.js";
 export * from "./artifacts-client.js";
 export * from "./parts.js";
 export * from "./agui-kind.js";
@@ -213,6 +216,7 @@ export {
   pluginChannelFilter,
   pluginChannelStream,
 } from "./plugin-channel-route.js";
+export { withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 export { ChannelRegistryReadRefusedError, PLUGIN_CHANNEL_PROJECTION_KEY } from "./plugin-channel-projection.js";
 export { readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
 export {
