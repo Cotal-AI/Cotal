@@ -8,7 +8,7 @@ import { AgentApps } from "./agent-apps";
 import { revealInScroller } from "./reveal";
 import { computerName } from "./computer-name";
 import { prepareCommandLine, renderCommandLineNote } from "./command-line";
-import { updateNotice, updatePolicy, updateSummary, releaseUpdateRow, newerVersion, releaseUrl, latestReleaseUrl, installerLink, lastChecked, accountHost, type ReleaseCheck, type UpdateStatus } from "./updates";
+import { updateNotice, updatePolicy, updateSummary, daemonInstallResult, releaseUpdateRow, newerVersion, releaseUrl, latestReleaseUrl, installerLink, lastChecked, accountHost, type ReleaseCheck, type UpdateStatus } from "./updates";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
@@ -713,6 +713,7 @@ function renderSettings(skipPortraitLoad = false): void {
   const notify = installerOnly() ? notifyUpdates ?? updateStatus?.notify ?? false : updateStatus?.notify;
   const channel = release?.version || installerOnly() ? "desktop" : updateStatus?.channel;
   const releaseRow = release && releaseUpdateRow(release, appVersion ?? "", offered);
+  const serviceInstall = appUpdaterConfigured() ? undefined : daemonInstallResult(updateStatus);
   const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate, appPlatform) : updateNotice({ notify, channel, latest: offered }, appVersion, dismissedUpdate) : undefined;
   const noticeAllowed = configured || (initialized && installerOnly() && !setupActive && Boolean(release?.version));
   const nextTray = noticeAllowed ? latest : undefined;
@@ -739,6 +740,9 @@ function renderSettings(skipPortraitLoad = false): void {
   const linuxManaged = linuxManagedUpdater();
   const selfUpdating = appUpdaterConfigured() && ["darwin", "win32"].includes(appPlatform);
   const phase = appUpdate?.phase;
+  const stoppedInSettings = appPlatform === "win32" && problem === "SETUP_INTERRUPTED" ? stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) : undefined;
+  // The Windows installer's own line names programs, processes and commands: it stands under Details only.
+  const setupDetail = appPlatform === "win32" && !updateDone(appliedUpdate) ? appliedUpdate?.reason ?? (stoppedInSettings && stoppedUpdate?.reason) : undefined;
   const downloadFailure = appUpdate?.phase === "download-failed" ? appUpdateSummary(appUpdate, autoUpdates, appPlatform) : undefined;
   const downloadFailed = downloadFailure !== undefined;
   // The row carries its one action with it when the updater's record says the new service never answered: the Repair Home opens. Home shows no
@@ -746,13 +750,14 @@ function renderSettings(skipPortraitLoad = false): void {
   // reads the update feed again and is not what is wrong, is hidden too. (A failed download hides it the same way.)
   const repairInRow = appUpdaterConfigured() && serviceNotConfirmed(appliedUpdate) && restartWaitProgress(appliedUpdate, serviceStatus, undefined, statusReadDone)?.failed === true;
   const canUpdate = !moveRequired && Boolean(appUpdate?.version) && (linuxManaged ? appUpdate!.phase === "available" : selfUpdating && ["available", "ready", "failed", "download-failed"].includes(appUpdate!.phase));
-  el("restart-update").hidden = !canUpdate || repairInRow;
+  el("restart-update").hidden = !stoppedInSettings && (!canUpdate || repairInRow);
   // The pause's one way out: an administrator's install, through its own request, never the Update button's apply.
   const resolve = linuxManaged && appUpdate ? linuxResolveAction(appUpdate) : undefined;
   el("resolve-update").hidden = !resolve || appApplyRunning;
   // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
   const restartLabel = linuxManaged ? "Update" : downloadFailed ? "Retry download" : updateStillClosing(appliedUpdate) || phase === "failed" ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : phase === "ready" ? "Restart to update" : "Download update";
   for (const id of ["restart-update", "update-restart"]) text(id, pressedLabel ?? restartLabel);
+  if (stoppedInSettings) text("restart-update", stoppedInSettings.label);
   // Settings and the banner offer the same move step: Move to Applications, then Open Cotal from Applications once
   // a copy is already there, Check again or Download installer when that is the step, and nothing when the refusal
   // has no step this window can take. Its reason stays on the banner in every case.
@@ -773,7 +778,11 @@ function renderSettings(skipPortraitLoad = false): void {
   el("update-download").hidden = bannerAction !== "download";
   const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
   for (const id of ["restart-update", "move-update", "update-restart", "update-move", "applied-update-retry"]) el<HTMLButtonElement>(id).disabled = updateActionBusy;
-  if (checking) {
+  if (stoppedInSettings) {
+    el<HTMLButtonElement>("restart-update").disabled ||= stoppedInSettings.busy;
+    text("settings-update-summary", stoppedInSettings.description);
+    delete el("settings-update-summary").dataset.updateState;
+  } else if (checking) {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
   } else if (pressedLabel !== undefined && appUpdate?.phase !== "downloading" && appUpdate?.phase !== "installing") {
@@ -785,23 +794,26 @@ function renderSettings(skipPortraitLoad = false): void {
     delete el("settings-update-summary").dataset.updateState;
   } else if (appUpdaterConfigured()) {
     // The updater started the new service and it never answered: Settings says what Home says, and the update view's own
-    // message and raw setup line stay out of it. The raw line remains in Details.
+    // message stays out of it.
     if (unconfirmedService) {
       text("settings-update-summary", restartWaitProgress(appliedUpdate, serviceStatus, undefined, statusReadDone)?.text ?? "");
       el("settings-update-summary").dataset.updateState = "service-not-confirmed";
-      // Windows puts setup's own line in the update view's reason. It stays readable in Details, closed, and only when Details is free.
-      if (appUpdate?.reason && !el("refusal-detail").textContent) { text("refusal-detail", appUpdate.reason); el("details").hidden = false; }
     } else if (receiptInRow) {
       text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone, appPlatform) ?? "");
       el("settings-update-summary").dataset.updateState = appUpdate!.phase;
+    } else if (setupDetail && appliedUpdate?.phase === "failed" && ["idle", "available", "ready"].includes(phase ?? "")) {
+      text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone, appPlatform) ?? "");
+      delete el("settings-update-summary").dataset.updateState;
     } else renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates, false, appPlatform);
   }
   else {
-    text("settings-update-summary", releaseRow?.summary ?? (updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : ""));
+    text("settings-update-summary", serviceInstall ? updateSummary(updateStatus, appVersion ?? "")
+      : releaseRow?.summary ?? (updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : ""));
     delete el("settings-update-summary").dataset.updateState;
   }
   const checkedAt = appUpdaterConfigured() ? appUpdate?.checkedAt === undefined ? undefined : new Date(appUpdate.checkedAt).toISOString() : updateStatus?.lastCheck;
-  text("settings-last-check", (downloadFailed ? undefined : installerMessage) ?? releaseRow?.lastCheck ?? lastChecked(checkedAt));
+  el("settings-last-check").hidden = !!stoppedInSettings && !installerMessage;
+  text("settings-last-check", stoppedInSettings && !installerMessage ? "" : (downloadFailed ? undefined : installerMessage) ?? releaseRow?.lastCheck ?? lastChecked(checkedAt));
   const settingsMessage = el("settings-message").textContent;
   if ((!busy && !loginActive && !setupActive && settingsMessage === busyCheckMessage) ||
       (!appApplyRunning && !appMoveRunning && settingsMessage === updatingCheckMessage)) text("settings-message", "");
@@ -817,15 +829,21 @@ function renderSettings(skipPortraitLoad = false): void {
   preference.checked = appUpdaterConfigured() ? (linuxManaged ? effectiveLinuxPolicy === "on" : autoUpdates === true) : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : notify !== false;
   preference.disabled = busy || unknownPreference || (installerOnly() && appCheckRunning);
   el("update-preference-switch").hidden = unknownPreference;
-  el("update-repair").hidden = !repairInRow || checking;
+  el("update-repair").hidden = (!repairInRow && serviceInstall?.kind !== "setup-incomplete") || checking;
   el<HTMLButtonElement>("update-repair").disabled = busy;
   text("check-updates", linuxManaged
     ? linuxNeedsCheckAgain(appUpdate, effectiveLinuxPolicy, linuxRequestUnconfirmed) ? "Check again" : "Check now"
     : appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
-  el("check-updates").hidden = (downloadFailed && Boolean(canUpdate)) || (repairInRow && !checking);
+  el("check-updates").hidden = !!serviceInstall || !!stoppedInSettings || (downloadFailed && Boolean(canUpdate)) || (repairInRow && !checking);
+  el("update-release-page").hidden = serviceInstall?.kind !== "stopped";
+  el<HTMLButtonElement>("update-release-page").disabled = updateActionBusy;
+  const resultDetail = serviceInstall ? updateStatus?.lastResult : setupDetail;
+  el("update-result-details").hidden = !resultDetail;
+  if (!resultDetail) el<HTMLDetailsElement>("update-result-details").open = false;
+  text("update-result-detail", resultDetail ?? "");
   const available = appVersion && newerVersion(offered, appVersion);
   // The installer list is read only where a download button can be shown.
-  const showInstaller = !moveRequired && !linuxManaged && (!selfUpdating || preparing) && Boolean(available);
+  const showInstaller = !serviceInstall && !moveRequired && !linuxManaged && (!selfUpdating || preparing) && Boolean(available);
   if (showInstaller && offered && releaseVersion !== offered && !releaseLoading && releaseFailed !== offered) void loadRelease(offered);
   const download = offered && (releaseVersion === offered || releaseFailed === offered) ? installerLink(offered, appPlatform, appArch, releaseVersion === offered ? releaseAssets : [], linuxPackage) : undefined;
   for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? "Checking release…"); el<HTMLButtonElement>(id).disabled = !download; }
@@ -2898,7 +2916,13 @@ async function moveForUpdate(button: string): Promise<void> {
   }
   finally { endProgress(); appMoveRunning = false; bannerMoving = false; renderSettings(); }
 }
-el("restart-update").addEventListener("click", () => void chooseAppUpdate());
+el("restart-update").addEventListener("click", () => {
+  const stopped = appPlatform === "win32" && problem === "SETUP_INTERRUPTED" ? stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) : undefined;
+  if (el<HTMLButtonElement>("restart-update").disabled) return;
+  if (stopped?.action === "reinstall") void reinstallAfterStop(true);
+  else if (stopped?.action === "installer") void openBrowser(latestReleaseUrl).catch(refusal);
+  else void chooseAppUpdate();
+});
 el("resolve-update").addEventListener("click", () => void resolvePausedUpdate());
 el("update-restart").addEventListener("click", () => void chooseAppUpdate());
 el("applied-update-retry").addEventListener("click", () => {
@@ -2910,6 +2934,10 @@ el("move-update").addEventListener("click", () => void moveForUpdate("move-updat
 el("update-move").addEventListener("click", () => void moveForUpdate("update-move"));
 el("update-repair").addEventListener("click", () => { if (!el<HTMLButtonElement>("update-repair").disabled) el("settings-repair").click(); });
 el("check-updates").addEventListener("click", () => void manualUpdateCheck());
+el("update-release-page").addEventListener("click", () => {
+  const install = !appUpdaterConfigured() && daemonInstallResult(updateStatus);
+  if (install && install.kind === "stopped" && !el<HTMLButtonElement>("update-release-page").disabled) void openBrowser(releaseUrl(install.version)).catch(refusal);
+});
 el("update-preference").addEventListener("change", () => {
   const preference = el<HTMLInputElement>("update-preference");
   if (preference.disabled) return;

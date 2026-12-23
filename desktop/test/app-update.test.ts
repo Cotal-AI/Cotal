@@ -181,7 +181,7 @@ test("a program still running from the installation is named as the thing to clo
   assert.equal(updateStillClosing({ ...receipt, phase: "installed" }), false);
   assert.equal(updateStillClosing(undefined), false);
   const partway = appliedUpdateSummary({ ...receipt, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." }, "0.164.8", undefined)!;
-  assert.equal(partway, "Cotal 0.164.9 stopped partway through installing, so its background service is off. Choose Install again to finish.");
+  assert.equal(partway, "Cotal 0.164.9 stopped partway through installing, so its background service is off. Install again finishes the update.");
   assert.equal(forTerminal(partway), false);
   // The interrupted-setup card offers Install again whenever the updater is configured, and keeps the
   // installer download only for a build without one.

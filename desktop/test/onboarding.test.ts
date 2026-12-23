@@ -1525,6 +1525,34 @@ test("interrupted about shows truthful unavailable computer details", async () =
   } finally { a.dom.window.close(); }
 });
 
+test("Windows stopped setup has Install again in Settings before an update check", async () => {
+  const a = await app({ installed: true, platform: "win32", interruptedAbout: true, finishedStoppedUpdate: "0.200.1", appUpdate: { phase: "idle" },
+    appReceipt: { schema: 1, from: "0.200.0", target: "0.200.1", phase: "failed", reopen: true, reason: "Setup code 25: Raw installer text" } });
+  try {
+    assert.equal(a.node("recover").textContent, "Install again");
+    await a.click("view-settings");
+    assert.equal(a.node("restart-update").hidden, false);
+    assert.equal(a.node("restart-update").textContent, "Install again");
+    assert.equal(a.node("settings-last-check").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
+for (const reason of ["Setup result is invalid JSON: raw diagnostic", "The installer did not report a result for 0.200.1", "Setup code 21: node.exe PID 1234", "Setup code 24: node.exe PID 1234"]) test(`Windows Settings keeps ${reason.split(":")[0]} in Details only`, async () => {
+  const a = await app({ installed: true, platform: "win32", appVersion: "0.200.0", appUpdate: { phase: "available", version: "0.200.1" },
+    appReceipt: { schema: 1, from: "0.200.0", target: "0.200.1", phase: "failed", reopen: true, reason } });
+  try {
+    await a.click("view-settings");
+    assert.equal(a.node("settings-update-summary").textContent?.includes(reason), false);
+    assert.match(a.node("settings-update-summary").textContent ?? "", /^Cotal 0\.200\.1 (couldn't finish installing|wasn't installed)/);
+    assert.equal(a.node("update-result-detail").textContent, reason);
+    assert.equal(a.node<HTMLDetailsElement>("update-result-details").open, false);
+    a.options.appUpdate = { phase: "current" };
+    await a.click("check-updates");
+    assert.equal(a.node("update-result-details").hidden, true);
+    assert.equal(a.node("update-result-detail").textContent, "");
+  } finally { a.dom.window.close(); }
+});
+
 test("Settings hides Release notes while the app's version is unknown", async () => {
   const a = await app({ interruptedAbout: true });
   try {

@@ -229,6 +229,8 @@ export interface DaemonUpdateStatus {
   readonly latest?: string;
   readonly lastCheck?: string;
   readonly lastResult: string;
+  readonly checkFailed?: true;
+  readonly installResult?: { readonly kind: "retry" | "stopped" | "setup-incomplete"; readonly version: string };
   readonly nextAttempt?: string;
   readonly automatic: boolean;
   readonly notify?: boolean;
