@@ -35,6 +35,24 @@ is restarted with `cotal down` then `cotal up`. Reloading the broker some other 
 reads the configuration the last `cotal up` wrote, and lets in credentials revoked since then until
 the next `cotal up`.
 
+The daemon runs a command only for the member that published it, as the broker states it. For that, the
+space has a second NATS account, the request account, through which every request to the endpoint
+passes. Agents notice nothing: their credentials and calls stay as they are. The first start that serves
+files makes the account and keeps its keys in the space's secrets as `request-account.json`.
+
+- **A broker that is already running** does not know the new account. `cotal up --serve artifacts` then
+  refuses to serve files and says so; everything else keeps running. Run `cotal down`, then
+  `cotal up --serve artifacts`. This is needed once for each space, also after an update from a release that did not
+  have the account. A broker on the full account resolver (`cotal up --account-resolver full`) takes the
+  account while it runs.
+- **The broker's version** has to be nats-server 2.12.6 or later. The one Cotal installs is.
+- **Going back** to an earlier release works without a change to the broker. That release does not check
+  who published a request.
+- **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
+  space's store and trust before it writes the broker's configuration. It saves the account claim that
+  comes back and preloads the request account beside the space's own. On a broker with the full account
+  resolver, `bootstrapDaemonEndpoint` does all of this.
+
 An agent calls the endpoint only when its credential carries the capability token `artifacts`.
 No agent gets it by default: grant it in the agent's persona `capabilities` or at spawn. An agent
 without it is refused by the broker before any request reaches the daemon.

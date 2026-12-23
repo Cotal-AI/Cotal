@@ -10,8 +10,8 @@
  *  2. publish it by `pushAccountClaim` to the one proven server, on both resolvers, and require "jwt updated".
  *
  * Publication is one update in flight at a time, always answered. Before a push is sent, the lock record
- * notes it `unconfirmed` with the broker run's `server_id`. An answered push clears the note. An unanswered
- * push leaves it, and every later publication on that same broker run refuses: a request already read by the
+ * notes it `unconfirmed` with the broker run's `server_id`. An answered push clears the note, also when the
+ * server refused the claim. An unanswered push leaves it, and every later publication on that same broker run refuses: a request already read by the
  * server can still apply after its sender is gone, so nothing may follow it. Only a new run of the same
  * broker (a new `server_id` on the broker this space is configured for) clears it; the recovery push follows
  * the same note-before-send rule. No automatic broker restart.
@@ -25,7 +25,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-  accountRevocations, acquireLockAsync, addAccountRevocations, isUserNkey, nativeCredsAuthenticator, dialerFor, drainAndClose, mintClaimsUpdaterCreds, newIdentity,
+  AccountClaimRefused, accountRevocations, acquireLockAsync, addAccountRevocations, isUserNkey, nativeCredsAuthenticator, dialerFor, drainAndClose, mintClaimsUpdaterCreds, newIdentity,
   observeAccountLivenessWithCreds, pushAccountClaim, standaloneConnectOpts, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import { assertSingleSpaceBroker, authDir, getSpaceAuth, replaceSpaceAccountAuth, spaceSegment, stackJournalPath } from "./auth-paths.js";
@@ -299,7 +299,7 @@ async function signingMaterial(t: BrokerRevocationTarget): Promise<{ auth: Space
   return { auth, sys: { pub: auth.sys.pub, signingSeed: seed } };
 }
 
-/** One push of `accountJwt`, noted `unconfirmed` before it is sent and cleared only on "jwt updated". */
+/** One push of `accountJwt`, noted `unconfirmed` before it is sent and cleared only when the server answered it. */
 async function publish(t: BrokerRevocationTarget, lock: ReturnType<typeof claimLock>, sys: { pub: string; signingSeed: string }, accountPub: string, accountJwt: string, serverId: string): Promise<void> {
   const pusher = newIdentity();
   const id = t.store.identity, owned = id?.kind === "fs" ? servingOwnedBroker(id.root, t.space, t.servers) : undefined;
@@ -312,6 +312,9 @@ async function publish(t: BrokerRevocationTarget, lock: ReturnType<typeof claimL
   try {
     if (nc.info?.server_id !== serverId) throw new Error(`the push connection reached server ${nc.info?.server_id ?? "unknown"}, not the proven server ${serverId}`);
     await pushAccountClaim(nc, { accountJwt, expectedServerIds: [serverId], maxWaitMs: PUSH_BUDGET_MS });
+  } catch (e) {
+    if (e instanceof AccountClaimRefused) await lock.writeNote(undefined);
+    throw e;
   } finally {
     await drainAndClose(nc);
   }
@@ -364,8 +367,30 @@ async function spentKeys(t: BrokerRevocationTarget, keys: Iterable<string>, serv
  *  gains its entry nor keeps it, in the same write (SPEC 13.1). Every other entry is kept, and nothing is spent
  *  when the broker's clock cannot be read. */
 export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: readonly { key: string; at: number; raise?: true }[]): Promise<void> {
+  let pruned = 0;
+  const serverId = await updateAccountClaims(t, async (current, serverNow) => {
+    // Every key is checked before any is set aside as spent, so a spent key cannot carry a malformed entry through.
+    if (keys.some((k) => !isUserNkey(k.key) || !Number.isSafeInteger(k.at) || k.at <= 0) || new Set(keys.map((k) => k.key)).size !== keys.length)
+      throw new Error("each key to revoke must be a distinct user key with a positive whole `at`; nothing was revoked");
+    const revoked = accountRevocations(current.account.jwt);
+    const spent = await spentKeys(t, new Set([...Object.keys(revoked), ...keys.map((k) => k.key)]), serverNow);
+    const prune = Object.entries(revoked).filter(([key]) => spent.has(key)).map(([key, at]) => ({ key, at }));
+    pruned = prune.length;
+    return { jwt: await addAccountRevocations(current.operator.seed, current.account.jwt, keys.filter((k) => !spent.has(k.key)), prune) };
+  });
+  if (pruned > 0) t.log(`broker-revocation: ${pruned} spent entr${pruned === 1 ? "y" : "ies"} pruned from ${t.space}'s account claim`);
+  t.log(`broker-revocation: ${keys.length} key(s) revoked in ${t.space}'s account; server ${serverId} applied it`);
+}
+
+/** Re-sign the space's account claim and have the proven server take it. `change` gets the newest saved trust
+ *  and the server's clock, and returns the data account's next claim, with the claims of other accounts of the
+ *  space that the server has to take before it. Returns the server's id once it answered "jwt updated" to each. */
+export async function updateAccountClaims(
+  t: BrokerRevocationTarget,
+  change: (current: SpaceAuth, serverNow: number | undefined) => Promise<{ jwt: string; first?: readonly { pub: string; jwt: string }[] }>,
+): Promise<string> {
   const lock = claimLock(t);
-  await withAccountClaimLock(t.store, t.space, async () => {
+  return withAccountClaimLock(t.store, t.space, async () => {
     const { auth, sys } = await signingMaterial(t);
     const accountPub = auth.account.pub;
     const { serverId, serverNow } = await provenServer(t, accountPub);
@@ -375,19 +400,11 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     const current = (onDisk(t) ? await getSpaceAuth(t.store, t.space) : auth)!;
     const iat = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iat as number;
     while (iat(current.account.jwt) >= Math.floor(Date.now() / 1000)) await new Promise((r) => setTimeout(r, 200));
-    // Every key is checked before any is set aside as spent, so a spent key cannot carry a malformed entry through.
-    if (keys.some((k) => !isUserNkey(k.key) || !Number.isSafeInteger(k.at) || k.at <= 0) || new Set(keys.map((k) => k.key)).size !== keys.length)
-      throw new Error("each key to revoke must be a distinct user key with a positive whole `at`; nothing was revoked");
-    const revoked = accountRevocations(current.account.jwt);
-    const spent = await spentKeys(t, new Set([...Object.keys(revoked), ...keys.map((k) => k.key)]), serverNow);
-    const prune = Object.entries(revoked).filter(([key]) => spent.has(key)).map(([key, at]) => ({ key, at }));
-    const jwt = await addAccountRevocations(current.operator.seed, current.account.jwt, keys.filter((k) => !spent.has(k.key)), prune);
-    const next: SpaceAuth = { ...current, account: { ...current.account, jwt } };
-    if (onDisk(t)) await replaceSpaceAccountAuth(t.store, { space: t.space, account: next.account });
+    const { jwt, first = [] } = await change(current, serverNow);
+    if (onDisk(t)) await replaceSpaceAccountAuth(t.store, { space: t.space, account: { ...current.account, jwt } });
     else if (t.auth) t.auth.account.jwt = jwt;
-    if (prune.length > 0) t.log(`broker-revocation: ${prune.length} spent entr${prune.length === 1 ? "y" : "ies"} pruned from ${t.space}'s account claim`);
     if (pending) t.log(`broker-revocation: the broker restarted since an unanswered publication (server ${pending.serverId} -> ${serverId}); publishing the newest saved claim`);
-    await publish(t, lock, sys, accountPub, jwt, serverId);
-    t.log(`broker-revocation: ${keys.length} key(s) revoked in ${t.space}'s account; server ${serverId} applied it`);
+    for (const claim of [...first, { pub: accountPub, jwt }]) await publish(t, lock, sys, claim.pub, claim.jwt, serverId);
+    return serverId;
   });
 }

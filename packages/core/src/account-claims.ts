@@ -173,6 +173,10 @@ export async function rotateDataAccountSigningKey(auth: SpaceAuth): Promise<Spac
   };
 }
 
+/** A server answered a claim push with anything but "jwt updated": it did not take the claim, and nothing of
+ *  that push is still under way. */
+export class AccountClaimRefused extends Error {}
+
 /** Push one operator-signed account JWT over a system-account connection and wait until every
  *  server in `expectedServerIds` has accepted it. On a broker rendered with the `full` account
  *  resolver (`serverConfig`'s `accountResolver`), each server stores the claim and applies it at
@@ -212,7 +216,7 @@ export async function pushAccountClaim(
       if (typeof server !== "string" || !required.has(server))
         throw new Error(`pushAccountClaim: account ${account} was answered by a server outside expectedServerIds`);
       if (answer?.data?.account !== account || answer.data.code !== 200 || answer.data.message !== "jwt updated")
-        throw new Error(`pushAccountClaim: server ${server} did not accept account ${account}: ${String(answer?.data?.message ?? "no message")}`);
+        throw new AccountClaimRefused(`pushAccountClaim: server ${server} did not accept account ${account}: ${String(answer?.data?.message ?? "no message")}`);
       accepted.add(server);
     }
   } catch (error) {

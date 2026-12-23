@@ -8,26 +8,30 @@
  *
  *  1. load or create the persisted instance id and serve identity (the same on every start, so a
  *     restart is a takeover of the same registration);
- *  2. register and mint the serve credential behind the issuance fence (`registerDaemonEndpoint`), and
- *     mint the endpoint's store credentials;
+ *  2. register and mint the serve credential behind the issuance fence (`registerDaemonEndpoint`), have
+ *     the broker take the space's request account (`renewRequestAccount`), and mint the endpoint's request
+ *     reader and store credentials;
  *  3. write every credential to the store the daemon reads;
  *  4. ask the daemon to adopt, with a fresh adoption op id; the daemon re-derives the grant, checks the
  *     candidate's rows, binds and answers what bound;
- *  5. write `ready` only when that answer names the credential just minted and the op id just sent.
+ *  5. ask the endpoint to describe itself, as any agent of the space can;
+ *  6. write `ready` only when the daemon's answer names the credential just minted and the op id just sent,
+ *     and the endpoint answered.
  *
  * Any failure throws, so the caller (`ensureDelivery`) reports the endpoint loudly unbound. Nothing
  * here falls back to serving without the daemon's proof.
  */
 import {
-  ARTIFACTS_ENDPOINT, artifactsClusterArtifacts, artifactsContractArtifactValues,
-  mintCreds, mintLifecycleUid, newIdentity, type ControlReply, type Profile, type SecretStore, type SpaceAuth,
+  ARTIFACTS_ENDPOINT, artifactsClusterArtifacts, artifactsContractArtifactValues, describeEndpoint, DEV_OWNER, dialerFor, drainAndClose,
+  mintCreds, mintLifecycleUid, newIdentity, standaloneConnectOpts, type ControlReply, type Profile, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND,
-  daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND, loadOrCreateDaemonEndpointInstanceId,
+  daemonEndpointKey, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, loadOrCreateDaemonEndpointInstanceId,
   loadOrCreateDaemonEndpointServeIdentity,
 } from "./daemon-endpoint-material.js";
-import { registerDaemonEndpoint, remintDaemonEndpointServe, writeDaemonEndpointReady, type DaemonEndpointContract } from "./daemon-endpoint-registration.js";
+import { registerDaemonEndpoint, remintDaemonEndpointServe, renewRequestAccount, writeDaemonEndpointReady, type DaemonEndpointContract } from "./daemon-endpoint-registration.js";
+import { mintRequestReader, readRequestAccount } from "./request-account.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, isUnansweredDeliveryAdmin, untilDeliveryAdminAnswers, withScopedEndpoint } from "./endpoint-evict.js";
 
 /** A store credential a served endpoint needs beside its serve credential: the profile it is minted
@@ -107,9 +111,9 @@ export async function bootstrapDaemonEndpoint(
   return handOver(target, endpoint, "register");
 }
 
-/** Renew a delivery-served endpoint's three credentials (the manager's renewal pass): re-mint the serve
- *  credential for the same registration at the current epoch behind the fence, re-mint the store
- *  credentials, and have the daemon adopt them. The daemon binds the candidate only after its own
+/** Renew a delivery-served endpoint's credentials (the manager's renewal pass): re-mint the serve
+ *  credential for the same registration at the current epoch behind the fence, re-mint the request reader
+ *  and the store credentials, and have the daemon adopt them. The daemon binds the candidate only after its own
  *  checks, and keeps the last-good connection serving on any refusal; `ready` is rewritten only when
  *  it reports this exact credential bound. Throws on any refusal, so the caller records it loudly. */
 export async function renewDaemonEndpoint(
@@ -130,6 +134,9 @@ async function handOver(
   const serveIdentity = await loadOrCreateDaemonEndpointServeIdentity(store, space, name);
   const reg = { auth: target.auth, servers: target.servers, space, tls: target.tls, instanceId, serveIdentity, log, store };
   const minted = mode === "register" ? await registerDaemonEndpoint(reg, endpoint) : await remintDaemonEndpointServe(reg, endpoint);
+  const requests = mode === "register" ? await renewRequestAccount(reg, store) : await readRequestAccount(store, space);
+  if (requests === undefined) throw new Error(`${name}: space "${space}" has no request account, so its daemon could take no request; a restart registers the endpoint again and makes one`);
+  await store.put(daemonEndpointKey(space, name, DAEMON_ENDPOINT_REQUEST_CREDS_KIND), await mintRequestReader(requests, { endpoint: name, instanceId, commands: minted.grant.commands }));
   for (const cred of endpoint.storeCreds)
     await store.put(daemonEndpointKey(space, name, cred.kind), await mintCreds(target.auth, newIdentity(), cred.profile));
   await store.put(daemonEndpointKey(space, name, DAEMON_ENDPOINT_SERVE_CREDS_KIND), minted.creds);
@@ -144,9 +151,25 @@ async function handOver(
     throw new Error(`${name}: the delivery daemon reports it unbound after adoption (${JSON.stringify(state ?? null)}); ready was not written`);
   if (s.adoptionOpId !== adoptionOpId || s.instanceId !== instanceId)
     throw new Error(`${name}: the delivery daemon reports a bind from another adoption (op ${String(s.adoptionOpId)}), not the one just sent; ready was not written`);
+  await askAsAgent(target, name, s.epoch);
   await writeDaemonEndpointReady(reg, name, minted, { epoch: s.epoch, credentialFingerprint: s.credentialFingerprint });
   log(`✓ ${name}: ${mode === "register" ? "registered" : "renewed"}, bound by the delivery daemon at epoch ${s.epoch}, ready`);
   return { epoch: s.epoch, instanceId };
+}
+
+/** Ask the endpoint to describe itself, on a one-minute credential of an ordinary agent: the proof that a
+ *  request from the space reaches the daemon with its publisher stated, at the epoch just bound. */
+async function askAsAgent(target: { auth: SpaceAuth; servers: string; space: string; tls?: boolean }, endpoint: string, epoch: number): Promise<void> {
+  const id = newIdentity(), uid = mintLifecycleUid();
+  const creds = await mintCreds(target.auth, id, "agent", { lifecycleUid: uid, allowSubscribe: [], allowPublish: [], expiresInSeconds: 60 });
+  const nc = await dialerFor(target.servers)({ servers: target.servers, ...standaloneConnectOpts({ creds, tls: target.tls === true }), name: `cotal-${endpoint}-check`, reconnect: false });
+  try {
+    await describeEndpoint(nc, target.space, endpoint, { owner: DEV_OWNER, actor: id.id, uid }, { minEpoch: epoch, deadlineMs: 10_000 });
+  } catch (e) {
+    throw new Error(`${endpoint}: the delivery daemon bound it, but a request from the space got no answer (${(e as Error).message}); ready was not written`);
+  } finally {
+    await drainAndClose(nc);
+  }
 }
 
 /** Ask the delivery daemon one read-only question about the `artifacts` endpoint (`serveState`,

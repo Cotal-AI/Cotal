@@ -20,13 +20,16 @@ import {
   DEV_OWNER, endpointRegistrationBarrier, epgateKey, GateReconcileRefused, mintCreds, mintLifecycleUid, newIdentity, parseEndpointGate, reconcileEndpointGate,
   principalKey, provisionEndpointGateOpen, publishContractArtifact, readEndpointGateGeneration,
   registerServiceInstance, serveIssuanceGateKv, SERVICE_READY, withEndpointServeExecutorSession,
-  writeServiceStatus, jwtFromCreds, credentialIdOf, credsClaims, type EpServeLedgerRow, type SecretStore,
+  writeServiceStatus, jwtFromCreds, credentialIdOf, credsClaims, AccountClaimRefused, decodeNatsJwt, requestImportsFault, retireRequestReaders,
+  type EpServeLedgerRow, type RequestAccountAuth, type SecretStore,
   type ClusterDocument, type ContractClosureManifest, type EpServeGrant, type Identity,
   type ServiceNameAuthority, type SpaceAuth,
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
-import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker } from "./broker-revocation.js";
+import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker, updateAccountClaims, withAccountClaimLock, type BrokerRevocationTarget } from "./broker-revocation.js";
+import { getSpaceAuth } from "./auth-paths.js";
+import { prepareRequestAccount, readRequestAccount, requestAccountFor, saveRequestAccount } from "./request-account.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
 import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
 
@@ -146,6 +149,48 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
   });
 }
 
+type ClaimTarget = Pick<DaemonEndpointTarget, "space" | "servers" | "tls" | "auth" | "log">;
+
+/** What a step that publishes the space's account claims works on. */
+async function claimTarget(t: ClaimTarget, store: SecretStore): Promise<BrokerRevocationTarget> {
+  const composition = store.identity?.kind === "fs" ? { injected: false as const, root: store.identity.root } : { injected: true as const };
+  const observerCreds = await store.get(membershipObserverCredsKey(t.space, composition));
+  if (!observerCreds) throw new Error("no membership observer credential is stored for this space, so the broker's topology cannot be proven; nothing was revoked");
+  return { space: t.space, servers: t.servers, tls: t.tls, store, auth: t.auth, observerCreds, log: t.log };
+}
+
+/** Have the running broker take the space's request account, and end every request reader minted before (SPEC
+ *  13.2): what a registration does before it mints the reader its daemon gets. The account is made on first use.
+ *
+ *  A broker takes a pushed account only when it resolves accounts from its directory, or knows the account
+ *  already. Otherwise it learns of it at its next start, for which the account is saved here, and this refuses.
+ *  A root that retained no system seed can push nothing: there the broker has to have loaded the account at its
+ *  start, and earlier readers stay valid until they expire. */
+export async function renewRequestAccount(t: ClaimTarget, store: SecretStore): Promise<RequestAccountAuth> {
+  const restart = `the broker does not know the request account of space "${t.space}"; it is saved now, so the broker loads it at its next start: \`cotal down\`, then \`cotal up\` with the same --serve`;
+  if (await brokerRevocationUnavailable(store, t.space)) {
+    return withAccountClaimLock(store, t.space, async () => {
+      const auth = (await getSpaceAuth(store, t.space))!, requests = await readRequestAccount(store, t.space);
+      if (requests !== undefined && requestImportsFault(auth.account.jwt, requests) === undefined) return requests;
+      await prepareRequestAccount(store, auth);
+      throw new Error(restart);
+    });
+  }
+  let requests!: RequestAccountAuth;
+  try {
+    await updateAccountClaims(await claimTarget(t, store), async (current) => {
+      const made = await requestAccountFor(store, current);
+      while ((decodeNatsJwt<{ iat?: number }>(made.requests.account.jwt).iat ?? 0) >= Math.floor(Date.now() / 1000)) await new Promise((r) => setTimeout(r, 100));
+      requests = await retireRequestReaders(current, made.requests, Math.floor(Date.now() / 1000));
+      await saveRequestAccount(store, requests);
+      return { jwt: made.jwt, first: [{ pub: requests.account.pub, jwt: requests.account.jwt }] };
+    });
+  } catch (e) {
+    throw e instanceof AccountClaimRefused ? new Error(restart, { cause: e }) : e;
+  }
+  return requests;
+}
+
 /** The barrier's broker-revocation inputs for a daemon-served endpoint: the stock step, and the recovery of a
  *  pre-upgrade row's key from the retained serve credential bound to that exact row (its digest is the
  *  row's `credentialId`, its subject's principal is the row's holder, its expiry is the row's). A store
@@ -158,13 +203,12 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
  *  A missing trust record, a stripped signer, a seed that cannot be trusted, or an unanswered publication an
  *  earlier step left composes the step, which refuses once it has keys to revoke; so does the barrier or
  *  reconciler when the op's cursor already recorded keys for the step. */
-export async function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTarget, "space" | "servers" | "tls" | "auth" | "log">, store: SecretStore, endpoint: string) {
-  const composition = store.identity?.kind === "fs" ? { injected: false as const, root: store.identity.root } : { injected: true as const };
+export async function brokerRevocationForDaemonEndpoint(t: ClaimTarget, store: SecretStore, endpoint: string) {
   // A refusal here is left to the step, which repeats this check when it has keys to revoke: a registration with
   // nothing superseded is not refused, and the repair reports the refusal as the step's own.
   const unavailable = await brokerRevocationUnavailable(store, t.space).catch(() => undefined);
   if (unavailable) {
-    const warned = `${composition.injected ? "" : composition.root}\0${endpoint}\0${t.space}`;
+    const warned = `${store.identity?.kind === "fs" ? store.identity.root : ""}\0${endpoint}\0${t.space}`;
     if (!warnedWithoutStep.has(warned)) {
       warnedWithoutStep.add(warned);
       t.log(`⚠ ${endpoint}: takeovers in space "${t.space}" do not revoke superseded serve credentials at the broker: ${unavailable}. They are evicted as before and stay valid until they expire.`);
@@ -174,9 +218,7 @@ export async function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTa
   return {
     revokeAtBroker: async (keys: readonly { key: string; at: number; raise?: true }[]) => {
       await brokerRevocationUnavailable(store, t.space); // its refusals name the cause before the topology does
-      const observerCreds = await store.get(membershipObserverCredsKey(t.space, composition));
-      if (!observerCreds) throw new Error("no membership observer credential is stored for this space, so the broker's topology cannot be proven; nothing was revoked");
-      await revokeUserKeysAtBroker({ space: t.space, servers: t.servers, tls: t.tls, store, auth: t.auth, observerCreds, log: t.log }, keys);
+      await revokeUserKeysAtBroker(await claimTarget(t, store), keys);
     },
     recoverLegacyKey: async (row: EpServeLedgerRow) => {
       const retained = await store.get(daemonEndpointKey(t.space, endpoint, DAEMON_ENDPOINT_SERVE_CREDS_KIND));

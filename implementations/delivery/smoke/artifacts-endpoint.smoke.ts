@@ -49,7 +49,7 @@ import {
   serverConfig, setupSpaceStreams, epAuthBucket, epgateKey, EpEnvelopeError, endpointRegistrationBarrier, artifactsClusterArtifacts, principalKey, type SecretStore,
 } from "@cotal-ai/core";
 import {
-  DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_SERVE_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, bootstrapDaemonEndpoint, daemonEndpointKey, loadOrCreateDaemonEndpointServeIdentity,
+  DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, bootstrapDaemonEndpoint, daemonEndpointKey, loadOrCreateDaemonEndpointServeIdentity,
   deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, connectionEvictorCredsKey, readDaemonEndpointInstanceId, readDaemonEndpointServeId, renewDaemonEndpoint,
 } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -60,6 +60,7 @@ import { jetstreamArtifactStore } from "../src/stores/jetstream-store.js";
 import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
+import { withRequestAccount } from "./_request-account.js";
 
 const EXPECTED_CELLS = 48;
 const { check, finish, passed, failed } = createSuite();
@@ -84,8 +85,9 @@ const broker = await createBrokerAuth("artifacts-endpoint");
 const space = `artifacts-${Date.now()}`;
 const account = await createSpaceAccountAuth(broker, space);
 const auth = composeSpaceAuth(broker, account);
+const requestAccount = await withRequestAccount(broker, account, auth);
 const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
-writeFileSync(join(brokerDir, "server.conf"), serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js") }));
+writeFileSync(join(brokerDir, "server.conf"), serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: requestAccount.extraAccounts }));
 const nats = spawn("nats-server", ["-c", join(brokerDir, "server.conf")], { stdio: "ignore" });
 const release = teardownOnSignal(nats, brokerDir);
 const composition = { injected: true as const };
@@ -106,6 +108,7 @@ try {
   endpoints.push(provisionerEp);
   await provisionerEp.start();
   const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
+  await requestAccount.save(store);
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
   await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));
   await store.put(membershipRwCredsKey(space, composition), await mintCreds(auth, newIdentity(), "membership-rw"));
@@ -340,7 +343,8 @@ try {
     endpoint: artifactsServedEndpoint({ space, servers, tls: false, store, delivery: { aclForAlias: async () => undefined }, deliveryJsm: () => readerJsm, log: () => {} }, jetstreamArtifactStore),
     hold: async (point) => { const h = nextHold; if (h) await h(point); },
   });
-  const ownAdopt = async () => own.adopt({ creds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!, instanceId: instanceId!,
+  const ownAdopt = async () => own.adopt({ creds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!,
+    requestCreds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_REQUEST_CREDS_KIND)))!, instanceId: instanceId!,
     serveId: (await readDaemonEndpointServeId(store, space, ARTIFACTS_ENDPOINT))!, adoptionOpId: mintLifecycleUid(), jsm: readerJsm });
   const firstOwn = await ownAdopt().then((st) => st.credentialFingerprint, (e: Error) => `!${e.message}`);
   const sweepAfterFirst = own.sweepCurrent();
@@ -591,7 +595,8 @@ try {
       },
     }) },
   });
-  const gatedBound = await gated.adopt({ creds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!, instanceId: instanceId!,
+  const gatedBound = await gated.adopt({ creds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!,
+    requestCreds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_REQUEST_CREDS_KIND)))!, instanceId: instanceId!,
     serveId: (await readDaemonEndpointServeId(store, space, ARTIFACTS_ENDPOINT))!, adoptionOpId: mintLifecycleUid(), jsm: readerJsm }).then(() => "bound", (e: Error) => e.message);
   const gatedControl = (await member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 })).reply;
   afterReturn = () => { void gated.quiesce("lost the lease after the handler returned"); };

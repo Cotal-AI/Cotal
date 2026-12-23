@@ -9,14 +9,14 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND,
-  CotalEndpoint, createSpaceAuth, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
+  CotalEndpoint, createRequestAccount, createSpaceAuth, importRequestAccount, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, provisionAgent, serverConfig, setupSpaceStreams,
   type SecretStore,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
   DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, deliveryCredsKey,
-  membershipObserverCredsKey, membershipRwCredsKey,
+  membershipObserverCredsKey, membershipRwCredsKey, saveRequestAccount,
 } from "../../../packages/workspace/dist/index.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../../../implementations/delivery/dist/index.js";
 import {
@@ -33,9 +33,11 @@ const chatChannel = "work.files.chat";
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
 const auth = await createSpaceAuth(space);
+const requests = await createRequestAccount(auth, space, [ARTIFACTS_ENDPOINT]);
+auth.account.jwt = await importRequestAccount(auth, auth.account.jwt, requests);
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const configPath = join(dir, "server.conf");
-writeFileSync(configPath, serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port, storeDir: join(dir, "js") }));
+writeFileSync(configPath, serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port, storeDir: join(dir, "js"), extraAccounts: [requests.account] }));
 const broker = spawn("nats-server", ["-c", configPath], { stdio: "ignore" });
 const release = teardownOnSignal(broker, dir);
 const agents: MeshAgent[] = [];
@@ -53,6 +55,7 @@ async function serveArtifacts(): Promise<DeliveryServiceHandle> {
     async delete(key) { rows.delete(key); },
   };
   const composition = { injected: true as const };
+  await saveRequestAccount(store, requests);
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
   await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));
   await store.put(membershipRwCredsKey(space, composition), await mintCreds(auth, newIdentity(), "membership-rw"));
