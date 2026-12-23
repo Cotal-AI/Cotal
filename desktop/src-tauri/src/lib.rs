@@ -122,13 +122,19 @@ pub enum DesktopRequest {
     },
     #[serde(rename = "login")]
     Login { idp: String },
+    #[serde(rename = "logout-review", rename_all = "camelCase")]
+    LogoutReview {
+        idp: String,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        local_only: Option<bool>,
+    },
     #[serde(rename = "logout", rename_all = "camelCase")]
     Logout {
         idp: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         stop_agents: Option<bool>,
-        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
-        fix_permissions: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        reviewed: Option<ReviewedLogout>,
         #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
         local_only: Option<bool>,
     },
@@ -204,6 +210,68 @@ pub struct Handover {
     pub until: u64,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum LogoutMode { Ordinary, Local, LocalOnly }
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum LogoutAccount { SignedIn { owner: String }, Absent {} }
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedLogout {
+    idp: String,
+    mode: LogoutMode,
+    account: LogoutAccount,
+    spaces: Vec<ReviewedSpace>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewedSpace {
+    space: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    agents: Option<Vec<String>>,
+}
+
+impl ReviewedLogout {
+    fn validate(&self) -> Result<(), String> {
+        let provider = browser_url(&self.idp)?;
+        let normalized = provider.origin().ascii_serialization() + provider.path().trim_end_matches('/');
+        if self.idp != normalized || provider.query().is_some() || provider.fragment().is_some() {
+            return Err("Invalid provider in sign-out review.".into());
+        }
+        match &self.account {
+            LogoutAccount::SignedIn { owner } if owner.len() != 64 || !owner.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) => {
+                return Err("Invalid account in sign-out review.".into());
+            }
+            _ => {}
+        }
+        let mut spaces = std::collections::HashSet::new();
+        for row in &self.spaces {
+            DesktopRequest::ConnectCheck { space: row.space.clone() }.validate()?;
+            if !spaces.insert(&row.space) { return Err("Duplicate space in sign-out review.".into()); }
+            if let Some(agents) = &row.agents {
+                let mut ids = std::collections::HashSet::new();
+                if agents.iter().any(|id| id.is_empty() || id.len() > 128
+                    || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') || !ids.insert(id)) {
+                    return Err("Invalid agent ids in sign-out review.".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 // Omission means no option was sent. An explicit null is not a boolean.
 fn deserialize_present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
 where
@@ -234,6 +302,7 @@ impl DesktopRequest {
             Self::Name { .. } => "name",
             Self::Spaces { .. } => "spaces",
             Self::Login { .. } => "login",
+            Self::LogoutReview { .. } => "logout-review",
             Self::Logout { .. } => "logout",
             Self::Setup { .. } => "setup",
             Self::SpaceRecover { .. } => "space-recover",
@@ -284,7 +353,7 @@ impl DesktopRequest {
                     return Err("Invalid release version.".into());
                 }
             }
-            Self::Login { idp } | Self::Logout { idp, .. } | Self::Setup { idp, .. } => {
+            Self::Login { idp } | Self::LogoutReview { idp, .. } | Self::Logout { idp, .. } | Self::Setup { idp, .. } => {
                 let u = browser_url(idp)?;
                 if u.query().is_some() || u.fragment().is_some() {
                     return Err("A provider URL cannot contain a query or fragment.".into());
@@ -316,6 +385,13 @@ impl DesktopRequest {
         }
         if let Self::Setup { space, .. } = self {
             Self::ConnectCheck { space: space.clone() }.validate()?;
+        }
+        if let Self::Logout { reviewed: Some(reviewed), .. } = self {
+            // Same line limit as the bundled command's stdin reader, including its newline.
+            if serde_json::to_vec(self).map_err(|_| "The sign-out request could not be encoded.")?.len() >= 64 * 1024 {
+                return Err("The sign-out request is too large.".into());
+            }
+            reviewed.validate()?;
         }
         // The bridge owns installer selection; the webview can only name an app and consent to replacing Codex.
         if let Self::AgentAppInstall { name, .. } | Self::AgentAppSignIn { name } | Self::AgentAppSetup { name, .. } = self {
@@ -594,18 +670,14 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-latest","url":"https://evil.example"}"#).is_err(), "the feed address is never supplied by the window");
         // Names are stdin JSON values, never concatenated into argv or interpreted by a shell.
     }
-    fn assert_native_logout_forwards(option: &str, value: bool) {
-        let input = format!(
-            r#"{{"op":"logout","idp":"https://example.com/api/auth","{option}":{value}}}"#
-        );
-        let request = serde_json::from_str::<DesktopRequest>(&input)
-            .unwrap_or_else(|error| panic!("native logout rejected {option}: {error}"));
+    fn assert_native_logout_forwards(input: serde_json::Value) {
+        let request = serde_json::from_value::<DesktopRequest>(input.clone()).unwrap();
         request.validate().unwrap();
         let forwarded = serde_json::to_vec(&request).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&forwarded).unwrap(),
-            serde_json::from_str::<serde_json::Value>(&input).unwrap(),
-            "native logout must forward {option} without adding fields"
+            input,
+            "native logout must forward the request without adding fields"
         );
     }
 
@@ -623,23 +695,34 @@ mod tests {
     }
 
     #[test]
-    fn logout_fix_permissions_crosses_native_request_boundary() {
-        assert_native_logout_forwards("fixPermissions", true);
-        assert_native_logout_forwards("fixPermissions", false);
+    fn logout_review_and_reviewed_cross_the_native_request_boundary() {
+        let idp = "https://example.com/api/auth";
+        assert_native_logout_forwards(serde_json::json!({"op":"logout-review","idp":idp}));
+        for flag in [true, false] {
+            assert_native_logout_forwards(serde_json::json!({"op":"logout-review","idp":idp,"localOnly":flag}));
+        }
+        assert_native_logout_forwards(serde_json::json!({"op":"logout","idp":idp,"stopAgents":true,"reviewed":{
+            "idp":idp,"mode":"ordinary","account":{"kind":"signed-in","owner":"a".repeat(64)},
+            "spaces":[{"space":"team","agents":["uid_123"]},{"space":"research","agents":null},{"space":"empty","agents":[]}]
+        }}));
+        assert_native_logout_forwards(serde_json::json!({"op":"logout","idp":idp,"localOnly":true,"stopAgents":true,"reviewed":{
+            "idp":idp,"mode":"local-only","account":{"kind":"absent"},"spaces":[]
+        }}));
     }
 
     #[test]
     fn logout_local_only_crosses_native_request_boundary() {
-        assert_native_logout_forwards("localOnly", true);
-        assert_native_logout_forwards("localOnly", false);
+        for flag in [true, false] {
+            assert_native_logout_forwards(serde_json::json!({"op":"logout","idp":"https://example.com/api/auth","localOnly":flag}));
+        }
     }
 
     #[test]
     fn logout_recovery_rejects_non_boolean_and_unknown_fields() {
         for (field, value, reason) in [
-            ("fixPermissions", r#""yes""#, "invalid type"),
+            ("fixPermissions", "true", "unknown field"),
             ("localOnly", "1", "invalid type"),
-            ("fixPermissions", "null", "invalid type"),
+            ("fixPermissions", "false", "unknown field"),
             ("localOnly", "null", "invalid type"),
             ("setAsideSession", "true", "unknown field"),
             ("path", r#""other""#, "unknown field"),
@@ -649,6 +732,41 @@ mod tests {
             );
             let error = serde_json::from_str::<DesktopRequest>(&input).unwrap_err();
             assert!(error.to_string().contains(reason), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn logout_review_requests_are_closed_and_bounded() {
+        use serde_json::json;
+        let idp = "https://example.com/api/auth";
+        for extra in [json!({"local":true}), json!({"localOnly":null}), json!({"stopAgents":true}), json!({"reviewed":{}})] {
+            let mut input = json!({"op":"logout-review","idp":idp});
+            input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert!(serde_json::from_value::<DesktopRequest>(input).is_err());
+        }
+        let base = json!({"idp":idp,"mode":"ordinary","account":{"kind":"absent"},"spaces":[]});
+        for reviewed in [
+            json!(null),
+            json!({"idp":idp,"mode":"local-only","account":{"kind":"unreadable"},"spaces":[]}),
+            json!({"idp":idp,"mode":"other","account":{"kind":"absent"},"spaces":[]}),
+            json!({"idp":idp,"mode":"ordinary","account":{"kind":"absent","owner":"extra"},"spaces":[]}),
+            json!({"idp":idp,"mode":"ordinary","account":{"kind":"absent"},"spaces":[{"space":"team"}]}),
+            json!({"idp":idp,"mode":"ordinary","account":{"kind":"absent"},"spaces":[{"space":"team","agents":null,"extra":true}]}),
+        ] {
+            assert!(serde_json::from_value::<DesktopRequest>(json!({"op":"logout","idp":idp,"stopAgents":true,"reviewed":reviewed})).is_err());
+        }
+        for (field, invalid) in [
+            ("idp", json!("https://example.com/api/auth/")),
+            ("account", json!({"kind":"signed-in","owner":"short"})),
+            ("spaces", json!([{"space":"team","agents":["a","a"]}])),
+            ("spaces", json!([{"space":"team","agents":null},{"space":"team","agents":[]}])),
+            ("spaces", json!([{"space":"team","agents":["a".repeat(129)]}])),
+            ("spaces", json!([{"space":"team","agents":(0..600).map(|id| format!("{id:0128}")).collect::<Vec<_>>()}])),
+        ] {
+            let mut reviewed = base.clone();
+            reviewed[field] = invalid;
+            let request = serde_json::from_value::<DesktopRequest>(json!({"op":"logout","idp":idp,"stopAgents":true,"reviewed":reviewed})).unwrap();
+            assert!(request.validate().is_err(), "invalid {field}");
         }
     }
 

@@ -119,7 +119,12 @@ try {
   assert.equal(signOuts, 2);
   assert.deepEqual(loadIdpSession(machineHome, idp), selected, "unconfirmed revocation retains login for retry");
 
-  assert.deepEqual(parseDesktopRequest({ ...request, stopAgents: true }), { ...request, stopAgents: true });
+  const review = await exchangeDesktopRequest({ paths }, { op: "logout-review", idp });
+  assert.ok(review.ok && "result" in review && "kind" in review.result && review.result.kind === "logout-review");
+  const { mode: reviewMode, account, spaces } = review.result;
+  const reviewed = { idp, mode: reviewMode, account, spaces: spaces.map(({ space, agents }) => ({ space, agents: agents?.map(agent => agent.id) ?? null })) };
+  const confirmed = { ...request, stopAgents: true, reviewed };
+  assert.deepEqual(parseDesktopRequest(confirmed), confirmed);
   assert.throws(() => parseDesktopRequest({ ...request, local: true }), /unknown operation or field/);
   for (const field of ["token", "dir"]) {
     const invalid = { ...request, [field]: "renderer-controlled" };

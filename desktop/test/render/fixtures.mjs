@@ -415,9 +415,18 @@ export function nativeStub(scenario) {
         }
         return ok({ state: state.accountAction && state.account.spaces.some(row => row.space === request.space && row.desired) ? "connected" : state.serviceState ?? "disconnected" });
       }
+      if (request.op === "logout-review") {
+        if (state.holdLogoutReview) await new Promise(() => {});
+        return ok({ kind: "logout-review", idp: request.idp, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: state.logoutReviewSpaces ?? [] });
+      }
       if (request.op === "logout") {
         state.accountRequests.push({ ...request });
         if (state.accountAction === "signout-busy") await new Promise(() => {});
+        if (state.freshLogoutReview) return { v: 1, event: "result", ok: false, error: {
+          code: "REVIEW_REQUIRED",
+          message: "Review which agents will stop before you sign out. Nothing was stopped or signed out.",
+          review: { kind: "logout-review", idp: request.idp, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: state.freshLogoutReview },
+        } };
         if (state.accountAction === "signout-disconnect-refusal") {
           return {
             v: 1,
@@ -3747,13 +3756,42 @@ export const scenarios = [
     assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: false, label: "Needs you" });
     assert.equal(await page.locator("#dashboard").isVisible(), false);
   } },
+  ...[
+    { name: "checking", hold: true, copy: "Checking which agents are running…" },
+    { name: "unknown-space", spaces: ["research"], copy: "Cotal couldn’t check which agents are running in Research. Any agents there stop too." },
+    { name: "unknown-spaces", spaces: ["acme-team", "research"], copy: "Cotal couldn’t check which agents are running in Acme team and Research. Any agents there stop too." },
+    { name: "reopened", fresh: true, copy: "Review which agents will stop before you sign out. Nothing was stopped or signed out. Signing out stops 1 running agent (reviewer (Claude Code))" },
+  ].map(({ name, hold, spaces, fresh, copy }) => ({
+    name: `account-signout-${name}`,
+    state: {
+      installed: true, signedIn: true, connected: true, multiple: true, holdLogoutReview: hold,
+      account: { idpUrl: "https://cloud.cotal.ai/api/auth", mode: "account", hostSupport: "supported", spaces: ["acme-team", "research"].map(space => ({ space, desired: true, observed: "connected" })) },
+      logoutReviewSpaces: spaces?.map(space => ({ space, agents: null })),
+      freshLogoutReview: fresh ? [{ space: "research", agents: [{ id: "uid_reviewer", name: "reviewer", application: "claude-code" }] }] : undefined,
+    },
+    act: async page => {
+      await page.click("#view-settings");
+      await page.click("#settings-signout");
+      if (fresh) await page.click("#account-confirm");
+      await page.waitForFunction(text => document.querySelector("#account-confirm-copy").textContent.includes(text), copy);
+    },
+    expect: async page => {
+      assert.equal(await page.locator("#account-confirmation").isVisible(), true);
+      assert.equal(await page.locator("#account-confirm").isDisabled(), !!hold);
+      assert.equal(await page.locator("#account-confirm").getAttribute("aria-describedby"), hold ? "account-confirm-copy" : null);
+      assert.equal(await page.locator("#account-cancel").isEnabled(), true);
+      assert.equal(await page.evaluate(() => document.activeElement.id), fresh ? "account-confirm-title" : "account-cancel");
+      assert.equal(await page.evaluate(() => window.__renderState.accountRequests.length), fresh ? 1 : 0);
+    },
+  })),
   ...["signout", "disconnect"].flatMap(action => (action === "signout" ? ["confirmation", "agents-confirmation", "cancel", "success", "kept", "refusal", "disconnect-refusal", "retry", "busy"] : ["confirmation", "cancel", "success", "refusal", "partial", "unknown", "outcome-back", "busy"]).map(mode => ({
     name: `account-${action}-${mode}`,
-    state: { installed: true, signedIn: true, connected: true, multiple: true, ...(mode === "agents-confirmation" || mode === "disconnect-refusal" ? { agents: [{ space: "acme-team", state: "read", agents: [{ name: "writer-1", application: "codex", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" }] }] } : {}), accountAction: `${action}-${mode === "retry" ? "refusal" : mode}`, account: { idpUrl: "https://cloud.cotal.ai/api/auth", sub: "account-owner", mode: "account", hostSupport: "supported", spaces: ["acme-team", "research"].map(space => ({ space, desired: true, observed: "connected" })) } },
+    state: { installed: true, signedIn: true, connected: true, multiple: true, ...(mode === "agents-confirmation" || mode === "disconnect-refusal" ? { logoutReviewSpaces: [{ space: "acme-team", agents: [{ id: "uid_writer", name: "writer-1", application: "codex" }] }], agents: [{ space: "acme-team", state: "read", agents: [{ name: "writer-1", application: "codex", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" }] }] } : {}), accountAction: `${action}-${mode === "retry" ? "refusal" : mode}`, account: { idpUrl: "https://cloud.cotal.ai/api/auth", sub: "account-owner", mode: "account", hostSupport: "supported", spaces: ["acme-team", "research"].map(space => ({ space, desired: true, observed: "connected" })) } },
     act: async page => {
       await page.click("#view-settings");
       await page.click(`#settings-${action}`);
       await page.locator("#account-confirmation:not([hidden])").waitFor();
+      if (action === "signout") await page.locator("#account-confirm:enabled").waitFor();
       if (mode === "confirmation" || mode === "agents-confirmation") return;
       if (mode === "cancel") await page.click("#account-cancel");
       else {

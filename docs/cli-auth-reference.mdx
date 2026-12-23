@@ -654,9 +654,14 @@ session stays valid until it expires or is revoked at the provider, and the rece
 install problem does not keep the cached login.
 
 Signing out on a computer logs that computer out. If agents are running for the account's
-spaces on this computer, `cotal logout` names them and asks first in a terminal (declining
-changes nothing); without a terminal, it refuses unless `--stop-agents` is passed. When the
-background service is stopped (including when you stopped it with `cotal daemon stop`),
+spaces on this computer, `cotal logout` shows the list and asks for confirmation in a terminal.
+Without a terminal, it refuses unless `--stop-agents` is passed. That flag shows the list and
+proceeds without a question. The list identifies any spaces where agents could not be listed.
+With `--json`, the list goes to stderr. If the account, spaces, or running agents change after
+the review, sign-out refuses before stopping or disconnecting anything. Run it again to see the
+current list. If the running background service cannot provide a review, restart it as directed
+by the command, then sign out again.
+When the background service is stopped (including when you stopped it with `cotal daemon stop`),
 `cotal logout` disconnects this computer's spaces and signs out without starting the service
 or turning automatic start back on. It checks each space before stopping anything (including
 verifying that the provider session can still authorize Manager deregistration unless `--local`
