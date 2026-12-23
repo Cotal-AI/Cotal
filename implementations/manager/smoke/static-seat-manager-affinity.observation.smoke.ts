@@ -16,6 +16,10 @@ async function seat(): Promise<void> {
   const { MeshAgent, configFromEnv } = await import("@cotal-ai/connector-core");
   const output = process.env.AFFINITY_OBSERVATION_OUTPUT!;
   const agent = new MeshAgent(configFromEnv(process.env), process.env);
+  agent.ep.on("split-recovered", (event: { command?: string; servedBy?: { instanceId?: string } }) => {
+    if (event.command === "turn-yield")
+      appendFileSync(output, `${JSON.stringify({ kind: "yield-received", instanceId: event.servedBy?.instanceId ?? "unknown" })}\n`);
+  });
   await agent.start();
   const attempted = new Set<string>();
   const timer = setInterval(() => {
@@ -46,6 +50,11 @@ type ManagerLine = {
   goalId: string;
   answer?: unknown;
   error?: string;
+};
+
+type ReceivedLine = {
+  kind: "yield-received";
+  instanceId: string;
 };
 
 async function observation(): Promise<void> {
@@ -113,6 +122,7 @@ async function observation(): Promise<void> {
   let writer: Awaited<ReturnType<typeof hostTimerWriter>> | undefined;
   let writerNc: Awaited<ReturnType<typeof connect>> | undefined;
   let runner: InstanceType<typeof core.CotalEndpoint> | undefined;
+  const yieldReceipts = new Map<string, string>();
   try {
     await core.setupSpaceStreams({ servers: broker.servers, space, creds: await core.mintCreds(auth, core.newIdentity(), "provisioner") });
     const sharedSecretStore = workspaceSecretStore(rootA);
@@ -138,6 +148,7 @@ async function observation(): Promise<void> {
       const original = mutable.serveTurnYield.bind(mutable);
       mutable.serveTurnYield = async (caller, raw) => {
         const goalId = String(raw.goalId);
+        yieldReceipts.set(goalId, instanceId);
         try {
           const answer = await original(caller, raw);
           appendFileSync(output, `${JSON.stringify({ kind: "manager-yield", instanceId, goalId, answer } satisfies ManagerLine)}\n`);
@@ -182,6 +193,7 @@ async function observation(): Promise<void> {
 
     let completed = 0;
     let deadlineFailures = 0;
+    let receivedCount = 0;
     for (let index = 1; index <= turns; index++) {
       turnsStarted++;
       const accepted = await runner.invokeService("manager", "turn", {
@@ -198,25 +210,32 @@ async function observation(): Promise<void> {
         continue;
       }
 
-      const yieldUntil = Date.now() + 8_000;
+      const yieldUntil = Date.now() + 15_000;
       let yielded: YieldLine | undefined;
       while (Date.now() < yieldUntil && yielded === undefined) {
         if (existsSync(output)) {
-          const lines = readFileSync(output, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as YieldLine | ManagerLine);
+          const lines = readFileSync(output, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as YieldLine | ManagerLine | ReceivedLine);
           yielded = lines.find((line): line is YieldLine => line.kind === "seat-yield" && line.goalId === goalId);
         }
         if (yielded === undefined) await wait(100);
       }
-      const managerLines = existsSync(output)
-        ? readFileSync(output, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as YieldLine | ManagerLine)
-          .filter((line): line is ManagerLine => line.kind === "manager-yield" && line.goalId === goalId)
+      const observedLines = existsSync(output)
+        ? readFileSync(output, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as YieldLine | ManagerLine | ReceivedLine)
         : [];
+      const managerLines = observedLines
+        .filter((line): line is ManagerLine => line.kind === "manager-yield" && line.goalId === goalId);
+      const receivedBy = yieldReceipts.get(goalId);
+      if (receivedBy !== undefined) console.log(`yield ${index} received by ${receivedBy}`);
+      const received = observedLines.filter((line): line is ReceivedLine => line.kind === "yield-received");
+      for (const line of received.slice(receivedCount))
+        console.log(`yield ${index} received by ${line.instanceId} before handler dispatch`);
+      receivedCount = received.length;
       for (const line of managerLines)
         console.log(`yield ${index} handler ${line.instanceId}: ${line.error ?? JSON.stringify(line.answer)}`);
       if (yielded?.reply) {
-        console.log(`yield ${index} caller reply: answered by ${yielded.reply.instanceId ?? "none"}: ${JSON.stringify(yielded.reply)}`);
+        console.log(`yield ${index} caller reply: answered by ${yielded.reply.instanceId ?? "none"}, code ${yielded.reply.code ?? (yielded.reply.ok ? "ok" : "error")}: ${JSON.stringify(yielded.reply)}`);
       } else {
-        console.log(`yield ${index} caller reply: no answer recorded${yielded?.thrown ? `: ${yielded.thrown}` : ""}`);
+        console.log(`yield ${index} caller reply: no answer recorded, code ${yielded?.thrown ? "thrown" : "none"}${yielded?.thrown ? `: ${yielded.thrown}` : ""}`);
       }
 
       const resultUntil = Date.now() + 15_000;

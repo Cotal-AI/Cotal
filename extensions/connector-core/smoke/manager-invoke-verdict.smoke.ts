@@ -149,12 +149,12 @@ check("user spawn delegates follow to its standing endpoint before executing the
   (spawning as unknown as { ep: unknown }).ep === standing);
 
 // Dispatch checks only. The native two-manager replay supplies the process-exit proof.
-const selfCalls: Array<{ command: string; args: unknown; opts: { instanceId?: string; target?: unknown } }> = [];
+const selfCalls: Array<{ command: string; args: unknown; opts: { instanceId?: string; classInstanceId?: string; target?: unknown } }> = [];
 function selfAgent(config: AgentConfig): MeshAgent {
   const agent = new MeshAgent(config);
   (agent as unknown as { ep: unknown }).ep = {
     principal: { owner: "local", actor: "caller" },
-    invokeService: async (_endpoint: string, command: string, args: unknown, opts: { instanceId?: string; target?: unknown }) => {
+    invokeService: async (_endpoint: string, command: string, args: unknown, opts: { instanceId?: string; classInstanceId?: string; target?: unknown }) => {
       selfCalls.push({ command, args, opts });
       return { reply: { ok: true, data: { stopped: true } } };
     },
@@ -176,6 +176,30 @@ const conversation = await selfAgent({ ...cfg, managerInstanceId: instanceId, tu
 check("conversation self-stop refuses without dispatch", !conversation.ok && selfCalls.length === beforeRefusals);
 const overrideSelf = await openSelf.despawn(undefined, { instance: "b".repeat(26) });
 check("a self-stop instance override still refuses without dispatch", !overrideSelf.ok && selfCalls.length === beforeRefusals);
+
+const staticTurns = selfAgent({ ...cfg, id: "caller", managerInstanceId: instanceId, creds: async () => "not-used" });
+const staticInvoke = staticTurns as unknown as {
+  managerInvoke(command: string, args: Record<string, unknown> | undefined, opts: { target: { mode: "self" } }): Promise<unknown>;
+};
+for (const command of ["turn-pending", "turn-yield", "turn-unconfirmed", "run-answer"]) {
+  await staticInvoke.managerInvoke(command, undefined, { target: { mode: "self" } });
+  check(`static managed ${command} accepts only the launching manager on its class grant`,
+    selfCalls.at(-1)?.opts.instanceId === undefined && selfCalls.at(-1)?.opts.classInstanceId === instanceId);
+}
+await staticInvoke.managerInvoke("turn-participate", undefined, { target: { mode: "self" } });
+check("static turn-participate retains its existing class route",
+  selfCalls.at(-1)?.opts.instanceId === undefined && selfCalls.at(-1)?.opts.classInstanceId === undefined);
+const unboundTurns = selfAgent({ ...cfg, id: "caller", creds: async () => "not-used" }) as unknown as typeof staticInvoke;
+await unboundTurns.managerInvoke("turn-pending", undefined, { target: { mode: "self" } });
+check("a static seat with no launching manager retains its existing class route",
+  selfCalls.at(-1)?.opts.instanceId === undefined && selfCalls.at(-1)?.opts.classInstanceId === undefined);
+const explicitTurns = staticTurns as unknown as {
+  managerInvoke(command: string, args: undefined, opts: { target: { mode: "self" }; instanceId: string }): Promise<unknown>;
+};
+const selectedTurnManager = "b".repeat(26);
+await explicitTurns.managerInvoke("turn-pending", undefined, { target: { mode: "self" }, instanceId: selectedTurnManager });
+check("an explicit static self-targeted selector retains its existing instance route",
+  selfCalls.at(-1)?.opts.instanceId === selectedTurnManager && selfCalls.at(-1)?.opts.classInstanceId === undefined);
 
 // Dispatch only. The native two-manager replay supplies catalog and pending-goal evidence.
 for (const [label, config, expected] of [
@@ -476,7 +500,7 @@ for (const [label, config, expected] of [
   );
 }
 
-const EXPECTED_CELLS = 99;
+const EXPECTED_CELLS = 106;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"} — ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

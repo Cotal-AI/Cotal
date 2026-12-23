@@ -240,8 +240,9 @@ export class AgentManagerCalls {
         // Static launches keep their class-only grants. Resolve the launching manager's
         // attributed describe, then use the existing bind fence to refuse sibling deliveries
         // before effects. An explicit instance retains its existing route and grant rules.
-        const launchLocal = command === "stop" || command === "spawn" || command === "define-persona";
-        const classInstanceId = this.config.creds && launchLocal && opts.instanceId === undefined
+        const launcherBound = command === "stop" || command === "spawn" || command === "define-persona" ||
+          opts.target?.mode === "self" && command !== "turn-participate";
+        const classInstanceId = this.config.creds && launcherBound && opts.instanceId === undefined
           ? this.config.managerInstanceId : undefined;
         r = await this.invokeEndpoint(BASELINE_LIFECYCLE_ENDPOINT, command, input, {
           ...opts, ...(classInstanceId !== undefined ? { classInstanceId } : {}),
