@@ -223,6 +223,13 @@ const node = <T extends HTMLElement>(id: string): T => {
   return found as T;
 };
 
+/** The status line takes the focus of a control that is gone. Enter does nothing there, and Tab goes on to the next control. */
+function focusServiceLine(options?: FocusOptions): void {
+  const line = node("service-portrait");
+  line.tabIndex = -1;
+  line.focus(options);
+}
+
 /** The button this row shows is the button its click runs. Busy and still restarting stay Check again. */
 function offeredFix(): ServiceFix | null {
   if (stopSentence !== undefined) return null;
@@ -274,10 +281,14 @@ function paint(): void {
   }
   const busy = deps?.busy() === true;
   const hideManagement = asking || showingOutcome || checking || fix !== null;
-  node<HTMLButtonElement>("restart-service").hidden = hideManagement;
-  node<HTMLButtonElement>("remove-service").hidden = hideManagement;
-  node<HTMLButtonElement>("restart-service").disabled = busy;
-  node<HTMLButtonElement>("remove-service").disabled = busy;
+  const restart = node<HTMLButtonElement>("restart-service");
+  const remove = node<HTMLButtonElement>("remove-service");
+  // A hidden button loses keyboard focus to the document. A question that opens takes the focus itself.
+  if (hideManagement && !asking && (focused === restart || focused === remove)) focusServiceLine({ preventScroll: true });
+  restart.hidden = hideManagement;
+  remove.hidden = hideManagement;
+  restart.disabled = busy;
+  remove.disabled = busy;
   const action = node<HTMLButtonElement>("service-manage-action");
   action.hidden = asking || !label;
   action.textContent = label;
@@ -467,9 +478,9 @@ export function bindServiceManagement(next: Deps): void {
     const asked = node(review?.op === "remove-service" ? "remove-service" : "restart-service");
     review = undefined; paint();
     const action = node("service-manage-action");
-    const target = !asked.hidden ? asked : !action.hidden ? action : node("service-portrait");
-    if (target.id === "service-portrait") target.tabIndex = -1;
-    target.focus();
+    if (!asked.hidden) asked.focus();
+    else if (!action.hidden) action.focus();
+    else focusServiceLine();
   });
   node("service-manage-action").addEventListener("click", () => {
     const fix = offeredFix();
