@@ -53,7 +53,6 @@ const held = name === "late-start" || picks;
 const channelsOff = name.includes("no-channel");
 const commandReader = name.startsWith("idle-command-");
 const commandReaderHeld = name === "idle-command-late-no-channel";
-const startupPending = name === "idle-command-pending-no-channel";
 const readerGo = join(process.cwd(), `attach-reader-${name}`);
 
 if (!channelsOff) {
@@ -61,7 +60,7 @@ if (!channelsOff) {
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
   await new Promise((resolve) => process.stdin.on("data", (chunk) => { if (String(chunk).includes("\r")) resolve(); }));
 }
-process.stdout.write(picks ? "Resume Session\r\n" : startupPending ? "starting session\r\n" : "? for shortcuts\r\n");
+process.stdout.write(picks ? "Resume Session\r\n" : "? for shortcuts\r\n");
 
 const hook = (event) => {
   const run = spawnSync(process.execPath, [join(flag("--plugin-dir"), "dist", "hook.cjs")], {

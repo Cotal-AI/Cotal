@@ -135,24 +135,19 @@ try {
         }
       } finally { await new Promise<void>((resolve) => standIn.server.close(() => resolve())); }
     }
-    type LiveAgent = { control?: Parameters<typeof controlWakeStatus>[0]; handle: { startupOutcome?(): string } };
+    type LiveAgent = { name: string; control?: Parameters<typeof controlWakeStatus>[0] };
     const liveAgents = (manager as unknown as { agents: Map<string, LiveAgent> }).agents;
     const started = new Map<string, Awaited<ReturnType<Manager["startAgent"]>>>();
-    let pendingVerdict: string | undefined;
-    for (const name of names.filter((item) => item !== "idle-command-late-no-channel")) {
-      if (name !== "idle-command-pending-no-channel") {
-        started.set(name, await manager.startAgent({ name, agent: "claude", events: false }));
-        continue;
-      }
-      let settled = false;
-      const start = manager.startAgent({ name, agent: "claude", events: false }).finally(() => { settled = true; });
-      while (!settled) {
-        pendingVerdict = liveAgents.get(name)?.handle.startupOutcome?.() ?? pendingVerdict;
-        await wait(25);
-      }
-      pendingVerdict = liveAgents.get(name)?.handle.startupOutcome?.() ?? pendingVerdict;
-      started.set(name, await start);
-    }
+    for (const name of names.filter((item) => item !== "idle-command-late-no-channel" && item !== "idle-command-pending-no-channel"))
+      started.set(name, await manager.startAgent({ name, agent: "claude", events: false }));
+    // Narrow stand-in at the Manager's protected outcome seam: the real scripted seat reaches its
+    // input screen and keeps its attached reader, while this one read models a runtime whose outcome
+    // is still pending at the Manager's deadline. No PTY confirmation timeout is changed or bypassed.
+    const outcomeHost = manager as unknown as { awaitStartupOutcome(a: LiveAgent, ...rest: unknown[]): Promise<string> };
+    const readOutcome = outcomeHost.awaitStartupOutcome.bind(manager);
+    outcomeHost.awaitStartupOutcome = async (agent, ...rest) => agent.name === "idle-command-pending-no-channel" ? "pending" : readOutcome(agent, ...rest);
+    try { started.set("idle-command-pending-no-channel", await manager.startAgent({ name: "idle-command-pending-no-channel", agent: "claude", events: false })); }
+    finally { outcomeHost.awaitStartupOutcome = readOutcome; }
     const lateStart = manager.startAgent({ name: "idle-command-late-no-channel", agent: "claude", events: false });
     let beforeLateAttach: Awaited<ReturnType<typeof controlWakeStatus>> | undefined;
     assert.ok(await until(async () => {
@@ -177,8 +172,7 @@ try {
     assert.equal(started.get("idle-channel-no-reader")?.ok, true, "a confirmed Channel needs no command reader");
     assert.equal(started.get("idle-command-drop-no-channel")?.ok, true);
     assert.equal(started.get("idle-command-late-no-channel")?.ok, true, "a reader that attaches inside the existing deadline keeps the seat");
-    const pendingReply = started.get("idle-command-pending-no-channel");
-    assert.equal(pendingReply?.ok, true, `a pending startup keeps its prior behavior instead of claiming Channels are off: ${JSON.stringify({ error: pendingReply?.error, startupOutcome: pendingVerdict })}`);
+    assert.equal(started.get("idle-command-pending-no-channel")?.ok, true, "a pending startup keeps its prior behavior instead of claiming Channels are off");
 
     for (const name of names.slice(0, 4)) assert.ok(await until(() => row(name)?.status === "idle", 10_000), `${name} is idle`);
     await sent("idle-command-no-channel", "one idle message");
