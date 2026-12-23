@@ -54,7 +54,7 @@ function validateStream(placement: RequestLogPlacement, info: StreamInfo, create
     && !(value === false && c[key as keyof typeof c] === undefined));
   if (mismatch
     || c.allow_msg_ttl || c.allow_msg_schedules || c.allow_msg_counter || c.allow_atomic || c.allow_batched
-    || c.no_ack || c.sealed || c.mirror || c.sources?.length || c.subject_transform || c.republish
+    || c.no_ack || c.sealed || c.mirror || c.sources?.length || c.subject_transform || c.republish || c.first_seq && c.first_seq !== 1
     || c.persist_mode && c.persist_mode !== PersistMode.Default) {
     throw new Error(`ChannelTagStoreUnsupported: the stream cannot retain the private ordered head${mismatch ? ` (${mismatch[0]})` : ""}`);
   }
@@ -250,28 +250,27 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
   if (!finite(first_seq) || !finite(last_seq) || messages < 1 || messages > bound.limits.maxMessages || first_seq > last_seq) {
     throw new ChannelTagStoreUnavailable("incomplete retained history");
   }
-  let history: RequestLogHistory | undefined, start = -1;
+  let history: RequestLogHistory | undefined;
   try {
-    const retained: StoredMsg[] = [], charges: number[] = [];
-    for (let seq = first_seq; seq <= last_seq; seq++) {
+    const retained: StoredMsg[] = [];
+    for (let seq = last_seq; seq >= first_seq; seq--) {
       const message = await bound.manager.streams.getMessage(bound.stream, { seq });
       if (!message) throw new Error("missing leader message");
-      retained.push(message);
-      charges.push(message.data.byteLength + Buffer.byteLength(message.header?.toString() ?? "") + bound.overhead);
+      retained.unshift(message);
+      const event = decodeLogEvent(message.header?.get(transitionHeader) ?? "");
+      if (event?.kind === "checkpoint" || seq === 1) break;
     }
-    start = retained.findLastIndex(message => decodeLogEvent(message.header?.get(transitionHeader) ?? "")?.kind === "checkpoint");
-    if (start < 0) start = retained[0]?.seq === 1 ? 0 : -1;
-    if (start < 0) throw new Error("retained history has no genesis or checkpoint");
-    const first = retained[start];
+    const first = retained[0];
     if (!first) throw new Error("retained history start is missing");
     const event = decodeLogEvent(first.header?.get(transitionHeader) ?? "");
-    if (event?.kind === "checkpoint") history = startCheckpoint(bound, first, start + 1,
-      charges.slice(0, start + 1).reduce((sum, charge) => sum + charge, 0));
+    if (event?.kind === "checkpoint") history = startCheckpoint(bound, first, 1,
+      first.data.byteLength + Buffer.byteLength(first.header?.toString() ?? "") + bound.overhead);
     else {
+      if (first.seq !== 1) throw new Error("retained history has no genesis or checkpoint");
       history = { points: [], spent: 0, retained: 0, rows: new Map(), snapshot: undefined };
       decodeMessage(bound, history, first);
     }
-    for (const message of retained.slice(start + 1)) {
+    for (const message of retained.slice(1)) {
       const current = decodeLogEvent(message.header?.get(transitionHeader) ?? "");
       if (current?.kind === "checkpoint") throw new Error("checkpoint is not the readable start");
       decodeMessage(bound, history, message);
@@ -280,8 +279,10 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
   const latest = await inspectRequestLog(bound);
   logTime(bound);
   if (!history || latest.state.first_seq !== first_seq || latest.state.messages !== messages || latest.state.last_seq !== last_seq
-    || latest.state.bytes !== bytes || history.spent !== bytes || history.retained !== messages
+    || latest.state.bytes !== bytes || first_seq === history.points[1]?.seq && (history.spent !== bytes || history.retained !== messages)
     || !bound.proofs.witness.check(history.points, bound.epoch)) throw new ChannelTagStoreUnavailable("checkpoint cannot prove current history through possible suffix");
+  history.spent = bytes;
+  history.retained = messages;
   return history;
 }
 
@@ -371,7 +372,7 @@ export async function checkpointRequestLog(bound: LogBinding, history: RequestLo
     floor: liveFloor(checkpoint.head) ?? checkpoint.head.floor }, async (): Promise<ChannelTagAppendResult> => {
     if (!bound.proofs.witness.begin(previous, point)) return "unknown";
     try {
-      const ack = await bound.manager.jetstream().publish(bound.subject, body, { headers: header, retries: 0 });
+      const ack = await bound.manager.jetstream().publish(bound.subject, body, { headers: header, retries: 1 });
       if (ack.duplicate || ack.stream !== bound.stream || ack.seq !== point.seq) return "unknown";
       bound.proofs.witness.settle(point, "landed");
       return "moved";
@@ -380,13 +381,15 @@ export async function checkpointRequestLog(bound: LogBinding, history: RequestLo
         bound.proofs.witness.settle(point, "excluded");
         return "moved";
       }
-      try {
-        const fresh = await readRequestLog(bound);
-        return fresh.points.some(candidate => candidate.seq > previous.seq) ? "moved" : "unknown";
-      } catch { return "unknown"; }
+      return "unknown";
     }
   });
-  return result === "authority" ? "unavailable" : result;
+  if (result === "authority") return "unavailable";
+  if (result === "moved") return result;
+  try {
+    const fresh = await readRequestLog(bound);
+    return fresh.points.some(candidate => candidate.seq > previous.seq) ? "moved" : "unknown";
+  } catch { return "unknown"; }
 }
 
 export async function provisionRequestLog(options: RequestLogConnection, head: RegistrationHead, limits: RequestLogLimits) {
@@ -427,9 +430,8 @@ function requestRegFits(bound: LogBinding, head: RegistrationHead) {
   header.set(transitionHeader, encodeLogEvent(marker));
   const largestMarker = { ...marker, position: Number.MAX_SAFE_INTEGER, id };
   const rows = Object.entries(head.registrations).map(([key, row]) => ({ attempt: row.attempt, key, epoch: Number.MAX_SAFE_INTEGER,
-    slots: row.terminal ? 0 : promisedSlots, ...(row.terminal ? { marker: largestMarker } : {
-      marker: largestMarker, recovery: { ...largestMarker, kind: "recovery" as const }, cleanup: true as const,
-    }) }));
+    slots: row.terminal ? 0 : promisedSlots, marker: largestMarker,
+    recovery: { ...largestMarker, kind: "recovery" as const }, cleanup: true as const }));
   const before = { position: Number.MAX_SAFE_INTEGER, id, digest: "x".repeat(64),
     revision: tagPolicyRevision(rawTagPolicy(head)), floor: head.floor };
   const checkpoint = encodeCheckpoint({ v: 1, before, rows, head });

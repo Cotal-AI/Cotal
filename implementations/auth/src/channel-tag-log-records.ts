@@ -95,7 +95,7 @@ function checkpointAllocation(value: unknown, head: RegistrationHead, seen: Set<
       || row.slots !== (row.recovery && !row.cleanup ? 1 : 0)) return undefined;
     if (row.recovery && terminal.kind === "stored") return undefined;
   } else {
-    const promised = row.recovery ? promisedSlots - 1 : promisedSlots - (row.marker ? 1 : 0);
+    const promised = promisedSlots - (row.marker ? 1 : 0) - (row.recovery ? 1 : 0);
     if (row.slots !== promised) return undefined;
   }
   seen.add(row.attempt);
@@ -157,7 +157,7 @@ function validateReg(previous: RegistrationHead, next: RegistrationHead, key: st
     && boundedTagReference(row.ceiling) && isChannelTagTuple(row.input) && row.writer && exactStanding(previous, row)
     && key === registrationKey(row.writer, row.operationId) && row.selectedAt === previous.now && row.fence === previous.fence
     && floor !== undefined && stamp !== undefined && stamp >= floor && stamp <= row.selectedAt
-    && typeof previous.capacity === "number" && Number.isSafeInteger(previous.capacity) && Object.keys(next.registrations).length <= previous.capacity
+    && Number.isSafeInteger(previous.capacity) && Object.keys(next.registrations).length <= previous.capacity!
     && Object.keys(row).length === 9 && ["v", "operationId", "writer", "input", "ceiling", "selectedAt", "attempt", "owner", "fence"]
       .every(field => Object.hasOwn(row, field)) && row.v === 1
     && exactPolicyHead(previous, next, { registrations: { ...previous.registrations, [key]: row } });
@@ -243,7 +243,7 @@ export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: Re
   if (event.kind === "genesis") return !previous && position === 1 && next.registrations && Object.keys(next.registrations).length === 0
     && (next as RegistrationHead & { policyVersion?: unknown }).policyVersion === 1 && liveFloor(next) !== undefined
     && !Object.hasOwn(next, "owners") && !Object.hasOwn(next, "cut")
-    && next.fence === 0 && next.auditSeq === undefined && typeof next.capacity === "number" && Number.isSafeInteger(next.capacity) && next.capacity >= 0;
+    && next.fence === 0 && next.auditSeq === undefined && Number.isSafeInteger(next.capacity) && next.capacity! >= 0;
   if (!previous || !previousId || event.kind === "checkpoint") return false;
   if (event.kind === "control") return validateControl(previous, next);
   if (event.kind === "external") {
