@@ -453,7 +453,7 @@ export class DaemonEndpointBinder {
     this.unbound = "";
     this.lastRefusal = undefined;
     // Answered once every new request reaches this bind. A call the one before it still runs may take longer.
-    await previous?.handle.release();
+    await previous?.requests.closed();
     await this.opts.hold?.("retiring");
     // A quiesce or a lost connection during those awaits ended this generation: what it bound is not serving now.
     if (this.served !== bound)
@@ -462,16 +462,18 @@ export class DaemonEndpointBinder {
     return state;
   }
 
-  /** Retire what served before, then the `stores` it leaves. `stop()` drains its subscriptions and awaits its
-   *  in-flight handlers, which keep their generation until then unless it has ended; nothing it took is left
-   *  half-done. The stores go once no handler of an earlier bind runs either, so none loses its store under it. */
+  /** Retire what served before, then the `stores` it leaves. Its request connection goes first, so it takes no
+   *  more; `stop()` then awaits its in-flight handlers, which answer on the other connection and keep their
+   *  generation until then unless it has ended; nothing it took is left half-done. The stores go once no handler
+   *  of an earlier bind runs either, so none loses its store under it. */
   private retire(served: Served | undefined, stores?: () => Promise<void>): Promise<void> {
     const earlier = this.retired();
     const done = (async () => {
       if (served) {
-        try { await served.handle.stop(); } catch { /* its connections close below */ }
+        try { await drainAndClose(served.requests, 5_000); } catch { /* already gone */ }
+        try { await served.handle.stop(); } catch { /* its connection closes below */ }
         this.live.delete(served.generation);
-        for (const open of [served.requests, served.nc]) try { await drainAndClose(open); } catch { /* already gone */ }
+        try { await drainAndClose(served.nc); } catch { /* already gone */ }
       }
       await earlier;
       try { await stores?.(); } catch { /* a superseded store connection that will not drain is already replaced */ }

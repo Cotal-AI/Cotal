@@ -48,9 +48,10 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
   runs. The broker has to be one standalone server, and the root has to hold the system signing seed.
 - **A root created before Cotal 0.97** may hold no system signing seed. It could not end the credentials
   issued before, so the endpoint is not registered and files are not served. Run `cotal down`, then
-  `cotal up --rotate-sys --serve artifacts`, once. See
-  [System account rotation](cli-startup.mdx#system-account-rotation) for what that changes. It needs a broker
-  with one space: on a root without the seed that hosts several spaces, this release does not serve files.
+  `cotal up --rotate-sys --serve artifacts`, once, and take a new `cotal backup`: earlier full backups cannot
+  be restored after the rotation. See [System account rotation](cli-startup.mdx#system-account-rotation). It
+  needs a broker with one space: on a root without the seed that hosts several spaces, this release does not
+  serve files.
 - **The broker's version** has to be nats-server 2.12.6 or later. Cotal installs a later one.
 - **Going back** to an earlier release works without a change to the broker. That release does not check
   who published a request.
