@@ -174,13 +174,14 @@ async function restartFencedDelivery(space: string, server: string, tls: boolean
 /** Undo a cut the manager has not committed, and return the failure to report. The manager releases
  *  its fence, `forget` drops the cut's record, and the delivery daemon stopped as the Plane 3 fence
  *  starts again, so the operator keeps a running, unfenced mesh. A fenced manager accepts only the
- *  attempt it holds, so when it cannot be reached the record stays and the next run repeats that
- *  attempt. The failure names what could not be undone (#4510). */
+ *  attempt it holds, so unless its answer proves it does not hold this attempt, the record stays
+ *  and the next run repeats it. The failure names what could not be undone (#4510). */
 async function undoCut(target: ControlTarget, attemptId: string, startDelivery: boolean, forget: () => void, cause: unknown): Promise<unknown> {
   const left: string[] = [];
-  const answered = await askManager(cliControl, target.space, target.server, "abortPreservation", { attemptId }, target.auth, "any", 30_000)
-    .then(() => true, () => { left.push("the manager could not be told to drop the cut, so it may refuse new agents until `cotal down --preserve-state` runs again"); return false; });
-  if (answered) forget();
+  const dropped = await askManager(cliControl, target.space, target.server, "abortPreservation", { attemptId }, target.auth, "any", 30_000)
+    .then((reply) => reply.ok || (reply.answered === true && reply.error === `preservation attempt ${attemptId} is not the active manager attempt`), () => false);
+  if (dropped) forget();
+  else left.push(`the manager could not be told to drop preservation attempt ${attemptId}, so it may refuse new agents until \`cotal down --preserve-state\` runs again`);
   const notRestarted = startDelivery ? await restartFencedDelivery(target.space, target.server, target.auth.tls === true) : undefined;
   if (notRestarted !== undefined) left.push(`the delivery daemon stopped for the cut could not be started again (${notRestarted})`);
   if (left.length === 0) return cause;

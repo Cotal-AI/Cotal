@@ -28,7 +28,7 @@ if (!existsSync(BIN)) {
   console.error(`✗ ${BIN} missing - build first: pnpm --filter cotal-ai... build`);
   process.exit(1);
 }
-const { check, finish } = createSuite();
+const { check, finish, passed, failed } = createSuite();
 const scratch = makeScratch("cotal-down-preserve-view-");
 const home = mkdtempSync(join(scratch, "home-"));
 const root = mkdtempSync(join(scratch, "root-"));
@@ -50,11 +50,11 @@ function cotal(args: string[], preload: string[] = [], extra: NodeJS.ProcessEnv 
 }
 /** The cut with one step refused, and the sign-ins and refused connections it made, in order. */
 let cuts = 0;
-function cut(refuse: { view?: string; dials?: string }) {
+function cut(refuse: { view?: string; dials?: string; abort?: "refuse" | "drop-first" }) {
   const trace = join(scratch, `cut-${++cuts}.txt`);
   const fixture = new URL("./fixtures/refuse-sign-in.mjs", import.meta.url).href;
   const run = cotal(["down", "--preserve-state"], ["--import", fixture], {
-    SMOKE_TRACE: trace, ...(refuse.view ? { SMOKE_REFUSE_VIEW: refuse.view } : {}), ...(refuse.dials ? { SMOKE_REFUSE_DIALS: refuse.dials } : {}),
+    SMOKE_TRACE: trace, ...(refuse.view ? { SMOKE_REFUSE_VIEW: refuse.view } : {}), ...(refuse.dials ? { SMOKE_REFUSE_DIALS: refuse.dials } : {}), ...(refuse.abort === "refuse" ? { SMOKE_REFUSE_ABORT: "1" } : {}), ...(refuse.abort === "drop-first" ? { SMOKE_DROP_BEFORE_ABORT: "1" } : {}),
   });
   const steps = existsSync(trace) ? readFileSync(trace, "utf8").trim().split("\n") : [];
   return { ...run, steps, of: (step: string) => steps.filter((line) => line.startsWith(`${step}:`)).join() };
@@ -140,14 +140,30 @@ try {
     check(`…and the cut is undone: ${step}`, JSON.stringify(after) === JSON.stringify(whole), after);
   }
 
+  // The same post-prepare refusal, first with the manager refusing the abort and then accepting it.
+  const abortRefused = cut({ view: "deployer:1", abort: "refuse" });
+  check("an answered abort refusal says the manager could not be told to drop the cut, exit 2",
+    abortRefused.status === 2 && abortRefused.of("deployer") === "deployer:ok,deployer:refused" && coded(abortRefused.out, "DEPENDENCY_UNAVAILABLE") && abortRefused.out.includes("the manager could not be told to drop preservation attempt"), abortRefused);
+  const heldAttempt = readPreservationPrepareIntent(root)?.attemptId;
+  const afterAbortRefused = await state();
+  check("…and the manager remains fenced with that attempt recorded",
+    heldAttempt !== undefined && abortRefused.out.includes(`preservation attempt ${heldAttempt}`) && afterAbortRefused.delivery === "running" && afterAbortRefused.prepareIntent === "left" && afterAbortRefused.journal === "none" && afterAbortRefused.manager !== "answering", afterAbortRefused);
+  const abortAccepted = cut({ view: "deployer:1" });
+  check("the control continues the same attempt, accepts its abort and removes the record",
+    abortAccepted.status === 2 && abortAccepted.of("prepare") === `prepare:${heldAttempt}` && abortAccepted.of("abort") === `abort:${heldAttempt}` && !abortAccepted.out.includes("the manager could not be told to drop preservation attempt") && JSON.stringify(await settled(whole)) === JSON.stringify(whole), abortAccepted);
+
+  const alreadyDropped = cut({ view: "deployer:1", abort: "drop-first" });
+  check("a manager answer proving it does not hold the attempt also removes the record",
+    alreadyDropped.status === 2 && !alreadyDropped.out.includes("the manager could not be told to drop preservation attempt") && JSON.stringify(await settled(whole)) === JSON.stringify(whole), alreadyDropped);
+
   // The manager cannot be told to drop the cut either.
   const unreached = cut({ dials: `8:${records.prepareIntent}` });
+  const attempt = readPreservationPrepareIntent(root)?.attemptId;
   check("a cut whose undo cannot reach the manager says so, exit 2",
-    unreached.status === 2 && unreached.of("dial") === `${refusedDials},${refusedDials}` && coded(unreached.out, "PERMISSION_DENIED") && unreached.out.includes("the manager could not be told to drop the cut"), unreached);
+    unreached.status === 2 && attempt !== undefined && unreached.of("dial") === `${refusedDials},${refusedDials}` && coded(unreached.out, "PERMISSION_DENIED") && unreached.out.includes(`the manager could not be told to drop preservation attempt ${attempt}`), unreached);
   const kept = { ...whole, prepareIntent: "left" };
   const afterUnreached = await settled(kept);
   check("…and delivery runs, with the attempt kept for the next run", JSON.stringify(afterUnreached) === JSON.stringify(kept), afterUnreached);
-  const attempt = readPreservationPrepareIntent(root)?.attemptId;
 
   // After the manager stopped.
   const partial = cut({ view: "deployer:2" });
@@ -164,4 +180,6 @@ try {
   idp.kill();
   rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
+const expected = 25;
+if (passed() + failed() !== expected) check(`cell count: ran ${passed() + failed()}, expected ${expected}`, false);
 finish();

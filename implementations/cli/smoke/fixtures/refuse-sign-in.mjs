@@ -7,15 +7,21 @@
  *                                 Every later one fails as when the auth service does not answer.
  * SMOKE_REFUSE_DIALS=<n>:<path>   while the file at path exists, the first n connections to the
  *                                 broker send no credential, so the broker refuses them.
+ * SMOKE_REFUSE_ABORT=1            changes the abort's attempt id by one same-size byte, so the real
+ *                                 manager refuses it while retaining the attempt the command holds.
+ * SMOKE_DROP_BEFORE_ABORT=1       sends a valid abort before the command's abort, so the second real
+ *                                 manager answer proves it no longer holds the attempt.
  */
 import { appendFileSync, existsSync } from "node:fs";
 import { Socket } from "node:net";
 import { cotalAuthProvider } from "@cotal-ai/auth";
 
-const { SMOKE_TRACE: trace, SMOKE_REFUSE_VIEW: view = "none:0", SMOKE_REFUSE_DIALS: dials = "" } = process.env;
+const { SMOKE_TRACE: trace, SMOKE_REFUSE_VIEW: view = "none:0", SMOKE_REFUSE_DIALS: dials = "", SMOKE_REFUSE_ABORT: refuseAbort, SMOKE_DROP_BEFORE_ABORT: dropBeforeAbort } = process.env;
 // A daemon this command starts loads the preload too, and must connect as it normally does.
 delete process.env.SMOKE_REFUSE_VIEW;
 delete process.env.SMOKE_REFUSE_DIALS;
+delete process.env.SMOKE_REFUSE_ABORT;
+delete process.env.SMOKE_DROP_BEFORE_ABORT;
 const [refusedView, allowed] = view.split(":");
 const stock = cotalAuthProvider.userCredentials;
 let seen = 0;
@@ -32,10 +38,33 @@ const [, limit, marker] = /^(\d+):(.+)$/.exec(dials) ?? [];
 let left = Number(limit ?? 0);
 const write = Socket.prototype.write;
 Socket.prototype.write = function (chunk, ...rest) {
-  if (left > 0 && Buffer.from(chunk).toString("latin1", 0, 9) === "CONNECT {" && existsSync(marker)) {
+  const bytes = Buffer.from(chunk);
+  if (left > 0 && bytes.toString("latin1", 0, 9) === "CONNECT {" && existsSync(marker)) {
     left--;
     appendFileSync(trace, "dial:refused\n");
     return write.call(this, 'CONNECT {"verbose":false,"pedantic":false,"protocol":1}\r\nPING\r\n', ...rest);
+  }
+  let text = bytes.toString("utf8");
+  const command = /"command":"(prepare-preservation|abort-preservation)"/.exec(text)?.[1];
+  const attempt = command ? /"args":\{"attemptId":"([^"]+)"/.exec(text)?.[1] : undefined;
+  if (command && attempt) {
+    appendFileSync(trace, `${command === "prepare-preservation" ? "prepare" : "abort"}:${attempt}\n`);
+    if (command === "abort-preservation" && refuseAbort === "1") {
+      const last = attempt.at(-1);
+      const changed = `${attempt.slice(0, -1)}${last === "x" ? "y" : "x"}`;
+      text = text.replace(`"attemptId":"${attempt}"`, `"attemptId":"${changed}"`);
+      return write.call(this, Buffer.from(text), ...rest);
+    }
+    if (command === "abort-preservation" && dropBeforeAbort === "1") {
+      const requestId = /"id":"([^"]+)"/.exec(text)?.[1];
+      const nonce = /cotal\.[^.]+\.ep\.v1\.one\.manager\.abort-preservation\.[^.]+\.[^.]+\.[^.]+\.([^.\s]+)/.exec(text)?.[1];
+      if (requestId && nonce) {
+        const nextRequestId = requestId.replace(/.$/, (last) => last === "a" ? "b" : "a");
+        const nextNonce = nonce.replace(/.$/, (last) => last === "a" ? "b" : "a");
+        text = text.replaceAll(requestId, nextRequestId).replaceAll(nonce, nextNonce);
+        write.call(this, Buffer.from(text), ...rest);
+      }
+    }
   }
   return write.call(this, chunk, ...rest);
 };
