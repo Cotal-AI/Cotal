@@ -331,7 +331,9 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     const settings = written?.settings ?? readUpdateSettings();
     const disabledByEnv = rt.env.COTAL_NO_UPDATE_CHECK === "1";
     const desktop = key === "auto" && existsSync(join(cliPackageRoot(), "desktop-runtime.json"));
-    const advice = desktop
+    // On macOS and Windows the app reads this same choice. A Linux package keeps its own.
+    const shared = desktop && (rt.desktopApp?.platform ?? process.platform) !== "linux";
+    const advice = shared ? "Cotal Desktop uses this choice for its own updates." : desktop
       ? "This runtime belongs to the desktop app. Automatic npm updates have no effect here; update the desktop app with its signed platform installer."
       : key === "auto" && settings.auto && ["linux", "darwin", "win32"].includes(process.platform) && !disabledByEnv
         ? await rt.automaticUpdateAdvice()
@@ -350,7 +352,7 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     writeResult(presentationOf(args.values), {
       command: "update",
       target: null,
-      result: { kind: "update-preference", preference: key, enabled: settings[key], effective: !disabledByEnv && !desktop && settings[key], disabledByEnv, advice: advice ?? null, file },
+      result: { kind: "update-preference", preference: key, enabled: settings[key], effective: !disabledByEnv && (!desktop || shared) && settings[key], disabledByEnv, advice: advice ?? null, file },
       warnings,
       noOp,
     }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: advice ? [line, advice] : [line] }] }] }));
