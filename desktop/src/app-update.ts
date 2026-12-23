@@ -446,7 +446,8 @@ export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, statu
   return progress;
 }
 
-export type AutomaticUpdatePreference = boolean | "unreadable" | undefined;
+/** "unreadable" is a read that failed. "unknown" is a read that answered: the saved settings lost the choice, and a new one can be saved. */
+export type AutomaticUpdatePreference = boolean | "unreadable" | "unknown" | undefined;
 
 function linuxPhaseSummary(state: AppUpdate): string {
   switch (state.phase) {

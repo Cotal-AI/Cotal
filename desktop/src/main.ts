@@ -560,7 +560,7 @@ async function readUpdatePolicy(background = false): Promise<void> {
       notifyUpdates = parsed.notify;
       return;
     }
-    if (typeof policy.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
+    if (typeof policy.auto !== "boolean" && policy.auto !== "unknown") throw new Error("The automatic update preference is unavailable.");
     autoUpdates = policy.auto;
     notifyUpdates = typeof policy.notify === "boolean" ? policy.notify : undefined;
   } catch {
@@ -819,7 +819,10 @@ function renderSettings(skipPortraitLoad = false): void {
       (!appApplyRunning && !appMoveRunning && settingsMessage === updatingCheckMessage)) text("settings-message", "");
   const policy = updatePolicy(installerOnly() ? "desktop" : updateStatus?.channel, appPlatform, appUpdaterConfigured());
   text("update-preference-label", policy.label);
-  text("update-policy", linuxManaged
+  const choiceLost = appUpdaterConfigured() && !linuxManaged && autoUpdates === "unknown";
+  el("update-preference-on").hidden = !choiceLost;
+  el<HTMLButtonElement>("update-preference-on").disabled = busy;
+  text("update-policy", choiceLost ? "Cotal couldn't read your automatic update setting, so it isn't installing updates by itself." : linuxManaged
     ? linuxScheduleDescription(linuxSchedule)
     : appUpdate?.phase === "unconfigured" ? updateStatus?.channel === "npm" ? `${policy.description} This build updates through the installer.` : "Cotal tells you here when a new version is out. This build updates through the installer." : policy.description);
   const preference = el<HTMLInputElement>("update-preference");
@@ -2889,6 +2892,13 @@ async function settingsAction(body: Request): Promise<void> {
   }
   finally { endProgress(); busy = false; refreshGeneration++; renderSettings(); }
 }
+async function turnOnAutomaticUpdates(): Promise<void> {
+  const button = el<HTMLButtonElement>("update-preference-on");
+  if (button.disabled) return;
+  await settingsAction({ op: "update-policy", auto: true });
+  // Once the choice is saved the switch takes the button's place, and the focus the button had.
+  if (button.hidden && activeView === "view-settings" && [button, document.body].includes(document.activeElement as HTMLElement)) el("update-preference").focus();
+}
 async function moveForUpdate(button: string): Promise<void> {
   if (el<HTMLButtonElement>(button).disabled || !appUpdate?.moveRequired) return;
   if (moveNext === "refresh") { await manualUpdateCheck(); return; }
@@ -2945,6 +2955,7 @@ el("update-preference").addEventListener("change", () => {
   const policy = updatePolicy(updateStatus?.channel, appPlatform, appUpdaterConfigured());
   void settingsAction(appUpdaterConfigured() ? { op: "update-policy", auto: enabled } : installerOnly() ? { op: "update-policy", notify: enabled } : { op: "update-settings", ...(policy.label === "Install updates automatically" ? { auto: enabled } : { notify: enabled }) });
 });
+el("update-preference-on").addEventListener("click", () => void turnOnAutomaticUpdates());
 el("update-download").addEventListener("click", () => void openInstaller());
 el("settings-download").addEventListener("click", () => void openInstaller());
 el("apps-fix-connection").addEventListener("click", () => {

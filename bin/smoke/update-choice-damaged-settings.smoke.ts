@@ -21,8 +21,8 @@
  *
  * An unreadable file, a v2 file and a held settings lock are refused on every write route with the file unchanged, and
  * both app routes, the desktop policy route and the daemon settings request, name each in its plain sentence, compared
- * and never echoed. The app route's read answers only when
- * every choice is known; otherwise it fails as today. A plain option query must leave a damaged or marked file as it was. Mixed versions: the released readers are represented by
+ * and never echoed. The app route's read names a
+ * lost choice as unknown, and fails for an unreadable, v2 or repeated-name file, which no choice can be saved over. A plain option query must leave a damaged or marked file as it was. Mixed versions: the released readers are represented by
  * their accept rule copied from source text (cotal-ai@0.167.0 updates.ts:60, cotal-ai@0.205.0 updates.ts:104), not by
  * running those releases; a mark left beside a true by a released spreading writer reads as that true.
  *
@@ -115,7 +115,7 @@ function homes(name: string) {
 type Homes = ReturnType<typeof homes>;
 /** A reply: ok, a closed error code, the policy result's fields as closed words, and the refusal message for comparison only. */
 type Reply = { ok: string; code: string; result: Record<Field, string>; message?: string };
-const word = (field: unknown) => field === true ? "true" : field === false ? "false" : field === undefined ? "absent" : "other";
+const word = (field: unknown) => field === true ? "true" : field === false ? "false" : field === undefined ? "absent" : field === "unknown" ? "unknown" : "other";
 
 /** One desktop request through the real bridge command, as the app sends it on stdin. */
 function desktop(h: Homes, request: object): Reply {
@@ -293,18 +293,33 @@ function repeatedVersionArm(route: Route, state: { name: string; contents: strin
   check(label, reply.ok === "no" && reply.code === "SCHEMA_INVALID" && sentence === "plain" && inPlace && backups === 0);
 }
 
-/** The app route's read answers only when every choice is known, and never shows an unknown one as off. */
+/** The app route's read names a lost choice as unknown and never shows it as off. */
 function appReadArm(state: State): void {
   const unknown = state.known.auto === "unknown" || state.known.notify === "unknown";
-  const label = `desktop-update-policy read ${state.name}: ${unknown ? "an unknown choice is refused, never shown as off" : "known choices are answered"}`;
+  const label = `desktop-update-policy read ${state.name}: ${unknown ? "a lost choice is named unknown, never shown as off" : "known choices are answered"}`;
   const h = homes(`read-${state.name}`);
   if (state.contents !== undefined) writeFileSync(h.settings, state.contents, { mode: 0o600 });
   const initial = fingerprint(h.settings);
   const reply = desktop(h, { op: "update-policy" });
   const inPlace = fingerprint(h.settings) === initial;
   console.log(`    desktop-update-policy read ${state.name}: ok=${reply.ok} code=${reply.code} reply=${reply.result.auto}/${reply.result.notify} originalInPlace=${inPlace ? "yes" : "no"}`);
-  const answered = FIELDS.every(field => reply.result[field] === replyValue(state.known[field]));
-  check(label, inPlace && (unknown ? reply.ok === "no" && reply.code === "OPERATION_FAILED" : reply.ok === "yes" && answered));
+  const answered = FIELDS.every(field => reply.result[field] === (state.known[field] === "unknown" ? "unknown" : replyValue(state.known[field])));
+  check(label, inPlace && reply.ok === "yes" && answered);
+}
+
+/** A file no choice can be saved over fails the app route's read, so the app offers no choice that would be refused. */
+function appReadRefusalArm(name: string, contents: string, unreadable: boolean): void {
+  const label = `desktop-update-policy read ${name}: a file no choice can be saved over is refused`;
+  const h = homes(`read-${name}`);
+  if (unreadable && process.getuid?.() === 0) return notReached(label, "a file mode cannot hide the file from root");
+  writeFileSync(h.settings, contents, { mode: 0o600 });
+  if (unreadable) chmodSync(h.settings, 0o000);
+  const initial = fingerprint(h.settings);
+  const reply = desktop(h, { op: "update-policy" });
+  const inPlace = fingerprint(h.settings) === initial;
+  if (unreadable) chmodSync(h.settings, 0o600);
+  console.log(`    desktop-update-policy read ${name}: ok=${reply.ok} code=${reply.code} originalInPlace=${inPlace ? "yes" : "no"}`);
+  check(label, inPlace && reply.ok === "no" && reply.code === "OPERATION_FAILED");
 }
 
 /** A plain option query reads; it never resets or backs up what it found. */
@@ -338,6 +353,7 @@ try {
     for (const route of routes) for (const state of guarded) await guardedArm(route, state);
     for (const route of routes.filter(route => route.field === "auto" && route.via !== "daemon")) for (const state of repeatedVersions) repeatedVersionArm(route, state);
     for (const state of states) appReadArm(state);
+    for (const state of [...guarded.filter(state => !state.held), ...repeatedVersions]) appReadRefusalArm(state.name, state.contents, "unreadable" in state);
     for (const field of FIELDS) {
       queryArm(field, "not-json", "{broken");
       queryArm(field, "auto-marked", '{"v":1,"auto":false,"notify":true,"unknown":["auto"]}');
