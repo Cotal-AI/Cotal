@@ -38,8 +38,8 @@ import { createCommandLane, servedCommands } from "../../connector-core/dist/age
 import { createSentStore } from "../../connector-core/dist/sent-store.js";
 import { SteerLane } from "../../connector-core/dist/steer-lane.js";
 import { createModelLane } from "../../connector-core/dist/agent-model.js";
-import { commandSocketPath, openCommandFeed, type CommandFeed } from "../dist/command-feed.js";
-import { PLUGIN_RELOAD_SUCCESS } from "../dist/plugin-reload-output.js";
+import { PLUGIN_RELOAD_SUCCESS } from "../dist/index.js";
+import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
 import { steerMessageId } from "../src/agui-map.js";
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
