@@ -1,6 +1,6 @@
 /** Foreground controller member relaunch. Delivery runs before auth. Each member has its own
  *  persisted backoff and cap, while every admission is read again under the stack lock. */
-import { jitteredBackoffMs } from "@cotal-ai/core";
+import { jitteredBackoffMs, rejectionText } from "@cotal-ai/core";
 import { acquireMaintenanceLock, assertRecordIdentity, AUTH_PIDFILE, canonicalRoot, DELIVERY_PIDFILE, exitCode, isMaintenanceError, localProcessPath, parsePid, readPidfile, releaseMaintenanceLock, removePidPair, verifyIdentityPin, type MaintenanceLock } from "@cotal-ai/workspace";
 import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "./service-definitions.js";
 import { exitedUnreaped, observeServiceProcess, serviceInstances, type ServiceInstance } from "./service-instances.js";
@@ -9,6 +9,7 @@ import { readStackJournal, stackMaintenanceFence, STACK_DEFINITION, writeStackJo
 import { owningSystemdUnit } from "./systemd-supervision.js";
 import { heldByThisProcess } from "./foreground-hold.js";
 import { readRelaunchRecord, relaunchRecordPath, removeRelaunchRecord, writeRelaunchRecord, type RelaunchMember, type RelaunchRecord, type RelaunchRecordRead } from "./stack-relaunch-record.js";
+import { awaitDeliveryPredecessorLease, captureDeliveryPredecessor, finishDeliveryReplacement, matchesDeliveryPredecessor, type DeliveryPredecessor } from "./stack-relaunch-delivery.js";
 
 /** Relaunches allowed inside the window; a further stop inside it ends the hold. */
 const RELAUNCH_MAX_ATTEMPTS = 5;
@@ -27,6 +28,11 @@ const recentAttempts = (record: RelaunchRecord, now: number) => record.attempts.
 /** A cap holds for the window from when it was reached; a time that does not parse keeps it held. */
 const capHolds = (record: RelaunchRecord, now: number) => record.cappedAt !== undefined && !(now - Date.parse(record.cappedAt) >= RELAUNCH_WINDOW_MS);
 const counted = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+const terminal = (line: string): number => {
+  process.stderr.write(`${line}\n`);
+  return exitCode("failed", "OPERATION_FAILED");
+};
 
 /** A broker or delivery member that was ready and still runs as recorded: the journal names its process,
  *  its record reads running (not stopping) at that process with no stop retained, the process is the
@@ -69,7 +75,7 @@ function memberRelauncher(root: string, held: StackJournal, role: RelaunchMember
   const dependencies: readonly StackRole[] = role === "delivery" ? ["broker"] : ["broker", "delivery"];
   const deps = (journal: StackJournal): boolean => dependencies.every((dependency) => previouslyReadyAndRunning(space, journal.members.find((m) => m.role === dependency)));
   /** Every condition, under the lock. Returns a refusal, the cap with what the record read, or the launch inputs. */
-  const admit = (now: number): Admission => {
+  const admit = (now: number, predecessor?: DeliveryPredecessor): Admission => {
     const journal = readStackJournal(root)?.journal;
     if (!journal || journal.operation.id !== held.operation.id || journal.operation.phase !== held.operation.phase) return REFUSED;
     if (!heldByThisProcess(root) || journal.members.some((m) => m.replacement !== undefined) || stackMaintenanceFence(root, journal).fenced) return REFUSED;
@@ -81,6 +87,7 @@ function memberRelauncher(root: string, held: StackJournal, role: RelaunchMember
     settleExitedInstances(definition);
     const value = serviceInstances(space, STACK_DEFINITION[role]).find((r) => r.name === member.instanceId)?.record.value;
     if (!value || value.definitionRevision !== definition.record.revision) return REFUSED;
+    if (predecessor && !matchesDeliveryPredecessor(value, launch, predecessor)) return REFUSED;
     if (retainedStopRequest(value) || value.state === "stopping" || value.state === "stopped") return REFUSED;
     const read = readRelaunchRecord(recordPath, value.instanceId);
     if (!exitedWithoutStop(value) && !processlessDead(value, read, now)) return REFUSED;
@@ -107,13 +114,14 @@ function memberRelauncher(root: string, held: StackJournal, role: RelaunchMember
     if (!snapshot || snapshot.journal.operation.id !== held.operation.id) return;
     writeStackJournal(root, snapshot, { ...snapshot.journal, members: snapshot.journal.members.map((m) => m.role === role ? { ...m, process: { pid: process_.pid, token: process_.token } } : m), updatedAt: new Date().toISOString() });
   };
-  const attempt = async (): Promise<number | undefined> => {
+  const attempt = async (predecessor?: DeliveryPredecessor): Promise<number | undefined> => {
     const now = Date.now();
     let lock: MaintenanceLock;
     try { lock = acquireMaintenanceLock(root, { operation: `foreground up ${role} relaunch` }); }
     catch (error) { if (isMaintenanceError(error) && error.code === "lock-held") return undefined; throw error; }
     try {
-      const admitted = admit(now);
+      if (cancelled) return undefined;
+      const admitted = admit(now, predecessor);
       if (admitted.kind === "refused") { refusals++; return undefined; }
       if (admitted.kind === "capped") {
         const read = admitted.read;
@@ -138,6 +146,10 @@ function memberRelauncher(root: string, held: StackJournal, role: RelaunchMember
         record.attempts.at(-1)!.launchRequestId = launched !== admitted.value.launchRequestId ? launched ?? null : null;
         writeRelaunchRecord(recordPath, record);
       }
+      if (started && role === "delivery") {
+        const failure = await finishDeliveryReplacement(root, space, admitted.definition, started.instance);
+        if (failure !== undefined) return terminal(failure);
+      }
       const relaunched = started?.instance.record.value.process;
       if (relaunched) nameInJournal(relaunched);
       return undefined;
@@ -149,6 +161,21 @@ function memberRelauncher(root: string, held: StackJournal, role: RelaunchMember
     if (!ready || observeServiceProcess(value) !== "running" || now - Date.parse(ready.observedAt) < RELAUNCH_STABLE_MS) return;
     const read = readRelaunchRecord(recordPath, value.instanceId);
     if (read.kind === "record" && read.record.attempts.length > 0) removeRelaunchRecord(root, space, role);
+  };
+  const waitForDeliveryLease = async (predecessor: DeliveryPredecessor): Promise<number | undefined | "free"> => {
+    let waited: Awaited<ReturnType<typeof awaitDeliveryPredecessorLease>>;
+    try {
+      waited = await awaitDeliveryPredecessorLease(predecessor, space, () => cancelled,
+        (ms) => process.stderr.write(`The delivery daemon stopped unexpectedly; waiting ${Math.ceil(ms / 1000)}s for its shard-0 lease to expire before charging a replacement attempt.\n`));
+    } catch (error) {
+      return terminal(`The delivery replacement was not started because its predecessor's shard-0 lease could not be read: ${rejectionText(error)}.`);
+    }
+    if (waited === "free" || waited === "expired") return "free";
+    if (waited === "aborted" && cancelled) return undefined;
+    const reason = waited === "rewritten" ? "was renewed or rewritten by a live holder"
+      : waited === "other-holder" ? "is held by another delivery identity"
+        : waited === "timeout" ? "did not expire within its bounded wait" : "could not be released safely";
+    return terminal(`The delivery replacement was not started because its predecessor's shard-0 lease ${reason}. No launch attempt was charged.`);
   };
   const readyNow = (value: ServiceInstance): boolean => {
     const process_ = value.process, ready = value.adapterReadiness;
@@ -178,7 +205,25 @@ function memberRelauncher(root: string, held: StackJournal, role: RelaunchMember
     // operation started elsewhere is never refused because this hold is checking every second.
     const journal = readStackJournal(root)?.journal;
     if (!journal || journal.operation.id !== held.operation.id || !deps(journal)) return Promise.resolve(undefined);
-    inFlight = attempt().finally(() => { inFlight = undefined; deadline = undefined; });
+    let predecessor: DeliveryPredecessor | undefined;
+    try { predecessor = role === "delivery" ? captureDeliveryPredecessor(root, space, held, recordPath) : undefined; }
+    catch (error) {
+      const code = terminal(`The delivery replacement was not started because its dead predecessor could not be verified: ${rejectionText(error)}.`);
+      return Promise.resolve(code);
+    }
+    if (role === "delivery" && !predecessor) return Promise.resolve(terminal("The delivery replacement was not started because its dead predecessor could not be verified."));
+    inFlight = (async () => {
+      try {
+        if (predecessor) {
+          const free = await waitForDeliveryLease(predecessor);
+          if (free !== "free") return free;
+        }
+        if (cancelled) return undefined;
+        return await attempt(predecessor);
+      } catch (error) {
+        return terminal(`The ${role === "delivery" ? "delivery daemon" : "auth service"} replacement ended on an internal relaunch failure: ${rejectionText(error)}.`);
+      }
+    })().finally(() => { inFlight = undefined; deadline = undefined; });
     return inFlight.catch(() => undefined);
   }
   return {

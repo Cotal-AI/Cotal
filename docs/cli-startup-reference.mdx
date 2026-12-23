@@ -273,7 +273,15 @@ or deleted. On a retained stack, a confirmed `down` makes foreground `up` exit 0
 If a controller stack's broker crashes, foreground `up` reports the exit and exits 5. It keeps
 the stack records and releases the foreground hold. Run the repair command printed by `up` to
 restart the same stack. For a broker-only stack, that command includes `--no-manager`.
-On a user-auth controller stack, if the auth service stops by itself, foreground `up` starts it again, waiting longer before each try, as long as the broker and delivery were ready and are still running and no stop is pending. After 5 tries within 10 minutes it stops trying, says so, and exits 5. The stop holds for 10 minutes, and a foreground `up` started after that tries again. A stop you request, through `cotal down` or Ctrl-C, is never undone.
+On an authenticated controller stack, if the delivery daemon stops by itself, foreground `up` waits
+for that dead process's shard lease to expire before it charges and starts a replacement. A renewal,
+another holder, a read failure or a lease that outlives the bounded wait ends the hold with a
+diagnosis and exit 5. It never removes or takes over the lease. A replacement configured with
+`--serve` is recovered only after that same live, ready replacement proves those endpoints are
+bound. A failed bind stops that exact replacement, leaves auth
+unavailable and ends the hold with exit 5.
+
+On a user-auth controller stack, if the auth service stops by itself, foreground `up` starts it again, waiting longer before each try, as long as the broker and delivery were ready and are still running and no stop is pending. After 5 tries within 10 minutes it stops trying, says so, and exits 5. Delivery and auth keep separate attempt counts. The stop holds for 10 minutes, and a foreground `up` started after that tries again. A stop you request, through `cotal down` or Ctrl-C, is never undone.
 A later `cotal up` that finds the auth service ended by itself, while the broker and delivery were ready and are still running, starts that service and goes on with the rest of its start. While the broker runs, a stopped auth service in any other state keeps its refusal.
 Moving the project folder leaves the stack running. If the broker then crashes, foreground `up`
 still exits 5 and tells you to move the project back to its recorded path before running the repair command.

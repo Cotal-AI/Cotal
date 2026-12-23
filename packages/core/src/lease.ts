@@ -210,9 +210,13 @@ export async function awaitDeadDeliveryLease(opts: {
   deadHolder: string;
   ttlMs: number;
   onWait: (remainingMs: number) => void;
+  /** Stops the polling wait. It does not interrupt a dial, read or drain already in flight. */
+  aborted?: () => boolean;
 }): Promise<"free" | "other-holder" | LeaseExpiryWait> {
+  if (opts.aborted?.()) return "aborted";
   const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ creds: opts.creds, tls: opts.tls }), maxReconnectAttempts: 5 });
   try {
+    if (opts.aborted?.()) return "aborted";
     const kv = await openDeliveryRegistry(nc, opts.space);
     const read = async () => {
       const e = await kv.get(leaseKey(0));
@@ -231,6 +235,7 @@ export async function awaitDeadDeliveryLease(opts: {
       revision: row.revision,
       created,
       ttlMs: opts.ttlMs,
+      aborted: opts.aborted,
     });
   } finally {
     await drainAndClose(nc).catch(() => {});

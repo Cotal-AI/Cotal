@@ -1,7 +1,8 @@
 ---
+"@cotal-ai/core": patch
 "@cotal-ai/cli": patch
 ---
 
-Foreground stack supervision now restarts delivery before auth when either member exits unexpectedly.
+Foreground stack supervision now restores delivery safely before auth when either member exits unexpectedly.
 
-Each member keeps an independent backoff and attempt cap, and auth waits for readiness bound to the replacement delivery process.
+Delivery relaunches no longer spend retries on an expiring predecessor lease, and configured served endpoints are bound before auth can recover.
