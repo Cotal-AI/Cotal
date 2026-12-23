@@ -23,6 +23,7 @@ export function participantKey(owner: string, actor: string, uid: string): strin
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface CommandDispatchDeps {
   agents: () => Manager["agents"];
+  afterRunAnswer: (...args: Parameters<Manager["afterRunAnswer"]>) => ReturnType<Manager["afterRunAnswer"]>;
   occupancy: () => ReturnType<Manager["occupancy"]>;
   participants: () => Manager["participants"];
   resumeRequired: () => Manager["resumeRequired"];
@@ -66,7 +67,6 @@ export interface CommandDispatchDeps {
   serveTurnGoal: (...args: Parameters<Manager["serveTurnGoal"]>) => ReturnType<Manager["serveTurnGoal"]>;
   serveTurnParticipation: (...args: Parameters<Manager["serveTurnParticipation"]>) => ReturnType<Manager["serveTurnParticipation"]>;
   serveTurnPending: (...args: Parameters<Manager["serveTurnPending"]>) => ReturnType<Manager["serveTurnPending"]>;
-  settleAnsweredAsk: (...args: Parameters<Manager["settleAnsweredAsk"]>) => ReturnType<Manager["settleAnsweredAsk"]>;
   serveTurnUnconfirmed: (...args: Parameters<Manager["serveTurnUnconfirmed"]>) => ReturnType<Manager["serveTurnUnconfirmed"]>;
   serveTurnYield: (...args: Parameters<Manager["serveTurnYield"]>) => ReturnType<Manager["serveTurnYield"]>;
   spawnPersona: (...args: Parameters<Manager["spawnPersona"]>) => ReturnType<Manager["spawnPersona"]>;
@@ -80,6 +80,7 @@ export interface CommandDispatchDeps {
 export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
   return {
     agents: () => m["agents"],
+    afterRunAnswer: (...args) => m["afterRunAnswer"](...args),
     occupancy: () => m["occupancy"](),
     participants: () => m["participants"],
     resumeRequired: () => m["resumeRequired"],
@@ -123,7 +124,6 @@ export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
     serveTurnGoal: (...args) => m["serveTurnGoal"](...args),
     serveTurnParticipation: (...args) => m["serveTurnParticipation"](...args),
     serveTurnPending: (...args) => m["serveTurnPending"](...args),
-    settleAnsweredAsk: (...args) => m["settleAnsweredAsk"](...args),
     serveTurnUnconfirmed: (...args) => m["serveTurnUnconfirmed"](...args),
     serveTurnYield: (...args) => m["serveTurnYield"](...args),
     spawnPersona: (...args) => m["spawnPersona"](...args),
@@ -155,6 +155,7 @@ export class CommandDispatch {
   private get runHosting() { return this.deps.runHosting(); }
   private get transcripts() { return this.deps.transcripts(); }
   private get userMode() { return this.state.userMode; }
+  private afterRunAnswer(...args: Parameters<Manager["afterRunAnswer"]>): ReturnType<Manager["afterRunAnswer"]> { return this.deps.afterRunAnswer(...args); }
   private attachAuthorized(...args: Parameters<Manager["attachAuthorized"]>): ReturnType<Manager["attachAuthorized"]> { return this.deps.attachAuthorized(...args); }
   private authorizeNamed(...args: Parameters<Manager["authorizeNamed"]>): ReturnType<Manager["authorizeNamed"]> { return this.deps.authorizeNamed(...args); }
   private authorizeRunAmend(...args: Parameters<Manager["authorizeRunAmend"]>): ReturnType<Manager["authorizeRunAmend"]> { return this.deps.authorizeRunAmend(...args); }
@@ -193,7 +194,6 @@ export class CommandDispatch {
   private serveTurnGoal(...args: Parameters<Manager["serveTurnGoal"]>): ReturnType<Manager["serveTurnGoal"]> { return this.deps.serveTurnGoal(...args); }
   private serveTurnParticipation(...args: Parameters<Manager["serveTurnParticipation"]>): ReturnType<Manager["serveTurnParticipation"]> { return this.deps.serveTurnParticipation(...args); }
   private serveTurnPending(...args: Parameters<Manager["serveTurnPending"]>): ReturnType<Manager["serveTurnPending"]> { return this.deps.serveTurnPending(...args); }
-  private settleAnsweredAsk(...args: Parameters<Manager["settleAnsweredAsk"]>): ReturnType<Manager["settleAnsweredAsk"]> { return this.deps.settleAnsweredAsk(...args); }
   private serveTurnUnconfirmed(...args: Parameters<Manager["serveTurnUnconfirmed"]>): ReturnType<Manager["serveTurnUnconfirmed"]> { return this.deps.serveTurnUnconfirmed(...args); }
   private serveTurnYield(...args: Parameters<Manager["serveTurnYield"]>): ReturnType<Manager["serveTurnYield"]> { return this.deps.serveTurnYield(...args); }
   private spawnPersona(...args: Parameters<Manager["spawnPersona"]>): ReturnType<Manager["spawnPersona"]> { return this.deps.spawnPersona(...args); }
@@ -564,11 +564,7 @@ export class CommandDispatch {
         if (input.amend === true)
           return this.runHost().amend(input, this.runAnswerer(ctx), (accepted) => this.authorizeRunAmend(ctx, accepted), ctx);
         return this.runHost().answer(input, this.runAnswerer(ctx), (open) => this.authorizeRunAnswer(ctx, input, open), ctx)
-          .then(async (result) => {
-            const token = (result as { token?: unknown }).token;
-            if (typeof token === "string") await this.settleAnsweredAsk({ runId: input.runId, stepKey: input.stepKey, token });
-            return result;
-          });
+          .then((result) => this.afterRunAnswer(input, result));
       }),
       runStatus: (ctx) => this.serveGated(ctx, () => this.runHost().status(args(ctx) as { runId: string; endpoint?: string; journal?: { offset: number }; outline?: boolean }, ctx)),
       runPs: (ctx) => this.serveGated(ctx, () => this.runHost().list(args(ctx) as { endpoint?: string; page?: { limit?: number; cursor?: string } }, ctx)),

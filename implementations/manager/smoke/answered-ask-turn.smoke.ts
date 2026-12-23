@@ -1,6 +1,7 @@
 /** The Manager retires an ask's relay when that ask's checkpoint-plane answer is accepted. */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { Manager } from "../src/manager.js";
 import { TurnRelay, type PendingTurn, type TurnRelayDeps } from "../src/turn-relay.js";
 
 let pass = 0;
@@ -119,7 +120,42 @@ check("the runtime resolver's accepted answer reaches the real Manager completio
     && observed.stdout.includes("observation finished"),
   observed.stdout);
 
-const expected = 5;
+{
+  const accepted = { token: "accepted-token", answerId: "accepted-answer" };
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (...parts: unknown[]) => { logged.push(parts.map(String).join(" ")); };
+  const fake = {
+    turnRelay: { settleAnsweredAsk: async () => { throw new Error("relay save failed"); } },
+  } as unknown as Manager;
+  const got = await (fake as unknown as {
+    afterRunAnswer(input: { runId: string; stepKey: string }, result: unknown): Promise<unknown>;
+  }).afterRunAnswer.call(fake, { runId: "run", stepKey: "/ask:size#0" }, accepted);
+  console.error = originalError;
+  check("a failed immediate relay settle logs the failure but still reports the durably accepted answer",
+    got === accepted && logged.some((line) => line.includes("relay save failed")), logged);
+}
+
+{
+  const pendingReply = { turns: [{ goalId: "still-pending" }], notices: true as const };
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (...parts: unknown[]) => { logged.push(parts.map(String).join(" ")); };
+  const fake = {
+    turnRelay: {
+      reconcileAnsweredAsks: async () => { throw new Error("settle read failed"); },
+      turnPendingFor: () => pendingReply,
+    },
+  } as unknown as Manager;
+  const got = await (fake as unknown as {
+    serveTurnPending(caller: typeof seat): Promise<typeof pendingReply>;
+  }).serveTurnPending.call(fake, seat);
+  console.error = originalError;
+  check("a failed answer reconcile logs the failure and still serves the pending snapshot",
+    got === pendingReply && logged.some((line) => line.includes("settle read failed")), logged);
+}
+
+const expected = 7;
 console.log(`\n${fail === 0 && pass === expected ? "ANSWERED ASK TURN SMOKE OK" : "ANSWERED ASK TURN SMOKE FAILED"} (${pass} passed, ${fail} failed)`);
 if (pass + fail !== expected) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${expected} cells`);

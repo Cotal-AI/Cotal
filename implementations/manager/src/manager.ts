@@ -1498,6 +1498,19 @@ export class Manager {
     return caller;
   }
 
+  /** Preserve an already accepted answer when retiring its relay fails. The next pull reconciles
+   *  the durable pause again, and the relay deadline remains its final backstop. */
+  protected async afterRunAnswer(
+    input: { runId: string; stepKey: string },
+    result: unknown,
+  ): Promise<unknown> {
+    const token = (result as { token?: unknown } | null)?.token;
+    if (typeof token !== "string") return result;
+    try { await this.turnRelay.settleAnsweredAsk({ runId: input.runId, stepKey: input.stepKey, token }); }
+    catch (error) { console.error(`! answered ask relay settlement: ${rejectionText(error)}`); }
+    return result;
+  }
+
   /** A baseline seat may answer only the pause whose relay is pending on that exact incarnation.
    *  Explicit `run` holders and unmanaged operator instruments keep the run capability's existing
    *  answer reach. The relay payload is manager-held state written by the runtime, never request
@@ -2000,7 +2013,8 @@ export class Manager {
 
   /** Read accepted ask answers from their durable pause before serving the seat's next head. */
   protected async serveTurnPending(c: { owner: string; actor: string; uid: string }): Promise<{ turns: { goalId: string; payload: string; acceptedAt: number; deadlineAt?: number; once?: true }[]; notices: true; stop?: true }> {
-    await this.turnRelay.reconcileAnsweredAsks(c);
+    try { await this.turnRelay.reconcileAnsweredAsks(c); }
+    catch (error) { console.error(`! answered ask relay reconciliation: ${rejectionText(error)}`); }
     return this.turnRelay.turnPendingFor(c);
   }
 
