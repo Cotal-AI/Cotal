@@ -313,6 +313,27 @@ describe('plugin reload', () => {
     expect(record.runs).toHaveLength(0)
   })
 
+  test('reload arguments are refused before the handoff is armed', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    expect(await ask({ op: 'run', command: 'reload-plugins', args: 'now' })).toEqual({
+      id: 'r1', op: 'run', outcome: 'refused', reason: 'This Claude Code command takes no arguments.',
+    })
+    expect(record.helperFrames).toHaveLength(0)
+    expect(record.runs).toHaveLength(0)
+  })
+
+  test('a list beyond the handoff bound refuses reload before arming', async ($, on) => {
+    const list = [builtin('reload-plugins'), ...Array.from({ length: 2048 }, (_, i) => ({ ...builtin(`c${i}`), source: 'user' as const }))]
+    const { ask, record } = seat(on, { list })
+    await start($)
+    expect(await ask({ op: 'run', command: 'reload-plugins', args: '' })).toEqual({
+      id: 'r1', op: 'run', outcome: 'refused', reason: 'Claude Code listed more than 2048 commands, so Cotal cannot confirm plugin reload.',
+    })
+    expect(record.helperFrames).toHaveLength(0)
+    expect(record.runs).toHaveLength(0)
+  })
+
   test('a writable state and an armed handoff let the engine start reload once', async ($, on) => {
     const clock = mock.clock(on)
     const { ask, record } = seat(on, { helperReply: (frame) => frame.op === 'reload-arm' ? 'armed\n' : 'ok\n' })
@@ -323,6 +344,46 @@ describe('plugin reload', () => {
     expect(record.runs).toEqual([['reload-plugins', '']])
     expect(answer).toBeUndefined()
     await clock.advance(5_000)
+  })
+
+  test('the old run stays silent after the fresh module clears its record', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record, state } = seat(on, { helperReply: (frame) => frame.op === 'reload-arm' ? 'armed\n' : 'taken\n' })
+    await start($)
+    let answer: Frame | undefined
+    void ask({ op: 'run', command: 'reload-plugins', args: '' }).then((frame) => { answer = frame })
+    for (let i = 0; i < 10 && record.runs.length === 0; i++) await real(1)
+    state.set('reload', {})
+    await clock.advance(5_000)
+    expect(answer).toBeUndefined()
+    expect(record.helperFrames).toHaveLength(1)
+  })
+
+  test('the old run stays silent when a newer reload owns the state', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record, state } = seat(on, { helperReply: (frame) => frame.op === 'reload-arm' ? 'armed\n' : 'taken\n' })
+    await start($)
+    let answer: Frame | undefined
+    void ask({ op: 'run', command: 'reload-plugins', args: '' }).then((frame) => { answer = frame })
+    for (let i = 0; i < 10 && record.runs.length === 0; i++) await real(1)
+    state.set('reload', { pending: { ...(state.get('reload') as { pending: Record<string, unknown> }).pending, id: 'newer', at: 2 } })
+    await clock.advance(5_000)
+    expect(answer).toBeUndefined()
+    expect(record.helperFrames).toHaveLength(1)
+  })
+
+  test('the old run stays silent when the fresh module owns the handoff', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record, state } = seat(on, { helperReply: (frame) => frame.op === 'reload-arm' ? 'armed\n' : 'taken\n' })
+    await start($)
+    let answer: Frame | undefined
+    void ask({ op: 'run', command: 'reload-plugins', args: '' }).then((frame) => { answer = frame })
+    for (let i = 0; i < 10 && record.runs.length === 0; i++) await real(1)
+    const pending = (state.get('reload') as { pending: Record<string, unknown> }).pending
+    state.set('reload', { pending: { ...pending, phase: 'handoff', claim: 'fresh' } })
+    await clock.advance(5_000)
+    expect(answer).toBeUndefined()
+    expect(record.helperFrames).toHaveLength(1)
   })
 
   test('the fresh module proves an unchanged list and hands off that result', async ($, on) => {

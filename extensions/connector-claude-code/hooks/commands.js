@@ -186,6 +186,7 @@ async function list($) {
 // could reach a refused built-in under another name.
 async function run($, request, node) {
   const { command: name, args } = request;
+  if (name === RELOAD && args !== '') return { op: 'run', outcome: 'refused', reason: 'This Claude Code command takes no arguments.' };
   let commands;
   try {
     commands = await $.command.list();
@@ -196,6 +197,7 @@ async function run($, request, node) {
   if (!commands.some((entry) => entry.name === name)) return { op: 'run', outcome: 'not-found', reason: `no command named /${name} in this session` };
   const reason = refusal(commands, name);
   if (reason) return { op: 'run', outcome: 'refused', reason };
+  if (name === RELOAD && commands.length > MAX_COMMANDS) return { op: 'run', outcome: 'refused', reason: `Claude Code listed more than ${MAX_COMMANDS} commands, so Cotal cannot confirm plugin reload.` };
   if (name === RELOAD) return reloadPlugins($, commands, request, node);
   // One /compact waits at a time. A second one runs and answers with no word on how it ended.
   const watch = name === 'compact' && compaction === undefined ? watchCompaction() : undefined;
@@ -264,7 +266,8 @@ async function reloadPlugins($, commands, request, node) {
   const after = await reloadRecord($).catch(() => undefined);
   // The fresh module owns the answer once it has changed or cleared the record. Keeping this old
   // call open avoids a duplicate answer after the reload replaced its reader.
-  if (after?.phase === 'handoff') return new Promise(() => {});
+  const same = after?.id === pending.id && after.session === pending.session && after.at === pending.at;
+  if (after === undefined || !same || after.phase === 'handoff') return new Promise(() => {});
   await clearReload($, pending).catch(() => {});
   return { op: 'error', reason: RELOAD_UNCERTAIN };
 }
