@@ -9351,11 +9351,12 @@ the `ref` is ever sent. It attaches the file to no channel, and it is no request
 no turn and wakes nobody.
 
 The caller makes the `ref`: 32 lowercase hexadecimal digits, drawn at random for this share and used for no
-other. With the digest it names the share, so a caller that got no answer can ask again without making a
-second share, and can end what it may have made. While the share stands, the same request from the same
-lifecycle answers the same `expiresAt`. The server reads the recipient again for it: a request whose
-recipient is not the share's, a later lifecycle of the same agent included, is refused (`conflict`), and so
-is one from another lifecycle that possesses the file. A caller that does not possess it gets the refusal it
+other. With the digest it names the share. So a caller that got no answer can end what it may have made, and
+it can ask again without making a second share while the server keeps the first one's record. While the share stands, the same request from the same
+lifecycle answers the same `expiresAt`. The server reads the recipient again for it. When `to` has no live
+lifecycle, the request is refused as a first one is (`failed-precondition`). When its live lifecycle is not
+the share's recipient, or not the `lifecycleUid` in `to`, the `ref` names another share (`conflict`), and so
+it does for a request from another lifecycle. A caller that does not possess the file gets the refusal it
 gets for a `ref` nobody used (`permission-denied`). A refusal speaks for its own request. One that never
 reached the share does not say whether an earlier request made it.
 
@@ -9367,8 +9368,8 @@ finish it, and makes a new `ref` to share the file later.
 A share lapses 14 days after it is made and cannot be pinned. `unshare` ends it before that. The lifecycle
 that shared the file takes it back with it, and the recipient's lifecycle gives it up with it. Each can do
 so while it runs and holds the command, and no other rule decides it. For anyone else, and where no share
-is recorded, it answers `not-found`. It does not stop a `share` request that is still under way, and it does
-not recall a link already issued or a copy already made.
+is recorded, it answers `not-found`. That answer is about the moment of the check: a `share` request that is
+still under way can complete after it. `unshare` does not recall a link already issued or a copy already made.
 
 A share does not end with the lifecycle that made it. Once that lifecycle is retired or its access is
 revoked, the file cannot be taken back: the recipient's lifecycle can open it until the share lapses or that
@@ -9411,8 +9412,9 @@ attachment does, and it consumes the reservation as a confirm does. A digest wit
 attachment or share and no live reservation is removed, with its possession rows; a re-put after that is a new
 commit, and an old possession row never authorizes it. When a reservation lapses for a commit that
 finished, and no attachment or share is recorded as made from that commit, the server emits the audit event
-`artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. The reference emits it as a named
-line in the daemon's log; no audit stream carries it.
+`artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. While the
+server cannot read one of those records, it keeps the reservation and decides later. The reference emits the
+event as a named line in the daemon's log; no audit stream carries it.
 
 **Direct path (revision 3).** A store MAY take bytes directly. On such a store no artifact byte
 passes through the server or the broker, and the server signs short-lived links after the same checks

@@ -229,7 +229,7 @@ async function sendToPeer(agent: MeshAgent, endpoint: ArtifactsCaller, to: strin
     const why = (e as Error).message;
     if (e instanceof ShareUnconfirmed) {
       const { digest, ref } = e.share;
-      return { ...err(`cotal_artifact_send: no message was sent, and it is not known whether ${digest} was shared with ${to} (ref ${ref}). End that share with cotal_artifact_unshare; if it says that nothing is shared under the ref, no share is recorded. Sending the file again makes a new share: ${why}`), structured: { digest, ref } };
+      return { ...err(`cotal_artifact_send: no message was sent, and it is not known whether ${digest} was shared with ${to} (ref ${ref}). End that share with cotal_artifact_unshare; if it says that nothing is shared with you under the ref, it found no share of yours at that moment, and one still being made can complete after it. Sending the file again makes a new share: ${why}`), structured: { digest, ref } };
     }
     if (shared === undefined) return err(`cotal_artifact_send: no message was sent: ${why}`);
     return { ...err(`Shared ${shared.digest} with ${to} (ref ${shared.ref}), but the direct message has no receipt, so ${to} may have it. The share stands. End it with cotal_artifact_unshare, or ask ${to} before you send again, which makes a new share and another message: ${why}`), structured: shared };
@@ -265,7 +265,7 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
     title: "Cotal: send a workspace file",
     description:
       "Send one file from your workspace, with optional text: to a channel you may post to, or to one peer in a direct message. Give `channel` or `to`, not both. " +
-      "A file for a peer is shared with that peer as it runs now: only it and you can open it, for 14 days, and only while you each hold file access. A later start of the same agent cannot. " +
+      "A file for a peer is shared with that peer as it runs now: only it and you can open it, for 14 days, and each of you needs file access of its own for that. A later start of the same agent cannot. " +
       "The reply gives the digest, with the chat sequence of a channel post or the `ref` of the share. " +
       "If an error says the message was sent or may have been, check before you send again: that would create another one. " +
       "If an error gives a `ref`, the file is or may be shared under it: end that share with cotal_artifact_unshare if the peer should not have it.",

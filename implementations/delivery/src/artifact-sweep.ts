@@ -8,7 +8,8 @@
  *     principal's possession row carries the same `reservationId` (S20) and no attachment or share was
  *     made from that commit: a daemon that stopped between an attachment and its last step leaves the
  *     reservation too. Both are read before the delete, and before pass 2 removes any row: a reservation
- *     lapses long before an attachment made from its commit does. On a store that takes bytes directly
+ *     lapses long before an attachment made from its commit does. A row that cannot be read may be the one
+ *     that says so, and the reservation then waits for a later sweep. On a store that takes bytes directly
  *     the event is the same, and the delete is made at the revision this pass read, so a re-put's fresh
  *     reservation is never taken.
  *  2. An attachment past `expiresAt` and not pinned becomes a tombstone (`state: expired`), so the next
@@ -91,7 +92,8 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       if (live.deadline > now) return;
       const possession = await deps.kv.possess.one(e.key);
       const held = possession?.operation === "PUT" ? possession.json<PossessionRow>() : undefined;
-      const unconfirmed = held?.reservationId === live.reservationId && !(await attachedFrom(deps.kv.attach, k.digest, live.reservationId));
+      const used = held?.reservationId === live.reservationId ? await attachedFrom(deps.kv.attach, k.digest, live.reservationId) : true;
+      if (used === undefined) return;
       const guard = () => deps.fence("the reservation delete");
       // A direct store deletes at the revision observed, so a re-put's fresh hold is never taken.
       if (deps.direct !== undefined) {
@@ -99,7 +101,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         catch (err) { if (isCasLoss(err)) return; throw err; }
       } else await deps.kv.reserve.delete(e.key, { guard });
       report.reservationsDeleted++;
-      if (unconfirmed) {
+      if (!used) {
         deps.emit({ event: UNCONFIRMED_COMMIT_EVENT, digest: k.digest, principal: k.principal, lifecycleUid: k.lifecycleUid });
         report.unconfirmedCommits++;
       }

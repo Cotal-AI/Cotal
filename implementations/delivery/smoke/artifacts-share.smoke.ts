@@ -38,9 +38,9 @@ import { DirectCharges } from "../src/artifact-direct-charges.js";
 import { DirectIndex } from "../src/artifact-direct-index.js";
 import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
-import { ArtifactIndex } from "../src/artifact-index.js";
+import { ArtifactIndex, type AttachmentRow } from "../src/artifact-index.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
-import { digestSharesFilter, sharePlace } from "../src/artifact-keys.js";
+import { attachmentKey, digestSharesFilter, sharePlace } from "../src/artifact-keys.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ServeScope } from "../src/endpoint-bind.js";
@@ -51,7 +51,7 @@ import { servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 49;
+const EXPECTED_CELLS = 53;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -232,7 +232,7 @@ async function run(kind: Kind): Promise<void> {
     const after = { named: await share(ann, { ...unnamed, to: ben.who }), unnamed: await share(ann, { ...named, to: anyRun }) };
     const wrong = await refusal(share(ann, { ...unnamed, to: { ...anyRun, lifecycleUid: mintLifecycleUid() } }));
     cell("without a lifecycle in it, a share is for the one that runs then, and asked for again with or without that lifecycle it is the same share",
-      await opens(ben, digest, s.ref) && after.named.expiresAt === s.expiresAt && after.unnamed.expiresAt === n.expiresAt && wrong.startsWith("failed-precondition not-executed"), { s, n, after, wrong });
+      await opens(ben, digest, s.ref) && after.named.expiresAt === s.expiresAt && after.unnamed.expiresAt === n.expiresAt && wrong.startsWith("conflict not-executed"), { s, n, after, wrong });
   }
   const gone = { ...ben.who, lifecycleUid: mintLifecycleUid() };
   const never = {
@@ -313,12 +313,13 @@ async function run(kind: Kind): Promise<void> {
   // ---- the handlers, held inside the digest's lock ----
   const index = new ArtifactIndex(await servedIndex(data, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE));
   const at: Partial<Record<string, () => Promise<void>>> = {};
-  let running: string | undefined = ben.who.lifecycleUid, chat: ChatEntryForConfirm | undefined;
+  let running: string | undefined = ben.who.lifecycleUid, chat: ChatEntryForConfirm | undefined, ahead = 0;
+  const reached = async (point: string) => { const run = at[point]; delete at[point]; await run?.(); };
   const verbs = new ArtifactVerbs({
     space, stores: () => ({ index, objects }), locks: new DigestLocks(),
     fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, readChatEntry: async () => chat,
-    liveLifecycle: async () => running,
-    hold: async (point) => { const run = at[point]; delete at[point]; await run?.(); },
+    liveLifecycle: async () => { await reached("recipient-read"); return running; }, now: () => Date.now() + ahead,
+    hold: reached,
   });
   const scope = { generation: 0, fence: { check: () => {} } } as unknown as ServeScope;
   const as = (a: Agent) => ({ owner: a.who.owner, actor: a.who.actor, uid: a.who.lifecycleUid });
@@ -335,6 +336,19 @@ async function run(kind: Kind): Promise<void> {
       replacedMeanwhile.startsWith("failed-precondition not-executed") && nothing === undefined && its === "ok" && forTheNewOne === closed("fetch-begin") && again.startsWith("conflict not-executed"), { replacedMeanwhile, nothing, its, forTheNewOne, again });
   }
   {
+    const file = await put(ann, randomBytes(42)), o = op(file, ben), ask = () => refusal(verbs.share(scope)(ctx(ann, o))), first = await ask();
+    running = undefined;
+    const nobody = await ask();
+    running = "another-lifecycle";
+    const replaced = await ask();
+    running = ben.who.lifecycleUid;
+    at["recipient-read"] = async () => { ahead = ARTIFACT_ATTACHMENT_TTL_MS + HOUR; };
+    const lapsed = await ask();
+    ahead = 0;
+    cell("asked for again with the lifecycle it names, a share is refused by name when that recipient was replaced, when none runs, and when the share lapsed while the recipient was read",
+      first === "ok" && replaced.startsWith("conflict not-executed") && nobody.startsWith("failed-precondition not-executed share: that agent does not run") && lapsed === "failed-precondition not-executed share: the share under that ref has ended; use a new ref" && await ask() === "ok", { first, replaced, nobody, lapsed });
+  }
+  {
     const ended = { generation: 0, fence: { check: (_generation: number, what: string, outcome?: "not-executed" | "unknown") => { throw new EpEnvelopeError("unavailable", `the serving generation moved before ${what}`, undefined, outcome); } } } as unknown as ServeScope;
     const refusals = { share: await refusal(verbs.share(ended)(ctx(ann, op(sha(randomBytes(9)), ben)))), unshare: await refusal(verbs.unshare(ended)(ctx(ann, { digest, ref: "0".repeat(32) }))) };
     cell("a refusal that was worked out while the daemon stopped serving is not given: the answer is to ask again", Object.values(refusals).every((r) => r === "unavailable not-executed the serving generation moved before the refusal reply"), refusals);
@@ -349,7 +363,10 @@ async function run(kind: Kind): Promise<void> {
     return { file, d, o, left: cut.endsWith("the daemon stopped") && await index.readReservation(d, as(ann)) !== undefined };
   };
   const cutHere = async () => {
-    const cuts = { alone: await stopped(), channel: await stopped("channel"), ended: await stopped(), putAgain: await stopped() };
+    const cuts = { alone: await stopped(), channel: await stopped("channel"), ended: await stopped(), putAgain: await stopped(), older: await stopped("channel") };
+    // As a daemon wrote it before a row named its upload.
+    const key = attachmentKey(channel, cuts.older.d), { reservationId: _upload, ...older } = (await sweepKv.attach.one(key))!.json<AttachmentRow>();
+    await sweepKv.attach.put(key, older, { guard: () => {} });
     await unshareArtifact(ann.ep, { digest: cuts.ended.d, ref: cuts.ended.o.ref });
     await put(ann, cuts.putAgain.file);
     return { cuts, unused: await put(ann, randomBytes(44)) };
@@ -357,7 +374,7 @@ async function run(kind: Kind): Promise<void> {
   /** Whether the sweeps so far reported each of them. */
   const reported = ({ cuts, unused }: Awaited<ReturnType<typeof cutHere>>) =>
     JSON.stringify({ left: Object.values(cuts).every((c) => c.left), ...Object.fromEntries(Object.entries(cuts).map(([how, c]) => [how, unconfirmed.filter((d) => d === c.d).length])), unused: unconfirmed.filter((d) => d === unused).length });
-  const ONLY_THE_UNUSED = JSON.stringify({ left: true, alone: 0, channel: 0, ended: 0, putAgain: 1, unused: 1 });
+  const ONLY_THE_UNUSED = JSON.stringify({ left: true, alone: 0, channel: 0, ended: 0, putAgain: 1, older: 1, unused: 1 });
   const soon = await cutHere();
   if (!direct) {
     const d = await put(ann, randomBytes(43)), { ref } = await share(ann, op(d, ben));
@@ -370,11 +387,18 @@ async function run(kind: Kind): Promise<void> {
   const held = await put(ann, randomBytes(900)), dropped = await put(ann, randomBytes(901));
   const holds = await share(ann, op(held, ben)), drops = await share(ann, op(dropped, ben));
   await unshareArtifact(ben.ep, { digest: dropped, ref: drops.ref });
+  const unread = await stopped(), unreadKey = attachmentKey(sharePlace(unread.o.ref), unread.d), readable = (await sweepKv.attach.one(unreadKey))!.json<AttachmentRow>();
+  await shares.put(unreadKey, "not a row");
   await sweep(ARTIFACT_RESERVATION_TTL_MS + HOUR);
-  cell("an attachment or a share whose daemon stopped before its last step is one like any other: a day later the sweep reports no unconfirmed upload for it, ended or not, and reports a later upload of the file and any other that nothing used",
+  const waits = { left: unread.left, reservation: await index.readReservation(unread.d, as(ann)) !== undefined, reported: unconfirmed.includes(unread.d) };
+  await sweepKv.attach.put(unreadKey, readable, { guard: () => {} });
+  cell("an attachment or a share whose daemon stopped before its last step is one like any other: a day later the sweep reports no unconfirmed upload for it, ended or not, and reports a later upload of the file, any other that nothing used, and one whose attachment does not name its upload",
     reported(soon) === ONLY_THE_UNUSED && await opens(ben, soon.cuts.alone.d, soon.cuts.alone.o.ref), reported(soon));
   const day = { held: await opens(ben, held, holds.ref), dropped: await objects.stat(dropped), lone: await objects.stat(lone) };
   await sweep(ARTIFACT_ATTACHMENT_TTL_MS + HOUR);
+  const settled = { reservation: await index.readReservation(unread.d, as(ann)) !== undefined, reported: unconfirmed.includes(unread.d) };
+  cell("a value that cannot be read in a share's place proves nothing: the sweep reports nothing and keeps the upload's reservation until it can be read",
+    waits.left && waits.reservation && !waits.reported && !settled.reservation && !settled.reported, { waits, settled });
   const later = { held: await objects.stat(held), ref: await refusal(fetchArtifact(ben.ep, held, { ref: holds.ref })), lone: await objects.stat(lone) };
   cell("a share keeps the bytes past the upload's own day and until it lapses, one that was ended does not, and a value the daemon did not write in a share's place keeps them",
     day.held && day.dropped === undefined && day.lone !== undefined && later.held === undefined && later.ref === closed("fetch-begin") && later.lone !== undefined, { day, later });

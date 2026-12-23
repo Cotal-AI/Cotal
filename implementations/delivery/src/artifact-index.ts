@@ -78,8 +78,8 @@ export async function channelHolds(attach: IndexRows): Promise<Map<string, (Atta
 }
 
 /** Whether an attachment or a share of `digest`, ended or not, was made from the commit that `reservationId`
- *  belongs to. By scans, as the sweep reads. */
-export async function attachedFrom(attach: IndexRows, digest: string, reservationId: string): Promise<boolean> {
+ *  belongs to. Undefined when none says so and one of them cannot be read. By scans, as the sweep reads. */
+export async function attachedFrom(attach: IndexRows, digest: string, reservationId: string): Promise<boolean | undefined> {
   const rows = await attach.scan(digestSharesFilter(digest));
   for (const idx of (await attach.scan(digestIndexFilter(digest))).filter(isStored)) {
     let place: string;
@@ -87,7 +87,8 @@ export async function attachedFrom(attach: IndexRows, digest: string, reservatio
     const row = await attach.one(attachmentKey(place, digest));
     if (row !== undefined) rows.push(row);
   }
-  return rows.some((e) => e.operation === "PUT" && e.json<AttachmentRow>().reservationId === reservationId);
+  if (rows.some((e) => e.operation === "PUT" && e.json<AttachmentRow>().reservationId === reservationId)) return true;
+  return rows.some((e) => e.operation === "REFUSED") ? undefined : false;
 }
 
 /** Called immediately before one write; throws to stop it. */

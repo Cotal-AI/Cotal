@@ -192,8 +192,8 @@ export interface ArtifactsPinInput { digest: string; channel: string }
  *  only while that one runs; without it, for the one that runs when the server reads the recipient's row. */
 export interface ArtifactsShareRecipient { owner: string; actor: string; lifecycleUid?: string }
 /** `ref` is 32 lowercase hex digits the caller draws at random for this share and no other. With `digest` it names
- *  the share, so a call repeated because its answer was lost makes no second one, and it opens the file for the
- *  recipient and the sharing lifecycle only. */
+ *  the share, so a call repeated because its answer was lost makes no second one while the record of the first is
+ *  kept, and it opens the file for the recipient and the sharing lifecycle only. */
 export interface ArtifactsShareInput { ref: string; digest: string; to: ArtifactsShareRecipient }
 /** When the share lapses, in epoch milliseconds. */
 export interface ArtifactsShareOutput { expiresAt: number }

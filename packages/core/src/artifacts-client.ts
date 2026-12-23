@@ -226,7 +226,8 @@ export async function shareArtifact(ep: ArtifactsCaller, { digest, to: { owner, 
   catch (e) { throw new ShareUnconfirmed(share, e); }
 }
 
-/** End a share the caller made, or one made for it. `not-found` when none is recorded under that `ref`. */
+/** End a share the caller made, or one made for it. `not-found` when none of this lifecycle's was found under that
+ *  `ref` at that moment: a share still being made can complete after it. */
 export async function unshareArtifact(ep: ArtifactsCaller, args: { digest: string; ref: string }): Promise<void> {
   await call(ep, ARTIFACTS_UNSHARE_COMMAND, { digest: args.digest, ref: args.ref });
 }
