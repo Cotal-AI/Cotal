@@ -1,5 +1,16 @@
 # @cotal-ai/manager
 
+## 0.224.1
+
+### Patch Changes
+
+- 5717720: A computer on a connection that stalls now and then connects to its spaces sooner. At each start the Manager reads its contracts from the space, and one read that got no answer in time ended the whole start, so the next one began again. It now asks again, and starts no further attempt after a minute. A read that fails for another reason is not asked again.
+- 9560344: A computer on a slow connection no longer drops out of its spaces because its Manager is restarted over and over. The background service stops a start that shows no progress for 90 seconds, but it did not recognise the Manager's progress lines, because each one starts with the time. So it stopped every start after 90 seconds, however far it had come, and the next one began again. It now counts those lines, and a start that keeps making progress is left to finish. A start that shows nothing new for 90 seconds is still stopped.
+- Updated dependencies [5717720]
+  - @cotal-ai/core@0.224.1
+  - @cotal-ai/workspace@0.224.1
+  - @cotal-ai/seat@0.224.1
+
 ## 0.224.0
 
 ### Minor Changes
