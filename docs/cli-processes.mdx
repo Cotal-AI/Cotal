@@ -1386,7 +1386,10 @@ Progress goes to stderr in every presentation, including `--json`, which writes 
 stdout. With `--no-manager`, the connect stage reports its final state even when it connects on the
 first attempt or `--wait 0` stops at pending approval. When approval arrives during a wait, the final
 state follows the waiting line. A refusal before connect emits no connect line.
-Missing `supervise` scope refuses with the Manager's reason and next step.
+When the space refuses the Manager with HTTP 403, setup and status show its reason and a next step.
+A missing `supervise` scope says to ask the space owner for it. A Manager registered to another
+member of the space says to sign in with the account that registered it. Any other 403, and any 403
+from a host too old to say why, says to ask the space owner to help with the refusal.
 
 The daemon supervises each Manager as a separate child, restarts it with bounded backoff after a
 crash, and resumes recorded hosting intents after its own restart. A child that exits while a

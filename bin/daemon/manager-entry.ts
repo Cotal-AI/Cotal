@@ -74,12 +74,12 @@ const command: Command = {
       control.send({ kind: "manager-instance", instanceId: request.request.instanceId });
       try { return await authority.call(provider, request); }
       catch (error) {
-        const status = (error as { status?: unknown }).status;
+        const { status, refusal } = error as { status?: unknown; refusal?: unknown };
         const message = error instanceof Error ? error.message : "Manager authority preparation failed";
         const rejected = error instanceof IdpSessionRejectedError;
         const code = rejected || status === 401 ? "sign-in-required" : status === 403 ? "permission-denied" :
           error instanceof IdpUnreachableError || error instanceof ManagerAuthorityTransportError ? "space-unavailable" : managerStartupCode(error);
-        control.send({ kind: "manager-refusal", reason: message, terminal: rejected || status === 400 || status === 401 || status === 403 || status === 404, status, code });
+        control.send({ kind: "manager-refusal", reason: message, terminal: rejected || status === 400 || status === 401 || status === 403 || status === 404, status, code, refusal });
         throw error;
       }
     };
