@@ -41,7 +41,7 @@ console.log("2. the open lists follow a spawn's rules");
 {
   const sealTo = new SealRecipient().publicKey;
   const lists = (input: { subscribe?: string[]; allowSubscribe?: string[]; allowPublish?: string[]; label?: string; sealTo?: string }) =>
-    chatOpenLists({ label: "alice", sealTo, ...input });
+    chatOpenLists({ label: "alice", sealTo, ...input }, false);
   const dmOnly = lists({});
   check("no lists at all is a DM-only session: no initial channels, no read ceiling, no post list",
     !("error" in dmOnly) && dmOnly.subscribe.length === 0 && dmOnly.allowSubscribe.length === 0 && dmOnly.allowPublish.length === 0, dmOnly);

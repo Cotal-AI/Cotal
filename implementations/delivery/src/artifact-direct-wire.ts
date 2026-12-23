@@ -8,10 +8,10 @@ import { DirectCharges } from "./artifact-direct-charges.js";
 import { DirectIndex, type GenerationRow, type UploadRow } from "./artifact-direct-index.js";
 import { isDirect, type DirectObjects } from "./artifact-direct-objects.js";
 import { directSweep } from "./artifact-direct-sweep.js";
+import type { SweepDeps } from "./artifact-sweep.js";
 import type { IndexSet } from "./artifact-index-rows.js";
 import { DIRECT_UPLOAD_FILTER, directUploadId } from "./artifact-keys.js";
 import { ownedGeneration, type DirectDeps } from "./artifact-direct.js";
-import type { DigestLocks } from "./artifact-verbs.js";
 
 /** Lives as long as the endpoint. */
 export interface DirectState {
@@ -29,9 +29,9 @@ interface SetLike {
   directIndex?: DirectIndex;
 }
 
-/** Bind the data connection's index to a direct store's adapter, and rebuild the charges from the live
- *  rows once per process. Called by the stage, before the set is installed. `marker` is the generation
- *  marker the stage judged the index by, if it had one. */
+/** Bind the data connection's index to a direct store's adapter, and rebuild the charges once per process, from
+ *  the rows of the uploads that are live or left bytes. Called by the stage, before the set is installed.
+ *  `marker` is the generation marker the stage judged the index by, if it had one. */
 export async function attachDirect(set: SetLike, data: IndexSet, state: DirectState, marker: GenerationRow | undefined): Promise<void> {
   if (!isDirect(set.objects)) return;
   const index = new DirectIndex({ possess: data.possess, reserve: data.reserve });
@@ -51,6 +51,7 @@ export async function attachDirect(set: SetLike, data: IndexSet, state: DirectSt
       const row = e.json<UploadRow>();
       if (row.state === "open" || row.state === "finalizing" || row.state === "publishing")
         rows.push({ uploadId: id, caller: { owner: row.owner, actor: row.actor, uid: row.uid }, size: row.size });
+      else if (row.left) state.charges.end(id, { owner: row.owner, actor: row.actor, uid: row.uid }, row.size, Date.now());
     }
     state.charges.restore(rows, Date.now());
     state.restored = true;
@@ -77,12 +78,12 @@ export function directDepsOf(set: SetLike | undefined, state: DirectState): Dire
 }
 
 /** The sweep's `direct` hook for the installed set, plus the daily proof. Empty for other stores. */
-export function directSweepFor(set: SetLike, state: DirectState, locks: DigestLocks, fence: (what: string) => void, log: (line: string) => void): { direct?: (now: number) => Promise<import("./artifact-direct-sweep.js").DirectSweepReport> } {
+export function directSweepFor(set: SetLike, state: DirectState, fence: (what: string) => void, log: (line: string) => void): Pick<SweepDeps, "direct"> {
   if (!isDirect(set.objects) || set.directIndex === undefined || state.charges === undefined) return {};
   const objects = set.objects;
   const index = set.directIndex, charges = state.charges;
   return {
-    direct: async (now) => {
+    direct: async (now, locks) => {
       await dailyProof(objects, state, fence, log, now);
       return directSweep({ objects, index, kv: set.sweepKv, charges, locks, fence, now, log });
     },

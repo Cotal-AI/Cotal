@@ -9,12 +9,12 @@
  * signer holder asks it to adopt a freshly minted serve credential.
  *
  * The daemon never holds a grant from the store. On every adoption it re-reads the serve credential, the
- * instance id and the serve nkey's public half, then re-derives the grant from leader reads
+ * credential that reads the endpoint's requests, the instance id and the serve nkey's public half, then re-derives the grant from leader reads
  * (`endpoint-bind.ts`).
  */
 import type { JetStreamManager } from "@nats-io/jetstream";
 import { ARTIFACT_STORE_KIND, ARTIFACTS_ENDPOINT, isArtifactStoreBlockBytes, isArtifactStoreMaterialKinds, registry, type ArtifactStore, type CotalEndpoint, type NativeConnectionBinding, type SecretStore } from "@cotal-ai/core";
-import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND, manifestExtensionNames, materializeFromManifest, readArtifactStoreBinding, readDaemonEndpointInstanceId, readDaemonEndpointServeId } from "@cotal-ai/workspace";
+import { daemonEndpointKey, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, manifestExtensionNames, materializeFromManifest, readArtifactStoreBinding, readDaemonEndpointInstanceId, readDaemonEndpointServeId } from "@cotal-ai/workspace";
 import { readFileSync } from "node:fs";
 
 /** This package's version: every first-party package releases at one version, so an installed
@@ -149,14 +149,15 @@ export class ServedEndpoints {
     this.deliveryJsm = jsm;
     const binder = this.binder(endpoint);
     const { store, space } = this.opts;
-    const [creds, instanceId, serveId] = await Promise.all([
+    const [creds, requestCreds, instanceId, serveId] = await Promise.all([
       store.get(daemonEndpointKey(space, endpoint, DAEMON_ENDPOINT_SERVE_CREDS_KIND)),
+      store.get(daemonEndpointKey(space, endpoint, DAEMON_ENDPOINT_REQUEST_CREDS_KIND)),
       readDaemonEndpointInstanceId(store, space, endpoint),
       readDaemonEndpointServeId(store, space, endpoint),
     ]);
-    if (creds === undefined || instanceId === undefined || serveId === undefined)
-      throw new Error(`${endpoint}: the signer holder has not registered it yet (no ${[creds === undefined ? "serve credential" : "", instanceId === undefined ? "instance id" : "", serveId === undefined ? "serve identity" : ""].filter(Boolean).join(", ")}); nothing adopted`);
-    return binder.adopt({ creds, instanceId, serveId, adoptionOpId, jsm });
+    if (creds === undefined || requestCreds === undefined || instanceId === undefined || serveId === undefined)
+      throw new Error(`${endpoint}: the signer holder has not registered it yet (no ${[creds === undefined ? "serve credential" : "", requestCreds === undefined ? "request credential" : "", instanceId === undefined ? "instance id" : "", serveId === undefined ? "serve identity" : ""].filter(Boolean).join(", ")}); nothing adopted`);
+    return binder.adopt({ creds, requestCreds, instanceId, serveId, adoptionOpId, jsm });
   }
 
   /** delivery-admin `serveState`. */

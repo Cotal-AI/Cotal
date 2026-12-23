@@ -1,5 +1,19 @@
 # @cotal-ai/connector-codex
 
+## 0.223.1
+
+No changes in this release.
+
+## 0.223.0
+
+No changes in this release.
+
+## 0.222.0
+
+### Patch Changes
+
+- be40e0a: Two messages now show the command to run in backticks, like every other message: the one for a saved MCP server that this computer does not allow, and the one for a restore whose preserved store has plugin channels switched on.
+
 ## 0.221.0
 
 ### Minor Changes

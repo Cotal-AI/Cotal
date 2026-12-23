@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { connect as tcpConnect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
@@ -41,6 +42,27 @@ const executorCreds = (ttl: number, identity = executor) => mintCreds(auth, iden
 const logged: string[] = [];
 const originalError = console.error;
 console.error = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); originalError(...args); };
+// The broker behind a slow link. The link takes everything the broker sends at once and passes on at most
+// SLOW_BYTES_PER_TICK bytes each 100 ms while `slow` answers true, so the broker never sees a slow reader.
+const SLOW_BYTES_PER_TICK = 8 * 1024;
+let slow = () => false;
+const sockets = new Set<Socket>();
+const link = createServer(client => {
+  const upstream = tcpConnect(port, "127.0.0.1");
+  let held = Buffer.alloc(0);
+  const pass = (): void => {
+    const size = slow() ? Math.min(SLOW_BYTES_PER_TICK, held.length) : held.length;
+    if (size > 0) { client.write(held.subarray(0, size)); held = held.subarray(size); }
+  };
+  const tick = setInterval(pass, 100);
+  upstream.on("data", chunk => { held = Buffer.concat([held, chunk]); if (!slow()) pass(); });
+  client.on("data", chunk => upstream.write(chunk));
+  for (const [socket, peer] of [[client, upstream], [upstream, client]] as const) {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => { clearInterval(tick); sockets.delete(socket); peer.destroy(); });
+  }
+});
 let observer: Awaited<ReturnType<typeof connect>> | undefined;
 let livenessObserver: Awaited<ReturnType<typeof connect>> | undefined;
 let sampling: Promise<void> | undefined;
@@ -160,13 +182,44 @@ try {
     refreshPrepareCreds: async () => executorCreds(60, newIdentity()), evict: async holders => holders.map(() => true),
   }), /same.*identity/);
   console.log("  ✓ replacement authority must advance expiry and keep the same executor identity");
+
+  // A family large enough to take longer than two progress intervals over the slow link. The link is slow
+  // only from the read of the family on, so the time below is the read's own.
+  const retained = (await barrier.enumerate()).length;
+  const ROWS = 2_000;
+  for (let start = 0; start < ROWS; start += 16) await Promise.all(Array.from({ length: Math.min(16, ROWS - start) }, async () => {
+    const row = { credentialId: mintLifecycleUid(), credentialKey: "", holderPrincipal: `${owner}.${actors.goalWriter}`, endpoint: "manager", lifecycleUid: instanceId,
+      sourceChain: ["root"], state: "active" as const, exp: Math.floor(Date.now() / 1000) + 3600,
+      generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0 };
+    await gate.stage(row);
+    await barrier.revoke(row);
+  }));
+  const total = retained + ROWS;
+  await new Promise<void>(resolve => { link.listen(0, "127.0.0.1", resolve); });
+  const address = link.address();
+  assert.ok(address && typeof address === "object");
+  const before = logged.length;
+  const since = (): string[] => logged.slice(before);
+  slow = () => since().some(line => /acquiring the serving registration$/.test(line)) && !since().some(line => /^manager registration: revoked /.test(line));
+  await registerRemoteManagerAuthority({ ...base, server: `nats://127.0.0.1:${address.port}`, prepareCreds: await executorCreds(120), evict: async holders => holders.map(() => true) });
+  const reads = since().flatMap(line => /^manager registration: read (\d+) of (\d+) retained credential rows$/.exec(line)?.slice(1).map(Number) ?? []);
+  const received = reads.filter((_, i) => i % 2 === 0), totals = reads.filter((_, i) => i % 2 === 1);
+  console.log("SLOW_FAMILY_READ", JSON.stringify({ total, received, totals }));
+  assert.ok(received.length >= 2, "a slow read of the retained family reports its progress more than once");
+  assert.ok(received.every((count, i) => count > (received[i - 1] ?? 0) && count <= total), "the reported count rises and stays within the family");
+  assert.ok(totals.every(count => count === total), "each line names the size of the family");
+  assert.ok(since().some(line => line === `manager registration: revoked ${total} of ${total} superseded credential rows`), "the read was complete before the revocation step");
+  assert.equal((await gate.observe())!.state, "open");
+  console.log("  ✓ a slow read of a large retained family reports its progress and the registration completes");
 } finally {
   console.error = originalError;
   sampleRunning = false;
   await sampling;
   await livenessObserver?.close();
   await observer?.close();
+  for (const socket of sockets) socket.destroy();
+  link.close();
   await killAndAwaitExit(broker);
   release();
 }
-console.log("remote-registration-expiry: 5 passed, 0 failed");
+console.log("remote-registration-expiry: 6 passed, 0 failed");
