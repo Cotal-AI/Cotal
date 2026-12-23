@@ -9350,14 +9350,19 @@ recipient's, and the one that shared it. `share` gives that access by itself, wh
 the `ref` is ever sent. It attaches the file to no channel, and it is no request to the recipient: it starts
 no turn and wakes nobody.
 
-The caller makes the `ref`: 32 lowercase hexadecimal digits, drawn at random for this share. With the digest
-it names the share, so a caller that got no answer knows what to ask for again and what to end. While the
-share stands, the same request from the same lifecycle answers the same `expiresAt`, whether or not `to`
-carries the recipient's `lifecycleUid`. For another recipient, or from another lifecycle, it is refused
-(`conflict`). A refusal speaks for its own request: one that never reached the share does not say whether an
-earlier request made it. A share that has ended stays ended, and its `ref` is refused
-(`failed-precondition`). The server keeps that record for at least 14 days, or until the space changes its
-store. After either, the same request asks for a new share, and the caller must possess the file then.
+The caller makes the `ref`: 32 lowercase hexadecimal digits, drawn at random for this share and used for no
+other. With the digest it names the share, so a caller that got no answer can ask again without making a
+second share, and can end what it may have made. While the share stands, the same request from the same
+lifecycle answers the same `expiresAt`. The server reads the recipient again for it: a request whose
+recipient is not the share's, a later lifecycle of the same agent included, is refused (`conflict`), and so
+is one from another lifecycle that possesses the file. A caller that does not possess it gets the refusal it
+gets for a `ref` nobody used (`permission-denied`). A refusal speaks for its own request. One that never
+reached the share does not say whether an earlier request made it.
+
+A share that has ended stays ended, and its `ref` is refused (`failed-precondition`) while the server keeps
+the record: for at least 14 days, or until the space changes its store. Without the record the server cannot
+tell a used `ref` from a new one, and the request asks for a new share. So a caller repeats a request only to
+finish it, and makes a new `ref` to share the file later.
 
 A share lapses 14 days after it is made and cannot be pinned. `unshare` ends it before that. The lifecycle
 that shared the file takes it back with it, and the recipient's lifecycle gives it up with it. Each can do
@@ -9405,7 +9410,7 @@ lifecycle that confirmed the attachment.
 attachment does, and it consumes the reservation as a confirm does. A digest with no live
 attachment or share and no live reservation is removed, with its possession rows; a re-put after that is a new
 commit, and an old possession row never authorizes it. When a reservation lapses for a commit that
-finished and was neither confirmed nor shared by its committer since, the server emits the audit event
+finished, and no attachment or share is recorded as made from that commit, the server emits the audit event
 `artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. The reference emits it as a named
 line in the daemon's log; no audit stream carries it.
 

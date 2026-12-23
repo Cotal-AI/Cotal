@@ -88,15 +88,19 @@ agent, the new one cannot open the file: send it again. The message itself goes 
 every direct message. If the sender goes away, the recipient keeps the file until the share lapses, and
 nobody can take it back.
 
-The share gives access by itself, sent or not. When the direct message has no receipt, or the share's own
-answer is lost, the tool says so and gives the `ref`. Send the same file to the same agent with that `ref`:
-it is the same share, and no second one is made. Or end it with the `ref`. If the agent was started again
-in the meantime, the server refuses the old `ref`, and you send the file without one.
+The share gives access by itself, sent or not, so an error of the tool gives its `ref` in two cases:
+
+- The direct message has no receipt. The share stands, and the agent may have the message.
+- The answer to the share was lost. No message was sent, and the share may stand.
+
+In both, `cotal_artifact_unshare` with the digest and the `ref` ends the share. When it says that nothing is
+shared under the `ref`, no share is recorded there. Sending the file again makes a new share and another
+message.
 
 In `@cotal-ai/core`, `putArtifact`, `shareArtifact` and a direct message whose `artifact` part carries the
-`ref` are the steps, and `unshareArtifact` ends the share. `shareArtifact` draws the `ref`. When the answer
-is lost and asking again does not settle it, it throws `ShareUnconfirmed`. Call it again with the error's
-`share` to ask for that share, or give it to `unshareArtifact`. An agent whose credential
+`ref` are the steps, and `unshareArtifact` ends the share. Every call of
+`shareArtifact` makes a new share with a new `ref`. When the answer is lost and asking once more does not
+settle it, it throws `ShareUnconfirmed`, whose `share` `unshareArtifact` takes. An agent whose credential
 holds `artifacts` from before revision 4 of the endpoint can fetch with a `ref` once its Cotal is updated, and
 cannot share until its credential is issued again.
 
@@ -125,7 +129,7 @@ while the bytes are still there: a lapsed attachment's bytes are removed at the 
 someone uploaded them again.
 
 Uploaded bytes that are never attached or shared are kept for 24 hours, then removed. If the upload finished
-and was never confirmed or shared, the daemon logs `artifact.unconfirmed-commit` with the digest and the
+and nothing was attached or shared from it, the daemon logs `artifact.unconfirmed-commit` with the digest and the
 uploader. Bytes are removed once nothing attaches or shares them and no upload is pending, and an upload after
 that is a new upload: the earlier one gives no right to attach.
 

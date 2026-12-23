@@ -203,7 +203,7 @@ export async function confirmAttach(ep: ArtifactsCaller, args: { digest: string;
 }
 
 /** A share whose answer was lost, and that a second request did not settle: whether it stands is not known.
- *  {@link shareArtifact} with `share` asks for the same share again, and {@link unshareArtifact} ends it. */
+ *  {@link unshareArtifact} with `share` ends it if it does. */
 export class ShareUnconfirmed extends Error {
   constructor(readonly share: ArtifactsShareInput, cause: unknown) {
     super(`whether the file was shared is not known: ${(cause as Error).message}`, { cause });
@@ -211,13 +211,13 @@ export class ShareUnconfirmed extends Error {
   }
 }
 
-/** Give `digest` to one agent as it runs now, for a direct message to it. The share's `ref` opens the file for
+/** Give `digest` to one agent as it runs now, for a direct message to it. The answer's `ref` opens the file for
  *  that agent and for the caller, whether or not a message with it is ever sent; {@link unshareArtifact} takes
- *  it back. `ref` is drawn here unless the caller gives one: the `ref` of an earlier share asks for that share
- *  again. A refusal speaks for this call only, so it does not settle an earlier one with the same `ref`. When
- *  the answer is lost, the share is asked for once more, and unless that succeeds {@link ShareUnconfirmed} is
- *  thrown with what names it. */
-export async function shareArtifact(ep: ArtifactsCaller, { digest, to: { owner, actor, lifecycleUid }, ref = randomBytes(16).toString("hex") }: Omit<ArtifactsShareInput, "ref"> & { ref?: string }): Promise<{ ref: string; expiresAt: number }> {
+ *  it back. Every call makes a new share. When the answer is lost, the same share is asked for once more. A
+ *  refusal of that second request says nothing about the first, so unless it succeeds
+ *  {@link ShareUnconfirmed} is thrown with what names the share. */
+export async function shareArtifact(ep: ArtifactsCaller, { digest, to: { owner, actor, lifecycleUid } }: Omit<ArtifactsShareInput, "ref">): Promise<{ ref: string; expiresAt: number }> {
+  const ref = randomBytes(16).toString("hex");
   const share: ArtifactsShareInput = { ref, digest, to: { owner, actor, ...(lifecycleUid === undefined ? {} : { lifecycleUid }) } };
   const ask = async () => ({ ref, expiresAt: (await call<ArtifactsShareOutput>(ep, ARTIFACTS_SHARE_COMMAND, { ...share })).expiresAt });
   try { return await ask(); }
@@ -226,7 +226,7 @@ export async function shareArtifact(ep: ArtifactsCaller, { digest, to: { owner, 
   catch (e) { throw new ShareUnconfirmed(share, e); }
 }
 
-/** End a share the caller made, or one made for it. */
+/** End a share the caller made, or one made for it. `not-found` when none is recorded under that `ref`. */
 export async function unshareArtifact(ep: ArtifactsCaller, args: { digest: string; ref: string }): Promise<void> {
   await call(ep, ARTIFACTS_UNSHARE_COMMAND, { digest: args.digest, ref: args.ref });
 }

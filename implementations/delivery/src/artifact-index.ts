@@ -12,7 +12,7 @@
  *    reservationId}`, the commit-time metadata of that lifecycle's latest completed commit;
  *  - reservation, same key shape: `{deadline, reservationId}`, written first by every commit attempt;
  *  - attachment `<place>.<digestToken>`, the place a channel or a share: `{state, confirmerLifecycleUid,
- *    name, mediaType, size, createdAt, expiresAt, pinned, objectEpoch?, share?}`, and its digest-index row
+ *    name, mediaType, size, createdAt, expiresAt, pinned, objectEpoch?, reservationId?, share?}`, and its digest-index row
  *    `=d.<digestToken>.<place>`, which holds nothing its key does not say.
  *
  * Order (S19): an attach writes the index row, then the channel row; a removal deletes the channel row,
@@ -45,6 +45,8 @@ export interface AttachmentRow {
   /** On a store that takes bytes directly, the epoch of the kept object this attachment was made for.
    *  It gives that object and no later one stored under the same digest. */
   objectEpoch?: string;
+  /** The commit this attachment was made from, by its reservation. */
+  reservationId?: string;
   /** On a share: who made it, and for whom. The maker's lifecycle is `confirmerLifecycleUid`. */
   share?: ShareEnds;
 }
@@ -75,9 +77,9 @@ export async function channelHolds(attach: IndexRows): Promise<Map<string, (Atta
   return holds;
 }
 
-/** Whether the lifecycle `uid` attached or shared `digest` at `since` or later, ended or not. By scans, as the
- *  sweep reads. */
-export async function usedSince(attach: IndexRows, digest: string, uid: string, since: number): Promise<boolean> {
+/** Whether an attachment or a share of `digest`, ended or not, was made from the commit that `reservationId`
+ *  belongs to. By scans, as the sweep reads. */
+export async function attachedFrom(attach: IndexRows, digest: string, reservationId: string): Promise<boolean> {
   const rows = await attach.scan(digestSharesFilter(digest));
   for (const idx of (await attach.scan(digestIndexFilter(digest))).filter(isStored)) {
     let place: string;
@@ -85,10 +87,7 @@ export async function usedSince(attach: IndexRows, digest: string, uid: string, 
     const row = await attach.one(attachmentKey(place, digest));
     if (row !== undefined) rows.push(row);
   }
-  return rows.some((e) => {
-    const r = e.operation === "PUT" ? e.json<AttachmentRow>() : undefined;
-    return r?.confirmerLifecycleUid === uid && r.createdAt >= since;
-  });
+  return rows.some((e) => e.operation === "PUT" && e.json<AttachmentRow>().reservationId === reservationId);
 }
 
 /** Called immediately before one write; throws to stop it. */
