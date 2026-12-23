@@ -152,10 +152,7 @@ function checkFacts(records: Records, facts: CutComparisonFacts, requestRows: Re
     const key = endpointKey(endpoint);
     if (!records.people.has(endpoint[1])) throw new Error(`the bound endpoint ${key} names an unrecorded owner`);
   }
-  for (const [owner, actors] of facts.ownerActors) {
-    if (!Array.isArray(actors)) throw new Error("an owner actor entry is not a list");
-    void owner;
-  }
+  for (const actors of facts.ownerActors.values()) if (!Array.isArray(actors)) throw new Error("an owner actor entry is not a list");
   const live = new Set(livePrincipals(records).map(principalKey));
   checkSuppliedMap("request", requestRows, live);
   checkSuppliedMap("event-read", eventReadRows, live);
@@ -629,26 +626,16 @@ function narrowingFailure(comparison: PrincipalComparison, plugin: boolean): Cut
   const eventRead = suppliedNarrowingFailure(comparison.before.lists.eventReadRows, comparison.after.lists.eventReadRows);
   if (eventRead !== undefined) return { principal: comparison.principal, check: "narrowing", list: "eventReadRows", item: eventRead };
   const deltas = listDeltas(comparison.before.lists, comparison.after.lists, plugin);
-  for (const list of Object.keys(deltas) as (keyof CutLoweredLists)[]) if (deltas[list].gained.length > 0) {
-    const item = deltas[list].gained[0];
-    if (item === undefined) throw new Error("a gained list has no item");
-    return { principal: comparison.principal, check: "narrowing", list, item };
+  for (const list of Object.keys(deltas) as (keyof CutLoweredLists)[]) {
+    const [item] = deltas[list].gained;
+    if (item !== undefined) return { principal: comparison.principal, check: "narrowing", list, item };
   }
   return undefined;
 }
 
 function suppliedNarrowingFailure(before: CutRequestRows, after: CutRequestRows): string | undefined {
-  for (const allow of after.allow) {
-    const covered = before.allow.some(row => subjectPatternCovers(row.subject, allow.subject));
-    if (!covered) return allow.subject;
-  }
-  const uncovered = suppliedSamples(before, after).find(subject =>
-    before.deny.some(deny => subjectPatternCovers(deny, subject)) && suppliedEffective(after, subject)
-    && !after.deny.some(deny => subjectPatternCovers(deny, subject)));
-  if (uncovered !== undefined) return uncovered;
-  const [gained] = suppliedDelta(before, after).gained;
-  if (gained !== undefined) return gained;
-  return undefined;
+  const added = after.allow.find(allow => !before.allow.some(row => subjectPatternCovers(row.subject, allow.subject)));
+  return added === undefined ? suppliedDelta(before, after).gained[0] : added.subject;
 }
 
 function exactnessFailure(before: Records, after: Records, comparison: PrincipalComparison): CutFinding | undefined {
@@ -656,15 +643,8 @@ function exactnessFailure(before: Records, after: Records, comparison: Principal
   if (lost !== undefined) return findingForDecision(comparison.principal, "exactness", lost);
   const deltas = listDeltas(comparison.before.lists, comparison.after.lists, before.pluginChannelsEnabled);
   for (const list of Object.keys(deltas) as (keyof CutLoweredLists)[]) {
-    if (deltas[list].lost.length === 0) continue;
-    const item = unexplainedLoss(before, after, comparison.principal, list, comparison);
-    if (item === undefined) continue;
-    return {
-      principal: comparison.principal,
-      check: "exactness",
-      list,
-      item,
-    };
+    const item = unexplainedLoss(before, after, comparison, list, deltas[list].lost);
+    if (item !== undefined) return { principal: comparison.principal, check: "exactness", list, item };
   }
   return undefined;
 }
@@ -727,22 +707,23 @@ function suppliedLossExplained(
   });
 }
 
-function unexplainedLoss(before: Records, after: Records, principal: AccessPrincipal, list: keyof CutLoweredLists, comparison: PrincipalComparison): string | undefined {
-  const delta = listDeltas(comparison.before.lists, comparison.after.lists, before.pluginChannelsEnabled)[list];
-  if (list === "read" || list === "post") {
-    return delta.lost.find(name => !exactDecisionLoss(before, after, lossPair(before, after, principal, list, name)));
-  }
-  if (list === "foreignPayloadRows")
-    return delta.lost.find(name => !payloadLossExplained(before, after, principal, name));
-  if (list === "eventActors") return delta.lost.find(actor => !comparison.after.lists.eventActors.includes(actor)
-    && !exactDecisionLoss(before, after, lossPair(before, after, principal, "read", `events.${ownerOf(before, principal)}.${actor}`)));
-  if (list === "ownEventRows") return delta.lost.find(() =>
-    !comparison.after.lists.read.deny.some(deny => patternsOverlap(deny, `events.${ownerOf(after, principal)}.*`, before.pluginChannelsEnabled)));
-  if (list !== "requestRows" && list !== "eventReadRows") return undefined;
+/** The first lost item the cut does not explain. A lost request or event-read subject is named by its row at R, because the compared subject is a sample. */
+function unexplainedLoss(before: Records, after: Records, comparison: PrincipalComparison, list: keyof CutLoweredLists, lost: readonly string[]): string | undefined {
+  const { principal } = comparison;
+  if (list === "read" || list === "post")
+    return lost.find(name => !exactDecisionLoss(before, after, lossPair(before, after, principal, list, name)));
+  if (list === "foreignPayloadRows") return lost.find(name => !payloadLossExplained(before, after, principal, name));
+  const events = `events.${ownerOf(before, principal)}`;
+  if (list === "eventActors")
+    return lost.find(actor => !exactDecisionLoss(before, after, lossPair(before, after, principal, "read", `${events}.${actor}`)));
+  if (list === "ownEventRows")
+    return comparison.after.lists.read.deny.some(deny => patternsOverlap(deny, `${events}.*`, before.pluginChannelsEnabled)) ? undefined : lost[0];
   const left = comparison.before.lists[list], right = comparison.after.lists[list];
-  const lostSubject = delta.lost.find(subject => !suppliedLossExplained(before, after, principal, subject, left, right));
-  if (lostSubject === undefined) return undefined;
-  return suppliedAllowsAt(left, lostSubject)[0]?.subject ?? lostSubject;
+  const subject = lost.find(item => !suppliedLossExplained(before, after, principal, item, left, right));
+  if (subject === undefined) return undefined;
+  const [row] = suppliedAllowsAt(left, subject);
+  if (row === undefined) throw new Error("a lost request subject has no row in the committed snapshot");
+  return row.subject;
 }
 
 function changedPrincipal(comparison: PrincipalComparison, plugin: boolean): CutChangedPrincipal | undefined {

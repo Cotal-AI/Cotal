@@ -170,7 +170,7 @@ function cellB2(ck: Ck): void {
   standing(patterns, agent(px), "read", { kind: "channel", pattern: "team.>" });
   const wider = compareSnapshots(narrow, records(patterns), facts(patterns));
   ck.ok("a new wider pattern covering unrecorded names is refused as narrowing",
-    wider.kind === "refused" && wider.finding.check === "narrowing" && wider.finding.item === "team.>");
+    wider.kind === "refused" && wider.finding.check === "narrowing" && wider.finding.action === "read");
 }
 
 function cellB2b(ck: Ck): void {
@@ -463,7 +463,7 @@ function cellB4(ck: Ck): void {
   ck.ok("a new exact-name deny under the kept allow narrows", resultEffect(compareSnapshots(exactBefore, records(f), facts(f))).changed);
 }
 
-function wideningPair(): { before: CutRecords; after: CutRecords; facts: CutComparisonFacts } {
+function cellB5(ck: Ck): void {
   const f = emptyFixture(), owner = addPerson(f), target = addAgent(f, owner), t = addAgent(f, owner), other = addAgent(f, owner);
   standing(f, person(owner), "read", { kind: "channel", pattern: "team.>" });
   standing(f, agent(t), "read", { kind: "channel", pattern: "team.>" });
@@ -471,22 +471,12 @@ function wideningPair(): { before: CutRecords; after: CutRecords; facts: CutComp
   addRule(f, { who: agentId(target), action: "read", which: channelPattern("team.>"), effect: "may", author: agent(t), authorOwner: owner });
   addRule(f, { who: agentId(target), action: "read", which: channelId("team.a.1"), effect: "may", author: agent(other), authorOwner: owner });
   forbid(f, owner, t, "read", channelPattern("team.a.>"));
-  const before = records(f);
-  forbid(f, owner, target, "read", channelId("team.a.1"));
-  return { before, after: records(f), facts: facts(f) };
-}
-
-function cellB5(ck: Ck): void {
-  const w = wideningPair();
-  const cut = w.after.rules[w.after.rules.length - 1];
-  if (cut === undefined) throw new Error("the widening pair carries no cut");
-  const refused = cutEffect({ ...w.before, ...w.facts, rule: cut });
-  ck.ok("a cut that makes the wide row appear is refused", refused.kind === "refused" && refused.finding.item === "team.>");
-  const control = emptyFixture(), co = addPerson(control), cx = addAgent(control, co);
-  standing(control, agent(cx), "read", { kind: "channel", pattern: "team.>" });
-  const passes = effect(control, co, cx, "read", channelPattern("team.>"));
-  ck.ok("control: the cut on the whole pattern narrows X", passes.kind === "effect" && passes.principals.some(item =>
-    item.principal.kind === "agent" && item.principal.agentUid === cx && item.change === "narrowed"));
+  const refused = effect(f, owner, target, "read", channelId("team.a.1"));
+  ck.ok("a cut that makes the wide row appear is refused", refused.kind === "refused"
+    && refused.finding.check === "narrowing" && refused.finding.list === "read" && refused.finding.item === "team.>");
+  const whole = resultEffect(effect(f, owner, target, "read", channelPattern("team.>")));
+  ck.eq("control: the cut on the whole pattern narrows the same principal", whole.principals.map(item => [item.principal, item.change]),
+    [[agent(target), "narrowed"]]);
 }
 
 function cellB6(ck: Ck): void {
@@ -520,9 +510,16 @@ function cellB7(ck: Ck): void {
   const changed = loss.principals.find(item => item.principal.kind === "agent" && item.principal.agentUid === target);
   ck.ok("the foreign payload row is lost while the pattern keeps the chat read",
     changed?.lists.foreignPayloadRows.length === 0 && changed.lists.read.patterns.includes("events.>"));
-  const before = records(f), after: CutRecords = { ...before, rules: before.rules.filter(rule => rule.effect !== "may") };
+  const before = records(f), after: CutRecords = { ...before, rules: f.rules.filter(rule => rule.effect !== "may") };
   const refused = compareSnapshots(before, after, facts(f));
   ck.ok("the same payload loss without a cap cause is refused", refused.kind === "refused" && refused.finding.list === "foreignPayloadRows");
+  const chat = addAgent(f, owner);
+  standing(f, agent(chat), "read", { kind: "channel", pattern: "events.>" });
+  addRule(f, { who: agentId(target), action: "read", which: channelId(name), effect: "may", author: agent(chat), authorOwner: owner });
+  const kept = resultEffect(effect(f, owner, t, "access", agentId(target)));
+  const keptTarget = kept.principals.find(item => item.principal.kind === "agent" && item.principal.agentUid === target);
+  ck.ok("an exact rule of an author without payload authority keeps the chat read and not the payload row",
+    keptTarget?.lists.foreignPayloadRows.length === 0 && keptTarget.lists.read.patterns.includes("events.>"));
   const second = emptyFixture(), o = addPerson(second), foreignOwner = addPerson(second);
   const s = addAgent(second, o), mid = addAgent(second, o), leaf = addAgent(second, o);
   const exact = `events.${foreignOwner}.bot`;
@@ -610,13 +607,16 @@ function cellB9(ck: Ck): void {
   ck.ok("a standing grant removed without a cause fails exactness and names the item",
     removed.kind === "refused" && removed.finding.check === "exactness" && removed.finding.item.includes("removed"));
   const ruleFixture = emptyFixture(), ro = addPerson(ruleFixture), rx = addAgent(ruleFixture, ro);
-  standing(ruleFixture, person(ro), "read", { kind: "channel", id: "added" });
-  const noRule = records(ruleFixture);
-  addRule(ruleFixture, { who: agentId(rx), action: "read", which: channelId("added"), effect: "may", author: person(ro), authorOwner: ro });
-  const withRule = records(ruleFixture);
+  const endpoint: readonly [string, string] = ["jobs", ro], instanceId = "a".repeat(26);
+  const run: AccessCall = { call: ["run"], endpoint, instanceId };
+  const instances = [{ endpoint, instanceId, commands: ["run"] }];
+  const noRule: CutRecords = { ...records(ruleFixture), instances };
+  addRule(ruleFixture, { who: agentId(rx), action: run, which: { kind: "endpoint", id: endpoint }, effect: "may", author: person(ro), authorOwner: ro });
+  const withRule: CutRecords = { ...records(ruleFixture), instances };
   const gained = compareSnapshots(noRule, withRule, facts(ruleFixture));
-  ck.ok("adding a may rule that only adds a decision fails narrowing and names the item",
-    gained.kind === "refused" && gained.finding.check === "narrowing" && gained.finding.item.includes(rx));
+  ck.ok("adding a may rule that only adds a decision fails narrowing and names the item", gained.kind === "refused"
+    && gained.finding.check === "narrowing" && gained.finding.list === undefined
+    && gained.finding.item === JSON.stringify({ kind: "endpoint", id: endpoint }));
   ck.eq("control: restoring the standing grant gives no change", compareSnapshots(before, before, facts(f)), { kind: "effect", changed: false, principals: [] });
   ck.eq("control: restoring the rule gives no change", compareSnapshots(withRule, withRule, facts(ruleFixture)), { kind: "effect", changed: false, principals: [] });
 }
@@ -635,8 +635,9 @@ function cellB10(ck: Ck): void {
 }
 
 function cellB11(ck: Ck): void {
-  const w = world(), before = records(w.f);
-  addRule(w.f, { who: agentId(w.target), action: "read", which: channelId("first"), effect: "may-not", author: person(w.owner), authorOwner: w.owner });
+  const w = world();
+  standing(w.f, person(w.owner), "read", CHANNEL_ALL);
+  addRule(w.f, { who: agentId(w.other), action: "read", which: channelId("changed"), effect: "may", author: agent(w.target), authorOwner: w.owner });
   addRule(w.f, { who: agentId(w.other), action: "post", which: channelId("second"), effect: "may-not", author: person(w.owner), authorOwner: w.owner });
   const withRules = records(w.f);
   const rule = forbid(w.f, w.owner, w.target, "read", channelId("changed"));
@@ -648,11 +649,14 @@ function cellB11(ck: Ck): void {
     agents: [...withRules.agents].reverse(),
     grants: [...withRules.grants].reverse(),
   };
-  const original = JSON.stringify(before);
+  const original = JSON.stringify([withRules, shuffled]);
   const input: CutEffectInput = { ...withRules, ...facts(w.f), rule };
   const shuffledInput: CutEffectInput = { ...shuffled, ...facts(w.f), rule };
-  ck.eq("the same cut on shuffled records gives the same changed principals", cutEffect(shuffledInput), cutEffect(input));
-  ck.eq("the input is not changed", JSON.stringify(before), original);
+  const result = resultEffect(cutEffect(input));
+  ck.ok("the cut also takes what the target's rule supplied", result.principals.some(item =>
+    item.principal.kind === "agent" && item.principal.agentUid === w.other));
+  ck.eq("the same cut on shuffled records gives the same changed principals", cutEffect(shuffledInput), result);
+  ck.eq("the input is not changed", JSON.stringify([withRules, shuffled]), original);
 }
 
 function cellB12(ck: Ck): void {
