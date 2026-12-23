@@ -23,7 +23,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV, type KvEntry } from "@nats-io/kv";
 import { headers, type NatsConnection } from "@nats-io/transport-node";
-import { artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, isCasLoss, scanKvEntries } from "@cotal-ai/core";
+import { ARTIFACT_INDEX_MARKER_TTL_MS, artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, isCasLoss, scanKvEntries } from "@cotal-ai/core";
 
 export type IndexBucket = "attach" | "possess" | "reserve";
 
@@ -120,6 +120,9 @@ interface Bound {
   name: string;
   tail: StreamTail;
   seal: IndexSeal;
+  /** How long a deletion marker stays, in ms. Undefined on a bucket where setup has not let markers expire yet: the
+   *  broker refuses a message with a lifetime there. */
+  markerTtlMs: number | undefined;
 }
 
 /** One index bucket on one connection. */
@@ -176,16 +179,30 @@ export class IndexRows {
     return this.put(key, row, { guard, previousSeq: revision });
   }
 
-  /** Leave a deletion marker. With `previousSeq` the key must still be at that revision. */
+  /** Leave a deletion marker, which goes by itself after a day. With `previousSeq` the key must still be at that revision. */
   async delete(key: string, opts: { guard: Guard; previousSeq?: number }): Promise<void> {
     await this.publish(key, opts, undefined);
+  }
+
+  /** Give a lifetime to every deletion marker that has none: one written before the bucket let markers expire. Any
+   *  other is gone long before twice its lifetime. Returns how many it wrote again. */
+  async expireOldMarkers(now: number, guard: Guard): Promise<number> {
+    const ttl = this.o.markerTtlMs;
+    if (ttl === undefined) return 0;
+    let written = 0;
+    for (const e of (await scanKvEntries(this.o.kv)).entries) {
+      if (e.operation === "PUT" || now - e.created.getTime() < 2 * ttl) continue;
+      try { await this.delete(e.key, { guard, previousSeq: e.revision }); written++; }
+      catch (err) { if (!isCasLoss(err)) throw err; }
+    }
+    return written;
   }
 
   /** One message on `key`. A row (`payload`) names the sequence it lands at, so it publishes only while
    *  the stream ends where this write last read it. When the stream moved, the end is read again and the
    *  write repeated; when it did not, the refusal is about the key, and it is the caller's. */
   private publish(key: string, opts: { guard: Guard; previousSeq?: number }, payload: ((seq: number) => Uint8Array) | undefined): Promise<number> {
-    const { js, tail, name } = this.o;
+    const { js, tail, name, markerTtlMs } = this.o;
     const subject = `$KV.${name}.${key}`;
     return tail.run(async () => {
       for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt++) {
@@ -196,6 +213,7 @@ export class IndexRows {
         try {
           const ack = await js.publish(subject, payload === undefined ? new Uint8Array(0) : payload(last! + 1), {
             headers: h,
+            ...(payload === undefined && markerTtlMs !== undefined ? { ttl: `${Math.ceil(markerTtlMs / 1000)}s` } : {}),
             expect: {
               ...(last === undefined ? {} : { lastSequence: last }),
               ...(opts.previousSeq === undefined ? {} : { lastSubjectSequence: opts.previousSeq }),
@@ -226,12 +244,12 @@ export class IndexRows {
 export interface IndexSet { attach: IndexRows; possess: IndexRows; reserve: IndexRows }
 
 /** Bind the three index buckets of `space` on `nc`. */
-export async function openIndex(nc: NatsConnection, space: string, seal: IndexSeal, tails: IndexTails): Promise<IndexSet> {
+export async function openIndex(nc: NatsConnection, space: string, seal: IndexSeal, tails: IndexTails, markerTtlMs = ARTIFACT_INDEX_MARKER_TTL_MS): Promise<IndexSet> {
   const kvm = new Kvm(nc), js = jetstream(nc), jsm = await jetstreamManager(nc, { checkAPI: false });
   const bind = async (bucket: IndexBucket) => {
     const name = BUCKETS[bucket](space);
-    const { created } = await jsm.streams.info(`KV_${name}`);
-    return new IndexRows({ kv: await kvm.open(name), js, jsm, at: { bucket, made: created }, name, tail: tails[bucket], seal });
+    const { created, config } = await jsm.streams.info(`KV_${name}`);
+    return new IndexRows({ kv: await kvm.open(name), js, jsm, at: { bucket, made: created }, name, tail: tails[bucket], seal, markerTtlMs: config.allow_msg_ttl === true ? markerTtlMs : undefined });
   };
   return { attach: await bind("attach"), possess: await bind("possess"), reserve: await bind("reserve") };
 }

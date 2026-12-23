@@ -19,7 +19,7 @@ import { Kvm } from "@nats-io/kv";
 import { connect } from "@nats-io/transport-node";
 import {
   isReachable, setupSpaceStreams, deleteSpace, ensureArtifactIndexStores, reconcileArtifactIndexStores,
-  spaceDeletionStreams, spaceResourceDefinitions,
+  spaceDeletionStreams, spaceResourceDefinitions, diffSpaceResources,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -63,6 +63,7 @@ try {
       c(`${stream}: allow_direct false, file storage, history 1, no byte cap, no age`,
         config.allow_direct === false && String(config.storage) === "file" && config.max_msgs_per_subject === 1 && config.max_bytes === -1 && config.max_age === 0,
         config);
+      c(`${stream}: deletion markers may expire, and the broker writes none of its own`, config.allow_msg_ttl === true && (config.subject_delete_marker_ttl ?? 0) === 0, config);
     }
     c("a second setup is idempotent", await setupSpaceStreams({ servers, space }).then(() => true, () => false));
     c("the stores are in the space's deletion list", literal(space).every((s) => spaceDeletionStreams(space).includes(s)));
@@ -114,7 +115,40 @@ try {
     c("the reconciled stores are present on the broker", literal(space).every((s) => present.includes(s)), present);
   }
 
-  console.log("4. deleting the space removes the stores");
+  console.log("4. stores from before their markers could expire get that setting, and nothing else changes");
+  {
+    const space = "artmarkers";
+    await setupSpaceStreams({ servers, space });
+    const nc = await connect({ servers });
+    const jsm = await jetstreamManager(nc), kvm = new Kvm(nc);
+    const early = async (stream: string, options: object = {}) => {
+      await jsm.streams.delete(stream);
+      return kvm.create(stream.slice(3), { history: 1, max_bytes: -1, maxValueSize: 4096, allow_direct: false, storage: "file", ...options });
+    };
+    const kvs = await Promise.all(literal(space).map((stream) => early(stream)));
+    for (const kv of kvs) { await kv.put("kept", "row"); await kv.put("gone", "row"); await kv.delete("gone"); }
+    const configs = async () => Promise.all(literal(space).map(async (s) => (await jsm.streams.info(s)).config));
+    const before = await configs();
+    const observed = diffSpaceResources(space, before.map((config, i) => ({ kind: "kv", stream: literal(space)[i], state: "present", config })) as unknown as Parameters<typeof diffSpaceResources>[1]);
+    const guards = observed.rows.filter((r) => literal(space).includes(r.stream)).map((r) => `${r.reconciliation.state} ${r.reconciliation.nativeGuard}`);
+    c("the schema report names the setup step that changes them", guards.length === 3 && guards.every((g) => g === "native-guard-required artifact-index-markers"), guards);
+    const created = await reconcileArtifactIndexStores({ servers, space });
+    const after = await configs();
+    const other = (cfg: object) => JSON.stringify(Object.entries(cfg).filter(([field]) => field !== "allow_msg_ttl" && field !== "metadata").sort(([a], [b]) => a < b ? -1 : 1));
+    c("a store from before the setting has it after the reconcile, with every other setting as it was", created.length === 0 && before.every((cfg) => !cfg.allow_msg_ttl) && after.every((cfg, i) => cfg.allow_msg_ttl === true && other(cfg) === other(before[i])), { created, before, after });
+    const rows = await Promise.all(kvs.map(async (kv) => [(await kv.get("kept"))?.string(), (await kv.get("gone"))?.operation].join()));
+    c("its rows and its markers are still there", rows.every((r) => r === "row,DEL"), rows);
+    let updates = 0;
+    const counting = Object.assign(Object.create(jsm) as typeof jsm, { streams: Object.assign(Object.create(jsm.streams) as typeof jsm.streams, { update: (...args: Parameters<typeof jsm.streams.update>) => { updates++; return jsm.streams.update(...args); } }) });
+    await ensureArtifactIndexStores(counting, kvm, space);
+    c("a second reconcile updates nothing", updates === 0, updates);
+    await early(literal(space)[0], { allow_direct: true });
+    const refusal = await ensureArtifactIndexStores(counting, kvm, space).then(() => "", (e: Error) => e.message);
+    c("a store that has drifted is refused before anything is written to it", refusal.includes("allow_direct") && updates === 0 && !(await jsm.streams.info(literal(space)[0])).config.allow_msg_ttl, { refusal, updates });
+    await nc.close();
+  }
+
+  console.log("5. deleting the space removes the stores");
   {
     const space = "artidx";
     await deleteSpace({ servers, space });
