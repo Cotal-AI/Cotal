@@ -9,8 +9,7 @@
  * Then `show` and `unbind`: show with no binding; show of a bound store with its settings, the bind
  * record's kinds and the daemon serving; unbind refused while the direct store holds live artifacts
  * (CONFLICT) and while jetstream does, on the way back; unbind with nothing live, after which show names
- * the kept material from the retained record alone; `adopt` on an index whose rows carry no tag, which the
- * next start acts on; the lock (R10); the mesh down and a silent daemon
+ * the kept material from the retained record alone; the lock (R10); the mesh down and a silent daemon
  * (R6); an open space (R11); a never-started space; and the `--json` envelope.
  *
  * The binding is written through `writeArtifactStoreBound`, as a provisioner writes it. Uses a private
@@ -21,11 +20,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Kvm } from "@nats-io/kv";
-import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, DEV_OWNER, artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, confirmAttach, fetchArtifact, idFromCreds, mintCreds,
-  mintLifecycleUid, newIdentity, provisionAgentDurables, putArtifact, scanKvEntries,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, DEV_OWNER, confirmAttach, fetchArtifact, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, putArtifact,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_STORE_BINDING_KIND, DELIVERY_PIDFILE, acquireMaintenanceLock, artifactStoreMaterialKey, canonicalLocalProcessPath, daemonEndpointKey, directMaterialFingerprint, getSpaceAuth, parsePid,
@@ -35,7 +31,7 @@ import { REFERENCE_DIRECT_STORE, REFERENCE_MATERIAL_KIND, ReferenceObjectServer,
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 22;
+const EXPECTED = 20;
 let passed = 0, failed = 0;
 const check = (name: string, ok: unknown, detail?: unknown) => {
   if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`, detail ?? ""); }
@@ -187,37 +183,7 @@ try {
   // on the binding but the daemon names the fix.
   const js = await restart();
   const carol = await agent("carol");
-  const before2 = await share(carol, randomBytes(5000));
-
-  // An index from a release that did not tag its rows: each row stored again without its tag.
-  const sweeper = await mintCreds(auth, newIdentity(), "artifact-sweeper");
-  const nc = await connect({ servers: server, authenticator: credsAuthenticator(new TextEncoder().encode(sweeper)), inboxPrefix: `_INBOX_${idFromCreds(sweeper)}` });
-  try {
-    for (const name of [artifactPossessBucket(space), artifactReserveBucket(space), artifactAttachBucket(space)]) {
-      const kv = await new Kvm(nc).open(name);
-      for (const e of (await scanKvEntries(kv)).entries) {
-        if (e.operation !== "PUT") continue;
-        const { auth: _tag, ...row } = e.json<Record<string, unknown>>();
-        await kv.put(e.key, JSON.stringify(row));
-      }
-    }
-  } finally { await nc.close(); }
-  const unread = await fetchArtifact(carol, before2.digest, channel).then(() => "ok", (e: Error) => e.message);
-  const adoptNoYes = await run(["artifacts", "store", "adopt", "--json"]);
-  const unasked = await entry("index-adopt.json");
-  const asked = await run(["artifacts", "store", "adopt", "--yes", "--json"]);
-  const waiting = json(await run(["artifacts", "store", "--json"]))?.result;
-  check("adopt needs --yes with --json and writes nothing without it; with it, it records the request, and show says the next start acts on it",
-    /unknown digest/.test(unread) && adoptNoYes.code !== 0 && /requires --yes/.test(adoptNoYes.out + adoptNoYes.err) && unasked === undefined
-      && asked.code === 0 && json(asked)?.result?.requested === true && waiting?.adoption?.state === "requested",
-    { unread, adoptNoYes: (adoptNoYes.out + adoptNoYes.err).slice(-300), unasked, asked: json(asked) ?? asked.err.slice(-300), waiting: waiting?.adoption });
-  for (const ep of endpoints.splice(0)) await ep.stop().catch(() => {});
-  const adoptedUp = await restart();
-  const dave = await agent("dave");
-  const readAgain = await fetchArtifact(dave, before2.digest, channel).then(() => "ok", (e: Error) => e.message);
-  const adoptedShow = await run(["artifacts", "store", "--plain"]);
-  check("after a restart the older file opens, and show reports how many rows were adopted",
-    adoptedUp.code === 0 && readAgain === "ok" && /Older index rows adopted \S+: [1-9]\d*\./.test(adoptedShow.out), { up: adoptedUp.err.slice(-300), readAgain, show: adoptedShow.out.slice(-600) });
+  await share(carol, randomBytes(5000));
   await bind();
   const refusedUp = await restart();
   check("a binding to the direct store while jetstream holds a live artifact: the daemon refuses artifacts and names `cotal artifacts store unbind`",
@@ -271,7 +237,7 @@ try {
   const bindWord = await run(["artifacts", "store", "bind", "--json"]);
   const everything = printed.join("\n");
   check("the CLI has no bind subcommand, and nothing it printed carries a signed link",
-    bindWord.code === 1 && json(bindWord)?.error?.code === "USAGE_INVALID" && /no subcommand "bind"; it takes show, unbind or adopt/.test(json(bindWord)?.error?.message ?? "") && !/[?&]s=[A-Za-z0-9_-]{20}/.test(everything),
+    bindWord.code === 1 && json(bindWord)?.error?.code === "USAGE_INVALID" && /no subcommand "bind"; it takes show or unbind/.test(json(bindWord)?.error?.message ?? "") && !/[?&]s=[A-Za-z0-9_-]{20}/.test(everything),
     { code: bindWord.code, bind: (bindWord.out + bindWord.err).slice(-300), link: /.{0,80}[?&]s=[A-Za-z0-9_-]{20}.{0,20}/.exec(everything)?.[0] });
 } catch (e) {
   check("the cell ran to completion", false, (e as Error).stack ?? String(e));

@@ -67,9 +67,9 @@ export interface PointerRow {
 
 export interface GenerationRow { generation: string; configId: string }
 
-/** A row read with its revision, or the revision a write to a key without one must expect. `refused`: a
- *  value is stored there that this service did not write (`artifact-index-rows.ts`). */
-export type Read<T> = { value: T; revision: number } | { value: undefined; expect: number; refused?: true };
+/** A row read with its revision, or the revision a write to a key without one must expect. `otherStore`:
+ *  the row there is this service's own, for another store than the bound one (`artifact-index-rows.ts`). */
+export type Read<T> = { value: T; revision: number } | { value: undefined; expect: number; otherStore?: string };
 
 /** One exact key, deletion markers visible: the value of a live row, or the revision a create must
  *  expect (0 when the key never held a message, the latest message's revision otherwise). */
@@ -77,7 +77,7 @@ export async function readKey<T>(kv: IndexRows, key: string): Promise<Read<T>> {
   const e = await kv.get(key);
   if (e === null) return { value: undefined, expect: 0 };
   if (e.operation === "PUT") return { value: e.json<T>(), revision: e.revision };
-  return { value: undefined, expect: e.revision, ...(e.operation === "REFUSED" ? { refused: true as const } : {}) };
+  return { value: undefined, expect: e.revision, ...(e.store === undefined ? {} : { otherStore: e.store }) };
 }
 
 const expected = <T>(r: Read<T>): number => ("expect" in r ? r.expect : r.revision);

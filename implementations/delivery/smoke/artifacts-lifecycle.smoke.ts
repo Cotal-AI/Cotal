@@ -20,8 +20,9 @@
  *       the collapsed confirm refusals read possession exactly where they must; crash cuts: index-first,
  *       channel-row delete, reservation-only, re-put before possession, chunks only, and between the meta
  *       and chunk purges, each with its pre-repair state shown.
- *  Values the service did not write in the index: they open no file, and they keep bytes, on an attachment
- *       until it is written again and in the reservation bucket for a bounded time.
+ *  Values the service did not write in the index: they open no file, and they keep bytes until the service
+ *       writes a row in their place. A confirm or a pin whose attachment changed after it was read is never
+ *       answered from the row it read.
  */
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -40,7 +41,7 @@ import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smo
 import { ArtifactIndex, type AttachmentRow, type Caller } from "../src/artifact-index.js";
 import { ARTIFACT_STORE_CHUNK_BYTES, ArtifactObjects, chunkFilter, chunkSubject, metaSubject, storedChunkCount } from "../src/stores/jetstream-store.js";
 import { attachmentIndexKey, attachmentKey, principalDigestKey } from "../src/artifact-keys.js";
-import { REFUSED_HOLD_MS, type IndexRows } from "../src/artifact-index-rows.js";
+import { type IndexRows } from "../src/artifact-index-rows.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
@@ -49,7 +50,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 27;
+const EXPECTED_CELLS = 29;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -520,12 +521,35 @@ try {
     const d = await put(alice, bytesOf(1_000, 49));
     const key = principalDigestKey(d, alice);
     await (await new Kvm(nc).open(artifactReserveBucket(space))).put(key, JSON.stringify({ deadline: 0, reservationId: randomUUID() }));
-    const day = 24 * 60 * 60 * 1000;
-    const early = await sweep(REFUSED_HOLD_MS - day);
-    const keptEarly = await metaPresent(d);
-    const late = await sweep(REFUSED_HOLD_MS + day);
-    check("a value anything else wrote in the reservation bucket keeps the bytes for its hold time, whatever it says, and no longer",
-      early.refusedDeleted === 0 && keptEarly && late.refusedDeleted === 1 && !(await metaPresent(d)), { early, keptEarly, late });
+    await sweep(365 * 24 * 60 * 60 * 1000);
+    const kept = await metaPresent(d), stays = (await kv.reserve.get(key))?.operation;
+    await put(alice, bytesOf(1_000, 49));
+    await sweep(lapse);
+    check("a value anything else wrote in the reservation bucket keeps the bytes a year on, whatever it says, and stays; once a new commit replaced it, they go when that lapses",
+      kept && stays === "REFUSED" && !(await metaPresent(d)), { kept, stays });
+  }
+  {
+    // The key changes between the row a verb was judged by and its write, as another writer does it.
+    const rawAttach = await new Kvm(nc).open(artifactAttachBucket(space));
+    const takeKeyOnce = (key: string) => {
+      const own = kv.attach.put.bind(kv.attach);
+      (kv.attach as { put: typeof own }).put = async (k, r, o) => {
+        if (k !== key) return own(k, r, o);
+        (kv.attach as { put: typeof own }).put = own;
+        await rawAttach.put(key, JSON.stringify(row()));
+        return own(k, r, o);
+      };
+    };
+    const d = await put(alice, bytesOf(1_000, 50));
+    takeKeyOnce(attachmentKey("team.taken", d));
+    const confirmed = await refusal(confirm(alice, "team.taken", d));
+    const opened = await refusal(fetchAll(bob, "team.taken", d));
+    check("a confirm whose key something else wrote just before its own write is not taken for an attachment already there: it writes its own, and the file opens",
+      confirmed === "ok" && opened === "ok", { confirmed, opened });
+    takeKeyOnce(attachmentKey("team.taken", d));
+    const pinned = await refusal(verbs.pin(s)(ctx(alice, { digest: d, channel: "team.taken" })));
+    check("a pin whose attachment changed after the caller was judged by it writes nothing and says to retry",
+      /changed underneath the pin; retry/.test(pinned) && (await kv.attach.get(attachmentKey("team.taken", d)))?.operation === "REFUSED", { pinned });
   }
 } catch (e) {
   check("the cell ran to completion", false, (e as Error).stack ?? String(e));

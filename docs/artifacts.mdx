@@ -106,27 +106,36 @@ empty, so attachments from before the backup are gone after a restore.
 ## The index
 
 The daemon keeps an index of what is attached where, in three buckets on the broker. Each row carries a
-tag made with a key that only the space's secret store holds. The tag covers the space, the bucket, the
-row's key, the artifact store, the row itself and its position in the bucket's stream. The daemon uses
-no row without a valid tag: a row written by anything else, moved to another key or published again
-gives no access.
+tag made with a key that only the space's secret store holds. The tag covers the space, the bucket and
+when it was made, the row's key, the artifact store, the row itself and its position in the bucket's
+stream. The daemon uses no row without a valid tag: a row written by anything else, moved to another
+key or published again gives no access.
 
-A value that is not used also removes nothing. While one stands in an attachment's place, the bytes it
-may have named are kept. If something overwrites or deletes a row, that file becomes unavailable. On
+A value the daemon does not use is left where it is. While one stands in an attachment's or a
+reservation's place, the bytes it may have named are kept. If something overwrites or deletes an
+attachment's row, that file becomes unavailable in that channel until its sender attaches it again. On
 the default store, the record of the stored bytes themselves is not part of the index and carries no
 tag.
 
-### After an upgrade
+A position is only as fresh as the stream it is in. If the broker's own data is put back to an earlier
+point, the index is as it was then, removed attachments included.
 
-Rows from a release that did not tag them are not used either, so files sent before the upgrade answer
-`unknown digest`, and a direct store with files in it is not served at all. The daemon says so when it
-starts. To bring the older files back, run
-[`cotal artifacts store adopt`](cli-services.mdx#artifacts-store) once, then apply the change with the
-command it prints. New files work without it on the default store.
+### Files that need attaching again
 
-The daemon creates the key at its first start and makes a new one for an index that has never held a
-row. If the key is lost while the index stays, its rows are not used and cannot be adopted; `cotal clean
-store` with the mesh stopped starts an empty index.
+The daemon says at its start how many values it does not use. This happens after:
+
+- **An upgrade** from a release that did not tag rows. Files sent before it answer `unknown digest`. A
+  direct store stores new files under a new generation and leaves the earlier one in place.
+- **A lost key.** The daemon creates the key at its first start and never replaces it. If it is deleted
+  from the secret store, the next start makes another, and rows under the lost one stay unused.
+
+An index that was deleted and made again is empty, and no row of the earlier one counts in it.
+
+Nobody can approve the old values, because nothing shows who wrote them. The sender puts the same file
+again and confirms the message it was sent in, or sends it in a new message. The stored bytes of files
+nobody sends again are kept. On the default store, `cotal clean store` with the mesh stopped removes
+them with the rest of the space's broker data; on a direct store, the store's own tool removes a
+generation.
 
 ## Where the bytes are stored
 

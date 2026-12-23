@@ -12,7 +12,8 @@
  *    reservationId}`, the commit-time metadata of that lifecycle's latest completed commit;
  *  - reservation, same key shape: `{deadline, reservationId}`, written first by every commit attempt;
  *  - attachment `<channel>.<digestToken>`: `{state, confirmerLifecycleUid, name, mediaType, size,
- *    createdAt, expiresAt, pinned, objectEpoch?}`, and its digest-index row `=d.<digestToken>.<channel>`.
+ *    createdAt, expiresAt, pinned, objectEpoch?}`, and its digest-index row `=d.<digestToken>.<channel>`,
+ *    which holds nothing its key does not say.
  *
  * Order (S19): an attach writes the index row, then the channel row; a removal deletes the channel row,
  * then the index row. So a LIVE channel row never exists without its index row.
@@ -21,7 +22,7 @@
  * rollback included, so the serve fence is checked at each actual mutation and never upstream of an
  * await (E18).
  */
-import { isCasLoss } from "@cotal-ai/core";
+import { EpEnvelopeError, isCasLoss } from "@cotal-ai/core";
 import type { IndexRows, IndexSet } from "./artifact-index-rows.js";
 import { attachmentIndexKey, attachmentKey, principalDigestKey } from "./artifact-keys.js";
 
@@ -116,19 +117,20 @@ export class ArtifactIndex {
   async attachIfAbsent(channel: string, digest: string, row: AttachmentRow, guard: WriteGuard): Promise<boolean> {
     const holds = (r: AttachmentRow | undefined) => r?.state === "attached" && r.objectEpoch === row.objectEpoch;
     if (holds((await this.readAttachment(channel, digest))?.value)) return false;
-    await this.kv.attach.put(attachmentIndexKey(digest, channel), { channel }, { guard: () => guard("the attachment index row") });
+    await this.kv.attach.put(attachmentIndexKey(digest, channel), {}, { guard: () => guard("the attachment index row") });
     const key = attachmentKey(channel, digest);
-    const e = await this.kv.attach.get(key);
-    const at = () => guard("the attachment");
-    try {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const e = await this.kv.attach.get(key);
       if (e !== null && e.operation === "PUT" && holds(e.json<AttachmentRow>())) return false;
-      if (e === null || e.operation !== "PUT") await this.kv.attach.create(key, row, at);
-      else await this.kv.attach.update(key, row, e.revision, at);
-    } catch (err) {
-      if (!isCasLoss(err)) throw err;
-      return false;
+      try {
+        await this.kv.attach.put(key, row, { guard: () => guard("the attachment"), previousSeq: e?.revision ?? 0 });
+        return true;
+      } catch (err) {
+        // Whatever took the key meanwhile is judged like the first read: it may not be this attachment.
+        if (!isCasLoss(err)) throw err;
+      }
     }
-    return true;
+    throw new Error("the attachment kept changing underneath its write; retry the confirm");
   }
 
   /** Roll back an attach this caller just made (confirm's possession re-read failed): channel row
@@ -138,12 +140,14 @@ export class ArtifactIndex {
     await this.kv.attach.delete(attachmentIndexKey(digest, channel), { guard: () => guard("rolling back the attachment index row") });
   }
 
-  /** Clear an attachment's expiry: the explicit lifetime act (plan section 7). CAS on the row it read. */
-  async pin(channel: string, digest: string, guard: WriteGuard): Promise<boolean> {
-    const cur = await this.readAttachment(channel, digest);
-    if (cur === undefined || cur.value.state !== "attached") return false;
-    if (cur.value.pinned) return true;
-    await this.kv.attach.update(attachmentKey(channel, digest), { ...cur.value, pinned: true }, cur.revision, () => guard("the pin"));
-    return true;
+  /** Clear an attachment's expiry: the explicit lifetime act (plan section 7). CAS on the row the caller
+   *  was judged by. */
+  async pin(channel: string, digest: string, row: { value: AttachmentRow; revision: number }, guard: WriteGuard): Promise<void> {
+    if (row.value.pinned) return;
+    try { await this.kv.attach.update(attachmentKey(channel, digest), { ...row.value, pinned: true }, row.revision, () => guard("the pin")); }
+    catch (err) {
+      if (isCasLoss(err)) throw new EpEnvelopeError("unavailable", "pin: the attachment changed underneath the pin; retry", undefined, "not-executed");
+      throw err;
+    }
   }
 }

@@ -2,16 +2,19 @@
  * The three artifact index buckets as the artifacts service reads and writes them. Every row carries
  * the service's own tag, and a stored value without a valid tag is refused: it authorizes nothing.
  *
- * The tag is an HMAC under a key only the space's secret store holds. It covers the space, the bucket,
- * the row's key (which names the channel, the digest or the lifecycle), the artifact store the row was
- * written for, the stream sequence it was written at, and the row itself.
+ * The tag is an HMAC under a key only the space's secret store holds. It covers the space, the bucket and
+ * when its stream was made, the row's key (which names the channel, the digest or the lifecycle), the
+ * artifact store the row was written for, the stream sequence it was written at, and the row itself.
  *
  * Freshness comes from the sequence. A write names the next sequence of the stream in the tag and
- * publishes only while the stream still ends just before it, so a row is valid at one position. The same
- * bytes published again land at another position and are refused. No clock is involved.
+ * publishes only while the stream still ends just before it, so a row is valid at one position of one
+ * stream. The same bytes published again land at another position and are refused, and no row of a
+ * bucket that was deleted passes in the one made after it. This holds for a stream that only moves
+ * forward: one put back from its own snapshot is that stream at an earlier point, and its rows hold.
  *
  * What this does not do: it cannot bring back a row that something else replaced or deleted. A
  * replaced row reads as `REFUSED`, and callers treat it as no permission and as a reason to keep bytes.
+ * Nothing here removes a refused value or takes it for a row; only a new row on its key replaces it.
  *
  * Every module of the service reaches the buckets through {@link IndexRows}, never through a `KV`, so
  * an unauthenticated read or write is a type error.
@@ -29,12 +32,13 @@ const BUCKETS: Record<IndexBucket, (space: string) => string> = {
 };
 
 /** The latest message on one index key. `REFUSED` is a stored value this service did not write there for
- *  the store it is bound to; only its key, its position and the broker's own time can be used. */
+ *  the store it is bound to; only its key and its position can be used. */
 export interface IndexEntry {
   readonly key: string;
   readonly revision: number;
-  /** When the broker stored it, in epoch ms. */
-  readonly storedAt: number;
+  /** The artifact store this service wrote the row for. Absent on a value this service did not write; on
+   *  a refused one it names another store than the bound one. */
+  readonly store?: string;
   readonly operation: "PUT" | "DEL" | "PURGE" | "REFUSED";
   /** The row. Throws unless the operation is `PUT`. */
   json<T>(): T;
@@ -42,11 +46,6 @@ export interface IndexEntry {
 
 /** Called immediately before one publish; throws to stop it. */
 type Guard = () => void;
-
-/** How long a refused value in the reservation bucket keeps bytes, from when the broker stored it. It is
- *  longer than any row there lives (a finished upload's answer, seven days), so once it has passed, no
- *  row the value may have replaced could still hold anything. */
-export const REFUSED_HOLD_MS = 8 * 24 * 60 * 60 * 1000;
 
 /** Whether something is stored on the key: a row, or a refused value. */
 export const isStored = (e: IndexEntry | undefined): e is IndexEntry => e !== undefined && (e.operation === "PUT" || e.operation === "REFUSED");
@@ -61,31 +60,33 @@ const asRow = (bytes: Uint8Array): Record<string, unknown> | undefined => {
   } catch { return undefined; }
 };
 
+/** One bucket's stream: the bucket, and when the broker made it. A stream made again is another one. */
+export interface IndexStream { bucket: IndexBucket; made: string }
+
 /** Tags rows and checks them, for one space and the one artifact store it is bound to. */
 export class IndexSeal {
   constructor(private readonly space: string, private readonly key: Uint8Array, readonly store: string) {
     if (key.byteLength < 32) throw new Error("the artifact index key is shorter than 32 bytes");
   }
 
-  private tag(bucket: IndexBucket, key: string, store: string, seq: number, row: string): string {
-    return createHmac("sha256", this.key).update(JSON.stringify(["cotal.artifact-index.v1", this.space, bucket, key, store, seq, row])).digest("hex");
+  private tag(at: IndexStream, key: string, store: string, seq: number, row: string): string {
+    return createHmac("sha256", this.key).update(JSON.stringify(["cotal.artifact-index.v1", this.space, at.bucket, at.made, key, store, seq, row])).digest("hex");
   }
 
-  seal(bucket: IndexBucket, key: string, seq: number, row: object, store = this.store): Uint8Array {
-    return enc.encode(JSON.stringify({ ...row, auth: { v: 1, store, seq, tag: this.tag(bucket, key, store, seq, JSON.stringify(row)) } }));
+  seal(at: IndexStream, key: string, seq: number, row: object): Uint8Array {
+    return enc.encode(JSON.stringify({ ...row, auth: { v: 1, store: this.store, seq, tag: this.tag(at, key, this.store, seq, JSON.stringify(row)) } }));
   }
 
-  /** The row stored at `seq` under `key`, or `undefined` when its tag does not hold there. With
-   *  `anyStore`, a row this service wrote for another store is returned too. */
-  open(bucket: IndexBucket, key: string, seq: number, bytes: Uint8Array, anyStore: boolean): Record<string, unknown> | undefined {
+  /** The row stored at `seq` under `key` and the store it was written for, or `undefined` when its tag
+   *  does not hold there. */
+  open(at: IndexStream, key: string, seq: number, bytes: Uint8Array): { row: Record<string, unknown>; store: string } | undefined {
     const value = asRow(bytes);
     if (value === undefined) return undefined;
     const { auth, ...row } = value as { auth?: { v?: unknown; store?: unknown; seq?: unknown; tag?: unknown } };
     if (auth === null || typeof auth !== "object" || auth.v !== 1 || typeof auth.store !== "string" || typeof auth.tag !== "string" || auth.seq !== seq) return undefined;
-    if (!anyStore && auth.store !== this.store) return undefined;
-    const want = Buffer.from(this.tag(bucket, key, auth.store, seq, JSON.stringify(row)), "utf8");
+    const want = Buffer.from(this.tag(at, key, auth.store, seq, JSON.stringify(row)), "utf8");
     const got = Buffer.from(auth.tag, "utf8");
-    return got.byteLength === want.byteLength && timingSafeEqual(got, want) ? row : undefined;
+    return got.byteLength === want.byteLength && timingSafeEqual(got, want) ? { row, store: auth.store } : undefined;
   }
 }
 
@@ -115,7 +116,7 @@ interface Bound {
   kv: KV;
   js: JetStreamClient;
   jsm: JetStreamManager;
-  bucket: IndexBucket;
+  at: IndexStream;
   name: string;
   tail: StreamTail;
   seal: IndexSeal;
@@ -126,11 +127,13 @@ export class IndexRows {
   constructor(private readonly o: Bound) {}
 
   private entry(e: KvEntry, anyStore: boolean): IndexEntry {
-    const at = { key: e.key, revision: e.revision, storedAt: e.created.getTime() };
-    const none = (operation: "DEL" | "PURGE" | "REFUSED"): IndexEntry => ({ ...at, operation, json: () => { throw new Error(`artifact index key ${e.key} holds no row (${operation})`); } });
+    const at = { key: e.key, revision: e.revision };
+    const none = (operation: "DEL" | "PURGE" | "REFUSED", store?: string): IndexEntry =>
+      ({ ...at, operation, ...(store === undefined ? {} : { store }), json: () => { throw new Error(`artifact index key ${e.key} holds no row (${operation})`); } });
     if (e.operation !== "PUT") return none(e.operation);
-    const row = this.o.seal.open(this.o.bucket, e.key, e.revision, e.value, anyStore);
-    return row === undefined ? none("REFUSED") : { ...at, operation: "PUT", json: <T>() => row as T };
+    const own = this.o.seal.open(this.o.at, e.key, e.revision, e.value);
+    if (own === undefined || (!anyStore && own.store !== this.o.seal.store)) return none("REFUSED", own?.store);
+    return { ...at, operation: "PUT", store: own.store, json: <T>() => own.row as T };
   }
 
   /** The latest message on `key`, leader-served, or `null` when the key never held one. */
@@ -140,7 +143,7 @@ export class IndexRows {
   }
 
   /** The latest message of every key under `filter`, markers and refused values included, by one
-   *  completeness-proven pass. */
+   *  completeness-proven pass. With `anyStore`, a row this service wrote for another store is a row too. */
   async scan(filter?: string, opts: { anyStore?: boolean } = {}): Promise<IndexEntry[]> {
     const { entries } = await scanKvEntries(this.o.kv, filter);
     return entries.map((e) => this.entry(e, opts.anyStore === true));
@@ -156,22 +159,10 @@ export class IndexRows {
     return (await this.scan(key)).find((e) => e.key === key);
   }
 
-  /** The store these rows are written for. */
-  get store(): string { return this.o.seal.store; }
-
-  /** Values under no tag at all, as releases before this one wrote them. For adoption only. */
-  async untagged(): Promise<{ key: string; revision: number; row: Record<string, unknown> }[]> {
-    const { entries } = await scanKvEntries(this.o.kv);
-    return entries.flatMap((e) => {
-      const row = e.operation === "PUT" ? asRow(e.value) : undefined;
-      return row === undefined || "auth" in row ? [] : [{ key: e.key, revision: e.revision, row }];
-    });
-  }
-
   /** Write `row` on `key`. With `previousSeq` the key must still be at that revision (0: it never held
    *  a message). Returns the row's revision. A key that moved throws the broker's own CAS error. */
-  put(key: string, row: object, opts: { guard: Guard; previousSeq?: number; store?: string }): Promise<number> {
-    return this.publish(key, opts, (seq) => this.o.seal.seal(this.o.bucket, key, seq, row, opts.store));
+  put(key: string, row: object, opts: { guard: Guard; previousSeq?: number }): Promise<number> {
+    return this.publish(key, opts, (seq) => this.o.seal.seal(this.o.at, key, seq, row));
   }
 
   /** Write `row` on a key that holds no row: never written, deleted, or refused. A row there throws the
@@ -225,7 +216,9 @@ export class IndexRows {
   }
 
   private async streamEnd(): Promise<number> {
-    return (await this.o.jsm.streams.info(`KV_${this.o.name}`)).state.last_seq;
+    const { created, state } = await this.o.jsm.streams.info(`KV_${this.o.name}`);
+    if (created !== this.o.at.made) throw new Error(`the artifact index stream KV_${this.o.name} was deleted and made again while this daemon served it; restart the delivery daemon`);
+    return state.last_seq;
   }
 }
 
@@ -237,7 +230,8 @@ export async function openIndex(nc: NatsConnection, space: string, seal: IndexSe
   const kvm = new Kvm(nc), js = jetstream(nc), jsm = await jetstreamManager(nc, { checkAPI: false });
   const bind = async (bucket: IndexBucket) => {
     const name = BUCKETS[bucket](space);
-    return new IndexRows({ kv: await kvm.open(name), js, jsm, bucket, name, tail: tails[bucket], seal });
+    const { created } = await jsm.streams.info(`KV_${name}`);
+    return new IndexRows({ kv: await kvm.open(name), js, jsm, at: { bucket, made: created }, name, tail: tails[bucket], seal });
   };
   return { attach: await bind("attach"), possess: await bind("possess"), reserve: await bind("reserve") };
 }

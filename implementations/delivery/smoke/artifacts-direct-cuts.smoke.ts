@@ -615,7 +615,8 @@ try {
     check("after an emptied index the next upload allocates a new generation, and the old generation's objects are never swept from it",
       g2 !== g1 && oldKeys.length > 0 && oldAfter.length === oldKeys.length, { g1, g2, old: oldKeys.length, after: oldAfter.length });
     // A configId change refuses.
-    const changed = await refusal(currentGeneration({ index: dindex, objects: { direct: { configId: "0".repeat(64) } } } as never, () => {}, true));
+    const elsewhere = await testIndex(nc, space, "another location");
+    const changed = await refusal(currentGeneration({ index: new DirectIndex(elsewhere), objects: objects as DirectDeps["objects"] }, () => {}, true));
     check("a space whose artifacts are in another store refuses with the remedy", /in another store/.test(changed), changed);
   }
 

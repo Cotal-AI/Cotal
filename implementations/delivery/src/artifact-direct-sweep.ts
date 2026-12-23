@@ -7,7 +7,7 @@
  *
  * A refused value (`artifact-index-rows.ts`) keeps what the row it stands in for may have held: a refused
  * pointer keeps every copy of its digest, a refused upload its own copies, a refused attachment or
- * reservation its digest.
+ * reservation its digest. No pass deletes one.
  *
  *  0. Finish every claimed removal, whatever else exists for the digest.
  *  1. Reconcile uploads: resume a stale `publishing` row, fail an `open` or `finalizing` row past its
@@ -19,7 +19,7 @@
  *  5. Release charges whose rows ended.
  */
 import type { ArtifactStoreGuard } from "@cotal-ai/core";
-import { isStored, REFUSED_HOLD_MS, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
+import { isStored, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
 import {
   attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, DIRECT_PENDING_ALL, directPendingFilter, directPendingUpload, directPointerDigest, parsePendingKey,
   PRINCIPAL_ROW_FILTER,
@@ -28,7 +28,7 @@ import {
 import type { AttachmentRow } from "./artifact-index.js";
 import type { DirectCharges } from "./artifact-direct-charges.js";
 import { deleteAt, writeAt, type DirectIndex, type PointerRow, type UploadRow } from "./artifact-direct-index.js";
-import { currentGeneration, DIRECT, LATE_ARRIVAL_MS, publish, RECEIPT_WINDOW_MS, RECONCILE_AFTER_MS, RECOVERY_WINDOW_MS, stageRemovable } from "./artifact-direct.js";
+import { currentGeneration, inOtherStore, LATE_ARRIVAL_MS, publish, RECEIPT_WINDOW_MS, RECONCILE_AFTER_MS, RECOVERY_WINDOW_MS, stageRemovable } from "./artifact-direct.js";
 import { ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_STAGE_TTL_MS } from "@cotal-ai/core";
 import type { DirectObjects } from "./artifact-direct-objects.js";
 import type { DigestLocks } from "./artifact-verbs.js";
@@ -92,15 +92,11 @@ const liveState = (s: string | undefined) => s === "open" || s === "finalizing" 
 export async function directSweep(deps: DirectSweepDeps): Promise<DirectSweepReport> {
   const report: DirectSweepReport = { removalsFinished: 0, claimed: 0, reconciled: 0, expired: 0, rowsDeleted: 0, staleRows: 0, strays: 0, markersDeleted: 0, proofs: 0, chargesReleased: 0 };
   const guard: ArtifactStoreGuard = (w) => deps.fence(w);
-  // Before any pass: the index must be this store's. A marker naming another store stops the sweep, so
+  // Before any pass: the index must be this store's. A marker of another store stops the sweep, so
   // nothing of the other store's index is claimed, reclaimed or failed through this one.
   const marker = await deps.index.generation();
-  if (marker.value === undefined && marker.refused) {
-    deps.log(`! ${DIRECT.generationRefused}; the sweep did nothing`);
-    return report;
-  }
-  if (marker.value !== undefined && marker.value.configId !== deps.objects.direct.configId) {
-    deps.log("! artifacts: the space's artifacts are in another store; the sweep did nothing");
+  if (marker.value === undefined && marker.otherStore !== undefined) {
+    deps.log(`! artifacts: ${inOtherStore(marker.otherStore)}; the sweep did nothing`);
     return report;
   }
 
@@ -181,7 +177,7 @@ async function claimIfUnheld(deps: DirectSweepDeps, digest: string): Promise<boo
   if (p === undefined || p.value.state !== "kept") return false;
   if (await attached(deps, digest, p.value.epoch)) return false;
   // A reservation holds only at the pointer's epoch, and only until its deadline (the sweep's pass 2
-  // deletes a lapsed one and emits its audit event, and deletes a refused one past its hold).
+  // deletes a lapsed one and emits its audit event).
   for (const e of (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).filter(isStored)) {
     if (e.operation === "REFUSED") return false;
     const r = e.json<{ pointerEpoch?: string; deadline?: number }>();
@@ -229,9 +225,9 @@ async function finishRemoval(deps: DirectSweepDeps, digest: string): Promise<boo
     const u = await liveRow<UploadRow>(deps.kv.reserve, directUploadKey(id));
     if (u?.value.state === "publishing" && (u.value.pointerEpoch === epoch || u.value.pointerEpoch === undefined)) return false;
   }
-  // Step 3: rows of this epoch (or of none, or refused), deleted only while this exact claim holds.
-  const ofEpoch = async (kv: IndexRows) => (await kv.scan(digestPrincipalFilter(digest))).filter(isStored)
-    .filter((e) => e.operation === "REFUSED" || [epoch, undefined].includes(e.json<{ pointerEpoch?: string }>().pointerEpoch)).map((e) => ({ kv, key: e.key, revision: e.revision }));
+  // Step 3: rows of this epoch (or of none), deleted only while this exact claim holds.
+  const ofEpoch = async (kv: IndexRows) => (await kv.live(digestPrincipalFilter(digest)))
+    .filter((e) => [epoch, undefined].includes(e.json<{ pointerEpoch?: string }>().pointerEpoch)).map((e) => ({ kv, key: e.key, revision: e.revision }));
   for (let attempt = 0; attempt < 8; attempt++) {
     const rows = [...await ofEpoch(deps.kv.possess), ...await ofEpoch(deps.kv.reserve)];
     await deps.hold?.("rows-scanned", digest);
@@ -250,18 +246,16 @@ async function finishRemoval(deps: DirectSweepDeps, digest: string): Promise<boo
 }
 
 /** Pass 3, in this read order: rows, then pointer, then pending markers, then the
- *  pointer again before each delete. A refused possession is stale once its digest has no pointer and the
- *  hold has passed; a refused reservation is the sweep's pass 2. A refused pointer keeps every row. */
+ *  pointer again before each delete. A refused pointer keeps every row. */
 async function staleRows(deps: DirectSweepDeps): Promise<number> {
-  const byDigest = new Map<string, { kv: IndexRows; key: string; epoch: string | undefined; revision: number }[]>();
+  const byDigest = new Map<string, { kv: IndexRows; key: string; epoch: string; revision: number }[]>();
   for (const kv of [deps.kv.possess, deps.kv.reserve]) {
-    for (const e of (await kv.scan(PRINCIPAL_ROW_FILTER)).filter(isStored)) {
+    for (const e of await kv.live(PRINCIPAL_ROW_FILTER)) {
       const token = e.key.split(".")[0]!;
       let digest: string;
       try { digest = digestOfToken(token); } catch { continue; }
-      const refused = e.operation === "REFUSED";
-      const epoch = refused ? undefined : e.json<{ pointerEpoch?: string }>().pointerEpoch;
-      if (refused ? kv === deps.kv.reserve || deps.now - e.storedAt < REFUSED_HOLD_MS : epoch === undefined) continue;
+      const epoch = e.json<{ pointerEpoch?: string }>().pointerEpoch;
+      if (epoch === undefined) continue;
       const list = byDigest.get(digest) ?? [];
       list.push({ kv, key: e.key, epoch, revision: e.revision });
       byDigest.set(digest, list);
@@ -280,7 +274,7 @@ async function staleRows(deps: DirectSweepDeps): Promise<number> {
       }
       let deleted = 0;
       for (const r of rows) {
-        if (r.epoch === undefined ? p !== undefined : r.epoch === p?.value.epoch || held.has(r.epoch)) continue;
+        if (r.epoch === p?.value.epoch || held.has(r.epoch)) continue;
         const again = await rowAt<PointerRow>(deps.kv.possess, directPointerKey(digest));
         if (again === "refused" || (again?.revision ?? 0) !== (p?.revision ?? 0)) break;
         if (await deleteAt(r.kv, r.key, r.revision, deps.fence, "a stale-epoch row")) deleted++;
@@ -297,7 +291,7 @@ async function orphanMarkers(deps: DirectSweepDeps): Promise<number> {
   let n = 0;
   for (const m of await markers(deps.kv.reserve, DIRECT_PENDING_ALL)) {
     const parsed = parsePendingKey(m.key);
-    if (parsed === undefined) continue;
+    if (parsed === undefined || m.operation !== "PUT") continue;
     const u = await rowAt<UploadRow>(deps.kv.reserve, directUploadKey(parsed.uploadId));
     if (u === "refused" || (u !== undefined && liveState(u.value.state))) continue;
     if (await deps.locks.run(parsed.digest, () => deleteAt(deps.kv.reserve, m.key, m.revision, deps.fence, "an ended upload's pending marker"))) n++;

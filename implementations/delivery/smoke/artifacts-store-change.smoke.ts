@@ -186,16 +186,16 @@ try {
   const stillThere = await fetchArtifact(alice, js1.digest, channel).then((r) => sha(r.bytes), (e: Error) => `!${e.message}`);
   check("unbinding as named serves again, and the jetstream artifact is readable", back === "ok" && stillThere === js1.digest, { back, stillThere });
 
-  // ---- an inconsistent index (a direct row of the service's own, with no marker) is served as before ----
+  // ---- an inconsistent index (a row of the service's own for another store) is served as before ----
   const strayKey = `=k.${"ab".repeat(32)}`;
   const strayRow = { uploadId: "0".repeat(32), epoch: "e", size: 1, name: "x", mediaType: "x/y", generation: "0".repeat(16), state: "kept" };
   await kv.possess.put(strayKey, JSON.stringify(strayRow));
   daemonLog.length = 0;
   const planted = await start();
   const hPlanted = await ask("artifactHolders");
-  check("the same row written by anything but the service is not evidence of a second store: it is served past, logged as not used, and counted as live",
-    planted === "ok" && hPlanted.consistent === true && daemonLog.filter((l) => /1 value in space \S+'s artifact index is not used/.test(l)).length === 1, { planted, hPlanted });
-  await (await servedIndex(nc, space, store, "jetstream")).possess.put(strayKey, strayRow, unfenced);
+  check("the same row written by anything but the service is not evidence of a second store: it is served past, logged as not used, and not counted",
+    planted === "ok" && hPlanted.consistent === true && hPlanted.marker === null && hPlanted.live === h1.live && daemonLog.filter((l) => /1 value in space \S+'s artifact index is not used/.test(l)).length === 1, { planted, hPlanted });
+  await (await servedIndex(nc, space, store, "f".repeat(64))).possess.put(strayKey, strayRow, unfenced);
   daemonLog.length = 0;
   const inc = await start();
   const hInc = await ask("artifactHolders");

@@ -4,7 +4,7 @@
  */
 import type { ArtifactStore, ArtifactStoreInspection } from "@cotal-ai/core";
 import {
-  directMaterialFingerprint, readArtifactIndexAdopt, readArtifactStoreBinding, readArtifactStoreProof, readArtifactStoreResidue, readArtifactStoreRetained, readDirectMaterialSnapshot, snapshotProofMismatch, presentationOf, writeResult,
+  directMaterialFingerprint, readArtifactStoreBinding, readArtifactStoreProof, readArtifactStoreResidue, readArtifactStoreRetained, readDirectMaterialSnapshot, snapshotProofMismatch, presentationOf, writeResult,
   type ArtifactStoreRetainedRecord, type Report,
 } from "@cotal-ai/workspace";
 import type { ArtifactsValues } from "./artifacts-store.js";
@@ -56,7 +56,6 @@ export async function showStore(values: ArtifactsValues): Promise<void> {
   const retained = direct ? undefined : await readArtifactStoreRetained(t.store, t.space);
   const kept = retained !== undefined && retained !== "does not parse" ? retained : undefined;
   const residue = await readArtifactStoreResidue(t.store, t.space);
-  const adoption = await readArtifactIndexAdopt(t.store, t.space);
   const serve = await askServeState(t);
   const holders = serve === undefined ? undefined : await askHolders(t);
   const result = {
@@ -67,14 +66,12 @@ export async function showStore(values: ArtifactsValues): Promise<void> {
     ...(proof !== undefined ? { lastBindProof: proof } : {}),
     ...(kept !== undefined ? { kept: { store: kept.store, kinds: kept.kinds, configId: kept.configId, at: kept.at, inUse: false } } : {}),
     ...(residue !== undefined ? { residue } : {}),
-    ...(adoption !== undefined ? { adoption } : {}),
     daemon: serve === undefined ? { reachable: false } : { reachable: true, serveState: serve, ...(holders && !("unanswered" in holders) ? { holders } : {}) },
   };
   const named = (configId: string): string | undefined =>
     [proof && !("state" in proof) ? proof : undefined, kept].find((r) => r !== undefined && r.configId === configId)?.store;
   const blocks = showBlocks(t.space, bound, settings, proof, residue, serve, holders, named);
   if (kept !== undefined) blocks.push({ kind: "lines", lines: [keptLine(kept)] });
-  if (adoption !== undefined) blocks.push({ kind: "lines", lines: [adoption.state === "requested" ? "Older index rows are adopted at the delivery daemon's next start." : `Older index rows adopted ${adoption.at}: ${adoption.adopted ?? 0}${adoption.left ? `; ${adoption.left} stay unused` : ""}.`] });
   writeResult(presentationOf(values), { command: "artifacts", target, result }, (): Report => ({ sections: [{ title: "Artifact store", blocks }] }));
 }
 
@@ -118,7 +115,7 @@ function showBlocks(space: string, bound: string | undefined, settings: Artifact
     if (s.proofFailed === true) lines.push("The store failed its last daily proof; new links are refused until it proves again.");
   } else rows.push(["Daemon", `not serving artifacts: ${String(serve.cause)}`]);
   if (holders !== undefined && !("unanswered" in holders)) {
-    const owner = holders.marker === null ? "belongs to jetstream"
+    const owner = holders.marker === null ? (holders.live === 0 ? "holds nothing live" : "belongs to jetstream")
       : `belongs to a direct store${named(holders.marker.configId) ? ` (${named(holders.marker.configId)})` : ""} at configId ${holders.marker.configId.slice(0, 12)}`;
     rows.push(["Index", owner]);
     rows.push(["Live rows", `${holders.capped ? "at least " : ""}${holders.live}`]);

@@ -21,6 +21,7 @@
  * channel must be in BOTH the live `allowSubscribe` and the mint-time ceiling. The gate runs before
  * any index read, and every refusal before an effect says `not-executed`.
  */
+import { randomBytes } from "node:crypto";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
@@ -34,12 +35,11 @@ import {
   type ArtifactStore, type ArtifactStoreSpace, type NativeConnectionBinding,
 } from "@cotal-ai/core";
 import {
-  ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, artifactIndexKey, daemonEndpointKey, readDirectMaterialSnapshot, snapshotMaterialReader, snapshotProofMismatch,
+  ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, artifactIndexKey, daemonEndpointKey, readArtifactIndexKey, readDirectMaterialSnapshot, snapshotMaterialReader, snapshotProofMismatch,
   type ArtifactStoreResidueRecord,
 } from "@cotal-ai/workspace";
 import { attachmentKeyDigest, channelAttachmentsFilter, concreteChannel } from "./artifact-keys.js";
 import { ArtifactIndex } from "./artifact-index.js";
-import { adoptIfRequested } from "./artifact-index-adopt.js";
 import { IndexSeal, IndexTails, openIndex, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
 import { DirectObjects } from "./artifact-direct-objects.js";
 import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals } from "./artifact-verbs.js";
@@ -178,18 +178,15 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       const { material, bound } = await stageMaterial(store, ctx);
       const objects = openStore(store, ctx.space, data.nc, sweeper.nc, material);
       candidate = objects;
-      const written = await proveStreams(data.nc, artifactIndexStreamNames(ctx.space), "artifact-data");
+      await proveStreams(data.nc, artifactIndexStreamNames(ctx.space), "artifact-data");
       stillOurs("before the artifact index key");
-      // An index that never held a message is a new one: its key is new too, so no row of the index it
-      // replaced can pass in it.
-      const seal = indexSeal(ctx.space, await artifactIndexKey(ctx.store, ctx.space, { fresh: installed === undefined && written === 0 }), store, bound);
+      const seal = indexSeal(ctx.space, await artifactIndexKey(ctx.store, ctx.space), store, bound);
       const dataKv = await openIndex(data.nc, ctx.space, seal, tails);
       const sweepKv = await openIndex(sweeper.nc, ctx.space, seal, tails);
       const change: StoreChangeContext = {
         space: ctx.space, bound, kv: sweepKv, store: ctx.store,
         now: () => Date.now(), log: ctx.log, stillOurs,
       };
-      if (installed === undefined) await adoptIfRequested(change, dataKv);
       const ownership = await judgeOwnership(change, installed === undefined);
       await objects.prove((what) => stillOurs(`before ${what} of the store's bind proof`));
       await proveStreams(sweeper.nc, artifactIndexStreamNames(ctx.space), "artifact-sweeper");
@@ -369,8 +366,9 @@ async function holdersAnswer(ctx: ServedEndpointContext, store: ArtifactStore, i
   if (installedKv !== undefined) return { ...holdersOf(await readIndex(installedKv), Date.now()), serving: store.name };
   const conn = await openSweeper();
   try {
-    // The answer counts rows of every store, so the store named here changes nothing.
-    const seal = new IndexSeal(ctx.space, await artifactIndexKey(ctx.store, ctx.space), store.name);
+    // The answer counts rows of every store, so the store named here changes nothing. Without a key no row
+    // was ever tagged, and a key of this request's own says the same of every value. Nothing is written.
+    const seal = new IndexSeal(ctx.space, await readArtifactIndexKey(ctx.store, ctx.space) ?? randomBytes(32), store.name);
     return { ...holdersOf(await readIndex(await openIndex(conn.nc, ctx.space, seal, new IndexTails())), Date.now()), serving: null };
   }
   finally { await drainAndClose(conn.nc).catch(() => {}); }
@@ -425,14 +423,11 @@ async function boundStore(store: ArtifactStore, space: string, material: (kind: 
 }
 
 /** One STREAM.INFO per stream, on this connection: each proves the stream exists and this credential may
- *  reach it. The first failure names the stream. Returns the sum of their last sequences: 0 when none
- *  ever held a message. */
-async function proveStreams(nc: NatsConnection, streams: readonly string[], label: string): Promise<number> {
+ *  reach it. The first failure names the stream. */
+async function proveStreams(nc: NatsConnection, streams: readonly string[], label: string): Promise<void> {
   const jsm = await jetstreamManager(nc, { checkAPI: false });
-  let written = 0;
   for (const stream of streams) {
-    try { written += (await jsm.streams.info(stream)).state.last_seq; }
+    try { await jsm.streams.info(stream); }
     catch (e) { throw new Error(`${label} cannot read stream ${stream} (${(e as Error).message})`); }
   }
-  return written;
 }

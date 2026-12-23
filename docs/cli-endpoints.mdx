@@ -53,11 +53,10 @@ provisions the space has bound. Run it from the space's root on the broker host.
 ```bash
 cotal artifacts store [show] [--json|--plain]
 cotal artifacts store unbind [-y]
-cotal artifacts store adopt [-y]
 ```
 
 `unbind` moves the space back to `jetstream`, and refuses while the store being left still holds live
-artifacts. `adopt` brings back files sent before an upgrade to the release that tags index rows. See the
+artifacts. See the
 [full reference](cli-services.mdx#artifacts-store).
 
 ## Endpoints

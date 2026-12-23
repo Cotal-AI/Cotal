@@ -17,15 +17,16 @@
  *     `=d.<digestToken>.>` and the reservation family `<digestToken>.>`. A store that takes bytes
  *     directly runs its own passes here instead (`artifact-direct-sweep.ts`), claim first.
  *
- * A refused value (`artifact-index-rows.ts`) keeps bytes, because the row it stands in for may have
- * held them: on an attachment until it is replaced, in the reservation bucket for a bounded time, after
- * which pass 2 deletes it.
+ * A refused value (`artifact-index-rows.ts`) on an attachment or a reservation keeps bytes, because the
+ * row it stands in for may have held them. The sweep deletes only rows of the service's own, so it keeps
+ * them until a new row replaces the value.
  *
  * The sweep reaches the bytes only through the artifact store it is handed: its inventory, and its
  * two removal steps. It reads no object bytes and writes none.
  */
 import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
-import { isStored, REFUSED_HOLD_MS, type IndexSet } from "./artifact-index-rows.js";
+import { isStored, type IndexSet } from "./artifact-index-rows.js";
+import { deleteAt } from "./artifact-direct-index.js";
 import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyChannel, isIndexKey, parseAttachmentKey } from "./artifact-keys.js";
 import type { AttachmentRow, PossessionRow, ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
@@ -57,7 +58,6 @@ export interface SweepReport {
   tombstoned: number;
   tombstonesDeleted: number;
   reservationsDeleted: number;
-  refusedDeleted: number;
   unconfirmedCommits: number;
   digestsReclaimed: number;
   direct?: DirectSweepReport;
@@ -74,7 +74,7 @@ function splitPrincipalKey(key: string): { digest: string; principal: string; li
 /** One sweep, all four passes. */
 export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   const now = deps.now?.() ?? Date.now();
-  const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, refusedDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0 };
+  const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0 };
 
   // Pass 1: lapse attachments, and delete old tombstones.
   for (const e of await deps.kv.attach.live()) {
@@ -86,29 +86,29 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       const cur = await deps.kv.attach.one(e.key);
       if (cur?.operation !== "PUT") return;
       const live = cur.json<AttachmentRow>();
+      // The index row goes at the revision read before its channel row changed, so one a new attachment
+      // wrote meanwhile stays.
+      const indexKey = attachmentIndexKey(digest, channel);
+      const idx = await deps.kv.attach.one(indexKey);
+      const dropIndexRow = async (what: string) => { if (idx?.operation === "PUT") await deleteAt(deps.kv.attach, indexKey, idx.revision, deps.fence, what); };
       if (live.state === "attached" && !live.pinned && live.expiresAt <= now) {
         // Tombstone first, then drop its index row (plan obligation 1, S19): an expired row is not a
         // live attachment, so its bytes are reclaimed on schedule while fetch still says `artifact expired`.
         await deps.kv.attach.update(e.key, { ...live, state: "expired", expiresAt: now + ARTIFACT_ATTACHMENT_TTL_MS }, cur.revision, () => deps.fence("the attachment tombstone"));
-        await deps.kv.attach.delete(attachmentIndexKey(digest, channel), { guard: () => deps.fence("the tombstone's index row delete") });
+        await dropIndexRow("the tombstone's index row delete");
         report.tombstoned++;
       } else if (live.state === "expired" && live.expiresAt <= now) {
-        await deps.kv.attach.delete(e.key, { guard: () => deps.fence("the tombstone delete") });
-        await deps.kv.attach.delete(attachmentIndexKey(digest, channel), { guard: () => deps.fence("the tombstone's index row delete") });
+        if (!(await deleteAt(deps.kv.attach, e.key, cur.revision, deps.fence, "the tombstone delete"))) return;
+        await dropIndexRow("the tombstone's index row delete");
         report.tombstonesDeleted++;
       }
     });
   }
 
-  // Pass 2: lapsed reservations, and refused values past their hold.
-  for (const e of await deps.kv.reserve.scan()) {
-    if (e.operation === "REFUSED" && now - e.storedAt >= REFUSED_HOLD_MS) {
-      try { await deps.kv.reserve.delete(e.key, { guard: () => deps.fence("the refused value's delete"), previousSeq: e.revision }); }
-      catch (err) { if (isCasLoss(err)) continue; throw err; }
-      report.refusedDeleted++;
-    }
+  // Pass 2: lapsed reservations.
+  for (const e of await deps.kv.reserve.live()) {
     const k = splitPrincipalKey(e.key);
-    if (k === undefined || e.operation !== "PUT" || e.json<ReservationRow>().deadline > now) continue;
+    if (k === undefined || e.json<ReservationRow>().deadline > now) continue;
     await deps.locks.run(k.digest, async () => {
       const cur = await deps.kv.reserve.one(e.key);
       if (cur?.operation !== "PUT") return;
@@ -138,7 +138,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
 
   // Passes 3 and 4: every digest anything names, reclaimed when nothing live holds it.
   const candidates = new Set<string>();
-  for (const e of (await deps.kv.possess.scan()).filter(isStored)) { const k = splitPrincipalKey(e.key); if (k) candidates.add(k.digest); }
+  for (const e of await deps.kv.possess.live()) { const k = splitPrincipalKey(e.key); if (k) candidates.add(k.digest); }
   for (const d of await deps.objects.digests()) candidates.add(d);
   for (const digest of candidates) {
     await deps.locks.run(digest, async () => {
@@ -150,11 +150,12 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         const row = await deps.kv.attach.one(attachmentKey(channel, digest));
         // An expired tombstone holds nothing: only an `attached` row, or a refused one, keeps the bytes.
         if (row?.operation === "REFUSED" || (row?.operation === "PUT" && row.json<AttachmentRow>().state === "attached")) return;
-        await deps.kv.attach.delete(idx.key, { guard: () => deps.fence("the orphan index delete") });
+        // One written again since the scan belongs to an attachment being made: judge the digest next pass.
+        if (idx.operation === "PUT" && !(await deleteAt(deps.kv.attach, idx.key, idx.revision, deps.fence, "the orphan index delete"))) return;
       }
       if ((await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some(isStored)) return;
       await deps.hold?.("reclaim-decided", digest);
-      for (const p of (await deps.kv.possess.scan(digestPrincipalFilter(digest))).filter(isStored))
+      for (const p of await deps.kv.possess.live(digestPrincipalFilter(digest)))
         await deps.kv.possess.delete(p.key, { guard: () => deps.fence("the possession row delete") });
       // The store runs the fence immediately before each removal's effect (E18).
       await deps.objects.removeRecord(digest, deps.fence);

@@ -5,16 +5,15 @@
  * An older index is made by taking the tag off every row the daemon wrote and storing the rest again, which
  * is byte for byte what an earlier release stored.
  *
- *  - Default store: the daemon serves, gives no older file, lists none, keeps the bytes, and logs the
- *    command. After the operator's request the next start accepts the rows and the file opens. The request
- *    counts once: a value planted later stays refused at the start after it.
- *  - A tagged value whose tag does not hold is never accepted, and the outcome counts it.
- *  - Direct store: with an older generation marker the daemon refuses the store and deletes nothing; after
- *    the request it serves the same generation, and the file opens. A request cut half way is finished by the
- *    next start. A marker anything else replaced is written again from the daemon's own pointers. With no
- *    pointer of its own to go by, a marker naming an unknown store is refused and nothing is accepted.
- *  - The key: it stays across starts, and an index that was deleted and made again gets a new one, so a row
- *    of the index before it is refused at the very position it was written at.
+ *  - Default store: the daemon serves, gives no older file, lists none and keeps every value. New files work.
+ *    An older file opens again once its sender put the bytes again and confirmed the message it was sent in.
+ *  - Direct store: the same, with no operator step. New uploads go under a new generation, and no older
+ *    object is removed.
+ *  - A generation marker anything else replaced or deleted closes no file: the kept pointers name their own
+ *    generation, new uploads get another one, and the index still belongs to its store.
+ *  - The key: it stays across starts. An index that was deleted and made again takes no row of the one before
+ *    it, at the very position it was written at. When the key is lost, no row is used, and an older file
+ *    opens again once its sender attached it again. A read of the index for an operator writes no key.
  */
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -30,17 +29,17 @@ import {
   mintMembershipObserverCreds, newIdentity, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig, setupSpaceStreams, type ArtifactsListOutput, type SecretStore,
 } from "@cotal-ai/core";
 import {
-  ARTIFACT_INDEX_KEY_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, artifactIndexAdoptRequest, askArtifactsEndpoint, bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey,
-  deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, readArtifactIndexAdopt,
+  ARTIFACT_INDEX_KEY_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, askArtifactsEndpoint, bootstrapDaemonEndpoint, clearArtifactStoreBinding, connectionEvictorCredsKey, daemonEndpointKey,
+  deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey,
 } from "@cotal-ai/workspace";
 import { referenceConfigId, referenceServer, stopReferenceServers } from "@cotal-ai/reference-direct-store";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
-import { attachmentIndexKey, attachmentKey, directGenerationKey } from "../src/artifact-keys.js";
+import { attachmentIndexKey, directGenerationKey } from "../src/artifact-keys.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 14;
+const EXPECTED_CELLS = 13;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -56,14 +55,14 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const sha = (b: Uint8Array) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
 const refusal = async (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => `!${e.message}`);
 
-const rootA = mkdtempSync(join(tmpdir(), "adopt-ref-"));
+const rootA = mkdtempSync(join(tmpdir(), "upgrade-ref-"));
 const A = { root: rootA, port: await pickFreePort() };
 const objectServer = await referenceServer(A);
 
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
-const broker = await createBrokerAuth("artifacts-index-adopt");
-const space = `artadopt-${Date.now()}`;
+const broker = await createBrokerAuth("artifacts-index-upgrade");
+const space = `artupgrade-${Date.now()}`;
 const account = await createSpaceAccountAuth(broker, space);
 const auth = composeSpaceAuth(broker, account);
 const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
@@ -106,14 +105,14 @@ try {
     await stop();
     daemonLog.length = 0;
     handle = await startDeliveryService({
-      context: { accountPublicKey: account.account.pub, lifecycleUid: `artadopt-${++gen}` },
+      context: { accountPublicKey: account.account.pub, lifecycleUid: `artupgrade-${++gen}` },
       space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, `state-${gen}`), endpoints: [ARTIFACTS_ENDPOINT],
     });
     return refusal(bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!()));
   };
   const holders = () => askArtifactsEndpoint({ space, servers, auth }, "artifactHolders") as Promise<Record<string, unknown>>;
 
-  const channel = "work.adopt";
+  const channel = "work.upgrade";
   const agentOf = async (actor: string) => {
     const uid = mintLifecycleUid();
     const principal = { owner: DEV_OWNER, actor };
@@ -127,11 +126,19 @@ try {
     await ep.start();
     return ep;
   };
+  const sent = new Map<string, { ep: CotalEndpoint; bytes: Uint8Array; seq: number }>();
   const share = async (ep: CotalEndpoint, bytes: Uint8Array) => {
     const put = await putArtifact(ep, bytes, { name: "f.bin", mediaType: "application/octet-stream" });
     const posted = await ep.multicastWithAck("f", { channel, parts: [{ kind: "artifact", name: "f.bin", mediaType: "application/octet-stream", digest: put.digest, size: put.size }] });
     await confirmAttach(ep, { digest: put.digest, channel, seq: posted.seq });
+    sent.set(put.digest, { ep, bytes, seq: posted.seq });
     return put.digest;
+  };
+  /** The sender puts the same bytes again and confirms the message the file was first sent in. */
+  const attachAgain = async (digest: string) => {
+    const { ep, bytes, seq } = sent.get(digest)!;
+    await putArtifact(ep, bytes, { name: "f.bin", mediaType: "application/octet-stream" });
+    await confirmAttach(ep, { digest, channel, seq });
   };
   const opens = (ep: CotalEndpoint, digest: string) => fetchArtifact(ep, digest, channel).then((r) => (sha(r.bytes) === digest ? "ok" : "other bytes"), (e: Error) => `!${e.message}`);
   const listed = async (ep: CotalEndpoint) => {
@@ -165,7 +172,7 @@ try {
   };
   const all = async () => JSON.stringify((await Promise.all((["possess", "reserve", "attach"] as const).map(entries))).map((l) => l.map((e) => [e.key, e.revision]).sort()));
   const keyNow = () => store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_INDEX_KEY_KIND));
-  const adoptLine = () => daemonLog.filter((l) => l.includes(`cotal artifacts store adopt --space ${space}`)).length;
+  const unusedLines = () => daemonLog.filter((l) => /artifact index (is|are) not used/.test(l)).length;
 
   // ---- the default store ----
   await start();
@@ -174,32 +181,21 @@ try {
   const keyAtFirst = await keyNow();
   const openedBefore = await opens(bob, first);
   await stop();
-  await age();
+  const aged = await age();
+  const agedIndex = await all();
   const older = await start();
   const olderOpens = await opens(bob, first), olderList = await listed(bob);
   const olderHolders = await holders();
-  check("an index from an earlier release: the daemon serves, opens and lists none of its files, counts them as live, and logs the command once",
-    openedBefore === "ok" && older === "ok" && olderOpens !== "ok" && olderList.length === 0 && (olderHolders.live as number) > 0 && adoptLine() === 1,
-    { openedBefore, older, olderOpens, olderList, olderHolders, lines: adoptLine() });
+  check("an index from an earlier release: the daemon serves, opens and lists none of its files, says once how many values it does not use, counts none as live, and leaves every one",
+    openedBefore === "ok" && older === "ok" && olderOpens !== "ok" && olderList.length === 0 && olderHolders.live === 0 && olderHolders.consistent === true
+      && unusedLines() === 1 && daemonLog.some((l) => l.includes(`${aged} values in space ${space}'s artifact index are not used`)) && (await all()) === agedIndex,
+    { openedBefore, older, olderOpens, olderList, olderHolders, aged, lines: daemonLog.filter((l) => /not used/.test(l)) });
   const newer = await share(alice, randomBytes(9_000));
   check("beside them, a file shared now works", await opens(bob, newer) === "ok");
-
-  // A value with a tag that does not hold, for a file nobody attached here.
-  const unattached = await putArtifact(alice, randomBytes(7_000), { name: "secret.bin", mediaType: "application/octet-stream" });
-  const lent = (await entries("attach")).find((e) => e.key === attachmentKey(channel, newer))!;
-  await kv.attach.put(attachmentKey(channel, unattached.digest), lent.value);
-  await artifactIndexAdoptRequest(store, space);
-  const adopted = await start();
-  const record = await readArtifactIndexAdopt(store, space);
-  const adoptedOpens = [await opens(bob, first), await opens(bob, newer)];
-  check("after the operator's request, the next start accepts the older rows and the file opens again",
-    adopted === "ok" && adoptedOpens.every((o) => o === "ok") && record?.state === "done" && (record.adopted ?? 0) >= 3 && daemonLog.some((l) => /adopted \d+ older index rows/.test(l)), { adopted, adoptedOpens, record });
-  check("a value whose tag does not hold is not accepted by it, and the outcome counts it", (await opens(bob, unattached.digest)) !== "ok" && record?.left === 1, record);
-
-  await kv.attach.put(attachmentKey(channel, unattached.digest), JSON.stringify({ state: "attached", confirmerLifecycleUid: "x", name: "f", mediaType: "x/y", size: 7_000, createdAt: Date.now(), expiresAt: Date.now() + 1e9, pinned: true }));
+  await attachAgain(first);
+  check("an older file opens again, in the message it was sent in, once its sender attached it again", await opens(bob, first) === "ok");
   await start();
-  check("a request counts once: an untagged value written after it is refused at the start that follows", (await opens(bob, unattached.digest)) !== "ok" && (await opens(bob, first)) === "ok" && adoptLine() === 1);
-  check("the key stays the same across starts", keyAtFirst !== undefined && (await keyNow()) === keyAtFirst);
+  check("both open after a restart, under the same key", (await opens(bob, first)) === "ok" && (await opens(bob, newer)) === "ok" && keyAtFirst !== undefined && (await keyNow()) === keyAtFirst);
 
   // ---- a direct store ----
   await stop();
@@ -207,48 +203,65 @@ try {
   await bindReference(store, space, A);
   const direct = await start();
   const kept = await share(alice, randomBytes(40_000));
-  const markerOf = async () => (await entries("possess")).find((e) => e.key === directGenerationKey())?.json<{ configId: string; generation: string }>();
+  const markerOf = async () => (await entries("possess")).find((e) => e.key === directGenerationKey())?.json<{ configId: string; generation: string; auth?: unknown }>();
   const generation = (await markerOf())!.generation;
   await stop();
   await age();
-  const objectsBefore = objectServer.list("objects/").length, indexBefore = await all();
+  const objects = () => objectServer.list("objects/").map((o) => o.key).sort();
+  const objectsBefore = objects();
   const olderDirect = await start();
-  const refusedHolders = await holders();
-  check("a direct store whose generation marker is from an earlier release is refused, naming the command; no row and no object goes",
-    direct === "ok" && olderDirect !== "ok" && /was not written by this service; nothing was served or removed/.test(olderDirect) && olderDirect.includes(`cotal artifacts store adopt --space ${space}`)
-      && refusedHolders.serving === null && (await all()) === indexBefore && objectServer.list("objects/").length === objectsBefore, { direct, olderDirect, refusedHolders });
-  await artifactIndexAdoptRequest(store, space);
-  const directAdopted = await start();
-  check("after the request it serves the generation it had, and the file opens",
-    directAdopted === "ok" && (await markerOf())?.generation === generation && (await opens(bob, kept)) === "ok" && (await readArtifactIndexAdopt(store, space))?.left === 0, { directAdopted, record: await readArtifactIndexAdopt(store, space) });
+  const keptOpens = await opens(bob, kept);
+  const directNew = await share(alice, randomBytes(12_000));
+  const m1 = await markerOf();
+  check("a direct store with an index from an earlier release serves with no operator step: the older file does not open, a new one does, under a new generation, and every older object is still there",
+    direct === "ok" && olderDirect === "ok" && keptOpens !== "ok" && (await opens(bob, directNew)) === "ok" && m1?.auth !== undefined && m1.generation !== generation && m1.configId === referenceConfigId(A)
+      && objectsBefore.length > 0 && objectsBefore.every((k) => objects().includes(k)), { direct, olderDirect, keptOpens, generation, m1 });
+  await attachAgain(kept);
+  check("the older file opens again there once its sender attached it again", await opens(bob, kept) === "ok");
 
-  await stop();
-  // As a cut leaves it: the marker and the pointers tagged, the rest not yet, the request still open.
-  await age((b, key) => b === "possess" && key.startsWith("="));
-  await artifactIndexAdoptRequest(store, space);
-  const finished = await start();
-  check("a request cut half way is finished by the next start", finished === "ok" && (await opens(bob, kept)) === "ok" && (await readArtifactIndexAdopt(store, space))?.state === "done", finished);
-
+  // ---- the generation marker replaced, then deleted ----
   await kv.possess.put(directGenerationKey(), JSON.stringify({ configId: "f".repeat(64), generation: "0".repeat(16) }));
-  const replaced = await start();
-  await artifactIndexAdoptRequest(store, space);
-  const mended = await start();
-  const m = await markerOf();
-  check("a marker anything else replaced stops the store, and the request writes it again from the daemon's own pointers",
-    replaced !== "ok" && mended === "ok" && m?.generation === generation && m.configId === referenceConfigId(A) && (await opens(bob, kept)) === "ok", { replaced, mended, m });
+  const openReplaced = [await opens(bob, kept), await opens(bob, directNew)];
+  const ownerReplaced = await holders();
+  const afterReplaced = await share(alice, randomBytes(6_000));
+  const m2 = await markerOf();
+  check("with the marker replaced by anything else, files still open, the index still belongs to its store, and a new upload gets a generation of its own",
+    openReplaced.every((o) => o === "ok") && (ownerReplaced.marker as { configId?: string } | null)?.configId === referenceConfigId(A) && ownerReplaced.consistent === true
+      && (await opens(bob, afterReplaced)) === "ok" && m2?.auth !== undefined && m2.generation !== m1?.generation && m2.generation !== "0".repeat(16), { openReplaced, ownerReplaced, m2 });
+  await kv.possess.delete(directGenerationKey());
+  const restarted = await start();
+  const openDeleted = [await opens(bob, kept), await opens(bob, directNew), await opens(bob, afterReplaced)];
+  check("with the marker deleted, a restart serves every file", restarted === "ok" && openDeleted.every((o) => o === "ok") && (await markerOf()) === undefined, { restarted, openDeleted });
+  await clearArtifactStoreBinding(store, space);
+  const leaving = await start();
+  await bindReference(store, space, A);
+  const backAgain = await start();
+  check("and the space cannot leave the store while they are live: the refusal names it by its configId",
+    leaving !== "ok" && /would make them unreachable/.test(leaving) && leaving.includes(referenceConfigId(A).slice(0, 12)) && backAgain === "ok" && (await opens(bob, kept)) === "ok", { leaving, backAgain });
 
+  // ---- the key lost ----
   await stop();
-  await age();
-  await kv.possess.put(directGenerationKey(), JSON.stringify({ configId: "f".repeat(64), generation: "0".repeat(16) }));
-  await artifactIndexAdoptRequest(store, space);
-  const unknown = await start();
-  check("with no pointer of the daemon's own, a marker naming a store this space's records do not name is refused, nothing is accepted, and the request stays open",
-    unknown !== "ok" && /does not say where its files are stored in a way this space's records confirm; nothing was adopted/.test(unknown)
-      && (await entries("possess")).every((e) => !("auth" in e.json<Record<string, unknown>>())) && (await readArtifactIndexAdopt(store, space))?.state === "requested", { unknown });
+  const indexKey = daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_INDEX_KEY_KIND);
+  await store.delete(indexKey);
+  const keyless = await start();
+  const keylessOpens = await opens(bob, kept);
+  await attachAgain(kept);
+  check("with the key lost the daemon makes another, uses no row under the old one, and a file opens again once its sender attached it again",
+    keyless === "ok" && keylessOpens !== "ok" && (await keyNow()) !== undefined && (await keyNow()) !== keyAtFirst && unusedLines() === 1 && (await opens(bob, kept)) === "ok", { keyless, keylessOpens });
+  {
+    // Nothing serves, because the store is unreachable at start; the operator's read then opens the index itself.
+    await stop();
+    objectServer.faults.stopped = true;
+    await start();
+    await store.delete(indexKey);
+    const read = await holders();
+    const written = await keyNow();
+    objectServer.faults.stopped = false;
+    check("an operator's read of the index with no key answers, uses no row, and writes no key", read.serving === null && read.live === 0 && written === undefined, { read, written: written !== undefined });
+  }
 
   // ---- an index deleted and made again ----
   await stop();
-  await store.delete(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, "index-adopt.json"));
   const teardown = await mintCreds(auth, newIdentity(), "teardown", { lifecycleUid: mintLifecycleUid(), transferStreams: [] });
   const tnc = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(teardown)), inboxPrefix: `_INBOX_${idFromCreds(teardown)}` });
   conns.push(tnc);
@@ -260,8 +273,6 @@ try {
   };
   await remake();
   const remade = await start();
-  const keyAfter = await keyNow();
-  check("an index that was deleted and made again gets a new key", remade === "ok" && keyAfter !== undefined && keyAfter !== keyAtFirst, { remade });
   // The same first writes in both indexes put the attachment at the same position of its stream.
   const again = await share(alice, randomBytes(5_000));
   const was = (await entries("attach")).map((e) => ({ key: e.key, value: e.value, revision: e.revision })).sort((x, y) => x.revision - y.revision);
@@ -273,7 +284,7 @@ try {
   const now = (await entries("attach")).map((e) => ({ key: e.key, revision: e.revision })).sort((x, y) => x.revision - y.revision);
   const samePlace = JSON.stringify(was.map(({ key, revision }) => ({ key, revision }))) === JSON.stringify(now);
   check("a row of the index before it, stored again at the position it had, opens nothing",
-    openedThen === "ok" && samePlace && was.some((e) => e.key === attachmentIndexKey(again, channel)) && (await opens(bob, again)) !== "ok" && (await listed(bob)).length === 0, { openedThen, samePlace, was: was.length });
+    remade === "ok" && openedThen === "ok" && samePlace && was.some((e) => e.key === attachmentIndexKey(again, channel)) && (await opens(bob, again)) !== "ok" && (await listed(bob)).length === 0, { openedThen, samePlace, was: was.length });
   const leaks = [...store.values.entries()].filter(([k]) => k.endsWith(`/${ARTIFACT_INDEX_KEY_KIND}`)).some(([, v]) => daemonLog.some((l) => l.includes(v.trim())));
   check("the key appears in no log line", !leaks);
 } catch (e) {

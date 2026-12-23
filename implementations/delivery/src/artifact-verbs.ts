@@ -350,7 +350,7 @@ export class ArtifactVerbs {
       const possessed = p !== undefined && (epoch === undefined ? this.deps.direct?.() === undefined : (p.value as { pointerEpoch?: string }).pointerEpoch === epoch);
       const holds = possessed || row.value.confirmerLifecycleUid === caller.uid;
       if (!holds) throw refused();
-      if (!(await index.pin(channel, args.digest, fence.guard))) throw refused();
+      await index.pin(channel, args.digest, row, fence.guard);
     });
     fence.reply("the pin reply");
     return {};

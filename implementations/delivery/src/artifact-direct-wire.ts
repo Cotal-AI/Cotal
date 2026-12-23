@@ -10,7 +10,7 @@ import { isDirect, type DirectObjects } from "./artifact-direct-objects.js";
 import { directSweep } from "./artifact-direct-sweep.js";
 import type { IndexSet } from "./artifact-index-rows.js";
 import { DIRECT_UPLOAD_FILTER, directUploadId } from "./artifact-keys.js";
-import { DIRECT, type DirectDeps } from "./artifact-direct.js";
+import { inOtherStore, type DirectDeps } from "./artifact-direct.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 
 /** Lives as long as the endpoint. */
@@ -37,9 +37,7 @@ export async function attachDirect(set: SetLike, data: IndexSet, state: DirectSt
   // The space's artifacts live in the store its generation marker names. A candidate over another
   // store is refused here, before it is installed: nothing reads, signs or sweeps through it.
   const marker = await index.generation();
-  if (marker.value === undefined && marker.refused) throw new Error(DIRECT.generationRefused);
-  if (marker.value !== undefined && marker.value.configId !== set.objects.direct.configId)
-    throw new Error(`the space's artifacts are in another store (${marker.value.configId.slice(0, 12)}); put that store back, or clean the space's store`);
+  if (marker.value === undefined && marker.otherStore !== undefined) throw new Error(inOtherStore(marker.otherStore));
   set.objects.bindIndex(index);
   set.directIndex = index;
   state.charges ??= new DirectCharges();

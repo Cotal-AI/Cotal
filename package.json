@@ -1509,7 +1509,7 @@
     "smoke:artifacts-direct": "pnpm --filter @cotal-ai/reference-direct-store build && tsx implementations/delivery/smoke/artifacts-direct.smoke.ts",
     "smoke:artifacts-direct-cuts": "pnpm --filter @cotal-ai/reference-direct-store build && tsx implementations/delivery/smoke/artifacts-direct-cuts.smoke.ts",
     "smoke:artifacts-index-rows": "tsx implementations/delivery/smoke/artifacts-index-rows.smoke.ts",
-    "smoke:artifacts-index-adopt": "pnpm --filter @cotal-ai/reference-direct-store build && tsx implementations/delivery/smoke/artifacts-index-adopt.smoke.ts",
+    "smoke:artifacts-index-upgrade": "pnpm --filter @cotal-ai/reference-direct-store build && tsx implementations/delivery/smoke/artifacts-index-upgrade.smoke.ts",
     "smoke:artifacts-store-change": "pnpm --filter @cotal-ai/reference-direct-store build && tsx implementations/delivery/smoke/artifacts-store-change.smoke.ts",
     "smoke:artifacts-store-cli:live": "pnpm --filter @cotal-ai/reference-direct-store build && tsx implementations/cli/smoke/artifacts-store-cli-live.smoke.ts",
     "smoke:up-serve:live": "tsx implementations/cli/smoke/up-serve-live.smoke.ts",

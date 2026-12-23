@@ -9,14 +9,14 @@
  *    last, so the bound store can start its own. A record written first keeps the left generation's
  *    identity, so a crash at any point is finished at the next start. Bytes are never touched.
  *
- * An index that breaks the ownership rule is neither refused nor taken over: it is served as before.
- * A direct store is refused while the marker that names its generation is one this service did not write:
- * serving would start a new generation and leave every kept object behind.
+ * An index with rows of two stores is neither refused nor taken over: it is served as before. A refused
+ * value (`artifact-index-rows.ts`) stands in the way of neither: it is counted in one log line and left
+ * where it is.
  */
 import type { SecretStore } from "@cotal-ai/core";
 import { readArtifactStoreProof, readArtifactStoreResidue, readArtifactStoreRetained, writeArtifactStoreResidue, type ArtifactStoreResidueRecord } from "@cotal-ai/workspace";
 import { JETSTREAM_ARTIFACT_STORE } from "./stores/jetstream-name.js";
-import { countKinds, holdersOf, leftRows, outsideScope, owns, readIndex, type ArtifactHolders, refusedOf, type BoundStore, type IndexSnapshot } from "./artifact-holders.js";
+import { countKinds, holdersOf, leftRows, otherGenerations, outsideScope, owns, readIndex, type ArtifactHolders, type BoundStore, type IndexSnapshot } from "./artifact-holders.js";
 import type { IndexSet } from "./artifact-index-rows.js";
 
 /** What the stage knows about the store it is binding and the space. */
@@ -50,14 +50,10 @@ function fixFor(space: string, h: ArtifactHolders, named: string | undefined): s
 /** Thrown when the bound store would orphan what the index holds. The message names the fix. */
 export class StoreChangeRefused extends Error {}
 
-/** The command that accepts rows written before rows were tagged. */
-export const adoptCommand = (space: string): string => `\`cotal artifacts store adopt --space ${space}\``;
-
 /** The one line about refused values an index holds, or undefined when it holds none. */
-function refusedLine(space: string, ix: IndexSnapshot): string | undefined {
-  const n = refusedOf(ix).length;
+function refusedLine(space: string, n: number): string | undefined {
   if (n === 0) return undefined;
-  return `${n} value${n === 1 ? "" : "s"} in space ${space}'s artifact index ${n === 1 ? "is" : "are"} not used, because this service did not write ${n === 1 ? "it" : "them"}. If this space served artifacts before index rows were tagged, its older files come back with ${adoptCommand(space)}`;
+  return `${n} value${n === 1 ? "" : "s"} in space ${space}'s artifact index ${n === 1 ? "is" : "are"} not used, because this service did not write ${n === 1 ? "it" : "them"} or wrote ${n === 1 ? "it" : "them"} before index rows were tagged. A file ${n === 1 ? "it stands" : "they stand"} for opens again once its sender attaches it again; stored bytes are kept`;
 }
 
 /** Read-only: classify the index against the bound store. Refuses (throws) only for a consistent index
@@ -65,10 +61,8 @@ function refusedLine(space: string, ix: IndexSnapshot): string | undefined {
 export async function checkOwnership(c: StoreChangeContext): Promise<OwnershipCheck> {
   const ix = await readIndex(c.kv);
   const h = holdersOf(ix, c.now());
-  const refused = refusedLine(c.space, ix);
+  const refused = refusedLine(c.space, ix.refused);
   if (refused !== undefined) c.log(`! artifacts: ${refused}`);
-  if (c.bound.direct && ix.marker?.refused)
-    throw new StoreChangeRefused(`the record of where space ${c.space}'s files are stored was not written by this service; nothing was served or removed. Run ${adoptCommand(c.space)}`);
   if (!h.consistent) {
     c.log(`! artifacts: space ${c.space}'s artifact index holds rows of two stores; store changes are refused until nothing is live and \`cotal clean store\` has run. Serving the bound store as before`);
     return { kind: "serve", holders: h };
@@ -77,7 +71,7 @@ export async function checkOwnership(c: StoreChangeContext): Promise<OwnershipCh
   if (h.live > 0) {
     const named = h.marker === null ? undefined : await storeNamedFor(c, h.marker.configId);
     const where = h.marker === null ? `the default store, ${JETSTREAM_ARTIFACT_STORE}` : `the direct store ${named === undefined ? "" : `${named} `}(configId ${h.marker.configId.slice(0, 12)})`;
-    throw new StoreChangeRefused(`space ${c.space} holds ${h.capped ? "at least " : ""}${h.live} live artifact row${h.live === 1 ? "" : "s"} in ${where}; this binding would make them unreachable. ${fixFor(c.space, h, named)}${refused === undefined ? "" : ` ${refused}.`}`);
+    throw new StoreChangeRefused(`space ${c.space} holds ${h.capped ? "at least " : ""}${h.live} live artifact row${h.live === 1 ? "" : "s"} in ${where}; this binding would make them unreachable. ${fixFor(c.space, h, named)}`);
   }
   // Nothing of another store to remove (a store not yet used since it was bound): the bound store owns it.
   if (leftRows(ix, leavingOf(h)).length === 0) return { kind: "serve", holders: h };
@@ -127,6 +121,8 @@ export async function takeOver(c: StoreChangeContext): Promise<void> {
   c.stillOurs("before the store-change record");
   await writeArtifactStoreResidue(c.store, c.space, rec);
   c.log(`• artifacts: space ${c.space} leaves ${describe(rec)}; removing its index rows (${counts(rec.planned)}); its bytes stay`);
+  const others = otherGenerations(ix, rec.generation);
+  if (others.length > 0) c.log(`! artifacts: space ${c.space} also leaves files in that store under generation${others.length === 1 ? "" : "s"} ${others.join(", ")}`);
   await removeAll(c, ix, rec);
 }
 
