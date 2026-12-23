@@ -71,7 +71,8 @@ registry.provide({ provides: commands("run", "r"), load: async () => {
 // The commands an agent or a script repeats. Each reads or writes one space through the auth
 // provider. Its refusals say which daemons the space has, so it also needs the process rows of all
 // three daemon packages, which load without the daemons.
-registry.provide({ provides: commands("who", "ps", "send", "history", "h", "whoami", "stop", "input"), load: async () => {
+const repeated = ["who", "ps", "send", "history", "h", "whoami", "stop", "input"];
+registry.provide({ provides: commands(...repeated), load: async () => {
   await import("@cotal-ai/cli/repeated");
   await import("@cotal-ai/manager/service-adapter");
   await import("@cotal-ai/delivery/service-adapter");
@@ -111,7 +112,8 @@ await runCli(registry, argv, {
   async prepare(word, help) {
     // Keep the recovery message available even when a command surface cannot load.
     if (word !== undefined && !help) installUpdateNotice(argv, currentVersion);
-    if (word !== undefined && registry.provides("command", word)) await registry.load("command", word);
+    const partial = word !== undefined && registry.provides("command", word) && !(repeated.includes(word) && await extensionAddsCommand());
+    if (partial) await registry.load("command", word);
     else await importing(...(Object.keys(surfaces) as Surface[]))();
     if (word === "update") await import("./daemon/update-entry.js");
     if (word === "logout" && !help) await import("./daemon/logout-entry.js");
@@ -126,6 +128,15 @@ await runCli(registry, argv, {
   },
   startupNotice: { release: releaseStartupInterrupt, handOver: handOverStartupInterrupt },
 });
+
+/** Whether an extension the operator installed adds a command. Every start warns about one that has the
+ *  name of a built-in command, and only the whole surface knows all of those names. An unreadable
+ *  inventory counts as yes. */
+async function extensionAddsCommand(): Promise<boolean> {
+  const { loadExtensionsManifest } = await import("@cotal-ai/workspace");
+  try { return loadExtensionsManifest().extensions.some((entry) => entry.source !== "seeded" && entry.commands.length > 0); }
+  catch { return true; }
+}
 
 /** Names from a hosted Manager's cached connector rows that this shell can run and the service
  *  reports missing, and only when `cotal daemon setup` can refresh this installation. No unexpired
