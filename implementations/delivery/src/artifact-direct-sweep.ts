@@ -53,8 +53,6 @@ export interface DirectSweepDeps {
   log: (line: string) => void;
   /** Ordered test barriers, awaited at named points. Absent in a running daemon. */
   hold?: (point: "claimed" | "rows-scanned" | "before-object-delete", digest: string) => Promise<void>;
-  /** A smaller {@link LAST_READ_MS}, for a test. Absent in a running daemon. */
-  lastReadMs?: number;
   /** A smaller {@link STRAY_BATCH}, for a test. Absent in a running daemon. */
   strayBatch?: number;
   /** The reconciler's publication barriers. */
@@ -74,8 +72,6 @@ export interface DirectSweepReport {
   chargesReleased: number;
 }
 
-/** How long the last read before a removal may take. The file opens for nobody meanwhile. */
-const LAST_READ_MS = 60 * 1000;
 /** The most stray stages, and the most stray copies, that one line of a sweep asks the store to remove. */
 const STRAY_BATCH = 1000;
 /** After how many late answers a line ends. */
@@ -235,14 +231,9 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
   return report;
 }
 
-/** Whether one of `holds` keeps the object of `digest` at `epoch`. */
-const holding = (holds: Pass["holds"], digest: string, epoch: string): boolean =>
-  holds.get(digest)?.some((r) => r === "refused" || r.objectEpoch === epoch) === true;
-
-/** Whether any channel or lifecycle holds a live attachment of the object kept for `digest` at `epoch`, as far as this
- *  pass's first read and the index rows say. */
+/** Whether any channel or lifecycle holds a live attachment of the object kept for `digest` at `epoch`. */
 async function attached(deps: Pass, digest: string, epoch: string): Promise<boolean> {
-  if (holding(deps.holds, digest, epoch)) return true;
+  if (deps.holds.get(digest)?.some((r) => r === "refused" || r.objectEpoch === epoch)) return true;
   for (const idx of (await deps.kv.attach.scan(digestIndexFilter(digest))).filter(isStored)) {
     let place: string;
     try { place = indexKeyPlace(digest, idx.key); } catch { continue; }
@@ -277,36 +268,19 @@ async function claimIfUnheld(deps: Pass, digest: string): Promise<boolean> {
   return resolveClaim(deps, digest);
 }
 
-/** What `read` gives, or a failure after `ms`. The read itself is not stopped. */
-async function within<T>(ms: number, read: () => Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([read(), new Promise<never>((_, fail) => { timer = setTimeout(() => fail(new Error("artifacts: reading who holds a file took too long")), ms); })]);
-  } finally { clearTimeout(timer); }
-}
-
 /** Resolve a `claiming` pointer, here or after a crash. A confirm on any daemon reads the pointer again
  *  after its insert and rolls back unless it is still `kept`, so once the pointer is `claiming` no new
  *  attachment can stay. An attachment that landed before that is seen here: the pointer goes back to
  *  `kept` and nothing is removed. Otherwise it becomes `deleting`, and only then may anything be removed.
- *  Their index rows are read first, which finds an attachment at once. Without one, the attachments
- *  themselves are read, all of them: the last word does not depend on an index row. When that fails or takes
- *  too long, the pointer goes back too, since the file opens for nobody while it is claimed.
  *  Returns whether the pointer is now `deleting`. */
 async function resolveClaim(deps: Pass, digest: string): Promise<boolean> {
   const key = directPointerKey(digest);
   const claim = await liveRow<PointerRow>(deps.kv.possess, key);
   if (claim === undefined || claim.value.state !== "claiming") return claim?.value.state === "deleting";
-  let back = true, unread: { why: unknown } | undefined;
-  try {
-    back = await within(deps.lastReadMs ?? LAST_READ_MS, async () =>
-      await attached(deps, digest, claim.value.epoch) || holding(await channelHolds(deps.kv.attach), digest, claim.value.epoch));
-  }
-  catch (why) { unread = { why }; }
+  const back = await attached(deps, digest, claim.value.epoch);
   const { claimedAt: _c, ...kept } = claim.value;
   const next: PointerRow = back ? { ...kept, state: "kept" } : { ...claim.value, state: "deleting" };
-  if ((await writeAt(deps.kv.possess, key, claim, next, deps.fence, back ? "returning the removal claim" : "confirming the removal claim")) === undefined) back = true;
-  if (unread !== undefined) throw unread.why;
+  if ((await writeAt(deps.kv.possess, key, claim, next, deps.fence, back ? "returning the removal claim" : "confirming the removal claim")) === undefined) return false;
   return !back;
 }
 
