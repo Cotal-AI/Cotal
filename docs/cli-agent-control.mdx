@@ -711,8 +711,10 @@ A lookup that fails or gets no answer is refused the same way, with exit 2, beca
 itself is sent only after it.
 
 `stop`, `input` and `attach` find a renamed agent by the name the roster shows. The name it was
-launched with also works, unless another agent shows that name. With `--on`, the command takes the
-agent that manager runs, even when an agent elsewhere shows the same name.
+launched with also works. If another agent shows that name, an open or static space refuses it as
+ambiguous, and a user sign-in space takes the agent launched with it. With `--on`, the command takes
+the agent that manager runs, even when an agent elsewhere shows the same name. When a user sign-in
+space has several managers, use the launch name or `--on`.
 
 When the manager refuses a stop, terminal input or first attach before anything ran, for example
 because the agent is not running or the caller may not control it, its reply carries

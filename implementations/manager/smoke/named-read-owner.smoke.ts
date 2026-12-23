@@ -344,6 +344,10 @@ try {
   answerInspect();
   for (const { command, result } of lost)
     check(`actual CLI ${command} whose inspect reply was lost is refused as not sent`, result.code === 2 && result.out.includes('"outcome":"refused"') && result.out.includes("TARGET_UNAVAILABLE") && result.out.includes("the request was not sent"), result);
+  for (const { command, result } of lost) {
+    const cause = (JSON.parse(result.out) as { error: { cause?: { code?: string; outcome?: string; detail?: { actionSubmitted?: boolean } } } }).error.cause;
+    check(`actual CLI ${command} reports the lookup's own cause, with no effect outcome made up`, cause?.code === "deadline-exceeded" && cause.outcome !== "not-executed" && cause.detail?.actionSubmitted === false, cause);
+  }
   const unsent = await cliAgent("agentStatus", "second");
   check("the seat those commands named is still running", unsent.code === 0 && unsent.out.includes('"name":"second"'), unsent);
   const controlStop = await cliAgent("stop", "twin-two");

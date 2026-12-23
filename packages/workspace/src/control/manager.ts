@@ -304,18 +304,18 @@ async function askManagerEp(
     // it runs, so the refusal can say which side is older.
     const refusing = undeclaredArgInstance(e);
     const managerVersion = refusing !== undefined && caller !== undefined ? await reportedManagerVersion(nc, space, caller, refusing, instanceId !== undefined) : undefined;
-    const failure = epRailFailure(client, e, instanceId === undefined ? pin : { instanceId }, managerVersion);
+    const failure: ManagerReply = { ...epRailFailure(client, e, instanceId === undefined ? pin : { instanceId }, managerVersion), ...(e instanceof EpEnvelopeError && e.outcome ? { nativeOutcome: e.outcome } : {}) };
     if (unread !== undefined) return unreadTarget(failure, unread);
-    return { ...failure, ...(refusing !== undefined ? { managerInstanceId: refusing } : {}), ...(observationCause ? { observationCause } : {}), ...(intent ? { intent } : {}), ...(request ? { request, managerInstanceId: request.managerInstanceId, managerEpoch: request.managerEpoch } : {}), ...(e instanceof EpEnvelopeError && e.outcome ? { nativeOutcome: e.outcome } : {}) };
+    return { ...failure, ...(refusing !== undefined ? { managerInstanceId: refusing } : {}), ...(observationCause ? { observationCause } : {}), ...(intent ? { intent } : {}), ...(request ? { request, managerInstanceId: request.managerInstanceId, managerEpoch: request.managerEpoch } : {}) };
   } finally {
     await drainAndClose(nc, 2_000);
   }
 }
 
 /** The `inspect` that finds the run behind a name failed or drew no answer. The targeted request is
- *  published only after it, so nothing ran, whatever became of the read itself. */
+ *  published only after it, so it was not sent. `nativeOutcome` stays what the read itself reported. */
 function unreadTarget(reply: ManagerReply, name: string): ManagerReply {
-  return { ...reply, nativeOutcome: "not-executed", preSubmitRefusal: true, targetRefusal: nativeEndpointRefusal(reply.code) ?? "TARGET_UNAVAILABLE",
+  return { ...reply, preSubmitRefusal: true, targetRefusal: nativeEndpointRefusal(reply.code) ?? "TARGET_UNAVAILABLE",
     error: `could not resolve "${name}", so the request was not sent: ${reply.error}` };
 }
 
