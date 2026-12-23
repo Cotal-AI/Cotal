@@ -12,7 +12,7 @@ import { spawn as spawnPty } from "@lydell/node-pty";
 import { registry, type Command } from "@cotal-ai/core";
 import { emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { isCommandFailure, shellPath } from "@cotal-ai/workspace";
-import { logoutReviewViaDaemon, logoutViaDaemon } from "../daemon/client.js";
+import { logoutReviewViaDaemon, logoutViaDaemon, serviceViaDaemon } from "../daemon/client.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { runDesktopBridge } from "../daemon/desktop.js";
 import { DAEMON_PROTOCOL_VERSION, daemonPaths } from "../daemon/endpoint.js";
@@ -29,7 +29,7 @@ import { unitReceiptFile } from "../daemon/install-receipt.js";
 import { createDaemonWorker } from "../daemon/worker.js";
 import { routeRequests } from "../daemon/worker-owner.js";
 import { DAEMON_OWNER_PROTOCOLS, workerRequestMutates, type WorkerRequest } from "../daemon/worker-protocol.js";
-import { parseRequest, type DaemonResponse, type DaemonStatus, type HostedAgent, type HostedAgents, type LogoutReview, type ReviewedLogout } from "../daemon/protocol.js";
+import { DISCONNECT_REVIEW_UNREADABLE, parseRequest, type DaemonResponse, type DaemonStatus, type HostedAgent, type HostedAgents, type LogoutReview, type ReviewedLogout } from "../daemon/protocol.js";
 
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 Object.assign(process.env, smokeTelemetryOff, { COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" });
@@ -73,7 +73,14 @@ async function startFixture(root: string, initial: [string, HostedAgent[] | null
   setAccount("initial-owner");
   const spaces = new Map(initial);
   const effects = { stops: 0, disconnects: 0, requests: 0, reviews: 0 };
-  const hooks: { preflight?: () => Promise<void>; reviewed?: (review: LogoutReview) => void; old?: "UNKNOWN_OP" | "UNKNOWN_FIELD"; sent?: ReviewedLogout } = {};
+  const hooks: { preflight?: () => Promise<void>; reviewed?: (review: LogoutReview) => void; old?: "UNKNOWN_OP" | "UNKNOWN_FIELD"; sent?: ReviewedLogout; inventory?: () => Promise<void>; disconnectReview?: () => void; damage?: (review: Record<string, unknown>) => Record<string, unknown> } = {};
+  /** Change the space's list on its way out, in the answer and in a refusal alike. */
+  const damaged = (frame: DaemonResponse): DaemonResponse => {
+    const copy = structuredClone(frame) as { result?: Record<string, unknown>; error?: { review?: Record<string, unknown> } };
+    if (hooks.damage && copy.result?.kind === "service-disconnect-review") copy.result = hooks.damage(copy.result);
+    if (hooks.damage && copy.error?.review) copy.error.review = hooks.damage(copy.error.review);
+    return copy as unknown as DaemonResponse;
+  };
   const counters: ServerCounters = {
     accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0,
     loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0,
@@ -89,9 +96,9 @@ async function startFixture(root: string, initial: [string, HostedAgent[] | null
           managerSpaces: async () => [...spaces.keys()],
           status: space => spaces.has(space) ? { space, state: "answering", restarts: 0 } : base.status(space),
           hasLiveChild: space => spaces.has(space),
-          agents: async () => [...spaces].map(([space, agents]): HostedAgents => agents === null
+          agents: async () => { await hooks.inventory?.(); return [...spaces].map(([space, agents]): HostedAgents => agents === null
             ? { space, state: "unreadable", observedAt, message: "unavailable" }
-            : { space, state: "read", observedAt, agents }),
+            : { space, state: "read", observedAt, agents }); },
           preflightDisconnect: async () => { await hooks.preflight?.(); },
           async disconnect(space) {
             effects.disconnects++;
@@ -107,6 +114,11 @@ async function startFixture(root: string, initial: [string, HostedAgent[] | null
       loginStarted: () => { throw new Error("unknown operation started sign-in"); }, loginFinished: () => {},
     }));
     return { ...inner, handle(request, connection) {
+      if (request.op === "service-disconnect-review") {
+        if (hooks.old) return connection.replyTask(connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: hooks.old, message: "unknown request" } }));
+        return inner.handle(request, { ...connection, write(frame) { hooks.disconnectReview?.(); return connection.write(damaged(frame)); } });
+      }
+      if (request.op === "service-disconnect") return inner.handle(request, { ...connection, write: frame => connection.write(damaged(frame)) });
       if (request.op === "logout") { effects.requests++; hooks.sent = request.reviewed; }
       if (request.op !== "logout-review") return inner.handle(request, connection);
       effects.reviews++;
@@ -173,6 +185,15 @@ await cell("mixed worker protocols gate review before forwarding", async () => {
   peer.version = 3;
   handle(read, connection); handle(reviewed, connection);
   assert.deepEqual(sent.map(row => row.op), ["logout", "logout-review", "logout"]);
+  const disconnectReview = { ...base, op: "service-disconnect-review", space: "alpha" } as const;
+  const disconnect = { ...base, op: "service-disconnect", space: "alpha" } as const;
+  assert.equal(workerRequestMutates(disconnectReview), false);
+  handle(disconnectReview, connection); handle(disconnect, connection); handle({ ...disconnect, reviewed: { agents: [] } }, connection);
+  assert.equal(sent.length, 3);
+  assert.ok(replies.slice(-3).every(reply => !reply.ok && reply.error.code === "UNKNOWN_OP" && /Restart/.test(reply.error.message)));
+  peer.version = 4;
+  handle(disconnectReview, connection); handle(disconnect, connection);
+  assert.deepEqual(sent.slice(-2).map(row => row.op), ["service-disconnect-review", "service-disconnect"]);
   await fixture([], async f => {
     const reply = await f.dispatchUnknown();
     assert.ok(!reply.ok && reply.error.code === "UNKNOWN_OP");
@@ -703,6 +724,182 @@ await cell("oversized review is refused without shortening it", async () => {
     result += `; control ${counts(f)}`;
   });
   return result;
+});
+
+const disconnectSpace = "alpha";
+async function removalReview(f: Fixture, space = disconnectSpace) {
+  const reply = await serviceViaDaemon({ paths: f.paths, op: "service-disconnect-review", space });
+  assert.ok(reply.ok);
+  return reply.result;
+}
+
+const removalCases: [string, HostedAgent[] | null, HostedAgent[] | null][] = [
+  ["agent started", [agent("life-1")], [agent("life-1"), agent("life-2")]],
+  ["agent ended", [agent("life-1")], []],
+  ["inventory became readable", null, [agent("life-1")]],
+];
+for (const [label, before, after] of removalCases) await cell(`space removal refuses when ${label}`, async () => {
+  let stopped = 0;
+  await fixture([[disconnectSpace, before]], async f => {
+    const shown = await removalReview(f);
+    f.spaces.set(disconnectSpace, after);
+    const target = { paths: f.paths, op: "service-disconnect", space: disconnectSpace } as const;
+    const refused = await serviceViaDaemon({ ...target, reviewed: { agents: shown.agents?.map(agent => agent.id) ?? null } });
+    assert.ok(!refused.ok && refused.code === "REVIEW_REQUIRED" && refused.outcome === "refused");
+    assert.equal(refused.message, "The running agents changed. Check the list again.");
+    const fresh = await removalReview(f);
+    assert.deepEqual(refused.review, fresh);
+    assert.equal(f.effects.stops, 0); assert.equal(f.effects.disconnects, 0);
+    const control = await serviceViaDaemon({ ...target, reviewed: { agents: fresh.agents?.map(agent => agent.id) ?? null } });
+    assert.ok(control.ok); assert.equal(control.result.state, "disconnected");
+    assert.equal(f.effects.disconnects, 1); stopped = f.effects.stops;
+    assert.equal(stopped, after?.length ?? 0);
+    assert.equal(f.signedIn(), true);
+  });
+  return `stops=0 disconnects=0; control stops=${stopped} disconnects=1`;
+});
+
+await cell("space removal distinguishes no consent, no agents and another space", async () => {
+  await fixture(usual, async f => {
+    const target = { paths: f.paths, op: "service-disconnect", space: disconnectSpace } as const;
+    const held = await serviceViaDaemon(target);
+    assert.ok(!held.ok && held.code === "REVIEW_REQUIRED" && held.review?.agents?.length === 1);
+    assert.equal(held.message, "Review which agents will stop before you remove this space. Nothing was stopped or removed.");
+    f.spaces.set("beta", [agent("other-life")]);
+    const other = await removalReview(f, "beta");
+    const wrong = await serviceViaDaemon({ ...target, reviewed: { agents: other.agents!.map(agent => agent.id) } });
+    assert.ok(!wrong.ok && wrong.code === "REVIEW_REQUIRED" && wrong.review?.space === disconnectSpace);
+    assert.equal(f.effects.stops, 0); assert.equal(f.effects.disconnects, 0);
+    f.spaces.set(disconnectSpace, []);
+    const control = await serviceViaDaemon(target);
+    assert.ok(control.ok && control.result.state === "disconnected");
+    assert.equal(f.effects.disconnects, 1); assert.equal(f.effects.stops, 0);
+    assert.equal(f.spaces.get("beta")?.length, 1);
+  });
+  return "refusals=2 stops=0 disconnects=0; control disconnects=1 other_spaces_untouched=1";
+});
+
+await cell("a stalled inventory is unknown, and an older endpoint gets no CLI removal", async () => {
+  await fixture(usual, async f => {
+    f.hooks.inventory = () => new Promise(() => {});
+    const unknown = await removalReview(f);
+    assert.equal(unknown.agents, null);
+    const target = { paths: f.paths, op: "service-disconnect", space: disconnectSpace } as const;
+    const refused = await serviceViaDaemon(target);
+    assert.ok(!refused.ok && refused.code === "REVIEW_REQUIRED" && refused.review?.agents === null);
+    assert.equal(f.effects.disconnects, 0);
+    f.hooks.inventory = undefined;
+    const run = () => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, [cli, "daemon", "service-disconnect", "--space", disconnectSpace, "--stop-agents", "--json"], { stdio: "pipe", timeout: 20_000 });
+      let stdout = "", stderr = "";
+      child.stdout.on("data", chunk => { stdout += String(chunk); }); child.stderr.on("data", chunk => { stderr += String(chunk); });
+      child.once("error", reject); child.once("close", code => resolve({ code, stdout, stderr }));
+    });
+    for (const code of ["UNKNOWN_OP", "UNKNOWN_FIELD"] as const) {
+      f.hooks.old = code;
+      const outdated = await run();
+      assert.equal(outdated.code, 2);
+      assert.match(JSON.parse(outdated.stdout).error.message, /Restart the background service/);
+      assert.equal(f.effects.disconnects, 0); assert.equal(f.effects.stops, 0);
+    }
+    f.hooks.old = undefined;
+    f.hooks.disconnectReview = () => { f.spaces.set(disconnectSpace, [agent("life-1"), { ...agent("life-2"), name: "arrived" }]); };
+    const changed = await run();
+    assert.equal(changed.code, 2);
+    assert.match(changed.stderr, /helper/); assert.doesNotMatch(changed.stderr, /arrived/);
+    assert.match(JSON.parse(changed.stdout).error.message, /arrived/);
+    assert.equal(f.effects.disconnects, 0);
+    f.hooks.disconnectReview = undefined;
+    const control = await run();
+    assert.equal(control.code, 0); assert.match(control.stderr, /arrived/);
+    assert.equal(f.effects.disconnects, 1); assert.equal(f.effects.stops, 2);
+  });
+  return "unknown_refusals=1 older_refusals=2 changed_refusals=1 stops=0 disconnects=0; control stops=2 disconnects=1";
+});
+
+await cell("terminal space removal sends the agents it showed", async () => {
+  await fixture(usual, async f => {
+    const args = [cli, "daemon", "service-disconnect", "--space", disconnectSpace];
+    const terminal = spawnPty(process.execPath, args, { name: "xterm", cols: 120, rows: 24, env: process.env });
+    let output = "", answered = false;
+    const code = await new Promise<number | null>(resolve => {
+      const timer = setTimeout(() => { terminal.kill(); resolve(null); }, 20_000);
+      terminal.onData(chunk => {
+        output += chunk;
+        if (!answered && output.includes("Remove this space?")) {
+          answered = true;
+          terminal.write("y\r");
+        }
+      });
+      terminal.onExit(({ exitCode }) => { clearTimeout(timer); resolve(exitCode); });
+    });
+    assert.equal(code, 0); assert.ok(answered); assert.match(output, /helper \(claude\)/);
+    assert.equal(f.effects.disconnects, 1); assert.equal(f.effects.stops, 1);
+  });
+  return "confirmed=1 stops=1 disconnects=1";
+});
+
+async function askBridge(f: Fixture, body: Record<string, unknown>) {
+  const output = new PassThrough();
+  let raw = "";
+  output.on("data", chunk => { raw += String(chunk); });
+  await runDesktopBridge({ version: "0.221.0", resolveTarget: () => ({ paths: f.paths, home: f.home }),
+    input: Readable.from([JSON.stringify(body) + "\n"]), output });
+  return JSON.parse(raw.trim());
+}
+
+type Damage = NonNullable<Fixture["hooks"]["damage"]>;
+const damages: [string, Damage][] = [
+  ["no list", ({ agents: _, ...review }) => review],
+  ["a word for the list", review => ({ ...review, agents: "none" })],
+  ["an agent without an id", review => ({ ...review, agents: [{ name: "helper", application: "claude" }] })],
+  ["an agent without a name", review => ({ ...review, agents: [{ id: "life-1", application: "claude" }] })],
+  ["the same agent twice", review => ({ ...review, agents: [review.agents, review.agents].flat() })],
+  ["another space", review => ({ ...review, space: "beta" })],
+];
+await cell("an incomplete list is a failure, and only an explicit null is a list that could not be read", async () => {
+  await fixture(usual, async f => {
+    const ask = { op: "service-disconnect-review", space: disconnectSpace } as const;
+    const remove = { op: "service-disconnect" as const, space: disconnectSpace, reviewed: { agents: [] as string[] } };
+    for (const [label, damage] of damages) {
+      f.hooks.damage = damage;
+      assert.deepEqual((await askBridge(f, ask)).error, { code: "BAD_REPLY", outcome: "refused", message: DISCONNECT_REVIEW_UNREADABLE }, label);
+      const read = await serviceViaDaemon({ paths: f.paths, ...ask });
+      assert.ok(!read.ok && read.code === "BAD_REPLY" && read.message === DISCONNECT_REVIEW_UNREADABLE, label);
+      assert.deepEqual((await askBridge(f, remove)).error, { code: "REVIEW_REQUIRED", outcome: "refused", message: "The running agents changed. Check the list again." }, label);
+      const refused = await serviceViaDaemon({ paths: f.paths, ...remove });
+      assert.ok(!refused.ok && refused.code === "REVIEW_REQUIRED" && !("review" in refused), label);
+    }
+    f.hooks.damage = review => ({ ...review, agents: null });
+    const unknown = { kind: "service-disconnect-review", space: disconnectSpace, agents: null };
+    assert.deepEqual((await askBridge(f, ask)).result, unknown);
+    assert.deepEqual(await serviceViaDaemon({ paths: f.paths, ...ask }), { ok: true, result: unknown });
+    assert.deepEqual((await askBridge(f, remove)).error.review, unknown);
+    assert.equal(f.effects.disconnects, 0); assert.equal(f.effects.stops, 0);
+    f.hooks.damage = undefined;
+    assert.equal((await askBridge(f, ask)).result.agents.length, 1);
+    const control = await askBridge(f, { ...remove, reviewed: { agents: ["life-1"] } });
+    assert.ok(control.ok); assert.equal(f.effects.disconnects, 1); assert.equal(f.effects.stops, 1);
+  });
+  return `incomplete=${damages.length} readers=2 explicit_null=1 stops=0 disconnects=0; control stops=1 disconnects=1`;
+});
+
+await cell("the window bridge sends a fresh refusal without process fields", async () => {
+  await fixture(usual, async f => {
+    const bridge = (body: Record<string, unknown>) => askBridge(f, body);
+    const shown = await bridge({ op: "service-disconnect-review", space: disconnectSpace });
+    assert.deepEqual(shown.result, { kind: "service-disconnect-review", space: disconnectSpace, agents: [{ id: "life-1", name: "helper", application: "claude" }] });
+    f.spaces.set(disconnectSpace, [agent("life-2")]);
+    const request = { op: "service-disconnect", space: disconnectSpace, reviewed: { agents: ["life-1"] } };
+    const refused = await bridge(request);
+    assert.deepEqual(refused.error, { code: "REVIEW_REQUIRED", message: "The running agents changed. Check the list again.", outcome: "refused",
+      review: { ...shown.result, agents: [{ id: "life-2", name: "helper", application: "claude" }] } });
+    assert.equal(f.effects.disconnects, 0); assert.equal(f.effects.stops, 0);
+    const control = await bridge({ ...request, reviewed: { agents: ["life-2"] } });
+    assert.ok(control.ok); assert.equal(control.result.state, "disconnected");
+    assert.equal(f.effects.disconnects, 1); assert.equal(f.effects.stops, 1);
+  });
+  return "refusals=1 stops=0 disconnects=0; control stops=1 disconnects=1";
 });
 
 emitSentinel({ passed, failed });

@@ -694,7 +694,7 @@ cotal daemon desktop [--daemon-home <dir>]
 cotal daemon connect-check --space <s> [--daemon-home <dir>] [--json|--plain]
 cotal daemon register --space <s> [--daemon-home <dir>] [--json|--plain]
 cotal daemon service-connect --space <s> [--daemon-home <dir>] [--json|--plain]
-cotal daemon service-disconnect --space <s> [--daemon-home <dir>] [--json|--plain]
+cotal daemon service-disconnect --space <s> [--stop-agents] [--daemon-home <dir>] [--json|--plain]
 cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 ```
 
@@ -1227,6 +1227,12 @@ A failed attempt to re-enable hosting keeps that unconfirmed-removal state. It i
 when a successor Manager answers or registration removal is confirmed.
 An explicit `service-disconnect` closes the machine service and forgets its connection intent
 even when Manager registration cleanup refuses. The cleanup refusal remains visible in status.
+
+Before removing a space, `cotal daemon service-disconnect` lists the running agents it would stop
+and asks for confirmation if any are running or the list is unavailable. Use `--stop-agents`
+to show the list and proceed without a question. Cotal reads the list once more before it removes
+anything. If it differs from the list you saw, nothing is stopped or removed. Run the command again to
+review the current list. An agent that starts after that last check can still be stopped.
 
 Daemon status includes `agents`, a per-space local inventory read from each hosted Manager over its parent IPC channel. A `read` observation contains agent name, application, optional pinned model, folder, start time and running or exited state. An `unreadable` observation means the Manager did not answer, changed during the read or exceeded the response bound. It never means no agents. While the service is starting a Manager, its `unreadable` observation also carries `starting: true`: the Manager is not running yet, so there is nothing to read. A running Manager that did not answer has no `starting`. Text and JSON show the same observation. The read changes no seat or admission state and carries no prompts, credentials or console links.
 

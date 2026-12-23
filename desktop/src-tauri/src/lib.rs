@@ -161,7 +161,13 @@ pub enum DesktopRequest {
     #[serde(rename = "service-connect")]
     Connect { space: String },
     #[serde(rename = "service-disconnect")]
-    Disconnect { space: String },
+    Disconnect {
+        space: String,
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        reviewed: Option<ReviewedDisconnect>,
+    },
+    #[serde(rename = "service-disconnect-review")]
+    DisconnectReview { space: String },
     #[serde(rename = "service-status")]
     ServiceStatus { space: String },
     #[serde(rename = "manager-start")]
@@ -269,6 +275,22 @@ struct ReviewedSpace {
     agents: Option<Vec<String>>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedDisconnect {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    agents: Option<Vec<String>>,
+}
+
+fn validate_reviewed_agents(agents: &[String]) -> Result<(), String> {
+    let mut ids = std::collections::HashSet::new();
+    if agents.iter().any(|id| id.is_empty() || id.len() > 128
+        || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') || !ids.insert(id)) {
+        return Err("Invalid agent ids in review.".into());
+    }
+    Ok(())
+}
+
 impl ReviewedLogout {
     fn validate(&self) -> Result<(), String> {
         let provider = browser_url(&self.idp)?;
@@ -287,11 +309,7 @@ impl ReviewedLogout {
             DesktopRequest::ConnectCheck { space: row.space.clone() }.validate()?;
             if !spaces.insert(&row.space) { return Err("Duplicate space in sign-out review.".into()); }
             if let Some(agents) = &row.agents {
-                let mut ids = std::collections::HashSet::new();
-                if agents.iter().any(|id| id.is_empty() || id.len() > 128
-                    || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') || !ids.insert(id)) {
-                    return Err("Invalid agent ids in sign-out review.".into());
-                }
+                validate_reviewed_agents(agents)?;
             }
         }
         Ok(())
@@ -349,6 +367,7 @@ impl DesktopRequest {
             Self::RegisterAgain { .. } => "register-again",
             Self::Connect { .. } => "service-connect",
             Self::Disconnect { .. } => "service-disconnect",
+            Self::DisconnectReview { .. } => "service-disconnect-review",
             Self::ServiceStatus { .. } => "service-status",
             Self::ManagerStart { .. } => "manager-start",
             Self::AgentApps { .. } => "agent-apps",
@@ -404,7 +423,8 @@ impl DesktopRequest {
             | Self::Register { space }
             | Self::RegisterAgain { space }
             | Self::Connect { space }
-            | Self::Disconnect { space }
+            | Self::Disconnect { space, .. }
+            | Self::DisconnectReview { space }
             | Self::ServiceStatus { space }
             | Self::ManagerStart { space } => {
                 if space.is_empty()
@@ -420,6 +440,12 @@ impl DesktopRequest {
         }
         if let Self::Setup { space, .. } = self {
             Self::ConnectCheck { space: space.clone() }.validate()?;
+        }
+        if let Self::Disconnect { reviewed: Some(reviewed), .. } = self {
+            if serde_json::to_vec(self).map_err(|_| "The removal request could not be encoded.")?.len() >= 64 * 1024 {
+                return Err("The removal request is too large.".into());
+            }
+            if let Some(agents) = &reviewed.agents { validate_reviewed_agents(agents)?; }
         }
         if let Self::Logout { reviewed: Some(reviewed), .. } = self {
             // Same line limit as the bundled command's stdin reader, including its newline.
@@ -721,6 +747,28 @@ mod tests {
             input,
             "native logout must forward the request without adding fields"
         );
+    }
+
+    #[test]
+    fn service_disconnect_accepts_only_a_closed_review_and_forwards_it() {
+        use serde_json::json;
+        assert_native_logout_forwards(json!({"op":"service-disconnect-review","space":"team"}));
+        assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team"}));
+        for agents in [json!(null), json!([]), json!(["uid_writer"])] {
+            assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team","reviewed":{"agents":agents}}));
+        }
+        for input in [
+            json!({"op":"service-disconnect-review","space":"team","reviewed":{}}),
+            json!({"op":"service-disconnect","space":"team","reviewed":null}),
+            json!({"op":"service-disconnect","space":"team","reviewed":{}}),
+            json!({"op":"service-disconnect","space":"team","reviewed":{"agents":null,"space":"team"}}),
+        ] {
+            assert!(serde_json::from_value::<DesktopRequest>(input).is_err());
+        }
+        for agents in [json!(["uid_writer","uid_writer"]), json!(["bad/id"]), json!(["a".repeat(129)])] {
+            let request = serde_json::from_value::<DesktopRequest>(json!({"op":"service-disconnect","space":"team","reviewed":{"agents":agents}})).unwrap();
+            assert!(request.validate().is_err());
+        }
     }
 
     #[test]

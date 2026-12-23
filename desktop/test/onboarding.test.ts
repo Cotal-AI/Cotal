@@ -48,7 +48,69 @@ test("Settings confirms a live disconnect whose refreshed status is not-requeste
     assert.ok(a.calls.some(request => request.op === "service-disconnect"), space);
     assert.match(a.node("account-outcome").textContent ?? "", /: disconnected\./);
     assert.doesNotMatch(a.node("account-outcome").textContent ?? "", /incomplete/);
-    assert.equal(copy, "Disconnect these spaces from this computer, one at a time. Agents from these spaces stop running here. You can connect them again later; the space owner will be asked to approve this computer again. This computer stays in your dashboard.");
+    assert.equal(copy, "Disconnect these spaces from this computer, one at a time. You can connect them again later; the space owner will be asked to approve this computer again. This computer stays in your dashboard.");
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings reviews both spaces in one question and sends only the ids shown for each", async () => {
+  const account = { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: ["team", "other"].map(space => ({ space, desired: true, observed: "connected" })) };
+  let release!: () => void;
+  const reading = new Promise<void>(resolve => { release = resolve; });
+  const a = await app({ installed: true, count: 2, account,
+    serviceControl: async request => {
+      if (request.op === "service-disconnect-review") await reading;
+      if (request.op === "service-disconnect-review") return { kind: "service-disconnect-review", space: request.space,
+        agents: request.space === "team" ? [{ id: "uid_writer", name: "Writer", application: "codex" }] : null };
+      if (request.op === "service-disconnect") { account.spaces = account.spaces.filter(row => row.space !== request.space); return { state: "disconnected" }; }
+    } });
+  try {
+    await a.click("view-settings"); await a.click("settings-disconnect");
+    const pending = () => [...a.doc.querySelectorAll('[role="status"][data-action-progress]')];
+    assert.deepEqual(pending().map(node => [node.textContent, node.hasAttribute("data-progress-spinner")]), [["Checking which agents are running…", true]]);
+    assert.equal(a.node("account-confirm-spaces").children.length, 2, "the spaces are named while their agents are read");
+    assert.equal(a.node<HTMLButtonElement>("account-confirm").disabled, true);
+    await a.click("account-confirm");
+    assert.equal(a.calls.filter(r => r.op === "service-disconnect").length, 0);
+    release(); await settle();
+    assert.equal(pending().length, 0);
+    assert.equal(a.node<HTMLButtonElement>("account-confirm").disabled, false);
+    const text = a.node("account-confirm-spaces").textContent ?? "";
+    assert.match(text, /My team.*This stops 1 running agent \(Writer/);
+    assert.match(text, /Other team.*Cotal couldn't check which agents are running/);
+    assert.deepEqual(a.calls.filter(r => r.op === "service-disconnect-review").map(r => r.space), ["team", "other"]);
+    assert.equal(a.calls.filter(r => r.op === "service-disconnect").length, 0);
+    await a.click("account-confirm");
+    assert.deepEqual(structuredClone(a.calls.filter(r => r.op === "service-disconnect")), [
+      { op: "service-disconnect", space: "team", reviewed: { agents: ["uid_writer"] } },
+      { op: "service-disconnect", space: "other", reviewed: { agents: null } },
+    ]);
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings stops its disconnect sequence on a changed space and waits for another press", async () => {
+  const account = { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: ["team", "other"].map(space => ({ space, desired: true, observed: "connected" })) };
+  const review = { kind: "service-disconnect-review", space: "team", agents: [{ id: "uid_writer", name: "Writer", application: "codex" }] };
+  let changed = false;
+  const a = await app({ installed: true, count: 2, account,
+    serviceControl: request => {
+      if (request.op === "service-disconnect-review") return { kind: "service-disconnect-review", space: request.space, agents: [] };
+      if (request.op !== "service-disconnect") return;
+      if (!changed) { changed = true; return { error: { code: "REVIEW_REQUIRED", review } }; }
+      account.spaces = account.spaces.filter(row => row.space !== request.space);
+      return { state: "disconnected" };
+    } });
+  try {
+    await a.click("view-settings"); await a.click("settings-disconnect"); await a.click("account-confirm");
+    assert.deepEqual(a.calls.filter(r => r.op === "service-disconnect").map(r => r.space), ["team"]);
+    assert.match(a.node("account-confirm-copy").textContent ?? "", /^The running agents changed\. Check the list again\./);
+    assert.match(a.node("account-confirm-spaces").textContent ?? "", /This stops 1 running agent \(Writer/);
+    assert.equal(a.doc.activeElement, a.node("account-confirm-title"));
+    await a.click("account-confirm");
+    assert.deepEqual(structuredClone(a.calls.filter(r => r.op === "service-disconnect")), [
+      { op: "service-disconnect", space: "team", reviewed: { agents: [] } },
+      { op: "service-disconnect", space: "team", reviewed: { agents: ["uid_writer"] } },
+      { op: "service-disconnect", space: "other", reviewed: { agents: [] } },
+    ]);
   } finally { a.dom.window.close(); }
 });
 // The Manager reason 0.184.1 records, word for word, on a computer with no npm.
@@ -238,7 +300,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       const statusErrorDetail = () => { const detail = options.statusErrorDetail?.(); return detail ? { detail } : {}; };
       const held = options.serviceControl?.(r);
       const serviceControl = held instanceof Promise ? await held : held;
-      if (["agent-stop", "agent-terminal", "logout-review", "logout-repair"].includes(r.op) && serviceControl?.error) {
+      if (["agent-stop", "agent-terminal", "logout-review", "logout-repair", "service-disconnect-review", "service-disconnect"].includes(r.op) && serviceControl?.error) {
         return { v: 1, event: "result", ok: false, error: serviceControl.error as Frame["error"] } satisfies Frame;
       }
       if (serviceControl) return ok(serviceControl);
@@ -370,6 +432,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         if (r.op === "service") return ok({ availability: "running", version: "test", kind: "app", own: true, identityKnown: true, agents: [line.label], lines: [line] });
         if (r.op === "restart") return ok(r.confirm === true ? { state: "restarted" } : { state: "needs-confirm", agents: [line.label], lines: [line] });
       }
+      if (r.op === "service-disconnect-review") return ok({ kind: "service-disconnect-review", space: r.space, agents: [] });
       if (r.op === "service-disconnect") { managers.delete(String(r.space)); return ok({ state: "disconnected" }); }
       if (r.op === "login") {
         send({ v: 1, event: "login-prompt", prompt: { verificationUriComplete: "https://example.com/device?user_code=ABCD", userCode: "ABCD", expiresAt: new Date(now + 581000).toISOString() } }, 0);
@@ -3392,6 +3455,8 @@ test("an incomplete live space removal keeps its row", async () => {
     assert.equal(row()?.querySelectorAll("button").length, 1);
     assert.equal(row()?.querySelector("button")?.textContent, "Repair");
     row()?.querySelector("button")?.click(); await settle();
+    assert.equal(attempts, 1, "Repair reads what could stop before it resumes removal");
+    removeQuestion(a).part("remove")!.click(); await settle();
     assert.equal(attempts, 2);
     assert.equal(row(), null);
   } finally { a.dom.window.close(); }
@@ -3422,7 +3487,7 @@ test("Ready removes a space and adds another only after confirmation", async () 
     assert.equal(a.doc.querySelectorAll('[data-testid="connected-space-row"]').length, 1);
     (a.doc.querySelector('#connected-spaces button') as HTMLButtonElement).click(); await settle();
     removeQuestion(a).part("remove")!.click(); await settle();
-    assert.equal(JSON.stringify(a.calls.filter(r => r.op === "service-disconnect")), JSON.stringify([{ op: "service-disconnect", space: "team" }]));
+    assert.equal(JSON.stringify(a.calls.filter(r => r.op === "service-disconnect")), JSON.stringify([{ op: "service-disconnect", space: "team", reviewed: { agents: [] } }]));
     assert.equal(a.doc.querySelectorAll('[data-testid="connected-space-row"]').length, 0);
     assert.equal(a.node("sidebar-status-word").textContent, "Needs you");
     assert.equal(a.node("sidebar-status-dot").dataset.tone, "problem");
@@ -4786,7 +4851,9 @@ for (const withRows of [true, false]) test(`REVIEW_REQUIRED ${withRows ? "shows 
     assert.equal(logouts, 1);
     await a.click("account-confirm");
     assert.equal(logouts, 2);
-    assert.deepEqual(structuredClone(a.calls.filter(r => r.op === "logout")[1]?.reviewed?.spaces), [{ space: "team", agents: ["uid_new"] }]);
+    const updated = a.calls.filter(r => r.op === "logout")[1]?.reviewed;
+    assert.ok(updated && "spaces" in updated);
+    assert.deepEqual(structuredClone(updated.spaces), [{ space: "team", agents: ["uid_new"] }]);
     assert.equal(a.node("connection-title").textContent, "You signed out");
   } finally { a.dom.window.close(); }
 });
@@ -4943,7 +5010,9 @@ test("sign-out review permissions refusal offers a separately reviewed local-onl
       const logouts = a.calls.filter(r => r.op === "logout");
       assert.equal(logouts.length, 1);
       assert.equal(logouts[0]?.localOnly, true);
-      assert.deepEqual(structuredClone(logouts[0]?.reviewed?.spaces), [{ space: "local-team", agents: ["uid_writer"] }]);
+      const local = logouts[0]?.reviewed;
+      assert.ok(local && "spaces" in local);
+      assert.deepEqual(structuredClone(local.spaces), [{ space: "local-team", agents: ["uid_writer"] }]);
       assert.equal(a.node("connection-title").textContent, "You signed out");
     } finally { a.dom.window.close(); }
   }
@@ -5206,11 +5275,115 @@ function removeQuestion(a: Awaited<ReturnType<typeof app>>) {
     space: () => region()?.closest<HTMLElement>("[data-space]")?.dataset.space,
     // Requests are built in the page's realm, whose prototype a strict deep comparison rejects. A copy in this realm keeps
     // every key, an undefined one included, so the count, the keys and the target are still compared exactly.
-    disconnects: () => a.calls.filter(call => call.op === "service-disconnect").map(call => ({ ...call })),
+    disconnects: () => structuredClone(a.calls.filter(call => call.op === "service-disconnect")),
   };
 }
-const ASKED = (space: string) => [`Remove ${space} from this computer?`, "Its agents on this computer will stop.", ["Cancel", "Remove"]];
+const ASKED = (space: string) => [`Remove ${space} from this computer?`, "", ["Cancel", "Remove"]];
 const pressEscape = (a: Awaited<ReturnType<typeof app>>, target: Element) => target.dispatchEvent(new a.dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+
+test("Remove waits for the space's agent review before it can disconnect", async () => {
+  let release!: (value: Record<string, unknown>) => void;
+  const review = new Promise<Record<string, unknown>>(resolve => { release = resolve; });
+  const a = await app({ installed: true, connected: true,
+    serviceControl: r => r.op === "service-disconnect-review" ? review : undefined });
+  const ask = removeQuestion(a);
+  try {
+    const rowRemove = a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] button[data-action="remove"]')!;
+    const progress = () => [...a.doc.querySelectorAll('[role="status"][data-action-progress]')];
+    rowRemove.click();
+    await settle();
+    const confirm = ask.part("remove") as HTMLButtonElement;
+    assert.equal(confirm.disabled, true, "Remove waits for the reviewed agent list");
+    assert.equal(a.doc.activeElement, ask.part("cancel"));
+    assert.deepEqual(progress().map(node => node.textContent), ["Checking which agents are running…"]);
+    assert.equal(progress()[0]!.hasAttribute("data-progress-spinner"), false, "the pressed Remove shows the spinner");
+    assert.equal(rowRemove.textContent, "Remove");
+    assert.equal(rowRemove.getAttribute("aria-busy"), "true");
+    assert.equal(rowRemove.hasAttribute("data-progress-control"), true);
+    assert.equal(confirm.getAttribute("aria-describedby"), progress()[0]!.id);
+    confirm.click();
+    assert.equal(ask.disconnects().length, 0);
+    release({ kind: "service-disconnect-review", space: "team", agents: [{ id: "uid_writer", name: "Writer", application: "codex" }] });
+    await settle();
+    assert.equal(confirm.disabled, false);
+    assert.equal(progress().length, 0);
+    assert.equal(rowRemove.hasAttribute("aria-busy"), false);
+    assert.equal(confirm.hasAttribute("aria-describedby"), false);
+    assert.match(ask.region()?.textContent ?? "", /This stops 1 running agent \(Writer/);
+    confirm.click(); await settle();
+    assert.deepEqual(structuredClone(ask.disconnects()), [{ op: "service-disconnect", space: "team", reviewed: { agents: ["uid_writer"] } }]);
+  } finally { a.dom.window.close(); }
+});
+
+test("a failed Remove review ends its pending sentence and leaves Remove disabled", async () => {
+  let release!: (value: Record<string, unknown>) => void;
+  const review = new Promise<Record<string, unknown>>(resolve => { release = resolve; });
+  const a = await app({ installed: true, connected: true,
+    serviceControl: r => r.op === "service-disconnect-review" ? review : undefined });
+  const ask = removeQuestion(a);
+  const progress = () => [...a.doc.querySelectorAll('[role="status"][data-action-progress]')];
+  try {
+    const rowRemove = a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] button[data-action="remove"]')!;
+    rowRemove.click(); await settle();
+    assert.deepEqual(progress().map(node => node.textContent), ["Checking which agents are running…"]);
+    assert.equal(rowRemove.hasAttribute("data-progress-control"), true);
+    release({ error: { code: "UNKNOWN_OP" } }); await settle();
+    assert.equal(progress().length, 0);
+    assert.equal(rowRemove.hasAttribute("data-progress-control"), false);
+    assert.equal((ask.part("remove") as HTMLButtonElement).disabled, true);
+    assert.equal(ask.disconnects().length, 0);
+  } finally { a.dom.window.close(); }
+});
+
+for (const variant of ["unknown", "started", "ended", "now readable", "wrong space", "older", "late"] as const) test(`Remove handles a ${variant} review without sending an unreviewed disconnect`, async () => {
+  const agents = [{ id: "uid_next", name: "Next writer", application: "codex" }];
+  const first = { kind: "service-disconnect-review", space: variant === "wrong space" ? "other" : "team",
+    agents: variant === "unknown" || variant === "now readable" ? null : variant === "ended" ? agents : [] };
+  const next = { ...first, agents: variant === "ended" ? [] : agents };
+  const changes = variant === "started" || variant === "ended" || variant === "now readable";
+  let release!: (value: Record<string, unknown>) => void;
+  const wait = new Promise<Record<string, unknown>>(resolve => { release = resolve; });
+  let attempts = 0;
+  const a = await app({ installed: true, connected: true, serviceControl: r => {
+    if (r.op === "service-disconnect-review") {
+      if (variant === "older") return { error: { code: "UNKNOWN_OP" } };
+      if (variant === "late") return wait;
+      return first;
+    }
+    if (r.op === "service-disconnect" && changes && ++attempts === 1) return { error: { code: "REVIEW_REQUIRED", review: next } };
+  } });
+  const ask = removeQuestion(a);
+  try {
+    a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] button[data-action="remove"]')!.click(); await settle();
+    if (variant === "late") {
+      assert.equal(a.doc.querySelectorAll('[role="status"][data-action-progress]').length, 1);
+      ask.part("cancel")!.click();
+      assert.equal(a.doc.querySelectorAll('[role="status"][data-action-progress]').length, 0);
+      release(next); await settle();
+      assert.equal(a.doc.querySelectorAll('[role="status"][data-action-progress]').length, 0);
+      assert.equal(ask.region(), null);
+    } else if (variant === "wrong space") {
+      assert.match(ask.region()?.textContent ?? "", /Cotal couldn't read which agents stop\. Nothing was stopped or removed\./);
+      assert.equal((ask.part("remove") as HTMLButtonElement).disabled, true);
+    } else if (variant === "older") {
+      assert.match(ask.region()?.textContent ?? "", /Cotal can't show which agents stop until its background service restarts\. Restart it, then remove the space again\. Nothing was stopped or removed\./);
+      assert.equal((ask.part("remove") as HTMLButtonElement).disabled, true);
+    } else if (variant === "unknown") {
+      assert.match(ask.region()?.textContent ?? "", /Cotal couldn't check which agents are running\. Any that are running from this space stop\./);
+      ask.part("remove")!.click(); await settle();
+      assert.deepEqual(ask.disconnects(), [{ op: "service-disconnect", space: "team", reviewed: { agents: null } }]);
+    } else {
+      ask.part("remove")!.click(); await settle();
+      assert.match(ask.region()?.textContent ?? "", /The running agents changed\. Check the list again\./);
+      assert.equal(ask.region()?.textContent?.includes("This stops 1 running agent (Next writer"), variant !== "ended");
+      assert.equal(a.doc.activeElement, ask.part("title"));
+      assert.equal(ask.disconnects().length, 1);
+      ask.part("remove")!.click(); await settle();
+      assert.deepEqual(ask.disconnects(), [first, next].map(review => ({ op: "service-disconnect", space: "team", reviewed: { agents: review.agents?.map(agent => agent.id) ?? null } })));
+    }
+    if (variant === "older" || variant === "late" || variant === "wrong space") assert.equal(ask.disconnects().length, 0);
+  } finally { a.dom.window.close(); }
+});
 
 test("Remove on a Reconnecting row asks first, and removes nothing until the person agrees", async () => {
   const account = { mode: "account", hostSupport: "supported", spaces: [
@@ -5315,7 +5488,7 @@ test("Remove on the question sends one request for that space, shows its progres
     rowRemove.click(); await settle();
     assert.equal(ask.region(), null, "the busy row's Remove opens nothing");
     release(); await settle();
-    assert.deepEqual(ask.disconnects(), [{ op: "service-disconnect", space: "team" }], "exactly one request, for exactly that space");
+    assert.deepEqual(ask.disconnects(), [{ op: "service-disconnect", space: "team", reviewed: { agents: [] } }], "exactly one request, for exactly that space");
     assert.equal(disconnects, 1);
     assert.equal(a.doc.querySelector('#connected-spaces [data-space="team"]'), null, "the verified result shows the row gone");
   } finally { a.dom.window.close(); }
@@ -5350,7 +5523,7 @@ test("a status push while the question is open keeps it on the same space, or cl
         assert.equal(ask.space(), "team", `${change}: on the same space, not on the row now in its place`);
         assert.equal(a.doc.activeElement, ask.part("remove"), `${change}: with the same focus`);
         ask.part("remove")!.click(); await settle();
-        assert.deepEqual(ask.disconnects(), [{ op: "service-disconnect", space: "team" }]);
+        assert.deepEqual(ask.disconnects(), [{ op: "service-disconnect", space: "team", reviewed: { agents: [] } }]);
       } else {
         assert.equal(ask.region(), null, `${change}: the question closes`);
         assert.equal(ask.disconnects().length, 0, `${change}: nothing is sent`);
