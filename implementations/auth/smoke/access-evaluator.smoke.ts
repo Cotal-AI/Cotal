@@ -1051,17 +1051,17 @@ function agentFaults({ alice, ag1 }: E10Base): Fault[] {
   ];
 }
 
-/** A rule's exact `who` lies inside the author owner's reach, and an agent author never has space reach. */
+/** An exact person and an exact agent grant lie inside the author owner's reach, and an agent author never has space reach. */
 function reachFaults({ alice, ag1, good }: E10Base): Fault[] {
   const other = nextToken("u_");
   const theirs = freshAgent(other);
   const copy: AccessRule = { ...good, id: "c".repeat(32) };
   const elsewhere = { people: [recorded(other)], agents: [theirs] };
   const aboutPerson = { ...copy, who: { kind: "person", id: alice } };
-  const aboutTheirs = { ...copy, who: { kind: "agent", id: theirs.agentUid } };
+  const aboutTheirs: AccessRule = { ...copy, who: { kind: "agent", id: theirs.agentUid }, effect: "may" };
   return [
     fault("rule: an owner-reach exact who naming a person", RULE, { rules: [aboutPerson] }, { rules: [{ ...aboutPerson, reach: "space" }] }),
-    fault("rule: an owner-reach exact who naming another owner's agent", RULE, { ...elsewhere, rules: [aboutTheirs] }, { ...elsewhere, rules: [{ ...aboutTheirs, reach: "space" }] }),
+    fault("rule: an owner-reach exact who grant naming another owner's agent", RULE, { ...elsewhere, rules: [aboutTheirs] }, { ...elsewhere, rules: [{ ...aboutTheirs, reach: "space" }] }),
     fault("rule: an agent author with space reach", RULE, { rules: [{ ...copy, author: asAgent(ag1), reach: "space" }] }, { rules: [{ ...copy, author: asAgent(ag1) }] }),
   ];
 }
