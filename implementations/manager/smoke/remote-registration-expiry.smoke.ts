@@ -44,14 +44,16 @@ const originalError = console.error;
 console.error = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); originalError(...args); };
 // The broker behind a slow link. The link takes everything the broker sends at once and passes on at most
 // SLOW_BYTES_PER_TICK bytes each 100 ms while `slow` answers true, so the broker never sees a slow reader.
+// While `stalled` answers true it passes on nothing and keeps the connection open.
 const SLOW_BYTES_PER_TICK = 8 * 1024;
 let slow = () => false;
+let stalled = () => false;
 const sockets = new Set<Socket>();
 const link = createServer(client => {
   const upstream = tcpConnect(port, "127.0.0.1");
   let held = Buffer.alloc(0);
   const pass = (): void => {
-    const size = slow() ? Math.min(SLOW_BYTES_PER_TICK, held.length) : held.length;
+    const size = stalled() ? 0 : slow() ? Math.min(SLOW_BYTES_PER_TICK, held.length) : held.length;
     if (size > 0) { client.write(held.subarray(0, size)); held = held.subarray(size); }
   };
   const tick = setInterval(pass, 100);
@@ -211,6 +213,38 @@ try {
   assert.ok(since().some(line => line === `manager registration: revoked ${total} of ${total} superseded credential rows`), "the read was complete before the revocation step");
   assert.equal((await gate.observe())!.state, "open");
   console.log("  ✓ a slow read of a large retained family reports its progress and the registration completes");
+
+  // One stall longer than a contract read waits, from the moment the start asks for its contracts.
+  const STALL_MS = 12_000;
+  slow = () => false;
+  const beforeStall = logged.length;
+  const sinceStall = (): string[] => logged.slice(beforeStall);
+  let stalledAt: number | undefined;
+  stalled = () => {
+    if (!sinceStall().some(line => /^manager registration: verifying \d+ contract artifacts/.test(line))) return false;
+    return Date.now() - (stalledAt ??= Date.now()) < STALL_MS;
+  };
+  const beforeEpoch = (await gate.observe())!.processEpoch;
+  await registerRemoteManagerAuthority({ ...base, server: `nats://127.0.0.1:${address.port}`, prepareCreds: await executorCreds(120), evict: async holders => holders.map(() => true) });
+  assert.equal(sinceStall().filter(line => line === "manager registration: contract reads got no answer in time; asking again").length, 1,
+    "the stall outlasted a contract read, and the start says once that it asks again");
+  assert.ok(sinceStall().some(line => /^manager registration: verified (\d+) of \1 contract artifacts$/.test(line)), "every contract was read after the stall");
+  assert.equal((await gate.observe())!.processEpoch, beforeEpoch + 1, "one registration came out of it");
+  assert.equal((await gate.observe())!.state, "open");
+  console.log("  ✓ a stall during the contract reads delays the registration and does not end it");
+
+  // A connection that ends is not a timeout: the same step refuses at once.
+  const beforeEnd = logged.length;
+  const sinceEnd = (): string[] => logged.slice(beforeEnd);
+  stalled = () => {
+    if (!sinceEnd().some(line => /^manager registration: verifying \d+ contract artifacts/.test(line))) return false;
+    for (const socket of sockets) socket.destroy();
+    return true;
+  };
+  await assert.rejects(registerRemoteManagerAuthority({ ...base, server: `nats://127.0.0.1:${address.port}`, prepareCreds: await executorCreds(120), evict: async holders => holders.map(() => true) }),
+    /the contract-store read for [0-9a-f]{64} failed/);
+  assert.ok(!sinceEnd().some(line => /asking again$/.test(line)), "a read that failed for another reason is not asked again");
+  console.log("  ✓ a contract read that fails for another reason still ends the start at once");
 } finally {
   console.error = originalError;
   sampleRunning = false;
@@ -222,4 +256,4 @@ try {
   await killAndAwaitExit(broker);
   release();
 }
-console.log("remote-registration-expiry: 6 passed, 0 failed");
+console.log("remote-registration-expiry: 8 passed, 0 failed");

@@ -11,6 +11,7 @@ import {
   dialerFor,
   endpointRegistrationBarrier,
   epAuthBucket,
+  EpEnvelopeError,
   fetchContractArtifact,
   foreignSlotHeldFrom,
   principalKey,
@@ -50,6 +51,10 @@ async function registerAfterContention<T>(register: () => Promise<T>, deadline: 
   }
 }
 
+/** How long one batch of contract reads is asked again after a timeout. The background service stops a start that reports
+ *  nothing new for 90 seconds, so this gives up before that and the refusal names the read. */
+const CONTRACT_REREAD_MS = 60_000;
+
 async function verifyContractArtifacts(
   store: Awaited<ReturnType<typeof contractStoreContext>>,
   all: Parameters<typeof contractArtifactCanonicalBytes>[0][],
@@ -59,10 +64,25 @@ async function verifyContractArtifacts(
   // spending a failed create before each read. Publish only on an observed miss, using the
   // same create-only fence in case another Manager publishes the artifact first.
   for (let offset = 0; offset < all.length; offset += 32) {
+    const deadline = Date.now() + CONTRACT_REREAD_MS;
+    let rereading = false;
+    // The store is addressed by content and every read verifies its bytes, so a read that got no answer in time can be
+    // asked again. Any other failure ends the start at once, and a timeout is never taken for an absent artifact.
+    const read = async (digestHex: string): Promise<Uint8Array | undefined> => {
+      for (;;) {
+        try {
+          return await fetchContractArtifact(store, digestHex);
+        } catch (error) {
+          if (!(error instanceof EpEnvelopeError && error.cause instanceof TimeoutError) || Date.now() >= deadline) throw error;
+          if (!rereading) console.error("manager registration: contract reads got no answer in time; asking again");
+          rereading = true;
+        }
+      }
+    };
     // Settle all work in the batch before closing a failed connection.
     const results = await Promise.allSettled(all.slice(offset, offset + 32).map(async value => {
       const bytes = contractArtifactCanonicalBytes(value);
-      if (await fetchContractArtifact(store, contractArtifactDigestHex(bytes)) === undefined)
+      if (await read(contractArtifactDigestHex(bytes)) === undefined)
         await publishContractArtifact(store, bytes);
     }));
     for (const result of results) if (result.status === "rejected") throw result.reason;
