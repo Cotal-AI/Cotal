@@ -46,6 +46,9 @@ let malformed = false;
 let wrongComputer = false;
 let observeGet: (() => void) | undefined;
 let mode = 200, puts = 0, gets = 0, tokens = 0;
+/** Every request for this computer. Once a heartbeat is due the service sends the PUT first, and a refused PUT
+ *  ends the poll before its GET, so during a refusal neither count moves on its own for sure. */
+const asked = () => gets + puts;
 let tokenStatus = 200;
 let refusal: Record<string, unknown> | undefined;
 let retryAfter: string | undefined;
@@ -55,7 +58,8 @@ let etag = '"one"';
 let conditional: string | undefined;
 let persistedBeforePut = false;
 let holdGet = false;
-let holdNext = false;
+/** Hold the next GET, or the next request of either kind. */
+let holdNext: "get" | "any" | undefined;
 let heldReply: import("node:http").ServerResponse | undefined;
 const fixture = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
@@ -69,6 +73,7 @@ const fixture = createServer((req, res) => {
     req.on("end", () => { assert.ok(Buffer.byteLength(body) <= 16384); registration = JSON.parse(body) as typeof registration; });
     puts++;
     persistedBeforePut = readdirSync(join(machineHome, "daemon", "accounts"), { recursive: true }).some(path => String(path).endsWith("computer.json"));
+    if (holdNext === "any") { heldReply = res; return; }
     if (mode !== 200 && mode !== 304) { if (retryAfter) res.setHeader("retry-after", retryAfter); res.writeHead(mode); res.end(JSON.stringify(refusal ?? {})); return; }
     res.end(JSON.stringify({ v: 1, machine: { id: machine[1], lastSeenAt: new Date().toISOString(), revision } })); return;
   }
@@ -99,12 +104,12 @@ async function until(test: () => boolean, label: string, timeoutMs = 12_000) {
 }
 async function checkRetryTimers() {
   const startRetry = async () => {
-    const before = gets;
+    const before = asked();
     mode = 503;
-    await until(() => gets > before && daemon.status().account?.cloud?.state === "retrying", "503 starts a live retry");
+    await until(() => asked() > before && daemon.status().account?.cloud?.state === "retrying", "503 starts a live retry");
   };
   await startRetry();
-  holdNext = true;
+  holdNext = "get";
   await until(() => heldReply !== undefined, "the fixture holds the retry read");
   let timers = 0;
   const hook = createHook({ init(_id, type) {
@@ -113,7 +118,7 @@ async function checkRetryTimers() {
   const heldGets = gets;
   hook.enable();
   try { await sleep(6_000); } finally { hook.disable(); }
-  holdNext = false;
+  holdNext = undefined;
   const response = heldReply!; heldReply = undefined;
   response.writeHead(304); response.end();
   const overlappingReads = gets - heldGets;
@@ -237,8 +242,8 @@ try {
   mode = 304; const before = gets;
   await until(() => gets > before, "conditional 304 poll");
   assert.equal(conditional, etag); assert.equal(daemon.status().account!.desiredRevision, 1);
-  mode = 503; const errors = gets;
-  await until(() => gets > errors && daemon.status().account?.cloud?.state === "retrying" && daemon.status().account?.mode === "account", "503 keeps the account mode and retries");
+  mode = 503; const errors = asked();
+  await until(() => asked() > errors && daemon.status().account?.cloud?.state === "retrying" && daemon.status().account?.mode === "account", "503 keeps the account mode and retries");
   assert.equal(daemon.status().account!.desiredRevision, 1);
   assert.equal(daemon.status().account!.message, undefined);
   assert.equal(daemon.status().account!.cloud?.reason, "refused");
@@ -260,38 +265,38 @@ try {
     const lastBefore = retryTexts().at(-1);
     assert.equal(statusOf(lastBefore!), "503", "the retry running now was logged with its 503");
     const written = retryTexts().length;
-    mode = 401; const flipped = gets;
-    await until(() => gets > flipped + 1 && retryTexts().length > written, "a 401 after a 503 prints a second retry line, since the status is part of what is logged once", 90_000);
+    mode = 401; const flipped = asked();
+    await until(() => asked() > flipped + 1 && retryTexts().length > written, "a 401 after a 503 prints a second retry line, since the status is part of what is logged once", 90_000);
     const sinceFlip = () => retryTexts().slice(written);
     assert.equal(statusOf(sinceFlip()[0]!), "401", `the first line after the change names the 401: ${sinceFlip().join(" | ")}`);
     assert.ok([lastBefore, ...sinceFlip()].every((text, i, all) => i === 0 || text !== all[i - 1]), `the same method, route and status is logged once, not on every retry: ${sinceFlip().join(" | ")}`);
-    mode = 503; const restored = gets;
-    await until(() => gets > restored && statusOf(retryTexts().at(-1)!) === "503", "a return to 503 prints a new line", 90_000);
+    mode = 503; const restored = asked();
+    await until(() => asked() > restored && statusOf(retryTexts().at(-1)!) === "503", "a return to 503 prints a new line", 90_000);
     console.log("ok a changed status prints a new retry line and an unchanged one does not");
   }
-  const quiet = gets;
+  const quiet = asked();
   await sleep(70_000);
-  assert.ok(gets > quiet, "the refusal keeps being asked during the quiet minute");
+  assert.ok(asked() > quiet, "the refusal keeps being asked during the quiet minute");
   const outage = "Cotal Cloud refused this computer. Cotal asks again by itself.";
   assert.equal(daemon.status().account?.cloud?.notice, outage);
   assert.equal(daemon.status().account?.message, outage);
-  let mark = gets;
+  let mark = asked();
   const settled = Date.now() + 20_000;
-  for (;;) { await sleep(400); if (gets === mark || Date.now() > settled) break; mark = gets; }
-  assert.equal(gets, mark, "the retry settles before the status read");
-  const waiting = gets;
+  for (;;) { await sleep(400); if (asked() === mark || Date.now() > settled) break; mark = asked(); }
+  assert.equal(asked(), mark, "the retry settles before the status read");
+  const waiting = asked();
   const { stdout: heldStatus } = await promisify(execFile)(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", "status", "--daemon-home", machineHome], { env: { ...process.env, COTAL_HOME: join(root, "cli-cotal"), XDG_RUNTIME_DIR: runtime } });
   await sleep(1_000);
-  assert.equal(gets, waiting, "a status read reports the held state and does not ask the host");
+  assert.equal(asked(), waiting, "a status read reports the held state and does not ask the host");
   assert.match(heldStatus, /Cotal Cloud refused this computer\. Cotal asks again by itself\./);
   console.log("ok a quiet minute names the outage and a status read waits");
   mode = 304; const recovered = gets;
   await until(() => gets > recovered && daemon.status().account?.cloud === undefined && daemon.status().account?.message === undefined, "a later unchanged poll clears the retry", 360_000);
-  mode = 401; const denied = gets; const deniedTokens = tokens; const deniedAt = Date.now();
-  await until(() => gets > denied && tokens > deniedTokens && daemon.status().account?.cloud?.state === "retrying" && daemon.status().account?.mode === "account", "one bare 401 keeps the account and checks the session");
+  mode = 401; const denied = asked(); const deniedTokens = tokens; const deniedAt = Date.now();
+  await until(() => asked() > denied && tokens > deniedTokens && daemon.status().account?.cloud?.state === "retrying" && daemon.status().account?.mode === "account", "one bare 401 keeps the account and checks the session");
   assert.equal(daemon.status().account!.cloud?.reason, "refused");
-  const ten = gets;
-  await until(() => gets + puts >= ten + 9 && tokens >= deniedTokens + 10 && daemon.status().account?.mode === "account" && daemon.status().account?.cloud?.state === "retrying", "ten bare refusals keep a confirmed session signed in", 720_000);
+  const ten = asked();
+  await until(() => asked() >= ten + 9 && tokens >= deniedTokens + 10 && daemon.status().account?.mode === "account" && daemon.status().account?.cloud?.state === "retrying", "ten bare refusals keep a confirmed session signed in", 720_000);
   const notice = "Cotal Cloud refused this computer. Cotal asks again by itself.";
   assert.equal(daemon.status().account?.cloud?.notice, notice, "the notice is shown after the quiet minute");
   assert.equal(daemon.status().account?.message, notice);
@@ -302,7 +307,7 @@ try {
   await daemon.close(); mode = 401; tokenBody = {}; const rejectedTokens = tokens;
   daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome });
   await until(() => tokens > rejectedTokens && daemon.status().account?.mode === "sign-in-required" && daemon.status().account?.message === "sign in again", "a rejected session asks for a sign-in after the refusal whose token check fails", 30_000);
-  const stoppedRejected = gets; await sleep(5_500); assert.equal(gets, stoppedRejected, "a rejected session stops");
+  const stoppedRejected = asked(); await sleep(5_500); assert.equal(asked(), stoppedRejected, "a rejected session stops");
   await daemon.close(); mode = 200; tokenBody = { token: "fixture-jwt" }; const returned = gets;
   daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome });
   await until(() => gets > returned, "registration is asked again after the rejected session", 20_000);
@@ -331,22 +336,22 @@ try {
   assert.equal(validAccountComputerStatus({ ...readable, sessions: [{ mode: "paused" }] }), true, "an unknown sessions mode is passed over");
   assert.equal(validAccountComputerStatus({ ...readable, cloud: { state: "retrying" } }), true, "a retrying cloud still reads");
   console.log("ok an unknown cloud state and an unknown session mode still read");
-  mode = 429; retryAfter = "9"; const limited = gets; const limitedAt = Date.now();
-  await until(() => gets > limited && daemon.status().account?.cloud?.reason === "rate-limited", "a rate limit keeps the account");
-  let held = gets; const heldUntil = Date.now() + 3_000;
-  for (;;) { await sleep(300); if (gets === held || Date.now() > heldUntil) break; held = gets; }
-  assert.equal(gets, held, "the rate-limited poll settles");
-  const afterLimit = gets;
+  mode = 429; retryAfter = "9"; const limited = asked(); const limitedAt = Date.now();
+  await until(() => asked() > limited && daemon.status().account?.cloud?.reason === "rate-limited", "a rate limit keeps the account");
+  let held = asked(); const heldUntil = Date.now() + 3_000;
+  for (;;) { await sleep(300); if (asked() === held || Date.now() > heldUntil) break; held = asked(); }
+  assert.equal(asked(), held, "the rate-limited poll settles");
+  const afterLimit = asked();
   await sleep(4_000);
-  assert.equal(gets, afterLimit, "the rate limit waits for the host's retry-after");
-  await until(() => gets > afterLimit, "the rate limit is asked again after the host's wait", 16_000);
+  assert.equal(asked(), afterLimit, "the rate limit waits for the host's retry-after");
+  await until(() => asked() > afterLimit, "the rate limit is asked again after the host's wait", 16_000);
   assert.ok(Date.now() - limitedAt >= 8_000, "the observed wait covers the host's nine seconds");
   retryAfter = undefined;
   mode = 200; revision = 3; const healing = gets;
   await until(() => gets > healing && daemon.status().account?.cloud === undefined && daemon.status().account?.desiredRevision === 3, "a later 200 clears the retry", 20_000);
-  refusal = { code: "computer-removed" }; mode = 401; holdNext = true; const removed = gets;
-  await until(() => heldReply !== undefined && gets > removed, "the next read waits for the removal", 20_000);
-  holdNext = false; const answered = heldReply!; heldReply = undefined;
+  refusal = { code: "computer-removed" }; mode = 401; holdNext = "any"; const removed = asked();
+  await until(() => heldReply !== undefined && asked() > removed, "the next request waits for the removal", 20_000);
+  holdNext = undefined; const answered = heldReply!; heldReply = undefined;
   tokenBody = {}; const removedTokens = tokens;
   answered.writeHead(401); answered.end(JSON.stringify(refusal));
   await until(() => tokens > removedTokens && daemon.status().account?.mode === "sign-in-required", "a removed computer asks for a sign-in even when the token route rejects its session", 20_000);
@@ -354,7 +359,7 @@ try {
   assert.ok(removedStatus.ok);
   assert.equal(removedStatus.result.account?.reason, "computer-removed");
   assert.equal(removedStatus.result.account?.message, "This computer was removed from your account. Sign in to add it back.");
-  const halted = gets; await sleep(5_500); assert.equal(gets, halted, "a removed computer stops");
+  const halted = asked(); await sleep(5_500); assert.equal(asked(), halted, "a removed computer stops");
   mode = 404; refusal = undefined; tokenBody = { token: "fixture-jwt" }; await daemon.close();
   daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome });
   await until(() => daemon.status().account?.mode === "per-space", "404 explicitly reports unsupported per-space mode");
