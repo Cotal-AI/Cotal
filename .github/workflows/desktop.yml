@@ -871,6 +871,7 @@ jobs:
         run: pnpm --filter @cotal-ai/seat build:native
       - run: pnpm smoke:daemon-transport
       - run: pnpm smoke:daemon-install-native
+      - run: pnpm smoke:daemon-lost-home-recovery
       - run: pnpm smoke:daemon-repair-takeover
       - name: Verify Linux Manager runtime retention
         run: |
@@ -878,13 +879,6 @@ jobs:
           pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-owner-only
       - name: Verify retention from a pnpm global installation
         run: pnpm exec tsx bin/smoke/daemon-pnpm-runtime.smoke.ts
-      # The next test gives a folder to another account inside a user namespace, which Ubuntu 24.04 refuses by default.
-      # It runs last, so no other test sees the changed setting.
-      - name: Allow owner changes in user namespaces on this disposable machine
-        run: |
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: pnpm smoke:daemon-lost-home-recovery
   linux-systemd-installed:
     if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
