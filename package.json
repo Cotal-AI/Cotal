@@ -1203,6 +1203,7 @@
     "smoke:channel-tag-request-join": "tsx implementations/auth/smoke/channel-tag-request-join.smoke.ts",
     "smoke:channel-tag-entry": "tsx implementations/auth/smoke/channel-tag-entry.smoke.ts",
     "smoke:channel-tag-decision": "tsx implementations/auth/smoke/channel-tag-decision.smoke.ts",
+    "smoke:channel-tag-log-checkpoint": "tsx implementations/auth/smoke/channel-tag-log-checkpoint.smoke.ts",
     "smoke:retirement-barrier:auth": "tsx implementations/auth/smoke/retirement-barrier.smoke.ts",
     "smoke:mediator-confinement:auth": "tsx implementations/auth/smoke/mediator-confinement.smoke.ts",
     "smoke:deny-new:auth": "tsx implementations/auth/smoke/deny-new.smoke.ts",

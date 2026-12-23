@@ -304,7 +304,7 @@ async function outsideSuffixRestored() {
 }
 
 async function lostRecoveryAck(broker: HostedAuthFixture, account: HostedAuthAccount, lost: "recovery" | "terminal") {
-  for (const limit of [{ maxRetainedMessages: 7 }, { maxRetainedBytes: 49000 }]) {
+  for (const limit of [{ maxRetainedMessages: 9 }, { maxRetainedBytes: 66000 }]) {
     const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
     try {
       const original = await f.register();
@@ -345,7 +345,7 @@ async function lostRecoveryAck(broker: HostedAuthFixture, account: HostedAuthAcc
 }
 
 async function sharedBerth(broker: HostedAuthFixture, account: HostedAuthAccount, expired: boolean) {
-  const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 7 });
+  const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 9 });
   try {
     assert(policyModule);
     const original = await f.register();
