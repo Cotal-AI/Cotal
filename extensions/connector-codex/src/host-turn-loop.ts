@@ -236,6 +236,11 @@ export class CodexTurnLoop {
     });
   }
 
+  /** Release the command latch when a native command changed state without starting a turn. */
+  completeCommand(): void {
+    this.completeTurn("completed", true);
+  }
+
   noteMentionWake(item: InboxItem): void {
     if (this.surface.isStopping()) return;
     const hint = `📨 You were mentioned by ${fmtFrom(item)} on #${fmtChannel(item.channel)} — read it with cotal_inbox.`;

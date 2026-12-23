@@ -220,6 +220,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
   const sentRuns = new CodexSentRuns((id, run) => agent.reportSentRun(id, run));
   if (handoff) sentRuns.restoreHandoff(handoff.sentRuns);
   let events: ReturnType<typeof createEventController> | undefined;
+  let turnLoop: CodexTurnLoop;
 
   const commands = codexCommands(
     () => driver,
@@ -229,6 +230,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
     () => (tui.attached ? "a Codex TUI is attached to this thread, and a turn it starts would be replaced by the compaction; use /compact in the TUI" : undefined),
     () => tui.attached,
     (model, variant) => agent.setModel(model, variant, undefined, true).catch((e: Error) => surface.log(`model command: presence does not show ${model} yet: ${e.message}`)),
+    () => setImmediate(() => turnLoop.completeCommand()),
   );
   // The mesh endpoint survives app-server replacement. Its steer description may change twice.
   let refreshCommands: (() => void) | undefined;
@@ -248,7 +250,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
     onSettled: () => surface.onLatchCleared(),
   });
   const presence = hostPresence(agent);
-  const turnLoop = new CodexTurnLoop({ agent, surface, safeStatus: presence.safeStatus, safeCondition: presence.safeCondition, initial: handoff?.turnLoop });
+  turnLoop = new CodexTurnLoop({ agent, surface, safeStatus: presence.safeStatus, safeCondition: presence.safeCondition, initial: handoff?.turnLoop });
   const detachDriver = bindDriverListeners(surface, agent, prompts, events, turnLoop, presence);
 
   agent.on("incoming", (item: InboxItem) => turnLoop.onIncoming(item));

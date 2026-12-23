@@ -542,9 +542,11 @@ try {
     check("options lists the collaboration mode, Default or Plan, in force default, applying from the next turn, with nothing pending",
       mode0?.value === "default" && mode0.applies === "next-turn" && mode0.pending === undefined && mode0.locked === undefined
       && same(mode0.choices?.map((c) => c.value), ["default", "plan"]), first);
-    check("approvals and sandbox are listed as Codex reports them, and locked",
+    check("approvals and sandbox are listed as Codex reports them, with the launch's allowed choices",
       opt(first, "approval-policy")?.value === "never" && opt(first, "sandbox")?.value === "workspace-write"
-      && typeof opt(first, "approval-policy")?.locked === "string" && typeof opt(first, "sandbox")?.locked === "string", first);
+      && opt(first, "approval-policy")?.locked === undefined && opt(first, "sandbox")?.locked === undefined
+      && same(opt(first, "approval-policy")?.choices?.map((c) => c.value), ["on-request", "never"])
+      && same(opt(first, "sandbox")?.choices?.map((c) => c.value), ["read-only", "workspace-write"]), first);
     const seq0 = seqOf();
     const sentBefore = updates().length;
     const planned = await call("set-option", { id: "collaboration-mode", value: "plan" });

@@ -106,7 +106,7 @@ async function started<T>(start: () => Promise<T>): Promise<T> {
  *  names why Compact is refused now, such as a Codex TUI attached to the thread, which can start a
  *  turn between the idle check and the request, and Codex's compaction would replace that turn.
  *  `tuiAttached` says whether a Codex TUI is attached to the thread, which shows its `[tui]` settings. */
-export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }, compactBlocked: () => string | undefined = () => undefined, tuiAttached: () => boolean = () => false, modelChanged: (model: string, variant?: string) => Promise<void> = async () => {}): CommandDispatcher {
+export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }, compactBlocked: () => string | undefined = () => undefined, tuiAttached: () => boolean = () => false, modelChanged: (model: string, variant?: string) => Promise<void> = async () => {}, commandEnded: () => void = () => {}): CommandDispatcher {
   const skills = async (): Promise<Map<string, CodexSkill>> => enabledSkills(await host().listSkills());
   return {
     targets: new Set(["skill", "command"]),
@@ -121,10 +121,12 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
           const selection = modelArgs(args);
           const switched = await switchModel(host(), selection.model, selection.effort);
           await modelChanged(switched.model, switched.variant);
+          commandEnded();
           return { output: `Codex now runs ${switched.model}${switched.variant ? ` at ${switched.variant} effort` : ""}.` };
         }
         if (name === CODEX_PERMISSIONS.name) {
           const set = await setPermissions(host(), policy, args);
+          commandEnded();
           return { output: `Codex now uses ${set.approval} approvals in the ${set.sandbox} sandbox.` };
         }
         if (name !== CODEX_COMPACT.name) throw new CommandRefused("not-found", `Codex runs no command named "${name}" through its app-server`);
