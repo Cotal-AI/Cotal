@@ -125,7 +125,7 @@ try {
     relay.control.recordRead = undefined;
     check(`${caller}: the refusal says the diagnosis did not finish, keeps the lease as the attempts read it, and the final read is asked once (no elapsed bound asserted)`,
       /final lease diagnosis: the diagnosis did not finish, plugin-channel-state-unavailable: .*; last read: lease\.0 is held by/.test(hung.message)
-        && hung.message.includes("sent on the ctl.delivery-admin rail")
+        && hung.message.includes("attempted on the ctl.delivery-admin rail")
         && !hung.message.includes("lease.0 is absent") && hung.dropped === 1 && hung.requests === hung.queries + 1 && hung.alone, hung);
     console.log(`  observed, not a bound: the call took ${hung.took}ms; it returned ${hung.sinceDrop}ms after the final read was dropped; record-read-requests=${hung.requests} rail-queries=${hung.queries}`);
     console.log(`  reported: ${hung.message}`);
@@ -143,7 +143,7 @@ try {
     relay.control.hold = undefined;
     check(`${caller}: a query that never left is reported as not sent, not as ignored by the daemon`,
       unsent.message.includes("the liveness query was not sent (") && unsent.message.includes("The daemon was never asked")
-        && !unsent.message.includes("sent on the ctl.delivery-admin rail") && unsent.queries === 0, unsent);
+        && !unsent.message.includes("attempted on the ctl.delivery-admin rail") && unsent.queries === 0, unsent);
     console.log(`  observed, not a bound: the call took ${unsent.took}ms`);
   }
 
@@ -168,7 +168,7 @@ try {
   };
   const once = await refusal(MANAGER_ENDPOINT, reconcile);
   check("cotal manager reconcile: its one attempt makes two record reads and sends one query (no elapsed bound asserted)",
-    once.requests === 2 && once.queries === 1 && once.alone && once.message.includes("a liveness query was sent on the ctl.delivery-admin rail and got no answer")
+    once.requests === 2 && once.queries === 1 && once.alone && once.message.includes("a liveness query was attempted on the ctl.delivery-admin rail and got no usable reply")
       && /final lease diagnosis: lease\.0 is held by/.test(once.message), once);
   console.log(`  observed, not a bound: the command took ${once.took}ms; record-read-requests=${once.requests} rail-queries=${once.queries}`);
 } finally {

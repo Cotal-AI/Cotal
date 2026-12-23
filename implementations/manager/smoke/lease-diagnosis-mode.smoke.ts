@@ -84,8 +84,8 @@ const answerFirstReadOnly = () => {
 };
 /** No query was published at all. */
 const notSent = (d: Diagnosed) =>
-  d.verdict.detail.includes("the liveness query was not sent (") && !d.verdict.detail.includes("sent on the ctl.delivery-admin rail");
-const sentUnanswered = "a liveness query was sent on the ctl.delivery-admin rail and got no answer (";
+  d.verdict.detail.includes("the liveness query was not sent (") && !d.verdict.detail.includes("attempted on the ctl.delivery-admin rail");
+const attemptedUnanswered = "a liveness query was attempted on the ctl.delivery-admin rail and got no usable reply (";
 /** The record read ran alone, with no rail query connection open. */
 const apart = (d: Diagnosed) => d.reads.every((c) => c.alongside === 1 && c.railOpen === 0);
 
@@ -233,22 +233,22 @@ try {
       && apart(retried) && retried.closed, summary(retried));
   counts("unanswered rail", retried);
   const unanswered = await diagnosed();
-  check("control: one attempt whose query was sent and got no answer is reported so, not as unsent",
-    unanswered.queries === 1 && unanswered.requests === 2 && unanswered.verdict.detail.includes(sentUnanswered)
+  check("control: one attempt whose query got no usable reply is reported as attempted, not as unsent",
+    unanswered.queries === 1 && unanswered.requests === 2 && unanswered.verdict.detail.includes(attemptedUnanswered)
       && !unanswered.verdict.detail.includes("was not sent") && !unanswered.verdict.detail.includes("not reachable") && apart(unanswered) && unanswered.closed, summary(unanswered));
-  counts("sent and unanswered", unanswered);
+  counts("attempted and unanswered", unanswered);
   let readsSoFar = 0;
   control.recordRead = () => (readsSoFar++ === 0 ? undefined : 3_500);
   const lastUnsent = await diagnosed(1_500, 4_000);
   control.recordRead = undefined;
-  check("an earlier query was sent and the last attempt's was not: the refusal says both, keeps the lease read, and starts no read beside the abandoned one",
+  check("an earlier query was attempted and the last attempt's was not: the refusal says both, keeps the lease read, and starts no read beside the abandoned one",
     lastUnsent.queries === 1 && lastUnsent.requests === 2
-      && lastUnsent.verdict.detail.includes("the last attempt's liveness query was not sent; an earlier one was sent")
+      && lastUnsent.verdict.detail.includes("the last attempt's liveness query was not sent; an earlier one was attempted")
       && /the diagnosis did not finish, an abandoned attempt is still running; last read: lease\.0 is held by/.test(lastUnsent.verdict.detail)
       && apart(lastUnsent) && lastUnsent.closed, summary(lastUnsent));
   counts("last attempt unsent", lastUnsent);
 
-  // The retry reads a lease that changed after the first query was sent.
+  // The retry reads a lease that changed after the first query was attempted.
   const changedLease = async (holdRetryQuery: boolean) => {
     let reads = 0;
     let queries = 0;
@@ -270,25 +270,25 @@ try {
     return d;
   };
   const paired = await changedLease(true);
-  check("one query sent, then a retry that reads a changed lease and sends none: the lease before the sent query and the last reading are reported apart",
+  check("one query attempted, then a retry that reads a changed lease and attempts none: the lease before the attempted query and the last reading are reported apart",
     paired.queries === 1 && paired.requests === 2
-      && paired.verdict.detail.includes("the last attempt's liveness query was not sent; an earlier one was sent")
-      && /before the last sent query: lease\.0 is held by [^;]*\), ready, /.test(paired.verdict.detail)
+      && paired.verdict.detail.includes("the last attempt's liveness query was not sent; an earlier one was attempted")
+      && /before the last attempted query: lease\.0 is held by [^;]*\), ready, /.test(paired.verdict.detail)
       && /last read: lease\.0 is held by [^;]*\), NOT ready, /.test(paired.verdict.detail) && paired.closed, summary(paired));
   counts("changed lease, retry unsent", paired);
   const resent = await changedLease(false);
-  check("control: the same change with the retry's query sent reports the changed lease before the last sent query",
-    resent.queries >= 2 && /before the last sent query: lease\.0 is held by [^;]*\), NOT ready, /.test(resent.verdict.detail) && resent.closed, summary(resent));
-  counts("changed lease, retry sent", resent);
+  check("control: the same change with the retry's query attempted reports the changed lease before the last attempted query",
+    resent.queries >= 2 && /before the last attempted query: lease\.0 is held by [^;]*\), NOT ready, /.test(resent.verdict.detail) && resent.closed, summary(resent));
+  counts("changed lease, retry attempted", resent);
   rail = serve();
 
   console.log("an unanswered rail and a missing lease bucket");
   answer = "silent";
   const silent = await diagnosed(3_000, 1_000);
   // A retry that starts in the wait's last moments is still reading when the wait ends.
-  check("a silent rail at the end of the wait: the sent query's attempt ends before the final diagnosis reads, and nothing says the daemon is unreachable",
+  check("a silent rail at the end of the wait: the attempted query's attempt ends before the final diagnosis reads, and nothing says the daemon is unreachable",
     silent.verdict.state === "unestablishable" && /final lease diagnosis: (lease\.0 is held by|the diagnosis did not finish, |lease\.0 is unreadable \(the diagnosis did not finish, )/.test(silent.verdict.detail)
-      && silent.verdict.detail.includes("sent on the ctl.delivery-admin rail") && !silent.verdict.detail.includes("not reachable")
+      && silent.verdict.detail.includes("attempted on the ctl.delivery-admin rail") && !silent.verdict.detail.includes("not reachable")
       && silent.queries >= 1 && apart(silent) && silent.closed, summary(silent));
   counts("silent rail at the end of the wait", silent);
   answer = "refuse";

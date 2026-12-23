@@ -95,12 +95,13 @@ function finalDiagnosisFacts(final: DeliveryLeaseReading, established: DeliveryL
   return `final lease diagnosis: the diagnosis did not finish, ${final.error}; last read: ${deliveryLeaseFacts(established, account)}`;
 }
 
-/** What the probe's queries did. A sent query is not known to have reached a daemon. */
-function queryFacts(sent: boolean, latestSent: boolean): string {
-  if (!sent) return "the liveness query was not sent";
-  return latestSent
-    ? "a liveness query was sent on the ctl.delivery-admin rail and got no answer"
-    : "the last attempt's liveness query was not sent; an earlier one was sent on the ctl.delivery-admin rail and got no answer";
+/** What the probe's queries did. An attempted query is not known to have been published, or to have
+ *  reached a daemon. */
+function queryFacts(attempted: boolean, latestAttempted: boolean): string {
+  if (!attempted) return "the liveness query was not sent";
+  return latestAttempted
+    ? "a liveness query was attempted on the ctl.delivery-admin rail and got no usable reply"
+    : "the last attempt's liveness query was not sent; an earlier one was attempted on the ctl.delivery-admin rail and got no usable reply";
 }
 
 /** Did one run of one daemon hold `lease.0` both before the query and after it failed? Only then can
@@ -128,7 +129,7 @@ function unansweredRailBlocker(before: DeliveryLeaseReading, after: DeliveryLeas
   const { holder, ready } = after.lease;
   if (!sameLeaseHolder(before, after)) {
     const was = before.state === "held" ? `held by "${before.lease.holder}" (incarnation ${before.lease.incarnation ?? "unknown"})` : before.state;
-    return `lease.0 was ${was} when the query was sent, so "${holder}" may not be the daemon that left it unanswered. Re-run before stopping anything`;
+    return `lease.0 was ${was} when the query was attempted, so "${holder}" may not be the daemon that left it unanswered. Re-run before stopping anything`;
   }
   return ready
     ? `"${holder}" held the shard as ready before and after the query, but the rail is queue-grouped, so the query may have gone to another daemon still subscribed to it, such as a stopped one whose lease lapsed. Re-run before stopping anything. If no run gets an answer, stop any other delivery daemon still running for this space, then stop or restart "${holder}"; another daemon cannot take the lease while it is held`
@@ -181,11 +182,11 @@ export function makeManagerHolderLivenessProbe(opts: {
 }): (principal: string) => Promise<HolderLiveness> {
   return async (principal: string): Promise<HolderLiveness> => {
     // What the attempts did: the last lease reading one completed, the lease read before the last
-    // published query, and whether the latest attempt published one.
-    const seen: { established?: DeliveryLeaseReading; sentBefore?: DeliveryLeaseReading; published: boolean } = { published: false };
+    // attempted query, and whether the latest attempt made one.
+    const seen: { established?: DeliveryLeaseReading; queriedAfter?: DeliveryLeaseReading; queried: boolean } = { queried: false };
     let running: Promise<ControlReply> | undefined; // the wait can abandon an attempt mid-step
     const ask = async (requestMs: (capMs: number) => number): Promise<ControlReply> => {
-      seen.published = false;
+      seen.queried = false;
       // `requestMs` throws once the wait is over, on the monotonic clock: no mint starts after it.
       requestMs(1);
       const before = await readDeliveryLeaseForDiagnosis(opts, () => { requestMs(1); });
@@ -193,8 +194,8 @@ export function makeManagerHolderLivenessProbe(opts: {
       requestMs(1);
       return withScopedEndpoint(opts, "endpoint-evictor", "manager-holder-liveness", (ep) => {
         const timeoutMs = requestMs(15_000);
-        seen.published = true;
-        seen.sentBefore = before;
+        seen.queried = true;
+        seen.queriedAfter = before;
         return ep.requestDeliveryAdmin("principalLiveness", { principal }, timeoutMs);
       });
     };
@@ -205,10 +206,10 @@ export function makeManagerHolderLivenessProbe(opts: {
       void started.then(settled, settled);
       return started;
     };
-    // Its own step, never beside an abandoned attempt. A published query's timeout is what was left
+    // Its own step, never beside an abandoned attempt. An attempted query's timeout is what was left
     // of the wait, so it is let finish; an abandoned read or connection is not waited for.
     const finalDiagnosis = async (): Promise<DeliveryLeaseReading> => {
-      if (seen.published) await running?.catch(() => {});
+      if (seen.queried) await running?.catch(() => {});
       if (running) return { state: "unreadable", unfinished: true, error: "an abandoned attempt is still running", remedy: "re-run" };
       return readDeliveryLeaseForDiagnosis(opts, () => {});
     };
@@ -228,7 +229,7 @@ export function makeManagerHolderLivenessProbe(opts: {
       // death: this is the branch a mutation would have to corrupt to turn verify-dead into
       // assume-dead-on-timeout, and it is the reason the reconciler refuses instead of proceeding.
       // Taken now, so an abandoned attempt that finishes its read later changes none of them.
-      const { established: known, sentBefore: asked, published: latestSent } = seen;
+      const { established: known, queriedAfter: asked, queried: latestQueried } = seen;
       const lease = await finalDiagnosis();
       const heldButNeverAsked = asked === undefined && (lease.state === "held" || (isUnfinished(lease) && known?.state === "held"));
       // An absent lease an attempt read still stands when the final diagnosis does not finish.
@@ -236,8 +237,8 @@ export function makeManagerHolderLivenessProbe(opts: {
       return {
         state: "unestablishable",
         detail:
-          `${queryFacts(asked !== undefined, latestSent)} (${e instanceof Error ? e.message : String(e)}); ` +
-          `${asked ? `before the last sent query: ${deliveryLeaseFacts(asked, opts.auth.account.pub)}; ` : ""}` +
+          `${queryFacts(asked !== undefined, latestQueried)} (${e instanceof Error ? e.message : String(e)}); ` +
+          `${asked ? `before the last attempted query: ${deliveryLeaseFacts(asked, opts.auth.account.pub)}; ` : ""}` +
           `${finalDiagnosisFacts(lease, known, opts.auth.account.pub)}. ` +
           `${heldButNeverAsked ? "The daemon was never asked. Re-run" : unansweredRailBlocker(asked ?? result, result)}. ` +
           `Without the liveness oracle the freeze-holder "${principal}" cannot be proven gone, and this repair never infers death from silence`,
