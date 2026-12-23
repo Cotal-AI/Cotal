@@ -96,7 +96,8 @@ export async function deleteAt(kv: IndexRows, key: string, revision: number, gua
 
 /** The direct path's rows over one `artifact-data` connection's handles. */
 export class DirectIndex {
-  /** The generation marker as this service last read or wrote it here. */
+  /** The generation marker as this service last read or wrote it here. Undefined while the index holds
+   *  nothing of a direct store. */
   known: GenerationRow | undefined;
 
   constructor(readonly kv: { possess: IndexRows; reserve: IndexRows }) {}

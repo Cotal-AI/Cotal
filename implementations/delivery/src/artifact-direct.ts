@@ -56,6 +56,7 @@ export const DIRECT = Object.freeze({
   unfinished: "put-commit: the upload could not be finished; begin again",
   proofFailed: "the artifact store failed its last proof; an operator must check it",
   linkTooBig: "the link reply does not fit the broker's message limit",
+  unproved: "the daemon cannot verify right now that this space's artifacts are in the bound store; it repairs its index within minutes, retry then",
 });
 
 const SAFE = { contentType: "application/octet-stream", contentDisposition: "attachment", cacheControl: "private, no-store" } as const;
@@ -80,8 +81,20 @@ export type DirectHoldPoint = "after-marker" | "after-finalizing" | "after-copy"
 
 export const newGeneration = (): string => randomBytes(8).toString("hex");
 
-/** The generation new uploads of the space go under, allocating one on the first write that needs it. A
- *  marker that is gone, or that something else replaced, is written again as this daemon last knew it. */
+/** The generation the space's marker names, read only. Undefined while the index holds nothing of a direct
+ *  store. A marker this daemon knew and cannot read any more no longer shows whose index this is, so nothing
+ *  is served until the sweep, an upload or a restart has put it back. */
+export async function ownedGeneration(index: DirectIndex, command: string): Promise<string | undefined> {
+  const r = await index.generation();
+  if (r.value !== undefined) return r.value.generation;
+  if (r.otherStore !== undefined) throw notExecuted("failed-precondition", `${command}: ${inOtherStore(r.otherStore)}`);
+  if (index.known !== undefined) throw notExecuted("unavailable", `${command}: ${DIRECT.unproved}`);
+  return undefined;
+}
+
+/** The generation new uploads of the space go under, for a caller that may write. With `allocate`, the
+ *  first one is made. A marker that is gone, or that something else replaced, is written again as this daemon
+ *  last knew it. */
 export async function currentGeneration(deps: Pick<DirectDeps, "index" | "objects">, guard: WriteGuard, allocate: boolean): Promise<string | undefined> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const r = await deps.index.generation();
@@ -161,7 +174,7 @@ export async function directPutCommit(deps: DirectDeps, caller: Caller, uploadId
   const row0 = first.value;
   if (row0 === undefined || row0.owner !== caller.owner || row0.actor !== caller.actor || row0.uid !== caller.uid)
     throw notExecuted("not-found", `put-commit: no upload ${uploadId} is staged for you; begin a new one`);
-  const generation = await currentGeneration(deps, guard, false);
+  const generation = await ownedGeneration(deps.index, "put-commit");
   if (generation !== row0.generation || row0.configId !== deps.objects.direct.configId) throw notExecuted("failed-precondition", DIRECT.storeChanged);
   if (row0.state === "committed") return row0.receipt!;
   if (row0.state === "failed") throw notExecuted("failed-precondition", DIRECT.noLonger);
@@ -198,7 +211,8 @@ async function commitUnderLock(deps: DirectDeps, caller: Caller, uploadId: strin
       // The copy may have taken long: the conditions of the intent are taken again now, not from before it.
       const at2 = deps.now();
       if (at2 >= row.deadline + RECOVERY_WINDOW_MS) throw after("unavailable", DIRECT.unfinished);
-      if ((await currentGeneration(deps, g, false)) !== row.generation) throw after("failed-precondition", DIRECT.storeChanged);
+      const owned = await ownedGeneration(deps.index, "put-commit").catch((e: unknown) => { throw e instanceof EpEnvelopeError ? after(e.code as Code, e.message) : e; });
+      if (owned !== row.generation) throw after("failed-precondition", DIRECT.storeChanged);
       // The intent. Its revision orders this publication among every other: publication step 3 reads
       // it from the still-unstamped row and stamps it with the epoch, once.
       await deps.index.writeUpload(uploadId, r, { ...row, state: "publishing", publishingSince: at2 }, g, "the publishing intent");
@@ -375,7 +389,7 @@ async function abort(deps: Pick<DirectDeps, "index" | "charges" | "now">, caller
   return { kind: "aborted" };
 }
 
-/** `fetch-chunk` on a direct store, after the fetch gate. */
+/** `fetch-chunk` on a direct store, after the fetch gate, which verified that the index is this store's. */
 export async function directFetchChunk(deps: DirectDeps, record: ArtifactStoreRecord & { uploadId: string; generation: string }, args: { offset: number; accept?: string[] },
   reply: (what: string) => void, fits: ((v: unknown) => boolean) | undefined) {
   if (!(args.accept ?? []).includes(ARTIFACTS_ACCEPT_LINK)) throw notExecuted("failed-precondition", DIRECT.needsLinkFetch);

@@ -9,10 +9,10 @@
  *    An older file opens again once its sender put the bytes again and confirmed the message it was sent in.
  *  - Direct store: the same, with no operator step. New uploads go under a new generation, and no older
  *    object is removed.
- *  - A generation marker anything else replaced or deleted closes no file, and the daemon puts its own back:
- *    while it serves, as it last knew it, and at a start, from its own rows, before it serves or judges the
- *    index. Until then the index is reported as inconsistent, never as another store's. When its rows name
- *    several generations, new files go under a new one.
+ *  - A generation marker anything else replaced or deleted: the daemon serves nothing from the store until it
+ *    has put its own marker back, as it last knew it, or at a start from its own rows. Until then the index is
+ *    reported as inconsistent, never as another store's. When its rows name several generations, new files go
+ *    under a new one.
  *  - The key: it stays across starts. An index that was deleted and made again takes no row of the one before
  *    it, at the very position it was written at. When the key is lost, no row is used, and an older file
  *    opens again once its sender attached it again. A read of the index for an operator writes no key.
@@ -28,7 +28,7 @@ import { Kvm, type KV } from "@nats-io/kv";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, composeSpaceAuth, confirmAttach,
   CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, idFromCreds, isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid,
-  mintMembershipObserverCreds, newIdentity, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig, setupSpaceStreams, type ArtifactsListOutput, type SecretStore,
+  mintMembershipObserverCreds, newIdentity, pinArtifact, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig, setupSpaceStreams, type ArtifactsListOutput, type SecretStore,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_INDEX_KEY_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, askArtifactsEndpoint, bootstrapDaemonEndpoint, clearArtifactStoreBinding, connectionEvictorCredsKey, daemonEndpointKey,
@@ -42,7 +42,7 @@ import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 14;
+const EXPECTED_CELLS = 15;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -224,14 +224,18 @@ try {
 
   // ---- the generation marker replaced, then deleted ----
   await kv.possess.put(directGenerationKey(), JSON.stringify({ configId: "f".repeat(64), generation: "0".repeat(16) }));
-  const openReplaced = [await opens(bob, kept), await opens(bob, directNew)];
+  const whileReplaced = [
+    await opens(bob, kept), await opens(bob, directNew), await refusal(listed(bob)),
+    await refusal(confirmAttach(alice, { digest: directNew, channel, seq: sent.get(directNew)!.seq })), await refusal(pinArtifact(alice, { digest: directNew, channel })),
+  ];
   const ownerReplaced = await holders();
   const afterReplaced = await share(alice, randomBytes(6_000));
   const m2 = await markerOf();
-  const same = (m: Awaited<ReturnType<typeof markerOf>>) => m?.auth !== undefined && m.generation === m1?.generation && m.configId === referenceConfigId(A);
-  check("with the marker replaced by anything else, files still open, the index is reported as inconsistent and names no owner, and the next upload puts the same marker back",
-    openReplaced.every((o) => o === "ok") && ownerReplaced.marker === null && ownerReplaced.consistent === false && (await opens(bob, afterReplaced)) === "ok" && same(m2), { openReplaced, ownerReplaced, m1, m2 });
   const files = async () => [await opens(bob, kept), await opens(bob, directNew), await opens(bob, afterReplaced)];
+  const same = (m: Awaited<ReturnType<typeof markerOf>>) => m?.auth !== undefined && m.generation === m1?.generation && m.configId === referenceConfigId(A);
+  check("with the marker replaced by anything else, fetch, list, confirm and pin answer unavailable, and the index is reported as inconsistent and names no owner",
+    whileReplaced.every((r) => /cannot verify right now/.test(r)) && ownerReplaced.marker === null && ownerReplaced.consistent === false, { whileReplaced, ownerReplaced });
+  check("the next upload puts the same marker back, and every file opens", same(m2) && (await files()).every((o) => o === "ok") && (await listed(bob)).length === 3, { m1, m2 });
   await stop();
   await kv.possess.delete(directGenerationKey());
   const restarted = await start();

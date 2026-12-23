@@ -99,6 +99,9 @@ export async function directSweep(deps: DirectSweepDeps): Promise<DirectSweepRep
     deps.log(`! artifacts: ${inOtherStore(marker.otherStore)}; the sweep did nothing`);
     return report;
   }
+  // A marker that is gone, or that something else replaced, goes back first. Nothing is served until it is.
+  const generation = await currentGeneration({ index: deps.index, objects: deps.objects }, guard, false);
+  if (marker.value === undefined && generation !== undefined) deps.log(`! artifacts: the generation marker of the artifact index was missing or not written by this service; it is back, generation ${generation}`);
 
   // 0. Resolve claims a crash left half done, then finish claimed removals.
   const pointers = await liveRows<PointerRow>(deps.kv.possess, DIRECT_POINTER_FILTER);
@@ -148,7 +151,6 @@ export async function directSweep(deps: DirectSweepDeps): Promise<DirectSweepRep
   report.markersDeleted += await orphanMarkers(deps);
 
   // 4. Strays.
-  const generation = await currentGeneration({ index: deps.index, objects: deps.objects }, guard, false).catch(() => undefined);
   report.proofs += await deps.objects.direct.sweepProofs(deps.now - RECOVERY_WINDOW_MS, guard).catch(() => 0);
   if (generation !== undefined) report.strays += await strays(deps, generation);
 

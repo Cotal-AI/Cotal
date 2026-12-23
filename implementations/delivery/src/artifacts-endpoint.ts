@@ -41,6 +41,8 @@ import {
 import { attachmentKeyDigest, channelAttachmentsFilter, concreteChannel } from "./artifact-keys.js";
 import { ArtifactIndex } from "./artifact-index.js";
 import { IndexSeal, IndexTails, openIndex, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
+import { ownedGeneration } from "./artifact-direct.js";
+import type { GenerationRow } from "./artifact-direct-index.js";
 import { DirectObjects } from "./artifact-direct-objects.js";
 import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals } from "./artifact-verbs.js";
 import { readChatEntryForConfirm } from "./artifact-chat-read.js";
@@ -198,7 +200,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       if (ownership.kind === "finish") await finishPending(change, ownership.record);
       else if (ownership.kind === "take-over") await takeOver(change);
       const set: StoreSet = { data, sweeper, sweepKv, index: new ArtifactIndex(dataKv), objects };
-      await attachDirect(set, dataKv, direct);
+      await attachDirect(set, dataKv, direct, ownership.kind === "serve" ? ownership.marker : undefined);
       return {
         install: (scope) => {
           const previous = installed;
@@ -231,7 +233,10 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
 
   /** delivery-admin `artifactHolders`: a fresh scan, on the installed set's sweeper when one serves,
    *  otherwise on a connection opened for this request from the stored sweeper credential. */
-  const list = listHandler(ctx, () => installed?.sweepKv.attach);
+  const list = listHandler(ctx, () => installed?.sweepKv.attach, async () => {
+    const d = directDepsOf(installed, direct);
+    if (d !== undefined) await ownedGeneration(d.index, "list");
+  });
 
   return {
     endpoint: ARTIFACTS_ENDPOINT,
@@ -282,9 +287,10 @@ function artifactsCommandDefs(
   });
 }
 
-/** The `list` handler: read gate first, then a filtered scan of the channel's attachment rows on the
- *  sweeper connection, paged so the actual reply fits one broker message. */
-function listHandler(ctx: ServedEndpointContext, scan: () => IndexRows | undefined) {
+/** The `list` handler: read gate first, then on a direct store that the index is still its own (`owned`),
+ *  then a filtered scan of the channel's attachment rows on the sweeper connection, paged so the actual
+ *  reply fits one broker message. */
+function listHandler(ctx: ServedEndpointContext, scan: () => IndexRows | undefined, owned: () => Promise<void>) {
   return (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsListOutput> => {
     const { generation, fence } = scope;
     const args = (sctx.request.args ?? {}) as unknown as ArtifactsListInput;
@@ -293,6 +299,7 @@ function listHandler(ctx: ServedEndpointContext, scan: () => IndexRows | undefin
     catch (e) { throw notExecuted("bad-request", `list: ${(e as Error).message}`); }
     await assertMayReadChannel(ctx.delivery, sctx.subject.caller, channel, "list");
     fence.check(generation, "the attachment scan");
+    await owned();
     const kv = scan();
     if (kv === undefined) throw notExecuted("unavailable", "list: the artifacts store connection is not open; retry");
     if (!sctx.replyFits) throw notExecuted("unavailable", "list: this serving connection cannot measure a reply, so no page is sent");
@@ -399,7 +406,7 @@ async function stageMaterial(store: ArtifactStore, ctx: ServedEndpointContext): 
  *  written here. Only an initial bind may move the index to another store; a hot adoption over another store
  *  is refused. */
 async function judgeOwnership(change: StoreChangeContext, initial: boolean):
-  Promise<{ kind: "serve" } | { kind: "take-over" } | { kind: "finish"; record: ArtifactStoreResidueRecord }> {
+  Promise<{ kind: "serve"; marker: GenerationRow | undefined } | { kind: "take-over" } | { kind: "finish"; record: ArtifactStoreResidueRecord }> {
   const record = await pendingTakeover(change);
   if (record !== undefined) {
     if (!initial) throw new StoreChangeRefused("a store change is not finished; the last-good store keeps serving until the daemon restarts and finishes it");
@@ -409,7 +416,7 @@ async function judgeOwnership(change: StoreChangeContext, initial: boolean):
   const ownership = await checkOwnership(change);
   if (ownership.kind === "take-over" && !initial)
     throw new StoreChangeRefused("the bound store does not own the space's artifact index; the last-good store keeps serving until the daemon restarts");
-  return { kind: ownership.kind };
+  return ownership.kind === "serve" ? { kind: "serve", marker: ownership.holders.marker ?? undefined } : { kind: "take-over" };
 }
 
 /** The bound store, as the ownership rule compares it: a direct store by the configId its material

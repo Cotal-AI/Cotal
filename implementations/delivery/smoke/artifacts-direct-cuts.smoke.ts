@@ -55,12 +55,12 @@ import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
 import { currentGeneration, directPutCommit, type DirectDeps, type DirectHoldPoint } from "../src/artifact-direct.js";
-import { attachmentKey, directPointerKey, principalDigestKey } from "../src/artifact-keys.js";
+import { attachmentKey, directGenerationKey, directPointerKey, principalDigestKey } from "../src/artifact-keys.js";
 import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 36;
+const EXPECTED_CELLS = 38;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -616,6 +616,26 @@ try {
     const oldAfter = await keys(`objects/${seg}/${g1}/`);
     check("after an emptied index the next upload allocates a new generation, and the old generation's objects are never swept from it",
       g2 !== g1 && oldKeys.length > 0 && oldAfter.length === oldKeys.length, { g1, g2, old: oldKeys.length, after: oldAfter.length });
+    // The marker goes away while the daemon serves.
+    const kept = randomBytes(18_000), d = sha(kept), late = randomBytes(19_000);
+    await putAll(alice, kept);
+    await confirm(alice, "team.marker", d);
+    const open = await begin(alice, late);
+    await send(open, late);
+    await kv.possess.delete(directGenerationKey(), unfenced);
+    const link = () => verbs.fetchChunk(s)(ctx(bob, { digest: d, channel: "team.marker", offset: 0, accept: ["link"] }));
+    const unproved = [
+      await refusal(verbs.fetchBegin(s)(ctx(bob, { digest: d, channel: "team.marker" }))), await refusal(link()),
+      await refusal(confirm(alice, "team.marker", d)), await refusal(pin(alice, "team.marker", d)), await refusal(commit(alice, open.uploadId)),
+    ];
+    const untouched = (await kv.possess.get(directGenerationKey()))?.operation;
+    check("with its generation marker gone, a direct store serves nothing: fetch, confirm, pin and commit answer unavailable and write no marker",
+      unproved.every((r) => /unavailable/.test(r) && /cannot verify right now/.test(r)) && untouched === "DEL", { unproved, untouched });
+    const lines: string[] = [];
+    await dsweep({ log: (l) => lines.push(l) });
+    const back = (await dindex.generation()).value;
+    check("the next sweep puts the same marker back and says so; the file opens and the open upload commits",
+      back?.generation === g2 && lines.filter((l) => /it is back/.test(l)).length === 1 && await refusal(link()) === "ok" && await refusal(commit(alice, open.uploadId)) === "ok", { back, g2, lines });
     // A configId change refuses.
     const elsewhere = await testIndex(nc, space, "another location");
     const changed = await refusal(currentGeneration({ index: new DirectIndex(elsewhere), objects: objects as DirectDeps["objects"] }, () => {}, true));
