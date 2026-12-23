@@ -20,8 +20,8 @@
  *   - a garbled reply, or one that does not ECHO the principal asked about, is `unestablishable` —
  *     a result that does not verifiably describe THIS principal never authorizes.
  *
- * Each query also reads the delivery lease (`lease.0`) before it is sent, and a refusal or an
- * unreachable rail reads it again, so the refusal names what is blocking the rail instead of always
+ * Each query also reads the delivery lease (`lease.0`) before it is sent, and a refusal or a
+ * failed attempt reads it again, so the refusal names what is blocking the rail instead of always
  * advising a restart (#1062). Those reads are diagnostic only: they change the copy, never the verdict.
  */
 import { parsePrincipalLivenessResult, type ControlReply, type DeliveryLeaseInfo, type HolderLiveness, type SpaceAuth } from "@cotal-ai/core";
@@ -87,11 +87,20 @@ function deliveryLeaseFacts(reading: DeliveryLeaseReading, account: string, now:
 
 const isUnfinished = (reading: DeliveryLeaseReading) => reading.state === "unreadable" && reading.unfinished === true;
 
-/** The lease facts a refusal prints. When the final diagnosis does not finish, the last reading an
- *  attempt completed still stands. */
-function finalLeaseFacts(final: DeliveryLeaseReading, established: DeliveryLeaseReading | undefined, account: string): string {
-  if (final.state !== "unreadable" || !final.unfinished || established === undefined) return deliveryLeaseFacts(final, account);
-  return `${deliveryLeaseFacts(established, account)}, as last read; the diagnosis did not finish, ${final.error}`;
+/** The final diagnosis as a refusal reports it. When it does not finish, the last reading an attempt
+ *  completed still stands. */
+function finalDiagnosisFacts(final: DeliveryLeaseReading, established: DeliveryLeaseReading | undefined, account: string): string {
+  if (!isUnfinished(final) || final.state !== "unreadable" || established === undefined)
+    return `final lease diagnosis: ${deliveryLeaseFacts(final, account)}`;
+  return `final lease diagnosis: the diagnosis did not finish, ${final.error}; last read: ${deliveryLeaseFacts(established, account)}`;
+}
+
+/** What the probe's queries did. A sent query is not known to have reached a daemon. */
+function queryFacts(sent: boolean, latestSent: boolean): string {
+  if (!sent) return "the liveness query was not sent";
+  return latestSent
+    ? "a liveness query was sent on the ctl.delivery-admin rail and got no answer"
+    : "the last attempt's liveness query was not sent; an earlier one was sent on the ctl.delivery-admin rail and got no answer";
 }
 
 /** Did one run of one daemon hold `lease.0` both before the query and after it failed? Only then can
@@ -166,61 +175,70 @@ export function makeManagerHolderLivenessProbe(opts: {
   tlsRequired?: boolean;
   log: (line: string) => void;
   /** How long an UNREACHABLE rail is retried before the probe answers `unestablishable` (#871).
-   *  Manager boot passes a wait; the operator's `cotal reconcile-gate` answers on one attempt. */
+   *  The final lease diagnosis comes after it. Manager boot passes a wait; the operator's
+   *  `cotal reconcile-gate` answers on one attempt. */
   unreachableWaitMs?: number;
 }): (principal: string) => Promise<HolderLiveness> {
   return async (principal: string): Promise<HolderLiveness> => {
-    // Read before each query so a failed query can be pinned to the holder it could have reached.
-    // Unknown until an attempt reads it: the wait can abandon an attempt before its read finishes.
-    let leaseBefore: DeliveryLeaseReading = { state: "unreadable", unfinished: true, error: "the wait ended before it was read" };
-    let established: DeliveryLeaseReading | undefined;
-    let sent = false;
-    // One diagnosis at a time: the wait can abandon an attempt while it is still reading.
-    let reading = false;
-    const diagnose = async (stillWanted: () => void = () => {}): Promise<DeliveryLeaseReading> => {
-      if (reading) return { state: "unreadable", unfinished: true, error: "an abandoned attempt is still running", remedy: "re-run" };
-      reading = true;
-      try {
-        return await readDeliveryLeaseForDiagnosis(opts, stillWanted);
-      } finally {
-        reading = false;
-      }
-    };
+    // What the attempts did: the last lease reading one completed, the lease read before the last
+    // published query, and whether the latest attempt published one.
+    const seen: { established?: DeliveryLeaseReading; sentBefore?: DeliveryLeaseReading; published: boolean } = { published: false };
+    let running: Promise<ControlReply> | undefined; // the wait can abandon an attempt mid-step
     const ask = async (requestMs: (capMs: number) => number): Promise<ControlReply> => {
+      seen.published = false;
       // `requestMs` throws once the wait is over, on the monotonic clock: no mint starts after it.
       requestMs(1);
-      leaseBefore = await diagnose(() => { requestMs(1); });
-      if (!isUnfinished(leaseBefore)) established = leaseBefore;
+      const before = await readDeliveryLeaseForDiagnosis(opts, () => { requestMs(1); });
+      if (!isUnfinished(before)) seen.established = before;
       requestMs(1);
       return withScopedEndpoint(opts, "endpoint-evictor", "manager-holder-liveness", (ep) => {
         const timeoutMs = requestMs(15_000);
-        sent = true;
+        seen.published = true;
+        seen.sentBefore = before;
         return ep.requestDeliveryAdmin("principalLiveness", { principal }, timeoutMs);
       });
     };
+    const attempt = (requestMs: (capMs: number) => number): Promise<ControlReply> => {
+      const started = ask(requestMs);
+      running = started;
+      const settled = () => { if (running === started) running = undefined; };
+      void started.then(settled, settled);
+      return started;
+    };
+    // Its own step, never beside an abandoned attempt. A published query's timeout is what was left
+    // of the wait, so it is let finish; an abandoned read or connection is not waited for.
+    const finalDiagnosis = async (): Promise<DeliveryLeaseReading> => {
+      if (seen.published) await running?.catch(() => {});
+      if (running) return { state: "unreadable", unfinished: true, error: "an abandoned attempt is still running", remedy: "re-run" };
+      return readDeliveryLeaseForDiagnosis(opts, () => {});
+    };
     try {
-      const r = await untilDeliveryAdminAnswers(opts.unreachableWaitMs ?? 0, ask, (reason, delayMs) =>
-        opts.log(`manager-holder-liveness: ${principal}: the ctl.delivery-admin rail did not answer (${reason}); retrying in ${delayMs / 1000}s`));
+      const r = await untilDeliveryAdminAnswers(opts.unreachableWaitMs ?? 0, attempt, (reason, delayMs) =>
+        opts.log(`manager-holder-liveness: ${principal}: an attempt failed (${reason}); retrying in ${delayMs / 1000}s`));
       if (!r.ok)
         return {
           state: "unestablishable",
-          detail: `the delivery daemon refused the liveness query: ${r.error ?? "(no error copy)"}; ${finalLeaseFacts(await diagnose(), established, opts.auth.account.pub)}`,
+          detail: `the delivery daemon refused the liveness query: ${r.error ?? "(no error copy)"}; ${finalDiagnosisFacts(await finalDiagnosis(), seen.established, opts.auth.account.pub)}`,
         };
       const verdict = holderLivenessFromReply(r.data, principal);
       opts.log(`manager-holder-liveness: ${principal}: ${verdict.state} (${verdict.detail})`);
       return verdict;
     } catch (e) {
-      // The rail is unreachable, or the request TIMED OUT. Both are UNKNOWABILITY, and neither is
+      // No attempt was answered, whether or not a query left. That is UNKNOWABILITY, never
       // death: this is the branch a mutation would have to corrupt to turn verify-dead into
       // assume-dead-on-timeout, and it is the reason the reconciler refuses instead of proceeding.
-      // Taken now, so an abandoned attempt that finishes its read later cannot pass for "before".
-      const before = leaseBefore, known = established, asked = sent;
-      const lease = await diagnose();
+      // Taken now, so an abandoned attempt that finishes its read later changes none of them.
+      const { established: known, sentBefore: asked, published: latestSent } = seen;
+      const lease = await finalDiagnosis();
+      const heldButNeverAsked = asked === undefined && (lease.state === "held" || (isUnfinished(lease) && known?.state === "held"));
+      // An absent lease an attempt read still stands when the final diagnosis does not finish.
+      const result = isUnfinished(lease) && known?.state === "absent" ? known : lease;
       return {
         state: "unestablishable",
         detail:
-          `${asked ? "the delivery daemon is not reachable on the ctl.delivery-admin rail" : "the liveness query was not sent to the delivery daemon"} (${e instanceof Error ? e.message : String(e)}); ` +
-          `${finalLeaseFacts(lease, known, opts.auth.account.pub)}. ${!asked && lease.state === "held" ? "The daemon was never asked. Re-run" : unansweredRailBlocker(before, lease)}. ` +
+          `${queryFacts(asked !== undefined, latestSent)} (${e instanceof Error ? e.message : String(e)}); ` +
+          `${finalDiagnosisFacts(lease, known, opts.auth.account.pub)}. ` +
+          `${heldButNeverAsked ? "The daemon was never asked. Re-run" : unansweredRailBlocker(asked ?? result, result)}. ` +
           `Without the liveness oracle the freeze-holder "${principal}" cannot be proven gone, and this repair never infers death from silence`,
       };
     }

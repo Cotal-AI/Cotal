@@ -7,8 +7,9 @@
 import { createServer, connect as connectTcp, type Socket } from "node:net";
 import { deliveryBucket, recordsBucket } from "@cotal-ai/core";
 
-/** `alongside` is how many connections of the same name were open when this one connected, itself included. */
-export type Seen = { name: string; jwt: string; open: boolean; alongside: number; recordReads: number; railQueries: number };
+/** `alongside` is how many connections of the same name were open when this one connected, itself
+ *  included; `railOpen` how many rail query connections were. */
+export type Seen = { name: string; jwt: string; open: boolean; alongside: number; railOpen: number; recordReads: number; railQueries: number };
 
 export async function startLeaseRelay(servers: string, space: string) {
   const seen: Seen[] = [];
@@ -26,7 +27,7 @@ export async function startLeaseRelay(servers: string, space: string) {
   const isLeaseRead = (subject: string) => subject.startsWith("$JS.API.") && subject.includes(".GET.") && subject.includes(`KV_${deliveryBucket(space)}`);
   const relay = createServer((client) => {
     const upstream = connectTcp(Number(new URL(servers).port), "127.0.0.1");
-    const row: Seen = { name: "", jwt: "", open: true, alongside: 0, recordReads: 0, railQueries: 0 };
+    const row: Seen = { name: "", jwt: "", open: true, alongside: 0, railOpen: 0, recordReads: 0, railQueries: 0 };
     sockets.add(client).add(upstream);
     client.on("error", () => upstream.destroy());
     upstream.on("error", () => client.destroy());
@@ -55,6 +56,7 @@ export async function startLeaseRelay(servers: string, space: string) {
           Object.assign(row, { name: hello.name ?? "", jwt: hello.jwt ?? "" });
           seen.push(row);
           row.alongside = seen.filter((other) => other.open && other.name === row.name).length;
+          row.railOpen = seen.filter((other) => other.open && other.name.includes("manager-holder-liveness")).length;
         }
         if (verb !== "CONNECT" && control.hold !== undefined && row.name.includes(control.hold)) continue;
         if (publish && subject!.includes(".ctl.delivery-admin.")) row.railQueries++;

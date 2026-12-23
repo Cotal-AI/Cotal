@@ -5,8 +5,8 @@
  * lease as the attempts read it. A query that never left is reported as not sent.
  *
  * Broker-backed. A stand-in delivery daemon holds the lease and never answers the rail. Each caller
- * spends its whole budget, so this suite takes a few minutes. Elapsed times are printed as
- * observations; no cell asserts a bound on them.
+ * spends its real retry budget. Elapsed times are printed as observations; no cell asserts a bound
+ * on them.
  * Run with: pnpm smoke:lease-diagnosis-callers
  */
 import { mkdtempSync, rmSync } from "node:fs";
@@ -26,7 +26,7 @@ import {
   recordsBucket,
   standaloneConnectOpts,
 } from "@cotal-ai/core";
-import { DAEMON_ENDPOINT_BOOTSTRAPS, registerDaemonEndpoint } from "@cotal-ai/workspace";
+import { DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_ADMIN_BOOT_WAIT_MS, registerDaemonEndpoint } from "@cotal-ai/workspace";
 import { Kvm } from "@nats-io/kv";
 import { connect } from "@nats-io/transport-node";
 import { createSuite } from "@cotal-ai/smoke-kit";
@@ -44,8 +44,8 @@ const fixture = await startEnabledPluginSpace({ switchedOn: false });
 const { auth, space } = fixture;
 const servers = fixture.servers as string;
 const relay = await startLeaseRelay(servers, space);
-/** Past the last attempt's read and short of the 60s budget: only the final diagnosis reads after it. */
-const DROP_AFTER_MS = 53_000;
+/** Past every attempt's read and short of the retry budget: only the final diagnosis reads after it. */
+const DROP_AFTER_MS = DELIVERY_ADMIN_BOOT_WAIT_MS - 2_000;
 
 /** An instance of `endpoint` whose gate a registration froze and never released. */
 const frozenGate = async (endpoint: string) => {
@@ -118,7 +118,8 @@ try {
     const hung = await refusal(endpoint, run);
     relay.control.recordRead = undefined;
     check(`${caller}: the refusal says the diagnosis did not finish, keeps the lease as the attempts read it, and the final read is asked once (no elapsed bound asserted)`,
-      /lease\.0 is held by .*, as last read; the diagnosis did not finish, plugin-channel-state-unavailable: /.test(hung.message)
+      /final lease diagnosis: the diagnosis did not finish, plugin-channel-state-unavailable: .*; last read: lease\.0 is held by/.test(hung.message)
+        && hung.message.includes("sent on the ctl.delivery-admin rail")
         && !hung.message.includes("lease.0 is absent") && hung.dropped === 1 && hung.requests === hung.queries + 1 && hung.alone, hung);
     console.log(`  observed, not a bound: the call took ${hung.took}ms; it returned ${hung.sinceDrop}ms after the final read was dropped; record-read-requests=${hung.requests} rail-queries=${hung.queries}`);
     console.log(`  reported: ${hung.message}`);
@@ -128,8 +129,8 @@ try {
     const unsent = await refusal(endpoint, run);
     relay.control.hold = undefined;
     check(`${caller}: a query that never left is reported as not sent, not as ignored by the daemon`,
-      unsent.message.includes("the liveness query was not sent to the delivery daemon") && unsent.message.includes("The daemon was never asked")
-        && !unsent.message.includes("is not reachable on the ctl.delivery-admin rail") && unsent.queries === 0, unsent);
+      unsent.message.includes("the liveness query was not sent (") && unsent.message.includes("The daemon was never asked")
+        && !unsent.message.includes("sent on the ctl.delivery-admin rail") && unsent.queries === 0, unsent);
     console.log(`  observed, not a bound: the call took ${unsent.took}ms`);
   }
 } finally {

@@ -82,8 +82,12 @@ const answerFirstReadOnly = () => {
   let reads = 0;
   return () => (reads++ === 0 ? undefined : "drop" as const);
 };
+/** No query was published at all. */
 const notSent = (d: Diagnosed) =>
-  d.verdict.detail.includes("the liveness query was not sent to the delivery daemon") && !d.verdict.detail.includes("is not reachable on the ctl.delivery-admin rail");
+  d.verdict.detail.includes("the liveness query was not sent (") && !d.verdict.detail.includes("sent on the ctl.delivery-admin rail");
+const sentUnanswered = "a liveness query was sent on the ctl.delivery-admin rail and got no answer (";
+/** The record read ran alone, with no rail query connection open. */
+const apart = (d: Diagnosed) => d.reads.every((c) => c.alongside === 1 && c.railOpen === 0);
 
 // Never runs: the smoke typecheck fails if either of these calls starts to compile.
 void (() => [
@@ -138,13 +142,17 @@ try {
     refused.verdict.state === "unestablishable" && /lease\.0 is held by/.test(refused.verdict.detail) && !refused.verdict.detail.includes("did not finish")
       && refused.requests === 2 && refused.queries === 1 && refused.observers.length === 2 && refused.reads.every((c) => c.alongside === 1) && refused.closed, summary(refused));
   counts("refused query", refused);
+  const early = await diagnosed(12_000);
+  check("early failure with time remaining: a refused query under a wait still runs the final diagnosis, labelled, with its own read",
+    early.requests === 2 && early.queries === 1 && /final lease diagnosis: lease\.0 is held by/.test(early.verdict.detail) && apart(early) && early.closed, summary(early));
+  counts("refused query with time remaining", early);
 
   console.log("a final diagnosis that does not finish");
   control.recordRead = answerFirstReadOnly();
   const lost = await diagnosed();
   control.recordRead = undefined;
   check("a final record read that never answers is asked once, says the diagnosis did not finish, and keeps the lease as last read (no elapsed bound asserted)",
-    /lease\.0 is held by .*, as last read; the diagnosis did not finish, plugin-channel-state-unavailable: /.test(lost.verdict.detail)
+    /final lease diagnosis: the diagnosis did not finish, plugin-channel-state-unavailable: .*; last read: lease\.0 is held by/.test(lost.verdict.detail)
       && !lost.verdict.detail.includes("lease.0 is absent") && lost.requests === 2 && lost.observers.length === 1 && lost.closed, summary(lost));
   counts("final read hung", lost);
 
@@ -177,6 +185,7 @@ try {
   const patient = await diagnosed(12_000);
   check("control: the same slow record read inside the wait connects the observer and asks the daemon once",
     patient.verdict.state === "gone" && patient.requests === 1 && patient.observers.length === 1 && patient.queries === 1 && patient.closed, summary(patient));
+  counts("slow record read inside the wait", patient);
   control.recordRead = undefined;
 
   console.log("the deadline is checked before the rail query's connection");
@@ -184,27 +193,46 @@ try {
   const lateAsk = await diagnosed(1_500, 4_000);
   check("an attempt the wait abandons during the lease read publishes no query, and the refusal says it was not sent",
     lateAsk.observers.length === 1 && lateAsk.queries === 0 && lateAsk.requests === 1 && notSent(lateAsk) && lateAsk.closed, summary(lateAsk));
+  counts("abandoned during the lease read", lateAsk);
   const inTime = await diagnosed(12_000);
   check("control: the same slow lease read inside the wait publishes the query once",
     inTime.verdict.state === "gone" && inTime.queries === 1 && inTime.closed, summary(inTime));
+  counts("slow lease read inside the wait", inTime);
   control.leaseRead = undefined;
 
   console.log("a probe of several attempts");
   rail.unsubscribe();
   const retried = await diagnosed(3_000, 1_000);
-  check("each attempt and the final diagnosis read in turn, never two read connections open at once, and every connection is closed",
-    retried.queries >= 2 && retried.requests >= retried.queries + 1 && retried.requests <= retried.queries + 2
-      && retried.reads.every((c) => c.alongside === 1) && retried.closed, summary(retried));
+  check("across attempts and the final diagnosis, never two read connections open at once or beside a rail query, and every connection is closed",
+    retried.queries >= 2 && retried.requests >= retried.queries && retried.requests <= retried.queries + 2
+      && apart(retried) && retried.closed, summary(retried));
   counts("unanswered rail", retried);
+  const unanswered = await diagnosed();
+  check("control: one attempt whose query was sent and got no answer is reported so, not as unsent",
+    unanswered.queries === 1 && unanswered.requests === 2 && unanswered.verdict.detail.includes(sentUnanswered)
+      && !unanswered.verdict.detail.includes("was not sent") && !unanswered.verdict.detail.includes("not reachable") && apart(unanswered) && unanswered.closed, summary(unanswered));
+  counts("sent and unanswered", unanswered);
+  let readsSoFar = 0;
+  control.recordRead = () => (readsSoFar++ === 0 ? undefined : 3_500);
+  const lastUnsent = await diagnosed(1_500, 4_000);
+  control.recordRead = undefined;
+  check("an earlier query was sent and the last attempt's was not: the refusal says both, keeps the lease read, and starts no read beside the abandoned one",
+    lastUnsent.queries === 1 && lastUnsent.requests === 2
+      && lastUnsent.verdict.detail.includes("the last attempt's liveness query was not sent; an earlier one was sent")
+      && /the diagnosis did not finish, an abandoned attempt is still running; last read: lease\.0 is held by/.test(lastUnsent.verdict.detail)
+      && apart(lastUnsent) && lastUnsent.closed, summary(lastUnsent));
+  counts("last attempt unsent", lastUnsent);
   rail = serve();
 
   console.log("an unanswered rail and a missing lease bucket");
   answer = "silent";
   const silent = await diagnosed(3_000, 1_000);
   // A retry that starts in the wait's last moments is still reading when the wait ends.
-  check("a silent rail reads the held lease or says the diagnosis did not finish, says the daemon did not answer a query it was sent, and leaves no connection open",
-    silent.verdict.state === "unestablishable" && /lease\.0 is (held by|unreadable \(the diagnosis did not finish, )/.test(silent.verdict.detail)
-      && silent.verdict.detail.includes("is not reachable on the ctl.delivery-admin rail") && silent.queries >= 1 && silent.closed, summary(silent));
+  check("a silent rail at the end of the wait: the sent query's attempt ends before the final diagnosis reads, and nothing says the daemon is unreachable",
+    silent.verdict.state === "unestablishable" && /final lease diagnosis: (lease\.0 is held by|the diagnosis did not finish, |lease\.0 is unreadable \(the diagnosis did not finish, )/.test(silent.verdict.detail)
+      && silent.verdict.detail.includes("sent on the ctl.delivery-admin rail") && !silent.verdict.detail.includes("not reachable")
+      && silent.queries >= 1 && apart(silent) && silent.closed, summary(silent));
+  counts("silent rail at the end of the wait", silent);
   answer = "refuse";
   clearInterval(renew);
   const teardown = await connect({ servers, ...standaloneConnectOpts({
@@ -214,6 +242,11 @@ try {
   await teardown.close();
   const missing = await diagnosed();
   check("a missing lease bucket still reads absent", /lease\.0 is absent/.test(missing.verdict.detail) && missing.observers.length === 2 && missing.closed, summary(missing));
+  rail.unsubscribe();
+  const nobody = await diagnosed(3_000, 1_000);
+  check("no daemon answers and the lease is absent: under a wait the refusal advises starting the daemon, whether or not the final diagnosis finished",
+    /lease\.0 is absent/.test(nobody.verdict.detail) && nobody.verdict.detail.includes("Start the delivery daemon") && nobody.closed, summary(nobody));
+  counts("no daemon under a wait", nobody);
 } finally {
   if (renew) clearInterval(renew);
   relay.close();

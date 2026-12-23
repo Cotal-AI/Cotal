@@ -133,9 +133,11 @@ const need = async (name: string): Promise<Seat> => {
   if (!seat) throw new Error(`setup: ${name} did not spawn: ${reply.error}`);
   return seat;
 };
-/** A manifest launch, which carries its resolved lists and reads no persona file for them. */
+let launches = 0;
+/** A manifest launch, which carries its resolved lists and reads no persona file for them. Its name
+ *  is pinned, so each launch takes its own. */
 const launch = async (lists: { subscribe: string[]; allowSubscribe: string[] }): Promise<{ reply: ControlReply; seat?: Seat }> => {
-  const agent: Parameters<typeof materializePersona>[2] = { name: "launched", agent: "smoke-mode", body: "body", events: false, allowPublish: [], hash: "h", ...lists };
+  const agent: Parameters<typeof materializePersona>[2] = { name: `launched_${++launches}`, agent: "smoke-mode", body: "body", events: false, allowPublish: [], hash: "h", ...lists };
   const reply: ControlReply = await mgr.startAgent(launchAgentToStartOpts(agent, materializePersona(staticRoot, "moderun", agent)));
   const spawned = (reply.data as { name?: string } | undefined)?.name;
   return { reply, seat: reply.ok && spawned ? mgr.agents.get(spawned) as Seat : undefined };
