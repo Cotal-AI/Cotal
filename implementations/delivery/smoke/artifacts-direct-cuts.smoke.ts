@@ -62,7 +62,7 @@ import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 59;
+const EXPECTED_CELLS = 60;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -756,27 +756,28 @@ try {
       att !== undefined && mid === "claiming" && after?.state === "kept" && durable.length === 1 && rep.removalsFinished === 0, { mid, after: after?.state, durable: durable.length, rep });
   }
 
-  // ---- a removal that cannot read the attachments again after its claim ----
-  {
-    const bytes = randomBytes(17_600), d = sha(bytes), scanRows = sweepKv.attach.scan.bind(sweepKv.attach);
+  // ---- a removal whose read of all attachments after its claim does not end ----
+  // Another daemon attaches the file right after the claim, as one that read the pointer before it does.
+  for (const indexed of [true, false]) {
+    const bytes = randomBytes(indexed ? 17_600 : 17_700), d = sha(bytes), channel = indexed ? "team.found" : "team.unread", scanRows = sweepKv.attach.scan.bind(sweepKv.attach);
     await putAll(carol, bytes);
     clock += ARTIFACT_RESERVATION_TTL_MS + 60_000;
     await pass2();
-    // Another daemon attaches the file right before the claim. The read after the claim breaks off.
-    let att: unknown;
-    const failed = await refusal(dsweep({ hold: async (point, digest) => {
+    const ended = await refusal(dsweep({ lastReadMs: 200, hold: async (point, digest) => {
       if (digest !== d || point !== "claimed") return;
-      att = await index.attachIfAbsent("team.unread", d, {
+      const made = await index.attachIfAbsent(channel, d, {
         state: "attached", confirmerLifecycleUid: carol.uid, name: "f", mediaType: "x/y", size: bytes.length, createdAt: clock, expiresAt: clock + 14 * 24 * 60 * 60 * 1000, pinned: false,
         objectEpoch: (await pointer(d))!.epoch,
       }, () => {});
-      Object.assign(sweepKv.attach, { scan: ((filter, how) => filter === undefined ? Promise.reject(new Error("the scan broke off")) : scanRows(filter, how)) satisfies typeof scanRows });
+      if (!indexed) await kv.attach.delete(attachmentIndexKey(d, channel), { guard: () => {}, previousSeq: made!.index });
+      Object.assign(sweepKv.attach, { scan: ((filter, how) => filter === undefined ? new Promise(() => {}) : scanRows(filter, how)) satisfies typeof scanRows });
     } }));
     Object.assign(sweepKv.attach, { scan: scanRows });
-    const opens = () => refusal(verbs.fetchBegin(s)(ctx(bob, { digest: d, channel: "team.unread" })));
+    const opens = () => refusal(verbs.fetchBegin(s)(ctx(bob, { digest: d, channel })));
     const state = (await pointer(d))?.state, atOnce = await opens(), rep = await dsweep(), later = await opens();
-    check("a removal that cannot read the attachments again after its claim fails and hands the pointer back at once: the file opens, and the next sweep keeps it",
-      att !== undefined && failed.includes("the scan broke off") && state === "kept" && atOnce === "ok" && rep.claimed === 0 && later === "ok", { failed, state, atOnce, rep, later });
+    check(indexed ? "after a removal's claim an attachment is found by its index row: the pointer goes back and the file opens without a read of all attachments"
+      : "a removal whose read of all attachments does not end gives up and hands the pointer back: the file opens, and the next sweep keeps it",
+    (indexed ? ended === "ok" : ended.includes("took too long")) && state === "kept" && atOnce === "ok" && rep.claimed === 0 && later === "ok", { ended, state, atOnce, rep, later });
   }
 
   // ---- a stage whose stored checksum is not full-object is refused at commit ----
