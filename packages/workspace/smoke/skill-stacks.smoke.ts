@@ -20,8 +20,8 @@ const skills = join(coding.root, "skills");
 
 console.log("the shipped bundle");
 check("the table ships one stack and it is the coding one", SKILL_STACK_NAMES.length === 1 && SKILL_STACK_NAMES[0] === "coding", SKILL_STACK_NAMES);
-check("the resolver returns its name and absolute bundle root",
-  coding.name === "coding" && coding.root === join(PKG, "stacks", "coding"), coding);
+check("the resolver returns its identity and absolute bundle root",
+  coding.name === "coding" && coding.version === "0.1.5" && /^sha256:[0-9a-f]{64}$/.test(coding.digest) && coding.root === join(PKG, "stacks", "coding"), coding);
 
 const plugin = JSON.parse(readFileSync(join(coding.root, ".claude-plugin", "plugin.json"), "utf8")) as { name?: string; description?: string; version?: string };
 check("the coding stack carries a Claude Code plugin manifest named cstack with a description and a version",

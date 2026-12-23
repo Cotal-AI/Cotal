@@ -23,6 +23,10 @@ export interface UserAuthLaunch {
 export interface LaunchSkillStack {
   /** Closed stack name from the persona. */
   name: string;
+  /** Version declared by the checked stock bundle. */
+  version: string;
+  /** SHA-256 identity of the bundle's canonical file listing. */
+  digest: string;
   /** Absolute root containing `skills/` and any harness metadata. */
   root: string;
 }
@@ -105,8 +109,9 @@ export interface LaunchOpts {
    *  silently ignoring it. */
   variant?: string;
   /** The skill stacks the launcher resolved from the persona's `stacks:` list. Each entry carries
-   *  its closed name and absolute bundle root, so a connector never resolves data beside its own
-   *  bundled module. A connector points its harness at the matching bundle for this launch through
+   *  its closed name, checked version and content digest, and absolute bundle root, so a connector
+   *  never resolves data beside its own bundled module. A connector points its harness at the
+   *  matching bundle for this launch through
    *  the harness's own on-demand skill loading, so the harness lists each skill's name and
    *  description and reads a body only when it
    *  uses one. Nothing is copied into a person's own skill folders and nothing machine-global is

@@ -9,7 +9,7 @@ const root = mkdtempSync(join(tmpdir(), "cotal-stack-links-"));
 const bundle = join(root, "bundle", "stacks", "coding");
 const source = join(bundle, "skills", "cstack-fix-bug");
 const home = join(root, "home", "skills");
-const stack = { name: "coding", root: bundle };
+const stack = { name: "coding", version: "0.1.5", digest: `sha256:${"0".repeat(64)}`, root: bundle };
 
 try {
   mkdirSync(source, { recursive: true });

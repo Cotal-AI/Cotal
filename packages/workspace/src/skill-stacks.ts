@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { LaunchSkillStack } from "@cotal-ai/core";
+import { verifySkillStackBundle } from "./skill-stack-bundle.js";
 
 const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -24,9 +24,7 @@ export function resolveSkillStacks(harness: string, names: readonly string[] | u
     const dir = Object.hasOwn(STACK_BUNDLES, name) ? STACK_BUNDLES[name] : undefined;
     if (dir === undefined) throw new Error(unknownSkillStackRefusal(harness, name));
     const root = resolve(PACKAGE_ROOT, "stacks", dir);
-    if (!existsSync(resolve(root, "skills")))
-      throw new Error(`the ${harness} connector cannot load the ${JSON.stringify(name)} skill stack for this launch: ${root} carries no skills folder`);
-    resolved.push({ name, root });
+    resolved.push(verifySkillStackBundle(harness, name, root));
   }
   return resolved;
 }

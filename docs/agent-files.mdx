@@ -81,9 +81,16 @@ An agent whose persona does not name a stack gets none, whichever harness it run
 launch profile, so the choice is per agent and never per harness. Taking the name out of the persona
 takes the stack away at the agent's next launch.
 
-The installed Cotal binary ships one copy of each stack. The Manager or direct CLI launch resolves
-the name to that installed bundle before the connector runs. Connectors added with `cotal ext` use
-the same resolved bundle and do not need to ship their own copy.
+The installed Cotal binary ships one copy of each stack. Each bundle declares a version and a
+SHA-256 identity over its files. The Manager or direct CLI launch checks that identity and resolves
+the name to that installed bundle before the connector runs. A missing or changed bundle refuses the
+launch instead of loading unverified skill content. Connectors added with `cotal ext` use the same
+resolved bundle and do not need to ship their own copy.
+
+The identity excludes `stack.json`. It recursively lists every other regular file by its bundle-
+relative path with `/` separators, sorts those paths by their UTF-8 bytes, and writes one UTF-8 line
+per file: the lowercase SHA-256 of the file's exact bytes, two spaces, the path, and a line feed. The
+bundle identity is the SHA-256 of those listing bytes.
 
 Each harness loads the stack through its own on-demand skill loading, which lists every skill's name
 and description and reads a body only when the agent uses that skill. Nothing is copied into your

@@ -785,6 +785,7 @@
     "smoke:orphan-seat-rollback": "pnpm --filter @cotal-ai/seat build && tsx implementations/manager/smoke/orphan-seat-rollback.smoke.ts",
     "smoke:spawn-args": "tsx extensions/connector-core/smoke/spawn-args.smoke.ts",
     "smoke:skill-stacks": "tsx packages/workspace/smoke/skill-stacks.smoke.ts && tsx extensions/connector-core/smoke/stack-materialization.smoke.ts",
+    "smoke:skill-stack-identity": "tsx packages/workspace/smoke/skill-stack-identity.smoke.ts",
     "smoke:launch-options": "tsx bin/smoke/launch-options.smoke.ts",
     "smoke:stack-connectors": "tsx bin/smoke/stack-connectors.smoke.ts",
     "proof:stack-discovery-claude": "pnpm --filter @cotal-ai/workspace --filter @cotal-ai/connector-core build && tsx bin/smoke/stack-discovery-claude.proof.ts",
