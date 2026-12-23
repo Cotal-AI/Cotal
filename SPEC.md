@@ -6719,8 +6719,8 @@ behalf, with no caller, is not bounded. A spawn a hosted workflow run makes is b
 admission instead of by the driver's own credential (§14.8). A refusal names each part it refuses
 and happens before any name, credential or durable exists. A user-auth space bounds the same grant
 on its actor ledger, at the managed row's write and at every bearer exchange. There a scope token is
-within when the spawner's scope lists it, or when it is `spawn` and the scope lists `run`, and a
-role needs the spawner's scope to list `role:<r>`. In a policy-enabled space (§15) the bound also
+within when the spawner's scope lists it, when it is `spawn` and the scope lists `run`, or when it is
+`artifacts-read` and the scope lists `artifacts`, and a role needs the spawner's scope to list `role:<r>`. In a policy-enabled space (§15) the bound also
 covers the `tags` and `access` management actions, including those a default persona holds: an
 agent holds either only when its spawner holds it, tested against the spawner's effective access
 with forbids included (§15.3), at the managed row's write and at every exchange. A forbid on an
