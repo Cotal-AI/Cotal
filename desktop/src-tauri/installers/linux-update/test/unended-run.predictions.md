@@ -11,7 +11,7 @@ Both readers grade the 31 `run-result` cases. The CLI compares its exit and sent
 | 5. Lock waiter killed and installer has ended | deb: 5, stopped; RPM: 3, couldn't confirm | deb: failed, stopped; RPM: paused because the earlier install is unproven |
 | 6. Install killed at check, then its invocation ID cleared | 3, couldn't confirm | unconfirmed |
 
-Download and verify also read as stopped with the run's own dead invocation. An empty or different invocation ID, a failed unit read, a unit still deactivating, an unended record at install, and two unended candidates with the same mode all withhold the stopped result. For a check without proof, the CLI still says it couldn't check and exits 3; the window stays unconfirmed. The synthetic check record at install exercises the reader's stage guard.
+Download and verify also read as stopped with the run's own dead invocation. An empty or different invocation ID, a failed unit read, a unit still deactivating, an unended record at install, and two unended candidates with the same mode all withhold the stopped result. For a check without proof, the CLI still says it couldn't check and exits 3; the window stays unconfirmed. A check record at install does not read, because a check ends before the install, so the window says it couldn't check the updater.
 
 A joined invocation follows the same rule with its own ID. The two changed-record cases supply the first file before the unit answer and replace it before the reader opens it again. A new install-stage record stays unconfirmed; an ended stopped record supplies its own result.
 

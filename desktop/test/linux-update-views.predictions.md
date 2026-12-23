@@ -54,6 +54,9 @@ the case. Two accepted views offer it: the paused case and the unreadable-result
 cell asserts only that the parser refuses them. The last test prints and asserts `22 of 22 accepted views compared, 0
 unequal`.
 
+A third view offers it since the readers refuse a check's record at the install step: the shared case `check killed at
+install` is now a result the reader can't read. The number of views does not change.
+
 The two new controls are legacy receipts that decode and name a word only the reader makes. The reader copies a legacy
 receipt's reason only when it is one the worker writes, so both views carry no reason, and the window refuses them with
 no administrator install.

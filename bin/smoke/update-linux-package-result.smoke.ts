@@ -68,7 +68,7 @@ import { emitSentinel } from "@cotal-ai/smoke-kit";
 
 const repo = resolve(import.meta.dirname, "../..");
 const EXPECTED_CELLS = 14;
-const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 87, reconcile: 9, attribution: 15, "run-result": 31 };
+const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 90, reconcile: 9, attribution: 15, "run-result": 31 };
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };

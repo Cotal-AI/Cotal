@@ -200,8 +200,9 @@ fn shared_run_results(fixture: &Value) -> Vec<(String, Value, bool, UpdateView)>
         }
         assert!(input["afterUnitFiles"].is_null() || !asked.is_empty(), "{name}: no unit asked");
         let paused = expected["unresolved"] == true;
+        let action = paused || expected["reason"] == "unreadable-result";
         let expected = if paused { expected.clone() } else { accepted(view.phase, view.reason.as_deref()) };
-        cases.push((name.into(), expected, paused, view));
+        cases.push((name.into(), expected, action, view));
     }
     println!("{} shared run results graded by the window reader", cases.len());
     assert_eq!(cases.len(), 31);
