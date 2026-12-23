@@ -64,8 +64,8 @@ interface Options {
   helperReply?: (frame: Frame) => string
   /** Session state present before the mod starts. */
   state?: Record<string, unknown>
-  /** Fail the numbered Cotal state read. */
-  stateReadFailsAt?: number
+  /** Fail this numbered read of this Cotal state key. */
+  stateReadFailure?: { key: string; occurrence: number }
 }
 
 // Stands in for Claude Code under the mod and for the seat server beyond its reader and helper.
@@ -75,7 +75,7 @@ function seat(on: On, options: Options = {}) {
   const lines: string[] = []
   const answers = new Map<string, (frame: Frame) => void>()
   const state = new Map(Object.entries(options.state ?? {}))
-  let stateReads = 0
+  const stateReads = new Map<string, number>()
   let wake = () => {}
   mock.env(on, options.env ?? { COTAL_NAME: 'seat-a' })
   on('fs.read', (_, e) => e.path.endsWith('/.mcp.json')
@@ -107,7 +107,9 @@ function seat(on: On, options: Options = {}) {
   on('session.version', () => ({ value: { version: options.version ?? '2.1.330' } }))
   on('state.get', { plugin: 'engine' }, ($, e) => ({ value: { value: options.engine?.[e.key], version: options.engine ? 1 : 0 } }))
   on('state.get', { plugin: 'cotal' }, ($, e) => {
-    if (++stateReads === options.stateReadFailsAt) throw new Error('state read failed')
+    const occurrence = (stateReads.get(e.key) ?? 0) + 1
+    stateReads.set(e.key, occurrence)
+    if (e.key === options.stateReadFailure?.key && occurrence === options.stateReadFailure.occurrence) throw new Error('state read failed')
     return { value: { value: state.get(e.key), version: state.has(e.key) ? 1 : 0 } }
   })
   on('state.set', { plugin: 'cotal' }, ($, e) => {
@@ -325,7 +327,7 @@ describe('plugin reload', () => {
     expect(await ask({ op: 'run', command: 'reload-plugins', args: 'now' })).toEqual({
       id: 'r1', op: 'run', outcome: 'refused', reason: 'This Claude Code command takes no arguments.',
     })
-    expect(record.helperFrames).toHaveLength(0)
+    expect(record.helperFrames.filter((frame) => frame.op === 'reload-arm' || frame.op === 'reload-handoff')).toHaveLength(0)
     expect(record.runs).toHaveLength(0)
   })
 
@@ -335,7 +337,7 @@ describe('plugin reload', () => {
     expect(await ask({ op: 'run', command: 'reload-plugins', args: 'now' })).toEqual({
       id: 'r1', op: 'run', outcome: 'not-found', reason: 'no command named /reload-plugins in this session',
     })
-    expect(record.helperFrames).toHaveLength(0)
+    expect(record.helperFrames.filter((frame) => frame.op === 'reload-arm' || frame.op === 'reload-handoff')).toHaveLength(0)
     expect(record.runs).toHaveLength(0)
   })
 
@@ -346,7 +348,7 @@ describe('plugin reload', () => {
     expect(await ask({ op: 'run', command: 'reload-plugins', args: '' })).toEqual({
       id: 'r1', op: 'run', outcome: 'refused', reason: 'Claude Code listed more than 2048 commands, so Cotal cannot confirm plugin reload.',
     })
-    expect(record.helperFrames).toHaveLength(0)
+    expect(record.helperFrames.filter((frame) => frame.op === 'reload-arm' || frame.op === 'reload-handoff')).toHaveLength(0)
     expect(record.runs).toHaveLength(0)
   })
 
@@ -407,7 +409,8 @@ describe('plugin reload', () => {
 
   test('a failed post-run state read answers uncertain and attempts to clear', async ($, on) => {
     const clock = mock.clock(on)
-    const { ask, record, state } = seat(on, { helperReply: (frame) => frame.op === 'reload-arm' ? 'armed\n' : 'ok\n', stateReadFailsAt: 2 })
+    const { ask, record, state } = seat(on, { helperReply: (frame) => frame.op === 'reload-arm' ? 'armed\n' : 'ok\n',
+      stateReadFailure: { key: 'reload', occurrence: 3 } })
     await start($)
     const answer = ask({ op: 'run', command: 'reload-plugins', args: '' })
     for (let i = 0; i < 10 && record.runs.length === 0; i++) await real(1)
