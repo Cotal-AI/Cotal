@@ -1,0 +1,299 @@
+import { createHash } from "node:crypto";
+import { canonicalJson } from "@cotal-ai/core";
+import { evaluateAccess, type AccessAction, type AccessAgent, type AccessBaseGrant, type AccessObject, type AccessRule } from "../src/access-evaluator.js";
+import { authorizeCutAgent, type CutAgentAuthorityInput, type CutAgentAuthorityResult, type CutCaller, type CutEntity } from "../src/cut-agent-authority.js";
+import { commitCut, openIntent, ownerKey, receiptKey, type Built, type PolicyHeadState } from "../src/channel-tag-policy-head.js";
+import { decodeRegistrationHead, type RegistrationHead } from "../src/channel-tag-store.js";
+import { parseRule } from "../src/access-records.js";
+
+export type CutAuthorityCheck = { eq(label: string, actual: unknown, expected: unknown): void; ok(label: string, condition: boolean): void };
+
+const SPACE = "cutauthorityspace", CREATED = 1_700_000_000_000;
+const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+function token(prefix: string, n: number): string {
+  let body = "", rest = n + 1000;
+  do { body = ALPHABET[rest % 32] + body; rest = Math.floor(rest / 32); } while (rest > 0);
+  return prefix + body.padStart(26, "a");
+}
+const person = (n: number): string => token("u_", n);
+const agent = (n: number): string => token("ag_", n);
+const hex = (n: number, width = 32): string => n.toString(16).padStart(width, "0");
+const OWNER = person(1), OTHER = person(2), SPACE_OWNER = person(3), CHAIN_PERSON = person(4), DEPARTED = person(5);
+const T = agent(1), CHAIN_AGENT = agent(2), OUTSIDE = agent(3), CHILD = agent(4), REF_AGENT = agent(5);
+const caller = (entity: CutEntity, currentLink = true): CutCaller => ({ entity, currentLink });
+const personCaller = (id: string): CutCaller => caller({ kind: "person", id });
+const agentCaller = (id: string, currentLink = true): CutCaller => caller({ kind: "agent", id }, currentLink);
+const body = (extra: Record<string, unknown> = {}) => ({ requestId: "req-1", agent: T, action: "read", which: { kind: "channel", id: "work.pay" }, ...extra });
+const emptyCut = (): PolicyHeadState => ({ started: true, forbidWrite: true, rules: {}, receipts: {}, intents: {}, enforce: {}, ends: {} });
+const bytes = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value));
+
+type World = {
+  head: RegistrationHead;
+  agents: AccessAgent[];
+  grants: AccessBaseGrant[];
+  caller?: CutCaller;
+  raw: unknown;
+  plugin: boolean;
+  bound: (readonly [string, string])[];
+};
+
+function headOf(extra: Record<string, unknown> = {}): RegistrationHead {
+  const members = Object.fromEntries([OWNER, OTHER, SPACE_OWNER, CHAIN_PERSON, DEPARTED].map((id, i) => [ownerKey(id), id === DEPARTED ? null : `interval-${i}`]));
+  const raw = { v: 1, space: SPACE, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 5, members,
+    agents: {}, registrations: {}, fence: 0, policy: { v: 1, revision: "5", assignments: [] }, owners: { [ownerKey(SPACE_OWNER)]: true }, cut: emptyCut(), ...extra };
+  const decoded = decodeRegistrationHead(bytes(raw), SPACE, 1);
+  if (decoded === undefined) throw new Error("the authority fixture head does not decode");
+  return decoded.head;
+}
+
+function world(): World {
+  return {
+    head: headOf(), raw: body(), caller: personCaller(SPACE_OWNER), plugin: false, bound: [["billing", OWNER]], grants: [],
+    agents: [
+      { agentUid: T, owner: OWNER, active: true, startChain: [{ kind: "agent", id: CHAIN_AGENT }, { kind: "person", id: CHAIN_PERSON }] },
+      { agentUid: CHAIN_AGENT, owner: OTHER, active: true, startChain: [{ kind: "person", id: CHAIN_PERSON }] },
+      { agentUid: OUTSIDE, owner: OWNER, active: true, startChain: [] },
+      { agentUid: CHILD, owner: OTHER, active: true, startChain: [{ kind: "agent", id: T }, { kind: "agent", id: CHAIN_AGENT }, { kind: "person", id: CHAIN_PERSON }] },
+      { agentUid: REF_AGENT, owner: OTHER, active: true, startChain: [] },
+    ],
+  };
+}
+
+function input(w: World, extra: Partial<CutAgentAuthorityInput> = {}): CutAgentAuthorityInput {
+  return { raw: w.raw, head: w.head, assignments: [], agents: w.agents, grants: w.grants, pluginChannelsEnabled: w.plugin,
+    boundEndpoints: w.bound, ruleId: hex(9), now: CREATED, ...extra,
+    ...(Object.hasOwn(extra, "caller") ? { caller: extra.caller } : { caller: w.caller }) };
+}
+
+const result = (w: World, extra: Partial<CutAgentAuthorityInput> = {}): CutAgentAuthorityResult => authorizeCutAgent(input(w, extra));
+function answer(value: CutAgentAuthorityResult): string {
+  return value.status === "refused" ? `${value.reply.error.code} ${value.reply.error.details.map(detail => String(detail.clause)).filter(v => v !== "undefined").join("+")}` : value.status;
+}
+const admitted = (value: CutAgentAuthorityResult): Extract<CutAgentAuthorityResult, { status: "admitted" }> => {
+  if (value.status !== "admitted") throw new Error(`expected admitted, got ${value.status}`);
+  return value;
+};
+const serial = (value: CutAgentAuthorityResult): string => value.status === "refused" ? JSON.stringify(value.reply) : value.status;
+const addAccess = (w: World, id: string): void => { w.grants.push({ source: "standing", principal: { kind: "person", id }, action: "access", which: { kind: "agent", id: T } }); };
+const withoutTarget = (agents: AccessAgent[]): AccessAgent[] => agents.filter(value => value.agentUid !== T && value.agentUid !== CHILD);
+function setTargetChain(w: World, startChain: Extract<AccessAgent, { active: true }>["startChain"]): void {
+  w.agents = w.agents.map(value => value.agentUid === T ? { ...value, startChain } : value.agentUid === CHILD ? { ...value, startChain: [{ kind: "agent", id: T }, ...startChain] } : value);
+}
+function duplicateAgents(): AccessAgent[] {
+  const repeated: AccessAgent = { agentUid: T, owner: OWNER, active: true, startChain: [] };
+  return [repeated, repeated];
+}
+
+function orderCell(ck: CutAuthorityCheck): void {
+  const w = world();
+  const first = result(w, { raw: body({ agent: "alias", which: { kind: "channel", id: "ext" } }), pluginChannelsEnabled: true });
+  const second = result(w, { raw: body({ which: { kind: "channel", id: "ext" } }), pluginChannelsEnabled: true });
+  ck.ok("A1 body before plugin: malformed and dead gives the malformed-body reason", first.status === "refused" && first.reply.error.message.includes("expected an ag_ agent ID"));
+  ck.ok("A1 body/plugin control: fixing the body gives the dead-channel reason", second.status === "refused" && second.reply.error.message.includes("covers nothing"));
+  ck.eq("A1 plugin before snapshot: dead and unreadable is bad-request", answer(result(w, { raw: body({ which: { kind: "channel", id: "ext" } }), pluginChannelsEnabled: true, agents: duplicateAgents() })), "bad-request 15.1");
+  ck.eq("A1 plugin/snapshot control: fixing the channel reaches unavailable", answer(result(w, { agents: duplicateAgents() })), "unavailable 15.3");
+  ck.eq("A1 snapshot before caller: unreadable with no caller is unavailable", answer(result(w, { agents: duplicateAgents(), caller: undefined })), "unavailable 15.3");
+  ck.eq("A1 snapshot/caller control: fixing the snapshot reaches no acting entity", answer(result(w, { caller: undefined })), "permission-denied 15.1");
+  ck.eq("A1 caller before route: departed caller and no route is retired", answer(result(w, { caller: personCaller(DEPARTED) })), "permission-denied 15.2");
+  ck.eq("A1 caller/route control: readmission reaches the route refusal", answer(result(w, { caller: personCaller(OTHER) })), "permission-denied 15.2");
+  const replay = stored(w, personCaller(SPACE_OWNER));
+  ck.eq("A1 route before receipt: lost route does not replay", answer(result(replay, { caller: personCaller(OTHER) })), "permission-denied 15.2");
+  ck.eq("A1 route/receipt control: restoring the route replays", answer(result(replay)), "replay");
+  const pendingBase = world(), pending = opened(pendingBase, personCaller(SPACE_OWNER)); pending.agents = withoutTarget(pending.agents);
+  ck.eq("A1 receipt before target: open intent for absent T is in-progress", answer(result(pending)), "in-progress");
+  const absent = world(); absent.agents = withoutTarget(absent.agents);
+  ck.eq("A1 receipt/target control: removing intent reaches not-found", answer(result(absent)), "not-found 15.1");
+  const reference = world(); reference.raw = body({ which: { kind: "agent", id: agent(99) }, action: "access" });
+  ck.eq("A1 target before reference: revoked T masks the missing reference", answer(result(reference, { agents: reference.agents.map(a => a.agentUid === T ? { ...a, active: false as const } : a) })), "failed-precondition 15.1");
+  ck.eq("A1 target/reference control: live T reaches missing reference", answer(result(reference)), "not-found 15.1");
+}
+
+function routesCell(ck: CutAuthorityCheck): void {
+  const cases: readonly (readonly [string, CutCaller, (w: World) => void])[] = [
+    ["space-owner route", personCaller(SPACE_OWNER), () => undefined],
+    ["person chain route", personCaller(CHAIN_PERSON), () => undefined],
+    ["agent chain route", agentCaller(CHAIN_AGENT), () => undefined],
+    ["owner access route", personCaller(OWNER), w => addAccess(w, OWNER)],
+  ];
+  for (const [label, who, prepare] of cases) { const w = world(); w.caller = who; prepare(w); ck.eq(`A2 ${label} admits`, answer(result(w)), "admitted"); }
+  const refused: readonly (readonly [string, CutCaller, (w: World) => void])[] = [
+    ["no-route person", personCaller(OTHER), w => { w.caller = personCaller(SPACE_OWNER); }],
+    ["target itself", agentCaller(T), w => { w.caller = personCaller(SPACE_OWNER); }],
+    ["caller chain contains target", agentCaller(CHILD), w => { w.caller = personCaller(SPACE_OWNER); }],
+    ["owner agent outside target chain", agentCaller(OUTSIDE), w => { w.caller = personCaller(OWNER); addAccess(w, OWNER); }],
+  ];
+  for (const [label, who, admit] of refused) { const w = world(); w.caller = who; ck.eq(`A2 ${label} is refused`, answer(result(w)), "permission-denied 15.2"); admit(w); ck.eq(`A2 ${label} control admits by the stated smallest route`, answer(result(w)), "admitted"); }
+  const forbid = accessForbid();
+  for (const [label, who, expected] of [["owner-only under access forbid", personCaller(OWNER), "permission-denied 15.2"], ["same owner in chain under access forbid", personCaller(OWNER), "admitted"], ["space-owner under access forbid", personCaller(SPACE_OWNER), "admitted"]] as const) {
+    const w = world(); w.caller = who; addAccess(w, OWNER); w.head = headOf({ cut: { ...emptyCut(), rules: { [forbid.id]: { rule: forbid, audit: audit(forbid, { kind: "person", id: OTHER }) } } } });
+    if (label.startsWith("same")) setTargetChain(w, [{ kind: "person", id: OWNER }]);
+    ck.eq(`A2 ${label}`, answer(result(w)), expected);
+  }
+  const left = world(); left.caller = personCaller(DEPARTED); setTargetChain(left, [{ kind: "person", id: DEPARTED }]);
+  ck.eq("A2 departed chain member is retired", answer(result(left)), "permission-denied 15.2");
+  left.head = headOf({ members: Object.fromEntries([OWNER, OTHER, SPACE_OWNER, CHAIN_PERSON, DEPARTED].map((id, i) => [ownerKey(id), `interval-${i}`])) });
+  ck.eq("A2 readmitted chain member uses the chain route", answer(result(left)), "admitted");
+  const stale = world(); stale.caller = agentCaller(CHAIN_AGENT, false);
+  ck.eq("A2 chain agent at an old lifecycle is retired", answer(result(stale)), "permission-denied 15.2");
+  stale.caller = agentCaller(CHAIN_AGENT, true);
+  ck.eq("A2 chain agent at its current lifecycle uses the chain route", answer(result(stale)), "admitted");
+}
+
+function oneRefusalCell(ck: CutAuthorityCheck): void {
+  const values: string[] = [];
+  for (const state of ["live", "revoked", "absent", "self", "descendant"] as const) {
+    const w = world(); w.caller = personCaller(OTHER);
+    if (state === "revoked") w.agents = w.agents.map(a => a.agentUid === T ? { ...a, active: false as const } : a);
+    if (state === "absent") w.agents = withoutTarget(w.agents);
+    if (state === "self") w.caller = agentCaller(T);
+    if (state === "descendant") w.caller = agentCaller(CHILD);
+    values.push(serial(result(w)));
+  }
+  ck.eq("A3 all hidden target states have one byte-identical route refusal", new Set(values).size, 1);
+  const controls = [world(), world(), world()];
+  controls[1].agents = controls[1].agents.map(a => a.agentUid === T ? { ...a, active: false as const } : a);
+  controls[2].agents = withoutTarget(controls[2].agents);
+  ck.eq("A3 space-owner control sees live, revoked and absent as distinct answers", controls.map(w => answer(result(w))), ["admitted", "failed-precondition 15.1", "not-found 15.1"]);
+}
+
+function digest(raw: unknown): string {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("body fixture");
+  return createHash("sha256").update(canonicalJson(Object.fromEntries(Object.entries(raw).filter(([key]) => key !== "requestId")))).digest("hex");
+}
+const entityOf = (who: CutCaller): CutEntity => who.entity;
+function admittedRule(base: World, who: CutCaller, request: unknown): AccessRule {
+  const w = { ...base, raw: request, caller: who, grants: [...base.grants] };
+  if (who.entity.kind === "person" && who.entity.id === OWNER) addAccess(w, OWNER);
+  return admitted(result(w, { ruleId: hex(40) })).rule;
+}
+function audit(value: AccessRule, writer: CutEntity) { return { v: 1, seq: 1, op: "write", writer, at: CREATED + 1, before: null, after: value }; }
+function landed(value: Built): RegistrationHead { if (value.status !== "next") throw new Error(`builder answered ${value.status}`); return value.head; }
+function intent(value: AccessRule, who: CutCaller, requestId = "req-1") {
+  return { v: 1, cutId: value.id, attempt: "attempt-1", expiresAt: CREATED + 1000, receiptKey: receiptKey(entityOf(who), requestId), baseRevision: "5",
+    change: { kind: "cut", rule: value }, principals: [], reach: [], at: CREATED };
+}
+function opened(base: World, who: CutCaller): World { const value = admittedRule(base, who, base.raw); return { ...base, caller: who, head: landed(openIntent(base.head, intent(value, who))) }; }
+function stored(base: World, who: CutCaller, raw = base.raw): World {
+  const value = admittedRule(base, who, raw), requestId = typeof raw === "object" && raw !== null && "requestId" in raw ? String(raw.requestId) : "req-1";
+  const open = landed(openIntent(base.head, intent(value, who, requestId)));
+  const receipt = { v: 1, caller: entityOf(who), requestId, inputDigest: digest(raw), target: T, ruleId: value.id, revision: "6", changed: true,
+    affected: 1, reissued: 0, lifecycles: [], decisionOnly: [], waitsFor: [], at: CREATED + 2 };
+  return { ...base, raw, caller: who, head: landed(commitCut(open, { attempt: "attempt-1", cutId: value.id, baseRevision: "5", rule: value,
+    audit: audit(value, entityOf(who)), receipt, enforcement: {} })) };
+}
+
+function receiptsCell(ck: CutAuthorityCheck): void {
+  const plain = world(), saved = stored(plain, personCaller(SPACE_OWNER));
+  const lost = { ...saved, caller: personCaller(OTHER) };
+  ck.eq("A4 lost route precedes the matching receipt", answer(result(lost)), "permission-denied 15.2");
+  ck.eq("A4 lost route precedes a changed-body conflict", answer(result(lost, { raw: body({ which: { kind: "channel", id: "other" } }) })), "permission-denied 15.2");
+  ck.eq("A4 matching receipt replays", answer(result(saved)), "replay");
+  ck.eq("A4 changed input conflicts", answer(result(saved, { raw: body({ which: { kind: "channel", id: "other" } }) })), "conflict 15.2");
+  ck.eq("A4 open shipped intent is in progress", answer(result(opened(world(), personCaller(SPACE_OWNER)))), "in-progress");
+  ck.eq("A4 no receipt or intent is new", answer(result(world())), "admitted");
+  const foreign = stored(world(), personCaller(SPACE_OWNER)); foreign.caller = personCaller(CHAIN_PERSON);
+  ck.eq("A4 another caller's receipt does not match", answer(result(foreign)), "admitted");
+  const a = body({ same: ["a", "b"] }), b = { same: ["a", "b"], which: { id: "work.pay", kind: "channel" }, action: "read", agent: T, requestId: "req-1" };
+  const keyed = stored(world(), personCaller(SPACE_OWNER), a);
+  ck.eq("A4 object key order does not change the digest", answer(result(keyed, { raw: b })), "replay");
+  ck.eq("A4 same array order changes the digest", answer(result(keyed, { raw: body({ same: ["b", "a"] }) })), "conflict 15.2");
+}
+
+function referencesCell(ck: CutAuthorityCheck): void {
+  const rows: readonly (readonly [string, unknown, string, (w: World) => void])[] = [
+    ["person absent", { kind: "person", id: person(99) }, "not-found 15.1", w => { w.raw = body({ action: "access", which: { kind: "person", id: OWNER } }); }],
+    ["agent absent", { kind: "agent", id: agent(99) }, "not-found 15.1", w => { w.raw = body({ action: "access", which: { kind: "agent", id: REF_AGENT } }); }],
+    ["agent revoked", { kind: "agent", id: REF_AGENT }, "failed-precondition 15.1", w => { w.agents = w.agents.map(a => a.agentUid === REF_AGENT ? { ...a, active: true as const } : a); }],
+    ["endpoint unbound", { kind: "endpoint", id: ["missing", OWNER] }, "not-found 15.1", w => { w.bound.push(["missing", OWNER]); }],
+  ];
+  for (const [label, which, expected, fix] of rows) {
+    const w = world(); w.raw = body({ action: label.startsWith("endpoint") ? "tags" : "access", which });
+    if (label === "agent revoked") w.agents = w.agents.map(a => a.agentUid === REF_AGENT ? { ...a, active: false as const } : a);
+    ck.eq(`A5 ${label}`, answer(result(w)), expected); fix(w); ck.eq(`A5 ${label} control passes`, answer(result(w)), "admitted");
+  }
+  ck.eq("A5 an exact channel needs no channel record", answer(result(world())), "admitted");
+}
+
+function pluginCell(ck: CutAuthorityCheck): void {
+  for (const name of ["ext", "ext.>", "ext.*.x"]) {
+    const w = world(); w.raw = body({ which: { kind: "channel", ...(name.includes("*") || name.includes(">") ? { pattern: name } : { id: name }) } });
+    ck.eq(`A6 ${name} is dead with plugin routing`, answer(result(w, { pluginChannelsEnabled: true })), "bad-request 15.1");
+    ck.eq(`A6 ${name} is admitted without plugin routing`, answer(result(w)), "admitted");
+  }
+  const live = world(); live.raw = body({ which: { kind: "channel", id: "ext.slack.x" } });
+  ck.eq("A6 ext.slack.x is admitted with plugin routing", answer(result(live, { pluginChannelsEnabled: true })), "admitted");
+  ck.eq("A6 ext.slack.x is admitted without plugin routing", answer(result(live)), "admitted");
+}
+
+function withoutPolicy(): RegistrationHead {
+  const head = headOf();
+  const copy: RegistrationHead & { policy?: unknown } = { ...head };
+  Reflect.deleteProperty(copy, "policy");
+  return copy;
+}
+
+function badRevision(): RegistrationHead {
+  const head: RegistrationHead & { policy?: unknown } = { ...headOf() };
+  head.policy = { v: 1, revision: "bad", assignments: [] };
+  return head;
+}
+
+function unreadableCell(ck: CutAuthorityCheck): void {
+  const cases: readonly (readonly [string, Partial<CutAgentAuthorityInput>])[] = [
+    ["record reader throws", { agents: duplicateAgents() }],
+    ["member key is not a person", { head: { ...headOf(), members: { bad: "interval" } } }],
+    ["policy revision is absent", { head: withoutPolicy() }],
+    ["policy revision is unreadable", { head: badRevision() }],
+  ];
+  for (const [label, edit] of cases) {
+    const routed = world(), unrouted = world(); unrouted.caller = personCaller(OTHER);
+    const one = result(routed, edit), two = result(unrouted, edit);
+    ck.eq(`A7 ${label}: a routed caller gets unavailable`, answer(one), "unavailable 15.3");
+    ck.eq(`A7 ${label}: a caller without a route gets the same bytes`, serial(two), serial(one));
+  }
+}
+
+function accessForbid(): AccessRule {
+  return { v: 1, id: hex(60), who: { kind: "person", id: OWNER }, action: "access", which: { kind: "agent", id: T }, effect: "may-not",
+    author: { kind: "person", id: OTHER }, authorOwner: OTHER, reach: "space", spaceOwnerTags: false, createdAt: CREATED };
+}
+
+function expectedAuthor(who: CutCaller): { readonly author: { readonly kind: "person"; readonly id: string } | { readonly kind: "agent"; readonly agentUid: string }; readonly owner: string } {
+  if (who.entity.kind === "person") return { author: { kind: "person", id: who.entity.id }, owner: who.entity.id };
+  return { author: { kind: "agent", agentUid: who.entity.id }, owner: OTHER };
+}
+
+function ruleCell(ck: CutAuthorityCheck): void {
+  const actions: readonly (readonly [AccessAction, AccessObject])[] = [["read", { kind: "channel", id: "work.pay" }], ["post", { kind: "channel", id: "work.pay" }],
+    ["tags", { kind: "endpoint", id: ["billing", OWNER] }], ["access", { kind: "agent", id: REF_AGENT }]];
+  const routes: readonly (readonly [string, CutCaller, (w: World) => void, "space" | "owner", boolean])[] = [
+    ["space-owner", personCaller(SPACE_OWNER), () => undefined, "space", true],
+    ["chain", agentCaller(CHAIN_AGENT), () => undefined, "owner", false],
+    ["owner-access", personCaller(OWNER), w => addAccess(w, OWNER), "owner", false],
+  ];
+  let n = 0;
+  for (const [route, who, prepare, reach, spaceOwnerTags] of routes) for (const [action, which] of actions) {
+    const w = world(); w.caller = who; prepare(w); w.raw = body({ action, which });
+    const value = admitted(result(w, { ruleId: hex(100 + n++) }));
+    const author = expectedAuthor(who);
+    const expected = { v: 1, id: value.rule.id, who: { kind: "agent", id: T }, action, which, effect: "may-not",
+      author: author.author, authorOwner: author.owner,
+      reach, spaceOwnerTags, createdAt: CREATED };
+    ck.eq(`A8 ${route} ${action}: built rule equals every expected field`, value.rule, expected);
+    ck.eq(`A8 ${route} ${action}: parseRule accepts the exact rule`, parseRule(value.rule), value.rule);
+    const decision = evaluateAccess({ rules: [value.rule], assignments: [], people: [OWNER, OTHER, SPACE_OWNER, CHAIN_PERSON, DEPARTED].map(id => ({ key: id, active: id !== DEPARTED, spaceOwner: id === SPACE_OWNER })),
+      agents: w.agents, grants: [], queries: [{ subject: { kind: "agent", agentUid: T }, action, object: which }], pluginChannelsEnabled: false })[0];
+    ck.eq(`A8 ${route} ${action}: evaluator applies the forbid to T`, decision?.reason, "forbidden");
+  }
+}
+
+export const cutAuthorityCells: readonly (readonly [string, (ck: CutAuthorityCheck) => void])[] = [
+  ["authority order: every neighbouring pair gives the earlier answer, then the later answer", orderCell],
+  ["authority routes: each route and each refused caller beside its admitting control", routesCell],
+  ["authority route refusal: hidden target states are byte-identical", oneRefusalCell],
+  ["authority receipts: replay, conflict, in-progress and new", receiptsCell],
+  ["authority exact references: absent, revoked and bound controls", referencesCell],
+  ["authority plugin routing: dead and live channel forms", pluginCell],
+  ["authority unreadable snapshot: every caller gets unavailable", unreadableCell],
+  ["authority built rules: every route and action is parsed and forbids T", ruleCell],
+];

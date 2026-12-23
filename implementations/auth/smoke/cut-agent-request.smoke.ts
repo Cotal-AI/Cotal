@@ -10,6 +10,7 @@ import { decodeRegistrationHead, type RegistrationHead } from "../src/channel-ta
 import { CUT_DETAIL_KINDS, CUT_REFUSALS, WRITER_OWNED_FIELDS, parseCutAgentRequest } from "../src/cut-agent-contract.js";
 import { checkCutAgentRequest } from "../src/cut-agent-request.js";
 import { cutReaderCells } from "./_cut-reader-cells.js";
+import { cutAuthorityCells } from "./_cut-authority-cells.js";
 
 const suite = createSuite();
 const space = "cutrequestspace";
@@ -295,8 +296,9 @@ function dormancyCell(ck: Ck) {
   const importers = (module: string) => files.filter(name => importOf(module).test(text.get(name)));
   ck.ok("dormancy control: this smoke imports the request module", importOf("cut-agent-request").test(self));
   ck.ok("dormancy control: this smoke imports the contract module", importOf("cut-agent-contract").test(self));
-  ck.eq("dormancy: no file under src imports the request module", importers("cut-agent-request"), []);
-  ck.eq("dormancy control: the same search finds the request module's import of the contract", importers("cut-agent-contract"), ["cut-agent-request.ts"]);
+  ck.eq("dormancy: only the dormant authority imports the request module", importers("cut-agent-request"), ["cut-agent-authority.ts"]);
+  ck.eq("dormancy control: the same search finds both source imports of the contract", importers("cut-agent-contract"), ["cut-agent-authority.ts", "cut-agent-request.ts"]);
+  ck.eq("dormancy: no file under src imports the authority module", importers("cut-agent-authority"), []);
   ck.eq("dormancy: no other file under src names either module", files.filter(name => !name.startsWith("cut-agent-") && text.get(name).includes("cut-agent-")), []);
   ck.ok("dormancy: the package index names neither module", !text.get("index.ts").includes("cut-agent"));
   ck.ok("dormancy control: the package index names the modules it does export", text.get("index.ts").includes("space-quiescence"));
@@ -320,8 +322,9 @@ for (const [name, run] of [
   ["the contract constants", constantsCell],
   ["dormancy: no src file imports either module, and neither the package index nor its export paths name them", dormancyCell],
   ...cutReaderCells,
+  ...cutAuthorityCells,
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();
-if (total !== 17) suite.check(`cell count: ran ${total}, expected 17`, false);
+if (total !== 25) suite.check(`cell count: ran ${total}, expected 25`, false);
 suite.finish();
