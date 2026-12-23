@@ -163,6 +163,8 @@ export async function liveKvEntries(
 
 /** How long a scan hears nothing before it asks the broker whether anything is left. */
 const QUIET_SCAN_MS = 2_000;
+/** How long a scan hears nothing before it gives up, once the broker has refused that question. */
+const REFUSED_SCAN_MS = 10_000;
 
 /** Complete ordered KV pass including deletion markers, optionally starting at a stream revision. */
 export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: LiveKvEntriesOptions, from?: number): Promise<{ entries: KvEntry[]; lastDelivered: number }> {
@@ -248,16 +250,19 @@ export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: L
       // An entry with a lifetime of its own can end before it is delivered, and then no message says that nothing is
       // left behind it. So after a silence the broker is asked. Nothing pending, and everything that this consumer was
       // delivered has arrived here, proves the same.
-      let heard = { consumer: "", sequence: 0 }, heardAt = Date.now(), asking = false;
+      let heard = { consumer: "", sequence: 0 }, heardAt = Date.now(), asking = false, refused = false;
       const quiet = setInterval(() => {
-        if (asking || Date.now() - heardAt < QUIET_SCAN_MS) return;
+        const silence = Date.now() - heardAt;
+        // Without an answer nothing proves that the pass is whole, so it ends as an incomplete one.
+        if (refused && silence >= REFUSED_SCAN_MS) iter.stop();
+        if (refused || asking || silence < QUIET_SCAN_MS) return;
         asking = true;
         oc.info().then((info) => {
           asking = false;
           if (info.num_pending !== 0 || info.delivered.consumer_seq !== (heard.consumer === info.name ? heard.sequence : 0)) return;
           sawTerminal = true;
           iter.stop();
-        }, () => { clearInterval(quiet); }); // Without an answer the pass goes on as if it had not asked.
+        }, (e: unknown) => { asking = false; refused = isPublishPermissionDenied(e); }); // Any other failure: asked again.
       }, QUIET_SCAN_MS);
 
       try {

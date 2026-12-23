@@ -24,7 +24,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, connect as tcpConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, headers } from "@nats-io/transport-node";
+import { connect, headers, PermissionViolationError } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager, type ConsumerAPI, type ConsumerMessages, type PushConsumer } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import type { Bucket } from "@nats-io/kv/internal";
@@ -133,6 +133,24 @@ try {
     const alone = await scanned(await expiring("expires_alone", 0)), last = await scanned(await expiring("expires_last", 2));
     check("a pass whose only entry expires before it is delivered ends, and finds nothing", alone.keys === "", alone);
     check("a pass whose last entry expires before it is delivered ends with every other entry", last.keys === "row0,row1", last);
+    // The broker is asked whether anything is left, and the first question fails, or it refuses every one.
+    const asking = (kv: KV, answer: (asked: number) => Error | undefined) => {
+      let asked = 0;
+      const victim = withPushConsumer(kv, (oc) => {
+        const info = oc.info.bind(oc);
+        oc.info = async (cached?: boolean) => {
+          const failure = cached ? undefined : answer(++asked);
+          if (failure) throw failure;
+          return info(cached);
+        };
+        return oc;
+      });
+      return { victim, asked: () => asked };
+    };
+    const once = asking(await expiring("expires_asked_twice", 0), (n) => n === 1 ? new Error("the request timed out") : undefined), recovered = await scanned(once.victim);
+    check("when the question whether anything is left fails, it is asked again, and the pass ends", recovered.keys === "" && once.asked() === 2, { ...recovered, asked: once.asked() });
+    const never = asking(await expiring("expires_refused", 0), () => new PermissionViolationError("denied", "publish", "$JS.API.CONSUMER.INFO")), refused = await scanned(never.victim);
+    check("when the broker refuses the question, the pass ends as incomplete, and never as a whole one", /^threw .*without reaching the end of the bucket/.test(refused.keys) && never.asked() === 1, { ...refused, asked: never.asked() });
   }
 
   // ── 2. COLLAPSE WITH TOMBSTONES ────────────────────────────────────────────────────────────────
