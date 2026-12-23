@@ -48,6 +48,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./repeated": {
+      "types": "./dist/repeated.d.ts",
+      "import": "./dist/repeated.js"
+    },
     "./dispatch": {
       "types": "./dist/dispatch.d.ts",
       "import": "./dist/dispatch.js"

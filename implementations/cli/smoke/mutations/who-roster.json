@@ -161,9 +161,9 @@
     },
     {
       "name": "whoami refreshes a remote catalog before its offline read",
-      "file": "implementations/cli/src/index.ts",
-      "find": "    flags: whoamiFlags,\n    prepareMeshTarget: false,\n",
-      "replace": "    flags: whoamiFlags,\n",
+      "file": "implementations/cli/src/repeated-commands.ts",
+      "find": "  flags: whoamiFlags,\n  prepareMeshTarget: false,\n",
+      "replace": "  flags: whoamiFlags,\n",
       "expectRed": "whoami stays offline with a cached login and an uncached catalog",
       "cell": "whoami stays offline with a cached login and an uncached catalog",
       "afterRestore": "pnpm --filter @cotal-ai/cli build"

@@ -13,9 +13,10 @@
  * colour off has `--no-color` before its entry word and still loads only its own surfaces, and a
  * daemon word after any other flag is not the command word, so that run loads the whole CLI.
  *
- * The commands an agent or a script repeats (`who`, `ps`, `send` and others) load the base command
- * surface, the auth provider and the daemons' process rows, and no daemon. The rows must be the same
- * as the whole CLI's: a refusal names the daemons a space has from them.
+ * The commands an agent or a script repeats (`who`, `ps`, `send` and others) load their own part of
+ * the command package, the auth provider and the daemons' process rows, and no other command and no
+ * daemon. The rows must be the same as the whole CLI's: a refusal names the daemons a space has from
+ * them.
  *
  * Requires the binary built (`pnpm --filter cotal-ai... build`); `pnpm smoke:daemon-entry-modules`
  * builds first.
@@ -115,12 +116,13 @@ for (const word of ["run", "r"]) {
 }
 
 // The repeated commands hold every process row and preset the whole CLI holds, and load no daemon.
-const repeatedAbsent = ["/bin/dist/docs.js", "/bin/dist/daemon/command.js", ...Object.values(SURFACES).filter((tail) => tail !== SURFACES.unit)];
+// The usage refusal itself loads the preset reader, so that module says nothing here.
+const repeatedAbsent = [...CLI_SURFACE.filter((tail) => !tail.endsWith("/service-presets.js")), ...Object.values(SURFACES).filter((tail) => tail !== SURFACES.unit)];
 for (const word of ["who", "ps", "send", "history", "h", "whoami", "stop", "input"]) {
   const r = loads(word);
-  check(`${word} resolves its own command with the base surface, the auth provider and no daemon`,
+  check(`${word} resolves its own command with the auth provider, no other command and no daemon`,
     r.status !== 0 && r.stderr.includes("Unknown option '--not-an-option'") && r.stderr.includes(`cotal ${word === "h" ? "history" : word}`)
-      && ["/cli/dist/index.js", "/auth/dist/provider.js"].every((tail) => has(r.loaded, tail)) && !repeatedAbsent.some((tail) => has(r.loaded, tail))
+      && ["/cli/dist/repeated.js", "/auth/dist/provider.js"].every((tail) => has(r.loaded, tail)) && !repeatedAbsent.some((tail) => has(r.loaded, tail))
       && r.loaded.length < whole.loaded.length,
     { status: r.status, stderr: r.stderr.slice(0, 300), loaded: r.loaded.length, whole: whole.loaded.length, extra: repeatedAbsent.filter((tail) => has(r.loaded, tail)) });
 }
@@ -131,7 +133,7 @@ const rows = (modules: string[]): string[] => {
   return r.status === 0 ? JSON.parse(r.stdout) as string[] : [`failed: ${r.stderr.slice(0, 300)}`];
 };
 const allRows = rows(["@cotal-ai/cli", "@cotal-ai/manager", "@cotal-ai/delivery", "@cotal-ai/runtime", "@cotal-ai/auth"]);
-const repeatedRows = rows(["@cotal-ai/cli", "@cotal-ai/manager/service-adapter", "@cotal-ai/delivery/service-adapter", "@cotal-ai/auth/service-adapter"]);
+const repeatedRows = rows(["@cotal-ai/cli/repeated", "@cotal-ai/manager/service-adapter", "@cotal-ai/delivery/service-adapter", "@cotal-ai/auth/service-adapter"]);
 check("the adapters a repeated command loads register every process row and preset of the whole CLI",
   allRows.includes("local-process delivery") && JSON.stringify(repeatedRows) === JSON.stringify(allRows), { allRows, repeatedRows });
 
