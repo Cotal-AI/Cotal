@@ -108,7 +108,13 @@ async function checkPeriodicTraffic({ space, accountPublicKey, auth, store, stat
     assert.equal(historyReads, 0, "periodic cleanup must not reread retained service history");
     await until(async () => (await kv.get(beforeHistory))?.operation === "PURGE", "ordinary receipt before retained history was never revisited");
     assert.equal(reads.slice(start).filter(seq => historySeqs.has(seq)).length + exactHistoryReads, 0, "expiration of old live evidence must not trigger history reads");
-    assert.equal((await kv.get(liveAfterHistory))?.operation, "PUT");
+    const live = await kv.get(liveAfterHistory);
+    assert.equal(live?.operation, "PUT");
+    const settled = reads.length;
+    await until(async () => reads.length >= settled + 5, "periodic cleanup stopped walking");
+    const liveReads = reads.slice(settled).filter((seq) => seq === live!.revision).length;
+    console.log(`the next ${reads.length - settled} cleanup reads targeted a checked live receipt ${liveReads} times`);
+    assert.equal(liveReads, 0, "a checked live receipt must not be read again before it expires");
     for (const { key, seq } of serviceRows) assert.equal((await kv.get(key))?.revision, seq, "service receipt must remain unchanged");
     await kv.put(serviceRows[0]!.key, encode({ v: 1 }));
     await until(async () => fence !== undefined, "corrupt new revision of checked evidence did not fence the plane");
