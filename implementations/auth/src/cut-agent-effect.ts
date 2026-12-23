@@ -144,7 +144,9 @@ function livePrincipals(records: Records): AccessPrincipal[] {
 
 const endpointKey = (endpoint: readonly [string, string]): string => JSON.stringify(endpoint);
 
-const validRequestSubject = (row: string): boolean => !row.split(".").slice(0, -1).includes(">");
+/** A supplied row: literal or `*` tokens, then at most one last `>`. A bare `>` names no request form, so it is malformed. */
+const SUPPLIED_ROW = /^(?:\*|[^.*>\s]+)(?:\.(?:\*|[^.*>\s]+))*(?:\.>)?$/;
+const validSuppliedRow = (row: unknown): boolean => typeof row === "string" && SUPPLIED_ROW.test(row);
 const patternRows = (rows: readonly string[]): string[] => rows.filter(row => !isConcreteChannel(row));
 
 function checkFacts(records: Records, facts: CutComparisonFacts, requestRows: ReadonlyMap<string, CutRequestRows>, eventReadRows: ReadonlyMap<string, CutRequestRows>): void {
@@ -153,23 +155,21 @@ function checkFacts(records: Records, facts: CutComparisonFacts, requestRows: Re
     if (!records.people.has(endpoint[1])) throw new Error(`the bound endpoint ${key} names an unrecorded owner`);
   }
   for (const actors of facts.ownerActors.values()) if (!Array.isArray(actors)) throw new Error("an owner actor entry is not a list");
-  const live = new Set(livePrincipals(records).map(principalKey));
-  checkSuppliedMap("request", requestRows, live);
-  checkSuppliedMap("event-read", eventReadRows, live);
+  checkSuppliedMap("request", requestRows);
+  checkSuppliedMap("event-read", eventReadRows);
 }
 
-function checkSuppliedMap(label: string, supplied: ReadonlyMap<string, CutRequestRows>, live: ReadonlySet<string>): void {
+function checkSuppliedMap(label: string, supplied: ReadonlyMap<string, CutRequestRows>): void {
   if (!(typeof supplied.get === "function" && typeof supplied.keys === "function")) throw new Error(`the ${label} rows are not a map`);
-  for (const key of live) if (!supplied.has(key)) throw new Error(`the ${label} rows of live principal ${key} were not read`);
   for (const rows of supplied.values()) {
     if (!Array.isArray(rows.allow) || !Array.isArray(rows.deny)) throw new Error("a request row entry is not two lists");
     for (const row of rows.allow) checkAllow(label, row);
-    if (!rows.deny.every(row => typeof row === "string" && validRequestSubject(row))) throw new Error("a request deny is malformed");
+    if (!rows.deny.every(validSuppliedRow)) throw new Error(`a ${label} deny is malformed`);
   }
 }
 
 function checkAllow(label: string, row: CutRequestAllow): void {
-  if (typeof row.subject !== "string" || !validRequestSubject(row.subject)) throw new Error(`a ${label} allow subject is malformed`);
+  if (!validSuppliedRow(row.subject)) throw new Error(`a ${label} allow subject is malformed`);
   if (!Array.isArray(row.suppliers) || row.suppliers.length === 0) throw new Error(`a ${label} allow has no supplier`);
   for (const supplier of row.suppliers)
     if (supplier !== "capability" && supplier.call.length !== 1) throw new Error(`a ${label} row call does not name one command`);
@@ -218,6 +218,15 @@ function prepare(input: CutRecords, facts: CutComparisonFacts, side: "before" | 
     if (!facts.ownerActors.has(owner)) throw new Error(`the actor list of live principal owner ${owner} was not read`);
   }
   return { records, principals, requestRows, eventReadRows };
+}
+
+/** Everyone live on either side is compared, so each side's rows must be read for all of them. */
+function unreadRows(side: "R" | "R'", prepared: Prepared, principals: Iterable<string>): CutEffectResult | undefined {
+  for (const key of principals) {
+    const label = !prepared.requestRows.has(key) ? "request" : !prepared.eventReadRows.has(key) ? "event-read" : undefined;
+    if (label !== undefined) return snapshotRefusal(side, new Error(`the ${label} rows of principal ${key} were not read`));
+  }
+  return undefined;
 }
 
 function snapshotRefusal(side: "R" | "R'", cause: unknown): CutEffectResult {
@@ -456,7 +465,6 @@ function suppliedEffective(rows: CutRequestRows, subject: string): boolean {
 }
 
 function suppliedClosure(rows: readonly string[]): string[] {
-  if (!rows.every(validRequestSubject)) throw new Error("a request row has a non-terminal >");
   const closure = sorted(rows);
   for (let i = 0; i < closure.length; i++) for (let j = 0; j < i; j++) {
     const meet = meetPattern(closure[i] ?? "", closure[j] ?? "", false);
@@ -567,20 +575,26 @@ function ruleCause(before: Records, after: Records, rule: AccessRule, query: Acc
   return tagWriters(before, rule, query).some(writer => accessLost(before, after, writer, query));
 }
 
-function capLoss(before: Records, after: Records, query: AccessQuery): boolean {
+/** For each source of the access at R, whether it stopped for a listed cause. Undefined while one of them still supplies at R'. */
+function stoppedSources(before: Records, after: Records, query: AccessQuery): boolean[] | undefined {
   const sources = sourcesAt(before, query.action, query.subject, query.object);
-  if (sources.grants.length + sources.rules.length === 0) return false;
   const remaining = sourcesAt(after, query.action, query.subject, query.object);
-  const stopped = sources.grants.every(grant => !remaining.grants.some(item => sameGrant(item, grant)))
-    && sources.rules.every(rule => !remaining.rules.some(item => item.id === rule.id));
-  const causes = sources.grants.filter(grant => !remaining.grants.some(item => sameGrant(item, grant)))
-    .some(grant => grantCause(before, after, grant, query))
-    || sources.rules.filter(rule => !remaining.rules.some(item => item.id === rule.id))
-      .some(rule => ruleCause(before, after, rule, query));
-  return stopped && causes;
+  if (sources.grants.some(grant => remaining.grants.some(item => sameGrant(item, grant)))
+    || sources.rules.some(rule => remaining.rules.some(item => item.id === rule.id))) return undefined;
+  return [...sources.grants.map(grant => grantCause(before, after, grant, query)), ...sources.rules.map(rule => ruleCause(before, after, rule, query))];
 }
 
-function exactDecisionLoss(before: Records, after: Records, pair: DecisionPair): boolean {
+/** A lost decision needs one of its stopped sources to have a listed cause. */
+const decisionCapLoss = (before: Records, after: Records, query: AccessQuery): boolean =>
+  stoppedSources(before, after, query)?.includes(true) === true;
+
+/** A lost row needs each of its stopped sources to have a listed cause. */
+function rowCapLoss(before: Records, after: Records, query: AccessQuery): boolean {
+  const causes = stoppedSources(before, after, query);
+  return causes !== undefined && causes.length > 0 && causes.every(cause => cause);
+}
+
+function exactLoss(before: Records, after: Records, pair: DecisionPair, capLoss: typeof rowCapLoss): boolean {
   if (!pair.before || pair.after) return true;
   const { query } = pair;
   return forbids(after, query.subject, query.action, query.object) || capLoss(before, after, query);
@@ -641,7 +655,7 @@ function suppliedNarrowingFailure(before: CutRequestRows, after: CutRequestRows)
 }
 
 function exactnessFailure(before: Records, after: Records, comparison: PrincipalComparison): CutFinding | undefined {
-  const lost = comparison.decisions.find(pair => pair.before && !pair.after && !exactDecisionLoss(before, after, pair));
+  const lost = comparison.decisions.find(pair => pair.before && !pair.after && !exactLoss(before, after, pair, decisionCapLoss));
   if (lost !== undefined) return findingForDecision(comparison.principal, "exactness", lost);
   const deltas = listDeltas(comparison.before.lists, comparison.after.lists, before.pluginChannelsEnabled);
   for (const list of Object.keys(deltas) as (keyof CutLoweredLists)[]) {
@@ -665,15 +679,16 @@ function payloadLossExplained(before: Records, after: Records, principal: Access
   const remaining = sourcesAt(after, "read", principal, query.object);
   const exactStill = remaining.grants.some(grant => "id" in grant.which)
     || remaining.rules.some(rule => "id" in rule.which && rule.same === undefined);
-  const sourceCause = grants.some(grant => grantCause(before, after, grant, query))
-    || rules.some(rule => ruleCause(before, after, rule, query));
-  if (!exactStill && sourceCause) return true;
+  const everyCause = grants.length + rules.length > 0 && grants.every(grant => grantCause(before, after, grant, query))
+    && rules.every(rule => ruleCause(before, after, rule, query));
+  if (!exactStill && everyCause) return true;
   const event = eventChannelPrincipal(name);
   if (event === null) return false;
   const beforePayload = payloadHolders(before, query.object, event.owner);
   const afterPayload = payloadHolders(after, query.object, event.owner);
   const lostPayload = (who: AccessPrincipal): boolean => beforePayload.has(principalKey(who)) && !afterPayload.has(principalKey(who));
   const represented = principal.kind === "agent" ? { kind: "person" as const, id: ownerOf(before, principal) } : undefined;
+  // The other alternative needs one exact source whose payload authority, tag writer or access over X was lost.
   const ruleAuthorityLost = rules.some(rule => lostPayload(rule.author) || (represented !== undefined && lostPayload(represented))
     || forbids(after, rule.author, "access", principalObject(principal))
     || tagWriters(before, rule, query).some(writer => accessLost(before, after, writer, query)));
@@ -703,21 +718,18 @@ function suppliedLossExplained(
     return decideFromRecords(after, query).allowed;
   };
   if (calls.length === 0 || flattened.some(suppliesAfter)) return false;
-  return calls.some(call => {
-    const query: AccessQuery = { subject: principal, action: call, object: { kind: "endpoint", id: call.endpoint } };
-    return !decideFromRecords(after, query).allowed && capLoss(before, after, query);
-  });
+  return calls.every(call => rowCapLoss(before, after, { subject: principal, action: call, object: { kind: "endpoint", id: call.endpoint } }));
 }
 
 /** The first lost item the cut does not explain. A lost request or event-read subject is named by its row at R, because the compared subject is a sample. */
 function unexplainedLoss(before: Records, after: Records, comparison: PrincipalComparison, list: keyof CutLoweredLists, lost: readonly string[]): string | undefined {
   const { principal } = comparison;
   if (list === "read" || list === "post")
-    return lost.find(name => !exactDecisionLoss(before, after, lossPair(before, after, principal, list, name)));
+    return lost.find(name => !exactLoss(before, after, lossPair(before, after, principal, list, name), rowCapLoss));
   if (list === "foreignPayloadRows") return lost.find(name => !payloadLossExplained(before, after, principal, name));
   const events = `events.${ownerOf(before, principal)}`;
   if (list === "eventActors")
-    return lost.find(actor => !exactDecisionLoss(before, after, lossPair(before, after, principal, "read", `${events}.${actor}`)));
+    return lost.find(actor => !forbids(after, principal, "read", { kind: "channel", id: `${events}.${actor}` }));
   if (list === "ownEventRows")
     return comparison.after.lists.read.deny.some(deny => patternsOverlap(deny, `${events}.*`, before.pluginChannelsEnabled)) ? undefined : lost[0];
   const left = comparison.before.lists[list], right = comparison.after.lists[list];
@@ -763,6 +775,8 @@ export function compareSnapshots(beforeInput: CutRecords, afterInput: CutRecords
     return snapshotRefusal("R'", new Error("the principals differ between snapshots"));
   const principals = new Map<string, AccessPrincipal>();
   for (const principal of [...before.principals, ...after.principals]) principals.set(stablePrincipal(principal), principal);
+  const unread = unreadRows("R", before, principals.keys()) ?? unreadRows("R'", after, principals.keys());
+  if (unread !== undefined) return unread;
   const comparisons: PrincipalComparison[] = [];
   for (const principal of [...principals.values()].sort((a, b) => ordered(stablePrincipal(a), stablePrincipal(b)))) {
     const result = compareOne(before, after, principal, facts);

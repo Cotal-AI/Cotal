@@ -108,11 +108,11 @@ function orderCell(ck: CutAuthorityCheck): void {
   ck.eq("A1 snapshot/caller control: fixing the snapshot reaches no acting entity", answer(result(w, { caller: undefined })), "permission-denied 15.1");
   const retired = result(w, { caller: personCaller(DEPARTED) }), noRoute = result(w, { caller: personCaller(OTHER) });
   ck.ok("A1 caller before route: departed caller and no route gives the retired-caller reason", answer(retired) === "permission-denied 15.2" && message(retired).includes("no active membership"));
-  ck.ok("A1 caller/route control: readmission reaches the distinct no-route reason", answer(noRoute) === "permission-denied 15.2" && message(noRoute).includes("no route that may cut the target"));
+  ck.ok("A1 caller/route control: an active member without a route reaches the distinct no-route reason", answer(noRoute) === "permission-denied 15.2" && message(noRoute).includes("no route that may cut the target"));
   const replay = stored(w, personCaller(SPACE_OWNER));
   const lostRoute = { ...replay, head: { ...replay.head, owners: {} } };
-  ck.eq("A1 route before receipt: the same caller after losing space ownership does not replay", answer(result(lostRoute)), "permission-denied 15.2");
-  ck.eq("A1 route before receipt: the same caller and changed body after losing space ownership does not conflict", answer(result(lostRoute, { raw: body({ which: { kind: "channel", id: "other" } }) })), "permission-denied 15.2");
+  ck.eq("A1 route before receipt: the same caller after losing space ownership gets the no-route answer, not a replay", serial(result(lostRoute)), serial(noRoute));
+  ck.eq("A1 route before receipt: the same caller and changed body after losing space ownership gets the no-route answer, not a conflict", serial(result(lostRoute, { raw: body({ which: { kind: "channel", id: "other" } }) })), serial(noRoute));
   const key = receiptKey({ kind: "person", id: SPACE_OWNER }, "req-1"), savedReceipt = replay.head.cut?.receipts[key];
   ck.eq("A1 route/receipt control: restoring the same caller's space ownership replays the stored receipt", result(replay), { status: "replay", receipt: savedReceipt });
   ck.eq("A1 route/receipt control: restoring the same caller's space ownership exposes the whole conflict error",
@@ -135,15 +135,17 @@ function routesCell(ck: CutAuthorityCheck): void {
   ];
   for (const [label, who, prepare] of cases) { const w = world(); w.caller = who; prepare(w); ck.eq(`A2 ${label} admits`, answer(result(w)), "admitted"); }
   const noRoute = world(); noRoute.caller = personCaller(OTHER);
+  const refusal = serial(result(noRoute));
   ck.eq("A2 no-route person is refused", answer(result(noRoute)), "permission-denied 15.2");
   setTargetChain(noRoute, [{ kind: "person", id: OTHER }]);
   ck.eq("A2 no-route person control admits after being recorded in T's chain", answer(result(noRoute)), "admitted");
+  // Another route for T or for what T started would need an invalid start chain today. These two show the refusal, not the check that gives it.
   const self = world(); self.caller = agentCaller(T);
-  ck.eq("A2 T itself is refused and has no admitting change", answer(result(self)), "permission-denied 15.2");
+  ck.eq("A2 T itself gets the whole no-route refusal", serial(result(self)), refusal);
   self.caller = agentCaller(CHAIN_AGENT);
   ck.eq("A2 T itself control uses an agent already in T's chain", answer(result(self)), "admitted");
   const descendant = world(); descendant.caller = agentCaller(CHILD);
-  ck.eq("A2 T's descendant is refused and has no admitting change", answer(result(descendant)), "permission-denied 15.2");
+  ck.eq("A2 T's descendant gets the whole no-route refusal", serial(result(descendant)), refusal);
   descendant.caller = agentCaller(CHAIN_AGENT);
   ck.eq("A2 T's descendant control uses an agent already in T's chain", answer(result(descendant)), "admitted");
   const outside = world(); outside.caller = agentCaller(OUTSIDE); addAgentAccess(outside, OUTSIDE);
@@ -158,11 +160,13 @@ function routesCell(ck: CutAuthorityCheck): void {
   const ownerInChain = world(); ownerInChain.caller = personCaller(OWNER); setTargetChain(ownerInChain, [{ kind: "person", id: OWNER }]);
   ck.eq("A2 T's owner without access over T is admitted independently by the chain route", answer(result(ownerInChain)), "admitted");
   const left = world(); left.caller = personCaller(DEPARTED); setTargetChain(left, [{ kind: "person", id: DEPARTED }]);
-  ck.eq("A2 departed chain member is retired", answer(result(left)), "permission-denied 15.2");
+  const departed = result(left);
+  ck.ok("A2 departed chain member is retired", answer(departed) === "permission-denied 15.2" && message(departed).includes("no active membership"));
   left.head = headOf({ members: Object.fromEntries([OWNER, OTHER, SPACE_OWNER, CHAIN_PERSON, DEPARTED].map((id, i) => [ownerKey(id), `interval-${i}`])) });
   ck.eq("A2 readmitted chain member uses the chain route", answer(result(left)), "admitted");
   const stale = world(); stale.caller = agentCaller(CHAIN_AGENT, false);
-  ck.eq("A2 chain agent at an old lifecycle is retired", answer(result(stale)), "permission-denied 15.2");
+  const old = result(stale);
+  ck.ok("A2 chain agent at an old lifecycle is retired", answer(old) === "permission-denied 15.2" && message(old).includes("no live identity at its current link"));
   stale.caller = agentCaller(CHAIN_AGENT, true);
   ck.eq("A2 chain agent at its current lifecycle uses the chain route", answer(result(stale)), "admitted");
   const retired = (withChain: boolean, who: CutCaller): string => {
