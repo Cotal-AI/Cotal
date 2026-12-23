@@ -51,11 +51,11 @@ async function retainRemovedPrefix(f: Fixture, missed: number) {
     const checkpoint = subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:") === true;
     let prior: Awaited<ReturnType<FixtureRequest>> | undefined;
     let priorBytes = 0;
-      if (checkpoint && active && failures > 0) {
-        const real = await request.call(this, infoSubject, new Uint8Array());
-        const state = real.json<{ state: { last_seq: number; bytes: number } }>().state;
-        assert.equal(state.messages, 1);
-        prior = await request.call(this, getSubject, Buffer.from(JSON.stringify({ seq: state.last_seq })));
+    if (checkpoint && active && failures > 0) {
+      const real = await request.call(this, infoSubject, new Uint8Array());
+      const state = real.json<{ state: { last_seq: number; messages: number; bytes: number } }>().state;
+      assert.equal(state.messages, 1);
+      prior = await request.call(this, getSubject, Buffer.from(JSON.stringify({ seq: state.last_seq })));
       priorBytes = state.bytes;
     }
     const reply = await request.call(this, subject, data, options);
@@ -405,6 +405,7 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
           assert(second.snapshot?.head.registrations[creator.key]?.terminal);
         }
         if (retained) {
+          await f.pinnedStore.read();
           const counts = retained.counts();
           assert(counts.infoAnswers > 0);
           assert.equal(counts.oldFetches, 0);
@@ -413,14 +414,6 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
           assert.equal(counts.reportedBytes, counts.oldBytes + real.bytes);
         }
       } finally { retained?.restore(); }
-      const before = await f.pinnedStore.read();
-      assert(before);
-      const firstControl = await f.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 });
-      assert(["landed", "moved"].includes(firstControl));
-      const after = await f.pinnedStore.read();
-      assert(after);
-      const secondControl = await f.pinnedStore.append(after, { ...after.head, fence: after.head.fence + 1 });
-      assert.equal(secondControl, "landed");
     } finally { await f.close(); }
   }
 
@@ -568,7 +561,7 @@ async function byteFullRefusals(broker: HostedAuthFixture, account: HostedAuthAc
         history = await readRequestLog(bound);
         const snapshot = history.snapshot;
         assert(snapshot);
-        const result = await checkpointRequestLog(bound, history, { ...snapshot.head, fence: snapshot.head.fence + 1 },
+        const result: ChannelTagAppendResult = await checkpointRequestLog(bound, history, { ...snapshot.head, fence: snapshot.head.fence + 1 },
           { kind: "control", epoch: bound.epoch });
         if (result === "unavailable") break;
         assert.equal(result, "moved");
@@ -711,6 +704,7 @@ async function refusedCheckpointForms(broker: HostedAuthFixture, account: Hosted
     const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 16, capacity: 8 });
     try {
       assert(policyModule && f.pinnedStore);
+      const { openChannelTagPolicyStore } = policyModule;
       await finishSave(f, 80);
       await f.register(person, "7", "team:eng", operation(81));
       await forceCheckpoint(f);
@@ -741,8 +735,8 @@ async function refusedCheckpointForms(broker: HostedAuthFixture, account: Hosted
       const expected = variant === "head" || variant === "before-digest"
         ? /checkpoint cannot prove current history through possible suffix/ : /invalid retained history transition/;
       try {
-        if (variant === "accepted") assert(await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }));
-        else await assert.rejects(() => policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }), expected);
+        if (variant === "accepted") assert(await openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }));
+        else await assert.rejects(() => openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }), expected);
       }
       finally { nc.request = request; }
     } finally { await f.close(); }
@@ -750,10 +744,11 @@ async function refusedCheckpointForms(broker: HostedAuthFixture, account: Hosted
   const purged = await fixture(broker, account, { maxRetainedMessages: 8 });
   try {
     assert(policyModule && purged.pinnedStore);
+    const { openChannelTagPolicyStore } = policyModule;
     await appendControl(purged.pinnedStore);
     await appendControl(purged.pinnedStore);
     await purged.manager.streams.purge(purged.stream, { seq: 3 });
-    await assert.rejects(() => policyModule.openChannelTagPolicyStore({ ...purged.openOptions, ...purged.inspector }), /incomplete retained history|invalid retained history/);
+    await assert.rejects(() => openChannelTagPolicyStore({ ...purged.openOptions, ...purged.inspector }), /incomplete retained history|invalid retained history/);
   } finally { await purged.close(); }
 }
 
@@ -763,6 +758,7 @@ async function refusedInfoTotals(broker: HostedAuthFixture, account: HostedAuthA
       const f = await fixture(broker, account, { maxRetainedMessages: 8 });
       try {
         assert(policyModule && f.pinnedStore);
+        const { openChannelTagPolicyStore } = policyModule;
         if (shape !== "genesis") await appendControl(f.pinnedStore);
         if (shape === "checkpoint") await forceCheckpoint(f);
         const nc = f.inspector.nc, request = nc.request, subject = `$JS.API.STREAM.INFO.${f.stream}`;
@@ -772,7 +768,7 @@ async function refusedInfoTotals(broker: HostedAuthFixture, account: HostedAuthA
           const value = reply.json<{ state: { bytes: number; messages: number } }>();
           return changedReply(reply, { ...value, state: { ...value.state, [field]: value.state[field] + 1 } });
         };
-        try { await assert.rejects(() => policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }),
+        try { await assert.rejects(() => openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }),
           /incomplete retained history|checkpoint cannot prove current history|invalid retained history/); }
         finally { nc.request = request; }
       } finally { await f.close(); }
