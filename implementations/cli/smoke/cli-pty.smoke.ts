@@ -258,7 +258,8 @@ try {
   );
 
   // A supervise refused before it connects fits the terminal: its deprecation notice wraps like any
-  // other warning, keeping each command whole, and no manager boot line comes before the refusal.
+  // other warning, keeping each command whole, and no manager boot line comes before the refusal. The
+  // folder in the next step is one word, so it can be wider than the terminal on its own.
   const prepared = mkdtempSync(join(home, "prepared-"));
   const createPty = cotalPty(["space", "create", "pty-prepared", "--root", prepared], { cwd: home, env, cols: 80, rows: 20 });
   ptys.push(createPty);
@@ -271,7 +272,7 @@ try {
   const supText = await screen(sup.raw, 80, 40);
   check(
     "a supervise refused before it connects fits an 80-column terminal, its deprecation notice wrapped and no boot line first",
-    preparedSpace.exitCode === 0 && sup.exitCode === 2 && fit(supText, 80).length === 0 && lines(supText)[0] === "! `cotal supervise` is deprecated and will be removed in 1.0.0. Use" &&
+    preparedSpace.exitCode === 0 && sup.exitCode === 2 && fit(supText.replace(prepared, ""), 80).length === 0 && lines(supText)[0] === "! `cotal supervise` is deprecated and will be removed in 1.0.0. Use" &&
       lines(supText)[1] === "  `cotal manager start`, or `cotal manager start --foreground` to keep it in" && lines(supText)[3] === "Mesh: pty-prepared" &&
       supText.includes("Request refused") && !supText.includes("manager boot"),
     { created: preparedSpace.text(), supervise: supText },
