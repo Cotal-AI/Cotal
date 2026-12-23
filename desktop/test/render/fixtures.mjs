@@ -1714,6 +1714,18 @@ export const scenarios = [
       ] : []);
     },
   })),
+  ...["proposal-expired", "proposal-refused"].map(lastRefusal => ({
+    name: `space-row-connected-${lastRefusal}`,
+    state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected", machineService: "refused", lastRefusal }] } },
+    expect: async page => {
+      const row = page.locator('[data-testid="connected-space-row"]');
+      await row.waitFor();
+      assert.equal(await row.locator(".space-word").textContent(), "Needs you");
+      assert.match(await row.locator("small").last().textContent(), /^Connected\. The (request|space owner)/);
+      assert.deepEqual(await row.locator(".space-actions button").allTextContents(), ["Ask again", "Remove"]);
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
+    },
+  })),
   // Each saved refusal shows a plain sentence and offers Remove alongside any fix.
   // The window carries no service sentence, address or command.
   ...[
