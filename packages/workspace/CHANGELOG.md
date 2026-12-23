@@ -1,5 +1,25 @@
 # @cotal-ai/workspace
 
+## 0.222.0
+
+### Minor Changes
+
+- 2250445: The delivery daemon now tags every row of a space's artifact index with a key only that space's secret store holds, and uses no row without a valid tag.
+  
+  Files sent before this release answer `unknown digest` until their sender attaches them again: put the same file and confirm the message it was sent in, or send it in a new message. An upload that is under way during the upgrade has to start again, and so does one that finished just before it if its answer was lost. The upgrade removes no stored bytes. New files work at once, on the default store and on a direct store, with no operator step. The daemon says at its start how many older values it does not use.
+- 07c140d: A space can limit how many bytes of files it stores: for the whole space, for each owner, or for one owner. `put-begin` refuses a file past the limit with one sentence that carries no amount. A limit removes no file, and a commit is not checked against it. The delivery-admin read `artifactUsage` tells an operator how many files and bytes each owner keeps, and how many bytes its uploads that have begun and not ended declare.
+
+### Patch Changes
+
+- bd6e946: A full disk no longer makes Cotal keep every older copy of its connectors. When recording which copy a process or agent uses failed part way, the incomplete record stayed behind, and from then on every setup and update left another full copy on the disk. Cotal now removes the incomplete record before it reports the error.
+- fea3f61: Building Cotal from source on macOS or Windows now retries the Node download when nodejs.org doesn't answer. The native builds try up to three times, two seconds apart. An error answer or a wrong checksum still stops the build at once.
+- Updated dependencies [07c140d]
+- Updated dependencies [34a1a54]
+- Updated dependencies [0695e12]
+- Updated dependencies [ebaec0a]
+  - @cotal-ai/core@0.222.0
+  - @cotal-ai/owner-session@0.222.0
+
 ## 0.221.0
 
 ### Patch Changes
