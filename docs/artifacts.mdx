@@ -88,12 +88,14 @@ agent, the new one cannot open the file: send it again. The message itself goes 
 every direct message. If the sender goes away, the recipient keeps the file until the share lapses, and
 nobody can take it back.
 
-The share gives access by itself, sent or not, so an error of the tool gives its `ref` in two cases:
+The share gives access by itself, sent or not, so an error of the tool gives its `ref` in three cases:
 
 - The direct message has no receipt. The share stands, and the agent may have the message.
+- The agent was started again before the message went out. No message was sent, and the share stands for the
+  run that ended.
 - The answer to the share was lost. No message was sent, and the share may stand.
 
-In both, `cotal_artifact_unshare` with the digest and the `ref` ends the share. When it says that nothing is
+In each, `cotal_artifact_unshare` with the digest and the `ref` ends the share. When it says that nothing is
 shared with you under the `ref`, it found no share of yours at that moment. One that is still being made can
 complete after it. Sending the file again makes a new share and another message.
 
