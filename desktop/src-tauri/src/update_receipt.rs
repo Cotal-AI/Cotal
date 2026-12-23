@@ -484,10 +484,11 @@ mod tests {
         let (code23, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&unconfirmed)));
         assert_eq!(code23.phase, "installed");
         assert_eq!(code23.outcome.as_deref(), Some("started-unconfirmed"));
-        assert_eq!(code23.reason.as_deref(), Some("Cotal 0.164.9 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status."));
+        let message = unconfirmed["message"].as_str().unwrap();
+        assert_eq!(code23.reason.as_deref(), Some(message));
         assert_eq!(code23.code, Some(23));
         assert!(installed.outcome.as_deref() == Some("updated") && installed.code == Some(0), "a confirmed update carries its own outcome, not the record");
-        assert_eq!(reason.as_deref(), Some("Setup code 23: Cotal 0.164.9 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status."));
+        assert_eq!(reason.as_deref(), Some(format!("Setup code 23: {message}").as_str()));
         let loss = serde_json::json!({"schema":1,"outcome":"updated-with-loss","code":23,"toVersion":"0.164.9","continuity":{"state":"lost","lost":[{"kind":"agent","name":"writer","space":"team","now":"absent"}]}});
         let (lost, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&loss)));
         assert_eq!(lost.phase, "installed");

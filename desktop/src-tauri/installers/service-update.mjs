@@ -358,7 +358,7 @@ async function finish(rollback = false, quiet = false) {
     } while (Date.now() < deadline);
     if (quiet) { rmSync(stateFile); return 'unconfirmed'; }
     rmSync(stateFile);
-    outcome(23, `Cotal ${version} is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status.`, 'started-unconfirmed');
+    outcome(23, `Cotal ${version} is installed. Its background service is still starting. Open Cotal to see when it is ready.`, 'started-unconfirmed');
     return;
   }
   rmSync(stateFile);
