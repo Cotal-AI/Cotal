@@ -32,7 +32,7 @@ async function retainRemovedPrefix(f: Fixture, missed: number) {
   for (let seq = initial.state.first_seq; seq <= initial.state.last_seq; seq++) {
     ghosts.set(seq, await request.call(nc, getSubject, Buffer.from(JSON.stringify({ seq }))));
   }
-  let ghostBytes = initial.state.bytes, failures = missed, active = false, infoAnswers = 0, oldFetches = 0;
+  let ghostBytes = initial.state.bytes, failures = missed, active = false, infoAnswers = 0, oldFetches = 0, reportedMessages = 0;
   nc.request = async function(subject, data, options) {
     if (active && subject === getSubject && data instanceof Uint8Array) {
       const seq = JSON.parse(Buffer.from(data).toString()).seq as number;
@@ -43,8 +43,9 @@ async function retainRemovedPrefix(f: Fixture, missed: number) {
       const reply = await request.call(this, subject, data, options);
       const value = reply.json<{ state: { first_seq: number; messages: number; bytes: number } }>();
       infoAnswers++;
+      reportedMessages = value.state.messages + ghosts.size;
       return changedReply(reply, { ...value, state: { ...value.state, first_seq: initial.state.first_seq,
-        messages: value.state.messages + ghosts.size, bytes: value.state.bytes + ghostBytes } });
+        messages: reportedMessages, bytes: value.state.bytes + ghostBytes } });
     }
     const checkpoint = subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:") === true;
     let prior: Awaited<ReturnType<FixtureRequest>> | undefined;
@@ -67,7 +68,7 @@ async function retainRemovedPrefix(f: Fixture, missed: number) {
     }
     return reply;
   };
-  return { restore: () => { nc.request = request; }, counts: () => ({ infoAnswers, oldFetches }) };
+  return { restore: () => { nc.request = request; }, counts: () => ({ infoAnswers, oldFetches, reportedMessages, oldMessages: ghosts.size }) };
 }
 
 async function appendControl(store: ChannelTagEntryStore) {
@@ -383,6 +384,7 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
       assert(f.pinnedStore);
       const creators = [];
       for (let index = 30; index < 32; index++) creators.push(await f.register(person, "7", "team:eng", operation(index)));
+      if (missed) await appendControl(f.pinnedStore);
       const retained = missed ? await retainRemovedPrefix(f, 1) : undefined;
       try {
         if (missed) await forceCheckpoint(f);
@@ -399,6 +401,8 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
           const counts = retained.counts();
           assert(counts.infoAnswers > 0);
           assert.equal(counts.oldFetches, 0);
+          const real = (await f.manager.streams.info(f.stream)).state;
+          assert.equal(counts.reportedMessages, counts.oldMessages + real.messages);
         }
       } finally { retained?.restore(); }
       const before = await f.pinnedStore.read();
@@ -415,11 +419,12 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
   const crowded = await fixture(broker, account, { capacity: 8, maxRetainedMessages: 14 });
   try {
     assert(crowded.pinnedStore);
-    for (let index = 40; index < 43; index++) await crowded.register(person, "7", "team:eng", operation(index));
+    for (let index = 40; index < 42; index++) await crowded.register(person, "7", "team:eng", operation(index));
     const before = await crowded.pinnedStore.read();
     assert(before);
+    assert.equal(await crowded.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "landed");
     const sent = (await crowded.manager.streams.info(crowded.stream)).state;
-    assert.equal(await crowded.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "unavailable");
+    assert.deepEqual(await crowded.call(person, "submit", "full", operation(42), "7"), reply("full", "V"));
     const after = (await crowded.manager.streams.info(crowded.stream)).state;
     assert.deepEqual({ last_seq: after.last_seq, messages: after.messages }, { last_seq: sent.last_seq, messages: sent.messages });
   } finally { await crowded.close(); }
