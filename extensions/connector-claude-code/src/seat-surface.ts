@@ -37,7 +37,7 @@ export interface ClaudeWorkerHandle {
   session(): string | undefined;
   quiesce(): QuiesceReply;
   onForkSource?(frame: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>>;
-  setChannelActive(active: boolean): void;
+  setChannelActive(active: boolean): boolean;
   hasActiveLatch(): boolean;
   beginSwapDrain(): Promise<void>;
   cancelSwapDrain(): void;

@@ -168,6 +168,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
       channelActive = active;
       wake?.setChannelActive(active);
       managed.report();
+      return channelActive;
     },
     hasActiveLatch: () => agent.queuedCommands > 0 || agent.quiesced || agent.inboxPreview().some((i) => i.id === ""),
     async beginSwapDrain(): Promise<void> { swapDraining = true; },

@@ -11,7 +11,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CotalEndpoint, createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams } from "@cotal-ai/core";
+import { createServer, type Server } from "node:net";
+import { assertControlSocketDir, CONTROL_PROTOCOL_VERSION, CotalEndpoint, createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, serverExchange, setupSpaceStreams, type ControlEndpoint } from "@cotal-ai/core";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import nodeAssert from "node:assert/strict";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -19,7 +20,7 @@ import { Manager } from "../dist/index.js";
 import "../../../extensions/connector-claude-code/dist/index.js";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
-import { controlWakeStatus } from "../src/control-wake-status.js";
+import { controlWakeStatus, reconcileControlWakeChannel } from "../src/control-wake-status.js";
 
 const observe = process.argv.includes("--observe");
 if (process.platform !== "linux") throw new Error("the scripted Claude observation needs the Linux pty runtime");
@@ -46,6 +47,26 @@ const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(probe: () => boolean | Promise<boolean>, ms: number): Promise<boolean> {
   for (const end = Date.now() + ms; Date.now() < end; await wait(100)) if (await probe()) return true;
   return false;
+}
+
+function wakeControlStandIn(root: string, name: string, mode: "refused" | "lost"): { endpoint: ControlEndpoint; server: Server; dropReader(): void } {
+  const endpoint = { path: join(root, `${name}.sock`), token: randomUUID().replaceAll("-", "").repeat(2), version: CONTROL_PROTOCOL_VERSION };
+  let active = true;
+  let reader = true;
+  assertControlSocketDir(endpoint.path);
+  const server = createServer((socket) => serverExchange(socket, endpoint, ({ request, seal }) => {
+    const frame = JSON.parse(request) as { op?: unknown; active?: unknown };
+    if (frame.op === "wake-channel" && frame.active === false) {
+      if (mode === "refused") return void socket.end(seal(JSON.stringify({ ok: false, error: "forced refusal" })).line);
+      active = false;
+      return void socket.destroy();
+    }
+    if (frame.op === "wake-status") return void socket.end(seal(JSON.stringify({ ok: true, connectorVersion: "stand-in", channelActive: active,
+      commandReaderAttached: reader, commandReaderAwaiting: false })).line);
+    socket.end(seal(JSON.stringify({ ok: false })).line);
+  }));
+  server.listen(endpoint.path);
+  return { endpoint, server, dropReader: () => { reader = false; } };
 }
 
 try {
@@ -95,6 +116,25 @@ try {
       online, channelNotifications: after.filter((entry) => entry.channel !== undefined).length,
       idleWakePrompts: after.filter((entry) => entry.hook === "UserPromptSubmit").length - before }));
   } else {
+    for (const mode of ["refused", "lost"] as const) {
+      const standIn = wakeControlStandIn(root, `wake-update-${mode}`, mode);
+      await new Promise<void>((resolve) => standIn.server.once("listening", resolve));
+      try {
+        if (mode === "refused") {
+          await assert.rejects(reconcileControlWakeChannel(standIn.endpoint, false), /unconfirmed.*forced refusal.*still reports active/i);
+          standIn.dropReader();
+          const after = await controlWakeStatus(standIn.endpoint);
+          assert.equal(after.channelActive, true);
+          assert.equal(after.commandReaderAttached, false, "a refused update leaves the false-healthy state visible after the reader leaves");
+        } else {
+          assert.equal((await reconcileControlWakeChannel(standIn.endpoint, false)).channelActive, false, "a lost update reply is proved by status read-back");
+          standIn.dropReader();
+          const after = await controlWakeStatus(standIn.endpoint);
+          assert.equal(after.channelActive, false);
+          assert.equal(after.commandReaderAttached, false, "an applied update remains proved after the reader leaves");
+        }
+      } finally { await new Promise<void>((resolve) => standIn.server.close(() => resolve())); }
+    }
     const started = new Map<string, Awaited<ReturnType<Manager["startAgent"]>>>();
     for (const name of names) started.set(name, await manager.startAgent({ name, agent: "claude", events: false }));
     for (const name of names.slice(0, 4)) assert.equal(started.get(name)?.ok, true, `${name} starts with an available idle-wake route`);
