@@ -19,6 +19,7 @@ import type { TeardownTarget } from "./retirement.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { watchConnectorHolder } from "./seat-custody.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
+import { readChannelMode } from "./plugin-channel-mode.js";
 import { foreignEventChannels, ownLists, ownPersona, userMeshEndpointsRefusal, type SeatLaunch, type SeatLaunchDeps } from "./seat-launch.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { activateStaticLifecycle, casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
@@ -383,6 +384,8 @@ export class SeatStart {
       resolvedCwd = checked.cwd;
     }
 
+    const channelMode = await readChannelMode(this.config.space, this.config.servers, this.auth);
+    if ("refusal" in channelMode) return { ok: false, code: "unavailable", outcome: "not-executed", error: channelMode.refusal };
     // Resolve the launch profile: IDENTITY (free-form `name:`) + role + read/post ACL + capabilities
     // + model/variant. Either from a fully-resolved manifest launch object (`opts.resolved`, whose `config`
     // is a materialized transient persona — the file is NOT the access authority), or from the
@@ -445,7 +448,7 @@ export class SeatStart {
       const personaNamesChannels = def.subscribe !== undefined || def.allowSubscribe !== undefined || def.allowPublish !== undefined;
       const heldChannels = (field: "allowSubscribe" | "allowPublish", channels: string[]) => {
         const own = channels.filter((ch) => eventChannelPrincipal(ch) === null);
-        return bound.kind === "bounded" ? own.filter((ch) => grantOverreach(this.config.space, bound.caller, bound.ceiling, { [field]: [ch] }).length === 0) : own;
+        return bound.kind === "bounded" ? own.filter((ch) => grantOverreach(this.config.space, bound.caller, bound.ceiling, { [field]: [ch] }, channelMode.enabled).length === 0) : own;
       };
       let scoped: { allowSubscribe: string[]; allowPublish: string[] } | undefined;
       try {
@@ -484,7 +487,7 @@ export class SeatStart {
     // Resolved once for both branches, because this one list is granted, minted, recorded on the
     // launch and forwarded to the session, and each of those must read the list the provisioner does.
     try {
-      allowSubscribe = resolveReadAcl(subscribe ?? [], allowSubscribe);
+      allowSubscribe = resolveReadAcl(subscribe ?? [], allowSubscribe, channelMode.enabled);
     } catch (e) {
       return { ok: false, error: opts.resolved ? `launch agent: ${rejectionText(e)}` : `persona ${where}: ${rejectionText(e)}` };
     }
@@ -495,7 +498,7 @@ export class SeatStart {
     const eventPayloads = !this.config.eventPayloadsWithheld && (opts.eventPayloads ?? def?.eventPayloads) !== false;
     if (run === undefined) {
       const reads = this.managedStaticInstanceReads(capabilities);
-      if (bound.kind === "exempt" || (bound.kind === "bounded" && !grantOverreach(this.config.space, bound.caller, bound.ceiling, { endpoints: reads }).length))
+      if (bound.kind === "exempt" || (bound.kind === "bounded" && !grantOverreach(this.config.space, bound.caller, bound.ceiling, { endpoints: reads }, channelMode.enabled).length))
         endpoints.push(...reads);
     }
     // THE DELEGATION BOUND, on the grant as it will be minted: every channel and capability the
@@ -508,7 +511,7 @@ export class SeatStart {
       ...(role !== undefined ? { role } : {}),
       ...(capabilities !== undefined ? { capabilities } : {}),
       ...(endpoints.length ? { endpoints } : {}),
-    }, events);
+    }, events, channelMode);
     if (boundRefusal) return { ok: false, code: "permission-denied", outcome: "not-executed", error: boundRefusal };
     // A run saves for the caller it was admitted for, whose catalog reads then find the copy.
     const savedBy = authenticatedCaller === undefined ? undefined : this.runHosting?.admittedCaller(authenticatedCaller);
@@ -845,7 +848,7 @@ export class SeatStart {
       let enrolled: ProvisionedUserAgent["enrolled"];
       if (this.userMode) {
         const prep = await this.provisionUserAgent(name, {
-          eventPayloads,
+          eventPayloads, channelMode,
           spawner,
           specOwner: opts.owner,
           subscribe,
@@ -926,7 +929,7 @@ export class SeatStart {
         const creds = await this.withIssuer((i) =>
           this.withProvisioner((prov) =>
             provisionAgent(prov, this.auth!, identity, {
-              eventPayloads,
+              eventPayloads, pluginChannelsEnabled: channelMode.enabled,
               subscribe,
               allowSubscribe,
               allowPublish,

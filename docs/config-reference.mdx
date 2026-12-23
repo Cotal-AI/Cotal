@@ -511,7 +511,7 @@ It is gitignored because it holds secrets and local process state.
 |---|---|
 | `auth/broker.json` | Broker trust material containing the secret operator seed and system account. The system-account signing seed is stripped before writing. Shared by all spaces on the broker |
 | `auth/account.<key>.json` | One space's NATS data account and secret signing seed, signed by the broker |
-| `auth/space.<key>/` | Per-space secrets, including the retained system signing seed in `system-signing-seed.json`, written on space creation and replaced by `--rotate-sys`. User-auth spaces also hold their IdP pin, issuer keys, owner secret, callout account, and client sentinel credentials |
+| `auth/space.<key>/` | Per-space secrets, including the retained system signing seed in `system-signing-seed.json`, written on space creation and replaced by `--rotate-sys`, and the keys of the account that takes file requests in `request-account.json`, written when the space first [serves files](artifacts.mdx#turning-it-on). User-auth spaces also hold their IdP pin, issuer keys, owner secret, callout account, and client sentinel credentials |
 | `auth/creds/space.<key>/<name>.creds` | Standing per-agent NATS credentials in the owning space's segment. Managed lifecycles use `<name>.<lifecycleUid>.creds` in the same directory |
 | `auth/seat-generation.<key>.<n>.json` | Seat writer generation `<n>`, claimed by exclusive create when `cotal up` resumes from a checkpoint. See [Backups](cli-backups.mdx#backups) |
 | `auth/server.conf` | Generated nats-server config for the broker. See the file's generation rules below |

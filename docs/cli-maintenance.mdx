@@ -225,7 +225,7 @@ repair, because the reopened gate is already past the slot's generation.
 |---|---|---|
 | `holder-alive` | The freeze-holder still has a live connection: a manager *is* running | Stop that process first. Reconciling would evict a live manager's credentials |
 | `holder-unknown` | The connection sweep could not prove the holder absent | Not safe to proceed: an unprovable holder is treated as a live one. Re-run once the broker answers completely |
-| `liveness-unestablishable` | The delivery daemon gave no verdict: it was unreachable, timed out, or refused | Act on the delivery lease line in the refusal (below). Silence is never read as death |
+| `liveness-unestablishable` | The delivery daemon gave no verdict: it refused, no usable reply came back, or no query was sent | Act on the delivery lease line in the refusal (below). Silence is never read as death |
 | `not-frozen` / `no-gate` | The gate is open, or there is no gate at that coordinate | Nothing to repair: check `--endpoint` / `--instance` |
 | `wrong-op-kind` | Frozen under a takeover or retirement, not a registration | Out of scope for this command; it will not reinterpret another operation's intent |
 | `eviction-unverified` | The holder looked gone but eviction could not be verified | The gate is left frozen, unchanged. Investigate the broker before retrying |
@@ -241,12 +241,21 @@ what is blocking the rail:
 | Lease reading | What to do |
 |---|---|
 | absent | No daemon is running. Start it (`cotal up` runs it) and re-run |
-| unreadable | The daemon cannot be named, so do not assume none is running. Fix the lease read, then re-run |
+| unreadable | The daemon cannot be named, so do not assume none is running. Fix the read the refusal names, of the plugin channel record or of the lease, then re-run. When an abandoned attempt is still running, only re-run |
 | held, not ready | That holder claimed the shard and has not bound its rails. Wait for it, or stop it so its lease lapses |
-| held, ready, no answer | The query may have gone to another daemon still subscribed to the rail, such as a stopped one whose lease lapsed. Re-run before stopping anything. If no run gets an answer, stop any other delivery daemon for the space, then stop or restart the holder |
-| changed hands | The holder took the shard after the query was sent, so it was never asked. Re-run before stopping anything |
+| held, ready, no usable reply | The query may have gone to another daemon still subscribed to the rail, such as a stopped one whose lease lapsed. Re-run before stopping anything. If no run gets an answer, stop any other delivery daemon for the space, then stop or restart the holder |
+| changed hands | The holder took the shard after the query was attempted, so it may not be the daemon that left it unanswered. Re-run before stopping anything |
 
-The command reads the lease before it sends the query and again after the query fails. It names a
+The refusal reports that second read as the final lease diagnosis. When the daemon refused the query,
+the refusal gives the daemon's reason and that diagnosis.
+
+When no usable reply came back or no query was sent, the refusal also says which: no query was sent,
+the last attempt's query was not sent, or a query was attempted and got no usable reply. An attempted
+query is not known to have been published or to have reached a daemon. When a query was attempted, the
+refusal reports the lease read before the last one. When the final diagnosis does not finish, the
+refusal says so and keeps the last completed reading, if there is one.
+
+The command reads the lease before each query and again after a query fails. It names a
 holder as the blocker only when the same run of the same daemon held the lease both times, and two
 rows from a daemon too old to record its run never count as the same run. Even then a ready holder
 may not have been asked: the rail is queue-grouped, so any daemon still subscribed to it can take

@@ -1,5 +1,19 @@
 # @cotal-ai/linear
 
+## 0.223.1
+
+No changes in this release.
+
+## 0.223.0
+
+No changes in this release.
+
+## 0.222.0
+
+### Patch Changes
+
+- 0ca795a: `cotal linear serve` on a space with user sign-in no longer stops when it reconnects and the space cannot confirm it as ready at that moment. It prints the reason, keeps serving and tries again every 2 seconds. It still stops when the space denies the service, and the error now names the reason.
+
 ## 0.221.0
 
 No changes in this release.

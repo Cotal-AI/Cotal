@@ -27,9 +27,10 @@
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { connect as connectTcp, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { connect, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
@@ -39,6 +40,7 @@ import {
 import { openLifecycleRegistry, openSessionAuthStore } from "../src/index.js";
 import { activateLifecycle, observeGate, freezeGate, readLifecycleHeadForOperation } from "../src/lifecycle-registry.js";
 import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
+import { makeRecordsScannerOverConnection } from "../src/records-scanner.js";
 import {
   stageAgentMint, finalizeAgentMint, enumerateAgentFamily,
   createSourceGateOpen, observeSourceGate, freezeSourceGate, revokeHandleSource,
@@ -568,6 +570,35 @@ try {
     const [stA, stB] = await Promise.all([liveScanner.scanStageFamily(), makeLedgerScannerOverConnection(nc, SPACE).scanStageFamily()]);
     c("two branded same-space auth scanners scanning CONCURRENTLY return the identical stage family (module-level serialization, fact-5)",
       JSON.stringify(stA.map((r) => `${r.key}@${r.seq}`)) === JSON.stringify(stB.map((r) => `${r.key}@${r.seq}`)), { a: stA.length, b: stB.length });
+  }
+
+  console.log("N. a scanner whose first request gets no answer scans again once the broker answers");
+  {
+    // A relay that stops reading keeps the connection open while no request reaches the broker, so the
+    // request times out. Pausing the broker process instead would need SIGSTOP, which Windows lacks.
+    const clients: Socket[] = [];
+    const relay = createServer((client) => {
+      const upstream = connectTcp(PORT, "127.0.0.1");
+      clients.push(client);
+      for (const [from, to] of [[client, upstream], [upstream, client]] as const)
+        from.on("data", (chunk) => to.write(chunk)).on("error", () => to.destroy()).on("close", () => to.destroy());
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const relayed = await connect({ servers: `nats://127.0.0.1:${(relay.address() as AddressInfo).port}`, user: "auth", pass: "pw", maxReconnectAttempts: 0 });
+    try {
+      const ledger = makeLedgerScannerOverConnection(relayed, SPACE), records = makeRecordsScannerOverConnection(relayed, SPACE);
+      const scans = () => Promise.allSettled([ledger.scanStageFamily(), records.scanObligations("oblig.>")]);
+      for (const client of clients) client.pause();
+      const unanswered = await scans();
+      for (const client of clients) client.resume();
+      c("both scans fail while no request reaches the broker", unanswered.every((r) => r.status === "rejected" && r.reason instanceof TimeoutError), unanswered);
+      const answered = await scans();
+      c("the next ledger scan succeeds on the same scanner", answered[0].status === "fulfilled", answered[0]);
+      c("the next records scan succeeds on the same scanner", answered[1].status === "fulfilled", answered[1]);
+    } finally {
+      await relayed.close();
+      relay.close();
+    }
   }
 
   await nc.drain().catch(() => {});

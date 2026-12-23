@@ -442,7 +442,7 @@ as described in §11:
 
 - `{ "kind": "text", "text": string }`
 - `{ "kind": "data", "data": <any JSON value> }`
-- `{ "kind": "artifact", "name": string, "mediaType": string, "digest": string, "size": number, "ref"?: string }`
+- `{ "kind": "artifact", "name": string, "mediaType": string, "digest": string, "size": number }`
 - `{ "kind": "<reverse-DNS extension kind>", ... }`
 
 A `data` part's `data` MUST be a JSON value at every depth; a publisher MUST refuse the part
@@ -454,7 +454,7 @@ An `artifact` part REFERENCES bytes held outside the message. `digest` MUST be
 `sha256:<lowercase hex>` over the raw bytes and is the artifact's identity; the part carries no
 location, so resolution is the receiver's. `name`, `mediaType`, and `size` are the publisher's
 claims: a receiver MUST NOT allocate from `size`, and MUST verify fetched bytes against `digest`
-before use. `ref` names a share of the file (§13.23), on a message to one agent.
+before use.
 
 `EndpointRef` is `{ "id": string, "name": string, "role"?: string }`.
 
@@ -1369,7 +1369,9 @@ operator-facing views of this section: [docs/identity-authority.mdx](docs/identi
 [docs/channels-and-permissions.mdx](docs/channels-and-permissions.mdx); the threat model is
 [docs/security.mdx](docs/security.mdx).)*
 
-- **Account = space, user = agent.** A space is one NATS account. The **broker's** operator signs
+- **Account = space, user = agent.** A space is one NATS account. A space that serves an endpoint whose
+  requests the broker attributes has a second one, the request account, which holds no user of a
+  member (§13.2). The **broker's** operator signs
   the account; an account signing key mints per-agent user JWTs. A broker (one nats-server trust
   root: one operator, one system account) MAY host several spaces — one account per space, every
   account signed by that one operator. Broker trust is therefore per-broker, never per-space: a
@@ -3531,6 +3533,38 @@ narrow a request the subject already routed, and attribution still comes from th
 a refusal attributed to the very incarnation the caller bound is incoherent and MUST be rejected
 (`internal`) rather than honored. A responder that does not implement the fence ignores the field
 (§5) and executes; the caller-side check remains the only protection in that skewed pair.
+
+**A publisher stated by the broker.** The caller triple in a request subject is forge-locked for
+what a client publishes, because the client's grant allows only its own. An endpoint whose section
+requires more takes its requests through a **request account** and runs one only when the broker states
+that a client connection of the caller's principal published it:
+
+- The request account is a second NATS account of the space, signed by the broker's operator. It
+  exports the endpoint's request subjects, every `one`, `all` and `inst` form on both rails, as a
+  private service. It has no JetStream, no leaf node and no import. Its only users are the endpoint's
+  serving instances, each with a **request credential** that subscribes the instance's serve rows
+  (§13.9) and publishes nothing.
+- The space's data account imports that service on the same subjects with `share` set. It MUST NOT
+  import any other service: the broker keeps the header of a message that came through an earlier import.
+- The serving instance subscribes requests in the request account alone, and publishes replies in the
+  data account. A caller's subjects, grants and reply rail do not change.
+- For each request the instance MUST check the broker's header `Nats-Request-Info` before it reads the
+  body. There is exactly one, and it parses. Its `kind` is `Client`, its `acc` is the space's data
+  account, and it has no `svc`. Its principal is the owner and actor in the request subject: the one
+  `principal:` tag in `tags` of a credential the space's signer minted, or the dash-form (§2) in `user`
+  of one the auth callout issued. If both are there, they agree.
+- A request that fails one of these checks MUST NOT run and gets no reply, because the broker statement
+  did not establish the named caller as publisher.
+- The header does not carry the lifecycle UID or the generation. The caller's publish grant pins them,
+  and the broker checks that grant before the import. The endpoint still checks that the lifecycle is
+  the live one.
+- The broker MUST be one that replaces such a header when a client sends it: nats-server 2.12.6 or
+  later. On an earlier one, or without the import, the endpoint MUST refuse to serve. It MUST NOT take
+  requests in the data account instead.
+- Registering the endpoint again ends every request credential issued before. A registration that cannot
+  confirm this at the broker MUST fail.
+
+An open mesh has no accounts, so no endpoint there has this property.
 
 The **caller's** process epoch is
 deliberately NOT encoded in the rails: reply consumption binds to the requesting process
@@ -9252,7 +9286,7 @@ consumes the value and never passes it to the harness as an argument.
 
 ### 13.23 The `artifacts` endpoint
 
-**Contract note.** The names in this section are drafts: the endpoint `artifacts`, its ten
+**Contract note.** The names in this section are drafts: the endpoint `artifacts`, its eight
 commands, the capability token `artifacts`, the credential profiles `artifact-data` and
 `artifact-sweeper`, the three index buckets, the audit event `artifact.unconfirmed-commit`, and, from
 revision 3, the input `accept`, the value `link`, the reply fields `upload`, `link` and `length`, and
@@ -9267,12 +9301,9 @@ as revision 2, whether or not `accept` is sent. No command is added and no capab
 Revision 2 callers are unchanged on a store without the direct path. On a direct store they are
 refused by name, never served through the server.
 
-**Revision 4 (contract note).** Revision 4 adds the commands `share` and `unshare`, and lets
-`fetch-begin` and `fetch-chunk` take a `ref` in place of `channel`. Nothing changes for a caller that
-uses neither. The capability token `artifacts` covers both commands. A credential minted before
-revision 4 does not carry their request rows, so the broker refuses them until it is minted again. Until
-then it opens a file shared with its agent, because it holds the fetch rows, and can neither share a file
-nor end a share.
+**Revision 4 (contract note).** The schemas of revision 4 bound `size` and `offset` only as integers of at
+most 2^53 - 1. How large an artifact may be is not part of the contract: the server refuses one it cannot take
+at `put-begin`. No command is added and no capability changes.
 
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
 constant: cluster URN `ai.cotal.artifacts`, revision 4, every input schema closed. Every command is
@@ -9284,13 +9315,15 @@ ephemeral and untargeted. The reference serves it from the delivery daemon, only
 | `put-begin` | `{name, mediaType, size, digest, accept?}` | `{uploadId, upload?}` | no |
 | `put-chunk` | `{uploadId, seq, data}` (`data` base64, at most one raw chunk) | `{received}` | no |
 | `put-commit` | `{uploadId}` | `{digest, size}` | no |
-| `fetch-begin` | `{digest, channel}` or `{digest, ref}` | `{name, mediaType, size}` | yes |
-| `fetch-chunk` | `{digest, channel, offset, accept?}` or `{digest, ref, offset, accept?}` | `{data, complete}` or `{link, length, complete}` | yes |
+| `fetch-begin` | `{digest, channel}` | `{name, mediaType, size}` | yes |
+| `fetch-chunk` | `{digest, channel, offset, accept?}` | `{data, complete}` or `{link, length, complete}` | yes |
 | `list` | `{channel, limit?, after?}` | `{rows, next?}` | yes |
 | `confirm-attach` | `{digest, channel, seq}` | `{}` | no |
 | `pin` | `{digest, channel}` | `{}` | no |
-| `share` | `{ref, digest, to: {owner, actor, lifecycleUid?}}` | `{expiresAt}` | yes |
-| `unshare` | `{digest, ref}` | `{}` | yes |
+
+**Requests.** Every command runs only for a publisher the broker states (§13.2). The reference makes the
+space's request account when the space first serves this endpoint, and ends a bind that no request of the
+space has reached within 60 seconds.
 
 **Callers.** An agent holds the request rows for these commands only when minted with the capability
 token `artifacts`; no agent's baseline credential carries them, and no grant is made implicitly. A
@@ -9336,53 +9369,6 @@ server has turned it into an expired tombstone, a confirm while the bytes still 
 from a re-put holds them) is a new attachment with a new 14-day expiry; after the bytes are removed it
 is refused. An attachment lapses 14 days after it is made unless pinned.
 
-**Share.** `share` gives one file to one agent as it runs now, for a direct message to it. The caller must
-possess the digest with live bytes, as for `confirm-attach`. The recipient is the lifecycle that the live
-read-ACL row of `to` names when the server reads it, after every wait for the file and before it writes the
-share. When `to` carries a `lifecycleUid`, it must be that one (`failed-precondition`). A caller that knows
-which lifecycle it means names it. When the recipient is replaced after that read, the share is for the
-lifecycle that was read, and its successor cannot open it. The recipient does not have to be present, so the
-answer tells a caller that possesses a file whether the agent it names has such a row, and whether two
-lifecycles hold one.
-
-The `ref` opens the file with `fetch-begin` and `fetch-chunk` for two lifecycles and no other: the
-recipient's, and the one that shared it. `share` gives that access by itself, whether or not a message with
-the `ref` is ever sent. It attaches the file to no channel, and it is no request to the recipient: it starts
-no turn and wakes nobody.
-
-The caller makes the `ref`: 32 lowercase hexadecimal digits, drawn at random for this share and used for no
-other. With the digest it names the share. So a caller that got no answer can end what it may have made, and
-it can ask again without making a second share while the server keeps the first one's record. While the share stands, the same request from the same
-lifecycle answers the same `expiresAt`. The server reads the recipient again for it. When `to` has no live
-lifecycle, the request is refused as a first one is (`failed-precondition`). When its live lifecycle is not
-the share's recipient, or not the `lifecycleUid` in `to`, the `ref` names another share (`conflict`), and so
-it does for a request from another lifecycle. A caller that does not possess the file gets the refusal it
-gets for a `ref` nobody used (`permission-denied`). A refusal speaks for its own request. One that never
-reached the share does not say whether an earlier request made it.
-
-A share that has ended stays ended, and its `ref` is refused (`failed-precondition`) while the server keeps
-the record: for at least 14 days, or until the space changes its store. Without the record the server cannot
-tell a used `ref` from a new one, and the request asks for a new share. So a caller repeats a request only to
-finish it, and makes a new `ref` to share the file later.
-
-A share lapses 14 days after it is made and cannot be pinned. `unshare` ends it before that. The lifecycle
-that shared the file takes it back with it, and the recipient's lifecycle gives it up with it. Each can do
-so while it runs and holds the command, and no other rule decides it. For anyone else, and where no share
-is recorded, it answers `not-found`. That answer is about the moment of the check: a `share` request that is
-still under way can complete after it. `unshare` does not recall a link already issued or a copy already made.
-
-A share does not end with the lifecycle that made it. Once that lifecycle is retired or its access is
-revoked, the file cannot be taken back: the recipient's lifecycle can open it until the share lapses or that
-lifecycle gives it up. A later lifecycle of either agent can neither open the share nor end it.
-
-A message carries the `artifact` part (§5) with the `ref`. The part's name, media type, size and digest are
-content of that message. They stay readable with it after the share has ended. The message goes to the agent's
-name, as every direct message does (§8). When a later lifecycle of the recipient receives it, the `ref` opens
-nothing for that one.
-
-A rule that narrows who may send an agent direct messages applies to `share` and to every fetch with a
-`ref`. This revision defines no such rule (§15.1).
-
 **Serving across a lease change.** The server checks that it still serves the endpoint immediately
 before every store write and before every reply, a refusal included, and a request that would take a
 staged upload checks before taking it. A refusal raised before the request's first write carries
@@ -9393,11 +9379,7 @@ write landed carries `outcome: unknown`.
 anything that depends on the digest, so a caller who may not read the channel receives the same
 refusal whether or not the digest exists anywhere. A caller who may read the channel receives
 `unknown digest` when no attachment of the digest exists in that channel, and `artifact expired`
-when the attachment lapsed or its bytes are gone. A fetch with a `ref` checks no channel. It is given only
-to one of the share's two lifecycles, while the share stands and its bytes are the stored object it was
-made for. For a caller whose own lifecycle is current, and while the server can read its index and store,
-every other case has one refusal, an unknown `ref` included: `not-found`, `nothing is shared with you under
-that ref`. Each chunk repeats all checks. A client MUST
+when the attachment lapsed or its bytes are gone. Each chunk repeats both checks. A client MUST
 verify the fetched bytes against the digest before use.
 
 **List.** `list` applies the same read check, then returns the channel's live attachments in digest
@@ -9407,15 +9389,12 @@ even before the server removes it.
 **Pin.** `pin` clears an attachment's expiry. It requires that the caller possess the digest or be the
 lifecycle that confirmed the attachment.
 
-**Lifetime.** A commit's reservation protects its bytes for 24 hours. A share protects them as an
-attachment does, and it consumes the reservation as a confirm does. A digest with no live
-attachment or share and no live reservation is removed, with its possession rows; a re-put after that is a new
+**Lifetime.** A commit's reservation protects its bytes for 24 hours. A digest with no live
+attachment and no live reservation is removed, with its possession rows; a re-put after that is a new
 commit, and an old possession row never authorizes it. When a reservation lapses for a commit that
-finished, and no attachment or share is recorded as made from that commit, the server emits the audit event
-`artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. When no record names that commit and a value
-the server cannot verify stands in the place of one that may, or of the possession row, it does not emit that
-event. The reference then emits `artifact.undecided-commit` with the same fields. It emits both as a named
-line in the daemon's log; no audit stream carries them.
+finished and was never confirmed by its committer, the server emits the audit event
+`artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. The reference emits it as a named
+line in the daemon's log; no audit stream carries it.
 
 **Direct path (revision 3).** A store MAY take bytes directly. On such a store no artifact byte
 passes through the server or the broker, and the server signs short-lived links after the same checks
@@ -9427,19 +9406,24 @@ direct store:
   this space's store needs a client that uploads directly; nothing was staged`. With it, the server
   writes the upload's record before it signs, and the reply carries `upload: {url, headers,
   expiresAt}`: one PUT, with the declared SHA-256, the length, create-only and
-  `content-type: application/octet-stream` signed in.
+  `content-type: application/octet-stream` signed in. The per-artifact limit is the store's own, the
+  largest object that one PUT and one copy can make. The bound on the bytes a lifecycle has staged does not
+  apply, because the server holds none of them; the bound on the number of its uploads does.
 - `put-chunk` is refused: `put-chunk: this space's store takes uploads directly; nothing was staged`.
 - `put-commit` asks the store for its own record of the upload and commits only when it holds a
-  full-object SHA-256 equal to the declared digest and the declared length. A missing upload while its
-  link may still be used is `put-commit: the upload has not arrived at the store; send it, then commit
+  full-object SHA-256 equal to the declared digest and the declared length. While a request on its link may
+  still land, a missing upload is `put-commit: the upload has not arrived at the store; send it, then commit
   again` (`not-executed`), and the upload stays open. An ambiguous answer is `put-commit: the store did
   not answer; retry` (`not-executed`). A mismatch is a named refusal (`… the store holds <n> bytes, not
   the declared <m>`, `… the store recorded no SHA-256 for the upload`, `… the store did not record a
   full-object SHA-256 for the upload`, `… the store does not hold the declared bytes`), the upload
-  ends, and the refusal carries `outcome: unknown` because that is a write. The uploaded object is
-  removed only once its link can no longer start a request, so the link cannot store it again. A store-side `412` or a
+  ends, and the refusal carries `outcome: unknown` because that is a write. When an upload ends, the server
+  empties its uploaded object, and removes the object's key only once no request on the link can land, so the
+  link cannot store the bytes again. An ended upload whose bytes the server could not remove counts for the bound
+  on the number of the lifecycle's uploads until they are gone, or until the space changes its store. A store-side `412` or a
   lost reply to the PUT is not proof of anything: only the store's record decides. A commit retried
-  after a lost reply returns the same `{digest, size}` for at least 7 days. Possession is written only
+  after a lost reply returns the same `{digest, size}` for at least 7 days, or until the space changes its
+  store. Possession is written only
   after the server read back a durable copy of this caller's own upload with the declared SHA-256.
 - `fetch-chunk` without `accept: ["link"]` is refused after the read check: `fetch-chunk: this
   space's store needs a client that downloads directly`. With it, the reply is `{link: {url, headers,
@@ -9450,7 +9434,7 @@ direct store:
   require `206` and the asked `Content-Range` on a range, and MUST verify the whole artifact against the
   digest.
 - Possession and reservation rows record the epoch of the kept object they were written for. A
-  possession counts for `confirm-attach`, `share` and `pin`, and a reservation protects the bytes, only at the
+  possession counts for `confirm-attach` and `pin`, and a reservation protects the bytes, only at the
   current epoch. `confirm-attach` consumes the caller's reservation only when it is the one written
   with the possession that authorized it. A lapsed reservation is deleted only if it has not changed
   since it was read.
@@ -9458,8 +9442,8 @@ direct store:
 **Store ownership.** A space's artifact index belongs to one store. The direct path's generation
 marker exists exactly when the index belongs to a direct store, and its `configId` names which one;
 with no marker the index belongs to the default store. A server MUST NOT serve a store that does not
-own the index while the index holds anything live: an attachment or a share that has not ended, expired or
-not; a reservation before its deadline; a direct upload that has not ended, or its pending marker; or a
+own the index while the index holds anything live: an attachment in state `attached`, expired or not;
+a reservation before its deadline; a direct upload that has not ended, or its pending marker; or a
 kept object whose removal has started and not finished. It then does not serve `artifacts` and names
 the command that binds the owning store again. With nothing live, it removes the left store's rows
 from the index before it serves the new store, the marker last, after recording what it will remove,
@@ -9472,8 +9456,10 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
 
 **Operator reads (delivery-admin).** All are read-only, on the delivery-admin rail, for `{endpoint:
 "artifacts"}`:
-- `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. On a direct store, `state`
-  carries `proofFailed: boolean`, true while the bound store's last daily proof failed.
+- `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. `state` carries `reached:
+  boolean`, true once a request whose publisher the broker stated has arrived since this bind. On a
+  direct store it also carries `proofFailed: boolean`, true while the bound store's last daily proof
+  failed.
 - `artifactHolders` answers, from a scan made for the request by the server that holds the space's
   lease, `{marker: {configId, generation} | null, live, capped, consistent, serving}`, with `refused`
   set to the reason only while nothing serves because the last bind was refused. `live` counts live rows as above, at most a bound, with `capped`
@@ -12070,6 +12056,10 @@ single-function profiles, each granting only the verbs its function needs and no
   completeness-proven scans, flow control, and value publishes for deletes and tombstones; on the
   object store: `STREAM.INFO` and `STREAM.PURGE`. No message get or direct get anywhere and no `$O`
   publish, so it reads no object bytes. Never issuable to a peer.
+- request credential (draft): the one kind of user in a space's request account (§13.2), held by the
+  daemon that serves the endpoint. It subscribes the serve rows of its instance's commands and
+  `describe`, publishes nothing and expires after 24 hours. It holds no row in the data account. Never
+  issuable to a peer.
 - `membership-rw`: the derived channel-membership graph feed reader/writer.
 - `operator`, `purger`, `teardown`, `channel-writer`, `control-caller-*`, `deployer`, `probe`: the
   human-CLI and maintenance surfaces, each scoped to its verbs. `teardown` also lists stream names,
@@ -12177,7 +12167,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-23 | **A file for one agent (§5, §13.23), additive, draft names.** The `artifacts` cluster advances to revision 4. `share` gives a file the caller possesses to one agent's exact lifecycle, under a `ref` the caller makes; `fetch-begin` and `fetch-chunk` take that `ref` in place of `channel`, for the recipient's lifecycle and the sharing one only; `unshare` ends the share, for either of the two. The same request again answers the same share. A share lapses after 14 days and outlives the lifecycle that made it. The `artifact` part gains the optional `ref`. The capability token `artifacts` covers both commands; a credential minted before needs a new mint to use them. |
+| 2026-12-23 | **An artifact as large as the store takes (§13.23), additive.** The `artifacts` cluster advances to revision 4, which bounds `size` and `offset` only as integers of at most 2^53 - 1. On a store that takes bytes directly, the per-artifact limit is the store's own, and the per-lifecycle bound on staged bytes does not apply. A server that holds an upload itself keeps both of its limits. |
 | 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |
 | 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 18. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, first OpenCode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
 | 2026-12-19 | **The auth service sweeps expired sessions, and the ledger's store is named correctly (§13.6, §13.9, §13.12).** The session ledger lives in the dedicated `cotal_sessions_<space>` store, which §13.9 and §13.12 named as the auth store; the store table gains its row and the auth store's row no longer claims the family. The expiry sweep is the auth service's, not the serving manager's, because a manager that crashed is exactly the case the sweep exists for. It walks `session.>` with the leader-served `STREAM.MSG.GET` and holds no consumer on that stream in any form, re-reads each key before it acts, pins each write to the revision it read, revokes a credential before it marks the row, and never deletes a row: a deletion marker under `session.>` is corruption and is reported, because a deleted row takes both credential ids with it. The idle-work census reads the same store the same way. |

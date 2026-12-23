@@ -11,11 +11,12 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  admissionBucket, chatSubject, createEndpointStreams, createSpaceStreams, createSpaceAuth,
+  activateRun, admissionBucket, chatSubject, createEndpointStreams, createRunAdmission, createRunSpec, createSpaceStreams, createSpaceAuth,
   ensureAdmissionStore, ensureAuthorityStores, ensureIssuedStores, epAuthBucket, epgateKey,
   epRequestSubject, issuanceGateKey, issuedBucket, mintGeneration, mintLifecycleUid, newIdentity,
-  newTakeoverId, openIssuedStore, openRecordsBucket, readRunAdmission, readRunRevocation,
-  remoteManagerActors, revocationKey, serverConfig, mintCreds, standaloneConnectOpts, type RemoteRunRevokeResult, type RunRevocation,
+  newTakeoverId, openIssuedStore, openRecordsBucket, readRunAdmission, readRunRecord, readRunRevocation, recordRunProgram,
+  remoteManagerActors, revocationKey, serverConfig, mintCreds, standaloneConnectOpts, writeRunStatus,
+  type RemoteRunAttemptRequest, type RemoteRunAttemptResult, type RemoteRunRevokeResult, type RunRevocation,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { deriveOwnerForIdpSubject, grantActor, openAuthAuthorityPlane, handleManagerServiceAuthority, type ManagerServiceAuthorityCtx } from "../src/index.js";
@@ -191,6 +192,41 @@ try {
   const remoteBytes = (await admissions.get(revocationKey(EP, pairRun)))?.value;
   const signerBytes = (await admissions.get(revocationKey("signer", pairRun)))?.value;
   cell("U6-7 remote RunHosting produces identical marker bytes to signer path", remoteMarker !== undefined && signerMarker !== undefined && remoteBytes !== undefined && signerBytes !== undefined && Buffer.from(remoteBytes).equals(Buffer.from(signerBytes)) && remoteMarker.by === `${owner}.cli`);
+
+  // A signerless manager starts again after an interrupted run of its own, while another manager of the space has a run recorded
+  // running. Both runs are on this endpoint. The issuing host refuses this manager any authority over the other one's run.
+  const { pins } = (await readRunRecord(records, EP, waiting))!.spec.value;
+  const leaveRunning = async (runId: string) => {
+    const interrupted = newTakeoverId(), holder = `${state.identities.supervisor.id}.${interrupted}`;
+    const { journalHigh } = await activateRun(js, jsm, { space: SPACE, runId, holder, epoch: 1, fencingToken: 1, takeoverId: interrupted, at: Date.now(), expect: "new" });
+    await createRunSpec(records, EP, runId, { pins, createdAt: Date.now() });
+    await recordRunProgram(records, EP, { v: 1, run: runId, source: 'log("taken back");\n', at: Date.now() });
+    await writeRunStatus(records, EP, runId, { observedSpecRevision: 1, state: "running", holder, epoch: 1, fencingToken: 1, journalHigh, at: Date.now() });
+  };
+  const own = newRun(), others = newRun();
+  await admit(own);
+  await createRunAdmission(admissions, { ...(await readRunAdmission(jsm, SPACE, EP, own)).admission, runId: others, instanceId: mintLifecycleUid() });
+  await leaveRunning(others);
+  await leaveRunning(own);
+  const asked: (string | undefined)[] = [], logs: string[] = [];
+  const restarted = new RunHosting({ ...context, log: line => void logs.push(line), auth: undefined, ...remoteRunHosting({
+    state, owner, registrationProof: proof, accountPublicKey: auth.account.pub, processEpoch: 3, requestRunAdmission: unused, call: unused,
+    requestRunAttempt: async (request: RemoteRunAttemptRequest) => {
+      asked.push(request.attempt?.runId ?? request.operator?.runId);
+      const got = await post(request);
+      if (got.status !== 200) throw new Error(String(got.body.error));
+      return got.body as unknown as RemoteRunAttemptResult;
+    },
+  }) });
+  await restarted.reconcile();
+  const statusOf = async (runId: string) => (await readRunRecord(records, EP, runId))?.status?.value;
+  for (const deadline = Date.now() + 15_000; (await statusOf(own))?.state !== "completed" && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 50));
+  const ownStatus = await statusOf(own), othersStatus = await statusOf(others);
+  await restarted.stop();
+  cell("a signerless manager's start takes back its own run while another manager's run is recorded running", ownStatus?.state === "completed" && ownStatus.epoch === 2);
+  cell("it asks for no authority over the other manager's run, leaves its record alone and says so", asked.includes(own) && !asked.includes(others)
+    && othersStatus?.state === "running" && othersStatus.epoch === 1 && logs.some(line => line.includes("left 1 run(s) recorded running")));
+  if (failed > 0) console.log(`the restarted manager logged: ${JSON.stringify(logs)}`);
 
   // Closed schema and current manager credentials are independently exercised through the same door.
   const malformedRun = newRun(); await admit(malformedRun);
