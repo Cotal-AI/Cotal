@@ -53,8 +53,8 @@ const assert: typeof nodeAssert = new Proxy(nodeAssert, {
  * guarantee is the false-green shape this package keeps being bitten by. Pinning the floor turns a
  * smaller green into a red. Raise it deliberately when you add a cell; a drop means one vanished.
  */
-const EXPECTED_CELLS = process.platform === "linux" ? 205 : 195;
-const EXPECTED_WINDOWS_CELLS = 29;
+const EXPECTED_CELLS = process.platform === "linux" ? 207 : 197;
+const EXPECTED_WINDOWS_CELLS = 31;
 
 if (process.platform === "win32") {
   await checkWindowsLaunch();
@@ -101,6 +101,9 @@ async function checkWindowsLaunch(): Promise<void> {
     assert.match(managedRefusal ?? "", /does not support detached or manager-attached launches/);
     assert.throws(() => hermesConnector.buildLaunch({ ...opts, cwd: root, resume: "session" }), { message: managedRefusal });
     writeFileSync(join(root, "uv.exe"), "");
+    assert.throws(() => hermesConnector.buildLaunch({ ...opts, mcpServers: { cloud: { command: "stand-in" } } }),
+      { message: "hermes connector: MCP tool-sharing is not implemented" });
+    assert.deepEqual(hermesConnector.buildLaunch({ ...opts, mcpServers: {} }), { command: "", args: [] });
     assert.deepEqual(hermesConnector.buildLaunch(opts), { command: "", args: [] });
     const launch = hermesConnector.buildLaunch({ ...opts, validateOnly: false });
     try {
@@ -194,6 +197,10 @@ function buildLaunch(opts: LaunchOpts) {
   owned.push(...spec.artifacts ?? []);
   return spec;
 }
+
+assert.throws(() => buildLaunch({ space: "smoke", name: "hermes-mcp", mcpServers: { cloud: { command: "stand-in" } } }),
+  { message: "hermes connector: MCP tool-sharing is not implemented" });
+assert.doesNotThrow(() => buildLaunch({ space: "smoke", name: "hermes-no-mcp", mcpServers: {} }));
 
 // ── Default allow-list (no operator extras declared) ─────────────────────────────────────────────
 const spec = buildLaunch({ space: "smoke", name: "hermes-1" });

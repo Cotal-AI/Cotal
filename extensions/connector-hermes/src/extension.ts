@@ -123,6 +123,8 @@ export const hermesConnector: Connector = {
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     const unavailable = hermesLaunchUnavailable(opts);
     if (unavailable) throw new Error(unavailable);
+    if (opts.mcpServers && Object.keys(opts.mcpServers).length > 0)
+      throw new Error("hermes connector: MCP tool-sharing is not implemented");
     if (opts.continueSession) throw new Error("the Hermes connector does not support exact-session continuation");
     checkResumeSource(opts);
     const liveSource = opts.resumeSource?.snapshot
