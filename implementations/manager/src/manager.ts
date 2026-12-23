@@ -2015,7 +2015,7 @@ export class Manager {
   protected async serveTurnPending(c: { owner: string; actor: string; uid: string }): Promise<{ turns: { goalId: string; payload: string; acceptedAt: number; deadlineAt?: number; once?: true }[]; notices: true; stop?: true }> {
     try { await this.turnRelay.reconcileAnsweredAsks(c); }
     catch (error) { console.error(`! answered ask relay reconciliation: ${rejectionText(error)}`); }
-    return this.turnRelay.turnPendingFor(c);
+    return this.turnPendingFor(c);
   }
 
   /** Tell a seat that its `turn-pending` answer changed (SPEC 14.3 turn notice), over the serve

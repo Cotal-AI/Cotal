@@ -128,8 +128,9 @@ check("the runtime resolver's accepted answer reaches the real Manager completio
   const fake = {
     turnRelay: { settleAnsweredAsk: async () => { throw new Error("relay save failed"); } },
   } as unknown as Manager;
-  const got = await (fake as unknown as {
-    afterRunAnswer(input: { runId: string; stepKey: string }, result: unknown): Promise<unknown>;
+  Object.setPrototypeOf(fake, Manager.prototype);
+  const got = await (Manager.prototype as unknown as {
+    afterRunAnswer(this: Manager, input: { runId: string; stepKey: string }, result: unknown): Promise<unknown>;
   }).afterRunAnswer.call(fake, { runId: "run", stepKey: "/ask:size#0" }, accepted);
   console.error = originalError;
   check("a failed immediate relay settle logs the failure but still reports the durably accepted answer",
@@ -147,8 +148,9 @@ check("the runtime resolver's accepted answer reaches the real Manager completio
       turnPendingFor: () => pendingReply,
     },
   } as unknown as Manager;
-  const got = await (fake as unknown as {
-    serveTurnPending(caller: typeof seat): Promise<typeof pendingReply>;
+  Object.setPrototypeOf(fake, Manager.prototype);
+  const got = await (Manager.prototype as unknown as {
+    serveTurnPending(this: Manager, caller: typeof seat): Promise<typeof pendingReply>;
   }).serveTurnPending.call(fake, seat);
   console.error = originalError;
   check("a failed answer reconcile logs the failure and still serves the pending snapshot",
