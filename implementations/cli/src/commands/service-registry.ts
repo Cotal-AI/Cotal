@@ -37,6 +37,7 @@ export const serviceFlags = [spaceFlag, jsonFlag, plainFlag,
   { name: "foreground", type: "boolean", description: "start: keep the owned process in this terminal; not a detachable view" },
   { name: "idle-exit", type: "string", value: "<seconds>", description: "start manager: stop it once it has held no agents for this long; this start only" },
   { name: "with-agents", type: "boolean", description: "stop/restart: request the declared native agent-stop policy; never generic descendant signals" },
+  { name: "abandon-stop", type: "string", value: "<request-id>", description: "stop, with --yes: give up a stop the service never confirmed, once its process has exited" },
   { name: "dry-run", type: "boolean", description: "start/stop/restart: preview an effect; install/uninstall: inspect native unit impact without changing it" },
   { name: "tail", type: "string", value: "<1..1000>", description: "logs: last captured records (default 100; bounded read)" },
   { name: "follow", type: "boolean", description: "logs: follow bounded file chunks; JSON emits explicit log NDJSON records" },
@@ -71,6 +72,7 @@ export function validateServiceArguments(args: ParsedArgs): void {
   if (args.values["idle-exit"] !== undefined && (mode !== "start" || !/^[1-9][0-9]*$/.test(String(args.values["idle-exit"])) || Number(args.values["idle-exit"]) > MAX_IDLE_EXIT_SECONDS)) throw new CommandFailure("refused", "USAGE_INVALID", `--idle-exit belongs to start and needs a whole number of seconds from 1 to ${MAX_IDLE_EXIT_SECONDS}`);
   if (args.values.foreground && (mode !== "start" || args.values.json && !args.values["dry-run"])) throw new CommandFailure("refused", "USAGE_INVALID", "--foreground belongs to start and cannot produce a JSON receipt stream");
   if (args.values["with-agents"] !== undefined && !["stop", "restart"].includes(mode)) throw new CommandFailure("refused", "USAGE_INVALID", "--with-agents belongs to service stop or restart with a declared native policy");
+  if (args.values["abandon-stop"] !== undefined && (mode !== "stop" || args.values["dry-run"] || args.values["with-agents"])) throw new CommandFailure("refused", "USAGE_INVALID", "--abandon-stop belongs to service stop and cannot be combined with --dry-run or --with-agents");
   if (args.values["dry-run"] && !["start", "stop", "restart", "install", "uninstall"].includes(mode)) throw new CommandFailure("refused", "USAGE_INVALID", "--dry-run belongs to service start, stop, restart, install or uninstall");
   if (mode === "uninstall" && args.values["dry-run"] && args.values.yes) throw new CommandFailure("refused", "USAGE_INVALID", "--yes cannot confirm a read-only native uninstall inspection");
   if ((args.values.tail !== undefined || args.values.follow !== undefined) && mode !== "logs") throw new CommandFailure("refused", "USAGE_INVALID", "--tail and --follow belong to service logs");

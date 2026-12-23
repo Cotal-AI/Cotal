@@ -90,6 +90,8 @@ cotal linear serve work --endpoint com.example.linear --space team-dev
 
 Keep the command running in the terminal. Press Ctrl+C to stop serving. An open mesh, where anyone can connect without credentials, can't serve this endpoint.
 
+On a mesh with individual user sign-ins, the service reports that it is ready again each time its connection comes back. If that report fails, it prints the reason, keeps serving and tries again every 2 seconds. If the space denies the report or the service's renewal, `serve` stops and its error names the reason.
+
 | How your mesh signs callers in | How to give an agent access |
 | --- | --- |
 | Individual user sign-ins | The mesh must have `--service-endpoints` enabled. The first `serve` attempt reports a proposal ID and an approval command. Ask the operator to bind the name with `cotal service-endpoint name-bind` and the space owner to approve with `--caller-ceiling linear.mcp`. Rerun `serve`, then use `cotal service-endpoint grant` to grant each caller the commands it needs. |

@@ -82,8 +82,8 @@ export type DirectHoldPoint = "after-marker" | "after-finalizing" | "after-copy"
 export const newGeneration = (): string => randomBytes(8).toString("hex");
 
 /** The generation the space's marker names, read only. Undefined while the index holds nothing of a direct
- *  store. A marker this daemon knew and cannot read any more no longer shows whose index this is, so nothing
- *  is served until the sweep, an upload or a restart has put it back. */
+ *  store. When this daemon has read a marker and cannot read one now, the index does not say whose it is, so
+ *  nothing is served until the sweep, an upload or a restart has put the marker back. */
 export async function ownedGeneration(index: DirectIndex, command: string): Promise<string | undefined> {
   const r = await index.generation();
   if (r.value !== undefined) return r.value.generation;

@@ -5,6 +5,7 @@ import { validateRetainedManagedAgent } from "./continuity.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { verifyIdpToken } from "./idp.js";
 import { findInteractiveActor, ledgerAuthorizeGrant } from "./ledger.js";
+import { ManagerAuthorityDenied } from "./manager-authority-denial.js";
 import { settleRetainedAgentValidation } from "./retained-agent-settlement.js";
 import { readJsonBody, REFUSAL_STATUS, refuseCapability, refuseExchange, RequestBodyError, send, sendRequestError } from "./service-http.js";
 import type { ExchangePolicy } from "./service-exchange-routes.js";
@@ -465,6 +466,7 @@ export async function handleManagerServiceAuthority(req: IncomingMessage, res: S
     if ((body.request as { kind?: unknown } | null)?.kind === "manager-run-attempt" && e instanceof EpEnvelopeError && e.code === "unavailable")
       return send(res, 503, { error: reason });
     // A conflict, such as a name another lifecycle holds or a stale serve epoch, answers 409.
-    return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused manager-service authority: ${reason}`, e instanceof EpEnvelopeError && e.code === "conflict" ? 409 : 403, { error: reason });
+    return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused manager-service authority: ${reason}`, e instanceof EpEnvelopeError && e.code === "conflict" ? 409 : 403,
+      { error: reason, ...(e instanceof ManagerAuthorityDenied ? { refusal: e.refusal } : {}) });
   }
 }

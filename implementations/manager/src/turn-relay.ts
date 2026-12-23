@@ -22,8 +22,9 @@ const TURN_SWEEP_MS = 5_000;
 export const TURN_ANSWER_RETENTION_MS = 5 * 60_000;
 /** The cancel reason of an inherited once task whose spawn has no succeeded terminal. */
 const NEVER_SERVED = "never served: the manager restarted before the spawn's readiness verdict";
-/** Why a turn ended `uncertain`: its seat answered in time, and no save of that answer succeeded. */
-const ANSWER_NOT_SAVED = "the seat answered before the deadline, but the answer was not saved; the work may have been done in part or in full";
+/** Why a turn ended `uncertain`: its seat reported an outcome in time, an answer or a once task's
+ *  failure, and no save of that outcome succeeded. */
+const ANSWER_NOT_SAVED = "the seat reported the turn's outcome before the deadline, but it was not saved; the work may have been done in part or in full";
 /** Said by every settle of an inherited once task whose seat this manager does not hold. */
 const UNHELD_SEAT = "the manager does not hold the seat; it may still be running";
 
@@ -58,7 +59,8 @@ export interface PendingTurn {
   /** Set on the task of a `once` seat. It is not served before the spawn's readiness verdict, and
    *  its terminal stops the seat. */
   once?: { deliverable: boolean };
-  /** The goal-chain link the caller declared (lang §5.3), mirrored into every terminal's data. */
+  /** The goal-chain link the caller declared (lang §5.3), mirrored into every terminal's data except
+   *  an `uncertain` one, which core reduces to its reason and details. */
   handoffFrom?: string;
   /** When the seat's `turn-pending` first served this turn. Until then the turn sweep repeats the
    *  seat's notice, because a seat that was offline when it went out never heard it. */

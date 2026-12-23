@@ -109,6 +109,41 @@ function listRow(digest: string, raw: unknown, now: number): ArtifactsListRow | 
   };
 }
 
+/** One of the endpoint's own connections, from the credential in the store. */
+async function openStoreConn(ctx: ServedEndpointContext, label: "artifact-data" | "artifact-sweeper", kind: string): Promise<StoreConn> {
+  const creds = await ctx.store.get(daemonEndpointKey(ctx.space, ARTIFACTS_ENDPOINT, kind));
+  if (creds === undefined) throw new Error(`${ARTIFACTS_ENDPOINT}: no ${label} credential in the store; the signer holder has not minted it`);
+  const nc = await dialerFor(ctx.servers)({
+    servers: ctx.servers, ...standaloneConnectOpts({ creds, tls: ctx.tls }), name: `cotal-delivery-${label}`, maxReconnectAttempts: -1,
+  });
+  return { creds, nc, native: watchNativeConnection(nc, `delivery ${label} connection`) };
+}
+
+/** The index on both connections, and what a store change needs of it. Rows are tagged for the store bound
+ *  now: a direct store by the location its material names, any other by name. */
+async function openIndexPair(ctx: ServedEndpointContext, store: ArtifactStore, bound: BoundStore, data: NatsConnection, sweeper: NatsConnection, tails: IndexTails, stillOurs: (step: string) => void) {
+  stillOurs("before the artifact index key");
+  const indexKey = await artifactIndexKey(ctx.store, ctx.space);
+  const indexOn = (nc: NatsConnection, of: string) => openIndex(nc, ctx.space, new IndexSeal(ctx.space, indexKey, of), tails);
+  const owner = bound.direct ? bound.configId : store.name;
+  const dataKv = await indexOn(data, owner);
+  const sweepKv = await indexOn(sweeper, owner);
+  const change: StoreChangeContext = {
+    space: ctx.space, bound, kv: sweepKv, writable: (of) => indexOn(data, of), store: ctx.store,
+    now: () => Date.now(), log: ctx.log, stillOurs,
+  };
+  return { dataKv, sweepKv, change };
+}
+
+/** Close a set that has stopped serving: its store space, once a sweep pass that began on it has finished, and
+ *  the connections that the set in its place does not reuse. */
+async function retireSet(old: StoreSet | undefined, next: StoreSet | undefined, sweepSettled: () => Promise<void>): Promise<void> {
+  await sweepSettled();
+  closeObjects(old?.objects);
+  for (const conn of old === undefined ? [] : [old.data, old.sweeper])
+    if (conn !== next?.data && conn !== next?.sweeper) await drainAndClose(conn.nc).catch(() => {});
+}
+
 /** Build the `artifacts` served endpoint over its store material, with the artifact store the daemon
  *  resolved for this space. The store is required: this factory selects none. */
 export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: ArtifactStore): DaemonServedEndpoint {
@@ -159,15 +194,6 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     },
   });
 
-  const open = async (label: "artifact-data" | "artifact-sweeper", kind: string): Promise<StoreConn> => {
-    const creds = await ctx.store.get(daemonEndpointKey(ctx.space, ARTIFACTS_ENDPOINT, kind));
-    if (creds === undefined) throw new Error(`${ARTIFACTS_ENDPOINT}: no ${label} credential in the store; the signer holder has not minted it`);
-    const nc = await dialerFor(ctx.servers)({
-      servers: ctx.servers, ...standaloneConnectOpts({ creds, tls: ctx.tls }), name: `cotal-delivery-${label}`, maxReconnectAttempts: -1,
-    });
-    return { creds, nc, native: watchNativeConnection(nc, `delivery ${label} connection`) };
-  };
-
   /** Open a candidate set from the store material and prove it, without touching the installed set
    *  (E12, E13). The proof is one STREAM.INFO per index stream the handlers need, each on the
    *  credential that will use it, and the artifact store's own proof, in this order: the three index
@@ -184,7 +210,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       const current = installed?.[slot];
       const stored = await ctx.store.get(daemonEndpointKey(ctx.space, ARTIFACTS_ENDPOINT, kind));
       if (current !== undefined && stored === current.creds) return current;
-      const next = await open(label, kind);
+      const next = await openStoreConn(ctx, label, kind);
       opened.push(next.nc);
       return next;
     };
@@ -195,18 +221,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       const objects = openStore(store, ctx.space, data.nc, sweeper.nc, material);
       candidate = objects;
       await proveStreams(data.nc, artifactIndexStreamNames(ctx.space), "artifact-data");
-      stillOurs("before the artifact index key");
-      const indexKey = await artifactIndexKey(ctx.store, ctx.space);
-      const indexOn = (nc: NatsConnection, of: string) => openIndex(nc, ctx.space, new IndexSeal(ctx.space, indexKey, of), tails);
-      // Rows are tagged for the store bound now: a direct store by the location its material names, any
-      // other by name.
-      const owner = bound.direct ? bound.configId : store.name;
-      const dataKv = await indexOn(data.nc, owner);
-      const sweepKv = await indexOn(sweeper.nc, owner);
-      const change: StoreChangeContext = {
-        space: ctx.space, bound, kv: sweepKv, writable: (of) => indexOn(data.nc, of), store: ctx.store,
-        now: () => Date.now(), log: ctx.log, stillOurs,
-      };
+      const { dataKv, sweepKv, change } = await openIndexPair(ctx, store, bound, data.nc, sweeper.nc, tails, stillOurs);
       const ownership = await judgeOwnership(change, installed === undefined);
       await objects.prove((what) => stillOurs(`before ${what} of the store's bind proof`));
       await proveStreams(sweeper.nc, artifactIndexStreamNames(ctx.space), "artifact-sweeper");
@@ -221,16 +236,8 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
           installed = set;
           directInstalled(set, direct);
           sweepScope = scope;
-          // Retire only connections the new set does not reuse, after the transition, and the replaced
-          // set's store space.
-          const retiring = [previous?.data, previous?.sweeper].filter((c): c is StoreConn => c !== undefined && c !== set.data && c !== set.sweeper);
-          return async () => {
-            // The binder calls this after the predecessor's handlers drained; a sweep pass that began on
-            // the replaced set finishes before its store space closes.
-            await stopSweeps.settled();
-            closeObjects(previous?.objects);
-            for (const conn of retiring) await drainAndClose(conn.nc).catch(() => {});
-          };
+          // The binder calls this after the predecessor's handlers drained.
+          return () => retireSet(previous, set, stopSweeps.settled);
         },
         discard: async () => {
           closeObjects(objects);
@@ -246,7 +253,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
   };
 
   const readServedIndex = <T extends object>(read: (kv: IndexSet) => Promise<T>) =>
-    indexAnswer(ctx, store, installed?.sweepKv, () => open("artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND), read);
+    indexAnswer(ctx, store, installed?.sweepKv, () => openStoreConn(ctx, "artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND), read);
   const list = listHandler(ctx, () => installed?.sweepKv.attach, async () => {
     const d = directDepsOf(installed, direct);
     if (d !== undefined) await ownedGeneration(d.index, "list");
@@ -275,9 +282,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       verbs.dropStaged();
       const set = installed;
       installed = undefined;
-      await stopSweeps.settled();
-      closeObjects(set?.objects);
-      if (set) for (const conn of [set.data, set.sweeper]) await drainAndClose(conn.nc).catch(() => {});
+      await retireSet(set, undefined, stopSweeps.settled);
     },
   };
 }
