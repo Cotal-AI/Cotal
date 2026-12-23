@@ -698,8 +698,11 @@ export class PreservedResume {
    * during whole-inventory preflight, immediately before each individual spawn, and at commit. */
   async validateRetainedAuthority(
     entry: ManagerResumeAgent,
+    purpose: "relaunch" | "adopt-running" = "relaunch",
   ): Promise<Pick<PreparedResume, "id" | "creds" | "userAuth">> {
-    const referenceError = this.inventoryReferenceError(entry);
+    const referenceError = purpose === "adopt-running"
+      ? this.parts.preservation.inventoryIntegrityError(entry)
+      : this.inventoryReferenceError(entry);
     if (referenceError) throw new Error(`retained agent ${entry.name}: ${referenceError}`);
     // THE OWN-CHANNEL RULE, ON THE RESUME DOOR, and it belongs here rather than beside the launch
     // because BOTH resume paths funnel through this function and neither may skip it.

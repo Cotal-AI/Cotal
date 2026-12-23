@@ -339,6 +339,7 @@ export type ManagerServiceStatus = {
   instanceId?: unknown;
   runtime?: unknown;
   stopImpact?: unknown;
+  pendingAdoptions?: Array<{ state?: unknown; name?: unknown; reason?: unknown; remedy?: unknown }>;
   slotLimit?: { maxAgents: number; aboveLimit: boolean; warning?: string };
   staticReconciliation?: {
     state?: unknown;
@@ -438,6 +439,9 @@ async function managerHealth(target: MeshTarget, context: LocalProcessContext, c
     facts.push(`service instance ${served.instanceId ?? "unreported"}`);
     facts.push(`runtime ${served.runtime ?? "unreported"}`);
     facts.push(...managerStopImpactFacts(served.stopImpact));
+    for (const pending of served.pendingAdoptions ?? []) {
+      facts.push(`released seat ${String(pending.name ?? "unreported")} is running but not adopted: ${String(pending.reason ?? "reason unreported")}; ${String(pending.remedy ?? "correct the cause and retry")}`);
+    }
     if (served.slotLimit?.aboveLimit) facts.push(`above the Manager's new-spawn slot limit of ${served.slotLimit.maxAgents}`);
     if (served.slotLimit?.warning) facts.push(served.slotLimit.warning);
     const reconcile = served.staticReconciliation;

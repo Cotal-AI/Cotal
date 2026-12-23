@@ -246,6 +246,7 @@ type AgentRow = {
   uptimeMs: number;
   mesh: string;
   joinHealth?: { state: "degraded"; reason: string };
+  adoptionHealth?: { state: "pending"; reason: string; remedy: string };
   /** The harness-reported presence condition beside `mesh`; absent when none was reported. */
   condition?: { code: string; source?: string; message?: string; since?: number };
   /** The connector's clause when the seat's startup showed that mesh traffic does not wake it while
@@ -309,7 +310,8 @@ function agentStatusProjection(row: AgentRow, managerInstanceId: string | null) 
       providerSource: row.provider ? exactPresence ? "exact-principal-lifecycle" : "name-match-unverified" : null, cwd: row.cwd ?? null,
       uptimeMs: row.uptimeMs, spawner: row.spawner ?? null, presenceView: row.meshView ?? null, presenceIdentityVerified: row.presenceIdentityVerified ?? null,
       presenceObservedAt: row.presenceObservedAt ?? null, offlineSince: row.offlineSince ?? null,
-      authHealth: row.authHealth ?? null, authReason: row.authReason ?? null, joinHealth: row.joinHealth ?? null, resume: row.resume ?? null },
+      authHealth: row.authHealth ?? null, authReason: row.authReason ?? null, joinHealth: row.joinHealth ?? null,
+      adoptionHealth: row.adoptionHealth ?? null, resume: row.resume ?? null },
   };
 }
 
@@ -431,7 +433,8 @@ function silentManager(liveness: ScatterInstanceLiveness | undefined, instanceId
  *  on. A row from a manager that predates `meshView` carries no field and renders as before.
  *  An offline verdict says how long it has stood when the row carries `offlineSince` (#1208), so a
  *  seat that dropped a minute ago reads differently from one that dropped two days ago. */
-export function meshCell(r: Pick<AgentRow, "mesh" | "meshView" | "condition" | "activeAt" | "offlineSince" | "joinHealth" | "startupNotice">, now = Date.now()): Styled {
+export function meshCell(r: Pick<AgentRow, "mesh" | "meshView" | "condition" | "activeAt" | "offlineSince" | "joinHealth" | "adoptionHealth" | "startupNotice">, now = Date.now()): Styled {
+  if (r.adoptionHealth?.state === "pending") return { text: "running · not adopted", tone: "failed" };
   if (r.meshView === "stale") return { text: "mesh unknown (manager's presence view is stale)", tone: "waiting" };
   if (r.meshView === "unpopulated") return { text: "mesh unknown (manager's presence view not yet populated)", tone: "waiting" };
   if (r.joinHealth?.state === "degraded")
@@ -572,6 +575,11 @@ function seatBlocks(rows: readonly AgentRow[], wide: boolean, target?: ResolvedA
   }
   const joins = rows.filter((r) => r.joinHealth).map((r): Cell => ({ text: `${psSeatLabel(r)}: ${r.joinHealth!.reason}`, tone: "failed" }));
   if (joins.length) blocks.push({ kind: "lines", lines: joins });
+  const adoptions = rows.filter((r) => r.adoptionHealth).map((r): Cell => ({
+    text: `${psSeatLabel(r)}: running but not adopted: ${r.adoptionHealth!.reason}. ${r.adoptionHealth!.remedy}`,
+    tone: "failed",
+  }));
+  if (adoptions.length) blocks.push({ kind: "lines", lines: adoptions });
   return blocks;
 }
 

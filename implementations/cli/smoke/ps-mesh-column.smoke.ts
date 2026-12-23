@@ -25,6 +25,8 @@ check("current view, seat in roster and waiting", meshCell({ mesh: "waiting", me
 check("current view, a sleeping seat is neither idle nor offline", meshCell({ mesh: "asleep", meshView: "current" }), "asleep");
 check("current view, seat offline is a verdict", meshCell({ mesh: "offline", meshView: "current" }), "mesh offline");
 check("current view, seat absent is a verdict", meshCell({ mesh: "absent", meshView: "current" }), "not in roster");
+check("released seat awaiting adoption says it is running and not adopted",
+  meshCell({ mesh: "idle", meshView: "current", adoptionHealth: { state: "pending", reason: "runtime unavailable", remedy: "restore it" } }), "running · not adopted");
 check("a readiness timeout is degraded join health, separate from the process",
   meshCell({ mesh: "absent", meshView: "current", joinHealth: { state: "degraded", reason: "launch status uncertain" } }), "join degraded (readiness deadline elapsed)");
 check("a stale observer never invents current presence from the join diagnostic",
@@ -65,6 +67,8 @@ judge("--json: a meshView outside the enum is refused by the contract (the enum 
 judge("--json: an unknown row field is refused (additionalProperties is closed, so meshView passing is a real admission)", !validates({ ...baseRow, meshVeiw: "current" }));
 judge("--json: a degraded join diagnostic passes the closed ps contract",
   validates({ ...baseRow, joinHealth: { state: "degraded", reason: "launch status uncertain" } }), psOut.validate.errors);
+judge("--json: a pending adoption reason and remedy pass the closed ps contract",
+  validates({ ...baseRow, adoptionHealth: { state: "pending", reason: "runtime unavailable", remedy: "restore it" } }), psOut.validate.errors);
 judge("--json: a join diagnostic cannot claim a terminal process exit",
   !validates({ ...baseRow, joinHealth: { state: "exited", reason: "not observed" } }));
 for (const name of [" ", "", "\n", " \n\t"]) {

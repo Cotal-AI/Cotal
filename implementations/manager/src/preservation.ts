@@ -11,7 +11,7 @@ import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
-import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readReleasedSeatReference, readSeatRecord, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord } from "./resume.js";
+import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readReleasedSeatReference, readSeatRecord, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord, type ReleasedSeatReference } from "./resume.js";
 import { custodyRoot } from "./runtime/custodial-pty.js";
 import { RetainedAgentRefusalError } from "./remote-authority.js";
 import type { ReleaseOutcome } from "@cotal-ai/seat";
@@ -197,6 +197,16 @@ export interface CustodiedReleaseResult {
   readonly words: readonly ("held" | "not held" | "no reply")[];
 }
 
+export interface PendingReleasedAdoption {
+  readonly state: "running-not-adopted";
+  readonly name: string;
+  readonly lifecycleUid: string;
+  readonly runtime: string;
+  readonly reason: string;
+  readonly remedy: string;
+  readonly agent?: ManagerResumeAgent;
+}
+
 const managerPreservation = new WeakMap<Manager, Preservation>();
 
 /** The {@link Preservation} component bound to a Manager instance. */
@@ -263,6 +273,11 @@ export class Preservation {
   private adoptionRetryStep = 0;
   private adoptionRetryLogged = false;
   private adoptionRetryStopped = false;
+  private readonly pendingAdoptions = new Map<string, PendingReleasedAdoption>();
+
+  pendingReleasedAdoptions(): readonly PendingReleasedAdoption[] {
+    return [...this.pendingAdoptions.values()];
+  }
 
   /** Stop any scheduled post-boot released-seat adoption retry. */
   stopReleasedAdoptionRetry(): void {
@@ -510,11 +525,15 @@ export class Preservation {
       throw new Error(`runtime "${handle.kind}" reported exit completion but status is still running`);
   }
 
-  inventoryReferenceError(entry: ManagerResumeAgent): string | undefined {
+  inventoryRelaunchError(entry: ManagerResumeAgent): string | undefined {
+    if (entry.launch.unresolvedLaunchOptionKeys?.length)
+      return `launch options for ${entry.name} cannot be replayed because their imperative values have no non-secret durable source (${entry.launch.unresolvedLaunchOptionKeys.join(", ")})`;
+    return undefined;
+  }
+
+  inventoryIntegrityError(entry: ManagerResumeAgent): string | undefined {
     if (entry.launch.source.kind === "manifest" && !entry.launch.source.runId)
       return "resolved manifest launch has no retained runId";
-    if (entry.launch.unresolvedLaunchOptionKeys?.length)
-      return `imperative launch options have no non-secret durable source (${entry.launch.unresolvedLaunchOptionKeys.join(", ")})`;
     if (!entry.dependencies.some((path) => resolve(path) === resolve(entry.launch.source.configPath)))
       return `launch config is not declared as a retained dependency: ${entry.launch.source.configPath}`;
     if (entry.launch.source.kind === "inline" && resolve(entry.launch.source.configPath) !== resolve(inlineSnapshotPath(this.config.workspaceRoot, entry.identity.lifecycleUid)))
@@ -564,6 +583,10 @@ export class Preservation {
       return `retained reference cannot be hashed: ${rejectionText(e)}`;
     }
     return undefined;
+  }
+
+  inventoryReferenceError(entry: ManagerResumeAgent): string | undefined {
+    return this.inventoryRelaunchError(entry) ?? this.inventoryIntegrityError(entry);
   }
 
   fileDigestOrEmpty(path: string): string {
@@ -774,20 +797,38 @@ export class Preservation {
       this.adoptionRetryTimer = undefined;
     }
     const dir = join(this.config.workspaceRoot, ".cotal", "seat-records", this.config.space);
-    if (!existsSync(dir)) return;
+    if (!existsSync(dir)) {
+      this.pendingAdoptions.clear();
+      return;
+    }
     const custodyDirs = custodyDirsBySeatName(this.config.space, this.managerInstanceId);
     let pendingRetry = false;
+    const seen = new Set<string>();
     for (const file of readdirSync(dir)) {
       if (!file.endsWith(".runtime-ref")) continue;
       const name = file.slice(0, -".runtime-ref".length);
+      seen.add(name);
       try {
         const outcome = await this.adoptReleasedSeat(name, custodyDirs.get(name), retrying);
-        if (outcome === "retry") pendingRetry = true;
+        if (outcome === "done") this.pendingAdoptions.delete(name);
+        else {
+          this.pendingAdoptions.set(name, outcome.pending);
+          pendingRetry = true;
+        }
       } catch (e) {
         if (e instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, e);
-        else console.error(`! ${name}: the released seat was not adopted: ${rejectionText(e)}`);
+        else {
+          const reason = rejectionText(e);
+          console.error(`! ${name}: the released seat was not adopted: ${reason}`);
+          const pointer = readReleasedSeatReference(this.config.workspaceRoot, this.config.space, name);
+          if (pointer) {
+            this.pendingAdoptions.set(name, this.pendingAdoption(name, pointer, reason).pending);
+            pendingRetry = true;
+          }
+        }
       }
     }
+    for (const name of this.pendingAdoptions.keys()) if (!seen.has(name)) this.pendingAdoptions.delete(name);
     this.updateAdoptionRetry(pendingRetry);
   }
 
@@ -813,7 +854,60 @@ export class Preservation {
     this.adoptionRetryTimer.unref?.();
   }
 
-  private async adoptReleasedSeat(name: string, matchingCustodyDirs?: readonly string[], quiet = false): Promise<"done" | "retry"> {
+  private adoptionRemedy(reason: string): string {
+    if (/unavailable or cannot adopt/.test(reason)) return "Install or restore the named runtime on this Manager host; it keeps retrying without stopping the seat.";
+    if (/record/.test(reason)) return "Restore the named private seat record without changing its lifecycle; this Manager keeps retrying without stopping the seat.";
+    return "Correct the named cause; this Manager keeps retrying without stopping the seat.";
+  }
+
+  private notePendingAdoption(pending: PendingReleasedAdoption, quiet: boolean): { pending: PendingReleasedAdoption } {
+    if (!quiet) console.error(`! ${pending.name}: released seat is running but not adopted: ${pending.reason}. ${pending.remedy}`);
+    return { pending };
+  }
+
+  private pendingAdoption(name: string, pointerRef: ReleasedSeatReference, reason: string, agent?: ManagerResumeAgent): { pending: PendingReleasedAdoption } {
+    return { pending: {
+      state: "running-not-adopted",
+      name,
+      lifecycleUid: pointerRef.lifecycleUid,
+      runtime: pointerRef.kind,
+      reason,
+      remedy: this.adoptionRemedy(reason),
+      ...(agent ? { agent } : {}),
+    } };
+  }
+
+  private releasedRecord(name: string): { record: NonNullable<ReturnType<typeof readSeatRecord>>; identity: Extract<ManagerResumeAgent["identity"], { mode: "user" }> } | undefined {
+    const record = readSeatRecord(this.config.workspaceRoot, this.config.space, name);
+    const identity = record?.agent.identity;
+    return record && identity?.mode === "user" ? { record, identity } : undefined;
+  }
+
+  private adoptedAgent(record: NonNullable<ReturnType<typeof readSeatRecord>>, handle: AgentHandle, adoptedControl: Awaited<ReturnType<typeof adoptRetainedControlEndpoint>>): ManagedAgent {
+    const identity = record.agent.identity;
+    if (identity.mode !== "user") throw new Error("a released seat adoption requires a user identity");
+    const launch = record.agent.launch;
+    const controlPath = agentLifecycleSecretFilePaths(this.config.workspaceRoot, this.config.space, record.agent.name, identity.lifecycleUid).control;
+    return {
+      name: record.agent.name,
+      ...(record.agent.displayName !== undefined ? { displayName: record.agent.displayName } : {}),
+      role: record.agent.role, agent: launch.connector, id: principalKey(identity.owner, identity.actor).key,
+      lifecycleUid: identity.lifecycleUid, userOwner: identity.owner,
+      secretPaths: { actorToken: identity.actorToken.path, sentinelCreds: identity.sentinelCredential.path, control: controlPath, health: identity.health.path },
+      spawner: record.agent.spawner, authorityParent: record.agent.authorityParent,
+      startedAt: Date.parse(record.agent.startedAt) || Date.now(), handle,
+      ...(adoptedControl ? { control: adoptedControl.control } : {}),
+      launch: {
+        source: launch.source, runtime: launch.runtime, cwd: launch.cwd, model: launch.model, variant: launch.variant,
+        modes: launch.modes, subscribe: launch.subscribe, allowSubscribe: launch.allowSubscribe,
+        allowPublish: launch.allowPublish, capabilities: launch.capabilities, events: launch.events,
+        eventPayloads: launch.eventPayloads, ...optInLaunchFields(launch), shareTools: launch.shareTools,
+        forkSource: launch.forkSource, sessionId: launch.sessionId, unresolvedLaunchOptionKeys: launch.unresolvedLaunchOptionKeys,
+      },
+    };
+  }
+
+  private async adoptReleasedSeat(name: string, matchingCustodyDirs?: readonly string[], quiet = false): Promise<"done" | { pending: PendingReleasedAdoption }> {
     const pointerRef = readReleasedSeatReference(this.config.workspaceRoot, this.config.space, name);
     if (!pointerRef) return "done";
     if (matchingCustodyDirs) {
@@ -825,18 +919,18 @@ export class Preservation {
     const seatPath = seatRecordPath(this.config.workspaceRoot, this.config.space, name);
     if (readOwnedPrivateFile(seatPath) === undefined) {
       reportHeldSeatRecord(this.state, new HeldSeatRecordError(seatPath, "the seat record could not be read as an owner-private regular file"));
-      return "retry";
+      return this.notePendingAdoption(this.pendingAdoption(name, pointerRef, "the seat record could not be read as an owner-private regular file").pending, quiet);
     }
-    const record = readSeatRecord(this.config.workspaceRoot, this.config.space, name);
-    const identity = record?.agent.identity;
-    if (!record || identity?.mode !== "user") return "done";
+    const released = this.releasedRecord(name);
+    if (!released) return this.pendingAdoption(name, pointerRef, "the seat record does not describe a user-mode running seat");
+    const { record, identity } = released;
     if (identity.lifecycleUid !== pointerRef.lifecycleUid) {
       if (!quiet) console.error(`! ${name}: custody record and seat record disagree on space, instance, or lifecycle; leaving the seat untouched`);
-      return "done";
+      return this.pendingAdoption(name, pointerRef, "the custody record and seat record disagree on lifecycle", record.agent);
     }
     if (record.instanceId !== this.managerInstanceId || record.agent.space !== this.config.space || record.agent.name !== name) {
       if (!quiet) console.error(`! ${name}: custody record and seat record disagree on space, instance, or lifecycle; leaving the seat untouched`);
-      return "done";
+      return this.pendingAdoption(name, pointerRef, "the custody record and seat record disagree on space, instance, or name", record.agent);
     }
     const reference: RuntimeReference = { kind: pointerRef.kind, id: pointerRef.id };
     if (record.version === "cotal-seat-record/v2")
@@ -845,33 +939,36 @@ export class Preservation {
     // retired as a despawn retires it. Any other failure, a read error or timeout included, leaves it held.
     let refused: RetainedAgentRefusalError | undefined;
     try {
-      await this.validateRetainedAuthority(record.agent);
+      // This is a live-process adoption. It keeps every retained identity, privacy, integrity,
+      // authority and ACL check, but does not require the launch form to be replayable.
+      await this.validateRetainedAuthority(record.agent, "adopt-running");
     } catch (e) {
       if (!(e instanceof RetainedAgentRefusalError)) {
         if (!quiet) console.error(`! ${name}: the released seat's record was not adopted: ${rejectionText(e)}`);
-        return "retry";
+        return this.notePendingAdoption(this.pendingAdoption(name, pointerRef, rejectionText(e), record.agent).pending, quiet);
       }
       refused = e;
       console.error(`! ${name}: the released seat's lifecycle was refused (${e.reason}); stopping and retiring it`);
     }
     const held = this.agents.get(name);
     if (held?.lifecycleUid === identity.lifecycleUid) return "done";
-    if (held) return "done";
+    if (held) return this.pendingAdoption(name, pointerRef, "another managed lifecycle holds this seat name", record.agent);
     const runtime = this.runtimeFor(reference.kind);
-    if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return "done";
+    if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind)
+      return this.pendingAdoption(name, pointerRef, `runtime "${reference.kind}" is unavailable or cannot adopt a seat`, record.agent);
     let handle: AgentHandle;
     try {
       handle = await runtime.adopt(reference);
     } catch (e) {
       if (!custodianProvedGoneOrExited(reference)) {
         if (!quiet) console.error(`! ${name}: the released seat was not adopted (${rejectionText(e)}); leaving its record for a later start`);
-        return "retry";
+        return this.notePendingAdoption(this.pendingAdoption(name, pointerRef, rejectionText(e), record.agent).pending, quiet);
       }
       try {
         await requireRuntimeReap(runtime, reference);
       } catch {
         // The runtime could not prove the seat gone. Leave the record for a later start.
-        return "retry";
+        return this.pendingAdoption(name, pointerRef, "the runtime could not prove the released seat gone", record.agent);
       }
       console.error(`! ${name}: the released seat is gone (${rejectionText(e)}); retiring its lifecycle`);
       handle = {
@@ -895,46 +992,7 @@ export class Preservation {
       instanceId: this.managerInstanceId,
       expectedSessionId: launch.sessionId,
     });
-    const controlPath = agentLifecycleSecretFilePaths(this.config.workspaceRoot, this.config.space, name, identity.lifecycleUid).control;
-    const agent: ManagedAgent = {
-      name,
-      ...(record.agent.displayName !== undefined ? { displayName: record.agent.displayName } : {}),
-      role: record.agent.role,
-      agent: launch.connector,
-      id: principalKey(identity.owner, identity.actor).key,
-      lifecycleUid: identity.lifecycleUid,
-      userOwner: identity.owner,
-      secretPaths: {
-        actorToken: identity.actorToken.path,
-        sentinelCreds: identity.sentinelCredential.path,
-        control: controlPath,
-        health: identity.health.path,
-      },
-      spawner: record.agent.spawner,
-      authorityParent: record.agent.authorityParent,
-      startedAt: Date.parse(record.agent.startedAt) || Date.now(),
-      handle,
-      ...(adoptedControl ? { control: adoptedControl.control } : {}),
-      launch: {
-        source: launch.source,
-        runtime: launch.runtime,
-        cwd: launch.cwd,
-        model: launch.model,
-        variant: launch.variant,
-        modes: launch.modes,
-        subscribe: launch.subscribe,
-        allowSubscribe: launch.allowSubscribe,
-        allowPublish: launch.allowPublish,
-        capabilities: launch.capabilities,
-        events: launch.events,
-        eventPayloads: launch.eventPayloads,
-        ...optInLaunchFields(launch),
-        shareTools: launch.shareTools,
-        forkSource: launch.forkSource,
-        sessionId: launch.sessionId,
-        unresolvedLaunchOptionKeys: launch.unresolvedLaunchOptionKeys,
-      },
-    };
+    const agent = this.adoptedAgent(record, handle, adoptedControl);
     this.agents.set(name, agent);
     if (refused) await this.teardownManagedAgents([agent]);
     else {

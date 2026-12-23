@@ -66,6 +66,7 @@ import type { AgentHandle, RuntimeReference } from "@cotal-ai/core";
 import { bootToken, processStartToken, recordPath, socketPath } from "@cotal-ai/seat";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { createIdleMover, moveNote, type MoverDeps } from "../daemon/manager-move.js";
+import { pendingAdoptionMessage } from "../daemon/manager-move-custodied.js";
 import { GenerationRefusalError, hostedManagerChildren, parseGenerationRefusalReason } from "../daemon/manager-children.js";
 import { decodeExternalFrame, guardedFrame } from "../daemon/manager-supervisor.js";
 import { ManagerUnit } from "../daemon/manager-unit.js";
@@ -87,6 +88,7 @@ type ReleaseWord = "held" | "not held" | "no reply";
 
 const LINES = [
   "C1 custodied-move-happy",
+  "C1b delayed-adoption-message-names-seat",
   "C2 preflight-load-and-auth-refused-keeps-old",
   "C3 parent-ipc-release-custody-fence",
   "C4 unconfirmed-release-no-stop",
@@ -127,6 +129,8 @@ const LINES = [
   "C7b lifecycle-and-instance-mismatch-refused",
   "C7c duplicate-custody-dirs-adopt-pointer-and-hold-stale",
   "C8 post-boot-retry-and-permanent-refusal",
+  "C8b imperative-options-adopt-running-seat",
+  "C8c pending-adoption-visible-by-name",
   "C9 transition-load-and-auth-non-rotating-idp",
   "T1 transition-0206-active-workflow-no-gate-no-stopping-then-moves-when-idle",
   "T2 transition-0206-effect-in-flight-no-arm-gate-no-stopping",
@@ -162,6 +166,7 @@ const UID_SLEEP = "cccccccccccccccccccccccccc";
 const SEAT_ID_A = "11111111111111111111111111111111";
 const SEAT_ID_B = "22222222222222222222222222222222";
 const DIGEST = createHash("sha256").update("stand-in").digest("hex");
+const ADOPTION_DIGEST = createHash("sha256").update("adoption-stand-in").digest("hex");
 
 function sha256File(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -616,6 +621,18 @@ try {
           noNote,
         },
       );
+    } finally {
+      f.done();
+    }
+  }
+
+  // C1b: the daemon's bounded adoption warning names the released seat still missing.
+  {
+    const f = createMoverFixture({ seats: [] });
+    try {
+      const line = pendingAdoptionMessage("demo", ["seatA"]);
+      const named = line === "machine daemon: hosted Manager for demo has not adopted released seat(s) seatA yet; it keeps retrying adoption in the background";
+      grade("C1b delayed-adoption-message-names-seat", named, { named });
     } finally {
       f.done();
     }
@@ -3106,8 +3123,8 @@ try {
     }
   }
 
-  // Observation only: an imperative launch option survives release as a key, then blocks adoption
-  // before the successor reaches the still-running seat. This cell intentionally asserts nothing.
+  // C8b: an imperative launch option survives release as a key, but does not block adoption of the
+  // already-running seat. The retained key remains on the adopted row so every later relaunch refuses.
   {
     const root = mkdtempSync(join(tmpdir(), "cotal-adopt-options-observation-"));
     const oldAgents = new Map<string, ManagedAgent>();
@@ -3123,7 +3140,20 @@ try {
         connector: "claude",
         unresolvedLaunchOptionKeys: ["permission-mode"],
       },
+      identity: {
+        ...seatEntry(root, name, UID_A).identity,
+        actorToken: { ...seatEntry(root, name, UID_A).identity.actorToken, sha256: ADOPTION_DIGEST },
+        sentinelCredential: { ...seatEntry(root, name, UID_A).identity.sentinelCredential, sha256: ADOPTION_DIGEST },
+      },
     };
+    entry.launch.source.configSha256 = ADOPTION_DIGEST;
+    const material = "adoption-stand-in";
+    for (const file of [entry.launch.source.configPath, entry.identity.actorToken.path, entry.identity.sentinelCredential.path]) {
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, material, { mode: 0o600 });
+    }
+    let integrityChecks = 0;
+    let authorityChecks = 0;
     const handle: AgentHandle = {
       name,
       kind: "pty",
@@ -3172,8 +3202,11 @@ try {
       const deps = {
         agents: () => successorAgents,
         runtimeFor: () => runtime,
-        validateRetainedAuthority: async (retained: typeof entry) => {
-          const reason = successor!.inventoryReferenceError(retained);
+        validateRetainedAuthority: async (retained: typeof entry, purpose?: "relaunch" | "adopt-running") => {
+          authorityChecks++;
+          const reason = purpose === "adopt-running"
+            ? (integrityChecks++, successor!.inventoryIntegrityError(retained))
+            : successor!.inventoryReferenceError(retained);
           if (reason) throw new Error(`retained agent ${retained.name}: ${reason}`);
           return {};
         },
@@ -3183,11 +3216,46 @@ try {
       console.error = (...args) => { errors.push(args.map(String).join(" ")); };
       await successor.adoptReleasedSeats();
       console.error = originalError;
-      console.log(`OBSERVE O13570 held=${released.counts.held} record=${existsSync(seatRecordPath(root, "demo", name)) ? 1 : 0} reference=${existsSync(join(root, ".cotal", "seat-records", "demo", `${name}.runtime-ref`)) ? 1 : 0} successorAgents=${successorAgents.size} adoptCalls=${adoptCalls} processRunning=${processRunning ? 1 : 0}`);
-      console.log(`OBSERVE O13570 refusal=${errors.find((line) => line.includes(name)) ?? "<none>"}`);
+      const adopted = successorAgents.get(name);
+      const retainedKey = adopted?.launch.unresolvedLaunchOptionKeys?.[0] === "permission-mode";
+      const relaunchRefused = /cannot be replayed/.test(successor.inventoryReferenceError(entry) ?? "");
+      const pendingCleared = successor.pendingReleasedAdoptions().length === 0;
+      grade("C8b imperative-options-adopt-running-seat",
+        released.counts.held === 1 && successorAgents.size === 1 && adoptCalls === 1 && processRunning && retainedKey && relaunchRefused && pendingCleared && integrityChecks === 1 && authorityChecks === 1 && !errors.some((line) => line.includes("not adopted")),
+        { held: released.counts.held, successorAgents: successorAgents.size, adoptCalls, processRunning, retainedKey, relaunchRefused, pendingCleared, integrityChecks, authorityChecks, notAdoptedErrors: errors.filter((line) => line.includes("not adopted")).length });
     } finally {
       console.error = originalError;
       successor?.stopReleasedAdoptionRetry();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // C8c: a still-running seat whose authority cannot be read stays named in retry state.
+  {
+    const root = mkdtempSync(join(tmpdir(), "cotal-pending-adoption-"));
+    let preservation: Preservation | undefined;
+    try {
+      const entry = seatEntry(root, "seatPending", UID_B);
+      for (const [file, material] of [[entry.launch.source.configPath, "stand-in"], [entry.identity.actorToken.path, "stand-in"], [entry.identity.sentinelCredential.path, "stand-in"]] as const) {
+        mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+        writeFileSync(file, material, { mode: 0o600 });
+      }
+      writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId: "inst", crashes: [], agent: entry });
+      writeReleasedSeatReference(root, "demo", "seatPending", { version: "cotal-released-seat/v1", lifecycleUid: UID_B, kind: "pty", id: SEAT_ID_B });
+      const agents = new Map<string, ManagedAgent>();
+      const config = { workspaceRoot: root, space: "demo", execution: "local", preserveStopTimeoutMs: 5_000 } as unknown as ManagerConfig;
+      const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
+      preservation = new Preservation(config, {
+        agents: () => agents,
+        runtimeFor: () => ({ kind: "pty", adopt: () => { throw new Error("must not claim before authority"); } }),
+        validateRetainedAuthority: async () => { throw new Error("authority temporarily unavailable"); },
+      } as unknown as PreservationDeps, state, { seatStop: {} as never });
+      await preservation.adoptReleasedSeats();
+      const [pending] = preservation.pendingReleasedAdoptions();
+      grade("C8c pending-adoption-visible-by-name", pending?.state === "running-not-adopted" && pending.name === "seatPending" && /authority/.test(pending.reason) && /retrying/.test(pending.remedy),
+        { named: pending?.name === "seatPending", running: pending?.state === "running-not-adopted", authorityReason: /authority/.test(pending?.reason ?? "") });
+    } finally {
+      preservation?.stopReleasedAdoptionRetry();
       rmSync(root, { recursive: true, force: true });
     }
   }

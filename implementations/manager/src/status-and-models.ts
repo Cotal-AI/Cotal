@@ -1,4 +1,4 @@
-import { EpEnvelopeError, loadCotalConfig, rejectionText, resolveAuthProvider, spawnEnvAllow } from "@cotal-ai/core";
+import { EpEnvelopeError, loadCotalConfig, principalKey, rejectionText, resolveAuthProvider, spawnEnvAllow } from "@cotal-ai/core";
 import type { ConnectorModelCatalog, ControlReply, EpCaller } from "@cotal-ai/core";
 import { agentAuthState, agentLifecycleSecretFilePaths, ExtensionLoadError, isTrustedProject, managerMachineId, userAuthStateDir } from "@cotal-ai/workspace";
 import { createHash } from "node:crypto";
@@ -99,7 +99,7 @@ export function statusAndModelsDeps(m: Manager): StatusAndModelsDeps {
 
 /** What the manager reports about itself: status, the seat list and its owner filter, local seat facts, and the model catalog. */
 export class StatusAndModels {
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: StatusAndModelsDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "harnessResolution" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {}
+  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: StatusAndModelsDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "harnessResolution" | "preservation" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {}
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
   // use, so a field the Manager assigns later is current and a method a test replaces on the Manager
@@ -287,12 +287,19 @@ export class StatusAndModels {
     return runtime.kind === "pty" && runtime.supportsRelease === true ? "custodied" : "legacy";
   }
 
+  private pendingAdoptions(ownerFilter: string | undefined) {
+    return this.parts.preservation.pendingReleasedAdoptions()
+      .filter((row) => ownerFilter === undefined || row.agent?.identity.mode === "user" && row.agent.identity.owner === ownerFilter);
+  }
+
   /** The served manager-level health summary. Given an owner, `agentCount` counts only that owner's
    *  seats, as `ps` lists them ({@link psOwnerFilter}), so a person reading a shared Manager does not
    *  learn how many seats other owners hold on it. */
   managerStatusData(ownerFilter: string | undefined, setupClaude = false): ManagerStatus {
     this.parts.connectorInventory.refreshConnectors(undefined, setupClaude, false);
     const machine = hostMachine();
+    const pendingAdoptions = this.pendingAdoptions(ownerFilter)
+      .map(({ state, name, lifecycleUid, runtime, reason, remedy }) => ({ state, name, lifecycleUid, runtime, reason, remedy }));
     return {
       instanceId: this.managerInstanceId,
       lifecycleUid: this.config.managerLifecycleUid,
@@ -305,6 +312,7 @@ export class StatusAndModels {
       runHosting: this.config.execution !== "none" && (this.remoteAuthority ? this.remoteAuthority.runHosting !== undefined : !this.userMode && this.auth !== undefined),
       terminalSessions: this.config.execution !== "none",
       agentCount: ownerFilter === undefined ? this.agents.size : [...this.agents.values()].filter((a) => a.userOwner === ownerFilter).length,
+      ...(pendingAdoptions.length ? { pendingAdoptions } : {}),
       ...(ownerFilter === undefined ? { slotLimit: {
         maxAgents: this.config.maxAgents,
         aboveLimit: this.agents.size > this.config.maxAgents,
@@ -447,6 +455,22 @@ export class StatusAndModels {
         ...(health && health.state !== "ok" ? { authHealth: health.state, authReason: health.reason } : {}),
       };
     });
-    return [...liveRows, ...this.deps.asleepRows(ownerFilter)];
+    const pendingRows = this.pendingAdoptions(ownerFilter).flatMap((pending) => {
+      const a = pending.agent;
+      if (!a || a.identity.mode !== "user") return [];
+      const id = principalKey(a.identity.owner, a.identity.actor).key;
+      const seen = records.find((p) => p.card.id === id && p.lifecycleUid === a.identity.lifecycleUid);
+      return [{
+        name: a.name, id, role: a.role, agent: a.launch.connector, space: this.config.space,
+        mode: pending.runtime, status: "running", uptimeMs: Math.max(0, Date.now() - (Date.parse(a.startedAt) || Date.now())),
+        mesh: seen?.status ?? "absent", meshView: view.state,
+        presenceIdentityVerified: seen !== undefined,
+        ...(view.state === "current" && seen ? { presenceObservedAt: observedAt } : {}),
+        lifecycleUid: a.identity.lifecycleUid, model: a.launch.model, variant: a.launch.variant,
+        cwd: a.launch.cwd, spawner: a.spawner, instanceId: this.managerInstanceId, host: hostname(),
+        adoptionHealth: { state: "pending" as const, reason: pending.reason, remedy: pending.remedy },
+      }];
+    });
+    return [...liveRows, ...pendingRows, ...this.deps.asleepRows(ownerFilter)];
   }
 }

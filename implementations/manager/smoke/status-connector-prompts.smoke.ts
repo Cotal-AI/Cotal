@@ -19,7 +19,7 @@ import { MANAGER_STATUS_CONTRACT, managerShippedSurface, type ManagerConnectorSt
 const { check, finish } = createSuite();
 
 const shipped = managerShippedSurface();
-check("the Manager contract retains the prompts fact at revision 66", shipped.revision === 66, shipped);
+check("the Manager contract retains the prompts fact at revision 67", shipped.revision === 67, shipped);
 
 const base = {
   instanceId: "a".repeat(26), execution: "runtime", runtime: "pty", custody: "legacy", runHosting: false,
@@ -30,6 +30,7 @@ const valid = (status: unknown) => MANAGER_STATUS_CONTRACT.output.validate(statu
 check("status accepts prompts true and false on a connector row", valid(row({ prompts: true })) && valid(row({ prompts: false })));
 check("status requires an explicit prompts fact, so a revision-51 row is refused", !valid(row({})));
 check("status keeps prompts typed as a boolean", !valid(row({ prompts: "yes" })));
+check("status reports a running released seat that is not adopted by name and remedy", valid({ ...row({ prompts: true }), pendingAdoptions: [{ state: "running-not-adopted", name: "seat", lifecycleUid: "u".repeat(26), runtime: "pty", reason: "runtime unavailable", remedy: "restore the runtime" }] }));
 
 /** Take the inventory as boot does, with `installed` choosing the declared-inventory path. */
 async function inspect(installed: boolean): Promise<ManagerConnectorStatus[]> {

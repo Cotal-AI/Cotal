@@ -31,7 +31,7 @@ const lacksGateOps = (child: ManagerChild, work: HostedGenerationWork): boolean 
 
 type BlockingSleepers = "none" | "waking" | "unreadable";
 type Eligibility =
-  | { kind: "ready"; uids: string[]; workflowsActive: boolean }
+  | { kind: "ready"; seats: Array<{ name: string; lifecycleUid: string }>; workflowsActive: boolean }
   | { kind: "workflow-effect-in-flight" }
   | { kind: "transition-workflow-active" }
   | { kind: "outside-custody" }
@@ -79,14 +79,14 @@ export function readBlockingCustodiedSleepers(root: string, space: string): Bloc
   } catch { return "unreadable"; }
 }
 
-function parseImpactAgents(raw: unknown): Array<{ lifecycleUid: string; defaultAction: string }> | undefined {
+function parseImpactAgents(raw: unknown): Array<{ name: string; lifecycleUid: string; defaultAction: string }> | undefined {
   if (!Array.isArray(raw)) return undefined;
-  const out: Array<{ lifecycleUid: string; defaultAction: string }> = [];
+  const out: Array<{ name: string; lifecycleUid: string; defaultAction: string }> = [];
   for (const row of raw) {
     if (!row || typeof row !== "object") return undefined;
-    const { lifecycleUid, defaultAction } = row as { lifecycleUid?: unknown; defaultAction?: unknown };
-    if (typeof lifecycleUid !== "string" || typeof defaultAction !== "string") return undefined;
-    out.push({ lifecycleUid, defaultAction });
+    const { name, lifecycleUid, defaultAction } = row as { name?: unknown; lifecycleUid?: unknown; defaultAction?: unknown };
+    if (typeof name !== "string" || typeof lifecycleUid !== "string" || typeof defaultAction !== "string") return undefined;
+    out.push({ name, lifecycleUid, defaultAction });
   }
   return out;
 }
@@ -118,7 +118,7 @@ async function readCustodiedEligibility(
       if (!work || work.seats !== 0) return { kind: "defer" };
       if (work.workflowsActive && lacksGateOps(child, work)) return { kind: "transition-workflow-active" };
       if (work.workflowsActive && work.workflowEffectInFlight) return { kind: "workflow-effect-in-flight" };
-      return { kind: "ready", uids: [], workflowsActive: work.workflowsActive };
+      return { kind: "ready", seats: [], workflowsActive: work.workflowsActive };
     }
     if (data.custody === "legacy" || agents.some(a => a.defaultAction !== "release-custody")) {
       return { kind: "outside-custody" };
@@ -131,14 +131,14 @@ async function readCustodiedEligibility(
     if (!work || work.seats !== agents.length) return { kind: "defer" };
     if (work.workflowsActive && isTransitionCustodyChild(child)) return { kind: "transition-workflow-active" };
     if (work.workflowsActive && work.workflowEffectInFlight) return { kind: "workflow-effect-in-flight" };
-    return { kind: "ready", uids: agents.map(a => a.lifecycleUid), workflowsActive: work.workflowsActive };
+    return { kind: "ready", seats: agents.map(({ name, lifecycleUid }) => ({ name, lifecycleUid })), workflowsActive: work.workflowsActive };
   } catch { return { kind: "defer" }; }
 }
 
-async function verifyAdoptedSeats(d: MoverDeps, l: Live, space: string, instance: string, expectedUids: readonly string[]): Promise<void> {
-  if (expectedUids.length === 0) return;
+async function verifyAdoptedSeats(d: MoverDeps, l: Live, space: string, instance: string, expectedSeats: readonly { name: string; lifecycleUid: string }[]): Promise<void> {
+  if (expectedSeats.length === 0) return;
   const deadline = Date.now() + ADOPT_VERIFY_MS;
-  let missing: readonly string[] = expectedUids;
+  let missing = [...expectedSeats];
   while (Date.now() < deadline && !d.closed() && l.child) {
     try {
       const reply = await d.probe(l, instance);
@@ -146,15 +146,19 @@ async function verifyAdoptedSeats(d: MoverDeps, l: Live, space: string, instance
       const agents = parseImpactAgents(impact?.agents);
       if (reply.ok && agents) {
         const seen = new Set(agents.map(a => a.lifecycleUid));
-        missing = expectedUids.filter(uid => !seen.has(uid));
+        missing = expectedSeats.filter(seat => !seen.has(seat.lifecycleUid));
         if (missing.length === 0) return;
       }
     } catch { /* retry until deadline */ }
     if (Date.now() < deadline) await pause(ADOPT_POLL_MS);
   }
   if (missing.length > 0) {
-    console.log(`machine daemon: hosted Manager for ${space} has not adopted ${missing.length} released seat(s) yet; it keeps retrying adoption in the background`);
+    console.log(pendingAdoptionMessage(space, missing.map(seat => seat.name)));
   }
+}
+
+export function pendingAdoptionMessage(space: string, names: readonly string[]): string {
+  return `machine daemon: hosted Manager for ${space} has not adopted released seat(s) ${names.join(", ")} yet; it keeps retrying adoption in the background`;
 }
 
 async function runCustodiedPreflight(d: MoverDeps, space: string): Promise<boolean> {
@@ -172,7 +176,7 @@ function scheduleCustodiedLaunchRetry(
   l: Live,
   space: string,
   instance: string,
-  expectedUids: readonly string[],
+  expectedSeats: readonly { name: string; lifecycleUid: string }[],
   attempt: number,
   error: unknown,
 ): void {
@@ -186,7 +190,7 @@ function scheduleCustodiedLaunchRetry(
     l.timer = undefined;
     if (d.closed() || !existsSync(d.intent(space)) || l.child) return;
     if (d.held()) {
-      scheduleCustodiedLaunchRetry(d, l, space, instance, expectedUids, attempt, error);
+      scheduleCustodiedLaunchRetry(d, l, space, instance, expectedSeats, attempt, error);
       return;
     }
     l.view = { ...l.view, state: "starting", reason: undefined, restarts: l.view.restarts + 1 };
@@ -194,13 +198,13 @@ function scheduleCustodiedLaunchRetry(
     l.starting = task;
     void task.then(
       async () => {
-        await verifyAdoptedSeats(d, l, space, instance, expectedUids);
+        await verifyAdoptedSeats(d, l, space, instance, expectedSeats);
         l.moveRetryAt = undefined;
         d.notify();
       },
       (retryError: unknown) => {
         if (retryError instanceof ManagerUnitIdentityTimeout) { d.failed(l, retryError); return; }
-        scheduleCustodiedLaunchRetry(d, l, space, instance, expectedUids, attempt + 1, retryError);
+        scheduleCustodiedLaunchRetry(d, l, space, instance, expectedSeats, attempt + 1, retryError);
       },
     );
   }, delayMs);
@@ -212,7 +216,7 @@ async function launchAfterCustodiedStop(
   l: Live,
   space: string,
   instance: string,
-  expectedUids: readonly string[],
+  expectedSeats: readonly { name: string; lifecycleUid: string }[],
 ): Promise<void> {
   l.stopping = false;
   if (d.closed() || !existsSync(d.intent(space))) return;
@@ -222,7 +226,7 @@ async function launchAfterCustodiedStop(
   l.starting = task;
   try {
     await task;
-    await verifyAdoptedSeats(d, l, space, instance, expectedUids);
+    await verifyAdoptedSeats(d, l, space, instance, expectedSeats);
     l.moveRetryAt = undefined;
   } catch (error) {
     if (error instanceof ManagerUnitIdentityTimeout) { d.failed(l, error); return; }
@@ -232,14 +236,14 @@ async function launchAfterCustodiedStop(
       l.starting = recovery;
       try {
         await recovery;
-        await verifyAdoptedSeats(d, l, space, instance, expectedUids);
+        await verifyAdoptedSeats(d, l, space, instance, expectedSeats);
         l.moveRetryAt = undefined;
         return;
       } catch (recoveryError) {
         if (recoveryError instanceof ManagerUnitIdentityTimeout) { d.failed(l, recoveryError); return; }
       }
     }
-    scheduleCustodiedLaunchRetry(d, l, space, instance, expectedUids, 0, error);
+    scheduleCustodiedLaunchRetry(d, l, space, instance, expectedSeats, 0, error);
   }
 }
 
@@ -323,7 +327,7 @@ export function createCustodiedMover(
     }
     const armed = workflowArms.get(child);
     workflowArms.delete(child);
-    await executeCustodiedMove(d, l, child, current, clock, space, instance, state.uids, armed?.attempt, state.workflowsActive);
+    await executeCustodiedMove(d, l, child, current, clock, space, instance, state.seats, armed?.attempt, state.workflowsActive);
   };
 }
 
@@ -364,7 +368,7 @@ async function executeCustodiedMove(
   clock: () => number,
   space: string,
   instance: string,
-  expectedUids: readonly string[],
+  expectedSeats: readonly { name: string; lifecycleUid: string }[],
   armedAttempt?: string,
   workflowsActive = false,
 ): Promise<void> {
@@ -404,14 +408,14 @@ async function executeCustodiedMove(
     const work = await d.generationCall(child, randomUUID(), "inspect");
     const stillReady =
       child.connected && !d.closed() && !d.held() && l.child === child &&
-      work !== undefined && !work.workflowEffectInFlight && work.seats === expectedUids.length &&
+      work !== undefined && !work.workflowEffectInFlight && work.seats === expectedSeats.length &&
       readBlockingCustodiedSleepers(d.root(space), space) === "none";
     if (!stillReady) {
       await abort();
       l.moveRetryAt = clock() + MOVE_RETRY_MS;
       return;
     }
-    const stopState = await stopForCustodiedMove(d, l, child, attempt, expectedUids.length, work?.workflowsActive === true);
+    const stopState = await stopForCustodiedMove(d, l, child, attempt, expectedSeats.length, work?.workflowsActive === true);
     if (stopState === "still-answering") {
       await abort();
       l.moveRetryAt = clock() + MOVE_RETRY_MS;
@@ -423,7 +427,7 @@ async function executeCustodiedMove(
     }
     d.attempts.delete(child);
     d.resume();
-    await launchAfterCustodiedStop(d, l, space, instance, expectedUids);
+    await launchAfterCustodiedStop(d, l, space, instance, expectedSeats);
   } catch (error) {
     if (error instanceof GenerationRefusalError) {
       console.log(`machine daemon: hosted Manager for ${space} refused ${error.op} (${error.reason})`);
