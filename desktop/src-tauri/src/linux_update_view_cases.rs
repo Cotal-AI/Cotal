@@ -111,9 +111,17 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
         read(&[run_changed(A, "check", 1000, "failed", Some("stopped"), "check", None, "no")])));
     cases.push(("legacy failed receipt, reason locked".into(), accepted("failed", Some("locked")), false, read(&[legacy("failed", Some("locked"))])));
     for code in ["opted-out", "held"] {
-        cases.push((format!("refused run, {code}, reads as the update didn't start"), accepted("failed", Some("refused")), false,
-            read(&[ended("refused", Some(code), "check", None)])));
+        // The worker refuses as opted-out only in an install run.
+        let mode = if code == "opted-out" { "install" } else { "scheduled" };
+        cases.push((format!("refused run, {code}"), accepted("failed", Some(code)), false,
+            read(&[run(A, mode, 1000, "refused", Some(code), "check", None)])));
     }
+    // An administrator install, B, found A's install unproven and was refused while A was finishing. A then recorded its proof, so
+    // nothing is pending and the refusal is still the newest run.
+    cases.push(("refused run, unresolved, after the earlier install finished".into(), accepted("failed", Some("unresolved")), false,
+        read(&[run(A, "scheduled", 1000, "installed", None, "install", None),
+            run(B, "admin-install", 1001, "refused", Some("unresolved"), "check", None),
+            pointer("last-install.json", A), pointer("last-installed.json", A)])));
     cases.push(("refused run, unresolved, behind an unproven install, reads as paused".into(),
         json!({ "phase": "unconfirmed", "reason": null, "unresolved": true }), true, paused()));
     cases.push(("interrupted run".into(), accepted("failed", Some("interrupted")), false, read(&[ended("interrupted", None, "install", Some(B))])));
