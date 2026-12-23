@@ -1,5 +1,23 @@
 # cotal-ai
 
+## 0.224.2
+
+### Patch Changes
+
+- 72700c6: A space's start no longer ends because one display text was slow to save. The Manager now puts that text in its first roster record instead of writing it separately.
+- Updated dependencies [72700c6]
+  - @cotal-ai/manager@0.224.2
+  - @cotal-ai/connector-core@0.224.2
+  - @cotal-ai/auth@0.224.2
+  - @cotal-ai/cli@0.224.2
+  - @cotal-ai/delivery@0.224.2
+  - @cotal-ai/registry@0.224.2
+  - @cotal-ai/runtime@0.224.2
+  - @cotal-ai/core@0.224.2
+  - @cotal-ai/owner-session@0.224.2
+  - @cotal-ai/seat@0.224.2
+  - @cotal-ai/workspace@0.224.2
+
 ## 0.224.1
 
 ### Patch Changes
