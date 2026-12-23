@@ -159,11 +159,34 @@ try {
       } finally { holdPrompt = false; releasePrompt?.(); releasePrompt = undefined; }
     });
   }
-  // `--no-input` never waits for a person, so it refuses where the command would ask for an approval.
+  // With no service yet, the approval comes first, so a person who cancels it is left without a service.
   const freshHome = join(root, "fresh");
   mkdirSync(freshHome, { mode: 0o700 });
+  const fresh = [{ name: "setup account", args: ["setup", "--idp", url] }, ...commands.slice(1)].map(command => ({ ...command, name: `${command.name} with no service`, home: freshHome }));
+  for (const { name, args, home } of fresh) {
+    await cell(`${name}: a cancelled approval installs nothing`, async () => {
+      const before = polls, units = readdirSync(unitDir).join();
+      const attempt = run([...args, "--json"], home);
+      await until(() => (attempt.stderr().includes("Approve this machine") && polls > before) || attempt.child.exitCode !== null, "prompt and provider poll");
+      assert.equal(attempt.child.exitCode, null, `the approval is asked for: ${attempt.stderr() + attempt.stdout()}`);
+      attempt.child.kill("SIGINT");
+      const result = await attempt.done;
+      assert.equal(result.code, 1);
+      assert.equal(JSON.parse(result.out).error.cause.code, "CANCELLED");
+      assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
+      assert.equal(existsSync(join(home, "idp-sessions.json")), false);
+    });
+  }
+  await cell("setup --space with no service refuses another provider before it asks for an approval", async () => {
+    const before = codeRequests, units = readdirSync(unitDir).join();
+    const result = await run(["setup", "--space", "signal-smoke", "--idp", url.replace("/api/auth", "/other/auth"), "--json"], freshHome).done;
+    assert.equal(JSON.parse(result.out).error.cause?.code, "IDP_MISMATCH", result.out);
+    assert.equal(codeRequests, before);
+    assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
+  });
+  // `--no-input` never waits for a person, so it refuses where the command would ask for an approval.
   for (const { name, args, home } of [...commands.map(command => ({ ...command, home: daemonHome })),
-    { name: "setup account", args: ["setup", "--idp", url], home: daemonHome }, { name: "setup account with no service", args: ["setup", "--idp", url], home: freshHome }]) {
+    { name: "setup account", args: ["setup", "--idp", url], home: daemonHome }, ...fresh]) {
     await cell(`${name} --no-input refuses before the provider is asked`, async () => {
       const before = codeRequests, units = readdirSync(unitDir).join();
       const result = await run([...args, "--no-input", "--json"], home).done;

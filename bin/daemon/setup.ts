@@ -375,6 +375,22 @@ export function listSavedSetupAccounts(dir: string) {
   }
 }
 
+/** On a computer with no Cotal service, ask for the approval before installing one, so that a person who declines it is left
+ *  without a service. `again` asks even with a saved sign-in. True when this signed in. */
+async function signInBeforeInstall(opts: Omit<SetupOptions, "space" | "waitSeconds"> & { idp: string }, again: boolean, steps: SetupStep[]): Promise<boolean> {
+  if (installedUnitForSetup(opts.paths, opts.daemonHome) !== undefined) return false;
+  await refuseUnsupervisedDaemon(opts);
+  planInstall(opts.paths, opts.daemonHome);
+  const sessionDir = opts.daemonHome ?? homeCotalDir();
+  if (!again && listSavedSetupAccounts(sessionDir).some(account => account.idp === opts.idp)) return false;
+  const signed = await loginBeforeInstall(opts, sessionDir);
+  if (signed.outcome === "failed") throw loginFailure(signed);
+  credentialsRemoved(signed);
+  steps.push({ step: "sign-in", outcome: "signed-in", detail: `signed in as ${signed.label || signed.sub}` });
+  opts.report(`sign-in: signed in as ${signed.label || signed.sub}`, steps.at(-1));
+  return true;
+}
+
 /** Connect this computer to an account without changing any space intent. */
 export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSeconds"> & { idp: string; existingSignInOnly?: boolean }): Promise<AccountSetupResult> {
   await resumeInterruptedServiceChange(opts.paths, opts.daemonHome);
@@ -384,19 +400,7 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
     steps.push(step);
     opts.report(`sign-in: ${detail}`, step);
   };
-  let signedHere = false;
-  if (!opts.existingSignInOnly && installedUnitForSetup(opts.paths, opts.daemonHome) === undefined) {
-    await refuseUnsupervisedDaemon(opts);
-    planInstall(opts.paths, opts.daemonHome);
-    const sessionDir = opts.daemonHome ?? homeCotalDir();
-    if (opts.discoveryPins || !listSavedSetupAccounts(sessionDir).some(account => account.idp === opts.idp)) {
-      const signed = await loginBeforeInstall(opts, sessionDir);
-      if (signed.outcome === "failed") throw loginFailure(signed);
-      credentialsRemoved(signed);
-      reportSignIn("signed-in", `signed in as ${signed.label || signed.sub}`);
-      signedHere = true;
-    }
-  }
+  const signedHere = !opts.existingSignInOnly && await signInBeforeInstall(opts, opts.discoveryPins !== undefined, steps);
   const { unit, activeVersion, restartedForVersion } = await ensureInstalled(opts, steps);
   const effectiveOpts = activeVersion === opts.version ? opts : { ...opts, version: activeVersion };
   const beforeRefresh = await queryDaemon(effectiveOpts);
@@ -443,6 +447,15 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
   }
 }
 
+/** Refuse a sign-in at `idp` when the space records another provider. */
+function refuseOtherProvider(opts: SetupOptions, idp: string, provider: string): void {
+  if (normalizeIdpUrl(idp) === normalizeIdpUrl(provider)) return;
+  throw new CommandFailure("refused", "USAGE_INVALID", "--idp does not match the space's pinned sign-in provider; no sign-in was started and nothing was registered", {
+    remedy: `run ${codeSpan(daemonCommandCopy("setup", opts.daemonHome, [["--space", opts.space], ["--idp", provider], ...(opts.noManager ? ["--no-manager" as const] : [])]))}`,
+    native: { code: "IDP_MISMATCH" },
+  });
+}
+
 /** Sign in when needed. Keep a failed prerequisite for the independent Manager's service report. */
 async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<RegisterResult | undefined> {
   const check = await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider",
@@ -482,12 +495,7 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<R
   if (provider === undefined) {
     throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon did not identify the space's sign-in provider; no sign-in was started and nothing was registered");
   }
-  if (normalizeIdpUrl(opts.idp) !== normalizeIdpUrl(provider)) {
-    throw new CommandFailure("refused", "USAGE_INVALID", "--idp does not match the space's pinned sign-in provider; no sign-in was started and nothing was registered", {
-      remedy: `run ${codeSpan(daemonCommandCopy("setup", opts.daemonHome, [["--space", opts.space], ["--idp", provider], ...(opts.noManager ? ["--no-manager" as const] : [])]))}`,
-      native: { code: "IDP_MISMATCH" },
-    });
-  }
+  refuseOtherProvider(opts, opts.idp, provider);
   refuseSignInWithoutInput();
   opts.report("sign-in: approve this machine on another device", { step: "sign-in", outcome: "running", detail: "approve this machine on another device" });
   const reply = await loginFromCli({
@@ -597,7 +605,11 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     throw new CommandFailure("refused", "UNSUPPORTED", NON_USER_AUTH_MESSAGE, { remedy: NON_USER_AUTH_REMEDY, native: { code: "NOT_USER_AUTH" } });
   }
   const steps: SetupStep[] = [];
-  let discoveredSignIn = false;
+  let signedInHere = false;
+  if (opts.idp !== undefined && installedUnitForSetup(opts.paths, opts.daemonHome) === undefined) {
+    if (entry?.userAuth) refuseOtherProvider(opts, opts.idp, entry.userAuth.idp.url);
+    signedInHere = await signInBeforeInstall({ ...opts, idp: opts.idp }, false, steps);
+  }
   const { unit, activeVersion } = await ensureInstalled(opts, steps);
   const effectiveOpts = activeVersion === opts.version ? opts : { ...opts, version: activeVersion };
   if (opts.discoveryPins) {
@@ -632,7 +644,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       credentialsRemoved(signed.result);
       steps.push({ step: "sign-in", outcome: "signed-in", detail: `signed in as ${signed.result.label || signed.result.sub}` });
       opts.report(`sign-in: signed in as ${signed.result.label || signed.result.sub}`, steps.at(-1));
-      discoveredSignIn = true;
+      signedInHere = true;
       discovered = await exchangeDesktopRequest(opts, { op: "spaces", refresh: true });
     }
     if (!hasSpace()) {
@@ -659,7 +671,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       });
     }
   }
-  const prerequisite = discoveredSignIn ? undefined : await ensureSignedIn(opts, steps);
+  const prerequisite = signedInHere ? undefined : await ensureSignedIn(opts, steps);
   if (!opts.noManager) {
     opts.report("connect: checking this computer and turning on the space", { step: "connect", outcome: "running", detail: "Checking this computer and turning on the space." });
     const intent = await exchangeDesktopRequest(opts, { op: "space-intent", space: opts.space, enabled: true });
