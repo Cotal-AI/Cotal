@@ -109,12 +109,14 @@ A space can limit how many bytes of files it stores: for the whole space, for ea
 owner by name. Without a limit, only the size of one upload and the number of staged uploads are bounded.
 
 An owner's files are counted once each, whichever of its agents uploaded them. A file that two owners
-uploaded counts for both. An upload counts from the moment it begins, so one that was let in always
-finishes. Bytes stop counting when the daemon removes the file, some time after its last attachment
-lapsed.
+uploaded counts for both, although the store holds it once. An upload counts from the moment it begins,
+and its commit is not checked against the limit again. Bytes stop counting when the daemon removes the
+file, some time after its last attachment lapsed.
 
-An upload past the limit is refused before anything is sent, with `resource-exhausted` and how much is
-used. A limit removes no file, and lowering it below what is stored only stops new uploads.
+An upload past the limit is refused before anything is sent, with `resource-exhausted`. The refusal
+carries no amount and does not say which limit it was, because an agent that may upload may not
+otherwise see what the owner's other agents or the space keep. A limit removes no file, and lowering it
+below what is stored only stops new uploads.
 
 The limits are one record beside the space's artifacts endpoint material, `storage-limits.json`:
 `{"space": <bytes>, "each": <bytes>, "owners": {"<owner>": <bytes>}}`, every field optional. A name in
@@ -122,7 +124,9 @@ The limits are one record beside the space's artifacts endpoint material, `stora
 `writeArtifactStorageLimits` from `@cotal-ai/workspace`. The daemon reads it at every upload, so a change
 needs no restart. A record that does not parse stops uploads until it is fixed; files still open.
 
-The delivery-admin read `artifactUsage` answers how many files and bytes each owner keeps.
+An operator reads the sums with the delivery-admin read `artifactUsage`: how many files and bytes each
+owner keeps, without the uploads that have only begun. An owner is an account key. It is one person only
+where the space gives each person their own: on a local mesh everybody shares the owner `local`.
 
 ## The index
 

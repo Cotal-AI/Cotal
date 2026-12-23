@@ -5,9 +5,10 @@
  *  - `artifactUsage` counts each owner's distinct files once, whichever of its agents put them, and a file
  *    two owners put for both. A value the daemon did not write counts for nobody. It answers when nothing
  *    serves too.
- *  - `put-begin` refuses a file that would take its owner, or the space, past the limit, and says how much is
- *    used. The same bytes again add nothing. An upload that has begun counts until it ends, always finishes,
- *    and two that begin together cannot both take the last bytes.
+ *  - `put-begin` refuses a file that would take its owner, or the space, past the limit, with one sentence
+ *    that carries no amount and does not say which limit. The same bytes again add nothing. An upload that
+ *    has begun counts until it ends, its commit is not checked against the limit, and two that begin
+ *    together cannot both take the last bytes.
  *  - A limit removes nothing, and a limits record that does not parse refuses uploads and nothing else.
  */
 import { spawn } from "node:child_process";
@@ -46,6 +47,7 @@ class MemoryStore implements SecretStore {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const sha = (b: Uint8Array) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
+const NO_ROOM = "resource-exhausted not-executed put-begin: that file does not fit in the storage this space allows; nothing was staged";
 const refusal = async (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error & { code?: string; outcome?: string }) => `${e.code ?? ""} ${e.outcome ?? ""} ${e.message}`);
 
 const rootA = mkdtempSync(join(tmpdir(), "usage-ref-"));
@@ -155,35 +157,35 @@ try {
   const tooBig = await refusal(put(ann1, randomBytes(5_001)));
   const fits = randomBytes(5_000);
   const atLimit = await refusal(put(ann1, fits));
-  check("a file that would take its owner past the limit is refused before anything is staged, with what is used; one that just fits is stored",
-    /resource-exhausted not-executed put-begin: a 5001-byte file does not fit: your files take 40000 of 45000 bytes in this space; nothing was staged/.test(tooBig) && atLimit === "ok" && (await kept(ann))?.bytes === 45_000, { tooBig, atLimit });
+  check("a file that would take its owner past the limit is refused before anything is staged, and told no amount; one that just fits is stored",
+    tooBig === NO_ROOM && atLimit === "ok" && (await kept(ann))?.bytes === 45_000, { tooBig, atLimit });
   await limit({ each: 100 });
   check("under a limit lowered below what is kept, every file stays and opens, the same bytes can be put again, and a new file is refused",
-    (await refusal(put(ann2, shared))) === "ok" && (await fetchArtifact(ben1, first.digest, channel)).bytes.byteLength === 30_000 && /does not fit/.test(await refusal(put(ann1, randomBytes(1)))) && (await kept(ann))?.bytes === 45_000);
+    (await refusal(put(ann2, shared))) === "ok" && (await fetchArtifact(ben1, first.digest, channel)).bytes.byteLength === 30_000 && (await refusal(put(ann1, randomBytes(1)))) === NO_ROOM && (await kept(ann))?.bytes === 45_000);
   await limit({ each: 100, owners: { [ann]: 60_000 } });
-  check("a limit that names the owner takes the place of the one for each", (await refusal(put(ann1, randomBytes(1_000)))) === "ok" && /does not fit/.test(await refusal(put(ben1, randomBytes(1_000)))));
+  check("a limit that names the owner takes the place of the one for each", (await refusal(put(ann1, randomBytes(1_000)))) === "ok" && (await refusal(put(ben1, randomBytes(1_000)))) === NO_ROOM);
 
   // ---- uploads that have begun ----
   {
     await limit({ owners: { [ann]: 56_000 } });
-    const open = randomBytes(8_000), other = randomBytes(8_000);
+    const open = randomBytes(8_000);
     const b = await begin(ann1, open);
-    const second8 = await refusal(begin(ann2, other));
+    const past = await refusal(begin(ann2, randomBytes(2_001)));
     await limit({ owners: { [ann]: 0 } });
     const finished = await refusal(finishUpload(ann1, b.uploadId, open));
-    check("an upload that has begun counts against the limit of every agent of its owner, and it finishes even when the limit fell meanwhile",
-      /your files take 54000 of 56000/.test(second8) && finished === "ok" && (await kept(ann))?.bytes === 54_000, { second8, finished });
+    check("an upload that has begun counts against the limit of every agent of its owner, and its commit goes through even when the limit fell meanwhile",
+      past === NO_ROOM && finished === "ok" && (await kept(ann))?.bytes === 54_000, { past, finished });
     await limit({ owners: { [ann]: 62_000 } });
     const pair = await Promise.all([refusal(begin(ann1, randomBytes(6_000))), refusal(begin(ann2, randomBytes(6_000)))]);
-    check("of two uploads that begin together, one takes the last bytes and the other is refused", pair.filter((r) => r === "ok").length === 1 && pair.filter((r) => /does not fit/.test(r)).length === 1, pair);
+    check("of two uploads that begin together, one takes the last bytes and the other is refused", pair.filter((r) => r === "ok").length === 1 && pair.filter((r) => r === NO_ROOM).length === 1, pair);
   }
 
   // ---- a limit for the space ----
   await limit({ space: 95_000 });
-  const spaceOver = await refusal(put(ben1, randomBytes(6_000)));
+  const spaceOver = await refusal(put(ben1, randomBytes(5_001)));
   const spaceFits = await refusal(put(ben1, randomBytes(5_000)));
-  check("a limit for the space counts everybody's files and the uploads that have begun",
-    /all files take 90000 of 95000 bytes in this space/.test(spaceOver) && spaceFits === "ok", { spaceOver, spaceFits });
+  check("a limit for the space counts everybody's files and the uploads that have begun, and its refusal is the same as an owner's",
+    spaceOver === NO_ROOM && spaceFits === "ok", { spaceOver, spaceFits });
 
   // ---- a record that does not parse ----
   {
@@ -214,7 +216,7 @@ try {
     return start();
   })();
   await limit({ each: 20_000 });
-  const d1 = randomBytes(12_000), d2 = randomBytes(9_000);
+  const d1 = randomBytes(12_000), d2 = randomBytes(8_001);
   const db = await begin(ann1, d1);
   const over = await refusal(begin(ann2, d2));
   const { "content-length": _l, ...headers } = (db.upload as { headers: Record<string, string> }).headers;
@@ -222,16 +224,16 @@ try {
   const during = await kept(ann);
   const committed = await refusal(raw(ann1, ARTIFACTS_PUT_COMMIT_COMMAND, { uploadId: db.uploadId }));
   check("on a direct store an upload counts from its begin, before any byte is sent, and its file from its commit",
-    directSpace === "ok" && /your files take 12000 of 20000/.test(over) && sent === 200 && during === undefined && committed === "ok" && (await kept(ann))?.bytes === 12_000, { directSpace, over, sent, during, committed });
-  check("after the commit the file counts once", /your files take 12000 of 20000/.test(await refusal(put(ann2, d2))) && (await refusal(put(ann2, randomBytes(8_000)))) === "ok");
+    directSpace === "ok" && over === NO_ROOM && sent === 200 && during === undefined && committed === "ok" && (await kept(ann))?.bytes === 12_000, { directSpace, over, sent, during, committed });
+  check("after the commit the file counts once", (await refusal(put(ann2, d2))) === NO_ROOM && (await refusal(put(ann2, randomBytes(8_000)))) === "ok");
   await limit({ each: 45_000 });
   await start();
-  check("a restart changes nothing", /your files take 20000 of 45000/.test(await refusal(put(ann2, randomBytes(25_001)))));
+  check("a restart changes nothing", (await refusal(put(ann2, randomBytes(25_001)))) === NO_ROOM && (await refusal(put(ann2, randomBytes(25_000)))) === "ok");
   objectServer.faults.stopped = true;
   await start();
   const down = await usage();
   objectServer.faults.stopped = false;
-  check("while nothing serves, the read still answers, and says so", down.serving === null && down.owners[0]?.owner === ann && down.owners[0].bytes === 20_000, down);
+  check("while nothing serves, the read still answers, and says so", down.serving === null && down.owners[0]?.owner === ann && down.owners[0].bytes === 45_000, down);
 } catch (e) {
   check("the suite ran to completion", false, (e as Error).stack ?? String(e));
 } finally {

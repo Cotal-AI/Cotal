@@ -9294,14 +9294,17 @@ the caller's own lifecycle. Possession and staging are keyed on the caller's lif
 per-artifact limit or the per-lifecycle staging bounds (`resource-exhausted`, `not-executed`), and when
 the broker's payload limit cannot carry the artifact's largest stored chunk (the smaller of its size
 and 64 KiB, plus 1 KiB of headers in the reference); `put-commit` checks that limit again before its
-first write. When the space has a storage limit, `put-begin` also refuses an upload that would take the
-caller's owner, or the space, past it (`resource-exhausted`, `not-executed`), and the refusal says how
-many bytes are used. An owner's bytes are the sizes of the distinct digests its lifecycles possess, plus
-its uploads that have begun and not ended. The same digest put again adds nothing. A storage limit never
-removes a file and never refuses a commit. An artifact holds at least one byte. An upload stays charged against those bounds until
+first write. An artifact holds at least one byte. An upload stays charged against those bounds until
 its commit finishes or fails, so overlapping commits cannot exceed them. Chunks arrive in order; a
 chunk out of order, empty, or past the declared size ends the upload. `put-commit` hashes the staged
 bytes and refuses unless they hash to the declared digest.
+When the space has a storage limit, `put-begin` also refuses an upload that would take the caller's
+owner, or the space, past it (`resource-exhausted`, `not-executed`). That refusal carries no amount and
+does not say which limit it was. An owner's sum is the sizes of the distinct digests its lifecycles
+possess, plus the declared sizes of its uploads that have begun and not ended; the space's is the sum
+over its owners. A file two owners put counts for both, so a sum is not the bytes on the store. The same
+digest put again by the same owner adds nothing. A storage limit removes no file, and `put-commit` does
+not check it; a commit can still fail for any other reason.
 A commit writes, in this order, a reservation row, the chunks, the meta record and the caller's
 possession row. The server stores the bytes in fixed-size chunks whatever chunks they arrived in, and
 every object chunk and meta write is create-only, so a re-put of the same digest in another chunking,
@@ -9412,7 +9415,8 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
   set past it; it is never zero for a scan that did not finish, which is an error instead.
   `consistent` is false when the index holds rows of two stores. Fields are closed.
 - `artifactUsage` answers `{owners: [{owner, bytes, files}], serving}`, from a scan made for the
-  request: how many distinct digests each owner's lifecycles possess, and their bytes. Fields are
+  request: how many distinct digests each owner's lifecycles possess, and the sum of their sizes.
+  Uploads that have begun are not in it. An owner is an account key, not always one person. Fields are
   closed.
 
 **Residuals (named).**
