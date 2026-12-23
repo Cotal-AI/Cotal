@@ -246,11 +246,14 @@ what is blocking the rail:
 | held, ready, no usable reply | The query may have gone to another daemon still subscribed to the rail, such as a stopped one whose lease lapsed. Re-run before stopping anything. If no run gets an answer, stop any other delivery daemon for the space, then stop or restart the holder |
 | changed hands | The holder took the shard after the query was attempted, so it may not be the daemon that left it unanswered. Re-run before stopping anything |
 
-The refusal reports that second read as the final lease diagnosis. If it does not finish, the refusal
-says so and keeps what an earlier read showed. When a query was attempted, it also reports the lease
-read before the last one. It also says whether no query was sent, the last attempt's query was not
-sent, or a query was attempted and got no usable reply. An attempted query is not known to have been
-published or to have reached a daemon.
+The refusal reports that second read as the final lease diagnosis. When the daemon refused the query,
+the refusal gives the daemon's reason and that diagnosis.
+
+When no usable reply came back or no query was sent, the refusal also says which: no query was sent,
+the last attempt's query was not sent, or a query was attempted and got no usable reply. An attempted
+query is not known to have been published or to have reached a daemon. When a query was attempted, the
+refusal reports the lease read before the last one. When the final diagnosis does not finish, the
+refusal says so and keeps the last completed reading, if there is one.
 
 The command reads the lease before each query and again after a query fails. It names a
 holder as the blocker only when the same run of the same daemon held the lease both times, and two
