@@ -1,6 +1,6 @@
 /**
  * The `artifacts` endpoint as the delivery daemon serves it (artifact plane 5.1): `list` here, and the
- * put, fetch, confirm and pin commands from `artifact-verbs.ts`.
+ * put, fetch, confirm, pin, share and unshare commands from `artifact-verbs.ts`.
  *
  * Connections (plan section 1). The serve connection is pure rails (`endpoint-bind.ts`). The handlers
  * use two more, each on its own daemon-only credential the signer holder minted:
@@ -27,6 +27,7 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import {
   AmbiguousAclAlias, ARTIFACTS_COMMANDS, ARTIFACTS_CONTRACTS, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_LIST_PAGE_LIMIT,
   ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PIN_COMMAND,
+  ARTIFACTS_SHARE_COMMAND, ARTIFACTS_UNSHARE_COMMAND,
   ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, type EpCommandDef,
   artifactIndexStreamNames,
   artifactsClusterArtifacts, assertLifecycleToken, channelInAllow, dialerFor, drainAndClose,
@@ -44,9 +45,9 @@ import { IndexSeal, IndexTails, openIndex, type IndexRows, type IndexSet } from 
 import { ownedGeneration } from "./artifact-direct.js";
 import type { GenerationRow } from "./artifact-direct-index.js";
 import { DirectObjects } from "./artifact-direct-objects.js";
-import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals } from "./artifact-verbs.js";
+import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals, lifecycleWith } from "./artifact-verbs.js";
 import { readChatEntryForConfirm } from "./artifact-chat-read.js";
-import { startSweeps, UNCONFIRMED_COMMIT_EVENT } from "./artifact-sweep.js";
+import { startSweeps } from "./artifact-sweep.js";
 import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-bind.js";
 import type { ServedEndpointContext } from "./served-endpoints.js";
 import { attachDirect, directDepsOf, directInstalled, directSweepFor, type DirectState } from "./artifact-direct-wire.js";
@@ -171,6 +172,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     admit: (caller, digest, size, begin) => admission.admit(caller, digest, size, begin),
     stores: () => installed,
     fenceCaller: (caller, command) => fenceCallerWith((p) => ctx.delivery.aclForAlias(p), caller, command),
+    liveLifecycle: (peer, command) => lifecycleWith((p) => ctx.delivery.aclForAlias(p), peer, command),
     mayReadChannel: (caller, channel, command) => assertMayReadChannel(ctx.delivery, caller, channel, command),
     readChatEntry: (seq) => readChatEntryForConfirm(ctx.deliveryJsm(), ctx.space, seq),
     locks,
@@ -188,7 +190,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       return {
         space: ctx.space, objects: set.objects, kv: set.sweepKv, locks,
         fence: (what: string) => scope.fence.check(scope.generation, what),
-        emit: (event) => ctx.log(`${UNCONFIRMED_COMMIT_EVENT} ${JSON.stringify(event)}`),
+        emit: (event) => ctx.log(`${event.event} ${JSON.stringify(event)}`),
         ...directSweepFor(set, direct, locks, (what: string) => scope.fence.check(scope.generation, what), ctx.log),
       };
     },
@@ -303,6 +305,8 @@ function artifactsCommandDefs(
     [ARTIFACTS_FETCH_CHUNK_COMMAND]: verbs.fetchChunk(scope),
     [ARTIFACTS_CONFIRM_ATTACH_COMMAND]: verbs.confirmAttach(scope),
     [ARTIFACTS_PIN_COMMAND]: verbs.pin(scope),
+    [ARTIFACTS_SHARE_COMMAND]: verbs.share(scope),
+    [ARTIFACTS_UNSHARE_COMMAND]: verbs.unshare(scope),
   };
   return ARTIFACTS_COMMANDS.map((command) => {
     const handler = handlers[command];
