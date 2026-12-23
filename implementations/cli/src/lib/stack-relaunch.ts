@@ -34,6 +34,36 @@ const terminal = (line: string): number => {
   return exitCode("failed", "OPERATION_FAILED");
 };
 
+async function waitForDeliveryLease(predecessor: DeliveryPredecessor, space: string, cancelled: () => boolean): Promise<number | undefined | "free"> {
+  let waited: Awaited<ReturnType<typeof awaitDeliveryPredecessorLease>>;
+  try {
+    waited = await awaitDeliveryPredecessorLease(predecessor, space, cancelled,
+      (ms) => process.stderr.write(`The delivery daemon stopped unexpectedly; waiting ${Math.ceil(ms / 1000)}s for its shard-0 lease to expire before charging a replacement attempt.\n`));
+  } catch (error) {
+    return terminal(`The delivery replacement was not started because its predecessor's shard-0 lease could not be read: ${rejectionText(error)}.`);
+  }
+  if (waited === "free" || waited === "expired") return "free";
+  if (waited === "aborted" && cancelled()) return undefined;
+  const reason = waited === "rewritten" ? "was renewed or rewritten by a live holder"
+    : waited === "other-holder" ? "is held by another delivery identity"
+      : waited === "timeout" ? "did not expire within its bounded wait" : "could not be released safely";
+  return terminal(`The delivery replacement was not started because its predecessor's shard-0 lease ${reason}. No launch attempt was charged.`);
+}
+
+async function runAttempt(role: RelaunchMember, predecessor: DeliveryPredecessor | undefined, space: string,
+  cancelled: () => boolean, attempt: (predecessor?: DeliveryPredecessor) => Promise<number | undefined>): Promise<number | undefined> {
+  try {
+    if (predecessor) {
+      const free = await waitForDeliveryLease(predecessor, space, cancelled);
+      if (free !== "free") return free;
+    }
+    if (cancelled()) return undefined;
+    return await attempt(predecessor);
+  } catch (error) {
+    return terminal(`The ${role === "delivery" ? "delivery daemon" : "auth service"} replacement ended on an internal relaunch failure: ${rejectionText(error)}.`);
+  }
+}
+
 /** A broker or delivery member that was ready and still runs as recorded: the journal names its process,
  *  its record reads running (not stopping) at that process with no stop retained, the process is the
  *  one recorded at its birth, and the adapter's readiness evidence is bound to that same process. This is
@@ -162,21 +192,6 @@ function memberRelauncher(root: string, held: StackJournal, role: RelaunchMember
     const read = readRelaunchRecord(recordPath, value.instanceId);
     if (read.kind === "record" && read.record.attempts.length > 0) removeRelaunchRecord(root, space, role);
   };
-  const waitForDeliveryLease = async (predecessor: DeliveryPredecessor): Promise<number | undefined | "free"> => {
-    let waited: Awaited<ReturnType<typeof awaitDeliveryPredecessorLease>>;
-    try {
-      waited = await awaitDeliveryPredecessorLease(predecessor, space, () => cancelled,
-        (ms) => process.stderr.write(`The delivery daemon stopped unexpectedly; waiting ${Math.ceil(ms / 1000)}s for its shard-0 lease to expire before charging a replacement attempt.\n`));
-    } catch (error) {
-      return terminal(`The delivery replacement was not started because its predecessor's shard-0 lease could not be read: ${rejectionText(error)}.`);
-    }
-    if (waited === "free" || waited === "expired") return "free";
-    if (waited === "aborted" && cancelled) return undefined;
-    const reason = waited === "rewritten" ? "was renewed or rewritten by a live holder"
-      : waited === "other-holder" ? "is held by another delivery identity"
-        : waited === "timeout" ? "did not expire within its bounded wait" : "could not be released safely";
-    return terminal(`The delivery replacement was not started because its predecessor's shard-0 lease ${reason}. No launch attempt was charged.`);
-  };
   const readyNow = (value: ServiceInstance): boolean => {
     const process_ = value.process, ready = value.adapterReadiness;
     return value.state === "running" && !retainedStopRequest(value) && process_ !== undefined && ready !== undefined
@@ -212,18 +227,8 @@ function memberRelauncher(root: string, held: StackJournal, role: RelaunchMember
       return Promise.resolve(code);
     }
     if (role === "delivery" && !predecessor) return Promise.resolve(terminal("The delivery replacement was not started because its dead predecessor could not be verified."));
-    inFlight = (async () => {
-      try {
-        if (predecessor) {
-          const free = await waitForDeliveryLease(predecessor);
-          if (free !== "free") return free;
-        }
-        if (cancelled) return undefined;
-        return await attempt(predecessor);
-      } catch (error) {
-        return terminal(`The ${role === "delivery" ? "delivery daemon" : "auth service"} replacement ended on an internal relaunch failure: ${rejectionText(error)}.`);
-      }
-    })().finally(() => { inFlight = undefined; deadline = undefined; });
+    inFlight = runAttempt(role, predecessor, space, () => cancelled, attempt)
+      .finally(() => { inFlight = undefined; deadline = undefined; });
     return inFlight.catch(() => undefined);
   }
   return {
