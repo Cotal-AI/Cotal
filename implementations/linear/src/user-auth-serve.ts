@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import {
   CotalEndpoint, ServiceAuthorityTransportError, acquireLock, authorizeGuestServeGrant,
   contractDigest, mintLifecycleUid, parseServiceAuthorityRequest, serveAuthenticityOf, serveEndpoint,
@@ -14,6 +15,9 @@ import type { LinearUpstream } from "./upstream.js";
 type Register = Extract<ServiceAuthorityRequest, { operation: "register" }>;
 interface RequestRecord { v: 1; request: Register; readyRequestId: string }
 const requestId = () => randomBytes(16).toString("hex");
+const READY_RETRY_MS = 2_000;
+/** The space answered a ready confirmation with a refusal, which is final. */
+class ReadyDenied extends Error {}
 
 /** The same embedded closure that the static registration publishes. */
 export function linearUserAuthRegistration() {
@@ -118,7 +122,15 @@ export async function serveLinearUserAuth(opts: {
     const witness = answer.witness;
     source = provider.serviceEndpointRenewal({ store, dir, witness });
     let grant: EpServeGrant;
-    let failed = false;
+    let failure: string | undefined;
+    /** Stops the service once the space has ended its renewal. */
+    const stopIfRenewalEnded = (): boolean => {
+      const state = source!.state();
+      if (state.state !== "ended") return false;
+      failure ??= `its remote authority ended the service renewal (${state.reason})`;
+      setImmediate(() => { void stop().catch(() => {}); });
+      return true;
+    };
     const pull = async () => {
       try {
         const credential = await source!.credential();
@@ -131,26 +143,24 @@ export async function serveLinearUserAuth(opts: {
           registration: { clusterDigests: [artifacts.closureDigest], contractArtifacts: [artifacts.manifest, artifacts.document] },
           authenticity: serveAuthenticityOf(current) });
         return credential.accessBearer;
-      } finally {
-        if (source!.state().state === "ended") {
-          failed = true;
-          setImmediate(() => { void stop().catch(() => {}); });
-        }
-      }
+      } finally { stopIfRenewalEnded(); }
     };
     await pull();
     if (stopped) return;
     let connection: Parameters<NonNullable<ConstructorParameters<typeof CotalEndpoint>[0]["onConnection"]>>[0] | undefined;
+    let accessToken = "";
     const ready = async () => {
       const nc = connection;
       if (stopped || !nc) return;
       await nc.flush();
-      const token = await source!.bearer();
+      const token = accessToken = await source!.bearer();
       if (stopped || connection !== nc) return;
       const result = (await provider.serviceEndpointAuthority!({ store, dir, request: {
         v: 1, kind: "service-endpoint-authority", operation: "ready", requestId: record.readyRequestId,
         space, accountPublicKey: info.accountPublicKey, endpoint, instanceId: witness.instanceId, witness,
       }, proof: { kind: "service-access", token } })).result;
+      if (result.state === "denied" && result.reason !== "rate-limited")
+        throw new ReadyDenied(`the space denied the Linear service's ready confirmation (${result.reason})`);
       if (result.state !== "ready") throw new Error("the space did not confirm the Linear service as ready");
     };
     ep = new CotalEndpoint({
@@ -167,11 +177,40 @@ export async function serveLinearUserAuth(opts: {
     });
     ep.on("error", () => {});
     ep.on("warning", () => {});
-    let initialized = false;
+    let initialized = false, reconnects = 0, confirmed = 0, confirming = false;
+    // Ready is a status report, and the broker admits each connection on its own. So a report that
+    // fails is retried while the service keeps serving, as the renewal source retries an outage. A
+    // denial stops the service, as it ends that source.
+    const confirmReconnect = async () => {
+      if (confirming) return;
+      confirming = true;
+      let logged: string | undefined;
+      while (confirmed !== reconnects && !stopped) {
+        const current = reconnects;
+        try {
+          await ready();
+          confirmed = current;
+          if (logged !== undefined && !stopped) console.error("the space confirmed the Linear service as ready again");
+        } catch (error) {
+          if (stopped || stopIfRenewalEnded()) break;
+          if (error instanceof ReadyDenied) {
+            failure ??= error.message;
+            void stop().catch(() => {});
+            break;
+          }
+          let reason = error instanceof Error ? error.message : String(error);
+          if (accessToken) reason = reason.replaceAll(accessToken, "<access-token>");
+          if (reason !== logged) console.error(`! the Linear service reconnected but could not confirm it is ready; it keeps serving and tries again every ${READY_RETRY_MS / 1000} s: ${reason}`);
+          logged = reason;
+          await wait(READY_RETRY_MS, undefined, { ref: false });
+        }
+      }
+      confirming = false;
+    };
     const onReconnect = ({ connected }: { connected: boolean }) => {
-      if (initialized && connected && !stopped) void ready().catch(() => {
-        failed = true; void stop().catch(() => {});
-      });
+      if (!initialized || !connected || stopped) return;
+      reconnects++;
+      void confirmReconnect();
     };
     ep.on("transport", onReconnect);
     ep.on("connection", onReconnect);
@@ -183,7 +222,7 @@ export async function serveLinearUserAuth(opts: {
     if (opts.onInitialized) await opts.onInitialized();
     else console.log(`serving ${endpoint} (instance ${witness.instanceId}, epoch ${witness.processEpoch}) for Linear account ${opts.account}`);
     await closed;
-    if (failed) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the Linear service stopped after its remote authority or ready confirmation failed; inspect the original instance");
+    if (failure !== undefined) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `the Linear service stopped after ${failure}; inspect the original instance`);
   } catch (error) {
     if (error instanceof ServiceAuthorityTransportError)
       throw new CommandFailure(error.outcome === "unknown" ? "unknown" : "refused", error.outcome === "unknown" ? "OPERATION_UNKNOWN" : "DEPENDENCY_UNAVAILABLE",
