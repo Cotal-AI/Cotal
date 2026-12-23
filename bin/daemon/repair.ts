@@ -31,7 +31,7 @@ import { InvalidServiceReceipt, unitReceiptFile } from "./install-receipt.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
-import type { DaemonStatus, HostedManager } from "./protocol.js";
+import type { DaemonStatus, HostedAgents, HostedManager } from "./protocol.js";
 import { repairLockHeld, withAppMutation } from "./agent-app-admission.js";
 import { StaleCleanupRefusal, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
 import { finishLogoutCleanup, pendingLogoutCleanups, planLogoutCleanupAccess } from "./logout-cleanup.js";
@@ -140,6 +140,8 @@ const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Co
 /** What planning reads. `planFrom` turns it into steps without reading anything else. */
 export interface RepairProbe {
   readonly status: DaemonStatus | undefined;
+  /** null means the offline inventory itself could not be read. */
+  readonly offlineAgents?: readonly HostedAgents[] | null;
   /** A service may be running but its status could not be read, so the agents it runs are unknown. */
   readonly statusUnknown: boolean;
   /** An installed update is handing the service over to this version; see `handoverPending`. */
@@ -217,7 +219,11 @@ export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
   const probe = await readSettledProbe(opts);
   const now = Date.now();
   const disk = opts.daemonHome === undefined ? readDesktopHandover(now) : undefined;
-  return [opts.handover, disk].some(fact => handoverPending(fact, opts.version, probe.status, now)) ? { ...probe, handoverPending: true } : probe;
+  if ([opts.handover, disk].some(fact => handoverPending(fact, opts.version, probe.status, now))) return { ...probe, handoverPending: true };
+  if (opts.repairSpace !== undefined || probe.status || probe.statusUnknown || probe.changeRunning || ownerStep(probe, opts.version).consent !== "takeover") return probe;
+  const { offlineManagerInventory } = await import("./manager-unit-offline.js");
+  const inventory = await offlineManagerInventory(opts.paths, opts.daemonHome ?? homeCotalDir(), true).catch(() => null);
+  return { ...probe, offlineAgents: inventory?.map(row => row.agents) ?? null };
 }
 
 async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
@@ -275,12 +281,13 @@ export function compareVersions(a: string, b: string): number | undefined {
 /** The service's agents cannot be listed: its status or one of its agent rows could not be read. */
 function agentsUnknown(probe: RepairProbe): boolean {
   if (probe.statusUnknown) return true;
+  if (probe.offlineAgents !== undefined) return probe.offlineAgents === null || probe.offlineAgents.some(row => row.state !== "read");
   if (!probe.status) return false;
   return !probe.status.agents || probe.status.agents.some(row => row.state !== "read");
 }
 
-function runningAgents(status: DaemonStatus | undefined): NonNullable<RepairStep["agents"]> {
-  return (status?.agents ?? []).flatMap(row => row.state === "read"
+function runningAgents(rows: readonly HostedAgents[] | null | undefined): NonNullable<RepairStep["agents"]> {
+  return (rows ?? []).flatMap(row => row.state === "read"
     ? row.agents.filter(agent => agent.state === "running").map(agent => ({ space: row.space, name: agent.name, application: APPLICATIONS[agent.application] ?? agent.application }))
     : []);
 }
@@ -318,7 +325,7 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
   if (order === undefined) return { step: "service-owner", outcome: "cannot", owner, action: "update", found: "Cotal can't tell which version the other copy is, so it won't replace it with this one. Update this app, then repair again." };
   if (order > 0)
     return { step: "service-owner", outcome: "cannot", owner, action: "update", found: "A newer copy of Cotal runs the background service. Update this app, then repair again." };
-  const agents = runningAgents(status);
+  const agents = runningAgents(status?.agents ?? probe.offlineAgents);
   const unknown = agentsUnknown(probe);
   return {
     step: "service-owner", outcome: "fix", consent: "takeover", owner, agents, ...(unknown ? { agentsUnknown: true as const } : {}),
