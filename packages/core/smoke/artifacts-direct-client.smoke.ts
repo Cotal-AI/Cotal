@@ -10,6 +10,9 @@
  *  - `fetchArtifact` by range links: a redirect, a `200`, a wrong `Content-Range`, an over-long body and
  *    a short body are each refused; a `404` says the store no longer holds the bytes; no error carries
  *    the link;
+ *  - a file too large to hold: `putArtifact` reads a source in pieces, twice, and sends nothing after the store
+ *    has answered or after the source gave other bytes; a commit that may succeed later is asked for again;
+ *    `fetchArtifactTo` hands on each piece, asks for a lost one again and rejects a wrong digest at the end;
  *  - cancelling: an abort while a range link hangs, an abort between chunks, and an already-aborted
  *    signal each reject with the signal's reason and send nothing more;
  *  - the material fingerprint and kinds a direct store declares: two lists that a separator-joined
@@ -21,7 +24,8 @@ import type { AddressInfo } from "node:net";
 import {
   ARTIFACTS_CONTRACTS, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND,
 } from "../src/artifacts-contract.js";
-import { beginPut, commitPut, fetchArtifact, putArtifact, type ArtifactsCaller } from "../src/artifacts-client.js";
+import { beginPut, commitPut, fetchArtifact, fetchArtifactTo, putArtifact, type ArtifactsCaller } from "../src/artifacts-client.js";
+import { ARTIFACT_SOURCE_READ_MAX, type ArtifactSource } from "../src/artifact-source.js";
 import { EP_UNDECLARED_ARG, EpEnvelopeError } from "../src/endpoint-error.js";
 import { artifactMaterialFingerprint, isArtifactStoreMaterialKinds } from "../src/artifact-store.js";
 
@@ -53,7 +57,10 @@ check("put-begin answers an upload link only in the closed link shape",
 // ---- a stub store: each request is answered as the next test says ----
 type Handler = (req: IncomingMessage, body: Buffer, res: ServerResponse) => void;
 let handler: Handler = (_q, _b, res) => { res.statusCode = 500; res.end(); };
+/** Set for a store that answers without waiting for the body. */
+let early: ((req: IncomingMessage, res: ServerResponse) => void) | undefined;
 const server = createServer((req, res) => {
+  if (early !== undefined) return early(req, res);
   const parts: Buffer[] = [];
   req.on("data", (c: Buffer) => parts.push(c));
   req.on("end", () => handler(req, Buffer.concat(parts), res));
@@ -191,6 +198,105 @@ const refusals: [string, Handler, RegExp][] = [
 for (const [label, answer, want] of refusals) {
   const r = await fetchWith(answer);
   check(`fetch refuses ${label}, by name, with no link in the error`, want.test(r) && !/SECRETSIG|signature=/.test(r), r);
+}
+
+// ---- a file too large to hold ----
+/** A source over `whole` that records each read. From the second pass on it gives what `later` says. */
+function sourceOver(whole: Uint8Array, later = (offset: number, length: number) => whole.subarray(offset, offset + length)): ArtifactSource & { reads: { offset: number; length: number }[] } {
+  const reads: { offset: number; length: number }[] = [];
+  return { size: whole.length, reads, read: async (offset, length) => { const again = reads.some((r) => r.offset === offset); reads.push({ offset, length }); return again ? later(offset, length) : whole.subarray(offset, offset + length); } };
+}
+const big = randomBytes(5 * ARTIFACT_SOURCE_READ_MAX + 7), bigReceipt = { digest: sha(big), size: big.length };
+const bigUpload = () => ({ ...upload(), headers: { "content-type": "application/octet-stream" } });
+{
+  const source = sourceOver(big);
+  let arrived: Buffer = Buffer.alloc(0), length: string | undefined;
+  handler = (q, b, res) => { arrived = b; length = q.headers["content-length"]; res.end(); };
+  const ep = fakeEndpoint({ begin: () => ({ uploadId: "1".repeat(32), upload: bigUpload() }), commit: () => bigReceipt });
+  const r = await putArtifact(ep, source, { name: "f", mediaType: "x/y" });
+  const begun = ep.calls[0]!.args;
+  check("a source is read in pieces of at most 1 MiB, once for its digest and once to send it, and arrives whole with its length",
+    r.digest === bigReceipt.digest && begun.digest === bigReceipt.digest && begun.size === big.length && arrived.equals(big) && length === String(big.length)
+      && source.reads.length === 12 && source.reads.every((x) => x.length <= ARTIFACT_SOURCE_READ_MAX), { reads: source.reads, length });
+}
+{
+  const ep = fakeEndpoint({ begin: () => ({ uploadId: "2".repeat(32), upload: bigUpload() }), commit: () => bigReceipt });
+  let complete = false;
+  handler = () => { complete = true; };
+  const shorter = await err(putArtifact(ep, sourceOver(big, (offset, length) => big.subarray(offset, offset + length - 1)), { name: "f", mediaType: "x/y" }));
+  const gone = await err(putArtifact(ep, sourceOver(big, () => { throw new Error("the disk went away"); }), { name: "f", mediaType: "x/y" }));
+  check("a source that gives fewer bytes, or none, when it is sent ends the put by name, with no whole upload and no commit",
+    /the file changed while it was read/.test(shorter) && /the disk went away/.test(gone) && !complete && !ep.calls.some((c) => c.command === ARTIFACTS_PUT_COMMIT_COMMAND), { shorter, gone, complete });
+}
+{
+  // 64 MiB, of which the store wants none.
+  const piece = new Uint8Array(ARTIFACT_SOURCE_READ_MAX), reads = new Map<number, number>();
+  const source: ArtifactSource = { size: 64 * piece.length, read: async (offset) => { reads.set(offset, (reads.get(offset) ?? 0) + 1); return piece; } };
+  early = (_req, res) => { res.statusCode = 403; res.end("<error>no</error>"); };
+  const ep = fakeEndpoint({ begin: () => ({ uploadId: "3".repeat(32), upload: bigUpload() }), commit: () => { throw { code: "failed-precondition", message: "put-commit: the upload has not arrived at the store; send it, then commit again" }; } });
+  const r = await err(putArtifact(ep, source, { name: "f", mediaType: "x/y" }));
+  early = undefined;
+  const sent = [...reads.values()].filter((n) => n > 1).length;
+  check("when the store refuses before it has the bytes, the rest is not sent, and the refusal carries its status", /the store refused the upload \(HTTP 403\)/.test(r) && sent < 64, { r, sent });
+}
+for (const [label, answers, want, commits] of [
+  ["when no answer came in time, or the store did not answer", [{ code: "deadline-exceeded", message: "no reply" }, { code: "unavailable", message: "put-commit: the store did not answer; retry" }], /^ok$/, 3],
+  ["not when the upload has to begin again", [{ code: "unavailable", message: "put-commit: the store changed; begin again" }], /begin again/, 1],
+] as const) {
+  handler = (_q, _b, res) => { res.end(); };
+  const left = [...answers] as { code: string; message: string }[];
+  const ep = fakeEndpoint({ begin: () => ({ uploadId: "4".repeat(32), upload: upload() }), commit: () => { const next = left.shift(); if (next) throw next; return receipt; } });
+  const r = await err(putArtifact(ep, bytes, { name: "f", mediaType: "x/y" }));
+  const n = ep.calls.filter((c) => c.command === ARTIFACTS_PUT_COMMIT_COMMAND).length;
+  check(`a commit is asked for again ${label}`, want.test(r) && n === commits, { r, n });
+}
+{
+  // The link was good when the PUT began and is not when its answer is lost. The store has the bytes a little later.
+  let puts = 0, commits = 0;
+  handler = (_q, _b, res) => { puts++; res.socket?.destroy(); };
+  const notYet = { code: "failed-precondition", message: "put-commit: the upload has not arrived at the store; send it, then commit again" };
+  const ep = fakeEndpoint({ begin: () => ({ uploadId: "5".repeat(32), upload: { ...upload(), expiresAt: new Date(Date.now() - 1000).toISOString() } }), commit: () => { if (++commits < 3) throw notYet; return receipt; } });
+  const r = await err(putArtifact(ep, bytes, { name: "f", mediaType: "x/y" }));
+  check("an upload whose answer was lost after its link expired is not sent again, and is committed once the store has it", r === "ok" && puts === 1 && commits === 3, { r, puts, commits });
+}
+for (const [label, again] of [["refused", undefined], ["cannot be read", () => { throw new Error("the disk went away"); }]] as const) {
+  // The first PUT's answer is lost while the link is good. The second comes to nothing, and then the first one lands.
+  let puts = 0, commits = 0, passes = 0;
+  handler = (_q, _b, res) => { if (++puts === 1) { res.socket?.destroy(); return; } res.statusCode = 403; res.end(); };
+  const notYet = { code: "failed-precondition", message: "put-commit: the upload has not arrived at the store; send it, then commit again" };
+  const ep = fakeEndpoint({ begin: () => ({ uploadId: "6".repeat(32), upload: upload() }), commit: () => { if (++commits < 4) throw notYet; return receipt; } });
+  const source: ArtifactSource = { size: bytes.length, read: async () => { if (++passes > 2) again?.(); return bytes; } };
+  const r = await err(putArtifact(ep, source, { name: "f", mediaType: "x/y" }));
+  check(`an upload whose answer was lost is still waited for when the second one is ${label}`.replace("is cannot", "cannot"), r === "ok" && passes === 3 && commits === 4 && puts === (again ? 1 : 2), { r, puts, commits, passes });
+}
+{
+  const size = 256 * 1024 * 1024 + 1;
+  const ep = fakeEndpoint({ head: { size }, chunk: () => { throw { code: "internal", message: "nothing may be read" }; } });
+  const whole = await err(fetchArtifact(ep, cdigest, "c"));
+  const short = await err(fetchArtifactTo(fakeEndpoint({ head: { size: content.length + 1 }, chunk: () => ({ data: content.toString("base64"), complete: true }) }), cdigest, "c", () => () => {}));
+  const noSize = await err(putArtifact(ep, { size: 1.5, read: async () => bytes }, { name: "f", mediaType: "x/y" }));
+  check("fetchArtifact refuses a file too large to hold before it reads any of it, a fetch that ends early is refused, and so is a source without a size in bytes",
+    /over the 268435456 bytes that it holds in memory; read the file with fetchArtifactTo/.test(whole) && ep.calls.length === 1 && /ended after 3000 of the 3001 bytes/.test(short) && /1\.5 is not a size/.test(noSize), { whole, short, noSize });
+}
+{
+  // The second range breaks off once.
+  let broke = false;
+  handler = (req, b, res) => { if (!broke && String(req.headers.range).startsWith("bytes=1000-")) { broke = true; res.socket?.destroy(); return; } ranged()(req, b, res); };
+  const ep = fakeEndpoint({ head: { size: content.length }, chunk: (a) => rangeOf(a.offset as number, Math.min(1000, content.length - (a.offset as number))) });
+  const pieces: Uint8Array[] = [];
+  let head: { name: string; size: number } | undefined;
+  const r = await fetchArtifactTo(ep, cdigest, "c", (h) => { head = h; return async (p) => { pieces.push(p); }; });
+  const asked = ep.calls.filter((c) => c.command === ARTIFACTS_FETCH_CHUNK_COMMAND).map((c) => c.args.offset);
+  check("fetchArtifactTo says what the file is, hands on each piece once and in order, and asks for one that did not arrive again",
+    broke && r.size === content.length && head?.size === content.length && Buffer.concat(pieces).equals(content) && pieces.length === 3 && JSON.stringify(asked) === "[0,1000,1000,2000]", { asked, pieces: pieces.length });
+}
+{
+  handler = ranged(206, (_res, from, to) => Buffer.alloc(to - from + 1));
+  const ep = fakeEndpoint({ head: { size: content.length }, chunk: (a) => rangeOf(a.offset as number, Math.min(1000, content.length - (a.offset as number))) });
+  let taken = 0;
+  const r = await err(fetchArtifactTo(ep, cdigest, "c", () => (p) => { taken += p.length; }));
+  const full = await err(fetchArtifactTo(ep, cdigest, "c", () => () => { throw new Error("no space left"); }));
+  check("fetchArtifactTo rejects bytes of another digest after the last piece, and passes on what the taker throws", /hash to/.test(r) && taken === content.length && /no space left/.test(full), { r, taken, full });
 }
 
 // ---- cancelling with a signal ----

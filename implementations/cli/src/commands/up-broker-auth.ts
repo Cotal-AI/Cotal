@@ -29,6 +29,8 @@ import {
   hasUserAuthState,
   preloadSpaceAccounts,
   putSpaceAuth,
+  prepareRequestAccount,
+  readRequestAccount,
   withAccountClaimLock,
   connectionEvictorCredsKey,
   membershipConfigPath,
@@ -184,7 +186,7 @@ export async function authSetup(
   // policy records, so a bare `up` renders what an earlier `up` set. They arrive as one object
   // rather than two trailing optional numbers: a transposed pair of those renders a wrong
   // configuration in silence.
-  requested: { authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full"; manager?: boolean; logFile?: string; logfileSizeLimit?: number; logfileMaxNum?: number; wsPort?: number } = {},
+  requested: { authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full"; manager?: boolean; logFile?: string; logfileSizeLimit?: number; logfileMaxNum?: number; wsPort?: number; serve?: readonly string[] } = {},
 ): Promise<{ brokerBinary: NatsServer; confPath: string; mintProvisioner: () => Promise<string>; wsPort: number; moveWebsocketPort: () => Promise<number>; prepared?: AuthPrepared; stateDir?: string; authTimeout?: number; maxPayload?: number; accountResolver: "memory" | "full" }> {
   // The space's claim lock spans the trust read, any rotation and the render, so the configuration is never
   // rendered from a claim a concurrent broker revocation is re-signing (SPEC 13.1). Inside the stack lock.
@@ -203,7 +205,7 @@ async function authSetupUnderClaimLock(
   maxFileStore?: number,
   quietBoot = false,
   // The same requested broker settings `authSetup` was given, passed through unchanged.
-  requested: { authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full"; manager?: boolean; logFile?: string; logfileSizeLimit?: number; logfileMaxNum?: number; wsPort?: number } = {},
+  requested: { authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full"; manager?: boolean; logFile?: string; logfileSizeLimit?: number; logfileMaxNum?: number; wsPort?: number; serve?: readonly string[] } = {},
 ): Promise<{ brokerBinary: NatsServer; confPath: string; mintProvisioner: () => Promise<string>; wsPort: number; moveWebsocketPort: () => Promise<number>; prepared?: AuthPrepared; stateDir?: string; authTimeout?: number; maxPayload?: number; accountResolver: "memory" | "full" }> {
   const dir = authDir(cotalRoot()); // the broker config (server.conf) still lands under the FS auth dir
   const store = workspaceSecretStore(cotalRoot());
@@ -301,6 +303,9 @@ async function authSetupUnderClaimLock(
   // A reused controller manager advertises its launch-time WebSocket port.
   const wsPort = requested.wsPort ?? await freePort(host);
   const confPath = resolve(dir, "server.conf");
+  // An endpoint the delivery daemon serves takes its requests in the space's request account (SPEC 13.2),
+  // which the broker has to know when it starts.
+  if (requested.serve?.length) auth = await prepareRequestAccount(store, auth);
   // EVERY tenant of this root, not just the one being booted: `resolver_preload` is a whole-broker
   // map, so a config rendered from one space evicts the rest silently. `auth` leads the list because
   // this function's copy can be fresher than the disk (a space created above, or one whose trust
@@ -312,6 +317,10 @@ async function authSetupUnderClaimLock(
       throw new Error(`space "${enabledSpace}" has user auth enabled but no data account record - refusing to render an incomplete broker resolver`);
   }
   const extraAccounts: Array<{ pub: string; jwt: string }> = [];
+  for (const { space: tenant } of spaces) {
+    const requests = await readRequestAccount(store, tenant);
+    if (requests) extraAccounts.push({ pub: requests.account.pub, jwt: requests.account.jwt });
+  }
   for (const enabledSpace of enabled) {
     const accounts = enabledSpace === space && prepared
       ? prepared.extraAccounts

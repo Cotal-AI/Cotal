@@ -1,5 +1,50 @@
 # cotal-ai
 
+## 0.223.1
+
+### Patch Changes
+
+- Updated dependencies [b4603d0]
+  - @cotal-ai/manager@0.223.1
+  - @cotal-ai/connector-core@0.223.1
+  - @cotal-ai/auth@0.223.1
+  - @cotal-ai/cli@0.223.1
+  - @cotal-ai/delivery@0.223.1
+  - @cotal-ai/registry@0.223.1
+  - @cotal-ai/runtime@0.223.1
+  - @cotal-ai/core@0.223.1
+  - @cotal-ai/owner-session@0.223.1
+  - @cotal-ai/seat@0.223.1
+  - @cotal-ai/workspace@0.223.1
+
+## 0.223.0
+
+### Patch Changes
+
+- 954a856: On Linux, `cotal daemon uninstall` now says what to do when the daemon folder is still there but empty: run `cotal daemon install`, then uninstall again.
+- 5d7782c: After `cotal space delete`, `cotal history`, `cotal who` and `cotal channel members` say that the space's streams are gone and that `cotal up` creates them again, with the code `TARGET_UNAVAILABLE` and exit 2, as `cotal send` does. They used to answer `stream not found`, and on an open space `cotal who` showed an empty roster.
+- a52d68e: When Cotal starts again on a computer that joined a space by signing in, it now resumes that computer's own interrupted workflows, also while another computer has a workflow running in the same space. Before, the other computer's workflow made the whole check fail, and nothing was resumed.
+- 5875ecb: A computer on a slow connection reconnects to its space sooner, for example just after it wakes from sleep. At each start the Manager reads every credential row it has kept, and it said nothing while it read. The background service took a slow read for a hung start and stopped it after 90 seconds, so the next start began the read again. The Manager now reports how many rows it has read, and the background service lets a read that keeps moving finish. A read that receives nothing for 90 seconds is still stopped.
+- 87fef98: An agent's session uses less memory for the messages it remembers to match replies. It keeps a short excerpt of up to 1,024 messages waiting for an answer and of up to 1,024 it sent. Each excerpt used to hold the whole received message, or many small pieces of the sent one. With 8 KiB messages, a full session now keeps about 0.7 MB for both instead of about 12 MB. The excerpts read the same.
+- Updated dependencies [ce8cd2e]
+- Updated dependencies [5d7782c]
+- Updated dependencies [1e6ed18]
+- Updated dependencies [81f374e]
+- Updated dependencies [5875ecb]
+- Updated dependencies [87fef98]
+- Updated dependencies [050b614]
+  - @cotal-ai/core@0.223.0
+  - @cotal-ai/delivery@0.223.0
+  - @cotal-ai/connector-core@0.223.0
+  - @cotal-ai/cli@0.223.0
+  - @cotal-ai/workspace@0.223.0
+  - @cotal-ai/auth@0.223.0
+  - @cotal-ai/manager@0.223.0
+  - @cotal-ai/registry@0.223.0
+  - @cotal-ai/runtime@0.223.0
+  - @cotal-ai/owner-session@0.223.0
+  - @cotal-ai/seat@0.223.0
+
 ## 0.222.0
 
 ### Patch Changes

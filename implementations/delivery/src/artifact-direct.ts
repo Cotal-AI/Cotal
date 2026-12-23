@@ -10,7 +10,7 @@
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import {
-  ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_MAX_BYTES, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS, ARTIFACT_STAGE_TTL_MS, ARTIFACTS_ACCEPT_LINK,
+  ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS, ARTIFACT_STAGE_TTL_MS, ARTIFACTS_ACCEPT_LINK, artifactSendMs,
   EpEnvelopeError, type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput, type ArtifactStoreDirect, type ArtifactStoreDirectAt,
   type ArtifactStoreRecord, type ArtifactStoreSpace, type ArtifactStoredObject,
 } from "@cotal-ai/core";
@@ -22,13 +22,23 @@ type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precon
 const notExecuted = (code: Code, message: string): EpEnvelopeError => new EpEnvelopeError(code, message, undefined, "not-executed");
 const unknown = (code: Code, message: string): EpEnvelopeError => new EpEnvelopeError(code, message, undefined, "unknown");
 
-/** How long past `linkExpiresAt` a request that started in time may still land. */
+/** How long past the time its bytes take a request that started in time may still land. */
 export const LATE_ARRIVAL_MS = 5 * 60 * 1000;
+/** How long the row's write and the store's signature may take. The row is written first and has to name an expiry
+ *  no earlier than the link's own, so it allows for this, and a link that ends later is not handed out. */
+const SIGNING_MS = 60 * 1000;
+/** How long one removal waits for the store's answer. A commit's reply and the digest's lock wait with it, and so does
+ *  a sweep. */
+const REMOVAL_WAIT_MS = 5 * 1000;
 
-/** Whether an upload's stage may be deleted at `now`. While its link can still start a request, the
- *  stage stays: `if-none-match: *` refuses a second use only while the key exists, so deleting it early
- *  would let the same link store the bytes again. The stray pass removes it once the link is spent. */
-export const stageRemovable = (row: Pick<UploadRow, "linkExpiresAt">, now: number): boolean => now >= row.linkExpiresAt + LATE_ARRIVAL_MS;
+/** Until when an upload may still land: a request may start until its link expires, and then sends all its bytes. */
+const landsBy = (row: Pick<UploadRow, "linkExpiresAt" | "size">): number => row.linkExpiresAt + artifactSendMs(row.size) + LATE_ARRIVAL_MS;
+
+/** Whether an upload's stage may be deleted at `now`. While a request on its link can still land, the
+ *  key stays: `if-none-match: *` refuses a second use only while it exists, so deleting it early would let
+ *  the same link store the bytes again. An ended upload's stage is emptied until then ({@link clearUpload}),
+ *  and the stray pass removes it once the link is spent. */
+export const stageRemovable = (row: Pick<UploadRow, "linkExpiresAt" | "size">, now: number): boolean => now >= landsBy(row);
 /** How long past `deadline` an `open` or `finalizing` row is left before the sweep fails it. */
 export const RECOVERY_WINDOW_MS = 60 * 60 * 1000;
 /** How old a `publishing` row is before the reconciler resumes it. */
@@ -145,17 +155,19 @@ export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { n
     const ttl = Math.min(deps.objects.direct.linkTtlSeconds, ARTIFACT_LINK_MAX_TTL_SECONDS);
     const row: UploadRow = {
       state: "open", digest: args.digest, owner: caller.owner, actor: caller.actor, uid: caller.uid, size: args.size,
-      name: args.name, mediaType: args.mediaType, linkExpiresAt: now + ttl * 1000, deadline: now + ARTIFACT_STAGE_TTL_MS,
+      name: args.name, mediaType: args.mediaType, linkExpiresAt: now + ttl * 1000 + SIGNING_MS, deadline: now + ARTIFACT_STAGE_TTL_MS + artifactSendMs(args.size),
       configId: deps.objects.direct.configId, generation: generation!,
     };
     const created = await deps.index.writeUpload(uploadId, { value: undefined, expect: 0 }, row, (w) => { guard(w); rowSent = true; }, "the upload row");
     if (created === undefined) throw notExecuted("unavailable", "put-begin: the upload id was taken; retry");
     deps.charges.settle(uploadId);
     let upload;
-    try { upload = await deps.objects.direct.at(generation!).uploadLink(uploadId, args.digest, args.size); }
-    catch { await failUpload(deps, uploadId, guard); throw unknown("unavailable", "put-begin: the store could not sign an upload link; retry"); }
+    try {
+      upload = await deps.objects.direct.at(generation!).uploadLink(uploadId, args.digest, args.size);
+      if (!(Date.parse(upload.expiresAt) <= row.linkExpiresAt)) throw new Error("the link ends later than its row says");
+    } catch { await dropUpload(deps, uploadId, guard); throw unknown("unavailable", "put-begin: the store could not sign an upload link; retry"); }
     const out: ArtifactsPutBeginOutput = { uploadId, upload };
-    if (!fits(out)) { await failUpload(deps, uploadId, guard); throw unknown("failed-precondition", `put-begin: ${DIRECT.linkTooBig}`); }
+    if (!fits(out)) { await dropUpload(deps, uploadId, guard); throw unknown("failed-precondition", `put-begin: ${DIRECT.linkTooBig}`); }
     reply("the put-begin reply");
     return out;
   } catch (e) {
@@ -164,14 +176,80 @@ export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { n
   }
 }
 
-/** CAS an upload row to `failed` from whatever live state it is in, and release its charge. */
-async function failUpload(deps: Pick<DirectDeps, "index" | "charges" | "now">, uploadId: string, guard: WriteGuard): Promise<void> {
+/** CAS an upload row to `failed` from whatever live state it is in. `left` is whether the store may hold bytes of it.
+ *  Returns false when others kept writing the row, so that it may still be live. */
+async function failRow(deps: Pick<DirectDeps, "index" | "now">, uploadId: string, guard: WriteGuard, left: boolean): Promise<boolean> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const r = await deps.index.upload(uploadId);
-    if (r.value === undefined || r.value.state === "failed" || r.value.state === "committed") break;
-    if ((await deps.index.writeUpload(uploadId, r, { ...r.value, state: "failed", endedAt: deps.now() }, guard, "failing the upload")) !== undefined) break;
+    if (r.value === undefined || endedRow(r.value)) return true;
+    const row: UploadRow = { ...r.value, state: "failed", endedAt: deps.now(), ...(left ? { left } : {}) };
+    if ((await deps.index.writeUpload(uploadId, r, row, guard, "failing the upload")) !== undefined) return true;
   }
+  return false;
+}
+
+/** Fail an upload whose link never left the daemon, so the store holds nothing of it. */
+async function dropUpload(deps: Pick<DirectDeps, "index" | "charges" | "now">, uploadId: string, guard: WriteGuard): Promise<void> {
+  if (await failRow(deps, uploadId, guard, false)) deps.charges.release(uploadId);
+}
+
+/** Fail an upload and clear what it left. */
+async function failUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard): Promise<void> {
+  await failRow(deps, uploadId, guard, true);
+  await clearUpload(deps, uploadId, guard);
+}
+
+export const endedRow = (row: UploadRow): boolean => row.state === "committed" || row.state === "failed";
+
+type ClearDeps = Pick<DirectDeps, "index" | "charges" | "now" | "objects"> & {
+  /** The caller clears what the upload left itself, once this work is done. */
+  clearsLater?: true;
+};
+
+/** What the durable copy of an upload is: `kept` when the digest's pointer names it, `stray` when nothing can name it,
+ *  and `unknown` when the index does not say. */
+export type CopyStanding = "kept" | "stray" | "unknown";
+
+/** What came of a removal: `late` when the store had not answered within {@link REMOVAL_WAIT_MS}. One it finishes after
+ *  that counts only once it is asked again: every removal here can be repeated. A store that throws before it returns a
+ *  promise has `refused`, like one whose promise fails. */
+export type Removed = "done" | "refused" | "late";
+
+export async function removed(remove: () => Promise<void>, refusal: (e: Error) => void = () => {}): Promise<Removed> {
+  let timer: NodeJS.Timeout | undefined;
+  const answer = (async () => remove())().then((): Removed => "done", (e: Error): Removed => { refusal(e); return "refused"; });
+  try { return await Promise.race([answer, new Promise<Removed>((r) => { timer = setTimeout(() => r("late"), REMOVAL_WAIT_MS); })]); }
+  finally { clearTimeout(timer); }
+}
+
+/** Remove what an ended upload left in the store: the bytes of its stage, and its copy when that is a stray. Its row
+ *  says `left` from its end until both are settled. That long it is charged, and a later sweep, by whichever daemon,
+ *  tries again. Each is asked for whatever came of the other. `standing` judges the copy. With no pointer only the
+ *  sweep can, so it passes its own. Returns `done` once nothing is left to do. */
+export async function clearUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard, standing = (row: UploadRow) => copyByPointer(deps, uploadId, row)): Promise<Removed> {
+  if (deps.clearsLater) return "done";
+  try {
+    const r = await deps.index.upload(uploadId);
+    if (r.value === undefined || !endedRow(r.value)) return "done";
+    const { left, ...row } = r.value;
+    if (left) {
+      deps.charges.end(uploadId, { owner: row.owner, actor: row.actor, uid: row.uid }, row.size, deps.now());
+      const at = deps.objects.direct.at(row.generation);
+      const stage = await removed(() => stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard));
+      const made = row.verified === undefined ? "kept" : await standing(row);
+      const copy = made === "stray" ? await removed(() => at.removeDurable(row.digest, uploadId, guard)) : made === "kept" ? "done" : "refused";
+      if (stage === "late" || copy === "late") return "late";
+      if (stage === "refused" || copy === "refused") return "refused";
+      if ((await deps.index.writeUpload(uploadId, r, row, guard, "the cleared upload")) === undefined) return "refused";
+    }
+  } catch { return "refused"; }
   deps.charges.release(uploadId);
+  return "done";
+}
+
+async function copyByPointer(deps: Pick<DirectDeps, "index">, uploadId: string, row: UploadRow): Promise<CopyStanding> {
+  const pointer = (await deps.index.pointer(row.digest)).value;
+  return pointer === undefined ? "unknown" : pointer.uploadId === uploadId ? "kept" : "stray";
 }
 
 /** `put-commit` on a direct store. `lock` is the in-process digest lock. */
@@ -244,15 +322,13 @@ async function openStep(deps: DirectDeps, at: ArtifactStoreDirectAt, uploadId: s
   try { staged = await at.staged(uploadId); }
   catch { return { code: "unavailable", message: DIRECT.noAnswer, wrote: false }; }
   if (staged === "absent") {
-    if (now < row.linkExpiresAt + LATE_ARRIVAL_MS) return { code: "failed-precondition", message: DIRECT.notArrived, wrote: false };
+    if (now < landsBy(row)) return { code: "failed-precondition", message: DIRECT.notArrived, wrote: false };
     await failUpload(deps, uploadId, guard);
     return { code: "failed-precondition", message: DIRECT.linkExpired, wrote: true };
   }
   const bad = sha256Ok(staged, row.digest, row.size);
   if (bad !== undefined) {
     await failUpload(deps, uploadId, guard);
-    // A refused stage is left to the stray pass until its link is spent; then it goes.
-    if (stageRemovable(row, now)) await at.removeStaged(uploadId, guard).catch(() => {});
     return { code: "failed-precondition", message: `${bad}; nothing was committed`, wrote: true };
   }
   // No capacity check here: the upload's size passed the per-artifact cap at begin, and its staging
@@ -281,7 +357,7 @@ async function copyStep(deps: DirectDeps, at: ArtifactStoreDirectAt, uploadId: s
 }
 
 /** One publication attempt. Run by the commit and by the reconciler. */
-export async function publish(deps: Pick<DirectDeps, "index" | "charges" | "now" | "objects" | "hold">, caller: Caller, uploadId: string, guard: WriteGuard):
+export async function publish(deps: ClearDeps & Pick<DirectDeps, "hold">, caller: Caller, uploadId: string, guard: WriteGuard):
   Promise<{ kind: "committed"; receipt: ArtifactsPutCommitOutput } | { kind: "aborted" } | { kind: "retry"; message: string }> {
   for (let attempt = 0; attempt < 8; attempt++) {
     const r = await deps.index.upload(uploadId);
@@ -326,12 +402,10 @@ export async function publish(deps: Pick<DirectDeps, "index" | "charges" | "now"
     const receipt = { digest: row.digest, size: row.size };
     await deps.hold?.("before-receipt");
     const now = deps.now();
-    if ((await deps.index.writeUpload(uploadId, r3, { ...r3.value, state: "committed", receipt, committedAt: now, endedAt: now }, guard, "the receipt")) === undefined) continue;
-    deps.charges.release(uploadId);
-    // Best effort: the marker, then the stage once its link is spent. Anything left is the stray pass's,
-    // and nothing here touches a durable copy.
+    if ((await deps.index.writeUpload(uploadId, r3, { ...r3.value, state: "committed", receipt, committedAt: now, endedAt: now, left: true }, guard, "the receipt")) === undefined) continue;
+    // Best effort: the marker, then what the upload left.
     await deps.index.unmarkPending(row.digest, uploadId, guard).catch(() => {});
-    if (stageRemovable(row, now)) await deps.objects.direct.at(row.generation).removeStaged(uploadId, guard).catch(() => {});
+    await clearUpload(deps, uploadId, guard);
     return { kind: "committed", receipt };
   }
   return { kind: "retry", message: DIRECT.noAnswer };
@@ -381,7 +455,7 @@ async function writeCallerRows(deps: Pick<DirectDeps, "index" | "now" | "hold">,
 }
 
 /** Abort: remove this publication's own rows, then fail the row. The pointer is removal's. */
-async function abort(deps: Pick<DirectDeps, "index" | "charges" | "now">, caller: Caller, uploadId: string, guard: WriteGuard): Promise<{ kind: "aborted" } | { kind: "committed"; receipt: ArtifactsPutCommitOutput }> {
+async function abort(deps: ClearDeps, caller: Caller, uploadId: string, guard: WriteGuard): Promise<{ kind: "aborted" } | { kind: "committed"; receipt: ArtifactsPutCommitOutput }> {
   const r = await deps.index.upload(uploadId);
   const row = r.value;
   if (row?.state === "committed") return { kind: "committed", receipt: row.receipt! };
@@ -411,6 +485,3 @@ export async function directFetchChunk(deps: DirectDeps, record: ArtifactStoreRe
   reply("the chunk reply");
   return out;
 }
-
-/** The size bound every direct upload is checked against; the per-artifact cap applies as for every store. */
-export const DIRECT_MAX_BYTES = ARTIFACT_MAX_BYTES;

@@ -29,6 +29,10 @@
  *    (cell 6);
  *  - a takeover whose broker step fails stays frozen, names the cause and publishes no new spec; a later
  *    takeover with the step completes (cell 8);
+ *  - a new bind answers while the one before it still runs a call, which finishes on its stores; and a bind that
+ *    nothing reaches ends after its time limit, whatever the one before it still runs;
+ *  - a bind whose request connection is lost ends at once, what it still ran writes nothing, the next bind serves
+ *    without waiting for it, and the close waits for it;
  *  - nativeConnections lists artifacts-serve, artifact-data and artifact-sweeper beside the rest.
  *
  * The caller's `artifacts list` row comes from the `artifacts` capability token (option A): the
@@ -49,7 +53,7 @@ import {
   serverConfig, setupSpaceStreams, epAuthBucket, epgateKey, EpEnvelopeError, endpointRegistrationBarrier, artifactsClusterArtifacts, principalKey, type SecretStore,
 } from "@cotal-ai/core";
 import {
-  DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_SERVE_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, bootstrapDaemonEndpoint, daemonEndpointKey, loadOrCreateDaemonEndpointServeIdentity,
+  DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, bootstrapDaemonEndpoint, daemonEndpointKey, loadOrCreateDaemonEndpointServeIdentity,
   deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, connectionEvictorCredsKey, readDaemonEndpointInstanceId, readDaemonEndpointServeId, renewDaemonEndpoint,
 } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -60,8 +64,9 @@ import { jetstreamArtifactStore } from "../src/stores/jetstream-store.js";
 import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
+import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 48;
+const EXPECTED_CELLS = 53;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -84,8 +89,9 @@ const broker = await createBrokerAuth("artifacts-endpoint");
 const space = `artifacts-${Date.now()}`;
 const account = await createSpaceAccountAuth(broker, space);
 const auth = composeSpaceAuth(broker, account);
+const requestAccount = await withRequestAccount(broker, account, auth);
 const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
-writeFileSync(join(brokerDir, "server.conf"), serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js") }));
+writeFileSync(join(brokerDir, "server.conf"), serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: requestAccount.extraAccounts }));
 const nats = spawn("nats-server", ["-c", join(brokerDir, "server.conf")], { stdio: "ignore" });
 const release = teardownOnSignal(nats, brokerDir);
 const composition = { injected: true as const };
@@ -106,6 +112,7 @@ try {
   endpoints.push(provisionerEp);
   await provisionerEp.start();
   const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
+  await requestAccount.save(store);
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
   await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));
   await store.put(membershipRwCredsKey(space, composition), await mintCreds(auth, newIdentity(), "membership-rw"));
@@ -340,7 +347,8 @@ try {
     endpoint: artifactsServedEndpoint({ space, servers, tls: false, store, delivery: { aclForAlias: async () => undefined }, deliveryJsm: () => readerJsm, log: () => {} }, jetstreamArtifactStore),
     hold: async (point) => { const h = nextHold; if (h) await h(point); },
   });
-  const ownAdopt = async () => own.adopt({ creds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!, instanceId: instanceId!,
+  const ownAdopt = async () => own.adopt({ creds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!,
+    requestCreds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_REQUEST_CREDS_KIND)))!, instanceId: instanceId!,
     serveId: (await readDaemonEndpointServeId(store, space, ARTIFACTS_ENDPOINT))!, adoptionOpId: mintLifecycleUid(), jsm: readerJsm });
   const firstOwn = await ownAdopt().then((st) => st.credentialFingerprint, (e: Error) => `!${e.message}`);
   const sweepAfterFirst = own.sweepCurrent();
@@ -356,7 +364,7 @@ try {
   nextHold = undefined;
   const afterQuiesce = own.serveState();
   check("a lease lost while a bind retires its predecessor ends that bind: it reports the refusal, serveState is unbound, and the sweep is fenced",
-    /stopped serving its shard while the bind retired/.test(quiescedOwn) && !afterQuiesce.bound && /lost the lease/.test(afterQuiesce.cause) && own.sweepCurrent() === undefined, { quiescedOwn, afterQuiesce });
+    /nothing is bound, it ended while the bind retired its predecessor: artifacts: lost the lease/.test(quiescedOwn) && !afterQuiesce.bound && /lost the lease/.test(afterQuiesce.cause) && own.sweepCurrent() === undefined, { quiescedOwn, afterQuiesce });
   own.leaseRegained();
   const reboundOwn = await ownAdopt().then(() => own.sweepCurrent(), (e: Error) => `!${e.message}`);
   check("after the lease is regained the next adoption binds, and its sweep runs under the new generation", reboundOwn === true, reboundOwn);
@@ -591,8 +599,10 @@ try {
       },
     }) },
   });
-  const gatedBound = await gated.adopt({ creds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!, instanceId: instanceId!,
+  const adoptBy = async (binder: DaemonEndpointBinder) => binder.adopt({ creds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!,
+    requestCreds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_REQUEST_CREDS_KIND)))!, instanceId: instanceId!,
     serveId: (await readDaemonEndpointServeId(store, space, ARTIFACTS_ENDPOINT))!, adoptionOpId: mintLifecycleUid(), jsm: readerJsm }).then(() => "bound", (e: Error) => e.message);
+  const gatedBound = await adoptBy(gated);
   const gatedControl = (await member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 })).reply;
   afterReturn = () => { void gated.quiesce("lost the lease after the handler returned"); };
   const gatedLate = (await member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 })).reply;
@@ -600,6 +610,57 @@ try {
     gatedBound === "bound" && gatedControl.ok && !gatedLate.ok && gatedLate.error?.code === "unavailable" && gatedLate.error?.outcome === "unknown"
       && /ended before the reply was sent/.test(gatedLate.error?.message ?? "") && !("data" in gatedLate), { gatedBound, gatedControl, gatedLate });
   await gated.close();
+
+  // ---- a call that still runs while its bind is replaced, or loses its request connection ----
+  // A binder of the cell's own again, whose `list` waits before it does anything.
+  let go: (() => void) | undefined;
+  let atBound = "";
+  const inventory = (): string => { try { return parted.nativeConnections().map((r) => r.label).join(","); } catch (e) { return (e as Error).message; } };
+  const parted: DaemonEndpointBinder = new DaemonEndpointBinder({
+    space, servers, tls: false, log: () => {}, hold: async (at) => { if (at === "bound") atBound = inventory(); },
+    endpoint: { ...realEndpoint, defs: (scope) => realEndpoint.defs(scope).map((def) => def.command !== ARTIFACTS_LIST_COMMAND ? def : {
+      ...def, handler: async (ctx) => { await new Promise<void>((r) => { go = r; }); return def.handler(ctx); },
+    }) },
+  });
+  /** A `list` whose handler runs, and what lets it go on. */
+  const held = async () => {
+    go = undefined;
+    const reply = member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 }, { deadlineMs: 100_000 }).then((r) => r.reply);
+    for (let t = 0; t < 5_000 && !go; t += 20) await wait(20);
+    return { reply, finish: go! };
+  };
+  const loseRequests = async () => {
+    await (parted as unknown as { served: { requests: NatsConnection } }).served.requests.close();
+    for (let t = 0; t < 5_000 && parted.serveState().bound; t += 20) await wait(20);
+    return parted.serveState();
+  };
+  const within = (p: Promise<string>, ms: number) => Promise.race([p, wait(ms).then(() => "still waiting")]);
+  const partedBound = await adoptBy(parted), slow = await held();
+  const next = await within(adoptBy(parted), 20_000), since = performance.now(), nextState = parted.serveState(), whileHeld = inventory();
+  check("a new bind answers while the one before it still runs a call", partedBound === "bound" && next === "bound" && nextState.bound && nextState.state.reached === false, { partedBound, next, nextState });
+  for (let t = 0; t < 70_000 && parted.serveState().bound; t += 100) await wait(100);
+  const limit = { state: parted.serveState(), after: performance.now() - since };
+  slow.finish();
+  const slowReply = await slow.reply;
+  check("a bind that nothing reaches ends after its 60 seconds, also while the one before it still runs a call, and that call then finishes",
+    !limit.state.bound && /no request of the space reached it within 60 seconds of its bind/.test(limit.state.cause) && limit.after < 62_000 && slowReply.ok, { limit, slowReply });
+
+  for (let t = 0; t < 5_000 && /unsettled/.test(inventory()); t += 20) await wait(20);
+  check("the connection inventory is unsettled while a bind is under way and until the replaced one has closed its connections, and lists the store's two after that",
+    /unsettled: artifacts: a bind is under way/.test(atBound) && /unsettled: artifacts: an earlier bind is still retiring/.test(whileHeld)
+      && inventory() === "artifact-data,artifact-sweeper", { atBound, whileHeld, after: inventory() });
+
+  const afresh = await adoptBy(parted), cut = await held(), cutState = await loseRequests(), rebound = await within(adoptBy(parted), 20_000);
+  cut.finish();
+  const cutReply = await cut.reply;
+  check("a bind whose request connection is lost is unbound at once and says why; a call it still ran does nothing, and the next bind serves without waiting for it",
+    afresh === "bound" && !cutState.bound && /its request connection is closed for good/.test(cutState.cause) && rebound === "bound"
+      && !cutReply.ok && cutReply.error?.code === "unavailable" && cutReply.error.outcome === "not-executed", { afresh, cutState, rebound, cutReply });
+  const last = await held();
+  await loseRequests();
+  const closing = parted.close().then(() => "closed"), closedEarly = await within(closing, 1_000);
+  last.finish();
+  check("a close after such a loss waits for the call that still runs", closedEarly === "still waiting" && await closing === "closed" && !(await last.reply).ok, { closedEarly });
 } catch (e) {
   check("the cell ran to completion", false, (e as Error).stack ?? String(e));
 } finally {

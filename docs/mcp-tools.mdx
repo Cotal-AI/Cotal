@@ -529,7 +529,7 @@ No arguments.
 
 *fetch an attached artifact*
 
-Fetch an artifact attached in a channel you may read, and save it in your workspace. Give its digest (`sha256:<64 hex>`) and the channel. The bytes are checked against the digest before anything is written. The file is saved private to you at `.cotal/attachments/<hex>/<name>` under your workspace, and the reply gives its path, name, media type and size. An image (PNG, JPEG, GIF or WebP) up to 2 MiB is also returned as an image where your host shows tool images; otherwise read it from the path.
+Fetch an artifact attached in a channel you may read, and save it in your workspace. Give its digest (`sha256:<64 hex>`) and the channel. The file is saved private to you at `.cotal/attachments/<hex>/<name>` under your workspace, once its bytes are checked against the digest. The reply gives its path, name, media type and size. An image (PNG, JPEG, GIF or WebP) up to 2 MiB is also returned as an image where your host shows tool images; otherwise read it from the path.
 
 * **Side-effect:** saves a file in your workspace.
 * **Available:** capability-gated: only for personas declaring `capabilities: [artifacts]`, with no open-mode exception, since open mode serves no [artifacts](artifacts.mdx) endpoint. A session started outside a manager has no workspace root, so the tool refuses there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`.
