@@ -56,7 +56,7 @@ export const DIRECT = Object.freeze({
   unfinished: "put-commit: the upload could not be finished; begin again",
   proofFailed: "the artifact store failed its last proof; an operator must check it",
   linkTooBig: "the link reply does not fit the broker's message limit",
-  unproved: "the daemon cannot verify right now that this space's artifacts are in the bound store; it repairs its index within minutes, retry then",
+  unproved: "the daemon cannot verify right now that this space's artifacts are in the bound store; retry after it has repaired its index",
 });
 
 const SAFE = { contentType: "application/octet-stream", contentDisposition: "attachment", cacheControl: "private, no-store" } as const;

@@ -121,9 +121,9 @@ tag.
 
 On a direct store, one of the rows is the generation marker, which says that the index belongs to that
 store. If something overwrites or deletes it, the daemon opens, lists, attaches and pins no file of that
-space until it has put the marker back: at the next upload or sweep, five minutes at most, or from its
-other rows before it serves after a restart. Until then those calls answer `unavailable`, and the
-daemon reports the index as inconsistent.
+space until it has put the marker back: at the next upload or sweep, or from its other rows before it
+serves after a restart. The sweep is scheduled every five minutes. Until then those calls answer
+`unavailable`, and the daemon reports the index as inconsistent. Retry after the repair.
 
 A position is only as fresh as the stream it is in. If the broker's own data is put back to an earlier
 point, the index is as it was then, removed attachments included.
