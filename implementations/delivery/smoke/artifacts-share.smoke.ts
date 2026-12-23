@@ -53,7 +53,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 91;
+const EXPECTED_CELLS = 100;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -330,7 +330,7 @@ async function run(kind: Kind): Promise<void> {
   const sweep = (offset: number, locks: Pick<DigestLocks, "run" | "ifFree"> = new DigestLocks(), hold?: (point: string, digest: string) => Promise<void>) => sweepOnce({ ...(hold ? { hold } : {}), space, objects, kv: sweepKv, locks: locks as DigestLocks, fence: () => {}, emit: (e) => { events.push(JSON.stringify(e)); if (e.event === UNCONFIRMED_COMMIT_EVENT) unconfirmed.push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
 
   // ---- the handlers, held inside the digest's lock ----
-  const index = new ArtifactIndex(await servedIndex(data, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE));
+  const dataKv = await servedIndex(data, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE), index = new ArtifactIndex(dataKv);
   const at: Partial<Record<string, () => Promise<void>>> = {};
   let running: string | undefined = ben.who.lifecycleUid, chat: ChatEntryForConfirm | undefined, ahead = 0;
   const reached = async (point: string) => { const run = at[point]; delete at[point]; await run?.(); };
@@ -421,6 +421,12 @@ async function run(kind: Kind): Promise<void> {
     const foreign = await giveArtifact(ann.ep, broken(0, new ShareUnconfirmed(op(second, ben), new Error("of another file"))), meta, op(second, ben).to).then(() => undefined, (e: EpEnvelopeError) => ({ outcome: e.outcome, details: e.details, share: e instanceof ShareUnconfirmed }));
     cell("a file that is given says not-executed when the daemon's commands could not be read, and executed when what fails after the upload never asked for the share; what the file's source says of another share is not passed on as this one's",
       /^\S+ not-executed /.test(unresolved) && noRecipient.startsWith("unavailable executed the file was uploaded and not shared: ") && foreign?.outcome === "not-executed" && foreign.details === undefined && !foreign.share, { unresolved, noRecipient, foreign });
+    // The daemon's commands are known by now. What stops these calls comes after that and before the publish.
+    const asked = { digest: second, ref: "ab".repeat(16) }, own = Object.freeze(new Error("the caller's own"));
+    const invoke = (opts: object) => ann.ep.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, asked, opts).then((r) => r.reply.error?.code, (e: unknown) => e);
+    const known = await invoke({}), noBudget = await invoke({ deadlineMs: 5000.5 }), thrownByCaller = await invoke({ fitArgs: () => { throw own; } });
+    cell("a call that is refused before its command is published says not-executed, also when the daemon's commands were known, and an error that the caller's own code throws comes back as it is",
+      known === "not-found" && noBudget instanceof EpEnvelopeError && noBudget.code === "bad-request" && noBudget.outcome === "not-executed" && thrownByCaller === own, { known, noBudget, thrownByCaller });
   }
   {
     const waited = await put(ann, randomBytes(40)), moved = op(waited, ben), unnamed = { ...op(waited, ben), to: { owner: ben.who.owner, actor: ben.who.actor } };
@@ -635,6 +641,15 @@ async function run(kind: Kind): Promise<void> {
     const after = [(await rowOf(sharePlace(two.o.ref)))?.operation, ((await index.readShare(sharePlace(two.o.ref), d)) as AttachmentRow).state];
     cell("taking a share back leaves an index row that another daemon wrote since, and the index row of a share that a stopped daemon had ended goes when it is ended again or with the next sweep",
       rolledBack.every(Boolean) && one.left && two.left && endedAgain === "DEL" && after.join() === "DEL,expired", { rolledBack, one, two, endedAgain, after });
+    const ending = await put(ann, randomBytes(69)), unread = op(ending, ben), indexKey = attachmentIndexKey(ending, sharePlace(unread.ref)), get = dataKv.attach.get.bind(dataKv.attach);
+    await share(ann, unread);
+    dataKv.attach.get = (key) => key === indexKey ? Promise.reject(new Error("the read broke off")) : get(key);
+    const endedAnyway = await refusal(verbs.unshare(scope)(ctx(ben, { digest: ending, ref: unread.ref })));
+    dataKv.attach.get = get;
+    const closedNow = await refusal(fetchArtifact(ben.ep, ending, { ref: unread.ref })), rowLeft = (await sweepKv.attach.one(indexKey))?.operation;
+    await sweep(0);
+    cell("a share can be ended when its index row cannot be read, and the next sweep removes that row",
+      endedAnyway === "ok" && closedNow === closed("fetch-begin") && rowLeft === "PUT" && (await sweepKv.attach.one(indexKey))?.operation === "DEL", { endedAnyway, closedNow, rowLeft });
   }
 
   // ---- another daemon, which does not share the sweep's locks, still answers ----
@@ -654,6 +669,23 @@ async function run(kind: Kind): Promise<void> {
     const told = events.filter((e) => e.includes(d));
     cell("a file that another daemon shares while the sweep judges its upload is not reported as unconfirmed",
       cut?.endsWith("the daemon stopped") === true && told.length === 0 && await index.readReservation(d, as(ann)) === undefined && await opens(ben, d, o.ref), { cut, told });
+    // The same, and the evidence cannot be read once the reservation is gone.
+    const unread = await put(ann, randomBytes(62)), scanRows = sweepKv.attach.scan.bind(sweepKv.attach);
+    rows.delete = async (key, opts) => {
+      const marker = await remove(key, opts);
+      if (key === principalDigestKey(unread, as(ann))) sweepKv.attach.scan = (filter, how) => {
+        if (filter !== digestSharesFilter(unread)) return scanRows(filter, how);
+        sweepKv.attach.scan = scanRows;
+        return Promise.reject(new Error("the scan broke off"));
+      };
+      return marker;
+    };
+    await sweep(ARTIFACT_RESERVATION_TTL_MS + HOUR);
+    Object.assign(sweepKv.attach, { scan: scanRows });
+    rows.delete = remove;
+    const toldUnread = events.filter((e) => e.includes(unread));
+    cell("when the records cannot be read again after the reservation went, the sweep says that it is not known",
+      JSON.stringify(toldUnread) === JSON.stringify(event(UNDECIDED_COMMIT_EVENT, unread)), toldUnread);
   }
   if (!direct) {
     // The share is made once the sweep has decided to remove the file, or the sweep runs once the share has read all it needs.
@@ -669,6 +701,49 @@ async function run(kind: Kind): Promise<void> {
     const nothing = [await index.readShare(sharePlace(after.ref), lateStored), (await sweepKv.attach.one(attachmentIndexKey(lateStored, sharePlace(after.ref))))?.operation, await objects.stat(lateStored)];
     cell("a share that another daemon makes once the sweep has decided to remove the file keeps the file, and its sharer still holds it; one that writes after the file was removed is refused and leaves nothing; a value that the daemon did not write keeps no file in an index row's place",
       shared === "ok" && kept.join() === "true,ok" && refused === "permission-denied unknown share: not authorized for that file" && nothing[0] === undefined && nothing[1] === "DEL" && nothing[2] === undefined && await objects.stat(late) === undefined && await objects.stat(foreign) === undefined && (await refusal(share(ann, tooLate))).startsWith("permission-denied"), { shared, kept, refused, nothing });
+
+    // The sweep begins between the two rows of a share that another daemon writes, and removes the first one.
+    const between = await put(ann, randomBytes(63)), cutRow = op(between, ben), cutIndex = attachmentIndexKey(between, sharePlace(cutRow.ref)), putRow = dataKv.attach.put.bind(dataKv.attach);
+    let sweeping: Promise<unknown> = Promise.resolve(), answered: () => void = () => {};
+    const answer = new Promise<void>((resolve) => { answered = resolve; });
+    dataKv.attach.put = async (key, row, opts) => {
+      const revision = await putRow(key, row, opts);
+      if (key === cutIndex) await new Promise<void>((decided) => { sweeping = sweep(lapsed, undefined, async (point, d) => { if (point === "reclaim-decided" && d === between) { decided(); await answer; } }).finally(decided); });
+      return revision;
+    };
+    const written = await refusal(verbs.share(scope)(ctx(ann, cutRow)));
+    dataKv.attach.put = putRow;
+    answered();
+    await sweeping;
+    const indexGone = (await sweepKv.attach.one(cutIndex))?.operation;
+    await sweep(lapsed);
+    cell("a share whose index row the sweep removed while another daemon was making it keeps the file, and its sharer still holds it",
+      written === "ok" && indexGone === "DEL" && await opens(ben, between, cutRow.ref) && await refusal(share(ann, op(between, ben))) === "ok", { written, indexGone });
+
+    // The sweep has taken the possessions and then cannot read the rows. One file was shared just before.
+    const heldFile = await put(ann, randomBytes(64)), unused = await put(ann, randomBytes(65)), byBoth = op(heldFile, ben), scanAll = sweepKv.attach.scan.bind(sweepKv.attach);
+    let made: string | undefined, meanwhile: string | undefined;
+    const failed = await refusal(sweep(lapsed, undefined, async (point, d) => {
+      if (point === "reclaim-decided" && d === heldFile) made = await refusal(verbs.share(scope)(ctx(ann, byBoth)));
+      if (point === "possessions-taken" && d === heldFile) meanwhile = await refusal(verbs.share(scope)(ctx(ann, op(heldFile, ben))));
+      if (point === "possessions-taken") sweepKv.attach.scan = (filter, how) => filter === undefined ? Promise.reject(new Error("the scan broke off")) : scanAll(filter, how);
+    }));
+    Object.assign(sweepKv.attach, { scan: scanAll });
+    const takenRows = [(await sweepKv.possess.one(principalDigestKey(heldFile, as(ann))))?.operation, (await sweepKv.possess.one(principalDigestKey(unused, as(ann))))?.operation, await objects.stat(unused) !== undefined];
+    const stillOpens = await opens(ben, heldFile, byBoth.ref);
+    await sweep(lapsed);
+    const repaired = [await refusal(verbs.share(scope)(ctx(ann, byBoth))), await refusal(share(ann, op(heldFile, ben))), await refusal(share(ann, op(unused, ben)))];
+    const leftOver = (await sweepKv.possess.scan()).filter((e) => e.taken !== undefined).length;
+    cell("a sweep that cannot read the rows once it has taken the possessions removes nothing, and the next one gives them back for a file that is shared and removes one that nothing uses; until then its holder is asked to wait",
+      failed.endsWith("the scan broke off") && made === "ok" && meanwhile?.startsWith("unavailable not-executed share: the server is deciding") === true && takenRows.join() === "DEL,DEL,true" && stillOpens
+        && repaired.join() === "ok,ok,permission-denied not-executed share: not authorized for that file" && await objects.stat(unused) === undefined && leftOver === 0, { failed, made, meanwhile, takenRows, stillOpens, repaired, leftOver });
+
+    // The file is removed and put again while a first share of it is being made.
+    const bytes = randomBytes(67), first = await put(ann, bytes), forTheOld = op(first, ben);
+    at["recipient-read"] = async () => { await sweep(lapsed); await put(ann, bytes); };
+    const stale = await refusal(verbs.share(scope)(ctx(ann, forTheOld)));
+    cell("a first share of a file that was removed and put again meanwhile is refused and leaves nothing, and the new file can be shared",
+      stale === "permission-denied unknown share: not authorized for that file" && await index.readShare(sharePlace(forTheOld.ref), first) === undefined && await refusal(share(ann, op(first, ben))) === "ok", { stale });
   }
 }
 
@@ -678,7 +753,7 @@ try {
   if (!up) throw new Error(`nats-server did not come up on ${port}`);
   for (const kind of Object.keys(spaces) as Kind[]) await run(kind);
 } catch (e) {
-  check("the suite ran to completion", false, (e as Error).stack ?? String(e));
+  check("the suite ran to completion", false, (e as Error).stack ?? JSON.stringify(e));
 } finally {
   for (const ep of endpoints) await ep.stop().catch(() => {});
   for (const c of conns) await c.close().catch(() => {});

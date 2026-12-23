@@ -40,6 +40,8 @@ export interface IndexEntry {
    *  a refused one it names another store than the bound one. */
   readonly store?: string;
   readonly operation: "PUT" | "DEL" | "PURGE" | "REFUSED";
+  /** On a deletion marker that {@link IndexRows.take} left: the row it took. */
+  readonly taken?: object;
   /** The row. Throws unless the operation is `PUT`. */
   json<T>(): T;
 }
@@ -126,11 +128,20 @@ interface Bound {
 export class IndexRows {
   constructor(private readonly o: Bound) {}
 
+  /** The row that {@link take} left in a deletion marker. */
+  private taken(e: KvEntry): object | undefined {
+    const own = e.operation === "DEL" && e.value.byteLength > 0 ? this.o.seal.open(this.o.at, e.key, e.revision, e.value) : undefined;
+    return own?.store === this.o.seal.store && typeof own.row.taken === "object" && own.row.taken !== null ? own.row.taken : undefined;
+  }
+
   private entry(e: KvEntry, anyStore: boolean): IndexEntry {
     const at = { key: e.key, revision: e.revision };
     const none = (operation: "DEL" | "PURGE" | "REFUSED", store?: string): IndexEntry =>
       ({ ...at, operation, ...(store === undefined ? {} : { store }), json: () => { throw new Error(`artifact index key ${e.key} holds no row (${operation})`); } });
-    if (e.operation !== "PUT") return none(e.operation);
+    if (e.operation !== "PUT") {
+      const taken = this.taken(e);
+      return { ...none(e.operation), ...(taken === undefined ? {} : { taken }) };
+    }
     const own = this.o.seal.open(this.o.at, e.key, e.revision, e.value);
     if (own === undefined || (!anyStore && own.store !== this.o.seal.store)) return none("REFUSED", own?.store);
     return { ...at, operation: "PUT", store: own.store, json: <T>() => own.row as T };
@@ -181,17 +192,23 @@ export class IndexRows {
     return this.publish(key, opts, undefined);
   }
 
+  /** Delete the row of `e` at its revision, and keep it in the deletion marker, so that it can be written back also
+   *  after this process has ended. To every reader, an older one too, the key holds no row. */
+  take(e: IndexEntry, guard: Guard): Promise<number> {
+    return this.publish(e.key, { guard, previousSeq: e.revision }, (seq) => this.o.seal.seal(this.o.at, e.key, seq, { taken: e.json<object>() }), true);
+  }
+
   /** One message on `key`. A row (`payload`) names the sequence it lands at, so it publishes only while
    *  the stream ends where this write last read it. When the stream moved, the end is read again and the
    *  write repeated; when it did not, the refusal is about the key, and it is the caller's. */
-  private publish(key: string, opts: { guard: Guard; previousSeq?: number }, payload: ((seq: number) => Uint8Array) | undefined): Promise<number> {
+  private publish(key: string, opts: { guard: Guard; previousSeq?: number }, payload: ((seq: number) => Uint8Array) | undefined, marker = payload === undefined): Promise<number> {
     const { js, tail, name } = this.o;
     const subject = `$KV.${name}.${key}`;
     return tail.run(async () => {
       for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt++) {
         const last = payload === undefined ? undefined : tail.last ?? await this.streamEnd();
         const h = headers();
-        if (payload === undefined) h.set("KV-Operation", "DEL");
+        if (marker) h.set("KV-Operation", "DEL");
         opts.guard();
         try {
           const ack = await js.publish(subject, payload === undefined ? new Uint8Array(0) : payload(last! + 1), {

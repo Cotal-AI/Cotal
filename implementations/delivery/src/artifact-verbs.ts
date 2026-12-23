@@ -123,9 +123,12 @@ const SHARE_CLOSED = "nothing is shared with you under that ref";
 /** The one answer of `share` for a file that the caller does not hold, whatever stands under its ref. */
 const notYourFile = () => notExecuted("permission-denied", "share: not authorized for that file");
 
+/** A file of the caller's that the sweep is about to remove or to keep. */
+const beingRemoved = (command: string) => notExecuted("unavailable", `${command}: the server is deciding whether to remove that file, which nothing uses; ask again in some minutes, or upload it again`);
+
 /** A file that a caller holds: its possession row, and the stored object that row counts for. */
 interface Held {
-  possession: NonNullable<Awaited<ReturnType<ArtifactIndex["readPossession"]>>>;
+  possession: Exclude<Awaited<ReturnType<ArtifactIndex["readPossession"]>>, "taken" | undefined>;
   record: NonNullable<Awaited<ReturnType<ArtifactStoreSpace["stat"]>>>;
 }
 
@@ -389,6 +392,7 @@ export class ArtifactVerbs {
   private async possessed(command: string, caller: Caller, digest: string, refused: () => EpEnvelopeError): Promise<Held> {
     const { index, objects } = this.stores(command);
     const possession = await index.readPossession(digest, caller);
+    if (possession === "taken") throw beingRemoved(command);
     if (possession === undefined) throw refused();
     // No attachment is ever created for swept bytes (plan section 6).
     const record = await objects.stat(digest);
@@ -416,11 +420,13 @@ export class ArtifactVerbs {
     // too: a claim that landed meanwhile, on any daemon, rolls the insert back.
     if (inserted !== undefined) {
       const after = await index.readPossession(digest, caller);
-      const stillKept = record.epoch === undefined
-        || ((after?.value as { pointerEpoch?: string } | undefined)?.pointerEpoch === record.epoch && (await objects.stat(digest))?.epoch === record.epoch);
-      if (after === undefined || !stillKept) {
+      const held = after === undefined || after === "taken" ? undefined : after.value as { pointerEpoch?: string };
+      const stillKept = held !== undefined && (record.epoch !== undefined
+        ? held.pointerEpoch === record.epoch && (await objects.stat(digest))?.epoch === record.epoch
+        : share === undefined || (await objects.stat(digest))?.commitId === record.commitId);
+      if (!stillKept) {
         await index.rollbackAttach(place, digest, inserted, guard);
-        throw refused();
+        throw after === "taken" ? beingRemoved(command) : refused();
       }
     } else if (share !== undefined) return undefined;
     // A share, and a direct store's confirm, consume only the reservation of the possession that
@@ -494,7 +500,8 @@ export class ArtifactVerbs {
     const fence = writeFence(scope);
     await this.locked("unshare", args.digest, async () => {
       const place = sharePlace(args.ref);
-      const indexed = await index.indexRowAt(place, args.digest);
+      // Only for the clean-up below, which the sweep does where this fails.
+      const indexed = await index.indexRowAt(place, args.digest).catch(() => undefined);
       const row = await index.readAttachment(place, args.digest);
       if (row === undefined || endOf(row.value, caller) === undefined) throw notExecuted("not-found", `unshare: ${SHARE_CLOSED}`);
       if (row.value.state === "attached") await index.end(place, args.digest, row, this.now(), fence.guard);
@@ -522,9 +529,9 @@ export class ArtifactVerbs {
       const epoch = this.deps.direct?.() !== undefined ? (await this.stores("pin").objects.stat(args.digest))?.epoch : undefined;
       if (row.value.objectEpoch !== epoch) throw refused();
       const p = await index.readPossession(args.digest, caller);
-      const possessed = p !== undefined && (epoch === undefined ? this.deps.direct?.() === undefined : (p.value as { pointerEpoch?: string }).pointerEpoch === epoch);
+      const possessed = p !== undefined && p !== "taken" && (epoch === undefined ? this.deps.direct?.() === undefined : (p.value as { pointerEpoch?: string }).pointerEpoch === epoch);
       const holds = possessed || row.value.confirmerLifecycleUid === caller.uid;
-      if (!holds) throw refused();
+      if (!holds) throw p === "taken" ? beingRemoved("pin") : refused();
       await index.pin(channel, args.digest, row, fence.guard);
     });
     fence.reply("the pin reply");

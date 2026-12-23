@@ -21,10 +21,9 @@
  *     first, then its index row (S19). An index row with nothing stored in its attachment's place is deleted
  *     too: a daemon that stops between the two leaves it.
  *  3 and 4. A digest the store holds anything for, or with possession rows, that has no live attachment
- *     and no live reservation, is reclaimed: its possession rows, then its commit record, then its
- *     bytes. Absence is read by two completeness-proven scans under the lock: the digest index
- *     `=d.<digestToken>.>` and the reservation family `<digestToken>.>`. A channel row whose index row is
- *     missing holds its digest too, from one scan of the channel rows before these passes. A store that
+ *     and no live reservation, is reclaimed ({@link reclaim}): its possession rows are taken, it is judged
+ *     again, and then its commit record goes and then its bytes. What holds a digest is read from the
+ *     attachment rows themselves, never from their index rows, which this sweep and others delete. A store that
  *     takes bytes directly runs its own passes here instead (`artifact-direct-sweep.ts`), claim first.
  *
  * A refused value (`artifact-index-rows.ts`) on an attachment or a reservation keeps bytes, because the
@@ -35,9 +34,9 @@
  * two removal steps. It reads no object bytes and writes none.
  */
 import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
-import { isStored, type IndexEntry, type IndexSet } from "./artifact-index-rows.js";
+import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
-import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyPlace, isIndexKey, parseAttachmentKey, parseIndexKey } from "./artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestOfToken, digestPrincipalFilter, isIndexKey, parseAttachmentKey, parseIndexKey } from "./artifact-keys.js";
 import { attachedFrom, attachmentsByDigest, channelHolds, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
@@ -61,9 +60,9 @@ export interface SweepDeps {
   /** One audit event for a lapsed reservation. */
   emit: (event: { event: typeof UNCONFIRMED_COMMIT_EVENT | typeof UNDECIDED_COMMIT_EVENT; digest: string; principal: string; lifecycleUid: string }) => void;
   now?: () => number;
-  /** Ordered test barriers, awaited under the digest lock: after the reclaim decision, and between the
-   *  commit record's removal and the bytes'. Absent in a running daemon. */
-  hold?: (point: "reclaim-decided" | "between-purges", digest: string) => Promise<void>;
+  /** Ordered test barriers, awaited under the digest lock: after the reclaim decision, after its possessions were
+   *  taken, and between the commit record's removal and the bytes'. Absent in a running daemon. */
+  hold?: (point: "reclaim-decided" | "possessions-taken" | "between-purges", digest: string) => Promise<void>;
 }
 
 export interface SweepReport {
@@ -95,26 +94,71 @@ async function dropOrphanIndexRow(deps: SweepDeps, key: string): Promise<void> {
   });
 }
 
-/** Take the possessions of `digest` away before its bytes, or answer false because it is in use again. Until its own
- *  serving ends, another daemon may attach this file or put it again, and it does not wait for this lock. It writes
- *  an index row or a reservation first and reads or writes the possession after that. So the possessions go first
- *  here, and then those rows are read again: either that daemon finds no possession and takes its attachment back,
- *  or its row is seen here and the possessions are written back. */
-async function claim(deps: SweepDeps, digest: string): Promise<boolean> {
-  const { attach, possess, reserve } = deps.kv;
-  const taken: { from: IndexEntry; marker: number }[] = [];
-  let free = true;
-  for (const from of await possess.live(digestPrincipalFilter(digest))) {
-    try { taken.push({ from, marker: await possess.delete(from.key, { guard: () => deps.fence("the possession row delete"), previousSeq: from.revision }) }); }
-    catch (err) { if (!isCasLoss(err)) throw err; free = false; break; }
-  }
-  // The index rows that were here before are deleted by now; a refused value is none and keeps no bytes.
-  if (free && (await attach.live(digestIndexFilter(digest))).length === 0 && !(await reserve.scan(digestPrincipalFilter(digest))).some(isStored)) return true;
-  for (const { from, marker } of taken) {
-    try { await possess.put(from.key, from.json<PossessionRow>(), { guard: () => deps.fence("the possession row put back"), previousSeq: marker }); }
+/** Write the possessions of `digest` that a sweep took back into their places. One put there since stays. */
+async function putBack(deps: SweepDeps, digest: string): Promise<void> {
+  for (const e of await deps.kv.possess.scan(digestPrincipalFilter(digest))) {
+    if (e.taken === undefined) continue;
+    try { await deps.kv.possess.put(e.key, e.taken, { guard: () => deps.fence("the possession row put back"), previousSeq: e.revision }); }
     catch (err) { if (!isCasLoss(err)) throw err; }
   }
-  return false;
+}
+
+const reserved = async (deps: SweepDeps, digest: string) => (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some(isStored);
+
+/** Passes 3 and 4 on a store that this service writes: remove every file that nothing holds.
+ *
+ *  Until its own serving ends, another daemon may attach or share a file here, and it does not wait for this lock.
+ *  It writes its row first and reads the possession after that. So the possessions are taken first here, and the
+ *  rows are read after that: either that daemon finds no possession and takes its row back, or its row is seen here
+ *  and the possessions are put back. A taken possession is a deletion marker that keeps its row, so where this pass
+ *  stops, the next one decides again. The markers lose their rows before the first byte goes. */
+async function reclaim(deps: SweepDeps, report: SweepReport): Promise<void> {
+  const { attach, possess } = deps.kv;
+  const candidates = new Set<string>(), takenBefore = new Set<string>();
+  for (const e of await possess.scan()) {
+    if (e.operation !== "PUT" && e.taken === undefined) continue;
+    const digest = splitPrincipalKey(e.key)?.digest;
+    if (digest === undefined) continue;
+    candidates.add(digest);
+    if (e.taken !== undefined) takenBefore.add(digest);
+  }
+  for (const d of await deps.objects.digests()) candidates.add(d);
+
+  const held = await channelHolds(attach);
+  const free: string[] = [];
+  for (const digest of candidates) {
+    await deps.locks.run(digest, async () => {
+      if (held.has(digest) || await reserved(deps, digest)) {
+        if (takenBefore.has(digest)) await putBack(deps, digest);
+        return;
+      }
+      await deps.hold?.("reclaim-decided", digest);
+      for (const e of await possess.live(digestPrincipalFilter(digest))) {
+        try { await possess.take(e, () => deps.fence("taking the possession row")); }
+        catch (err) { if (!isCasLoss(err)) throw err; }
+      }
+      await deps.hold?.("possessions-taken", digest);
+      free.push(digest);
+    });
+  }
+  if (free.length === 0) return;
+
+  const heldNow = await channelHolds(attach);
+  for (const digest of free) {
+    await deps.locks.run(digest, async () => {
+      const rows = await possess.scan(digestPrincipalFilter(digest));
+      // A possession that is there now was written since, by an upload.
+      if (heldNow.has(digest) || rows.some((e) => e.operation === "PUT") || await reserved(deps, digest)) return putBack(deps, digest);
+      for (const e of rows) {
+        if (e.taken !== undefined && !(await deleteAt(possess, e.key, e.revision, deps.fence, "the possession row delete"))) return putBack(deps, digest);
+      }
+      // The store runs the fence immediately before each removal's effect (E18).
+      await deps.objects.removeRecord(digest, deps.fence);
+      await deps.hold?.("between-purges", digest);
+      await deps.objects.removeBytes(digest, deps.fence);
+      report.digestsReclaimed++;
+    });
+  }
 }
 
 /** One sweep, all four passes. */
@@ -147,8 +191,8 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       report.reservationsDeleted++;
       if (finished === false || used === true) return;
       // Another daemon does not wait for this lock, and may have attached the file since the rows were read. The
-      // reservation is gone, so where they cannot be read again the first answer stands.
-      const usedNow = await attachedFrom(deps.kv.attach, k.digest, live.reservationId, attachments?.get(k.digest) ?? []).catch(() => used);
+      // reservation is gone, so no later sweep judges this upload: when they cannot be read again, it is not known.
+      const usedNow = await attachedFrom(deps.kv.attach, k.digest, live.reservationId, attachments?.get(k.digest) ?? []).catch(() => undefined);
       if (usedNow === true) return;
       const unconfirmed = finished === true && usedNow === false;
       deps.emit({ event: unconfirmed ? UNCONFIRMED_COMMIT_EVENT : UNDECIDED_COMMIT_EVENT, digest: k.digest, principal: k.principal, lifecycleUid: k.lifecycleUid });
@@ -202,34 +246,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
     return report;
   }
 
-  // Passes 3 and 4: every digest anything names, reclaimed when nothing live holds it.
-  const candidates = new Set<string>();
-  for (const e of await deps.kv.possess.live()) { const k = splitPrincipalKey(e.key); if (k) candidates.add(k.digest); }
-  for (const d of await deps.objects.digests()) candidates.add(d);
-  const holds = await channelHolds(deps.kv.attach);
-  for (const digest of candidates) {
-    await deps.locks.run(digest, async () => {
-      const attached = (await deps.kv.attach.scan(digestIndexFilter(digest))).filter(isStored);
-      for (const idx of attached) {
-        // An index row whose channel row is not live is an orphan (S19): delete it, then judge again.
-        let place: string;
-        try { place = indexKeyPlace(digest, idx.key); } catch { continue; }
-        const row = await deps.kv.attach.one(attachmentKey(place, digest));
-        // An expired tombstone holds nothing: only an `attached` row, or a refused one, keeps the bytes.
-        if (row?.operation === "REFUSED" || (row?.operation === "PUT" && row.json<AttachmentRow>().state === "attached")) return;
-        // One written again since the scan belongs to an attachment being made: judge the digest next pass.
-        if (idx.operation === "PUT" && !(await deleteAt(deps.kv.attach, idx.key, idx.revision, deps.fence, "the orphan index delete"))) return;
-      }
-      if (holds.has(digest) || (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some(isStored)) return;
-      await deps.hold?.("reclaim-decided", digest);
-      if (!(await claim(deps, digest))) return;
-      // The store runs the fence immediately before each removal's effect (E18).
-      await deps.objects.removeRecord(digest, deps.fence);
-      await deps.hold?.("between-purges", digest);
-      await deps.objects.removeBytes(digest, deps.fence);
-      report.digestsReclaimed++;
-    });
-  }
+  await reclaim(deps, report);
   return report;
 }
 

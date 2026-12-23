@@ -276,6 +276,8 @@ export async function invokeCommand(
     minEpoch?: number;
     /** Size the args inside each attempt against that attempt's own frame (see {@link EpArgsFit}). */
     fitArgs?: EpArgsFit;
+    /** Called right before each attempt is published. */
+    onPublish?: () => void;
   },
 ): Promise<EpAttributedReply> {
   const resolved = service.commands.get(command);
@@ -347,6 +349,7 @@ export async function invokeCommand(
     signal: opts.signal,
     ...(opts.minEpoch !== undefined ? { minEpoch: opts.minEpoch } : {}),
     ...(opts.fitArgs ? { fitArgs: opts.fitArgs } : {}),
+    ...(opts.onPublish ? { onPublish: opts.onPublish } : {}),
     ...(resolved.projectedForms ? { projectedForms: resolved.projectedForms } : {}),
     currentEpoch: opts.currentEpoch ?? describeBound,
     // What the currency hook returns decides how a stale-epoch refusal is worded and marked: the

@@ -474,8 +474,10 @@ export class EndpointControlPlane {
    *  within the original deadline. A second refusal stands. Responder errors and calls that may
    *  have run never trigger this repair.
    *  Errors from the responder come back structurally on the attributed reply
-   *  (`reply.ok === false`); transport/validation refusals throw {@link EpEnvelopeError}. What fails before
-   *  the command was handed to the broker carries the outcome `not-executed`, whatever threw it. */
+   *  (`reply.ok === false`); transport/validation refusals throw {@link EpEnvelopeError}. One that
+   *  is thrown before the command was published, as while the endpoint is resolved, carries the outcome
+   *  `not-executed`. Any other error, such as the reason of an aborted `signal`, is thrown as it is. Without an
+   *  outcome an error does not say whether the command ran. */
   async invokeService(
     endpoint: string,
     command: string,
@@ -486,13 +488,14 @@ export class EndpointControlPlane {
     try {
       return await this.invokeServiceRepaired(endpoint, command, args, opts, call);
     } catch (e) {
-      if (!call.sent && e instanceof Error && e !== opts.signal?.reason && (e as { outcome?: EpEffectOutcome }).outcome === undefined)
+      if (!call.sent && e instanceof EpEnvelopeError && e !== opts.signal?.reason && e.outcome === undefined)
         (e as { outcome?: EpEffectOutcome }).outcome = "not-executed";
       throw e;
     }
   }
 
-  /** {@link invokeService}, which reads from `call` whether the command was handed to the broker. */
+  /** {@link invokeService}. `call.sent` is set right before the command is published, and unset again when that
+   *  attempt says that nothing ran. */
   private async invokeServiceRepaired(
     endpoint: string,
     command: string,
@@ -513,6 +516,7 @@ export class EndpointControlPlane {
       return await this.invokeServiceOnce(endpoint, command, args, opts, call, rebuilding ? deadline : undefined);
     } catch (e) {
       if (e instanceof RegistryDiscoveryError) throw e;
+      if (e instanceof EpEnvelopeError && e.outcome === "not-executed") call.sent = false;
       let failure = e;
       // Nobody listened and nothing ran, so a handle that names no instance may point at one that
       // has since been replaced. Resolve afresh and call once more on the time left. A second
@@ -525,6 +529,7 @@ export class EndpointControlPlane {
           return await this.invokeServiceOnce(endpoint, command, args, { ...opts, deadlineMs: deadline - Date.now() }, call, deadline);
         } catch (again) {
           if (notExecutedUnavailable(again)) this.clearResolvedService(endpoint);
+          if (again instanceof EpEnvelopeError && again.outcome === "not-executed") call.sent = false;
           failure = again;
         }
       }
@@ -611,8 +616,7 @@ export class EndpointControlPlane {
       const deadlineMs = retryDeadline === undefined ? invokeOpts.deadlineMs : retryDeadline - Date.now();
       if (deadlineMs !== undefined && deadlineMs <= 0)
         throw new EpEnvelopeError("deadline-exceeded", "the invocation deadline elapsed before publish", undefined, "not-executed");
-      call.sent = true;
-      return withServiceReplyTracking(nc, () => invokeCommand(nc, this.identity.space, service, command, args, { ...invokeOpts, deadlineMs, signal }));
+      return withServiceReplyTracking(nc, () => invokeCommand(nc, this.identity.space, service, command, args, { ...invokeOpts, deadlineMs, signal, onPublish: () => { call.sent = true; } }));
     };
     // A `failed-precondition` from the resolve is its own refusal, raised before any command was
     // published, so resolving once more is a repair. The repair spends what is left of the same

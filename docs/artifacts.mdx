@@ -113,6 +113,10 @@ that agent as it runs now, and sends it a direct message with the digest and a `
 The sender needs the `artifacts` capability. The recipient needs `artifacts` or `artifacts-read`; with
 `artifacts-read` it opens the file and cannot end the share. The `ref` opens nothing for anyone else.
 
+The artifact store has to tell a stored file from a later one with the same content. The two stores that
+Cotal ships do. With a store adapter that does not, the file is uploaded and the share is refused with
+`failed-precondition`. Sending to a channel works with every store.
+
 A share lasts 14 days. [`cotal_artifact_unshare`](mcp-tools.mdx#cotal_artifact_unshare) ends it before that:
 the sender takes the file back, or the recipient gives it up, for which the recipient needs `artifacts` too. It
 does not recall a copy somebody already saved. A download under way stops at the next part it asks for. On a store

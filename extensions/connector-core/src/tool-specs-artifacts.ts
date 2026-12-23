@@ -280,7 +280,7 @@ export function artifactUnshareSpec(): CotalToolSpecDecl {
     title: "Cotal: take back a file sent to a peer",
     description:
       "End the share of a file you sent to a peer in a direct message, or one a peer sent to you. Nobody can open the file with that `ref` afterwards. " +
-      "The message stays, and so does a copy somebody already saved. A download link the server already handed out works until it expires, within 5 minutes.",
+      "The message stays, and so does a copy somebody already saved. A download link the server already handed out is not revoked: it may work until it expires, within 5 minutes.",
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
     schema: {
       digest: z.string().regex(DIGEST).describe("The file's digest, `sha256:` and 64 lowercase hex digits."),

@@ -123,8 +123,11 @@ export type WriteGuard = (what: string) => void;
 export class ArtifactIndex {
   constructor(private readonly kv: IndexSet) {}
 
-  readPossession(digest: string, caller: Caller) {
-    return live<PossessionRow>(this.kv.possess, principalDigestKey(digest, caller));
+  /** The caller's possession, or `taken` while the sweep holds it and has not yet decided about the file. */
+  async readPossession(digest: string, caller: Caller): Promise<{ value: PossessionRow; revision: number } | "taken" | undefined> {
+    const e = await this.kv.possess.get(principalDigestKey(digest, caller));
+    if (e?.taken !== undefined) return "taken";
+    return e?.operation === "PUT" ? { value: e.json<PossessionRow>(), revision: e.revision } : undefined;
   }
   readReservation(digest: string, caller: Caller) {
     return live<ReservationRow>(this.kv.reserve, principalDigestKey(digest, caller));
