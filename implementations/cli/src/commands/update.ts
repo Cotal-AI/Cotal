@@ -318,7 +318,8 @@ export const updateRuntime: UpdateRuntime = {
 };
 
 export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime): Promise<void> {
-  validateUpdateArguments(args);
+  const packaged = args.values.self === true || args.values.check === true ? packageInstall() : undefined;
+  validateUpdateArguments(args, packaged);
   if (args.values.auto || args.values.notify) {
     const key = args.values.auto ? "auto" : "notify";
     const value = args.positionals[0];
@@ -357,7 +358,6 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
   }
   // One package decision for the whole run: a positively identified Linux package with its worker goes to its system updater, and
   // every other app runtime, a package without its worker included, keeps the app's own update or its refusal.
-  const packaged = args.values.self === true || args.values.check === true ? packageInstall() : undefined;
   const desktopRoot = args.values.self === true && packaged?.kind !== "package" ? desktopRuntimeRoot() : undefined;
   const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => desktopRoot ? updateDesktopRuntime(args, rt, desktopRoot) : updateWithScratch(args, rt, packaged));
   if (args.values.check === true) return run();
@@ -426,7 +426,7 @@ function reportConfigProtectionFailure(rt: UpdateRuntime, version: string, error
 
 async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime, packaged: PackageInstall | undefined): Promise<string | undefined> {
   if (packaged?.kind === "package") {
-    updateThroughSystemUpdater(rt, args.values.check === true ? "check" : "self", packaged.worker, presentationOf(args.values));
+    await updateThroughSystemUpdater(rt, args.values.check === true ? "check" : "self", packaged.worker, presentationOf(args.values));
     return;
   }
   if (packaged?.kind === "worker-absent" && args.values.self === true) throw workerAbsent();
@@ -665,7 +665,7 @@ async function recoverUnderClosure(rt: UpdateRuntime, startup: boolean, flags: s
 }
 
 /** Check mode is installation metadata only; target and mutation inputs are never ignored. */
-export function validateUpdateArguments(args: ParsedArgs): void {
+export function validateUpdateArguments(args: ParsedArgs, packaged?: PackageInstall): void {
   presentationOf(args.values);
   if (args.values["stop-agents"] && args.values.self !== true) throw new CommandFailure("refused", "USAGE_INVALID", "--stop-agents requires `cotal update --self`");
   if (args.values.auto || args.values.notify) {
@@ -677,7 +677,8 @@ export function validateUpdateArguments(args: ParsedArgs): void {
   if (args.values.check === true) {
     if (args.values.self || args.values.space !== undefined || args.values.server !== undefined || args.values.creds !== undefined || args.values.on !== undefined)
       throw new CommandFailure("refused", "USAGE_INVALID", "update --check reads this installation and takes no --self, mesh selection or --on");
-  } else if (args.values.json) throw new CommandFailure("refused", "UNSUPPORTED", "`--json` is only available with `--check`, `--auto` or `--notify`. Use `--plain` for update progress.");
+  } else if (args.values.json && !(args.values.self === true && (packaged ?? packageInstall()).kind === "package"))
+    throw new CommandFailure("refused", "UNSUPPORTED", "`--json` is only available with `--check`, `--auto` or `--notify`. Use `--plain` for update progress.");
 }
 
 function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {

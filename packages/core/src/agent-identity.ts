@@ -117,23 +117,22 @@ export interface AgentChainRecord {
   startChain: AgentChainEntry[];
 }
 
-function chainEntry(entry: unknown): AgentChainEntry | undefined {
-  if (!closed(entry, ["kind", "id"])) return undefined;
+function chainEntry(entry: unknown): AgentChainEntry {
+  if (!closed(entry, ["kind", "id"])) throw new TypeError("startChain entries hold kind and id and nothing else");
   const { kind, id } = entry;
-  if (typeof id !== "string") return undefined;
-  if (kind === "agent" && AGENT_UID.test(id)) return { kind, id };
-  if (kind === "person" && isDerivedOwner(id)) return { kind, id };
-  return undefined;
+  if (kind === "agent" && typeof id === "string" && AGENT_UID.test(id)) return { kind, id };
+  if (kind === "person" && typeof id === "string" && isDerivedOwner(id)) return { kind, id };
+  throw new TypeError("startChain entries are an agent with a permanent agent ID or a person with a person key");
 }
 
 /** The elements of a dense plain array: no hole, no accessor, no extra property, no other prototype. */
 function plainList(value: unknown): unknown[] {
   if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype || Reflect.ownKeys(value).length !== value.length + 1) {
-    throw new TypeError("Expected a dense plain list.");
+    throw new TypeError("startChain must be a dense plain list of entities");
   }
   return Array.from({ length: value.length }, (_, i) => {
     const field = Object.getOwnPropertyDescriptor(value, String(i));
-    if (!field || !field.enumerable || !Object.hasOwn(field, "value")) throw new TypeError("Expected a dense plain list.");
+    if (!field || !field.enumerable || !Object.hasOwn(field, "value")) throw new TypeError("startChain must be a dense plain list of entities");
     const item: unknown = field.value;
     return item;
   });
@@ -143,20 +142,15 @@ function plainList(value: unknown): unknown[] {
  * Read a recorded chain of the agent `agentUid`: nearest starter first, a person only last, no entity
  * twice, never the agent itself. The list must be a dense plain array of closed plain entries.
  * Anything else is an error, since a chain that breaks this is unreadable. The result is a fresh copy.
+ * `agentUid` is `undefined` only for a managed row that records no permanent agent ID. Such a row
+ * cannot name itself, and every other rule holds for it.
  */
-export function parseAgentStartChain(value: unknown, agentUid: string): AgentChainEntry[] {
-  parseAgentUid(agentUid);
-  const chain: AgentChainEntry[] = [];
-  for (const raw of plainList(value)) {
-    const entry = chainEntry(raw);
-    if (!entry) throw new TypeError("Expected a list of closed start chain entries.");
-    chain.push(entry);
-  }
-  const keys = chain.map(entry => `${entry.kind}:${entry.id}`);
-  if (new Set(keys).size !== keys.length || keys.includes(`agent:${agentUid}`) ||
-    chain.some((entry, i) => entry.kind === "person" && i !== chain.length - 1)) {
-    throw new TypeError("Expected a start chain with no repeat, no self and a person only last.");
-  }
+export function parseAgentStartChain(value: unknown, agentUid: string | undefined): AgentChainEntry[] {
+  if (agentUid !== undefined) parseAgentUid(agentUid);
+  const chain = plainList(value).map(chainEntry);
+  if (chain.some((entry, i) => entry.kind === "person" && i !== chain.length - 1)) throw new TypeError("startChain has a person before its last entry");
+  if (new Set(chain.map(entry => `${entry.kind}:${entry.id}`)).size !== chain.length) throw new TypeError("startChain repeats an entity");
+  if (chain.some(entry => entry.kind === "agent" && entry.id === agentUid)) throw new TypeError("startChain names the agent itself");
   return chain;
 }
 

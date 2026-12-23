@@ -1,5 +1,23 @@
 # @cotal-ai/core
 
+## 0.224.5
+
+### Patch Changes
+
+- 98ec88b: The background service can help you sign in to Codex with a browser on another device. This requires Codex 0.118.0 or later and device sign-in enabled in your ChatGPT security settings.
+- e44289b: A credential's recorded source is accepted only in the three forms the protocol allows: the root on its own, a chain of handles with none twice, or one session. A mixed or repeated chain, such as the root together with a session, is now refused when the credential is recorded and when the record is read. No released version writes such a chain.
+
+## 0.224.4
+
+No changes in this release.
+
+## 0.224.3
+
+### Patch Changes
+
+- 464d1f0: A process that imports `@cotal-ai/core` no longer loads Node's HTTP client at start. It is loaded with the first direct artifact upload, which saves 1.7 MB in every agent and command.
+- d1556c8: A space comes online on a connection where the sign-in service answers slowly. A Manager's start gave up when its sign-in proof took longer than 30 seconds, and the next start began again from nothing. It now waits up to 50 seconds. Any other request that asks for a proof still starts with the default of 30 seconds, and `COTAL_IDP_TIMEOUT_MS` still sets both.
+
 ## 0.224.2
 
 No changes in this release.

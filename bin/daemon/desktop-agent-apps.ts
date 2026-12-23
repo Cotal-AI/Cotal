@@ -19,6 +19,8 @@ import type { DaemonPaths } from "./endpoint.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
 import type { SignInAttempt } from "./agent-app-sign-in-attempts.js";
+import { ElsewhereSignInFailure, signInCodexElsewhere } from "./agent-app-sign-in-elsewhere.js";
+import type { AgentAppApproval } from "./protocol.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "./worker-protocol.js";
 import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
@@ -635,6 +637,24 @@ async function finishCodexReplacement(app: Declared, dir: string, detail: string
 
 /** The sentence for a sign-in a cancel stopped, on the service's reply and the bridge's alike. */
 export const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed in.";
+/** The sentence for a sign-in its time limit stopped, on both replies too. */
+export const SIGN_IN_TIMED_OUT = "The sign-in wasn’t finished within 10 minutes, so Cotal stopped it.";
+
+async function signInAgentAppElsewhere(name: string, attempt: SignInAttempt | undefined, approve: ((approval: AgentAppApproval) => void) | undefined): Promise<AgentApp> {
+  const app = declaredApps().find(candidate => candidate.name === name);
+  const declaration = app?.install?.signIn?.elsewhere;
+  if (!app || app.pkg !== OFFICIAL_CONNECTORS.codex || name !== "codex" || declaration?.kind !== "device-code" || !attempt || !approve)
+    throw new ElsewhereSignInFailure("refused", "UNSUPPORTED", "This agent app does not support signing in on another device through the background service.");
+  const path = await accountPath();
+  const [command, ...args] = declaration.argv;
+  if (!(await signInCodexElsewhere(desktopAppBinary(app, command!), args, path, attempt, approve))) {
+    attempt.stoppedByCancel();
+    throw new CommandFailure("refused", "USAGE_INVALID", SIGN_IN_CANCELLED, { native: { code: "CANCELLED" } });
+  }
+  const fresh = await row(app, path);
+  if (fresh.state !== "signed-in") throw new ElsewhereSignInFailure("failed", "OPERATION_FAILED", "Codex did not report that it was signed in. Try signing in again.");
+  return fresh;
+}
 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. Through the service, `attempt` names this
  *  sign-in for `agent-app-sign-in-cancel`. A cancel that comes before Cotal has seen the login's exit kills the login, as
@@ -653,7 +673,7 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean, attemp
     attempt?.stoppedByCancel();
     throw new CommandFailure("refused", "USAGE_INVALID", SIGN_IN_CANCELLED, { native: { code: "CANCELLED" } });
   }
-  if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `sign-in did not finish within 10 minutes and was stopped`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
+  if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", SIGN_IN_TIMED_OUT, { native: { code: "TIMED_OUT", detail: ran.tail.join("\n") } });
   if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install!.title} sign-in stopped with exit code ${ran.code}`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
   return await row(app, path);
 }
@@ -682,7 +702,7 @@ export type AgentAppRequest =
   | { readonly op: "agent-app-install"; readonly name: string; readonly replace?: true }
   | { readonly op: "agent-app-update"; readonly name: string }
   | { readonly op: "agent-app-remove"; readonly name: string }
-  | { readonly op: "agent-app-sign-in"; readonly name: string }
+  | { readonly op: "agent-app-sign-in"; readonly name: string; readonly elsewhere?: true }
   | { readonly op: "agent-app-setup"; readonly name: string; readonly space?: string };
 export type AppManagement = "service" | "local" | "other-copy" | "checking" | "foreground" | "unrecorded-service" | "no-user-services" | "version-conflict" | "older-service";
 type ServiceRefresh = { readonly state: "refreshed" } | { readonly state: "pending"; readonly reason: "agents-running" | "generation-pending" | "unconfirmed" | "another-installation" };
@@ -707,6 +727,8 @@ export function daemonAppApproval(name: string, line: string): string | undefine
     const claude = ["claude.ai", "platform.claude.com", "console.anthropic.com"];
     if (url.username || url.password || url.hash || url.port || url.pathname !== "/oauth/authorize") return undefined;
     if (!(name === "claude" && claude.includes(url.hostname)) && !(name === "codex" && url.hostname === "auth.openai.com")) return undefined;
+    // Claude Code also prints a short address: one value with no name, which stands for the whole request.
+    if (name === "claude" && url.hostname === "claude.ai" && /^\?z-[A-Za-z0-9_-]{43}$/.test(url.search)) return url.href;
     const keys = [...url.searchParams.keys()];
     if (keys.length !== new Set(keys).size || keys.some(key => ![
       "client_id", "redirect_uri", "response_type", "scope", "code_challenge", "code_challenge_method",
@@ -740,7 +762,7 @@ function servicePickup(dirs: readonly string[]) {
 
 /** One host operation core. The bridge may refresh the service after the terminal reply. */
 export async function agentAppRequest(req: AgentAppRequest, management: "service" | "local", progress: Emit, mutation?: AgentAppMutationContext,
-  attempt?: SignInAttempt): Promise<ServiceAppResult> {
+  attempt?: SignInAttempt, approve?: (approval: AgentAppApproval) => void): Promise<ServiceAppResult> {
   if (req.op === "agent-apps") {
     if (management === "local") return { apps: await agentApps(), management };
     if (!req.refresh) return { apps: await agentApps(), management, serviceAppPickup: true };
@@ -750,7 +772,9 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     const dirs = declared.flatMap((app, i) => apps[i]!.state === "missing" ? [] : serviceAppDirs(app, path));
     return { apps, management, serviceAppPickup: true, ...servicePickup(dirs) };
   }
-  if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress, management === "service", attempt) };
+  if (req.op === "agent-app-sign-in") return { app: req.elsewhere
+    ? await signInAgentAppElsewhere(req.name, attempt, approve)
+    : await signInAgentApp(req.name, progress, management === "service", attempt) };
   if (req.op === "agent-app-setup") return { app: await setUpChats(req.name, req.space, progress) };
   if (req.op === "agent-app-update" || req.op === "agent-app-remove") {
     if (!mutation) throw new CommandFailure("refused", "UNSUPPORTED", "This agent app operation requires the background service.");

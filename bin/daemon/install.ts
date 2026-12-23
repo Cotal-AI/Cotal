@@ -634,19 +634,19 @@ export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: stri
 }
 
 /** Validate a present service receipt from persistent state without runtime discovery. Return false only when absent. */
-export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[]): boolean {
+export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[], mode?: "observe"): boolean {
   try { lstatSync(unitReceiptFile(paths)); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     if (process.platform !== "linux" || !existsSync(startupRecoveryParkedReceiptFile(paths))) return false;
     const startupReconcileChild = process.env.COTAL_UPDATE_PARENT === String(process.ppid) && readUpdateRecovery()?.phase === "restoring";
-    assertNoServiceRepair(paths, undefined, startupReconcileChild);
+    assertNoServiceRepair(paths, undefined, mode ?? startupReconcileChild);
     if (!lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return false;
   }
   if (expectedArgv) {
-    const { receipt, plan } = recordedUnit(paths, daemonHome);
+    const { receipt, plan } = recordedUnit(paths, daemonHome, nativeRun, false, mode);
     recordedSourceIdentity(receipt, plan.mechanism, () => [...expectedArgv]);
-  } else installedDaemonIdentity(paths, daemonHome);
+  } else installedDaemonIdentity(paths, daemonHome, undefined, mode);
   return true;
 }
 
@@ -671,8 +671,8 @@ export function nativeDaemonPresence(paths: DaemonPaths, daemonHome?: string, ob
 
 /** The caller still needs lifetime exclusion. In particular, an installed service whose
  * supervisor reports activation or a restart must not be replaced by the Desktop sidecar. */
-export function installedDaemonActivity(paths: DaemonPaths, daemonHome?: string): "stopped" | "transition" | "unverified" | "unavailable" {
-  const recorded = recordedUnit(paths, daemonHome);
+export function installedDaemonActivity(paths: DaemonPaths, daemonHome?: string, mode?: "observe"): "stopped" | "transition" | "unverified" | "unavailable" {
+  const recorded = recordedUnit(paths, daemonHome, nativeRun, false, mode);
   if (!recordedDaemonIdentity(recorded).same) return "unverified";
   if (recorded.service) return recorded.service.stopped(recorded.receipt) ? "stopped" : "unverified";
   const observed = nativeRun("systemctl", ["--user", "show", "--no-pager", "--property=ActiveState", "--value", recorded.receipt.unit], daemonUserServiceEnv(), 3000);

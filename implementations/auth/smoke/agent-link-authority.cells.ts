@@ -4,7 +4,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
   agentChainKey, agentIdentityKey, canonicalJson, contractDigest, createEndpointStreams, EpEnvelopeError, mintAgentUid, mintLifecycleUid,
-  parseAgentIdentityRecord, parseAgentStartChain, type AgentChainEntry,
+  parseAgentIdentityRecord, type AgentChainEntry,
 } from "@cotal-ai/core";
 import { finalizeAgentMint, stageAgentMint, credRowKey } from "../src/credential-ledger.js";
 import {
@@ -17,7 +17,6 @@ import {
   reserveAgentLinkJournal,
 } from "../src/agent-link-authority.js";
 import { assertChainAgrees, readAgentChain, registryLinkReader } from "../src/agent-link-reader.js";
-import { assertRecordedStartChain } from "../src/spawner-chain.js";
 
 type Check = (name: string, value: boolean) => void;
 type Rejects = (name: string, fn: () => Promise<unknown>, code?: string) => Promise<void>;
@@ -560,57 +559,6 @@ async function revokedReadCell(f: Fixture, check: Check, subject: { agentUid: st
     (await f.identity(subject.agentUid))?.record.state === "revoked" && canonicalJson(read?.startChain) === canonicalJson(subject.chain));
 }
 
-/**
- * The parity cell: for JSON-decoded input, which carries no prototype, accessor or hole, core's chain
- * parser and the managed row's chain check accept and refuse the same cases. The cases only a live
- * object can express are listed apart, where the two differ.
- */
-function parityCells(check: Check) {
-  const uid = `ag_${"a".repeat(26)}`, other = `ag_${"b".repeat(26)}`, third = `ag_${"c".repeat(26)}`;
-  const person = `u_${"d".repeat(26)}`;
-  const agent = (id: string) => ({ kind: "agent", id }), human = (id: string) => ({ kind: "person", id });
-  const cases: [string, unknown, boolean][] = [
-    ["agents then a person last", [agent(other), agent(third), human(person)], true],
-    ["the empty chain", [], true],
-    ["a person alone", [human(person)], true],
-    ["a person before the last entry", [human(person), agent(other)], false],
-    ["a repeated agent", [agent(other), agent(other)], false],
-    ["two persons, the first not last", [human(person), human(person)], false],
-    ["a repeated agent before a last person, which reaches the duplicate check", [agent(other), agent(other), human(person)], false],
-    ["the record's own agent", [agent(other), agent(uid)], false],
-    ["an entry with an extra field", [{ ...agent(other), note: "x" }], false],
-    ["an entry with no id", [{ kind: "agent" }], false],
-    ["an unknown entry kind", [{ kind: "service", id: other }], false],
-    ["an agent entry with a malformed ID", [agent("ag_short")], false],
-    ["a person entry with an alias", [human("alice")], false],
-    ["an entry whose id is not a string", [{ kind: "agent", id: 7 }], false],
-    ["a chain that is not a list", { 0: agent(other) }, false],
-    ["a person entry naming an agent ID, which passes isAgentUid and not isDerivedOwner", [human(other)], false],
-    ["an agent entry naming a person key", [agent(person)], false],
-  ];
-  const accepts = (fn: () => unknown) => { try { fn(); return true; } catch { return false; } };
-  for (const [name, chain, expected] of cases) {
-    const core = accepts(() => parseAgentStartChain(chain, uid));
-    const row = accepts(() => assertRecordedStartChain({ startChain: chain, agentUid: uid }, "managed-agent"));
-    check(`chain parity: ${name} is ${expected ? "accepted" : "refused"} by core and by the managed row check`, core === expected && row === expected);
-  }
-  const live = (fields: object, hidden?: [string | symbol, unknown]) => {
-    const entry = { ...fields };
-    return hidden ? Object.defineProperty(entry, hidden[0], { value: hidden[1], enumerable: false }) : entry;
-  };
-  const oneSided: [string, unknown][] = [
-    ["an entry with another prototype", [Object.create({}, { kind: { value: "agent", enumerable: true }, id: { value: other, enumerable: true } })]],
-    ["an entry whose kind is a getter", [Object.defineProperty({ id: other }, "kind", { get: () => "agent", enumerable: true })]],
-    ["an entry with a symbol property", [live(agent(other), [Symbol("x"), 1])]],
-    ["an entry with a hidden extra property", [live(agent(other), ["note", "x"])]],
-  ];
-  for (const [name, chain] of oneSided) {
-    const core = accepts(() => parseAgentStartChain(chain, uid));
-    const row = accepts(() => assertRecordedStartChain({ startChain: chain, agentUid: uid }, "managed-agent"));
-    check(`chain one-sided: ${name} is refused by core and accepted by the managed row check, which reads JSON-decoded input`, !core && row);
-  }
-}
-
 export async function checkAgentLinkChain(nc: NatsConnection, check: Check, rejects: Rejects): Promise<void> {
   const f = await chainFixture(nc);
   const first = await firstLinkCells(f, check, rejects);
@@ -628,5 +576,4 @@ export async function checkAgentLinkChain(nc: NatsConnection, check: Check, reje
   await chainRecordCells(f, check);
   await successorReadCells(f, check, rejects);
   await revokedReadCell(f, check, pending);
-  parityCells(check);
 }

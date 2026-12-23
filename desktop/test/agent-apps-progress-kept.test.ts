@@ -202,6 +202,23 @@ async function overlap(a: Awaited<ReturnType<typeof app>>, operation: Operation,
   return started;
 }
 
+for (const waiting of [false, true]) test(`the sidebar's Agent apps goes back to the list from Codex's page${waiting ? " while its sign-in waits" : ""}`, async () => {
+  const a = await app(signIn, "running");
+  try {
+    const showing = () => ({ page: !a.node("app-detail").hidden, list: !a.node("app-list").hidden });
+    await a.advance(1_000);
+    a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+    if (waiting) await a.pressApp();
+    a.node("app-list").querySelector<HTMLButtonElement>('[data-app="codex"] .app-open')!.click(); await settle();
+    assert.deepEqual(showing(), { page: true, list: false }, "Codex's page is open");
+    a.node<HTMLButtonElement>("view-apps").click(); await settle();
+    assert.deepEqual(shown("after the sidebar press", showing()), { page: false, list: true }, "the list is back");
+    assert.equal(a.dom.window.document.activeElement, a.node("view-apps"), "focus stays on the sidebar's button");
+    assert.equal(a.count(signIn.op), waiting ? 1 : 0, "the press starts and ends no sign-in");
+    if (waiting) await a.finishApp();
+  } catch (error) { failed(a, error); } finally { a.dom.window.close(); }
+});
+
 for (const operation of [install, signIn]) {
   const label = operation === install ? "Install: Jcode" : "Sign in: Codex";
   test(`${label} held on Agent apps while the idle older service gets its own setup: the app's line stays on Agent apps`, async () => {

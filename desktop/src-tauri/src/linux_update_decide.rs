@@ -36,8 +36,8 @@ pub(crate) fn support_word(format: Option<&str>, exists: impl Fn(&str) -> bool) 
 }
 
 /// The reasons the worker writes into a legacy failed receipt: package-update's `fail` passes its word to `receipt failed`, and
-/// these are the words its callers pass. interrupted, unreadable-result and refused are never written there: only the reader
-/// makes them. busy is left out even if the worker writes it there: it claims nothing changed, which only a run file's
+/// these are the words its callers pass. interrupted and unreadable-result are never written there: only the reader makes
+/// them. busy is left out even if the worker writes it there: it claims nothing changed, which only a run file's
 /// changed field can prove.
 pub(crate) const LEGACY_FAILURE_REASONS: [&str; 6] = ["signature", "locked", "metadata", "unsupported", "network", "install"];
 
@@ -352,14 +352,22 @@ mod tests {
             assert_eq!(list.iter().collect::<std::collections::HashSet<_>>().len(), list.len(), "no word twice");
         }
         let sentences = doc["sentences"].as_object().expect("sentences");
-        for phase in phases.iter().filter(|phase| !matches!(phase.as_str(), "failed")) {
+        for phase in phases.iter().filter(|phase| !matches!(phase.as_str(), "failed" | "unsupported")) {
             assert!(sentences.contains_key(phase), "{phase} has a sentences entry");
         }
         let failures = doc["failureSentences"].as_object().expect("failureSentences");
         for reason in words("failureReasons") {
             assert!(failures.contains_key(&reason), "{reason} has a failureSentences entry");
         }
-        for sentence in sentences.values().chain(failures.values()).filter_map(|value| value.as_str()) {
+        let unsupported = doc["unsupportedSentences"].as_object().expect("unsupportedSentences");
+        for reason in words("unsupportedReasons") {
+            assert!(unsupported[&reason].is_string(), "{reason} has an unsupportedSentences entry");
+        }
+        let paused = doc["pausedSentences"].as_object().expect("pausedSentences");
+        for policy in [Policy::On, Policy::Off, Policy::Unknown] {
+            assert!(paused[policy.word()].is_string(), "{} has a pausedSentences entry", policy.word());
+        }
+        for sentence in [sentences, failures, unsupported, paused].into_iter().flat_map(|table| table.values()).filter_map(|value| value.as_str()) {
             assert!(!sentence.contains('\''), "a sentence uses the typographic apostrophe: {sentence}");
         }
     }

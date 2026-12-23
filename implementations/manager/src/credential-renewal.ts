@@ -49,12 +49,18 @@ export function credRenewIntervalMs(ttlSeconds: number): number {
   return Math.max(1, Math.floor((ttlSeconds / 4) * 1000));
 }
 
-export const REMOTE_STANDING_BUDGET_MS = 10_000;
+/** Long enough for a slow path, where one answer or one dial can take many seconds. A renewal pass comes at most 75 seconds
+ *  after the last, sooner for a short standing lifetime, and one that finds a renewal in flight joins it. */
+export const REMOTE_STANDING_BUDGET_MS = 30_000;
+/** How long a stopping Manager that has started waits for a renewal in flight. After it, the renewal's own stop check refuses
+ *  adoption. A stop during the start waits for the start itself, with its first renewal. */
+export const REMOTE_STANDING_STOP_WAIT_MS = 10_000;
+export const OVER_STANDING_BUDGET = `exceeded its ${REMOTE_STANDING_BUDGET_MS}ms aggregate budget`;
 
 /** One absolute budget across authority, preflight and adoption waits, or one closed-serve attempt. */
 export function remoteStandingTimeLeft(deadline: number): number {
   const left = deadline - performance.now();
-  if (left <= 0) throw new Error("remote manager standing operation exceeded its 10000ms aggregate budget");
+  if (left <= 0) throw new Error(`remote manager standing operation ${OVER_STANDING_BUDGET}`);
   return Math.ceil(left);
 }
 
@@ -728,7 +734,7 @@ export class CredentialRenewal {
       // Only this continuation can adopt. A host operation may still issue after this wait times
       // out, but its late result cannot re-enter preflight or change any Manager holder.
       candidate = await withTimeout(remote.renewStandingBundle(processEpoch), remoteStandingTimeLeft(deadline),
-        "remote manager standing authority exceeded its 10000ms aggregate budget; issuance outcome is unknown");
+        `remote manager standing authority ${OVER_STANDING_BUDGET}; issuance outcome is unknown`);
       if (Object.keys(candidate).sort().join(",") !== [...REMOTE_MANAGER_IDENTITY_NAMES].sort().join(","))
         throw new Error("host returned an incomplete or widened standing credential family");
       for (const name of REMOTE_MANAGER_IDENTITY_NAMES) {
@@ -786,7 +792,7 @@ export class CredentialRenewal {
         })().catch((e) => console.error(`! remote manager retired serve drainage after renewal: ${rejectionText(e)}`)),
         ...(this.parts.goalWriter.goalWriter ? [this.pushRenewedCreds(this.parts.goalWriter.goalWriter.nc, "goal-writer")] : []),
         ...(this.parts.servePlane.sessionLedgerConn ? [this.pushRenewedCreds(this.parts.servePlane.sessionLedgerConn.nc, "session-ledger")] : []),
-      ]), remoteStandingTimeLeft(deadline), "remote manager standing reconnect exceeded its 10000ms aggregate budget; adopted transports keep their native reconnect ownership");
+      ]), remoteStandingTimeLeft(deadline), `remote manager standing reconnect ${OVER_STANDING_BUDGET}; adopted transports keep their native reconnect ownership`);
     } catch (e) {
       if (replacement) {
         await this.parts.brokerTransport.discardServeCandidate(replacement.nc, replacement.handle);

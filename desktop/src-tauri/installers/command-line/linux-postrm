@@ -31,7 +31,7 @@ if [ ! -e "$timer" ] && { owned_link "$wants" "$timer" ||
     if [ "$remove_cli" = yes ]; then
       systemctl stop cotal-package-update@scheduled.service cotal-package-update@install.service \
         cotal-package-update@admin-install.service cotal-package-update@check.service \
-        cotal-package-update@enable.service cotal-package-update@disable.service 2>/dev/null || :
+        cotal-package-update@enable.service cotal-package-update@disable.service cotal-package-update@paused.service 2>/dev/null || :
     fi
   fi
   unlink_owned /etc/apt/sources.list.d/cotal-desktop.sources /usr/lib/Cotal/cotal-system.sources

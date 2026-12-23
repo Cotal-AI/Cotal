@@ -397,6 +397,12 @@ async function cell(title: string, body: () => Promise<void>): Promise<void> {
   try { await body(); } catch (e) { fail++; console.log(`  ✗ FAIL: ${title} crashed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 600)); }
 }
 type Frame = Record<string, unknown>;
+
+function logoutReviewConsent(reply: Frame | undefined) {
+  assert.equal(reply?.ok, true, "sign-out review was refused");
+  const { idp, mode, account, spaces } = reply!.result as import("../daemon/protocol.js").LogoutReview;
+  return { idp, mode, account, spaces: spaces.map(({ space, agents }) => ({ space, agents: agents?.map(agent => agent.id) ?? null })) };
+}
 let seq = 0;
 async function ask(socket: string, req: Frame, ms = 40_000): Promise<Frame> {
   const sock = netConnect(socket);
@@ -4128,7 +4134,11 @@ process.stdin.once('data', () => {
               if (!mode.local) writeFileSync(damage, "{damaged", { mode: 0o600 });
               const requestsBefore = deregisterRequests;
               let reply: Frame;
-              try { reply = await ask(paths.socket, { op: "logout", idp: idpUrl, stopAgents: true, ...(mode.local ? { local: true } : { localOnly: true }) }, 100_000); }
+              try {
+                const request = { idp: idpUrl, ...(mode.local ? { local: true } : { localOnly: true }) };
+                const read = await ask(paths.socket, { op: "logout-review", ...request });
+                reply = await ask(paths.socket, { op: "logout", ...request, stopAgents: true, reviewed: logoutReviewConsent(read) }, 100_000);
+              }
               finally { if (!mode.local) rmSync(damage, { force: true }); }
               const result = resultOf(reply);
               const skipped: string[] = Array.isArray(result.skippedServices) ? result.skippedServices : [];
@@ -4453,7 +4463,7 @@ process.stdin.once('data', () => {
                 await sleep(1_500);
                 assert.equal(returned, false, "Desktop Repair waits while automatic removal owns the queue");
                 if (race === "shutdown") closing = killAndAwaitExit(child, "SIGTERM");
-                if (race === "sign-out") closing = bridgeFrame({ op: "logout", idp: idpUrl, stopAgents: true });
+                if (race === "sign-out") closing = bridgeFrame({ op: "logout", idp: idpUrl });
                 if (closing) { void closing.catch(() => {}); await sleep(500); }
               } finally { holdRemoval = undefined; release(); }
               if (closing) {
@@ -4522,11 +4532,12 @@ process.stdin.once('data', () => {
             saveIdpSession(home, selected, { token: "separate-local-signout-session", sub: "separate-local-signout-owner", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
             const damage = join(home, "meshes", "local-signout-damaged.json");
             writeFileSync(damage, "{damaged", { mode: 0o600 });
+            const reviewed = logoutReviewConsent(await ask(paths.socket, { op: "logout-review", idp: selected, localOnly: true }));
             const bridge = spawn(process.execPath, [cliEntry, "daemon", "desktop"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], timeout: 60_000, killSignal: "SIGKILL" });
             let text = "";
             bridge.stdout.on("data", chunk => { text += String(chunk); });
             bridge.stderr.resume();
-            bridge.stdin.end(`${JSON.stringify({ op: "logout", idp: selected, stopAgents: true, localOnly: true })}\n`);
+            bridge.stdin.end(`${JSON.stringify({ op: "logout", idp: selected, stopAgents: true, localOnly: true, reviewed })}\n`);
             const status = await new Promise<number | null>((resolve, reject) => { bridge.once("error", reject); bridge.once("close", resolve); });
             rmSync(damage);
             const reply = JSON.parse(text.trim().split("\n").at(-1) ?? "{}");
@@ -7668,7 +7679,8 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                   }
                   if (damagedLogoutCase === "missing-mesh") removeMesh(ON);
                   writeFileSync(accountFile, damagedLogoutCase === "schema" || damagedLogoutCase === "missing-mesh" ? '{"v":1,"spaces":[]}' : "{", { mode: 0o600 });
-                  const signedOut = (await desktop({ op: "logout", idp: idpUrl, localOnly: true })).at(-1);
+                  const review = (await desktop({ op: "logout-review", idp: idpUrl, localOnly: true })).at(-1);
+                  const signedOut = (await desktop({ op: "logout", idp: idpUrl, localOnly: true, stopAgents: true, reviewed: logoutReviewConsent(review) })).at(-1);
                   const after = await readRegistration();
                   const seatHeadAfter = await readLifecycleHeadForOperation(lifecycle, fixture.owner, name);
                   if (damagedLogoutOnMain) {
@@ -7693,7 +7705,8 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                   const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
                   writeFileSync(join(daemonDir, "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [ON]: { owner, id: ON, revision: accountBindingRevision } } }), { mode: 0o600 });
                 }
-                await assert.rejects(desktop({ op: "logout", idp: idpUrl, stopAgents: true }));
+                const review = (await desktop({ op: "logout-review", idp: idpUrl })).at(-1);
+                await assert.rejects(desktop({ op: "logout", idp: idpUrl, stopAgents: true, reviewed: logoutReviewConsent(review) }));
                 const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
                 assert.ok(existsSync(`${intent}.withdrawn`), "interrupted offline sign-out must leave a durable withdrawal before stopping the unit");
                 if (retainedLocalLogoutRetry) {
@@ -7723,7 +7736,8 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                 check("RH interrupted offline sign-out leaves no Manager to relaunch", true);
                 return;
               }
-              const stopped = (await desktop({ op: "logout", idp: idpUrl, stopAgents: true })).at(-1);
+              const review = (await desktop({ op: "logout-review", idp: idpUrl })).at(-1);
+              const stopped = (await desktop({ op: "logout", idp: idpUrl, stopAgents: true, reviewed: logoutReviewConsent(review) })).at(-1);
               assert.equal(stopped?.ok, true, JSON.stringify(stopped));
               assert.ok(processBirth(manager.pid) !== managerBirth || /\) [ZX] /.test(readFileSync(`/proc/${manager.pid}/stat`, "utf8")));
               check("RH offline sign-out requires consent and retires only the selected account's retained Manager", true);

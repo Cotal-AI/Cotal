@@ -21,6 +21,14 @@ import { artifactAttachBucket, artifactPossessBucket, artifactReserveBucket } fr
  *  principal, so this native per-message bound refuses a runaway write without reserving storage. */
 export const ARTIFACT_INDEX_MAX_VALUE_SIZE = 4 * 1024;
 
+/** How long the deletion marker of an index row stays. It has to outlast every read that began before the delete. */
+export const ARTIFACT_INDEX_MARKER_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** A deleted row leaves a marker, and most keys of these buckets are never written again. With this the daemon gives
+ *  each marker a lifetime. No row has one, and the broker writes no markers of its own. Once it is on, it cannot be
+ *  turned off again. */
+const MARKERS_EXPIRE = Object.freeze({ allow_msg_ttl: true });
+
 /** The bucket names, in the order setup creates them. */
 export function artifactIndexBuckets(space: string): string[] {
   return [artifactAttachBucket(space), artifactPossessBucket(space), artifactReserveBucket(space)];
@@ -36,6 +44,7 @@ export function artifactIndexStoreDefinition(bucket: string) {
   return {
     bucket,
     createOptions: { history: 1, max_bytes: -1, maxValueSize: ARTIFACT_INDEX_MAX_VALUE_SIZE, allow_direct: false, storage: "file" as const },
+    hardenAfterCreate: MARKERS_EXPIRE,
   };
 }
 
@@ -50,11 +59,13 @@ export function assertArtifactIndexStoreConfig(config: StreamConfig, bucket: str
   if (config.max_bytes !== -1) drift.push(`max_bytes is ${config.max_bytes}, expected -1 (a positive cap reserves broker storage)`);
   if (config.max_age !== 0) drift.push(`max_age is ${config.max_age}, expected 0 (the sweep owns expiry)`);
   if (config.max_msg_size !== ARTIFACT_INDEX_MAX_VALUE_SIZE) drift.push(`max_msg_size is ${config.max_msg_size}, expected ${ARTIFACT_INDEX_MAX_VALUE_SIZE} (one index row is small; an unbounded row is a storage lever)`);
+  if ((config.subject_delete_marker_ttl ?? 0) !== 0) drift.push("subject_delete_marker_ttl is set, expected none (only the service writes markers here)");
   if (config.mirror || config.sources?.length) drift.push("it mirrors or sources another stream");
   if (drift.length) throw new Error(`artifact index store KV_${bucket} has drifted: ${drift.join("; ")} - refusing to adopt it`);
 }
 
-/** Create the three index buckets, or verify existing ones. Idempotent; drift fails loud. */
+/** Create the three index buckets, or verify existing ones, and let their deletion markers expire. Idempotent; drift
+ *  fails loud, and nothing is written to a bucket that has drifted. */
 export async function ensureArtifactIndexStores(jsm: JetStreamManager, kvm: Kvm, space: string): Promise<void> {
   for (const bucket of artifactIndexBuckets(space)) {
     const definition = artifactIndexStoreDefinition(bucket);
@@ -62,6 +73,12 @@ export async function ensureArtifactIndexStores(jsm: JetStreamManager, kvm: Kvm,
     if (found === undefined) await kvm.create(definition.bucket, definition.createOptions);
     const { config } = found ?? await jsm.streams.info(`KV_${bucket}`);
     assertArtifactIndexStoreConfig(config, bucket);
+    // A bucket from before this setting gets it here too. The update carries the config as it was read.
+    if (config.allow_msg_ttl === true) continue;
+    await jsm.streams.update(`KV_${bucket}`, { ...config, ...MARKERS_EXPIRE });
+    const after = (await jsm.streams.info(`KV_${bucket}`)).config;
+    assertArtifactIndexStoreConfig(after, bucket);
+    if (after.allow_msg_ttl !== true) throw new Error(`artifact index store KV_${bucket} did not take allow_msg_ttl, so its deletion markers would stay for good`);
   }
 }
 

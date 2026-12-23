@@ -59,23 +59,23 @@ function fieldsClosed(file: RunFile, name: string): boolean {
 }
 
 /** What a failed run may say it changed: busy, a lock refusal proven to have changed nothing, is always no; install at install may
- *  be no too, when the worker proved the package manager never started; any other code is maybe at install and no before it. A
- *  check never reaches the install command, so neither changed-no claim is a check's. */
-function failedChanged(code: string, stage: string, changed: string, mode: string): boolean {
+ *  be no too, when the worker proved the package manager never started; any other code is maybe at install and no before it. */
+function failedChanged(code: string, stage: string, changed: string): boolean {
   // The worker records its own end before stage install, so either word changed nothing, in every mode.
   if (code === "lock-wait" || code === "stopped") return changed === "no";
-  if (code === "busy") return changed === "no" && mode !== "check";
-  if (code === "install" && stage === "install" && changed === "no") return mode !== "check";
-  if (code === "install" && stage === "install") return changed === "maybe";
+  if (code === "busy") return changed === "no";
+  if (code === "install" && stage === "install") return oneOf(changed, ["no", "maybe"]);
   return changed === (stage === "install" ? "maybe" : "no");
 }
 
 /** The cross-field rules of a run file (v8a rules 1 to 12, with v8d's `metadata` at `verify`). */
 function rulesHold(file: RunFile): boolean {
-  const { state, stage, changed, code, outcome } = file;
+  const { mode, state, stage, changed, code, outcome } = file;
   const maybeAtInstall = changed === (stage === "install" ? "maybe" : "no");
   // 2 and 3.
   const unended = state === "waiting" ? stage === "lock" && changed === "no" : state === "running" ? stage !== "lock" && maybeAtInstall : true;
+  // 12: a check ends before the install command, so no check's file is at install, whatever its outcome.
+  const byMode = mode !== "check" || stage !== "install";
   // 6.
   const atStage = code === null ? true
     : code === "opted-out" || code === "held" || code === "unresolved" || code === "unsupported" ? stage === "check"
@@ -85,18 +85,18 @@ function rulesHold(file: RunFile): boolean {
             : code === "lock-wait" ? stage === "lock"
               : code === "stopped" ? oneOf(stage, ["lock", "check", "download", "verify"])
                 : stage === "install";
-  // 4, 5, 7, 8, 9, 11 and 12.
+  // 4, 5, 7, 8, 9 and 11.
   const byOutcome = outcome === null ? code === null
     : outcome === "refused" ? oneOf(code, ["opted-out", "held", "unresolved"]) && stage === "check" && changed === "no"
-      : outcome === "failed" ? code !== null && !oneOf(code, ["opted-out", "held", "unresolved"]) && failedChanged(code, stage, changed, file.mode)
-        : outcome === "installed" ? code === null && stage === "install" && changed === "yes" && file.mode !== "check"
+      : outcome === "failed" ? code !== null && !oneOf(code, ["opted-out", "held", "unresolved"]) && failedChanged(code, stage, changed)
+        : outcome === "installed" ? code === null && stage === "install" && changed === "yes"
           && file.installedAfter !== null && file.installedAfter === file.candidate
           : outcome === "none" || outcome === "newer-available" ? code === null && stage === "check" && changed === "no"
             : outcome === "interrupted" ? code === null && stage === "install" && changed === "maybe"
               : false;
   // 10.
   const resolved = (file.resolvedBy !== null) === (outcome === "interrupted") && file.resolvedBy !== file.run;
-  return unended && atStage && byOutcome && resolved;
+  return unended && byMode && atStage && byOutcome && resolved;
 }
 
 /** A parsed object's reading as a run file named `<run>.json`. */

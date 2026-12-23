@@ -1,5 +1,5 @@
 /**
- * The start chain recorded on a managed row (SPEC 15.3): cells D1 to D14 and their near misses.
+ * The start chain recorded on a managed row (SPEC 15.3): cells D1 to D16 and their near misses.
  * Every inner check prints its own PASS or FAIL line. The cells drive the shipped ledger writer, reader and
  * census; they restate no rule of theirs.
  *
@@ -9,8 +9,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mintLifecycleUid } from "@cotal-ai/core";
-import { findManagedActor, grantActor, grantManagedActor, loadActorLedger, managedActorLedgerDir, revokeManagedActor } from "../src/ledger.js";
+import { mintLifecycleUid, parseAgentStartChain } from "@cotal-ai/core";
+import { GrantUnreadable } from "../src/grant-unreadable.js";
+import { actorLedgerDir, findInteractiveActor, findManagedActor, grantActor, grantManagedActor, loadActorLedger, managedActorLedgerDir, revokeManagedActor } from "../src/ledger.js";
 
 const owner = `u_${"a".repeat(26)}`;
 const agentId = (letter: string) => `ag_${letter.repeat(26)}`;
@@ -334,19 +335,28 @@ cell("D11 a run's spawn", (dir) => {
   check("D11 near miss: a starter agent whose own chain is empty gives [starter agent]", () => same(chainOf(dir, "rootless_helper"), [agent(A)]));
 });
 
+const accepts = (run: () => unknown): boolean => { try { run(); return true; } catch { return false; } };
+/** The refusal of a stored chain: the ledger's own error, naming the row's repair. */
+const refusedRow = (error: unknown): boolean => error instanceof GrantUnreadable && /unreadable actor grant \(startChain .+\) - fix or remove the row/.test(error.message);
+
+/** One chain on a stored row, read as an admission and a listing read it, first without a permanent agent ID and then with one. Core's parser gets the chain from the same file and gives the same answer. */
 const entityCell = (name: string, chain: unknown, readable: boolean): void => {
   check(`D12 ${name}`, () => {
     const dir = mkdtempSync(join(tmpdir(), "cotal-spawner-chain-"));
     try {
       admit(dir, "kid");
       setChain(dir, "kid", chain);
-      if (readable) {
-        same(fileChainOf(dir, "kid"), chain);
-        same(chainOf(dir, "kid"), chain);
-        assert.equal(loadActorLedger(dir).length, 1);
-      } else {
-        assert.throws(() => findManagedActor(dir, owner, "kid"), /unreadable actor grant/);
-        assert.throws(() => loadActorLedger(dir), /unreadable actor grant/);
+      for (const agentUid of [undefined, E]) {
+        if (agentUid !== undefined) link(dir, "kid", agentUid);
+        if (readable) {
+          same(fileChainOf(dir, "kid"), chain);
+          same(chainOf(dir, "kid"), chain);
+          assert.equal(loadActorLedger(dir).length, 1);
+        } else {
+          assert.throws(() => findManagedActor(dir, owner, "kid"), refusedRow);
+          assert.throws(() => loadActorLedger(dir), refusedRow);
+        }
+        assert.equal(accepts(() => parseAgentStartChain(fileChainOf(dir, "kid"), agentUid)), readable, `core's parser with ${agentUid ?? "no agent ID"}`);
       }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -370,6 +380,9 @@ entityCell("a person entry with an actor name is refused whole", [person("cli")]
 entityCell("an entry whose id is not a string is refused whole", [{ kind: "agent", id: 5 }], false);
 entityCell("an entry that is a bare agent ID is refused whole", [A], false);
 entityCell("a null entry is refused whole", [null], false);
+entityCell("an entry that is a list is refused whole", [["agent", A]], false);
+entityCell("a chain that is not a list is refused whole", { 0: agent(A) }, false);
+entityCell("a repeated agent before a last person is refused whole", [agent(A), agent(A), person(owner)], false);
 entityCell("a person first with an agent after is refused whole", [person(owner), agent(A)], false);
 entityCell("a person in the middle is refused whole", [agent(A), person(owner), agent(B)], false);
 entityCell("two person entries are refused whole", [person(owner), person(owner2)], false);
@@ -424,6 +437,31 @@ cell("D14 a stored chain that repeats an entity", (dir) => {
   setChain(dir, "kid", [agent(A), agent(B)]);
   check("D14 near miss: two different agents are listed with the sibling row", () => same(loadActorLedger(dir).length, 2));
   check("D14 near miss: the census passes over two different agents", () => same(field(census(dir), "ok"), true));
+});
+
+cell("D15 one chain on a row with and without a permanent agent ID", (dir) => {
+  admit(dir, "kid");
+  setChain(dir, "kid", [agent(B), person(owner)]);
+  check("D15 a row that records no permanent agent ID is read, since it has no agent of its own to name", () => same(chainOf(dir, "kid"), [agent(B), person(owner)]));
+  link(dir, "kid", B);
+  check("D15 the same row with that agent as its own is refused", () => assert.throws(() => findManagedActor(dir, owner, "kid"), unreadable(/names the agent itself/)));
+  link(dir, "kid", C);
+  check("D15 near miss: the same row with another agent as its own is read", () => same(chainOf(dir, "kid"), [agent(B), person(owner)]));
+});
+
+cell("D16 an interactive row that carries a start chain", (dir) => {
+  grantActor(dir, { owner, actor: "cli", scope: ["spawn"], allowSubscribe: [], allowPublish: [] });
+  check("D16 near miss: the row without a chain is read", () => same(findInteractiveActor(dir, owner, "cli")?.actor, "cli"));
+  const file = join(actorLedgerDir(dir), `${owner}.cli.json`);
+  const row: Record<string, unknown> = JSON.parse(readFileSync(file, "utf8"));
+  for (const chain of [[], [agent(A)]]) {
+    writeFileSync(file, JSON.stringify({ ...row, startChain: chain }), { mode: 0o600 });
+    const interactive = (error: unknown) => error instanceof GrantUnreadable && error.message.includes("unreadable actor grant (an interactive grant must not carry a start chain)");
+    check(`D16 the row with the chain ${JSON.stringify(chain)} is refused for its kind, not for the chain`, () => {
+      assert.throws(() => findInteractiveActor(dir, owner, "cli"), interactive);
+      assert.throws(() => loadActorLedger(dir), interactive);
+    });
+  }
 });
 
 check("every step 1 refusal carries the same code", () => {

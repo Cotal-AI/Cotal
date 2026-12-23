@@ -176,7 +176,7 @@ try {
   if (hostBinding) {
     const store = serviceDefinitionStore(space);
     store.commit("outside-custody", undefined, { schemaVersion: 1, space, root,
-      launch: { type: "process", executable: process.execPath, args: [], cwd: root }, readiness: { type: "process", timeoutMs: 1_000 } });
+      launch: { type: "process", executable: "/bin/sleep", args: ["600"], cwd: root }, readiness: { type: "process", timeoutMs: 1_000 } });
     const lock = acquireMaintenanceLock(root, { operation: "stream-migration" });
     try { assert.throws(() => observeControllerMigrationHost(lock), /additional service definitions/); check("an additional unstarted service definition cannot be silently omitted", true); }
     finally { releaseMaintenanceLock(lock); }

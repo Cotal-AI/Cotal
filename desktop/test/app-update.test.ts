@@ -279,6 +279,8 @@ interface ResultWordTable {
   installMode: { policy: string; mode: string | null }[];
   sentences: Record<string, string>;
   failureSentences: Record<string, string | null>;
+  unsupportedSentences: Record<string, string>;
+  pausedSentences: Record<string, string>;
 }
 const resultWords = JSON.parse(readFileSync(new URL("../src-tauri/installers/linux-update/test/result-cases.json", import.meta.url), "utf8")) as ResultWordTable;
 function resultSentence(key: string): string {
@@ -289,6 +291,11 @@ function resultSentence(key: string): string {
 function resultFailureSentence(word: string): string {
   const value = resultWords.failureSentences[word];
   if (typeof value !== "string") assert.fail(`result-cases.json holds the failure sentence for ${word}`);
+  return value;
+}
+function unsupportedSentence(word: string): string {
+  const value = resultWords.unsupportedSentences[word];
+  if (typeof value !== "string") assert.fail(`result-cases.json holds the unsupported sentence for ${word}`);
   return value;
 }
 type RenderWithPlatform = (node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference, retrying?: boolean, platform?: string) => void;
@@ -324,12 +331,22 @@ async function linuxPolicyParser(): Promise<(value: unknown) => { policy: "on" |
   return module.parseLinuxUpdatePolicy as (value: unknown) => { policy: "on" | "off" | "unknown"; schedule: "scheduled" | "not-scheduled" | "unread"; notify?: boolean } | undefined;
 }
 
-test("Linux unsupported renders the lead's one sentence for each closed unsupported reason word", () => {
-  const expected = resultSentence("unsupported");
-  assert.ok(resultWords.unsupportedReasons.length > 0);
+test("Linux unsupported says for each reason what is missing and what the person can do", () => {
+  const says: Record<string, RegExp> = {
+    "image-based": /updated as one image.*your system’s own update tool/,
+    "no-systemd": /needs systemd and its systemctl tool.*couldn’t find both.*install the newest Cotal package/,
+    "no-polkit": /needs polkit.*An administrator can install it/,
+    "no-apt": /needs APT.*An administrator can install it/,
+    "no-dnf": /needs DNF.*An administrator can install it/,
+    "unknown-format": /couldn’t tell how it was installed.*Install the newest Cotal package/,
+  };
+  assert.deepEqual(resultWords.unsupportedReasons, Object.keys(says), "every reason has its row here");
+  assert.equal(new Set(resultWords.unsupportedReasons.map(unsupportedSentence)).size, 6, "each reason has its own sentence");
   for (const word of resultWords.unsupportedReasons) {
     const view = renderLinux({ phase: "unsupported", reason: word });
-    assert.equal(view.text, expected, word);
+    assert.equal(view.text, unsupportedSentence(word), word);
+    assert.match(view.text, says[word]!, word);
+    assert.doesNotMatch(view.text, /`|sudo|cotal update/, `${word} names no command`);
     assert.equal(view.state, "unsupported", word);
     assert.equal(view.text.includes(word), false, `raw word ${word} is not painted`);
     assert.doesNotMatch(view.text, /undefined|image-based|no-systemd|no-polkit|no-apt|no-dnf|unknown-format/);
@@ -372,6 +389,30 @@ test("Linux failed lock-wait, stopped and check-incomplete say their own sentenc
   }
   console.log(`${rows.length} rows rendered`);
   assert.equal(rows.length, 3);
+});
+
+test("Linux says why an update was refused, with no command, no administrator install and Check now", async () => {
+  const parse = await linuxBoundary();
+  const resolve = await resolveAction();
+  const rows: [string, RegExp][] = [
+    ["opted-out", /^Automatic updates were off, so Cotal didn’t update\./],
+    ["held", /package settings blocked this version of Cotal\. An administrator has to change those settings/],
+    ["unresolved", /because Cotal couldn’t confirm the result of an earlier update\./],
+  ];
+  for (const [word, says] of rows) {
+    assert.ok(resultWords.failureReasons.includes(word), `${word} is in failureReasons`);
+    const state = parse({ phase: "failed", reason: word, policy: "on" }, "linux");
+    assert.ok(state, `the boundary accepts failed ${word}`);
+    const view = renderLinux(state);
+    assert.equal(view.text, resultFailureSentence(word), word);
+    assert.match(view.text, says, word);
+    assert.equal(view.state, "failed", word);
+    assert.doesNotMatch(view.text, /`|cotal update|confirm whether|may have changed|next check|Desktop update failed/i, word);
+    assert.equal(resolve(state!), undefined, `${word} offers no administrator install`);
+    assert.equal(linuxNeedsCheckAgain(state, "on", false), false, `${word}: the button stays Check now`);
+  }
+  assert.equal(new Set(rows.map(([word]) => resultFailureSentence(word))).size, 3, "each refusal has its own sentence");
+  assert.equal(parse({ phase: "failed", reason: "refused", policy: "on" }, "linux"), undefined, "a refusal without its code is not a view");
 });
 
 test("Linux failed unsupported is the proven pre-start sentence with no retry suffix", () => {
@@ -538,9 +579,9 @@ test("Linux keeps a running check visible before it knows the version", async ()
 
 // An earlier install whose result was never confirmed pauses automatic installs: the worker refuses `unresolved`. The reader
 // marks exactly that state `unresolved: true` (the gate's own predicate, display only); the phase stays 'unconfirmed'. Only
-// then does the window say the updates are paused, with automatic installs on, and offer "Install as administrator", which
+// then does the window say the updates are paused, in every setting, and offer "Install as administrator", which
 // starts the administrator unit. An 'unconfirmed' without the field (a run stopped before the install command) is not paused.
-const PAUSED = "Automatic updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.";
+const PAUSED = resultWords.pausedSentences.on!;
 async function resolveAction(): Promise<(state: AppUpdate) => { label: string; mode: string } | undefined> {
   const module = await appUpdateModule();
   assert.equal(typeof module.linuxResolveAction, "function", "app-update exports linuxResolveAction(state)");
@@ -554,12 +595,19 @@ test("Linux says automatic updates are paused, and offers Install as administrat
   assert.deepEqual((await resolveAction())(pending!), { label: "Install as administrator", mode: "admin-install" });
 });
 
-test("Linux with automatic updates off and an unresolved result shows the unconfirmed sentence with the same administrator install", async () => {
+test("Linux says updates are paused, with the same administrator install, when automatic updates are off or can't be read", async () => {
   const parse = await linuxBoundary();
-  const pending = parse({ phase: "unconfirmed", unresolved: true, policy: "off" }, "linux");
-  assert.ok(pending);
-  assert.deepEqual(renderLinux(pending), { text: resultSentence("unconfirmed"), state: "unconfirmed" });
-  assert.deepEqual((await resolveAction())(pending!), { label: "Install as administrator", mode: "admin-install" });
+  const resolve = await resolveAction();
+  for (const policy of ["off", "unknown"]) {
+    const pending = parse({ phase: "unconfirmed", unresolved: true, policy }, "linux");
+    assert.ok(pending, policy);
+    const view = renderLinux(pending);
+    assert.deepEqual(view, { text: resultWords.pausedSentences[policy], state: "unconfirmed" }, policy);
+    assert.match(view.text, /^Updates are paused because .*An administrator can install the update to continue\.$/, policy);
+    assert.deepEqual(resolve(pending!), { label: "Install as administrator", mode: "admin-install" }, policy);
+    // Control: the same setting without the pause.
+    assert.equal(renderLinux(parse({ phase: "unconfirmed", policy }, "linux")).text, resultSentence("unconfirmed"), `${policy}: not paused`);
+  }
 });
 
 test("control: an unconfirmed result that is not unresolved offers no administrator install and is not paused", async () => {
@@ -693,13 +741,12 @@ test("Linux closed request words map by initiating action with no raw word or En
   const mapRequest = await linuxRequestMapper();
   assert.ok(resultWords.requestWords.includes("request-unconfirmed"));
   assert.ok(resultWords.requestWords.includes("unsupported:unpackaged"));
-  const expectedUnsupported = resultSentence("unsupported");
   for (const reason of resultWords.unsupportedReasons) {
     const word = `unsupported:${reason}`;
     assert.ok(resultWords.requestWords.includes(word), `${word} is in requestWords`);
     for (const action of ["install", "switch", "check"] as const) {
       const text = mapRequest(word, action);
-      assert.equal(text, expectedUnsupported, `${word} (${action})`);
+      assert.equal(text, unsupportedSentence(reason), `${word} (${action})`);
       assert.equal(text.includes(word), false);
     }
   }

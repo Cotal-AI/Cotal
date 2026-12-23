@@ -10,7 +10,7 @@ state=/var/lib/cotal-package-update
 if [ -L "$state" ]; then
   echo "Cotal: $state is a symlink; it was left in place and nothing was written through it." >&2
   if [ -d /run/systemd/system ]; then
-    for mode in scheduled install admin-install check enable disable; do systemctl stop "cotal-package-update@$mode.service" 2>/dev/null || :; done
+    for mode in scheduled install admin-install check enable disable paused; do systemctl stop "cotal-package-update@$mode.service" 2>/dev/null || :; done
     systemctl stop cotal-package-update.timer 2>/dev/null || :
   fi
   exit 0
@@ -18,7 +18,7 @@ fi
 install -d -m 755 "$state" || exit $?
 touch "$state/removing" || exit $?
 if [ -d /run/systemd/system ]; then
-  for mode in scheduled install admin-install check enable disable; do
+  for mode in scheduled install admin-install check enable disable paused; do
     unit=cotal-package-update@$mode.service
     if systemctl stop "$unit" 2>/dev/null; then continue; fi
     active=$(systemctl show --property=ActiveState --value "$unit" 2>/dev/null) || active=unknown

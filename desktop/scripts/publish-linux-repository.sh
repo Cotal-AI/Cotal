@@ -1,157 +1,116 @@
 #!/usr/bin/env bash
-# Publish a repository that build-linux-repository.sh wrote to an S3-compatible bucket, in an order that leaves clients on the
-# last consistent repository at every interruption: (a) immutable packages, (b) checksum-named metadata, (c) a read back of
-# every object (a) and (b) wrote, and only then (d) the activation metadata, signature last. Nothing is ever deleted, and
-# an object already present with other bytes stops the run. Before anything is written, the repository already published
-# must verify against the pinned public key, and its signed indexes must be older than the new ones, or be these same
-# bytes when an interrupted run is resumed.
+# Publish a repository that build-linux-repository.sh wrote. The packages stay on the GitHub release, and a static site holds the
+# index files (see linux-repository-site.sh).
+#
+#   prepare <repository-directory> <pinned-public-key.asc> <tag> <new-site-directory>
+#     Checks that the repository already published verifies with the pinned key and is older than this one. Then puts the
+#     signed RPM packages on the release, reads every package back from it, and writes the site to deploy. A file the release
+#     already holds is never replaced.
+#   confirm <repository-directory> <site-directory>
+#     After the deployment, reads every index file and every package back through the published address.
+#
+# Until the deployment, computers see the last published repository, so an interrupted run changes nothing for them.
 set -euo pipefail
 export LC_ALL=C
 
 usage() {
-  printf 'Usage: %s <repository-directory> <pinned-public-key.asc>\n' "$0" >&2
-  printf 'Set COTAL_LINUX_REPOSITORY_BUCKET and COTAL_LINUX_REPOSITORY_ENDPOINT, and the S3 credentials in the AWS_* variables.\n' >&2
+  printf 'Usage: %s prepare <repository-directory> <pinned-public-key.asc> <tag> <new-site-directory>\n' "$0" >&2
+  printf '       %s confirm <repository-directory> <site-directory>\n' "$0" >&2
   exit 2
 }
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+REFUSAL='Nothing was published.'
+(( $# >= 3 )) || usage
+source "$(dirname -- "${BASH_SOURCE[0]}")/linux-repository-site.sh"
 
-(( $# == 2 )) || usage
-repo=$(realpath -- "$1")
-bucket=${COTAL_LINUX_REPOSITORY_BUCKET:-}
-endpoint=${COTAL_LINUX_REPOSITORY_ENDPOINT:-}
-[[ -n $bucket && $endpoint == http*://* ]] || usage
+mode=$1
+repo=$(realpath -- "$2")
 [[ -d $repo/apt || -d $repo/rpm ]] || fail "Not a built repository: $repo"
-# For the proof only: stop after the named step, as an interrupted run would.
-stop_after=${COTAL_LINUX_REPOSITORY_STOP_AFTER:-}
-
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-gpg --batch --yes --dearmor --output "$work/pinned.gpg" "$2"
 
-s3() { aws --endpoint-url "$endpoint" s3api "$@"; }
-
-# Whether the bucket holds the key: 0 present, 1 absent; any other answer stops the run.
-present() {
-  if s3 head-object --bucket "$bucket" --key "$1" > /dev/null 2> "$work/head.err"; then return 0; fi
-  grep -Eq '\(404\)|Not Found' "$work/head.err" && return 1
-  cat "$work/head.err" >&2
-  fail "Could not read $1 from the bucket."
-}
-
-fetch() { s3 get-object --bucket "$bucket" --key "$1" "$2" > /dev/null; }
-
-digest() { sha256sum -- "$1" | cut -d' ' -f1; }
-
-put() { # put <key> <cache-control>
-  s3 put-object --bucket "$bucket" --key "$1" --body "$repo/$1" --cache-control "$2" > /dev/null
-}
-
-checkpoint() { [[ $stop_after != "$1" ]] || { printf 'Stopped after %s.\n' "$1"; exit 0; }; }
-
-# Every file sorted into one of three closed sets; anything else is refused.
-immutable=() named=() activation_apt=() activation_rpm=()
+# Every file is a package in the folder of its release, or an index file. Anything else is refused.
+packages=() indexes=()
 while IFS= read -r -d '' path; do
-  key=${path#"$repo"/}
-  case $key in
-    apt/pool/*/*.deb | rpm/*/*.rpm) immutable+=("$key") ;;
-    apt/dists/stable/main/binary-*/by-hash/SHA256/* | apt/dists/stable/main/binary-*/by-hash/SHA512/*) named+=("$key") ;;
-    rpm/*/repodata/repomd.xml | rpm/*/repodata/repomd.xml.asc) activation_rpm+=("$key") ;;
-    rpm/*/repodata/*) named+=("$key") ;;
-    apt/dists/stable/main/binary-*/Packages | apt/dists/stable/main/binary-*/Packages.gz) activation_apt+=("$key") ;;
-    apt/dists/stable/Release | apt/dists/stable/Release.gpg | apt/dists/stable/InRelease) ;;
-    *) fail "Unexpected repository file: $key" ;;
+  path=${path#"$repo"/}
+  case $path in
+    apt/pool/*/v*/*.deb | rpm/*/packages/v*/*.signed.rpm) packages+=("$path") ;;
+    apt/dists/stable/Release | apt/dists/stable/Release.gpg | apt/dists/stable/InRelease) indexes+=("$path") ;;
+    apt/dists/stable/main/binary-*/Packages* | apt/dists/stable/main/binary-*/by-hash/SHA*/*) indexes+=("$path") ;;
+    rpm/*/repodata/*) indexes+=("$path") ;;
+    *) fail "Unexpected repository file: $path" ;;
   esac
 done < <(find "$repo" -type f -print0 | sort -z)
 
-release_date() { date -d "$(sed -n 's/^Date: //p' "$1" | head -n 1)" +%s; }
-
-# The published APT repository verifies with the pinned key, every index it signs is present with its digest, and it is older
-# than the one about to replace it.
-check_published_apt() {
-  local key=apt/dists/stable/InRelease sum size name
-  present "$key" || return 0
-  fetch "$key" "$work/InRelease"
-  [[ $(digest "$work/InRelease") != "$(digest "$repo/$key")" ]] || return 0
-  gpgv --keyring "$work/pinned.gpg" --output "$work/Release" "$work/InRelease" 2> /dev/null \
-    || fail 'The published APT repository does not verify with the pinned key. Nothing was published.'
-  (( $(release_date "$work/Release") < $(release_date "$repo/apt/dists/stable/Release") )) \
-    || fail 'The published APT repository is not older than this one. Nothing was published.'
-  while read -r sum size name; do
-    [[ $name =~ ^main/binary-[a-z0-9]+/Packages(\.gz)?$ ]] || continue
-    fetch "apt/dists/stable/${name%/*}/by-hash/SHA256/$sum" "$work/index"
-    [[ $(digest "$work/index") == "$sum" ]] || fail "The published index $name does not match its signed digest. Nothing was published."
-  done < <(awk '/^SHA256:/ { on = 1; next } /^[^ ]/ { on = 0 } on { print $1, $2, $3 }' "$work/Release")
-}
-
+signed_at() { date -d "$(field Date "$1/apt/dists/stable/Release")" +%s; }
 revision() { sed -n 's:.*<revision>\([0-9]\{1,20\}\)</revision>.*:\1:p' "$1" | head -n 1; }
 
-# Each published RPM repository's metadata verifies with the pinned key and has an older revision than the new one.
-check_published_rpm() {
-  local key old new
-  for key in "${activation_rpm[@]}"; do
-    [[ $key == */repomd.xml ]] || continue
-    present "$key" || continue
-    fetch "$key" "$work/repomd.xml"
-    # A resumed run may have written this repomd.xml and stopped before its signature, which it writes again below.
-    [[ $(digest "$work/repomd.xml") != "$(digest "$repo/$key")" ]] || continue
-    present "$key.asc" || fail "The published $key has no signature. Nothing was published."
-    fetch "$key.asc" "$work/repomd.xml.asc"
-    gpgv --keyring "$work/pinned.gpg" "$work/repomd.xml.asc" "$work/repomd.xml" 2> /dev/null \
-      || fail "The published $key does not verify with the pinned key. Nothing was published."
-    old=$(revision "$work/repomd.xml") new=$(revision "$repo/$key")
-    [[ -n $old && -n $new ]] && (( old < new )) || fail "The published $key is not older than this one. Nothing was published."
+prepare() {
+  (( $# == 3 )) || usage
+  local tag=$2 site=$3 live=$work/live dir arch old new assets name sum held path
+  [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Not a release tag: $tag"
+  [[ ! -e $site && ! -L $site ]] || fail "The site directory already exists: $site"
+  for path in "${packages[@]}"; do
+    [[ $path == */"$tag"/* ]] || fail "$path is not a package of $tag. $REFUSAL"
   done
-}
+  gpg --batch --yes --dearmor --output "$work/pinned.gpg" "$1"
+  mkdir "$live"
+  if [[ -d $repo/apt ]]; then
+    mirror_apt "$live"
+    [[ ! -f $live/apt/dists/stable/InRelease ]] || (( $(signed_at "$live") < $(signed_at "$repo") )) \
+      || fail "The published APT repository is not older than this one. $REFUSAL"
+  fi
+  for dir in "$repo"/rpm/*/; do
+    [[ -d $dir ]] || continue
+    arch=$(basename "$dir")
+    mirror_rpm "$arch" "$live"
+    [[ -f $live/rpm/$arch/repodata/repomd.xml ]] || continue
+    old=$(revision "$live/rpm/$arch/repodata/repomd.xml") new=$(revision "$dir/repodata/repomd.xml")
+    [[ -n $old && -n $new ]] && (( old < new )) || fail "The published RPM repository is not older than this one. $REFUSAL"
+  done
 
-check_published_apt
-check_published_rpm
-
-# (a) and (b): new objects only. One already present must hold the same bytes.
-publish_new() {
-  local key
-  for key in "$@"; do
-    if present "$key"; then
-      fetch "$key" "$work/existing"
-      [[ $(digest "$work/existing") == "$(digest "$repo/$key")" ]] || fail "The bucket already holds other bytes at $key. Nothing was replaced."
-    else
-      put "$key" 'public, max-age=31536000, immutable'
+  # Signing gives an RPM package new bytes, so the release gets the signed one as a file of its own. The Debian package is
+  # the release's own file.
+  assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[] | "\(.name) \(.digest)"')
+  for path in "${packages[@]}"; do
+    name=${path##*/} sum=$(digest "$repo/$path")
+    held=$(awk -v name="$name" '$1 == name { print $2 }' <<< "$assets")
+    if [[ -z $held && $name == *.signed.rpm ]]; then
+      gh release upload "$tag" "$repo/$path" --repo "$GITHUB_REPOSITORY"
+      held=sha256:$sum
     fi
+    [[ $held == "sha256:$sum" ]] || fail "Release $tag does not hold this $name: ${held:-no such file}. $REFUSAL"
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --max-time 600 -o "$work/package" -- "$releases_url/$tag/$name"
+    [[ $(digest "$work/package") == "$sum" ]] || fail "Release $tag returned other bytes for $name. $REFUSAL"
   done
+
+  # The previous index files that a checksum names stay, so a computer that has just read the previous signatures can finish.
+  mkdir "$site"
+  site=$(realpath -- "$site")
+  while IFS= read -r -d '' path; do
+    path=${path#"$live"/}
+    case $path in
+      */by-hash/* | rpm/*/repodata/*) [[ $path == */repomd.xml* ]] || (cd "$live" && cp --parents -- "$path" "$site") ;;
+    esac
+  done < <(find "$live" -type f -print0)
+  for path in "${indexes[@]}"; do (cd "$repo" && cp --parents -- "$path" "$site"); done
+  finish_site "$site"
+  printf 'Release %s holds the %s packages; %s index files are ready to deploy.\n' "$tag" "${#packages[@]}" "${#indexes[@]}"
 }
-publish_new "${immutable[@]}"
-checkpoint a
-publish_new "${named[@]}"
-checkpoint b
 
-# (c): read back every object (a) and (b) need, before anything points at them.
-for key in "${immutable[@]}" "${named[@]}"; do
-  fetch "$key" "$work/remote"
-  [[ $(digest "$work/remote") == "$(digest "$repo/$key")" ]] || fail "The bucket returned other bytes for $key. Nothing was activated."
-done
-checkpoint c
-
-# (d): the activation metadata, each signature after what it signs; InRelease, which APT reads first, last of APT.
-activate() { local key; for key in "$@"; do put "$key" 'no-cache'; done; }
-if [[ -d $repo/apt ]]; then
-  activate "${activation_apt[@]}" apt/dists/stable/Release apt/dists/stable/Release.gpg
-  checkpoint d-release
-  activate apt/dists/stable/InRelease
-  checkpoint d-inrelease
-fi
-for key in "${activation_rpm[@]}"; do
-  [[ $key == */repomd.xml ]] || continue
-  activate "$key"
-  checkpoint d-repomd
-  activate "$key.asc"
-done
-for key in "${activation_apt[@]}" "${activation_rpm[@]}"; do
-  fetch "$key" "$work/remote"
-  [[ $(digest "$work/remote") == "$(digest "$repo/$key")" ]] || fail "The bucket returned other bytes for $key after activation."
-done
-if [[ -d $repo/apt ]]; then
-  for key in apt/dists/stable/Release apt/dists/stable/Release.gpg apt/dists/stable/InRelease; do
-    fetch "$key" "$work/remote"
-    [[ $(digest "$work/remote") == "$(digest "$repo/$key")" ]] || fail "The bucket returned other bytes for $key after activation."
+confirm() {
+  (( $# == 1 )) || usage
+  local path
+  confirm_site "$(realpath -- "$1")"
+  for path in "${packages[@]}"; do
+    need "$path" "$work/package"
+    [[ $(digest "$work/package") == "$(digest "$repo/$path")" ]] || fail "The published address returned other bytes for $path."
   done
-fi
-printf 'Published %s packages and %s metadata files.\n' "${#immutable[@]}" "$(( ${#named[@]} + ${#activation_apt[@]} + ${#activation_rpm[@]} ))"
+  printf 'Published %s packages and %s index files.\n' "${#packages[@]}" "$confirmed"
+}
+
+case $mode in
+  prepare) shift 2; prepare "$@" ;;
+  confirm) REFUSAL='The deployed site is not the one prepared.'; shift 2; confirm "$@" ;;
+  *) usage ;;
+esac

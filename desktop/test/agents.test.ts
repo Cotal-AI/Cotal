@@ -123,7 +123,7 @@ test("exited agents render with Exited status in the agent row", () => {
     assert.equal(root.querySelector(".agent-time")?.textContent, "Exited");
   } finally { globalThis.document = prior; dom.window.close(); }
 });
-test("running agent names filter by space, ignore exited agents, and refuse partial inventory", () => {
+test("running agent names ignore exited agents and refuse partial inventory", () => {
   assert.equal(applicationName("claude"), "Claude Code");
   assert.equal(applicationName("codex"), "Codex");
   assert.equal(runningAgentNamesInSpaces({}), undefined);
@@ -137,9 +137,6 @@ test("running agent names filter by space, ignore exited agents, and refuse part
   const all = runningAgentNamesInSpaces(status);
   assert.equal(all?.length, 2);
   assert.deepEqual(all, ["reviewer (Claude Code)", "writer (Codex)"]);
-  const teamOnly = runningAgentNamesInSpaces(status, ["team"]);
-  assert.equal(teamOnly?.length, 1);
-  assert.deepEqual(teamOnly, ["writer (Codex)"]);
 });
 
 const mount = () => {

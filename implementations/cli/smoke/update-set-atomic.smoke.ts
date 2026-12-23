@@ -15,11 +15,11 @@ if (process.platform === 'win32') {
 } else {
 const root = mkdtempSync(join(tmpdir(), 'update-set-'));
 try {
-const home = join(root, 'home'), config = join(root, 'config'), tools = join(root, 'tools');
-for (const dir of [home, config, tools, join(root, '.cotal')]) mkdirSync(dir, { mode: 0o700 });
+const home = join(root, 'home'), config = join(root, 'config'), tools = join(root, 'tools'), runtime = join(root, 'run');
+for (const dir of [home, config, tools, runtime, join(root, '.cotal')]) mkdirSync(dir, { mode: 0o700 });
 const bin = resolve('bin/dist/cotal.js');
 const generation = (JSON.parse(readFileSync(resolve('bin/package.json'), 'utf8')) as { version: string }).version;
-const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('COTAL_'))), HOME: home, COTAL_HOME: join(home, '.cotal'), XDG_CONFIG_HOME: config,
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('COTAL_'))), HOME: home, COTAL_HOME: join(home, '.cotal'), XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime,
   COTAL_ALLOW_CHECKOUT_SEED: '1', COTAL_SKIP_CONNECTOR_SEED: '1', COTAL_NO_UPDATE_CHECK: '1' };
 const run = (args: string[], extra = {}) => spawnSync(process.execPath, [bin, ...args], { cwd: root, env: { ...env, ...extra }, encoding: 'utf8', timeout: 120000 });
 const seed = run(['ext', 'seed']);
@@ -121,6 +121,8 @@ assert.equal(packageRecord.dependencies['@cotal-ai/connector-claude-code'], `fil
   chmodSync(logShim, 0o700);
   const shimEnv = { PATH: [tools, process.env.PATH].join(delimiter) };
 
+  // A current install skips reconciliation, so damage one connector for it to run.
+  writeFileSync(join(prefix, 'node_modules/@cotal-ai/connector-opencode/damage.txt'), 'previous damaged bytes\n');
   const selfOne = run(['update', '--self'], shimEnv);
   assert.equal(selfOne.status, 0, selfOne.stderr);
   assert.match(selfOne.stdout, new RegExp(`${localScopedPkg}@0\\.179\\.0 - not auto-updated in v1`));

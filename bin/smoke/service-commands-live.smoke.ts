@@ -27,7 +27,7 @@
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
@@ -443,9 +443,12 @@ try {
 
     const helloLog = JSON.parse(cotal(["service", "logs", "hello", "--json"]).stdout) as { result: { path: string } };
     const helloPath = helloLog.result.path;
-    const foregroundScript = join(root, "foreground.mjs");
+    // A service refuses a program that other accounts can write, which is what a hosted runner's own Node is.
+    const foregroundNode = join(root, "node"), foregroundScript = join(root, "foreground.mjs");
+    copyFileSync(process.execPath, foregroundNode);
+    chmodSync(foregroundNode, 0o700);
     writeFileSync(foregroundScript, "process.on('SIGTERM', () => process.exit(0));\nsetInterval(() => {}, 1_000);\n");
-    const foregroundAdd = cotal(["service", "add", "foreground", "--exec", `${process.execPath} ${foregroundScript}`]);
+    const foregroundAdd = cotal(["service", "add", "foreground", "--exec", `${foregroundNode} ${foregroundScript}`]);
     check("the graceful foreground service is saved", foregroundAdd.status === 0, out(foregroundAdd));
     const foreground = spawn(process.execPath, ["--import", TSX_LOADER, BIN, "service", "start", "foreground", "--foreground"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
     let foregroundOutput = "";

@@ -15,7 +15,8 @@
  *  - U1 guard: an untyped refusal leaves the seat unclaimed, running, and its record and reference on disk;
  *  - U2 guard: a timeout reading the authority does the same.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONTROL_PROTOCOL_VERSION, REMOTE_RETAINED_AGENT_REFUSAL_REASONS, type AgentHandle, type ControlEndpoint, type RemoteRetainedAgentRefusalResult } from "@cotal-ai/core";
@@ -39,10 +40,16 @@ const grade = (line: string, ok: boolean, facts: Record<string, unknown>): void 
 const root = mkdtempSync(join(tmpdir(), "cotal-adopt-typed-refusal-"));
 const space = "refusal-space";
 const owner = `u_${"a".repeat(26)}`;
-const fileRef = (path: string) => ({ kind: "file" as const, path, sha256: "a".repeat(64) });
+const MATERIAL = "retained-refusal-fixture";
+const DIGEST = createHash("sha256").update(MATERIAL).digest("hex");
+const fileRef = (path: string) => ({ kind: "file" as const, path, sha256: DIGEST });
 const uidOf = (i: number) => String(i).padStart(26, "u");
 
 function seed(name: string, lifecycleUid: string, id: string): void {
+  const configPath = join(root, `${name}.md`);
+  const tokenPath = join(root, `${name}.actor-token`);
+  const sentinelPath = join(root, `${name}.sentinel.creds`);
+  for (const path of [configPath, tokenPath, sentinelPath]) writeFileSync(path, MATERIAL, { mode: 0o600 });
   writeSeatRecord(root, {
     version: "cotal-seat-record/v1",
     instanceId: "refusal-instance",
@@ -50,13 +57,13 @@ function seed(name: string, lifecycleUid: string, id: string): void {
     agent: {
       space, name,
       identity: { mode: "user", owner, actor: name, lifecycleUid,
-        actorToken: fileRef(join(root, `${name}.actor-token`)),
-        sentinelCredential: fileRef(join(root, `${name}.sentinel.creds`)),
+        actorToken: fileRef(tokenPath),
+        sentinelCredential: fileRef(sentinelPath),
         health: { kind: "file", path: join(root, `${name}.health`) } },
       launch: { connector: "pi", runtime: "pty", cwd: root,
-        source: { kind: "persona", ref: name, configPath: join(root, `${name}.md`), configSha256: "a".repeat(64) },
+        source: { kind: "persona", ref: name, configPath, configSha256: DIGEST },
         allowSubscribe: [], events: false },
-      dependencies: [], spawner: "operator", startedAt: "2026-12-14T00:00:00.000Z",
+      dependencies: [configPath], spawner: "operator", startedAt: "2026-12-14T00:00:00.000Z",
     },
   });
   writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid, kind: "pty", id });
@@ -69,7 +76,7 @@ function refusalOf(name: string, lifecycleUid: string, reason: (typeof REMOTE_RE
 }
 
 /** One Manager start over one released seat, whose authority read fails with `failure`. */
-async function start(name: string, lifecycleUid: string, failure: Error): Promise<{ seat: Seat; deprovisions: number; adopted: boolean }> {
+async function start(name: string, lifecycleUid: string, failure: Error): Promise<{ seat: Seat; deprovisions: number; adopted: boolean; authorityChecks: number }> {
   const id = `${"c".repeat(31)}${lifecycleUid.slice(-1)}`;
   seed(name, lifecycleUid, id);
   const seat: Seat = { claims: 0, stops: 0, running: true };
@@ -85,11 +92,16 @@ async function start(name: string, lifecycleUid: string, failure: Error): Promis
   });
   const agents = new Map<string, ManagedAgent>();
   let deprovisions = 0;
+  let authorityChecks = 0;
   const runtime = { kind: "pty" as const, adopt: () => { seat.claims++; return handle(); }, reap: async () => ({ outcome: "reaped", detail: "fake" }) };
   const deps = {
     agents: () => agents,
     runtimeFor: () => runtime,
-    validateRetainedAuthority: async () => { throw failure; },
+    fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
+    validateRetainedAuthority: async (entry: { name: string; identity: { lifecycleUid: string } }) => {
+      if (entry.name === name && entry.identity.lifecycleUid === lifecycleUid) authorityChecks++;
+      throw failure;
+    },
     watchExit: () => {},
     recordContinuityAtStop: () => {},
     stopHandle: (a: ManagedAgent) => { a.handle.stop({ graceful: true }); return undefined; },
@@ -108,7 +120,7 @@ async function start(name: string, lifecycleUid: string, failure: Error): Promis
   console.error = () => {};
   try { await preservation.adoptReleasedSeats(); }
   finally { console.error = quiet; }
-  return { seat, deprovisions, adopted: agents.has(name) };
+  return { seat, deprovisions, adopted: agents.has(name), authorityChecks };
 }
 
 const onDisk = (name: string) => ({ record: readSeatRecord(root, space, name) !== undefined, reference: readReleasedSeatReference(root, space, name) !== undefined });
@@ -152,10 +164,10 @@ try {
   for (const [line, failure] of guards) {
     lines.push(line);
     const name = `untyped_${i}`, uid = uidOf(i++);
-    const { seat, deprovisions, adopted } = await start(name, uid, failure);
+    const { seat, deprovisions, adopted, authorityChecks } = await start(name, uid, failure);
     const disk = onDisk(name);
-    grade(line, seat.claims === 0 && seat.stops === 0 && seat.running && deprovisions === 0 && disk.record && disk.reference && !adopted,
-      { claims: seat.claims, stops: seat.stops, deprovisions, ...disk, adopted });
+    grade(line, authorityChecks === 1 && seat.claims === 0 && seat.stops === 0 && seat.running && deprovisions === 0 && disk.record && disk.reference && !adopted,
+      { authorityChecks, claims: seat.claims, stops: seat.stops, deprovisions, ...disk, adopted });
   }
 } catch (error) {
   fatal = true;

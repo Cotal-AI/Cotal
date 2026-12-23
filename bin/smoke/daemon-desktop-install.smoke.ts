@@ -4,7 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
 import { killAndAwaitExit, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
@@ -385,7 +385,9 @@ for (const shellCase of shellCases) {
   const tail = /^(?:; its last error output was "([^"'`\x00-\x1f\x7f]{1,300})")?; no service was changed$/.exec(message.slice(prefix.length));
   assert.ok(tail, message);
   if (shellCase.lastLine) assert.equal(tail[1]?.split(" / ").at(-1), shellCase.lastLine);
-  assert.equal(refusedPath.error?.remedy, "check that your login shell starts successfully, then choose Check again");
+  const remedy: string = shellCase.name === "shell-noisy-start" ? "check that your login shell starts successfully, then choose Check again"
+    : `Check that your login shell starts successfully, then choose Check again. If a startup file for ${basename(userInfo().shell ?? "")} starts another program, make the shell you want your login shell with chsh, or start the program only in a terminal, for example [ -t 1 ] && exec tmux.`;
+  assert.equal(refusedPath.error?.remedy, remedy);
   assert.deepEqual(operations(shellFailure.calls), [], "PATH refusal precedes service-manager calls");
   assert.ok(!existsSync(shellFailure.receipt) && !existsSync(shellFailure.unit), "PATH refusal creates no installation");
 }
@@ -552,9 +554,10 @@ try {
   checkInstallation(control);
   const before = operations(control.calls);
   // The preceding status read found no receipt, so install's presence check asked the user manager for its unit directory once,
-  // and for the unit's LoadState in each of its two rounds. Install searches for a receipt-less source, then plans the new unit.
+  // and for the unit's LoadState in each of its two rounds. The daemon folder is there and empty, so install looks for a surviving
+  // unit once before it takes the lock. Under the lock it searches for a receipt-less source, then plans the new unit.
   // Each lookup resolves the user manager's directory before any service effect.
-  assert.deepEqual(before, ["directory-read", "unit-read", "unit-read", "directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
+  assert.deepEqual(before, ["directory-read", "unit-read", "unit-read", "directory-read", "directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
   const alreadyRunning = await request(control, "install");
   assert.equal(alreadyRunning.ok, true);
   // An answering daemon only needs recorded-service validation, not a new install plan.
@@ -604,8 +607,9 @@ for (const target of [isolated("timeout"), control]) {
   checkInstallation(target);
   assert.deepEqual(operations(target.calls).slice(before.length), target === control
     // A recorded start validates the receipt twice and reads automatic startup before starting.
-    // Unlike the control above, this fresh target has no preceding status recovery lookup.
-    ? ["directory-read", "directory-read", "autostart-read", "start"] : ["directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
+    // Unlike the control above, this fresh target has no preceding status recovery lookup. Its empty daemon folder adds the
+    // look for a surviving unit before the lock.
+    ? ["directory-read", "directory-read", "autostart-read", "start"] : ["directory-read", "directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
   assert.equal(timedOut.ok, false);
   assert.equal(timedOut.error?.code, "DEPENDENCY_UNAVAILABLE");
   assert.equal(timedOut.error?.native?.code, "NOT_ANSWERING");
