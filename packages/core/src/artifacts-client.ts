@@ -273,10 +273,13 @@ export async function confirmAttach(ep: ArtifactsCaller, args: { digest: string;
 }
 
 /** A share whose answer was lost, and that a second request did not settle: whether it stands is not known.
- *  {@link unshareArtifact} with `share` ends it if it does. */
-export class ShareUnconfirmed extends Error {
+ *  {@link unshareArtifact} with `share` ends it if it does. An endpoint that lets it through answers with `unknown`,
+ *  and with the digest and the `ref` in a detail, so its caller can end the share too. */
+export class ShareUnconfirmed extends EpEnvelopeError {
   constructor(readonly share: ArtifactsShareInput, cause: unknown) {
-    super(`whether the file was shared is not known: ${(cause as Error).message}`, { cause });
+    super("unavailable", `whether the file was shared is not known: ${(cause as Error).message}`,
+      [{ kind: "ai.cotal.artifacts.share-unconfirmed", digest: share.digest, ref: share.ref }], "unknown");
+    this.cause = cause;
     this.name = "ShareUnconfirmed";
   }
 }
@@ -318,8 +321,9 @@ export async function giveArtifact(ep: ArtifactsCaller, bytes: Uint8Array | Arti
     } finally { ran ||= !nothingRan; }
   } };
   const whole = (e: unknown): never => {
-    if (!(e instanceof EpEnvelopeError)) throw e;
-    throw new EpEnvelopeError(e.code, uploaded ? `the file was uploaded and not shared: ${e.message}` : e.message, e.details, e.outcome === "not-executed" && ran ? "executed" : e.outcome);
+    if (!(e instanceof EpEnvelopeError) || e instanceof ShareUnconfirmed) throw e;
+    const outcome = ran ? (e.outcome === "not-executed" ? "executed" : e.outcome) : "not-executed";
+    throw new EpEnvelopeError(e.code, uploaded ? `the file was uploaded and not shared: ${e.message}` : e.message, e.details, outcome);
   };
   const { digest, size } = await putArtifact(asked, bytes, meta).catch(whole);
   uploaded = true;

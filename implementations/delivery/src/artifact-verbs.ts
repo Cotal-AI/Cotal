@@ -81,9 +81,13 @@ export class DigestLocks {
 
 /** One request's view of the serve fence: checks before each write, and says `unknown` once any write
  *  of the request has started (E18). */
-function writeFence(scope: ServeScope): { guard: WriteGuard; reply: (what: string) => void } {
+function writeFence(scope: ServeScope): { guard: WriteGuard; reply: (what: string) => void; refusals: <T>(run: () => Promise<T>) => Promise<T> } {
   let wrote = false;
   return {
+    /** Run `run`, whose refusals say `not-executed` of themselves: after a write of this request they say `unknown`. */
+    refusals: (run) => run().catch((e: unknown) => {
+      throw wrote && e instanceof EpEnvelopeError && e.outcome === "not-executed" ? new EpEnvelopeError(e.code, e.message, e.details, "unknown") : e;
+    }),
     guard: (what) => { scope.fence.check(scope.generation, what, wrote ? "unknown" : "not-executed"); wrote = true; },
     reply: (what) => scope.fence.check(scope.generation, what, wrote ? "unknown" : "not-executed"),
   };
@@ -399,7 +403,8 @@ export class ArtifactVerbs {
     const { index, objects } = this.stores(command);
     const share = await sharing?.ends();
     const now = this.now(), expiresAt = now + ARTIFACT_ATTACHMENT_TTL_MS;
-    if (share !== undefined) await index.holdForShare(digest, share.from, sharing!.ref, { deadline: expiresAt, heldSince: now, ...(record.epoch === undefined ? {} : { pointerEpoch: record.epoch }) }, guard);
+    const hold = share === undefined ? undefined
+      : await index.holdForShare(digest, share.from, sharing!.ref, { deadline: expiresAt, heldSince: now, ...(record.epoch === undefined ? {} : { pointerEpoch: record.epoch }) }, guard);
     const inserted = await index.attachIfAbsent(place, digest, {
       state: "attached", confirmerLifecycleUid: caller.uid, name: possession.value.name, mediaType: possession.value.mediaType,
       size: possession.value.size, createdAt: now, expiresAt, pinned: false, reservationId: possession.value.reservationId,
@@ -414,6 +419,7 @@ export class ArtifactVerbs {
         || ((after?.value as { pointerEpoch?: string } | undefined)?.pointerEpoch === record.epoch && (await objects.stat(digest))?.epoch === record.epoch);
       if (after === undefined || !stillKept) {
         await index.rollbackAttach(place, digest, guard);
+        if (share !== undefined) await index.dropShareHold(digest, share.from, sharing!.ref, guard, hold);
         throw refused();
       }
     } else if (share !== undefined) return undefined;
@@ -457,14 +463,14 @@ export class ArtifactVerbs {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "share");
     const { index } = this.stores("share");
     const fence = writeFence(scope);
-    const expiresAt = await this.locked("share", args.digest, async () => {
+    const expiresAt = await fence.refusals(() => this.locked("share", args.digest, async () => {
       // First, so a caller without the file never learns what stands under a ref.
       const held = await this.possessed("share", caller, args.digest, notYourFile);
       return await this.standing(index, caller, args)
         ?? await this.attach("share", caller, args.digest, sharePlace(args.ref), held, notYourFile, fence.guard, { ref: args.ref, ends: () => this.shareEnds(caller, args.to) })
-        // A daemon that served before this one wrote there meanwhile: its row answers.
+        // A daemon that served before this one wrote there meanwhile: its row answers. The next sweep sees to its hold.
         ?? await this.standing(index, caller, args);
-    });
+    }));
     if (expiresAt === undefined) throw new EpEnvelopeError("unavailable", "share: the share changed underneath this request; ask again with the same ref");
     fence.reply("the share reply");
     return { expiresAt };

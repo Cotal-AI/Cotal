@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
-  aclBucket, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_READ_CAPABILITY, ARTIFACTS_SHARE_COMMAND,
+  aclBucket, confirmAttach, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_READ_CAPABILITY, ARTIFACTS_SHARE_COMMAND,
   artifactAttachBucket, artifactPossessBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, decodeNatsJwt, deleteAcl, EP_UNDECLARED_ARG, EpEnvelopeError, fetchArtifact, idFromCreds, isReachable, listArtifacts,
   mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, nativeNkeySigner, newIdentity, principalKey, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig,
   setupSpaceStreams, shareArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsShareRecipient, type ArtifactStoreSpace, type EpServeContext, type SecretStore,
@@ -53,7 +53,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 69;
+const EXPECTED_CELLS = 75;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -188,6 +188,9 @@ async function run(kind: Kind): Promise<void> {
   cell("another agent of the same owner, a ref nobody made and another file under the ref get one and the same refusal", Object.values(refused).every((r) => r === closed("fetch-begin")), refused);
   const byChannel = await refusal(fetchArtifact(ben.ep, digest, channel));
   cell("a share attaches the file in no channel", byChannel === "not-found not-executed fetch-begin: unknown digest" && (await listArtifacts(ben.ep, { channel })).rows.length === 0, byChannel);
+  const post = async (ref?: string) => (await ann.ep.multicastWithAck("a file", { channel, parts: [{ kind: "artifact", name: "plan.bin", mediaType: "x/plan", digest: other, size: 20, ...(ref === undefined ? {} : { ref }) }] })).seq;
+  const withRef = await refusal(confirmAttach(ann.ep, { digest: other, channel, seq: await post(made.ref) })), plain = await refusal(confirmAttach(ann.ep, { digest: other, channel, seq: await post() }));
+  cell("a part with a ref in a channel attaches nothing there, and the same part without one does", withRef.startsWith("permission-denied") && plain === "ok", { withRef, plain });
   const both = await refusal(raw(ben.ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, ref: made.ref, channel })), neither = await refusal(raw(ben.ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest }));
   cell("a fetch names a channel or a ref, never both or neither", both.startsWith("bad-request") && neither.startsWith("bad-request"), { both, neither });
 
@@ -233,11 +236,12 @@ async function run(kind: Kind): Promise<void> {
       if (!(e instanceof ShareUnconfirmed)) return { e };
       const made = await rows() - had, opened = await opens(ben, digest, e.share.ref);
       await unshareArtifact(ann.ep, e.share);
-      return { calls, made, opened, ended: await refusal(fetchArtifact(ben.ep, digest, { ref: e.share.ref })) === closed("fetch-begin") };
+      const { code, outcome, details } = e.toEpError(), named = code === "unavailable" && outcome === "unknown" && details?.[0]?.digest === digest && details[0].ref === e.share.ref;
+      return { calls, made, opened, named, ended: await refusal(fetchArtifact(ben.ep, digest, { ref: e.share.ref })) === closed("fetch-begin") };
     };
     const tries = { bothLost: await settle("lost", "lost"), retryRefused: await settle("lost", "refused") };
-    cell("when the second answer is lost too, or the second request is refused before the server looks, there is one share, and the error names it, so it can be ended",
-      Object.values(tries).every((t) => t.calls === 2 && t.made === 1 && t.opened === true && t.ended === true), tries);
+    cell("when the second answer is lost too, or the second request is refused before the server looks, there is one share, and the error names it, also to the caller of an endpoint that lets it through, so it can be ended",
+      Object.values(tries).every((t) => t.calls === 2 && t.made === 1 && t.opened === true && t.named === true && t.ended === true), tries);
     const never = await refusal(ask("refused"));
     cell("a first request that was refused is reported as that refusal", calls === 1 && never === "permission-denied not-executed this connection may not send that", never);
   }
@@ -378,7 +382,31 @@ async function run(kind: Kind): Promise<void> {
     cell("a share that stands and lost its row gets it back, with the share's end and the kept object's epoch",
       !without.includes(mine) && again.includes(mine) && restored?.deadline === given.expiresAt && restored.heldFor === p.ref && restored.pointerEpoch === (await objects.stat(second))?.epoch, { without, again, restored });
     cell("a row that another agent's losing attempt left under the same ref goes", without.includes(other) && !again.includes(other), { without, again });
+    await index.holdForShare(second, ann.who, p.ref, { deadline: given.expiresAt - HOUR, heldSince: Date.now(), pointerEpoch: "another-object" }, free);
+    await sweep(0);
+    const mended = (await sweepKv.reserve.one(mine))?.json<{ deadline: number; pointerEpoch?: string }>();
+    cell("a row that a losing attempt of the same agent wrote over the share's becomes the share's again, its end and the kept object's epoch",
+      mended?.deadline === given.expiresAt && mended.pointerEpoch === (await objects.stat(second))?.epoch, { mended, given });
     await verbs.unshare(scope)(ctx(ben, { digest: second, ref: p.ref }));
+
+    // What a request says once it has written: the possession that goes while the share is made, and another daemon's
+    // share, for another recipient, that lands first.
+    const { attachIfAbsent } = index, third = await put(ann, randomBytes(48));
+    const during2 = async (o: ArtifactsShareInput, meanwhile: (row: AttachmentRow) => Promise<unknown>, after: boolean) => {
+      index.attachIfAbsent = async (place, d, row, guard) => {
+        index.attachIfAbsent = attachIfAbsent;
+        if (!after) await meanwhile(row);
+        const made = await index.attachIfAbsent(place, d, row, guard);
+        if (after) await meanwhile(row);
+        return made;
+      };
+      const said = await refusal(verbs.share(scope)(ctx(ann, o)));
+      return { said, left: (await rows(o.digest)).filter((k) => k === shareHoldKey(o.digest, ann.who, o.ref)).length, row: await index.readShare(sharePlace(o.ref), o.digest) };
+    };
+    const beaten = op(third, ben), taken = await during2(beaten, (row) => attachIfAbsent.call(index, sharePlace(beaten.ref), third, { ...row, share: { ...row.share!, to: as(eve) } }, free), false);
+    const lost = op(third, ben), gone = await during2(lost, () => sweepKv.possess.delete(principalDigestKey(third, as(ann)), { guard: free }), true);
+    cell("a share that is refused after it wrote something says unknown, not that nothing ran; one that is taken back takes its row with it",
+      taken.said.startsWith("conflict unknown") && taken.row !== undefined && gone.said === "permission-denied unknown share: not authorized for that file" && gone.left === 0 && gone.row === undefined, { taken, gone });
 
     /** Give a file while the requests named here fail without reaching the daemon: as an answer, or thrown by the call itself. */
     const giveWhile = async (fails: Record<number, () => { reply: unknown }>) => {

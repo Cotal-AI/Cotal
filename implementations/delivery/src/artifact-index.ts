@@ -167,13 +167,15 @@ export class ArtifactIndex {
 
   /** Hold a shared file's bytes for a daemon of a release before sharing, which reads no share and would remove
    *  them. It does read reservations. This one stands beside the share, under a key no upload has, until the share
-   *  lapses. Written before the share; the sweep writes a missing one again. This release judges by the share alone
-   *  and removes the row with it. */
-  async holdForShare(digest: string, from: { owner: string; actor: string }, ref: string, row: Omit<ShareHold, "reservationId" | "heldFor">, guard: WriteGuard): Promise<void> {
-    await this.kv.reserve.put(shareHoldKey(digest, from, ref), { ...row, reservationId: ref, heldFor: ref } satisfies ShareHold, { guard: () => guard("the share's hold") });
+   *  lapses. Written before the share, by every attempt at it; the sweep makes it the one the share calls for. This
+   *  release judges by the share alone and removes the row with it. Returns the row's revision. */
+  holdForShare(digest: string, from: { owner: string; actor: string }, ref: string, row: Omit<ShareHold, "reservationId" | "heldFor">, guard: WriteGuard): Promise<number> {
+    return this.kv.reserve.put(shareHoldKey(digest, from, ref), { ...row, reservationId: ref, heldFor: ref } satisfies ShareHold, { guard: () => guard("the share's hold") });
   }
-  async dropShareHold(digest: string, from: { owner: string; actor: string }, ref: string, guard: WriteGuard): Promise<void> {
-    await this.kv.reserve.delete(shareHoldKey(digest, from, ref), { guard: () => guard("the ended share's hold") });
+  /** Remove a share's hold: whatever it is, or with `revision` only the one written then. */
+  async dropShareHold(digest: string, from: { owner: string; actor: string }, ref: string, guard: WriteGuard, revision?: number): Promise<void> {
+    try { await this.kv.reserve.delete(shareHoldKey(digest, from, ref), { guard: () => guard("the ended share's hold"), ...(revision === undefined ? {} : { previousSeq: revision }) }); }
+    catch (err) { if (revision === undefined || !isCasLoss(err)) throw err; }
   }
 
   /** Delete the caller's reservation only when it carries `reservationId` and, on a direct store, `epoch`,

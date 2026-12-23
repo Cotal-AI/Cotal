@@ -54,8 +54,9 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
   serve files.
 - **The broker's version** has to be nats-server 2.12.6 or later. Cotal installs a later one.
 - **Going back** to an earlier release works without a change to the broker. That release does not check
-  who published a request. It cannot open a file shared with one agent, and it keeps the file: after the next
-  update the share opens it again until it lapses.
+  who published a request. It cannot open a file shared with one agent. When the newer daemon has stopped before the
+  earlier one starts, and the space keeps its store, the file is kept, and after the next update the share opens it
+  again until it lapses.
 - **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
   space's store and trust before it writes the broker's configuration. It saves the account claim that
   comes back and preloads the request account beside the space's own. On a broker with the full account
@@ -160,18 +161,20 @@ large one is never held in memory. The answer holds the part and none of the fil
 the answer's limit.
 
 The caller passes the part's `digest` and `ref` to `cotal_artifact_fetch`, or to `fetchArtifactTo`. Only that caller
-and the service can open the file. An agent that has no `artifacts` capability gets the part and cannot open it.
+and the service can open the file. An agent with neither `artifacts` nor `artifacts-read` gets the part and cannot
+open it.
 
 - Take the recipient from `subject.caller`, never from an argument. `giveArtifact` does not check it.
 - A file the store refuses, and a caller that is gone, are errors of `giveArtifact`. Its outcome is
   `not-executed` only when the upload never began. A handler that lets the error through answers its command with
   it, so one that did other work before has to state the outcome of the whole command itself.
-- After `ShareUnconfirmed` the share may stand. End it with `unshareArtifact` and answer with an error.
+- After `ShareUnconfirmed` the share may stand. End it with `unshareArtifact` and answer with an error. A handler that
+  lets it through answers `unknown`, with the digest and the `ref` in the error's details.
 
 ## Reading
 
-Any peer that may read the channel can list its artifacts and fetch one by digest; `fetchArtifact`
-checks the bytes against the digest before returning them. The daemon checks the reader's access to
+A peer that may read the channel fetches one of its artifacts by digest with `artifacts` or `artifacts-read`, and lists
+them with `artifacts` only. `fetchArtifact` checks the bytes against the digest before returning them. The daemon checks the reader's access to
 the channel before it looks at the digest at all, so a peer that may not read the channel learns
 nothing about which digests exist. A reader that may read the channel sees `unknown digest` when no
 artifact with that digest is attached there, and `artifact expired` when it was and is gone.

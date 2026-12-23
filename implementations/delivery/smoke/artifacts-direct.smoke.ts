@@ -293,6 +293,8 @@ try {
     await wait(1500);
     release();
     const [committed, renewed] = await Promise.all([committing, renewing]);
+    // The re-adoption is answered before the replaced store space has closed.
+    for (const end = Date.now() + 10_000; referenceOpenFacets() !== facetsBefore && Date.now() < end;) await wait(50);
     check("a commit paused inside the store while the endpoint is re-adopted finishes on the store it began with, the re-adoption completes, and no store space is left open",
       committed === "ok" && renewed === "ok" && referenceOpenFacets() === facetsBefore, { committed, renewed, facetsBefore, after: referenceOpenFacets() });
   }
