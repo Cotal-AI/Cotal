@@ -59,9 +59,9 @@ export class StagingLedger {
     return { uploads: mine.length, bytes: mine.reduce((n, s) => n + s.size, 0) };
   }
 
-  /** The declared bytes charged now: `owner`'s, or everybody's. */
-  bytesOf(owner?: string): number {
-    return [...this.open.values(), ...this.committing].reduce((n, s) => (owner === undefined || s.caller.owner === owner ? n + s.size : n), 0);
+  /** Add the declared bytes charged now to `sums`, by owner. */
+  addTo(sums: Map<string, number>): void {
+    for (const s of [...this.open.values(), ...this.committing]) sums.set(s.caller.owner, (sums.get(s.caller.owner) ?? 0) + s.size);
   }
 
   /** Why `caller` may not stage `size` more bytes, or `undefined` when it may. */

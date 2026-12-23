@@ -761,8 +761,8 @@ export class EndpointDeliveryPlane {
    *  endpoint's serve credential and binds it only after the daemon's own checks; `serveState` reports
    *  what is bound now, with the bound credential's fingerprint and the adoption op id, and is
    *  read-only. `artifactHolders` reports what the endpoint's artifact index holds and which store it
-   *  belongs to, and `artifactUsage` how many bytes of files each owner keeps there, both from a fresh
-   *  scan and read-only too. */
+   *  belongs to, and `artifactUsage` how many bytes of files each owner keeps there and has begun to
+   *  upload, both from a fresh scan and read-only too. */
   private async deliveryServedEndpoint(req: ControlRequest): Promise<ControlReply> {
     if (!this.plane3?.servedEndpoints)
       return { ok: false, error: `${req.op}: this daemon serves no endpoint (start it with --serve)` };

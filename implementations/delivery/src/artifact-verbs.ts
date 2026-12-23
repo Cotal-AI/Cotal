@@ -91,7 +91,8 @@ export interface VerbDeps {
   mayReadChannel: (caller: EpCaller, channel: string, command: string) => Promise<void>;
   readChatEntry: (seq: number) => Promise<ChatEntryForConfirm | undefined>;
   locks: DigestLocks;
-  /** Admits an upload under the space's storage limits, and runs its begin. Absent: no limit. */
+  /** Admits an upload under the space's storage limits, and runs its begin, which charges the upload before
+   *  it first waits. Absent: no limit. */
   admit?: <T>(caller: Caller, digest: string, size: number, begin: () => Promise<T>) => Promise<T>;
   /** The direct path's handles when the installed store takes bytes directly (SPEC 13.23 rev 3). */
   direct?: () => DirectDeps | undefined;

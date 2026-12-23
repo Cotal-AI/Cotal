@@ -3,12 +3,12 @@
  * nats-server, real minted credentials, the default store, then the reference direct store on loopback.
  *
  *  - `artifactUsage` counts each owner's distinct files once, whichever of its agents put them, and a file
- *    two owners put for both. A value the daemon did not write counts for nobody. It answers when nothing
- *    serves too.
+ *    two owners put for both, and shows the uploads each has begun apart from them. A value the daemon did
+ *    not write counts for nobody. It answers when nothing serves too.
  *  - `put-begin` refuses a file that would take its owner, or the space, past the limit, with one sentence
  *    that carries no amount and does not say which limit. A file the owner already keeps needs no room. An upload that
  *    has begun counts until it ends, its commit is not checked against the limit, and two that begin
- *    together cannot both take the last bytes.
+ *    together cannot both take the last bytes. One whose commit lands during the check is counted.
  *  - A limit removes nothing, and a limits record that does not parse refuses uploads and nothing else.
  */
 import { spawn } from "node:child_process";
@@ -29,11 +29,13 @@ import {
 } from "@cotal-ai/workspace";
 import { referenceServer, stopReferenceServers } from "@cotal-ai/reference-direct-store";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import type { IndexRows } from "../src/artifact-index-rows.js";
+import { StorageAdmission } from "../src/artifact-usage.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 13;
+const EXPECTED_CELLS = 15;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -96,7 +98,7 @@ try {
     });
     return refusal(bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!()));
   };
-  const usage = async () => await askArtifactsEndpoint({ space, servers, auth }, "artifactUsage") as { owners: { owner: string; bytes: number; files: number }[]; serving: string | null };
+  const usage = async () => await askArtifactsEndpoint({ space, servers, auth }, "artifactUsage") as { owners: { owner: string; bytes: number; files: number; pending: number | null }[]; serving: string | null };
   const kept = async (owner: string) => (await usage()).owners.find((o) => o.owner === owner);
 
   const channel = "work.usage";
@@ -138,7 +140,7 @@ try {
   await put(ben1, shared);
   const u1 = await usage();
   check("each owner's files count once, whichever of its agents put them; a file two owners put counts for both, and the answer names the store that serves",
-    up1 === "ok" && JSON.stringify(u1) === JSON.stringify({ owners: [{ owner: ann, bytes: 40_000, files: 2 }, { owner: ben, bytes: 30_000, files: 1 }], serving: "jetstream" }), u1);
+    up1 === "ok" && JSON.stringify(u1) === JSON.stringify({ owners: [{ owner: ann, bytes: 40_000, files: 2, pending: 0 }, { owner: ben, bytes: 30_000, files: 1, pending: 0 }], serving: "jetstream" }), u1);
   {
     const creds = await mintCreds(auth, newIdentity(), "artifact-sweeper");
     const nc = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(creds)), inboxPrefix: `_INBOX_${idFromCreds(creds)}` });
@@ -171,14 +173,41 @@ try {
     const open = randomBytes(8_000);
     const b = await begin(ann1, open);
     const past = await refusal(begin(ann2, randomBytes(2_001)));
+    const during = await kept(ann);
     const twice = await refusal(begin(ann2, open)), kept30 = await refusal(put(ann2, shared));
     await limit({ owners: { [ann]: 0 } });
     const finished = await refusal(finishUpload(ann1, b.uploadId, open));
-    check("an upload that has begun counts against the limit of every agent of its owner, the same bytes begun twice count twice, a file already kept needs no room, and its commit goes through even when the limit fell meanwhile",
-      past === NO_ROOM && twice === NO_ROOM && kept30 === "ok" && finished === "ok" && (await kept(ann))?.bytes === 54_000, { past, twice, kept30, finished });
+    check("an upload that has begun counts against the limit of every agent of its owner, the same bytes begun twice count twice, a file already kept needs no room, the read shows it apart from the files, and its commit goes through even when the limit fell meanwhile",
+      during?.bytes === 46_000 && during.pending === 8_000 && (await kept(ann))?.pending === 0 && past === NO_ROOM && twice === NO_ROOM && kept30 === "ok" && finished === "ok" && (await kept(ann))?.bytes === 54_000, { during, past, twice, kept30, finished });
     await limit({ owners: { [ann]: 62_000 } });
     const pair = await Promise.all([refusal(begin(ann1, randomBytes(6_000))), refusal(begin(ann2, randomBytes(6_000)))]);
     check("of two uploads that begin together, one takes the last bytes and the other is refused", pair.filter((r) => r === "ok").length === 1 && pair.filter((r) => r === NO_ROOM).length === 1, pair);
+  }
+
+  {
+    // The commit writes its possession row behind the scan and its upload stops counting as begun before the
+    // scan returns. No limit is checked at a commit, so this is the one place its bytes could be missed.
+    const open = new Map([[ann, 10]]);
+    const possess = { scan: async () => { open.clear(); return []; } } as unknown as IndexRows;
+    const admission = new StorageAdmission({ limits: async () => ({ each: 15 }), possess: () => possess, begun: () => new Map(open), log: () => {} });
+    const during = await refusal(admission.admit({ owner: ann, actor: "one", uid: "l" }, sha(randomBytes(6)), 6, async () => "staged"));
+    check("an upload whose commit lands while the check reads the files is counted", during === NO_ROOM, during);
+  }
+  {
+    // The limit falls while an upload admitted under the old one has not been charged yet.
+    const open = new Map<string, number>();
+    let each = 15, scanned = () => {};
+    const scan = new Promise<void>((r) => { scanned = r; });
+    const possess = { scan: async () => { await scan; return []; } } as unknown as IndexRows;
+    const admission = new StorageAdmission({ limits: async () => ({ each }), possess: () => possess, begun: () => new Map(open), log: () => {} });
+    const caller = { owner: ann, actor: "one", uid: "l" };
+    const first = refusal(admission.admit(caller, sha(randomBytes(6)), 10, async () => { open.set(ann, 10); return "staged"; }));
+    await wait(20);
+    each = 0;
+    const read = admission.begun(), next = refusal(admission.admit(caller, sha(randomBytes(6)), 1, async () => "staged"));
+    scanned();
+    check("a read asked after a limit fell counts the upload the old limit let in, and the next upload is judged by the new one",
+      (await first) === "ok" && (await read).get(ann) === 10 && (await next) === NO_ROOM, { first: await first, read: [...await read], next: await next });
   }
 
   // ---- a limit for the space ----
@@ -225,7 +254,7 @@ try {
   const during = await kept(ann);
   const committed = await refusal(raw(ann1, ARTIFACTS_PUT_COMMIT_COMMAND, { uploadId: db.uploadId }));
   check("on a direct store an upload counts from its begin, before any byte is sent, and its file from its commit",
-    directSpace === "ok" && over === NO_ROOM && sent === 200 && during === undefined && committed === "ok" && (await kept(ann))?.bytes === 12_000, { directSpace, over, sent, during, committed });
+    directSpace === "ok" && over === NO_ROOM && sent === 200 && JSON.stringify(during) === JSON.stringify({ owner: ann, bytes: 0, files: 0, pending: 12_000 }) && committed === "ok" && (await kept(ann))?.bytes === 12_000, { directSpace, over, sent, during, committed });
   check("after the commit the file counts once", (await refusal(put(ann2, d2))) === NO_ROOM && (await refusal(put(ann2, randomBytes(8_000)))) === "ok");
   await limit({ each: 45_000 });
   await start();
@@ -234,7 +263,7 @@ try {
   await start();
   const down = await usage();
   objectServer.faults.stopped = false;
-  check("while nothing serves, the read still answers, and says so", down.serving === null && down.owners[0]?.owner === ann && down.owners[0].bytes === 45_000, down);
+  check("while nothing serves, the read still answers, says so, and does not know the uploads that have begun", down.serving === null && down.owners[0]?.owner === ann && down.owners[0].bytes === 45_000 && down.owners[0].pending === null, down);
 } catch (e) {
   check("the suite ran to completion", false, (e as Error).stack ?? String(e));
 } finally {

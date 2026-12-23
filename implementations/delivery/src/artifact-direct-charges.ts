@@ -35,11 +35,9 @@ export class DirectCharges {
 
   release(uploadId: string): void { this.charges.delete(uploadId); }
 
-  /** The declared bytes charged now: `owner`'s, or everybody's. */
-  bytesOf(owner?: string): number {
-    let n = 0;
-    for (const c of this.charges.values()) if (owner === undefined || c.caller.owner === owner) n += c.size;
-    return n;
+  /** Add the declared bytes charged now to `sums`, by owner. */
+  addTo(sums: Map<string, number>): void {
+    for (const c of this.charges.values()) sums.set(c.caller.owner, (sums.get(c.caller.owner) ?? 0) + c.size);
   }
 
   /** Rebuild from the live rows at process start (`stage()` before the first bind). */

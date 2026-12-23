@@ -67,8 +67,8 @@ export interface DaemonServedEndpoint {
   /** delivery-admin `artifactHolders`: what the endpoint's artifact index holds, from a fresh scan, and
    *  why its last stage was refused when it was. Read-only. Absent for an endpoint with no index. */
   holders?: () => Promise<unknown>;
-  /** delivery-admin `artifactUsage`: how many bytes of files each owner keeps, from a fresh scan.
-   *  Read-only. Absent for an endpoint with no index. */
+  /** delivery-admin `artifactUsage`: how many bytes of files each owner keeps, from a fresh scan, and has
+   *  begun to upload. Read-only. Absent for an endpoint with no index. */
   usage?: () => Promise<unknown>;
   /** Fields this endpoint adds to a bound `serveState`, such as a direct store's failed daily proof. */
   serveExtras?: () => Record<string, unknown>;

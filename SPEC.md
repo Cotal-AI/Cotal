@@ -9415,9 +9415,12 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
   set to the reason only while nothing serves because the last bind was refused. `live` counts live rows as above, at most a bound, with `capped`
   set past it; it is never zero for a scan that did not finish, which is an error instead.
   `consistent` is false when the index holds rows of two stores. Fields are closed.
-- `artifactUsage` answers `{owners: [{owner, bytes, files}], serving}`, from a scan made for the
-  request: how many distinct digests each owner's lifecycles possess, and the sum of their sizes.
-  Uploads that have begun are not in it. An owner is an account key, not always one person. Fields are
+- `artifactUsage` answers `{owners: [{owner, bytes, files, pending}], serving}`, from a scan made for
+  the request: how many distinct digests each owner's lifecycles possess, the sum of their sizes, and in
+  `pending` the declared size of each of the owner's uploads that has begun and not ended. An upload
+  whose commit lands during the scan can be in both sums and is never in neither. The answer counts
+  every upload admitted under limits that were replaced before the request. While nothing serves,
+  `pending` is null: it is not known. An owner is an account key, not always one person. Fields are
   closed.
 
 **Residuals (named).**

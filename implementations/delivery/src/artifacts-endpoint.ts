@@ -51,7 +51,7 @@ import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-
 import type { ServedEndpointContext } from "./served-endpoints.js";
 import { attachDirect, directDepsOf, directInstalled, directSweepFor, type DirectState } from "./artifact-direct-wire.js";
 import { holdersOf, readIndex, type BoundStore } from "./artifact-holders.js";
-import { ownerUsage, StorageAdmission, usageRows } from "./artifact-usage.js";
+import { StorageAdmission, usageRows, type Begun } from "./artifact-usage.js";
 import { checkOwnership, finishPending, pendingTakeover, restoreMarker, StoreChangeRefused, takeOver, type StoreChangeContext } from "./artifact-store-change.js";
 
 /** How often the lease holder sweeps. The lifetimes it enforces are hours and days long. */
@@ -119,10 +119,16 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
   const tails = new IndexTails();
   /** The direct path's endpoint-wide state: its charges outlive every serving generation. */
   const direct: DirectState = { charges: undefined, proofFailedFor: undefined, restored: false };
+  const begun = (): Begun => {
+    const sums = new Map<string, number>();
+    verbs.staging.addTo(sums);
+    direct.charges?.addTo(sums);
+    return sums;
+  };
   const admission = new StorageAdmission({
     limits: () => readArtifactStorageLimits(ctx.store, ctx.space),
     possess: () => installed?.sweepKv.possess,
-    pending: (owner) => verbs.staging.bytesOf(owner) + (direct.charges?.bytesOf(owner) ?? 0),
+    begun,
     log: ctx.log,
   });
   const verbs: ArtifactVerbs = new ArtifactVerbs({
@@ -239,7 +245,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     }
   };
 
-  const readServedIndex = <T extends object>(read: (kv: IndexSet) => Promise<T>) =>
+  const readServedIndex = <T extends object>(read: (kv: IndexSet, serves: boolean) => Promise<T>) =>
     indexAnswer(ctx, store, installed?.sweepKv, () => open("artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND), read);
   const list = listHandler(ctx, () => installed?.sweepKv.attach, async () => {
     const d = directDepsOf(installed, direct);
@@ -251,7 +257,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     cluster: artifactsClusterArtifacts(),
     stage,
     holders: () => readServedIndex(async (kv) => holdersOf(await readIndex(kv), Date.now())),
-    usage: () => readServedIndex(async (kv) => ({ owners: usageRows(await ownerUsage(kv.possess)) })),
+    usage: () => readServedIndex(async (kv, serves) => ({ owners: await usageRows(serves ? await admission.begun() : undefined, kv.possess) })),
     serveExtras: () => proofFailedOf(store, installed?.objects, direct),
     defs: (scope) => artifactsCommandDefs(scope, verbs, list),
     nativeConnections: () => [
@@ -377,14 +383,14 @@ function openStore(store: ArtifactStore, space: string, data: NatsConnection, sw
 /** delivery-admin `artifactHolders` and `artifactUsage`: `read` over a fresh scan, on the installed set's
  *  sweeper when one serves, otherwise on a connection opened for this request from the stored sweeper
  *  credential. `serving` names the store that serves, if one does. */
-async function indexAnswer<T extends object>(ctx: ServedEndpointContext, store: ArtifactStore, installedKv: IndexSet | undefined, openSweeper: () => Promise<StoreConn>, read: (kv: IndexSet) => Promise<T>): Promise<T & { serving: string | null }> {
-  if (installedKv !== undefined) return { ...await read(installedKv), serving: store.name };
+async function indexAnswer<T extends object>(ctx: ServedEndpointContext, store: ArtifactStore, installedKv: IndexSet | undefined, openSweeper: () => Promise<StoreConn>, read: (kv: IndexSet, serves: boolean) => Promise<T>): Promise<T & { serving: string | null }> {
+  if (installedKv !== undefined) return { ...await read(installedKv, true), serving: store.name };
   const conn = await openSweeper();
   try {
     // Both answers count rows of every store, so the store named here changes nothing. Without a key no row
     // was ever tagged, and a key of this request's own says the same of every value. Nothing is written.
     const seal = new IndexSeal(ctx.space, await readArtifactIndexKey(ctx.store, ctx.space) ?? randomBytes(32), store.name);
-    return { ...await read(await openIndex(conn.nc, ctx.space, seal, new IndexTails())), serving: null };
+    return { ...await read(await openIndex(conn.nc, ctx.space, seal, new IndexTails()), false), serving: null };
   }
   finally { await drainAndClose(conn.nc).catch(() => {}); }
 }
