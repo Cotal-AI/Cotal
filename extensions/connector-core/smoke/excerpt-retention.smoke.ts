@@ -52,7 +52,9 @@ await sender.messaging.send("warm up");
 const beforeSent = heap();
 for (let i = 0; i < ENTRIES; i++) await sender.messaging.send(body(i));
 const perSent = Math.round((heap() - beforeSent) / ENTRIES);
-check(`${ENTRIES} sent 8 KiB messages keep under ${PER_ENTRY} bytes each`, sender.messaging.replyExcerpt(reply(`sent-${ENTRIES}`), "dm") !== undefined && perSent < PER_ENTRY, { perSent });
+// The warm-up is `sent-0`, so the full map holds `sent-1` to `sent-1024` and no longer the warm-up.
+const quotable = Array.from({ length: ENTRIES + 1 }, (_, i) => i).filter((i) => sender.messaging.replyExcerpt(reply(`sent-${i}`), "dm") !== undefined);
+check(`${ENTRIES} sent 8 KiB messages keep under ${PER_ENTRY} bytes each`, quotable.length === ENTRIES && quotable[0] === 1 && perSent < PER_ENTRY, { perSent, kept: quotable.length, oldest: quotable[0] });
 
 const texts = {
   empty: "", short: "hello", "one byte": "café ".repeat(40), "wide characters": "漢字かな".repeat(40),
