@@ -918,7 +918,7 @@ async function lostCheckpointAck(broker: HostedAuthFixture, account: HostedAuthA
       const first = await firstRetained(f);
       const state = (await f.manager.streams.info(f.stream)).state;
       assert.equal(first.kind, "checkpoint");
-      assert.equal(first.position, state.last_seq);
+      assert.equal(state.last_seq, first.position + Number(readable));
       assert.equal(history.points.filter(point => point.seq === first.position).length, 1);
       const snapshot = history.snapshot;
       assert(snapshot);
@@ -959,7 +959,7 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
   const f = await fixture(broker, account, { maxHeadBytes: high, maxRetainedMessages: 12 });
   try {
     assert(policyModule && f.pinnedStore);
-    const original = await f.register(person, expectedRevision);
+    const original = await f.register(person, expectedRevision, "team:eng", operation(100));
     await withholdAndDrain(f, "terminal", async () => { assert.equal((await decide(f, original, await pin(f))).kind, "unresolved"); });
     const marker = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
     assert.equal(marker?.header?.get(eventHeader)?.split(":", 1)[0], "prepare");
@@ -975,7 +975,10 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
     assert.equal(recovery.header.get(eventHeader)?.split(":", 1)[0], "recovery");
     assert.equal(terminal.header.get(eventHeader)?.split(":", 1)[0], "terminal");
     const terminalHead = terminal.json();
-    await forceCheckpoint(f);
+    const bound = await openRequestLog({ ...f.openOptions, ...f.writer }), current = await readRequestLog(bound), snapshot = current.snapshot;
+    assert(snapshot);
+    assert.equal(await checkpointRequestLog(bound, current, { ...snapshot.head, fence: snapshot.head.fence + 1 },
+      { kind: "control", epoch: bound.epoch }), "moved");
     const checkpoint = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
     assert(checkpoint?.header);
     assert.equal(checkpoint.header.get(eventHeader)?.split(":", 1)[0], "checkpoint");
