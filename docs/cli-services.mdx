@@ -806,10 +806,11 @@ See the [current command contract](cli-services.mdx#server-daemons) for this beh
 ```bash
 cotal artifacts store [show] [--space <name>] [--json|--plain]
 cotal artifacts store unbind [--space <name>] [-y|--yes] [--json|--plain]
+cotal artifacts store adopt [--space <name>] [-y|--yes] [--json|--plain]
 ```
 
-Show where a space's [artifacts](artifacts.mdx#where-the-bytes-are-stored) are stored, or move the
-space back to the default store. Run it from the space's root on the broker host: it reads and writes
+Show where a space's [artifacts](artifacts.mdx#where-the-bytes-are-stored) are stored, move the
+space back to the default store, or accept [older index rows](artifacts.mdx#after-an-upgrade). Run it from the space's root on the broker host: it reads and writes
 the entries the delivery daemon reads there. A direct store is bound by whatever provisions the space,
 which writes its material and a record of the store's bind proof; this command writes no store
 material. A space that was prepared and never started has no artifacts yet, so `unbind` works there
@@ -819,6 +820,7 @@ before its first `up`. An open space runs no delivery daemon and is refused `UNS
 |---|---|
 | `show` (default) | The binding (or `jetstream`, the default). For a direct store installed here, its settings as the store reads them, without a key. The last bind proof, its material kinds and whether the stored material is still the one it proved. A store's material kept from an earlier binding, an old generation left to remove, and what the delivery daemon reports when the mesh runs. Writes nothing. |
 | `unbind` | Remove the binding, so the space is on `jetstream` again. The direct store's material stays stored, unused, and `show` names whose it is. |
+| `adopt` | Ask the delivery daemon to accept index rows that carry no tag, at its next start. `show` reports how many it adopted and how many stay unused. |
 
 No output, error or log carries a key, a key id, or any part of a store's material.
 
@@ -829,7 +831,11 @@ refuses `LIFECYCLE_BLOCKED` (exit 2), except for a space that never started. An 
 is never taken as an empty index. It asks in a terminal and needs `--yes` otherwise. It holds the
 root's operation lock only while it writes.
 
-Nothing is restarted. `unbind` prints the command that applies the change: for a
+`adopt` writes one request beside the space's artifacts endpoint material and asks the daemon nothing.
+It asks in a terminal and needs `--yes` otherwise. Use it once, after an upgrade: the daemon cannot
+tell who wrote a row with no tag, so it accepts every one it finds.
+
+Nothing is restarted. `unbind` and `adopt` print the command that applies the change: for a
 controller stack, `cotal service stop stack-delivery --space <space> --yes`, then
 `cotal up --root <root> --space <space>`; for an older single-folder root, `cotal down --yes`, then
 `cotal up --serve artifacts`; for a stopped space, the next `cotal up`.
@@ -845,4 +851,4 @@ controller stack, `cotal service stop stack-delivery --space <space> --yes`, the
 | Another operation holds the root | `LIFECYCLE_BLOCKED` | 2 |
 | No terminal to ask in and no `--yes` | `USAGE_INVALID` | 1 |
 
-`unbind` with no binding reports `outcome: "no-op"`.
+`unbind` with no binding reports `outcome: "no-op"`, and so does `adopt` for a space that never started.

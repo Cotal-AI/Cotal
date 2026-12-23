@@ -103,6 +103,31 @@ that is a new upload: the earlier one gives no right to attach.
 The artifact store is left out of a [backup](operate-and-upgrade.mdx#offline-backups). A restore brings the store back
 empty, so attachments from before the backup are gone after a restore.
 
+## The index
+
+The daemon keeps an index of what is attached where, in three buckets on the broker. Each row carries a
+tag made with a key that only the space's secret store holds. The tag covers the space, the bucket, the
+row's key, the artifact store, the row itself and its position in the bucket's stream. The daemon uses
+no row without a valid tag: a row written by anything else, moved to another key or published again
+gives no access.
+
+A value that is not used also removes nothing. While one stands in an attachment's place, the bytes it
+may have named are kept. If something overwrites or deletes a row, that file becomes unavailable. On
+the default store, the record of the stored bytes themselves is not part of the index and carries no
+tag.
+
+### After an upgrade
+
+Rows from a release that did not tag them are not used either, so files sent before the upgrade answer
+`unknown digest`, and a direct store with files in it is not served at all. The daemon says so when it
+starts. To bring the older files back, run
+[`cotal artifacts store adopt`](cli-services.mdx#artifacts-store) once, then apply the change with the
+command it prints. New files work without it on the default store.
+
+The daemon creates the key at its first start and makes a new one for an index that has never held a
+row. If the key is lost while the index stays, its rows are not used and cannot be adopted; `cotal clean
+store` with the mesh stopped starts an empty index.
+
 ## Where the bytes are stored
 
 The bytes sit in an artifact store, a registered `artifact-store` extension. A space is bound to one

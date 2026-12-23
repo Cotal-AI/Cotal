@@ -56,6 +56,7 @@ export const DIRECT = Object.freeze({
   unfinished: "put-commit: the upload could not be finished; begin again",
   proofFailed: "the artifact store failed its last proof; an operator must check it",
   linkTooBig: "the link reply does not fit the broker's message limit",
+  generationRefused: "artifacts: the record of where this space's files are stored was not written by this service; an operator must run `cotal artifacts store adopt`",
 });
 
 const SAFE = { contentType: "application/octet-stream", contentDisposition: "attachment", cacheControl: "private, no-store" } as const;
@@ -75,7 +76,8 @@ export interface DirectDeps {
 /** Where a test may hold the direct path. */
 export type DirectHoldPoint = "after-marker" | "after-finalizing" | "after-copy" | "after-pointer" | "after-stamp" | "after-reservation" | "after-rows" | "before-receipt";
 
-/** The generation the space's keys live under, allocating one on the first write that needs it. */
+/** The generation the space's keys live under, allocating one on the first write that needs it. A refused
+ *  marker refuses here: a new generation would leave every kept object behind. */
 export async function currentGeneration(deps: Pick<DirectDeps, "index" | "objects">, guard: WriteGuard, allocate: boolean): Promise<string | undefined> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const r = await deps.index.generation();
@@ -84,6 +86,7 @@ export async function currentGeneration(deps: Pick<DirectDeps, "index" | "object
         throw notExecuted("failed-precondition", `artifacts: this space's artifacts are in another store (${r.value.configId.slice(0, 12)}); put that store back, or clean the space's store`);
       return r.value.generation;
     }
+    if (r.refused) throw notExecuted("failed-precondition", DIRECT.generationRefused);
     if (!allocate) return undefined;
     const row = { generation: randomBytes(8).toString("hex"), configId: deps.objects.direct.configId };
     if ((await deps.index.writeGeneration(r, row, guard)) !== undefined) return row.generation;

@@ -249,7 +249,8 @@ export class ArtifactVerbs {
     if (row.value.state !== "attached" || (!row.value.pinned && row.value.expiresAt <= this.now()))
       throw notExecuted("not-found", `${command}: ${FETCH_EXPIRED}`);
     const meta = await objects.stat(digest);
-    if (meta === undefined) throw notExecuted("not-found", `${command}: ${FETCH_EXPIRED}`);
+    // An attachment gives the stored object it was made for, never a later one under the same digest.
+    if (meta === undefined || row.value.objectEpoch !== meta.epoch) throw notExecuted("not-found", `${command}: ${FETCH_EXPIRED}`);
     return { row: row.value, meta, objects };
   }
 
@@ -307,6 +308,7 @@ export class ArtifactVerbs {
       const inserted = await index.attachIfAbsent(channel, args.digest, {
         state: "attached", confirmerLifecycleUid: caller.uid, name: possession.value.name, mediaType: possession.value.mediaType,
         size: possession.value.size, createdAt: now, expiresAt: now + ARTIFACT_ATTACHMENT_TTL_MS, pinned: false,
+        ...(record.epoch === undefined ? {} : { objectEpoch: record.epoch }),
       }, fence.guard);
       // Re-read possession after the insert, and roll back only an insert of our own (S19). On a direct
       // store removal claims the kept pointer before it deletes possession, so the pointer is read again
@@ -343,6 +345,7 @@ export class ArtifactVerbs {
       // Possession at the live lifecycle, or the caller is the lifecycle that confirmed this attachment.
       // On a direct store a possession counts only at the kept object's epoch.
       const epoch = this.deps.direct?.() !== undefined ? (await this.stores("pin").objects.stat(args.digest))?.epoch : undefined;
+      if (row.value.objectEpoch !== epoch) throw refused();
       const p = await index.readPossession(args.digest, caller);
       const possessed = p !== undefined && (epoch === undefined ? this.deps.direct?.() === undefined : (p.value as { pointerEpoch?: string }).pointerEpoch === epoch);
       const holds = possessed || row.value.confirmerLifecycleUid === caller.uid;

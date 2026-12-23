@@ -17,11 +17,15 @@
  *     `=d.<digestToken>.>` and the reservation family `<digestToken>.>`. A store that takes bytes
  *     directly runs its own passes here instead (`artifact-direct-sweep.ts`), claim first.
  *
+ * A refused value (`artifact-index-rows.ts`) keeps bytes, because the row it stands in for may have
+ * held them: on an attachment until it is replaced, in the reservation bucket for a bounded time, after
+ * which pass 2 deletes it.
+ *
  * The sweep reaches the bytes only through the artifact store it is handed: its inventory, and its
  * two removal steps. It reads no object bytes and writes none.
  */
-import type { KV } from "@nats-io/kv";
-import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, liveKvEntries, type ArtifactStoreSpace } from "@cotal-ai/core";
+import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
+import { isStored, REFUSED_HOLD_MS, type IndexSet } from "./artifact-index-rows.js";
 import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyChannel, isIndexKey, parseAttachmentKey } from "./artifact-keys.js";
 import type { AttachmentRow, PossessionRow, ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
@@ -34,7 +38,7 @@ export interface SweepDeps {
   space: string;
   /** The space's artifact store, opened over the sweeper's handles. */
   objects: ArtifactStoreSpace;
-  kv: { attach: KV; possess: KV; reserve: KV };
+  kv: IndexSet;
   locks: DigestLocks;
   /** Throws when the serving generation this sweep runs under has ended. Called immediately before
    *  every write (E18). */
@@ -53,19 +57,10 @@ export interface SweepReport {
   tombstoned: number;
   tombstonesDeleted: number;
   reservationsDeleted: number;
+  refusedDeleted: number;
   unconfirmedCommits: number;
   digestsReclaimed: number;
   direct?: DirectSweepReport;
-}
-
-const enc = new TextEncoder();
-const json = <T>(e: { json<U>(): U }): T | undefined => { try { return e.json<T>(); } catch { return undefined; } };
-
-/** One key's live entry, by a completeness-proven scan filtered to exactly that key. The sweeper holds
- *  no `STREAM.MSG.GET` (plan section 1), so every point read here is an exact-key ordered scan. */
-async function liveOne(kv: KV, key: string): Promise<{ value: Uint8Array; revision: number; json<U>(): U } | undefined> {
-  const hits = (await liveKvEntries(kv, key)).filter((e) => e.key === key);
-  return hits[0];
 }
 
 /** The digest a possession or reservation key names, and its principal and lifecycle. */
@@ -79,56 +74,54 @@ function splitPrincipalKey(key: string): { digest: string; principal: string; li
 /** One sweep, all four passes. */
 export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   const now = deps.now?.() ?? Date.now();
-  const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0 };
+  const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, refusedDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0 };
 
   // Pass 1: lapse attachments, and delete old tombstones.
-  for (const e of await liveKvEntries(deps.kv.attach)) {
+  for (const e of await deps.kv.attach.live()) {
     if (isIndexKey(e.key)) continue;
-    const row = json<AttachmentRow>(e);
-    if (row === undefined) continue;
     let channel: string, digest: string;
     try { ({ channel, digest } = parseAttachmentKey(e.key)); } catch { continue; }
     await deps.locks.run(digest, async () => {
-      const cur = await liveOne(deps.kv.attach, e.key);
-      if (cur === undefined) return;
-      const live = json<AttachmentRow>(cur);
-      if (live === undefined) return;
+      // The sweeper holds no `STREAM.MSG.GET` (plan section 1): every point read here is an exact-key scan.
+      const cur = await deps.kv.attach.one(e.key);
+      if (cur?.operation !== "PUT") return;
+      const live = cur.json<AttachmentRow>();
       if (live.state === "attached" && !live.pinned && live.expiresAt <= now) {
         // Tombstone first, then drop its index row (plan obligation 1, S19): an expired row is not a
         // live attachment, so its bytes are reclaimed on schedule while fetch still says `artifact expired`.
-        deps.fence("the attachment tombstone");
-        await deps.kv.attach.update(e.key, enc.encode(JSON.stringify({ ...live, state: "expired", expiresAt: now + ARTIFACT_ATTACHMENT_TTL_MS })), cur.revision);
-        deps.fence("the tombstone's index row delete");
-        await deps.kv.attach.delete(attachmentIndexKey(digest, channel));
+        await deps.kv.attach.update(e.key, { ...live, state: "expired", expiresAt: now + ARTIFACT_ATTACHMENT_TTL_MS }, cur.revision, () => deps.fence("the attachment tombstone"));
+        await deps.kv.attach.delete(attachmentIndexKey(digest, channel), { guard: () => deps.fence("the tombstone's index row delete") });
         report.tombstoned++;
       } else if (live.state === "expired" && live.expiresAt <= now) {
-        deps.fence("the tombstone delete");
-        await deps.kv.attach.delete(e.key);
-        deps.fence("the tombstone's index row delete");
-        await deps.kv.attach.delete(attachmentIndexKey(digest, channel));
+        await deps.kv.attach.delete(e.key, { guard: () => deps.fence("the tombstone delete") });
+        await deps.kv.attach.delete(attachmentIndexKey(digest, channel), { guard: () => deps.fence("the tombstone's index row delete") });
         report.tombstonesDeleted++;
       }
     });
   }
 
-  // Pass 2: lapsed reservations.
-  for (const e of await liveKvEntries(deps.kv.reserve)) {
+  // Pass 2: lapsed reservations, and refused values past their hold.
+  for (const e of await deps.kv.reserve.scan()) {
+    if (e.operation === "REFUSED" && now - e.storedAt >= REFUSED_HOLD_MS) {
+      try { await deps.kv.reserve.delete(e.key, { guard: () => deps.fence("the refused value's delete"), previousSeq: e.revision }); }
+      catch (err) { if (isCasLoss(err)) continue; throw err; }
+      report.refusedDeleted++;
+    }
     const k = splitPrincipalKey(e.key);
-    const row = json<ReservationRow>(e);
-    if (k === undefined || row === undefined || row.deadline > now) continue;
+    if (k === undefined || e.operation !== "PUT" || e.json<ReservationRow>().deadline > now) continue;
     await deps.locks.run(k.digest, async () => {
-      const cur = await liveOne(deps.kv.reserve, e.key);
-      if (cur === undefined) return;
-      const live = json<ReservationRow>(cur);
-      if (live === undefined || live.deadline > now) return;
-      const possession = await liveOne(deps.kv.possess, e.key);
-      const held = possession !== undefined ? json<PossessionRow>(possession) : undefined;
-      deps.fence("the reservation delete");
+      const cur = await deps.kv.reserve.one(e.key);
+      if (cur?.operation !== "PUT") return;
+      const live = cur.json<ReservationRow>();
+      if (live.deadline > now) return;
+      const possession = await deps.kv.possess.one(e.key);
+      const held = possession?.operation === "PUT" ? possession.json<PossessionRow>() : undefined;
+      const guard = () => deps.fence("the reservation delete");
       // A direct store deletes at the revision observed, so a re-put's fresh hold is never taken.
       if (deps.direct !== undefined) {
-        try { await deps.kv.reserve.delete(e.key, { previousSeq: cur.revision }); }
+        try { await deps.kv.reserve.delete(e.key, { guard, previousSeq: cur.revision }); }
         catch (err) { if (isCasLoss(err)) return; throw err; }
-      } else await deps.kv.reserve.delete(e.key);
+      } else await deps.kv.reserve.delete(e.key, { guard });
       report.reservationsDeleted++;
       if (held?.reservationId === live.reservationId) {
         deps.emit({ event: UNCONFIRMED_COMMIT_EVENT, digest: k.digest, principal: k.principal, lifecycleUid: k.lifecycleUid });
@@ -145,29 +138,24 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
 
   // Passes 3 and 4: every digest anything names, reclaimed when nothing live holds it.
   const candidates = new Set<string>();
-  for (const e of await liveKvEntries(deps.kv.possess)) { const k = splitPrincipalKey(e.key); if (k) candidates.add(k.digest); }
+  for (const e of (await deps.kv.possess.scan()).filter(isStored)) { const k = splitPrincipalKey(e.key); if (k) candidates.add(k.digest); }
   for (const d of await deps.objects.digests()) candidates.add(d);
   for (const digest of candidates) {
     await deps.locks.run(digest, async () => {
-      const attached = await liveKvEntries(deps.kv.attach, digestIndexFilter(digest));
+      const attached = (await deps.kv.attach.scan(digestIndexFilter(digest))).filter(isStored);
       for (const idx of attached) {
         // An index row whose channel row is not live is an orphan (S19): delete it, then judge again.
         let channel: string;
         try { channel = indexKeyChannel(digest, idx.key); } catch { continue; }
-        const row = await liveOne(deps.kv.attach, attachmentKey(channel, digest));
-        const live = row !== undefined ? json<AttachmentRow>(row) : undefined;
-        // An expired tombstone holds nothing: only an `attached` row keeps the bytes.
-        if (live === undefined || live.state !== "attached") {
-          deps.fence("the orphan index delete");
-          await deps.kv.attach.delete(idx.key);
-        } else return;
+        const row = await deps.kv.attach.one(attachmentKey(channel, digest));
+        // An expired tombstone holds nothing: only an `attached` row, or a refused one, keeps the bytes.
+        if (row?.operation === "REFUSED" || (row?.operation === "PUT" && row.json<AttachmentRow>().state === "attached")) return;
+        await deps.kv.attach.delete(idx.key, { guard: () => deps.fence("the orphan index delete") });
       }
-      if ((await liveKvEntries(deps.kv.reserve, digestPrincipalFilter(digest))).length > 0) return;
+      if ((await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some(isStored)) return;
       await deps.hold?.("reclaim-decided", digest);
-      for (const p of await liveKvEntries(deps.kv.possess, digestPrincipalFilter(digest))) {
-        deps.fence("the possession row delete");
-        await deps.kv.possess.delete(p.key);
-      }
+      for (const p of (await deps.kv.possess.scan(digestPrincipalFilter(digest))).filter(isStored))
+        await deps.kv.possess.delete(p.key, { guard: () => deps.fence("the possession row delete") });
       // The store runs the fence immediately before each removal's effect (E18).
       await deps.objects.removeRecord(digest, deps.fence);
       await deps.hold?.("between-purges", digest);

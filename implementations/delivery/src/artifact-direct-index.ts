@@ -15,8 +15,8 @@
  * revision. Reads that decide a write are leader-served `kv.get` on `artifact-data`. Every write runs
  * its guard immediately before the publish.
  */
-import type { KV, KvEntry } from "@nats-io/kv";
 import { isCasLoss } from "@cotal-ai/core";
+import type { IndexRows } from "./artifact-index-rows.js";
 import {
   directGenerationKey, directPointerKey, directPendingKey, directUploadKey, principalDigestKey,
 } from "./artifact-keys.js";
@@ -67,41 +67,36 @@ export interface PointerRow {
 
 export interface GenerationRow { generation: string; configId: string }
 
-/** A row read with its revision, or the revision a write to an absent key must expect. */
-export type Read<T> = { value: T; revision: number } | { value: undefined; expect: number };
-
-const enc = new TextEncoder();
-const json = (v: unknown): Uint8Array => enc.encode(JSON.stringify(v));
+/** A row read with its revision, or the revision a write to a key without one must expect. `refused`: a
+ *  value is stored there that this service did not write (`artifact-index-rows.ts`). */
+export type Read<T> = { value: T; revision: number } | { value: undefined; expect: number; refused?: true };
 
 /** One exact key, deletion markers visible: the value of a live row, or the revision a create must
- *  expect (0 when the key never held a message, the marker's revision when it was deleted). */
-export async function readKey<T>(kv: KV, key: string): Promise<Read<T>> {
-  const e: KvEntry | null = await kv.get(key);
+ *  expect (0 when the key never held a message, the latest message's revision otherwise). */
+export async function readKey<T>(kv: IndexRows, key: string): Promise<Read<T>> {
+  const e = await kv.get(key);
   if (e === null) return { value: undefined, expect: 0 };
-  if (e.operation !== "PUT") return { value: undefined, expect: e.revision };
-  try { return { value: e.json<T>(), revision: e.revision }; }
-  catch { return { value: undefined, expect: e.revision }; }
+  if (e.operation === "PUT") return { value: e.json<T>(), revision: e.revision };
+  return { value: undefined, expect: e.revision, ...(e.operation === "REFUSED" ? { refused: true as const } : {}) };
 }
 
 const expected = <T>(r: Read<T>): number => ("expect" in r ? r.expect : r.revision);
 
 /** Write `value` at the revision `r` was read at. Returns the new revision, or undefined on a CAS loss. */
-export async function writeAt<T>(kv: KV, key: string, r: Read<T>, value: T, guard: WriteGuard, what: string): Promise<number | undefined> {
-  guard(what);
-  try { return await kv.put(key, json(value), { previousSeq: expected(r) }); }
+export async function writeAt<T extends object>(kv: IndexRows, key: string, r: Read<T>, value: T, guard: WriteGuard, what: string): Promise<number | undefined> {
+  try { return await kv.put(key, value, { guard: () => guard(what), previousSeq: expected(r) }); }
   catch (e) { if (isCasLoss(e)) return undefined; throw e; }
 }
 
 /** Delete `key` only if it is still at `revision`. Returns false on a CAS loss. */
-export async function deleteAt(kv: KV, key: string, revision: number, guard: WriteGuard, what: string): Promise<boolean> {
-  guard(what);
-  try { await kv.delete(key, { previousSeq: revision }); return true; }
+export async function deleteAt(kv: IndexRows, key: string, revision: number, guard: WriteGuard, what: string): Promise<boolean> {
+  try { await kv.delete(key, { guard: () => guard(what), previousSeq: revision }); return true; }
   catch (e) { if (isCasLoss(e)) return false; throw e; }
 }
 
 /** The direct path's rows over one `artifact-data` connection's handles. */
 export class DirectIndex {
-  constructor(readonly kv: { possess: KV; reserve: KV }) {}
+  constructor(readonly kv: { possess: IndexRows; reserve: IndexRows }) {}
 
   upload(uploadId: string): Promise<Read<UploadRow>> { return readKey<UploadRow>(this.kv.reserve, directUploadKey(uploadId)); }
   writeUpload(uploadId: string, r: Read<UploadRow>, row: UploadRow, guard: WriteGuard, what: string): Promise<number | undefined> {

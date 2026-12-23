@@ -13,6 +13,7 @@
  * restart a takeover of the same registration, and the same serve nkey keeps the issuance gate's
  * principal, so a restarted daemon is the instance it was.
  */
+import { randomBytes } from "node:crypto";
 import {
   ARTIFACT_STORE_MATERIAL_KIND, ARTIFACTS_ENDPOINT, artifactMaterialFingerprint, endpointToken, isArtifactStoreMaterialKinds, mintLifecycleUid, newIdentity, assertLifecycleToken,
   type ArtifactStore, type Identity, type SecretStore,
@@ -38,6 +39,10 @@ export const ARTIFACT_STORE_PROOF_KIND = "store-proof.json";
 export const ARTIFACT_STORE_RETAINED_KIND = "store-retained.json";
 /** What the daemon removed from the index when the space left a store, and what it left in that store. */
 export const ARTIFACT_STORE_RESIDUE_KIND = "store-residue.json";
+/** The key the daemon tags its artifact index rows with. It never leaves the secret store and the daemon. */
+export const ARTIFACT_INDEX_KEY_KIND = "index-key";
+/** An operator's request to accept index rows written before rows were tagged, and what came of it. */
+export const ARTIFACT_INDEX_ADOPT_KIND = "index-adopt.json";
 
 /** The store key of one kind of an endpoint's material in a space. */
 export function daemonEndpointKey(space: string, endpoint: string, kind: string): string {
@@ -233,6 +238,44 @@ export async function readArtifactStoreResidue(store: SecretStore, space: string
 
 export async function writeArtifactStoreResidue(store: SecretStore, space: string, record: ArtifactStoreResidueRecord): Promise<void> {
   await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_RESIDUE_KIND), JSON.stringify(record));
+}
+
+const INDEX_KEY_BYTES = 32;
+
+/** The key a space's artifact index rows are tagged with, created on first use. `fresh` replaces it: for
+ *  an index that has never held a message, so a row of an index this one replaced cannot pass in it. */
+export async function artifactIndexKey(store: SecretStore, space: string, opts: { fresh?: boolean } = {}): Promise<Uint8Array> {
+  const key = daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_INDEX_KEY_KIND);
+  const make = () => randomBytes(INDEX_KEY_BYTES).toString("base64url");
+  let raw: string;
+  if (opts.fresh) await store.put(key, raw = make());
+  else raw = await loadOrCreate(store, key, make);
+  const bytes = Buffer.from(raw.trim(), "base64url");
+  if (bytes.byteLength !== INDEX_KEY_BYTES) throw new Error(`${key} does not hold a ${INDEX_KEY_BYTES}-byte key`);
+  return bytes;
+}
+
+/** An operator's `cotal artifacts store adopt`. The daemon acts on `requested` at its next start and
+ *  writes `done` with what it adopted and what it left. */
+export interface ArtifactIndexAdoptRecord { at: string; state: "requested" | "done"; adopted?: number; left?: number }
+
+export async function readArtifactIndexAdopt(store: SecretStore, space: string): Promise<ArtifactIndexAdoptRecord | undefined> {
+  const raw = await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_INDEX_ADOPT_KIND));
+  if (raw === undefined) return undefined;
+  let o: Record<string, unknown> | null;
+  try { o = JSON.parse(raw) as Record<string, unknown> | null; } catch { return undefined; }
+  const count = (v: unknown) => v === undefined || (Number.isSafeInteger(v) && (v as number) >= 0);
+  return o !== null && typeof o === "object" && typeof o.at === "string" && (o.state === "requested" || o.state === "done") && count(o.adopted) && count(o.left)
+    ? (o as unknown as ArtifactIndexAdoptRecord) : undefined;
+}
+
+/** Ask the daemon to adopt untagged index rows at its next start. */
+export function artifactIndexAdoptRequest(store: SecretStore, space: string): Promise<void> {
+  return writeArtifactIndexAdopt(store, space, { at: new Date().toISOString(), state: "requested" });
+}
+
+export async function writeArtifactIndexAdopt(store: SecretStore, space: string, record: ArtifactIndexAdoptRecord): Promise<void> {
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_INDEX_ADOPT_KIND), JSON.stringify(record));
 }
 
 /** Bind a space to a direct store with material its caller has proven: the proof record first, then

@@ -1,0 +1,171 @@
+/**
+ * The artifact index's row tags (`artifact-index-rows.ts`) against a real nats-server: which stored values
+ * the service takes as its own rows, and how it writes them.
+ *
+ *  - A row reads back; a value written by anything else on the same key is refused, whether it has no tag,
+ *    a tag under another key, or a real tag moved from another key, bucket, space, store or position, or
+ *    with one field changed. A refused value yields no row.
+ *  - The same bytes published again are refused (a replay), also after the key was deleted.
+ *  - A write names the next position of the stream. With another writer on the stream it reads the end
+ *    again and lands; with the key moved it fails with the broker's own CAS error, and nothing is stored.
+ *  - Many writes at once, on two connections of one service and from two services, all land with tags that
+ *    hold.
+ *  - A guard that throws stops the write, a retry's included.
+ */
+import { spawn } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { Kvm, type KV } from "@nats-io/kv";
+import { artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, isCasLoss, isReachable, setupSpaceStreams } from "@cotal-ai/core";
+import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { IndexSeal, IndexTails, openIndex, type IndexBucket, type IndexRows } from "../src/artifact-index-rows.js";
+import { TEST_INDEX_KEY, testIndex, unfenced } from "./_artifact-index.js";
+import { pickFreePort } from "./_free-port.js";
+
+const EXPECTED_CELLS = 19;
+const { check, finish, passed, failed } = createSuite();
+const port = await pickFreePort();
+const servers = `nats://127.0.0.1:${port}`;
+const sd = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+const broker = spawn("nats-server", ["-js", "-sd", sd, "-p", String(port), "-a", "127.0.0.1"], { stdio: "ignore" });
+const release = teardownOnSignal(broker, sd);
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const space = "idxrows", otherSpace = "idxrowsother", STORE = "jetstream";
+const conns: NatsConnection[] = [];
+
+/** What a read of `key` gives: the operation, and the row or the refusal to give one. */
+const read = async (rows: IndexRows, key: string) => {
+  const e = await rows.get(key);
+  let row: unknown;
+  try { row = e?.json(); } catch { row = "no row"; }
+  return { operation: e?.operation, row, scanned: (await rows.live()).some((l) => l.key === key) };
+};
+const refused = (r: { operation?: string; row: unknown; scanned: boolean }) => r.operation === "REFUSED" && r.row === "no row" && !r.scanned;
+
+try {
+  let up = false;
+  for (let i = 0; i < 50 && !up; i++) { up = await isReachable(servers); if (!up) await wait(100); }
+  if (!up) throw new Error("broker never came up");
+  await setupSpaceStreams({ servers, space });
+  await setupSpaceStreams({ servers, space: otherSpace });
+  const nc = await connect({ servers });
+  conns.push(nc);
+  const kvm = new Kvm(nc), jsm = await jetstreamManager(nc);
+  const names: Record<IndexBucket, string> = { attach: artifactAttachBucket(space), possess: artifactPossessBucket(space), reserve: artifactReserveBucket(space) };
+  // The buckets as anything else on the mesh reaches them.
+  const raw: Record<IndexBucket, KV> = {
+    attach: await kvm.open(names.attach), possess: await kvm.open(names.possess), reserve: await kvm.open(names.reserve),
+  };
+  const kv = await testIndex(nc, space, STORE);
+  const row = { state: "attached", name: "f", size: 3, pinned: false };
+  /** The position the next message of a bucket lands at. */
+  const next = async (bucket: IndexBucket) => (await jsm.streams.info(`KV_${names[bucket]}`)).state.last_seq + 1;
+
+  // ---- a row of the service's own ----
+  const at = await kv.attach.put("team.a", row, unfenced);
+  const own = await kv.attach.get("team.a");
+  check("a row reads back as it was written, without its tag, at the revision the write returned",
+    own?.operation === "PUT" && own.revision === at && JSON.stringify(own.json()) === JSON.stringify(row), own);
+
+  // ---- values the service did not write ----
+  await raw.attach.put("team.plain", JSON.stringify(row));
+  check("a value with no tag is refused: it yields no row and no scan lists it", refused(await read(kv.attach, "team.plain")));
+  await raw.attach.put("team.junk", "not json");
+  check("a value that does not parse is refused", refused(await read(kv.attach, "team.junk")));
+
+  const seal = (key: Uint8Array, sp = space, store = STORE) => new IndexSeal(sp, key, store);
+  const right = seal(TEST_INDEX_KEY);
+  /** Publish `bytes` for `key` at the position they were sealed for; it reads back as what the service makes of it. */
+  const plant = async (bucket: IndexBucket, key: string, make: (seq: number) => Uint8Array) => {
+    await raw[bucket].put(key, make(await next(bucket)));
+    return read(kv[bucket], key);
+  };
+  const control = await plant("attach", "team.control", (seq) => right.seal("attach", "team.control", seq, row));
+  check("the control: a value sealed for this very space, bucket, key, store and position is a row", control.operation === "PUT" && control.scanned, control);
+  const wrongKey = await plant("attach", "team.x", (seq) => seal(new Uint8Array(32).fill(9)).seal("attach", "team.x", seq, row));
+  check("a tag under another key is refused", refused(wrongKey), wrongKey);
+  const movedKey = await plant("attach", "team.x", (seq) => right.seal("attach", "team.secret", seq, row));
+  check("a tag made for another channel's key is refused", refused(movedKey), movedKey);
+  const movedBucket = await plant("possess", "team.x", (seq) => right.seal("reserve", "team.x", seq, row));
+  check("a tag made for another bucket is refused", refused(movedBucket), movedBucket);
+  const movedSpace = await plant("attach", "team.x", (seq) => seal(TEST_INDEX_KEY, otherSpace).seal("attach", "team.x", seq, row));
+  check("a tag made for another space is refused, under the same key bytes too", refused(movedSpace), movedSpace);
+  const edited = await plant("attach", "team.x", (seq) => {
+    const o = JSON.parse(new TextDecoder().decode(right.seal("attach", "team.x", seq, row))) as Record<string, unknown>;
+    return new TextEncoder().encode(JSON.stringify({ ...o, pinned: true }));
+  });
+  check("a row with one field changed under its old tag is refused", refused(edited), edited);
+
+  // ---- another store ----
+  await kv.possess.put("other.store", row, { ...unfenced, store: "elsewhere" });
+  const otherStore = await read(kv.possess, "other.store");
+  const any = (await kv.possess.scan("other.store", { anyStore: true }))[0];
+  check("a row the service wrote for another store is refused for the bound one, and readable where any store is asked for",
+    refused(otherStore) && any?.operation === "PUT", { otherStore, any });
+
+  // ---- the same bytes again ----
+  await kv.attach.put("team.old", row, unfenced);
+  const oldBytes = (await raw.attach.get("team.old"))!.value;
+  await kv.attach.put("team.old", { ...row, state: "expired" }, unfenced);
+  await raw.attach.put("team.old", oldBytes);
+  const replayed = await read(kv.attach, "team.old");
+  await kv.attach.delete("team.old", unfenced);
+  const deleted = (await kv.attach.get("team.old"))?.operation;
+  await raw.attach.put("team.old", oldBytes);
+  const revived = await read(kv.attach, "team.old");
+  check("an earlier row's bytes published again are refused, over a newer row and over a deletion", refused(replayed) && deleted === "DEL" && refused(revived), { replayed, deleted, revived });
+
+  // ---- writing ----
+  const recreated = await kv.attach.create("team.old", row, () => {});
+  const overRow = await kv.attach.create("team.old", { ...row, name: "g" }, () => {}).then(() => "ok", (e: unknown) => isCasLoss(e) ? "cas" : String(e));
+  check("create writes over a refused value and refuses over a row",
+    (await kv.attach.get("team.old"))?.revision === recreated && overRow === "cas" && (await kv.attach.get("team.old"))?.json<{ name: string }>().name === "f", { overRow });
+
+  await kv.reserve.put("k.one", { n: 1 }, unfenced);
+  const held = await kv.reserve.put("k.two", { n: 1 }, unfenced);
+  for (let i = 0; i < 3; i++) await raw.reserve.put("someone.else", String(i));
+  const followed = await kv.reserve.update("k.two", { n: 2 }, held, () => {});
+  check("a write whose stream another writer moved lands at the new end, and its row reads back",
+    followed === held + 4 && (await kv.reserve.get("k.two"))?.json<{ n: number }>().n === 2, { held, followed });
+  const before = await next("reserve");
+  const stale = await kv.reserve.update("k.two", { n: 3 }, held, () => {}).then(() => "ok", (e: unknown) => isCasLoss(e) ? "cas" : String(e));
+  check("a write at a revision the key has left fails with the broker's CAS error and stores nothing, though the stream's end was right",
+    stale === "cas" && (await next("reserve")) === before && (await kv.reserve.get("k.two"))?.json<{ n: number }>().n === 2, { stale });
+  await raw.reserve.put("someone.else", "again");
+  const staleBoth = await kv.reserve.update("k.two", { n: 3 }, held, () => {}).then(() => "ok", (e: unknown) => isCasLoss(e) ? "cas" : String(e));
+  check("the same when the stream moved as well: the retry at the new end still fails on the key", staleBoth === "cas" && (await kv.reserve.get("k.two"))?.json<{ n: number }>().n === 2, { staleBoth });
+
+  // ---- many writers ----
+  const nc2 = await connect({ servers }), nc3 = await connect({ servers });
+  conns.push(nc2, nc3);
+  const tails = new IndexTails();
+  const one = await openIndex(nc, space, right, tails), two = await openIndex(nc2, space, right, tails);
+  await Promise.all(Array.from({ length: 200 }, (_, i) => (i % 2 ? one : two).possess.put(`many.${i}`, { i }, unfenced)));
+  const all = await kv.possess.live("many.*");
+  check("200 writes at once on a service's two connections all land with tags that hold", all.length === 200 && all.every((e) => e.key === `many.${e.json<{ i: number }>().i}`), all.length);
+  const second = await openIndex(nc3, space, right, new IndexTails());
+  await Promise.all(Array.from({ length: 40 }, (_, i) => (i % 2 ? one : second).possess.put(`pair.${i}`, { i }, unfenced)));
+  check("two services that do not know each other's last position both land every row", (await kv.possess.live("pair.*")).length === 40);
+
+  // ---- the guard ----
+  const endBefore = await next("attach");
+  const stopped = await kv.attach.put("team.guard", row, { guard: () => { throw new Error("the generation ended"); } }).then(() => "ok", (e: Error) => e.message);
+  check("a guard that throws stops the write before it is published", stopped === "the generation ended" && (await next("attach")) === endBefore, { stopped });
+  // The service remembers the end its last write left. Another writer moves it, so the first attempt fails
+  // and the second is guarded again.
+  await kv.attach.put("team.a", row, unfenced);
+  await raw.attach.put("someone.else", "x");
+  let asked = 0;
+  const midway = await kv.attach.put("team.guard", row, { guard: () => { if (++asked === 2) throw new Error("the generation ended"); } }).then(() => "ok", (e: Error) => e.message);
+  check("the guard runs again before a write is repeated, and stops it", asked === 2 && midway === "the generation ended" && (await kv.attach.get("team.guard")) === null, { asked, midway });
+} catch (e) {
+  check("the suite ran to completion", false, (e as Error).stack ?? String(e));
+} finally {
+  for (const c of conns) await c.close().catch(() => {});
+  await release();
+}
+finish();
+if (passed() + failed() !== EXPECTED_CELLS) { console.error(`expected ${EXPECTED_CELLS} cells, ran ${passed() + failed()}`); process.exitCode = 1; }

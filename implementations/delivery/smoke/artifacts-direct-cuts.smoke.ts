@@ -27,7 +27,9 @@
  *  - pass 2 on a direct store deletes a lapsed reservation at its observed revision only;
  *  - generations: an emptied index allocates a new generation and leaves old objects alone; a
  *    `configId` change refuses;
- *  - two spaces on one store never see or touch each other's keys.
+ *  - two spaces on one store never see or touch each other's keys;
+ *  - an attachment row the service did not write gives no link and keeps the object; one of its own made for
+ *    an earlier object of the digest gives no link to the object kept now.
  */
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -35,15 +37,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
-import { Kvm, type KV } from "@nats-io/kv";
+import { Kvm } from "@nats-io/kv";
 import {
-  ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ENDPOINT, artifactAttachBucket, artifactPossessBucket, artifactReserveBucket,
-  artifactsClusterArtifacts, EpEnvelopeError, isReachable, principalKey, setupSpaceStreams, type EpServeContext, type SecretStore,
+  ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ENDPOINT,
+  artifactAttachBucket, artifactsClusterArtifacts, EpEnvelopeError, isReachable, principalKey, setupSpaceStreams, type EpServeContext, type SecretStore,
 } from "@cotal-ai/core";
 import { readDirectMaterialSnapshot, snapshotMaterialReader } from "@cotal-ai/workspace";
 import { referenceDirectStore, referenceServer, stopReferenceServers, type ReferenceDirect } from "@cotal-ai/reference-direct-store";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { ArtifactIndex, type Caller } from "../src/artifact-index.js";
+import { ArtifactIndex, type AttachmentRow, type Caller } from "../src/artifact-index.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
 import { DaemonEndpointBinder, type ServeScope } from "../src/endpoint-bind.js";
@@ -53,11 +55,12 @@ import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
 import { currentGeneration, directPutCommit, type DirectDeps, type DirectHoldPoint } from "../src/artifact-direct.js";
-import { directPointerKey, principalDigestKey } from "../src/artifact-keys.js";
+import { attachmentKey, directPointerKey, principalDigestKey } from "../src/artifact-keys.js";
 import { pickFreePort } from "./_free-port.js";
+import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 34;
+const EXPECTED_CELLS = 36;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -112,8 +115,7 @@ try {
   if (!up) throw new Error("broker never came up");
   await setupSpaceStreams({ servers, space });
   nc = await connect({ servers });
-  const kvm = new Kvm(nc);
-  const kv: { attach: KV; possess: KV; reserve: KV } = { attach: await kvm.open(artifactAttachBucket(space)), possess: await kvm.open(artifactPossessBucket(space)), reserve: await kvm.open(artifactReserveBucket(space)) };
+  const kv = await testIndex(nc, space, "the reference store");
   const index = new ArtifactIndex(kv);
   const dindex = new DirectIndex({ possess: kv.possess, reserve: kv.reserve });
   const store = new MemoryStore();
@@ -589,23 +591,21 @@ try {
     const origDelete = kv.reserve.delete.bind(kv.reserve);
     let raced = false;
     (kv.reserve as unknown as { delete: typeof kv.reserve.delete }).delete = async (k, o) => {
-      if (!raced && k === key) { raced = true; await kv.reserve.put(key, new TextEncoder().encode(JSON.stringify({ deadline: clock + ARTIFACT_RESERVATION_TTL_MS, reservationId: "fresh", pointerEpoch: (await pointer(d))!.epoch, publishedSeq: 1e9 }))); }
+      if (!raced && k === key) { raced = true; await kv.reserve.put(key, { deadline: clock + ARTIFACT_RESERVATION_TTL_MS, reservationId: "fresh", pointerEpoch: (await pointer(d))!.epoch, publishedSeq: 1e9 }, unfenced); }
       return origDelete(k, o);
     };
     await sweepOnce({ space, objects, kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: () => {}, now, direct: async () => ({}) as never });
     (kv.reserve as unknown as { delete: typeof kv.reserve.delete }).delete = origDelete;
     const after = await kv.reserve.get(key);
     check("pass 2 on a direct store deletes a lapsed reservation only at the revision it read; a fresh hold landing in between stays",
-      before !== null && raced && after !== null && after.operation === "PUT" && JSON.parse(new TextDecoder().decode(after.value)).reservationId === "fresh", { raced });
+      before !== null && raced && after !== null && after.operation === "PUT" && after.json<{ reservationId: string }>().reservationId === "fresh", { raced });
   }
 
   // ---- generations ----
   {
     const g1 = (await dindex.generation()).value!.generation;
     // An emptied index (a restore): drop every direct row and the generation.
-    for (const k of await kv.possess.keys().then(async (it) => { const out: string[] = []; for await (const x of it) out.push(x); return out; })) await kv.possess.purge(k);
-    for (const k of await kv.reserve.keys().then(async (it) => { const out: string[] = []; for await (const x of it) out.push(x); return out; })) await kv.reserve.purge(k);
-    for (const k of await kv.attach.keys().then(async (it) => { const out: string[] = []; for await (const x of it) out.push(x); return out; })) await kv.attach.purge(k);
+    for (const rows of [kv.possess, kv.reserve, kv.attach]) for (const e of await rows.live()) await rows.delete(e.key, unfenced);
     const oldKeys = await keys(`objects/${seg}/${g1}/`);
     const bytes = randomBytes(16_000);
     await putAll(alice, bytes);
@@ -662,6 +662,7 @@ try {
     // In that gap a confirm attaches (it read the pointer as kept before the claim).
     const att = await index.attachIfAbsent("team.gap", d, {
       state: "attached", confirmerLifecycleUid: carol.uid, name: "f", mediaType: "x/y", size: bytes.length, createdAt: clock, expiresAt: clock + 14 * 24 * 60 * 60 * 1000, pinned: false,
+      objectEpoch: (await pointer(d))!.epoch,
     }, () => {});
     cut.crash();
     await dying;
@@ -786,6 +787,30 @@ try {
     const durable = await keys(`objects/${seg}/`);
     check("an old holder's delete released after a new commit touches only the object it claimed; the new pointer's object stays",
       fresh.receipt.digest === d && freshObject !== oldObject && durable.some((k) => k.endsWith(`/${freshObject}`)) && !durable.some((k) => k.endsWith(`/${oldObject}`)), { oldObject, freshObject });
+  }
+
+  // ---- an attachment row the service did not write, and one of its own for an object no longer kept ----
+  {
+    const bytes = randomBytes(22_000);
+    const d = sha(bytes);
+    await putAll(alice, bytes);
+    await confirm(alice, "team.auth", d);
+    const link = () => refusal(verbs.fetchChunk(s)(ctx(bob, { digest: d, channel: "team.auth", offset: 0, accept: ["link"] })));
+    const before = await link();
+    const key = attachmentKey("team.auth", d);
+    const own = (await kv.attach.get(key))!.json<AttachmentRow>();
+    await (await new Kvm(nc).open(artifactAttachBucket(space))).put(key, JSON.stringify(own));
+    const forged = await link();
+    clock += ARTIFACT_RESERVATION_TTL_MS + 60_000;
+    await pass2(); await dsweep();
+    const kept = (await pointer(d))?.state;
+    check("on a direct store, the same attachment row without the service's tag gives no link, and the object it names stays",
+      before === "ok" && forged !== "ok" && kept === "kept", { before, forged, kept });
+    await kv.attach.put(key, { ...own, objectEpoch: "an-earlier-object" }, unfenced);
+    const earlier = await link();
+    await dsweep();
+    check("an attachment row made for an earlier object of the same digest gives no link to the one kept now, and does not hold it",
+      earlier !== "ok" && (await pointer(d)) === undefined, { earlier, pointer: (await pointer(d))?.state });
   }
 
 } catch (e) {
