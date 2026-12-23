@@ -529,6 +529,7 @@
     "smoke:claude-structured-turn-now": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/structured-turn-now.smoke.ts",
     "smoke:claude-compaction": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/compaction.smoke.ts",
     "smoke:claude-connected-compaction": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/connected-compaction.smoke.ts",
+    "smoke:claude-connected-reply-stream": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/connected-reply-stream.smoke.ts",
     "smoke:claude-linked-controls": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/linked-controls.smoke.ts",
     "smoke:claude-linked-permission-hook": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/linked-permission-hook.smoke.ts",
     "smoke:claude-linked-permission-prompts": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/linked-permission-prompts.smoke.ts",
