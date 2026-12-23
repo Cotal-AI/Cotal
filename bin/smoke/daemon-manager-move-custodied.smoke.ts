@@ -259,6 +259,7 @@ async function olderWriterIntegrityPair(mutation: "missing" | "changed") {
       const writer = new Preservation(config, {
         agents: () => writerAgents,
         runtimeFor: () => runtime,
+        fileDigest: sha256File,
         resumeEntryOf: (agent: ManagedAgent) => entryBuilder.resumeEntryOf(agent),
       } as unknown as PreservationDeps, state, { seatStop: {} as never });
       entryBuilder = new PreservedResume(config, { forkProvenance: () => undefined } as never, { preservation: writer } as never, state);
