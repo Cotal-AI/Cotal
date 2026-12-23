@@ -1,5 +1,24 @@
 # @cotal-ai/auth
 
+## 0.222.0
+
+### Patch Changes
+
+- 43b2afc: The sign-in service's one-minute cleanup no longer schedules another read of every unexpired sign-in record. It schedules one more read of a record it has checked, after that record has expired. Before, each unexpired record cost one broker read a minute.
+- abbf8d2: When a space refuses this computer's Manager, the next step now fits the refusal. Before, every HTTP 403 told you to ask the space owner for the `supervise` scope, also when you already had it. A Manager registered to another member of the space now tells you to sign in with the account that registered it. Any other refusal tells you to ask the space owner for help with it. When a Manager starts, the manager authority names a missing scope or another member's instance in a typed `refusal` field, so the advice never depends on the wording. The field is optional. A refusal without it, such as one from a space that has not been updated yet, gets the general advice.
+- f4f48df: The Cotal service on your computer no longer loses its connection to a space for good when the space says its renewal has expired before your computer's clock does. It now connects again with your saved sign-in, as it already did when your computer noticed the expiry itself. The space still checks that the computer is approved.
+- 2403f74: A space's sign-in service recovers by itself when the broker doesn't answer the first time it lists its credentials or obligations. Before, that one timeout was remembered, and every later listing failed with it until the service restarted, so removing an agent or taking over its identity kept failing.
+- Updated dependencies [2250445]
+- Updated dependencies [07c140d]
+- Updated dependencies [bd6e946]
+- Updated dependencies [fea3f61]
+- Updated dependencies [34a1a54]
+- Updated dependencies [0695e12]
+- Updated dependencies [ebaec0a]
+  - @cotal-ai/workspace@0.222.0
+  - @cotal-ai/core@0.222.0
+  - @cotal-ai/lang@0.222.0
+
 ## 0.221.0
 
 ### Patch Changes

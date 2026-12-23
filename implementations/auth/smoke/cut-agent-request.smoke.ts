@@ -9,6 +9,7 @@ import { endKey, ownerKey, type PolicyHeadState } from "../src/channel-tag-polic
 import { decodeRegistrationHead, type RegistrationHead } from "../src/channel-tag-store.js";
 import { CUT_DETAIL_KINDS, CUT_REFUSALS, WRITER_OWNED_FIELDS, parseCutAgentRequest } from "../src/cut-agent-contract.js";
 import { checkCutAgentRequest } from "../src/cut-agent-request.js";
+import { cutReaderCells } from "./_cut-reader-cells.js";
 
 const suite = createSuite();
 const space = "cutrequestspace";
@@ -318,8 +319,9 @@ for (const [name, run] of [
   ["a passing request is returned as stated and the body is untouched", parsedCell],
   ["the contract constants", constantsCell],
   ["dormancy: no src file imports either module, and neither the package index nor its export paths name them", dormancyCell],
+  ...cutReaderCells,
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();
-if (total !== 10) suite.check(`cell count: ran ${total}, expected 10`, false);
+if (total !== 17) suite.check(`cell count: ran ${total}, expected 17`, false);
 suite.finish();

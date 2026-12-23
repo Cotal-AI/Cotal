@@ -23,6 +23,9 @@ import type { LogicPort } from "./agent-port.js";
  *  remembers for reply correlation. */
 const MAX_CORRELATIONS = 1024;
 const MAX_REPLY_EXCERPT = 120;
+/** A copy of an excerpt that holds only its own text. V8 keeps a slice as a view of the whole message
+ *  and an appended string as a chain of its parts. UTF-16 keeps half a surrogate pair as it is. */
+const ownCopy = (excerpt: string): string => Buffer.from(excerpt, "utf16le").toString("utf16le");
 /** How many present names a DM miss lists before it starts counting them instead. */
 const NAMED_SIMILAR = 5;
 
@@ -119,7 +122,7 @@ export class AgentMessaging {
       }
       excerpt += point;
     }
-    this.sentExcerpts.set(msg.id, { ts: msg.ts, text: excerpt, to: msg.to });
+    this.sentExcerpts.set(msg.id, { ts: msg.ts, text: ownCopy(excerpt), to: msg.to });
     if (this.sentExcerpts.size > MAX_CORRELATIONS) this.sentExcerpts.delete(this.sentExcerpts.keys().next().value!);
   }
 
@@ -226,7 +229,7 @@ export class AgentMessaging {
     if (this.senders.size > MAX_CORRELATIONS) this.senders.delete(this.senders.keys().next().value!);
     if (!item.historical && item.id !== "" && !this.answersQuestion(item)) {
       // A DM back to this peer answers it (see dm()). An answer to our own question needs none.
-      this.unanswered.set(item.id, { fromId: item.fromId, contextId: item.contextId, text: item.text.slice(0, 80) });
+      this.unanswered.set(item.id, { fromId: item.fromId, contextId: item.contextId, text: ownCopy(item.text.slice(0, 80)) });
       if (this.unanswered.size > MAX_CORRELATIONS) this.unanswered.delete(this.unanswered.keys().next().value!);
     }
   }
