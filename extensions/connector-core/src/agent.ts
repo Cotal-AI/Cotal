@@ -1457,7 +1457,7 @@ export class MeshAgent extends EventEmitter {
   async anycastStatus(seq: number): Promise<AnycastStatus> { return this.messaging.anycastStatus(seq); }
   async cancelAnycast(seq: number): Promise<AnycastStatus> { return this.messaging.cancelAnycast(seq); }
   resolvePeer(target: string): Presence | undefined { return this.messaging.resolvePeer(target); }
-  dm(target: string, text: string, opts: { replyTo?: string } = {}) { return this.messaging.dm(target, text, opts); }
+  dm(target: string, text: string, opts: Parameters<MeshAgentMessaging["dm"]>[2] = {}) { return this.messaging.dm(target, text, opts); }
 
   /** Run turns: the native lease, the turn relay and pull, surfacing, once claims and yields. Every dependency reads through at its use. */
   private readonly turns = new AgentTurns({

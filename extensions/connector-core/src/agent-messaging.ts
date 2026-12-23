@@ -3,7 +3,7 @@
  *  remembers who asked what. The mesh agent keeps one forwarder per public member. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
-  normalizeMentions, principalKey, assertLifecycleToken,
+  normalizeMentions, parsePrincipalKey, principalKey, assertLifecycleToken,
   isConcreteChannel,
   resolvePeer as resolvePeerInRoster,
   shownPeerName,
@@ -422,10 +422,12 @@ export class AgentMessaging {
     return `${missing}. A name must match in full, so nothing was sent. Present names that start with it: ${shown}${more}. DM one by its full name or instance id.`;
   }
 
+  /** `parts` builds the message's parts once the recipient is known and before anything is sent, so what a
+   *  file needs is done first; if it throws, no DM goes out. */
   async dm(
     target: string,
     text: string,
-    opts: { replyTo?: string } = {},
+    opts: { replyTo?: string; parts?: (recipient: { owner: string; actor: string }) => Promise<Part[]> } = {},
   ): Promise<{
     msg: CotalMessage;
     /** The roster row the target resolved to; absent when it resolved to an unrostered sender. */
@@ -469,7 +471,8 @@ export class AgentMessaging {
     return this.publishDm(peer ? { id: peer.card.id, name: peer.card.name } : held!, text, opts, peer?.status ?? "unrostered", peer);
   }
 
-  private async publishDm(recipient: { id: string; name: string }, text: string, opts: { replyTo?: string },
+  private async publishDm(recipient: { id: string; name: string }, text: string,
+    opts: { replyTo?: string; parts?: (recipient: { owner: string; actor: string }) => Promise<Part[]> },
     recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved", peer?: Presence, addressFence?: { lifecycleUid: string; sequence: number }) {
     // A DM back to a peer answers the message `replyTo` names, or the oldest one it sent us that no
     // DM has answered yet (see answering()). It counts as answered only once the DM is published,
@@ -480,7 +483,9 @@ export class AgentMessaging {
     this.recordQuestion(own, { peerId: recipient.id });
     if (entry) entry.pending = true;
     try {
-      const { msg, ack } = await this.port.publish.unicast(recipient.id, text, addressFence ? { ...stamp, addressFence } : stamp);
+      const to = opts.parts && parsePrincipalKey(recipient.id);
+      const parts = to ? await opts.parts!({ owner: to.owner, actor: to.actor }) : undefined;
+      const { msg, ack } = await this.port.publish.unicast(recipient.id, text, { ...stamp, ...(parts ? { parts } : {}), ...(addressFence ? { addressFence } : {}) });
       this.recordSentExcerpt(msg, text);
       if (answered) this.unanswered.delete(answered.id);
       return { msg, peer, recipient, ack, recipientStatusAtSend };

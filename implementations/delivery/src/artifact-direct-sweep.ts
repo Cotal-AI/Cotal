@@ -25,7 +25,7 @@ import { isStored, type IndexRows, type IndexSet } from "./artifact-index-rows.j
 import {
   attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, DIRECT_PENDING_ALL, directPendingFilter, directPendingUpload, directPointerDigest, parsePendingKey,
   PRINCIPAL_ROW_FILTER,
-  directPointerKey, directUploadId, directUploadKey, DIRECT_POINTER_FILTER, DIRECT_UPLOAD_FILTER, indexKeyChannel,
+  directPointerKey, directUploadId, directUploadKey, DIRECT_POINTER_FILTER, DIRECT_UPLOAD_FILTER, indexKeyPlace,
 } from "./artifact-keys.js";
 import { channelHolds, type AttachmentRow } from "./artifact-index.js";
 import type { DirectCharges } from "./artifact-direct-charges.js";
@@ -167,13 +167,13 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
   return report;
 }
 
-/** Whether any channel holds a live attachment of the object kept for `digest` at `epoch`. */
+/** Whether any channel or lifecycle holds a live attachment of the object kept for `digest` at `epoch`. */
 async function attached(deps: Pass, digest: string, epoch: string): Promise<boolean> {
   if (deps.holds.get(digest)?.some((r) => r === "refused" || r.objectEpoch === epoch)) return true;
   for (const idx of (await deps.kv.attach.scan(digestIndexFilter(digest))).filter(isStored)) {
-    let channel: string;
-    try { channel = indexKeyChannel(digest, idx.key); } catch { continue; }
-    const row = await rowAt<AttachmentRow>(deps.kv.attach, attachmentKey(channel, digest));
+    let place: string;
+    try { place = indexKeyPlace(digest, idx.key); } catch { continue; }
+    const row = await rowAt<AttachmentRow>(deps.kv.attach, attachmentKey(place, digest));
     if (row === "refused" || (row?.value.state === "attached" && row.value.objectEpoch === epoch)) return true;
   }
   return false;

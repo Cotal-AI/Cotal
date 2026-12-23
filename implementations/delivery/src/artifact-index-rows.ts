@@ -77,6 +77,11 @@ export class IndexSeal {
     return enc.encode(JSON.stringify({ ...row, auth: { v: 1, store: this.store, seq, tag: this.tag(at, key, this.store, seq, JSON.stringify(row)) } }));
   }
 
+  /** The ref of the share that one operation of one lifecycle makes: the same every time, and no use to guess. */
+  shareRef(from: { owner: string; actor: string; uid: string }, operationId: string): string {
+    return createHmac("sha256", this.key).update(JSON.stringify(["cotal.artifact-share.v1", this.space, from.owner, from.actor, from.uid, operationId])).digest("hex").slice(0, 32);
+  }
+
   /** The row stored at `seq` under `key` and the store it was written for, or `undefined` when its tag
    *  does not hold there. */
   open(at: IndexStream, key: string, seq: number, bytes: Uint8Array): { row: Record<string, unknown>; store: string } | undefined {
@@ -135,6 +140,8 @@ export class IndexRows {
     if (own === undefined || (!anyStore && own.store !== this.o.seal.store)) return none("REFUSED", own?.store);
     return { ...at, operation: "PUT", store: own.store, json: <T>() => own.row as T };
   }
+
+  shareRef(from: { owner: string; actor: string; uid: string }, operationId: string): string { return this.o.seal.shareRef(from, operationId); }
 
   /** The latest message on `key`, leader-served, or `null` when the key never held one. */
   async get(key: string): Promise<IndexEntry | null> {

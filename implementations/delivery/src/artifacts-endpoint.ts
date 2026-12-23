@@ -44,7 +44,7 @@ import { IndexSeal, IndexTails, openIndex, type IndexRows, type IndexSet } from 
 import { ownedGeneration } from "./artifact-direct.js";
 import type { GenerationRow } from "./artifact-direct-index.js";
 import { DirectObjects } from "./artifact-direct-objects.js";
-import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals } from "./artifact-verbs.js";
+import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals, peerLifecycleWith } from "./artifact-verbs.js";
 import { readChatEntryForConfirm } from "./artifact-chat-read.js";
 import { startSweeps, UNCONFIRMED_COMMIT_EVENT } from "./artifact-sweep.js";
 import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-bind.js";
@@ -136,6 +136,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     admit: (caller, digest, size, begin) => admission.admit(caller, digest, size, begin),
     stores: () => installed,
     fenceCaller: (caller, command) => fenceCallerWith((p) => ctx.delivery.aclForAlias(p), caller, command),
+    liveLifecycle: (peer, command) => peerLifecycleWith((p) => ctx.delivery.aclForAlias(p), peer, command),
     mayReadChannel: (caller, channel, command) => assertMayReadChannel(ctx.delivery, caller, channel, command),
     readChatEntry: (seq) => readChatEntryForConfirm(ctx.deliveryJsm(), ctx.space, seq),
     locks,

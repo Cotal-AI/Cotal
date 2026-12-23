@@ -1,5 +1,6 @@
 /**
- * `cotal_artifact_fetch`: read an artifact attached in a channel and save it in the session's workspace.
+ * `cotal_artifact_fetch`: read an artifact attached in a channel, or sent to this session in a direct
+ * message, and save it in the session's workspace.
  *
  * The bytes come through `fetchArtifact`, which verifies them against the digest asked for, so a file
  * is never written for bytes that do not match. The file goes to
@@ -29,7 +30,7 @@ import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import {
   AGENT_TURN_IMAGE_TYPES, ARTIFACT_MAX_BYTES, ARTIFACTS_CAPABILITY, assertValidChannel, channelInAllow,
-  confirmAttach, createPrivateRecord, ensureDirNoSymlink, fetchArtifact, hardenPrivate, isConcreteChannel,
+  attachForPeer, confirmAttach, createPrivateRecord, ensureDirNoSymlink, fetchArtifact, hardenPrivate, isConcreteChannel,
   putArtifact, writeSecretFile, type ArtifactsCaller, type Part,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
@@ -125,16 +126,17 @@ export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined, folders?: 
     name: "cotal_artifact_fetch",
     title: "Cotal: fetch an attached artifact",
     description:
-      "Fetch an artifact attached in a channel you may read, and save it in your workspace. Give its digest (`sha256:<64 hex>`) and the channel. " +
+      "Fetch a file sent to you, and save it in your workspace. Give its digest (`sha256:<64 hex>`), and the channel when it came in a channel you may read. " +
+      "Leave the channel out for a file from a direct message to you or from you. " +
       "The bytes are checked against the digest before anything is written. The file is saved private to you at `.cotal/attachments/<hex>/<name>` " +
       `under your workspace, and the reply gives its path, name, media type and size. An image (PNG, JPEG, GIF or WebP) up to ${ARTIFACT_FETCH_IMAGE_MAX_BYTES / (1024 * 1024)} MiB ` +
       "is also returned as an image where your host shows tool images; otherwise read it from the path.",
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
     schema: {
       digest: z.string().regex(DIGEST).describe("The artifact's digest, `sha256:` and 64 lowercase hex digits."),
-      channel: z.string().min(1).describe("The channel the artifact is attached in; you must be able to read it."),
+      channel: z.string().min(1).optional().describe("The channel the file is attached in; you must be able to read it. Leave it out for a file from a direct message."),
     },
-    async run(agent, config, { digest, channel }: { digest: string; channel: string }): Promise<ToolResult> {
+    async run(agent, config, { digest, channel }: { digest: string; channel?: string }): Promise<ToolResult> {
       let root: string;
       try { root = attachmentsRoot(folders ? { COTAL_WORKSPACE_ROOT: folders.save } : env ?? process.env); } catch (e) { return err(`cotal_artifact_fetch: ${(e as Error).message}`); }
       let got: Awaited<ReturnType<typeof fetchArtifact>>;
@@ -205,33 +207,37 @@ async function readWorkspaceFile(root: string, path: string, cotalHome?: string)
   }
 }
 
-type SendArtifactArgs = { channel: string; path: string; text?: string; name?: string; mediaType?: string };
+type SendArtifactArgs = { channel?: string; to?: string; path: string; text?: string; name?: string; mediaType?: string };
 
 export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: AttachmentFolders): CotalToolSpecDecl {
   return {
     name: "cotal_artifact_send",
-    title: "Cotal: send a workspace file to a channel",
+    title: "Cotal: send a workspace file",
     description:
-      "Attach one file from your workspace to a channel you may post to. The tool uploads the file, posts a reference with optional text, " +
-      "and confirms the attachment. The reply gives the digest, channel and chat sequence. If confirmation fails after the post, " +
-      "the error includes the sequence; sending again would create another post.",
+      "Send one file from your workspace, with optional text: to a channel you may post to, or to one peer in a direct message that nobody else can read. " +
+      "Give exactly one of `channel` and `to`. The reply gives the file's digest, and the chat sequence of a channel post. " +
+      "If an error says the message was sent or may have been, do not send again before checking: that would create another one.",
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
     schema: {
-      channel: z.string().min(1).describe("The concrete chat channel to post to. You must be able to post there."),
+      channel: z.string().min(1).optional().describe("The concrete chat channel to post to. You must be able to post there."),
+      to: z.string().min(1).optional().describe("The peer to send the file to: its name or instance id, as for cotal_dm."),
       path: z.string().min(1).describe("The file to send, absolute or relative to your workspace root. It must resolve inside that workspace."),
-      text: z.string().optional().describe("Optional text to include in the channel post."),
+      text: z.string().optional().describe("Optional text to include in the message."),
       name: z.string().min(1).max(256).optional().describe("The attachment name. Defaults to the file name."),
       mediaType: z.string().min(1).max(256).optional().describe("The attachment media type. Defaults to `application/octet-stream`."),
     },
-    async run(agent, config, { channel, path, text, name = basename(path), mediaType = "application/octet-stream" }: SendArtifactArgs) {
+    async run(agent, config, { channel, to, path, text, name = basename(path), mediaType = "application/octet-stream" }: SendArtifactArgs) {
+      if ((channel === undefined) === (to === undefined)) return err("cotal_artifact_send: give exactly one of channel and to; nothing was sent");
       const root = workspaceRoot(folders ? { COTAL_WORKSPACE_ROOT: folders.send } : env ?? process.env);
       if (root === undefined) return err("cotal_artifact_send: this session has no workspace root to send attachments from");
       const endpoint = caller(agent, config.space);
       let upload: Awaited<ReturnType<typeof putArtifact>>;
       try {
-        assertValidChannel(channel);
-        if (!isConcreteChannel(channel)) throw new Error("choose one concrete channel to post to");
-        if (!channelInAllow(config.allowPublish, channel)) throw new Error(`you may not post to #${channel} (outside allowPublish)`);
+        if (channel !== undefined) {
+          assertValidChannel(channel);
+          if (!isConcreteChannel(channel)) throw new Error("choose one concrete channel to post to");
+          if (!channelInAllow(config.allowPublish, channel)) throw new Error(`you may not post to #${channel} (outside allowPublish)`);
+        }
         const bytes = await readWorkspaceFile(root, path, folders?.save);
         await agent.whenConnected();
         upload = await putArtifact(endpoint, bytes, { name, mediaType });
@@ -242,6 +248,18 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
       const { digest, size } = upload;
       const parts: Part[] = [{ kind: "artifact", name, mediaType, digest, size }];
       if (text !== undefined) parts.unshift({ kind: "text", text });
+      if (channel === undefined) {
+        // Attached first, so the peer can open the file as soon as it reads the message.
+        let attached = false;
+        try {
+          const { recipient } = await agent.dm(to!, text ?? "", { parts: async (peer) => { await attachForPeer(endpoint, { digest, to: peer }); attached = true; return parts; } });
+          return { text: `Sent ${digest} to ${recipient.name.trim() || recipient.id}. Other agents can't read it.`, structured: { digest, to: recipient.id } };
+        } catch (e) {
+          return err(attached
+            ? `Uploaded ${digest}, but the direct message has no receipt. Check before sending again: ${(e as Error).message}`
+            : `cotal_artifact_send: nothing was sent: ${(e as Error).message}`);
+        }
+      }
       let seq: number;
       try { seq = await agent.sendChatParts(channel, text ?? "", parts); }
       catch (e) {

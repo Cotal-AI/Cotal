@@ -28,7 +28,7 @@
 import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
-import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyChannel, isIndexKey, parseAttachmentKey } from "./artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyPlace, isIndexKey, parseAttachmentKey } from "./artifact-keys.js";
 import { channelHolds, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
@@ -80,8 +80,8 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   // Pass 1: lapse attachments, and delete old tombstones.
   for (const e of await deps.kv.attach.live()) {
     if (isIndexKey(e.key)) continue;
-    let channel: string, digest: string;
-    try { ({ channel, digest } = parseAttachmentKey(e.key)); } catch { continue; }
+    let place: string, digest: string;
+    try { ({ place, digest } = parseAttachmentKey(e.key)); } catch { continue; }
     await deps.locks.run(digest, async () => {
       // The sweeper holds no `STREAM.MSG.GET` (plan section 1): every point read here is an exact-key scan.
       const cur = await deps.kv.attach.one(e.key);
@@ -89,7 +89,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       const live = cur.json<AttachmentRow>();
       // The index row goes at the revision read before its channel row changed, so one a new attachment
       // wrote meanwhile stays.
-      const indexKey = attachmentIndexKey(digest, channel);
+      const indexKey = attachmentIndexKey(digest, place);
       const idx = await deps.kv.attach.one(indexKey);
       const dropIndexRow = async (what: string) => { if (idx?.operation === "PUT") await deleteAt(deps.kv.attach, indexKey, idx.revision, deps.fence, what); };
       if (live.state === "attached" && !live.pinned && live.expiresAt <= now) {
@@ -147,9 +147,9 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       const attached = (await deps.kv.attach.scan(digestIndexFilter(digest))).filter(isStored);
       for (const idx of attached) {
         // An index row whose channel row is not live is an orphan (S19): delete it, then judge again.
-        let channel: string;
-        try { channel = indexKeyChannel(digest, idx.key); } catch { continue; }
-        const row = await deps.kv.attach.one(attachmentKey(channel, digest));
+        let place: string;
+        try { place = indexKeyPlace(digest, idx.key); } catch { continue; }
+        const row = await deps.kv.attach.one(attachmentKey(place, digest));
         // An expired tombstone holds nothing: only an `attached` row, or a refused one, keeps the bytes.
         if (row?.operation === "REFUSED" || (row?.operation === "PUT" && row.json<AttachmentRow>().state === "attached")) return;
         // One written again since the scan belongs to an attachment being made: judge the digest next pass.
