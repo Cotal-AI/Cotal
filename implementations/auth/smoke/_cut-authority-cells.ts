@@ -74,37 +74,43 @@ const admitted = (value: CutAgentAuthorityResult): Extract<CutAgentAuthorityResu
   return value;
 };
 const serial = (value: CutAgentAuthorityResult): string => value.status === "refused" ? JSON.stringify(value.reply) : value.status;
+const message = (value: CutAgentAuthorityResult): string => value.status === "refused" ? value.reply.error.message : value.status;
 const addAccess = (w: World, id: string): void => { w.grants.push({ source: "standing", principal: { kind: "person", id }, action: "access", which: { kind: "agent", id: T } }); };
+const addAgentAccess = (w: World, id: string): void => { w.grants.push({ source: "standing", principal: { kind: "agent", agentUid: id }, action: "access", which: { kind: "agent", id: T } }); };
 const withoutTarget = (agents: AccessAgent[]): AccessAgent[] => agents.filter(value => value.agentUid !== T && value.agentUid !== CHILD);
 function setTargetChain(w: World, startChain: Extract<AccessAgent, { active: true }>["startChain"]): void {
   w.agents = w.agents.map(value => value.agentUid === T ? { ...value, startChain } : value.agentUid === CHILD ? { ...value, startChain: [{ kind: "agent", id: T }, ...startChain] } : value);
 }
-function duplicateAgents(): AccessAgent[] {
-  const repeated: AccessAgent = { agentUid: T, owner: OWNER, active: true, startChain: [] };
-  return [repeated, repeated];
+const unreadableGrant = (): AccessBaseGrant => ({ source: "standing", principal: { kind: "person", id: person(99) }, action: "access", which: { kind: "agent", id: T } });
+function retiredAgent(record: AccessAgent): AccessAgent {
+  return { agentUid: record.agentUid, owner: record.owner, active: false, ...(record.startChain === undefined ? {} : { startChain: record.startChain }) };
 }
 
 function orderCell(ck: CutAuthorityCheck): void {
   const w = world();
   const first = result(w, { raw: body({ agent: "alias", which: { kind: "channel", id: "ext" } }), pluginChannelsEnabled: true });
   const second = result(w, { raw: body({ which: { kind: "channel", id: "ext" } }), pluginChannelsEnabled: true });
-  ck.ok("A1 body before plugin: malformed and dead gives the malformed-body reason", first.status === "refused" && first.reply.error.message.includes("expected an ag_ agent ID"));
+  ck.ok("A1 body before plugin: malformed and dead gives the malformed-body reason", first.status === "refused" && first.reply.error.message.includes("Expected an agent ID with ag_ and 26 lowercase base32 characters"));
   ck.ok("A1 body/plugin control: fixing the body gives the dead-channel reason", second.status === "refused" && second.reply.error.message.includes("covers nothing"));
-  ck.eq("A1 plugin before snapshot: dead and unreadable is bad-request", answer(result(w, { raw: body({ which: { kind: "channel", id: "ext" } }), pluginChannelsEnabled: true, agents: duplicateAgents() })), "bad-request 15.1");
-  ck.eq("A1 plugin/snapshot control: fixing the channel reaches unavailable", answer(result(w, { agents: duplicateAgents() })), "unavailable 15.3");
-  ck.eq("A1 snapshot before caller: unreadable with no caller is unavailable", answer(result(w, { agents: duplicateAgents(), caller: undefined })), "unavailable 15.3");
+  ck.eq("A1 plugin before snapshot: dead and unreadable is bad-request", answer(result(w, { raw: body({ which: { kind: "channel", id: "ext" } }), pluginChannelsEnabled: true, grants: [unreadableGrant()] })), "bad-request 15.1");
+  ck.eq("A1 plugin/snapshot control: fixing the channel reaches unavailable", answer(result(w, { grants: [unreadableGrant()] })), "unavailable 15.3");
+  ck.eq("A1 snapshot before caller: unreadable with no caller is unavailable", answer(result(w, { grants: [unreadableGrant()], caller: undefined })), "unavailable 15.3");
   ck.eq("A1 snapshot/caller control: fixing the snapshot reaches no acting entity", answer(result(w, { caller: undefined })), "permission-denied 15.1");
-  ck.eq("A1 caller before route: departed caller and no route is retired", answer(result(w, { caller: personCaller(DEPARTED) })), "permission-denied 15.2");
-  ck.eq("A1 caller/route control: readmission reaches the route refusal", answer(result(w, { caller: personCaller(OTHER) })), "permission-denied 15.2");
+  const retired = result(w, { caller: personCaller(DEPARTED) }), noRoute = result(w, { caller: personCaller(OTHER) });
+  ck.ok("A1 caller before route: departed caller and no route gives the retired-caller reason", answer(retired) === "permission-denied 15.2" && message(retired).includes("no active membership"));
+  ck.ok("A1 caller/route control: readmission reaches the distinct no-route reason", answer(noRoute) === "permission-denied 15.2" && message(noRoute).includes("no route that may cut the target"));
   const replay = stored(w, personCaller(SPACE_OWNER));
-  ck.eq("A1 route before receipt: lost route does not replay", answer(result(replay, { caller: personCaller(OTHER) })), "permission-denied 15.2");
-  ck.eq("A1 route/receipt control: restoring the route replays", answer(result(replay)), "replay");
+  const lostRoute = { ...replay, head: { ...replay.head, owners: {} } };
+  ck.eq("A1 route before receipt: the same caller after losing space ownership does not replay", answer(result(lostRoute)), "permission-denied 15.2");
+  ck.eq("A1 route before receipt: the same caller and changed body after losing space ownership does not conflict", answer(result(lostRoute, { raw: body({ which: { kind: "channel", id: "other" } }) })), "permission-denied 15.2");
+  ck.eq("A1 route/receipt control: restoring the same caller's space ownership replays", answer(result(replay)), "replay");
+  ck.eq("A1 route/receipt control: restoring the same caller's space ownership exposes conflict", answer(result(replay, { raw: body({ which: { kind: "channel", id: "other" } }) })), "conflict 15.2");
   const pendingBase = world(), pending = opened(pendingBase, personCaller(SPACE_OWNER)); pending.agents = withoutTarget(pending.agents);
   ck.eq("A1 receipt before target: open intent for absent T is in-progress", answer(result(pending)), "in-progress");
   const absent = world(); absent.agents = withoutTarget(absent.agents);
   ck.eq("A1 receipt/target control: removing intent reaches not-found", answer(result(absent)), "not-found 15.1");
   const reference = world(); reference.raw = body({ which: { kind: "agent", id: agent(99) }, action: "access" });
-  ck.eq("A1 target before reference: revoked T masks the missing reference", answer(result(reference, { agents: reference.agents.map(a => a.agentUid === T ? { ...a, active: false as const } : a) })), "failed-precondition 15.1");
+  ck.eq("A1 target before reference: revoked T masks the missing reference", answer(result(reference, { agents: reference.agents.map(a => a.agentUid === T ? retiredAgent(a) : a) })), "failed-precondition 15.1");
   ck.eq("A1 target/reference control: live T reaches missing reference", answer(result(reference)), "not-found 15.1");
 }
 
@@ -116,19 +122,29 @@ function routesCell(ck: CutAuthorityCheck): void {
     ["owner access route", personCaller(OWNER), w => addAccess(w, OWNER)],
   ];
   for (const [label, who, prepare] of cases) { const w = world(); w.caller = who; prepare(w); ck.eq(`A2 ${label} admits`, answer(result(w)), "admitted"); }
-  const refused: readonly (readonly [string, CutCaller, (w: World) => void])[] = [
-    ["no-route person", personCaller(OTHER), w => { w.caller = personCaller(SPACE_OWNER); }],
-    ["target itself", agentCaller(T), w => { w.caller = personCaller(SPACE_OWNER); }],
-    ["caller chain contains target", agentCaller(CHILD), w => { w.caller = personCaller(SPACE_OWNER); }],
-    ["owner agent outside target chain", agentCaller(OUTSIDE), w => { w.caller = personCaller(OWNER); addAccess(w, OWNER); }],
-  ];
-  for (const [label, who, admit] of refused) { const w = world(); w.caller = who; ck.eq(`A2 ${label} is refused`, answer(result(w)), "permission-denied 15.2"); admit(w); ck.eq(`A2 ${label} control admits by the stated smallest route`, answer(result(w)), "admitted"); }
-  const forbid = accessForbid();
-  for (const [label, who, expected] of [["owner-only under access forbid", personCaller(OWNER), "permission-denied 15.2"], ["same owner in chain under access forbid", personCaller(OWNER), "admitted"], ["space-owner under access forbid", personCaller(SPACE_OWNER), "admitted"]] as const) {
-    const w = world(); w.caller = who; addAccess(w, OWNER); w.head = headOf({ cut: { ...emptyCut(), rules: { [forbid.id]: { rule: forbid, audit: audit(forbid, { kind: "person", id: OTHER }) } } } });
-    if (label.startsWith("same")) setTargetChain(w, [{ kind: "person", id: OWNER }]);
-    ck.eq(`A2 ${label}`, answer(result(w)), expected);
-  }
+  const noRoute = world(); noRoute.caller = personCaller(OTHER);
+  ck.eq("A2 no-route person is refused", answer(result(noRoute)), "permission-denied 15.2");
+  setTargetChain(noRoute, [{ kind: "person", id: OTHER }]);
+  ck.eq("A2 no-route person control admits after being recorded in T's chain", answer(result(noRoute)), "admitted");
+  const self = world(); self.caller = agentCaller(T);
+  ck.eq("A2 T itself is refused and has no admitting change", answer(result(self)), "permission-denied 15.2");
+  self.caller = agentCaller(CHAIN_AGENT);
+  ck.eq("A2 T itself control uses an agent already in T's chain", answer(result(self)), "admitted");
+  const descendant = world(); descendant.caller = agentCaller(CHILD);
+  ck.eq("A2 T's descendant is refused and has no admitting change", answer(result(descendant)), "permission-denied 15.2");
+  descendant.caller = agentCaller(CHAIN_AGENT);
+  ck.eq("A2 T's descendant control uses an agent already in T's chain", answer(result(descendant)), "admitted");
+  const outside = world(); outside.caller = agentCaller(OUTSIDE); addAgentAccess(outside, OUTSIDE);
+  ck.eq("A2 owner agent outside T's chain is refused even with access over T", answer(result(outside)), "permission-denied 15.2");
+  outside.caller = agentCaller(CHAIN_AGENT);
+  ck.eq("A2 outside owner agent control uses an agent already in T's chain", answer(result(outside)), "admitted");
+  const owner = world(); owner.caller = personCaller(OWNER);
+  // A stored rule names one agent as who, so no head can hold an access forbid on a person; these cases test the ordinary owner and independent chain routes instead.
+  ck.eq("A2 T's owner without access over T is refused", answer(result(owner)), "permission-denied 15.2");
+  addAccess(owner, OWNER);
+  ck.eq("A2 T's owner with access over T is admitted", answer(result(owner)), "admitted");
+  const ownerInChain = world(); ownerInChain.caller = personCaller(OWNER); setTargetChain(ownerInChain, [{ kind: "person", id: OWNER }]);
+  ck.eq("A2 T's owner without access over T is admitted independently by the chain route", answer(result(ownerInChain)), "admitted");
   const left = world(); left.caller = personCaller(DEPARTED); setTargetChain(left, [{ kind: "person", id: DEPARTED }]);
   ck.eq("A2 departed chain member is retired", answer(result(left)), "permission-denied 15.2");
   left.head = headOf({ members: Object.fromEntries([OWNER, OTHER, SPACE_OWNER, CHAIN_PERSON, DEPARTED].map((id, i) => [ownerKey(id), `interval-${i}`])) });
@@ -143,7 +159,7 @@ function oneRefusalCell(ck: CutAuthorityCheck): void {
   const values: string[] = [];
   for (const state of ["live", "revoked", "absent", "self", "descendant"] as const) {
     const w = world(); w.caller = personCaller(OTHER);
-    if (state === "revoked") w.agents = w.agents.map(a => a.agentUid === T ? { ...a, active: false as const } : a);
+    if (state === "revoked") w.agents = w.agents.map(a => a.agentUid === T ? retiredAgent(a) : a);
     if (state === "absent") w.agents = withoutTarget(w.agents);
     if (state === "self") w.caller = agentCaller(T);
     if (state === "descendant") w.caller = agentCaller(CHILD);
@@ -151,7 +167,7 @@ function oneRefusalCell(ck: CutAuthorityCheck): void {
   }
   ck.eq("A3 all hidden target states have one byte-identical route refusal", new Set(values).size, 1);
   const controls = [world(), world(), world()];
-  controls[1].agents = controls[1].agents.map(a => a.agentUid === T ? { ...a, active: false as const } : a);
+  controls[1].agents = controls[1].agents.map(a => a.agentUid === T ? retiredAgent(a) : a);
   controls[2].agents = withoutTarget(controls[2].agents);
   ck.eq("A3 space-owner control sees live, revoked and absent as distinct answers", controls.map(w => answer(result(w))), ["admitted", "failed-precondition 15.1", "not-found 15.1"]);
 }
@@ -166,7 +182,9 @@ function admittedRule(base: World, who: CutCaller, request: unknown): AccessRule
   if (who.entity.kind === "person" && who.entity.id === OWNER) addAccess(w, OWNER);
   return admitted(result(w, { ruleId: hex(40) })).rule;
 }
-function audit(value: AccessRule, writer: CutEntity) { return { v: 1, seq: 1, op: "write", writer, at: CREATED + 1, before: null, after: value }; }
+function audit(value: AccessRule, writer: CutEntity): PolicyHeadState["rules"][string]["audit"] {
+  return { v: 1, seq: 1, op: "write", writer, at: CREATED + 1, before: null, after: value };
+}
 function landed(value: Built): RegistrationHead { if (value.status !== "next") throw new Error(`builder answered ${value.status}`); return value.head; }
 function intent(value: AccessRule, who: CutCaller, requestId = "req-1") {
   return { v: 1, cutId: value.id, attempt: "attempt-1", expiresAt: CREATED + 1000, receiptKey: receiptKey(entityOf(who), requestId), baseRevision: "5",
@@ -184,11 +202,12 @@ function stored(base: World, who: CutCaller, raw = base.raw): World {
 
 function receiptsCell(ck: CutAuthorityCheck): void {
   const plain = world(), saved = stored(plain, personCaller(SPACE_OWNER));
-  const lost = { ...saved, caller: personCaller(OTHER) };
-  ck.eq("A4 lost route precedes the matching receipt", answer(result(lost)), "permission-denied 15.2");
-  ck.eq("A4 lost route precedes a changed-body conflict", answer(result(lost, { raw: body({ which: { kind: "channel", id: "other" } }) })), "permission-denied 15.2");
-  ck.eq("A4 matching receipt replays", answer(result(saved)), "replay");
-  ck.eq("A4 changed input conflicts", answer(result(saved, { raw: body({ which: { kind: "channel", id: "other" } }) })), "conflict 15.2");
+  const lost = { ...saved, head: { ...saved.head, owners: {} } };
+  const ordinaryNoRoute = result({ ...world(), caller: personCaller(OTHER) });
+  ck.eq("A4 same caller and matching receipt after losing its route gets the route refusal", serial(result(lost)), serial(ordinaryNoRoute));
+  ck.eq("A4 same caller and changed body after losing its route gets the same route refusal", serial(result(lost, { raw: body({ which: { kind: "channel", id: "other" } }) })), serial(result(lost)));
+  ck.eq("A4 restoring space ownership for the same caller replays", answer(result(saved)), "replay");
+  ck.eq("A4 restoring space ownership for the same caller exposes changed-input conflict", answer(result(saved, { raw: body({ which: { kind: "channel", id: "other" } }) })), "conflict 15.2");
   ck.eq("A4 open shipped intent is in progress", answer(result(opened(world(), personCaller(SPACE_OWNER)))), "in-progress");
   ck.eq("A4 no receipt or intent is new", answer(result(world())), "admitted");
   const foreign = stored(world(), personCaller(SPACE_OWNER)); foreign.caller = personCaller(CHAIN_PERSON);
@@ -203,12 +222,12 @@ function referencesCell(ck: CutAuthorityCheck): void {
   const rows: readonly (readonly [string, unknown, string, (w: World) => void])[] = [
     ["person absent", { kind: "person", id: person(99) }, "not-found 15.1", w => { w.raw = body({ action: "access", which: { kind: "person", id: OWNER } }); }],
     ["agent absent", { kind: "agent", id: agent(99) }, "not-found 15.1", w => { w.raw = body({ action: "access", which: { kind: "agent", id: REF_AGENT } }); }],
-    ["agent revoked", { kind: "agent", id: REF_AGENT }, "failed-precondition 15.1", w => { w.agents = w.agents.map(a => a.agentUid === REF_AGENT ? { ...a, active: true as const } : a); }],
+    ["agent revoked", { kind: "agent", id: REF_AGENT }, "failed-precondition 15.1", w => { const original = world().agents.find(a => a.agentUid === REF_AGENT); if (original === undefined) throw new Error("no reference agent fixture"); w.agents = w.agents.map(a => a.agentUid === REF_AGENT ? original : a); }],
     ["endpoint unbound", { kind: "endpoint", id: ["missing", OWNER] }, "not-found 15.1", w => { w.bound.push(["missing", OWNER]); }],
   ];
   for (const [label, which, expected, fix] of rows) {
     const w = world(); w.raw = body({ action: label.startsWith("endpoint") ? "tags" : "access", which });
-    if (label === "agent revoked") w.agents = w.agents.map(a => a.agentUid === REF_AGENT ? { ...a, active: false as const } : a);
+    if (label === "agent revoked") w.agents = w.agents.map(a => a.agentUid === REF_AGENT ? retiredAgent(a) : a);
     ck.eq(`A5 ${label}`, answer(result(w)), expected); fix(w); ck.eq(`A5 ${label} control passes`, answer(result(w)), "admitted");
   }
   ck.eq("A5 an exact channel needs no channel record", answer(result(world())), "admitted");
@@ -240,7 +259,7 @@ function badRevision(): RegistrationHead {
 
 function unreadableCell(ck: CutAuthorityCheck): void {
   const cases: readonly (readonly [string, Partial<CutAgentAuthorityInput>])[] = [
-    ["record reader throws", { agents: duplicateAgents() }],
+    ["record reader throws", { grants: [unreadableGrant()] }],
     ["member key is not a person", { head: { ...headOf(), members: { bad: "interval" } } }],
     ["policy revision is absent", { head: withoutPolicy() }],
     ["policy revision is unreadable", { head: badRevision() }],
@@ -253,15 +272,12 @@ function unreadableCell(ck: CutAuthorityCheck): void {
   }
 }
 
-function accessForbid(): AccessRule {
-  return { v: 1, id: hex(60), who: { kind: "person", id: OWNER }, action: "access", which: { kind: "agent", id: T }, effect: "may-not",
-    author: { kind: "person", id: OTHER }, authorOwner: OTHER, reach: "space", spaceOwnerTags: false, createdAt: CREATED };
-}
-
 function expectedAuthor(who: CutCaller): { readonly author: { readonly kind: "person"; readonly id: string } | { readonly kind: "agent"; readonly agentUid: string }; readonly owner: string } {
   if (who.entity.kind === "person") return { author: { kind: "person", id: who.entity.id }, owner: who.entity.id };
   return { author: { kind: "agent", agentUid: who.entity.id }, owner: OTHER };
 }
+
+const targetPrincipal = (): { readonly kind: "agent"; readonly agentUid: string } => ({ kind: "agent", agentUid: T });
 
 function ruleCell(ck: CutAuthorityCheck): void {
   const actions: readonly (readonly [AccessAction, AccessObject])[] = [["read", { kind: "channel", id: "work.pay" }], ["post", { kind: "channel", id: "work.pay" }],
@@ -281,8 +297,10 @@ function ruleCell(ck: CutAuthorityCheck): void {
       reach, spaceOwnerTags, createdAt: CREATED };
     ck.eq(`A8 ${route} ${action}: built rule equals every expected field`, value.rule, expected);
     ck.eq(`A8 ${route} ${action}: parseRule accepts the exact rule`, parseRule(value.rule), value.rule);
-    const decision = evaluateAccess({ rules: [value.rule], assignments: [], people: [OWNER, OTHER, SPACE_OWNER, CHAIN_PERSON, DEPARTED].map(id => ({ key: id, active: id !== DEPARTED, spaceOwner: id === SPACE_OWNER })),
-      agents: w.agents, grants: [], queries: [{ subject: { kind: "agent", agentUid: T }, action, object: which }], pluginChannelsEnabled: false })[0];
+    const accessInput = { assignments: [], people: [OWNER, OTHER, SPACE_OWNER, CHAIN_PERSON, DEPARTED].map(id => ({ key: id, active: id !== DEPARTED, spaceOwner: id === SPACE_OWNER })),
+      agents: w.agents, grants: [], queries: [{ subject: targetPrincipal(), action, object: which }], pluginChannelsEnabled: false };
+    ck.ok(`A8 ${route} ${action} control: without the rule T is not forbidden`, evaluateAccess({ ...accessInput, rules: [] })[0]?.reason !== "forbidden");
+    const decision = evaluateAccess({ ...accessInput, rules: [value.rule] })[0];
     ck.eq(`A8 ${route} ${action}: evaluator applies the forbid to T`, decision?.reason, "forbidden");
   }
 }

@@ -7,7 +7,7 @@ import type { RegistrationHead } from "./channel-tag-store.js";
 import { CUT_DETAIL_KINDS, CUT_REFUSALS, type CutAction, type CutAgentRequest, type CutRefusalReply } from "./cut-agent-contract.js";
 import { checkCutAgentRequest } from "./cut-agent-request.js";
 
-// This pure admission slice stops before checking what the cut changes or committing it. An admitted
+// This pure authority decides admission and stops before checking what the cut changes or committing it. An admitted
 // value is material for those later steps, not a completed cut.
 
 export type CutEntity = { readonly kind: "person" | "agent"; readonly id: string };
@@ -77,8 +77,6 @@ function endpointReadable(endpoint: readonly [string, string]): void {
 function snapshotOf(input: CutAgentAuthorityInput): Snapshot {
   const ownerKeys = input.head.owners ?? {};
   for (const [key, value] of Object.entries(ownerKeys)) if (value !== true) throw new Error("an owner entry is not true"); else personFromKey(key);
-  const memberKeys = new Set(Object.keys(input.head.members));
-  for (const key of Object.keys(ownerKeys)) if (!memberKeys.has(key)) throw new Error("an owner has no recorded membership");
   const people = Object.entries(input.head.members).map(([key, interval]) => {
     const person = personFromKey(key);
     return { key: person, active: interval !== null, spaceOwner: Object.hasOwn(ownerKeys, ownerKey(person)) };
@@ -87,7 +85,6 @@ function snapshotOf(input: CutAgentAuthorityInput): Snapshot {
   if (new Set(input.boundEndpoints.map(endpoint => canonicalJson(endpoint))).size !== input.boundEndpoints.length) throw new Error("a bound endpoint ID is repeated");
   const cut = input.head.cut;
   if (cut === undefined) throw new Error("the head has no readable cut state");
-  if (new Set(input.agents.map(agent => canonicalJson(agent))).size !== input.agents.length) throw new Error("an agent identity is stored twice");
   const rules = Object.values(cut.rules).map(entry => entry.rule);
   evaluateAccess({
     rules, assignments: input.assignments, people, agents: input.agents, grants: input.grants, queries: [],
@@ -162,7 +159,6 @@ function exactReferenceRefusal(input: CutAgentAuthorityInput, snapshot: Snapshot
     if (agent === undefined) return refused("notFound", "the exact agent reference was never recorded");
     return agent.active ? undefined : refused("revoked", "the exact agent reference is revoked");
   }
-  for (const endpoint of input.boundEndpoints) endpointReadable(endpoint);
   const bound = input.boundEndpoints.some(endpoint => endpoint[0] === which.id[0] && endpoint[1] === which.id[1]);
   return bound ? undefined : refused("notFound", "the exact endpoint reference is not bound");
 }
@@ -180,14 +176,20 @@ function ruleOf(request: CutAgentRequest, caller: { readonly entity: CutEntity; 
   return rule;
 }
 
+function requestedChannel(request: CutAgentRequest): string | undefined {
+  const { which } = request;
+  if (which.kind !== "channel") return undefined;
+  if ("pattern" in which) return which.pattern;
+  return "id" in which && typeof which.id === "string" ? which.id : undefined;
+}
+
 /** Decides admission through the reference checks. It does not check narrowing or commit the cut. */
 export function authorizeCutAgent(input: CutAgentAuthorityInput): CutAgentAuthorityResult {
   const checked = checkCutAgentRequest(input.raw, input.head);
   if (!checked.ok) return { status: "refused", reply: checked.reply };
-  const channel = checked.request.which.kind === "channel" && ("id" in checked.request.which || "pattern" in checked.request.which)
-    ? deadChannel({ pluginChannelsEnabled: input.pluginChannelsEnabled }, ["id" in checked.request.which ? checked.request.which.id : checked.request.which.pattern]) : undefined;
+  const name = requestedChannel(checked.request);
+  const channel = name === undefined ? undefined : deadChannel({ pluginChannelsEnabled: input.pluginChannelsEnabled }, [name]);
   if (channel !== undefined) return refused("malformedBody", channel);
-  if (typeof input.pluginChannelsEnabled !== "boolean") return refused("snapshotUnavailable", "the policy snapshot cannot be read completely");
   let snapshot: Snapshot;
   try { snapshot = snapshotOf(input); }
   catch { return refused("snapshotUnavailable", "the policy snapshot cannot be read completely"); }
