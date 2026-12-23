@@ -16,7 +16,8 @@ const refusal = (harness: string, name: string, reason: string): Error =>
 function manifestOf(harness: string, name: string, root: string): StackManifest {
   const path = join(root, MANIFEST_FILE);
   const info = lstatSync(path, { throwIfNoEntry: false });
-  if (!info?.isFile()) throw refusal(harness, name, "bundle manifest is missing");
+  if (!info) throw refusal(harness, name, "bundle manifest is missing");
+  if (!info.isFile()) throw refusal(harness, name, "bundle contains a non-regular entry");
   let value: unknown;
   try { value = JSON.parse(readFileSync(path, "utf8")); }
   catch { throw refusal(harness, name, "bundle manifest is malformed"); }
@@ -37,7 +38,7 @@ function bundleFiles(harness: string, name: string, root: string): string[] {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) visit(path);
       else if (entry.isFile() && path !== join(root, MANIFEST_FILE)) files.push(path);
-      else if (!entry.isFile()) throw refusal(harness, name, "bundle digest does not match its manifest");
+      else if (!entry.isFile()) throw refusal(harness, name, "bundle contains a non-regular entry");
     }
   };
   visit(root);

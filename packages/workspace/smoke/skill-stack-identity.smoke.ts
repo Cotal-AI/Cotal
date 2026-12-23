@@ -1,11 +1,11 @@
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { verifySkillStackBundle } from "../src/skill-stack-bundle.js";
 import { resolveSkillStacks } from "../src/skill-stacks.js";
 
-const EXPECTED_CHECKS = 7;
+const EXPECTED_CHECKS = 9;
 const { check, finish, passed, failed } = createSuite();
 const source = join(import.meta.dirname, "..", "stacks", "coding");
 const root = mkdtempSync(join(tmpdir(), "cotal-stack-identity-"));
@@ -27,6 +27,8 @@ try {
   const first = resolveSkillStacks("fixture", ["coding"])![0]!;
   check("the stock coding bundle resolves its declared identity",
     first.version === "0.1.5" && /^sha256:[0-9a-f]{64}$/.test(first.digest), first);
+  const plugin = JSON.parse(readFileSync(join(source, ".claude-plugin", "plugin.json"), "utf8")) as { version?: string };
+  check("the stack version equals its Claude plugin version", first.version === plugin.version, { stack: first.version, plugin: plugin.version });
   const second = resolveSkillStacks("fixture", ["coding"])![0]!;
   check("the stock coding bundle resolves to the same identity twice",
     first.version === second.version && first.digest === second.digest, { first, second });
@@ -51,6 +53,10 @@ try {
   const noBody = fixture("missing-body");
   unlinkSync(join(noBody, "skills", readdirSync(join(noBody, "skills"))[0]!, "SKILL.md"));
   check("a skill folder without SKILL.md refuses as a missing skill body", reason(noBody) === fixed("bundle has a skill without SKILL.md"), reason(noBody));
+
+  const linked = fixture("symbolic-link");
+  symlinkSync("stack.json", join(linked, "linked-entry"));
+  check("a symbolic link refuses as a non-regular bundle entry", reason(linked) === fixed("bundle contains a non-regular entry"), reason(linked));
 
   const altered = fixture("altered-byte");
   const alteredBody = join(altered, "skills", readdirSync(join(altered, "skills"))[0]!, "SKILL.md");
