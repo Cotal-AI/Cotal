@@ -1,5 +1,16 @@
 # @cotal-ai/manager
 
+## 0.224.3
+
+### Patch Changes
+
+- d1556c8: A space comes online on a connection where the sign-in service answers slowly. A Manager's start gave up when its sign-in proof took longer than 30 seconds, and the next start began again from nothing. It now waits up to 50 seconds. Any other request that asks for a proof still starts with the default of 30 seconds, and `COTAL_IDP_TIMEOUT_MS` still sets both.
+- Updated dependencies [464d1f0]
+- Updated dependencies [d1556c8]
+  - @cotal-ai/core@0.224.3
+  - @cotal-ai/workspace@0.224.3
+  - @cotal-ai/seat@0.224.3
+
 ## 0.224.2
 
 ### Patch Changes
