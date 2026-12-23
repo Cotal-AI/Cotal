@@ -9443,8 +9443,7 @@ direct store:
   ends, and the refusal carries `outcome: unknown` because that is a write. When an upload ends, the server
   empties its uploaded object, and removes the object's key only once no request on the link can land, so the
   link cannot store the bytes again. An ended upload whose bytes the server could not remove counts for the bound
-  on the number of the lifecycle's uploads until they are gone; after a restart, from the first cleanup that
-  finds it. A store-side `412` or a
+  on the number of the lifecycle's uploads until they are gone. A store-side `412` or a
   lost reply to the PUT is not proof of anything: only the store's record decides. A commit retried
   after a lost reply returns the same `{digest, size}` for at least 7 days. Possession is written only
   after the server read back a durable copy of this caller's own upload with the declared SHA-256.

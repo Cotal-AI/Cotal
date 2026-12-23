@@ -62,7 +62,7 @@ import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 46;
+const EXPECTED_CELLS = 48;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -232,10 +232,12 @@ try {
     for (const m of more) ids.push(m.uploadId);
     const fifth = await refusal(begin(fred, bytes));
     await dsweep();
-    // A daemon that starts now knows of none of them until its first sweep.
-    const restarted = new DirectCharges();
-    await dsweep({ charges: restarted });
-    const stuck = { staged: held("staging"), charged: charges.countOf(fred), restarted: restarted.countOf(fred), declared: declared(charges) - before };
+    // A daemon that starts now finds them in the index.
+    const { attachDirect } = await import("../src/artifact-direct-wire.js");
+    const state = { charges: undefined as DirectCharges | undefined, proofFailedFor: undefined, restored: false };
+    await attachDirect({ objects, sweepKv: kv }, kv, state, (await dindex.generation()).value);
+    objects.bindIndex(dindex);
+    const stuck = { staged: held("staging"), charged: charges.countOf(fred), restarted: state.charges!.countOf(fred, "ended"), declared: declared(charges) - before };
     (ref as unknown as { empty: typeof empty }).empty = empty;
     await dsweep();
     const sixth = await refusal(begin(fred, bytes));
@@ -809,6 +811,41 @@ try {
     for (const ms of [60_000, 60 * 60_000 + sendMs, 60 * 60_000 - 120_000, 120_000]) { clock += ms; await dsweep(); counted.push(declared() - before); }
     check("an upload that never comes counts against the storage limit until the sweep ends it, an hour after its hold",
       JSON.stringify(counted) === JSON.stringify([size, size, size, 0]) && (await row(b.uploadId))?.state === "failed" && charges.countOf(dora) === 0, { counted });
+  }
+
+  // ---- an upload that is committed while a sweep runs, and one whose second copy stays past the receipt window ----
+  {
+    const gina = who("gina", "g"), bytes = randomBytes(9876), store = ref as unknown as { at: typeof ref.at; empty: typeof ref.empty; remove: typeof ref.remove };
+    const real = { at: ref.at.bind(ref), empty: ref.empty.bind(ref), remove: ref.remove.bind(ref) };
+    const refuse = () => { throw new Error("the store did not answer"); };
+    const late = await begin(gina, bytes);
+    store.at = (g) => { const at = real.at(g); return { ...at, inventory: async () => {
+      const before = await at.inventory();
+      store.at = real.at; store.empty = refuse;
+      await send(late, bytes); await commit(gina, late.uploadId);
+      return before;
+    } }; };
+    await dsweep();
+    const during = { ended: charges.countOf(gina, "ended"), row: await row(late.uploadId) };
+    store.empty = real.empty;
+    await dsweep();
+    check("an upload committed after a sweep listed the store stays charged when the store does not let its bytes go, and the next sweep ends that",
+      during.ended === 1 && during.row?.state === "committed" && during.row.left === true && charges.countOf(gina) === 0 && (await row(late.uploadId))?.left === undefined, { during, after: charges.countOf(gina) });
+
+    store.remove = refuse;
+    const copy = await putAll(gina, bytes);
+    clock += 8 * 24 * 60 * 60 * 1000;
+    // The sweep ends at the first kept copy it has to remove, after it tried the ended uploads.
+    const sweep = await refusal(dsweep());
+    const copies = () => objectServer.list(`objects/${seg}/`).filter((o) => o.key.endsWith(copy.uploadId)).length;
+    const stuck = { sweep, copies: copies(), row: await row(copy.uploadId), ended: charges.countOf(gina, "ended") };
+    store.remove = real.remove;
+    await dsweep();
+    const cleared = { copies: copies(), row: await row(copy.uploadId), ended: charges.countOf(gina) };
+    await dsweep();
+    check("the row of an upload whose second copy the store keeps outlives the receipt window, and goes after the copy went",
+      stuck.copies === 1 && stuck.row?.left === true && stuck.ended === 1 && cleared.copies === 0 && cleared.row !== undefined && cleared.row.left === undefined && cleared.ended === 0
+        && (await row(copy.uploadId)) === undefined, { stuck, cleared });
   }
 
   // ---- the receipt window ----

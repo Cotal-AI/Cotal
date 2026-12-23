@@ -29,9 +29,9 @@ interface SetLike {
   directIndex?: DirectIndex;
 }
 
-/** Bind the data connection's index to a direct store's adapter, and rebuild the charges from the live
- *  rows once per process. Called by the stage, before the set is installed. `marker` is the generation
- *  marker the stage judged the index by, if it had one. */
+/** Bind the data connection's index to a direct store's adapter, and rebuild the charges once per process, from
+ *  the rows of the uploads that are live or left bytes. Called by the stage, before the set is installed.
+ *  `marker` is the generation marker the stage judged the index by, if it had one. */
 export async function attachDirect(set: SetLike, data: IndexSet, state: DirectState, marker: GenerationRow | undefined): Promise<void> {
   if (!isDirect(set.objects)) return;
   const index = new DirectIndex({ possess: data.possess, reserve: data.reserve });
@@ -51,6 +51,7 @@ export async function attachDirect(set: SetLike, data: IndexSet, state: DirectSt
       const row = e.json<UploadRow>();
       if (row.state === "open" || row.state === "finalizing" || row.state === "publishing")
         rows.push({ uploadId: id, caller: { owner: row.owner, actor: row.actor, uid: row.uid }, size: row.size });
+      else if (row.left) state.charges.end(id, { owner: row.owner, actor: row.actor, uid: row.uid }, row.size, Date.now());
     }
     state.charges.restore(rows, Date.now());
     state.restored = true;

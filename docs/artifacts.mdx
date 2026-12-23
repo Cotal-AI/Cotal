@@ -250,11 +250,12 @@ the space.
   it, so the store refuses any other bytes. The client sends the bytes, then calls `put-commit`.
   Commit asks the store for its own record of the upload: its SHA-256, which must be a full-object
   checksum, and its length. Anything else is refused by name and the upload ends. Only then does the
-  store copy the upload to its kept place, with fixed safe headers. The uploaded copy is emptied at once,
-  and its key is removed later, once no request on the link can land, so the link cannot be used to store it
-  again. An upload that started before its link expired may land for as long as its bytes take at 256 KiB a
-  second, and five minutes more. Until then, a commit says that it has not arrived; after that, that the link
-  has expired.
+  store copy the upload to its kept place, with fixed safe headers. The daemon then empties the uploaded copy,
+  and removes its key later, once no request on the link can land, so the link cannot be used to store it
+  again. When the store does not let the bytes go, a cleanup tries again, and until then the upload counts as
+  one of the agent's uploads. An upload that started before its link expired may land for as long as its bytes
+  take at 256 KiB a second, and five minutes more. If it is not there, a commit says until then that it has not
+  arrived, and after that that the link has expired.
 - **Fetch.** Each `fetch-chunk` returns a link for one byte range of at most 8 MiB, after the same read
   and attachment checks as before. Revoking a reader stops the next range, not one already handed out.
 - **Links.** A link works for at most 5 minutes and is good for one key or one range. It is a bearer:
@@ -294,8 +295,9 @@ when it is installed, the last bind proof, and what the daemon reports.
 Before it serves a store, the daemon runs the store's own proof against the bound location, then once
 a day. A store must show that a link refuses other bytes, a missing or changed checksum, a different
 length, another content type, unsigned extra headers, a second use and another range. It must also
-show that it reports a full-object SHA-256, that its copy keeps it with the safe headers, and that a
-missing object reads as missing. A store that fails is not used. If the daily proof fails, new links
+show that it reports a full-object SHA-256, that its copy keeps it with the safe headers, that it can empty
+an uploaded copy whose link then stores nothing again, and that a missing object reads as missing. A store
+that fails is not used, and neither is one whose package is too old to empty an uploaded copy. If the daily proof fails, new links
 are refused until it passes again.
 
 ### Storage generations

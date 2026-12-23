@@ -119,8 +119,8 @@ export class ReferenceDirect implements ArtifactStoreDirect {
       removeDurable: async (digest, uploadId, guard) => this.remove(durable(digest, uploadId), guard),
       inventory: async () => {
         this.answer();
-        const staged = this.server.list(this.stagePrefix(generation))
-          .map((o) => ({ key: o.key.slice(this.stagePrefix(generation).length), size: o.size, lastModifiedMs: o.lastModifiedMs }));
+        const staged: ArtifactStoreDated<string>[] = this.server.list(this.stagePrefix(generation))
+          .map((o) => ({ key: o.key.slice(this.stagePrefix(generation).length), lastModifiedMs: o.lastModifiedMs }));
         const durableRows: ArtifactStoreDated<{ digest: string; uploadId: string }>[] = [];
         for (const o of this.server.list(this.durablePrefix(generation))) {
           const [d, id] = o.key.slice(this.durablePrefix(generation).length).split("/");

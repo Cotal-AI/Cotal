@@ -117,8 +117,8 @@ export interface ArtifactStoreDirectAt {
   emptyStaged(uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
   removeStaged(uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
   removeDurable(digest: string, uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
-  /** Names only: stage upload ids with their sizes, and durable (digest, uploadId) pairs, with the store's times. */
-  inventory(): Promise<{ staged: (ArtifactStoreDated<string> & { size: number })[]; durable: ArtifactStoreDated<{ digest: string; uploadId: string }>[] }>;
+  /** Names only: stage upload ids and durable (digest, uploadId) pairs, with the store's times. */
+  inventory(): Promise<{ staged: ArtifactStoreDated<string>[]; durable: ArtifactStoreDated<{ digest: string; uploadId: string }>[] }>;
 }
 
 /** The direct facet of a store that takes bytes itself (SPEC 13.23 revision 3). */

@@ -168,45 +168,57 @@ export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { n
   }
 }
 
-/** CAS an upload row to `failed` from whatever live state it is in. Returns the ended row; undefined when there is
- *  none, or when others kept writing it. */
-async function failRow(deps: Pick<DirectDeps, "index" | "now">, uploadId: string, guard: WriteGuard): Promise<UploadRow | undefined> {
+/** CAS an upload row to `failed` from whatever live state it is in. `left` is whether the store may hold bytes of it. */
+async function failRow(deps: Pick<DirectDeps, "index" | "now">, uploadId: string, guard: WriteGuard, left: boolean): Promise<void> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const r = await deps.index.upload(uploadId);
-    if (r.value === undefined || r.value.state === "failed" || r.value.state === "committed") return r.value;
-    const row: UploadRow = { ...r.value, state: "failed", endedAt: deps.now() };
-    if ((await deps.index.writeUpload(uploadId, r, row, guard, "failing the upload")) !== undefined) return row;
+    if (r.value === undefined || endedRow(r.value)) return;
+    const row: UploadRow = { ...r.value, state: "failed", endedAt: deps.now(), ...(left ? { left } : {}) };
+    if ((await deps.index.writeUpload(uploadId, r, row, guard, "failing the upload")) !== undefined) return;
   }
-  return undefined;
 }
 
 /** Fail an upload whose link never left the daemon, so the store holds nothing of it. */
 async function dropUpload(deps: Pick<DirectDeps, "index" | "charges" | "now">, uploadId: string, guard: WriteGuard): Promise<void> {
-  await failRow(deps, uploadId, guard);
+  await failRow(deps, uploadId, guard, false);
   deps.charges.release(uploadId);
 }
 
-/** Fail an upload and clear what it left. Without an ended row, its charge is the sweep's to judge. */
-async function failUpload(deps: Pick<DirectDeps, "index" | "charges" | "now" | "objects">, uploadId: string, guard: WriteGuard): Promise<void> {
-  const row = await failRow(deps, uploadId, guard);
-  if (row !== undefined) await clearUpload(deps, uploadId, row, guard);
+/** Fail an upload and clear what it left. */
+async function failUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard): Promise<void> {
+  await failRow(deps, uploadId, guard, true);
+  await clearUpload(deps, uploadId, guard);
 }
 
-/** Remove what an ended upload left in the store: the bytes of its stage, and a copy that the digest's pointer does
- *  not name because an earlier upload of the same bytes is kept. Its charge ends once they are gone. What does not go
- *  now, the stray pass removes, and with no pointer it also looks at what else may name the copy. */
-async function clearUpload(deps: Pick<DirectDeps, "index" | "charges" | "now" | "objects">, uploadId: string, row: UploadRow, guard: WriteGuard): Promise<void> {
-  deps.charges.end(uploadId);
-  const at = deps.objects.direct.at(row.generation);
+export const endedRow = (row: UploadRow): boolean => row.state === "committed" || row.state === "failed";
+
+type ClearDeps = Pick<DirectDeps, "index" | "charges" | "now" | "objects">;
+
+/** Remove what an ended upload left in the store: the bytes of its stage, and its copy when the digest's pointer names
+ *  another upload's. Its row says `left` from its end until both are gone. That long it is charged, and a later
+ *  sweep, by whichever daemon, tries again. `held` says whether the copy has to stay. With no pointer only the sweep
+ *  can tell, so it passes its own. */
+export async function clearUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard, held = (row: UploadRow) => namedCopy(deps, uploadId, row)): Promise<void> {
   try {
-    await (stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard));
-    if (row.verified !== undefined) {
-      const kept = (await deps.index.pointer(row.digest)).value;
-      if (kept === undefined) return;
-      if (kept.uploadId !== uploadId) await at.removeDurable(row.digest, uploadId, guard);
+    const r = await deps.index.upload(uploadId);
+    if (r.value === undefined || !endedRow(r.value)) return;
+    const { left, ...row } = r.value;
+    if (left) {
+      deps.charges.end(uploadId, { owner: row.owner, actor: row.actor, uid: row.uid }, row.size, deps.now());
+      const at = deps.objects.direct.at(row.generation);
+      await (stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard));
+      if (row.verified !== undefined && !(await held(row))) await at.removeDurable(row.digest, uploadId, guard);
+      await deps.index.writeUpload(uploadId, r, row, guard, "the cleared upload");
     }
   } catch { return; }
   deps.charges.release(uploadId);
+}
+
+/** Whether the digest's pointer names the copy of this upload. Throws when there is no pointer to ask. */
+async function namedCopy(deps: Pick<DirectDeps, "index">, uploadId: string, row: UploadRow): Promise<boolean> {
+  const kept = (await deps.index.pointer(row.digest)).value;
+  if (kept === undefined) throw new Error("the sweep decides what else may name the copy");
+  return kept.uploadId === uploadId;
 }
 
 /** `put-commit` on a direct store. `lock` is the in-process digest lock. */
@@ -359,10 +371,10 @@ export async function publish(deps: Pick<DirectDeps, "index" | "charges" | "now"
     const receipt = { digest: row.digest, size: row.size };
     await deps.hold?.("before-receipt");
     const now = deps.now();
-    if ((await deps.index.writeUpload(uploadId, r3, { ...r3.value, state: "committed", receipt, committedAt: now, endedAt: now }, guard, "the receipt")) === undefined) continue;
+    if ((await deps.index.writeUpload(uploadId, r3, { ...r3.value, state: "committed", receipt, committedAt: now, endedAt: now, left: true }, guard, "the receipt")) === undefined) continue;
     // Best effort: the marker, then what the upload left.
     await deps.index.unmarkPending(row.digest, uploadId, guard).catch(() => {});
-    await clearUpload(deps, uploadId, row, guard);
+    await clearUpload(deps, uploadId, guard);
     return { kind: "committed", receipt };
   }
   return { kind: "retry", message: DIRECT.noAnswer };

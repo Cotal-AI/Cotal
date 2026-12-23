@@ -6,8 +6,8 @@
  * `pending` until the begin's row create settles, then `live`. Reconciliation never releases a young
  * pending charge, and releases a live one only when its row is terminal or gone. Deadlines alone
  * release nothing: a `publishing` row stays charged until the commit or the reconciler settles it.
- * An upload that ended is `ended` until what it left in the store is gone, so the store never holds the
- * bytes of more uploads of one lifecycle than the bound, beside the files it keeps.
+ * An upload that ended is `ended` for as long as its row says that bytes of it may be left, so the store holds
+ * the bytes of at most this many uploads of one lifecycle, beside the files it keeps.
  *
  * The bound is on the number of uploads. Their bytes are the store's, and until they end they count for the
  * space's storage limits (`artifact-usage.ts`).
@@ -16,6 +16,10 @@ import { ARTIFACT_MAX_STAGED_UPLOADS } from "@cotal-ai/core";
 import type { Caller } from "./artifact-index.js";
 
 interface Charge { caller: Caller; size: number; state: "pending" | "live" | "ended"; since: number }
+
+/** What an upload's row says of it: `open` until it ends, `left` while bytes of it may be left after that, and
+ *  `unknown` when the row cannot be trusted. */
+export type UploadStanding = "open" | "left" | "unknown";
 
 const same = (a: Caller, b: Caller): boolean => a.owner === b.owner && a.actor === b.actor && a.uid === b.uid;
 
@@ -37,10 +41,10 @@ export class DirectCharges {
     if (c !== undefined) c.state = "live";
   }
 
-  /** The upload ended. It is charged until {@link release}. */
-  end(uploadId: string): void {
-    const c = this.charges.get(uploadId);
-    if (c !== undefined) c.state = "ended";
+  /** The upload ended and may have left bytes. It is charged until {@link release}, also when this process did not
+   *  admit it. */
+  end(uploadId: string, caller: Caller, size: number, now: number): void {
+    this.charges.set(uploadId, { caller, size, state: "ended", since: this.charges.get(uploadId)?.since ?? now });
   }
 
   release(uploadId: string): void { this.charges.delete(uploadId); }
@@ -50,22 +54,20 @@ export class DirectCharges {
     for (const c of this.charges.values()) if (c.state !== "ended") sums.set(c.caller.owner, (sums.get(c.caller.owner) ?? 0) + c.size);
   }
 
-  /** Charge uploads this process did not admit: the live rows at its start (`stage()` before the first bind), and an
-   *  ended one that a sweep could not clear. */
+  /** Rebuild from the live rows at process start (`stage()` before the first bind). */
   restore(rows: Iterable<{ uploadId: string; caller: Caller; size: number }>, now: number): void {
     for (const r of rows) if (!this.charges.has(r.uploadId)) this.charges.set(r.uploadId, { caller: r.caller, size: r.size, state: "live", since: now });
   }
 
-  /** Each sweep: `rowState` answers from the row by exact key (undefined when it is gone). `left` names the
-   *  uploads whose bytes may still be in the store. */
-  async reconcile(rowState: (uploadId: string) => Promise<string | undefined>, now: number, pendingGraceMs: number, left: ReadonlySet<string> = new Set()): Promise<number> {
+  /** Each sweep: `standing` answers from the row by exact key (undefined when nothing is left of the upload). */
+  async reconcile(standing: (uploadId: string) => Promise<UploadStanding | undefined>, now: number, pendingGraceMs: number): Promise<number> {
     let released = 0;
     for (const [id, c] of [...this.charges]) {
       if (c.state === "pending" && now - c.since < pendingGraceMs) continue;
-      const state = await rowState(id);
-      const ended = state === undefined || state === "committed" || state === "failed";
-      if (!ended || left.has(id)) c.state = ended ? "ended" : "live";
-      else if (this.charges.get(id) === c) { this.charges.delete(id); released++; }
+      const state = await standing(id);
+      if (this.charges.get(id) !== c) continue;
+      if (state === undefined) { this.charges.delete(id); released++; }
+      else if (state !== "unknown") c.state = state === "left" ? "ended" : "live";
     }
     return released;
   }

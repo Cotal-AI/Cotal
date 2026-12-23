@@ -12,13 +12,13 @@
  *
  *  0. Finish every claimed removal, whatever else exists for the digest.
  *  1. Reconcile uploads: resume a stale `publishing` row, fail an `open` or `finalizing` row past its
- *     recovery window, delete a terminal row past the receipt window.
+ *     recovery window, clear what an ended upload left, delete a cleared row past the receipt window.
  *  2. Reclaim: a kept digest with no live attachment, no reservation at its epoch and no pending upload
  *     is claimed, then removed.
  *  3. Stale rows: possession and reservation rows of an epoch that is not the pointer's.
  *  4. Strays: stage objects and durable copies no live row and no pointer holds, and old proof objects.
  *     With no pointer at all, a digest that a channel row still holds keeps its copies.
- *  5. Release charges whose rows ended and whose bytes are gone.
+ *  5. Release charges whose rows ended.
  */
 import type { ArtifactStoreGuard } from "@cotal-ai/core";
 import { isStored, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
@@ -30,7 +30,7 @@ import {
 import { channelHolds, type AttachmentRow } from "./artifact-index.js";
 import type { DirectCharges } from "./artifact-direct-charges.js";
 import { deleteAt, writeAt, type DirectIndex, type PointerRow, type UploadRow } from "./artifact-direct-index.js";
-import { currentGeneration, inOtherStore, LATE_ARRIVAL_MS, publish, RECEIPT_WINDOW_MS, RECONCILE_AFTER_MS, RECOVERY_WINDOW_MS, stageRemovable } from "./artifact-direct.js";
+import { clearUpload, currentGeneration, endedRow, inOtherStore, LATE_ARRIVAL_MS, publish, RECEIPT_WINDOW_MS, RECONCILE_AFTER_MS, RECOVERY_WINDOW_MS, stageRemovable } from "./artifact-direct.js";
 import { ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_STAGE_TTL_MS } from "@cotal-ai/core";
 import type { DirectObjects } from "./artifact-direct-objects.js";
 import type { DigestLocks } from "./artifact-verbs.js";
@@ -121,6 +121,8 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
 
   // 1. Reconcile uploads.
   const uploads = await liveRows<UploadRow>(deps.kv.reserve, DIRECT_UPLOAD_FILTER);
+  const clear = (id: string, digest: string) => deps.locks.run(digest, () =>
+    clearUpload({ index: deps.index, charges: deps.charges, now: () => deps.now, objects: deps.objects as never }, id, guard, (row) => copyHeld(deps, row.digest, id)));
   for (const u of uploads) {
     const id = directUploadId(u.key);
     if (id === undefined) continue;
@@ -131,12 +133,14 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
     } else if ((row.state === "open" || row.state === "finalizing") && deps.now >= row.deadline + RECOVERY_WINDOW_MS) {
       const r = await deps.index.upload(id);
       if (r.value !== undefined && (r.value.state === "open" || r.value.state === "finalizing")
-        && (await deps.index.writeUpload(id, r, { ...r.value, state: "failed", endedAt: deps.now }, guard, "expiring the upload")) !== undefined) {
-        deps.charges.end(id);
+        && (await deps.index.writeUpload(id, r, { ...r.value, state: "failed", endedAt: deps.now, left: true }, guard, "expiring the upload")) !== undefined) {
         await deps.index.unmarkPending(row.digest, id, guard).catch(() => {});
+        await clear(id, row.digest);
         report.expired++;
       }
-    } else if ((row.state === "committed" || row.state === "failed") && deps.now - (row.endedAt ?? row.committedAt ?? row.deadline) >= RECEIPT_WINDOW_MS) {
+    } else if (endedRow(row) && row.left) {
+      await clear(id, row.digest);
+    } else if (endedRow(row) && deps.now - (row.endedAt ?? row.committedAt ?? row.deadline) >= RECEIPT_WINDOW_MS) {
       if (await deleteAt(deps.kv.reserve, u.key, u.revision, deps.fence, "the receipt delete")) report.rowsDeleted++;
     }
   }
@@ -158,13 +162,16 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
 
   // 4. Strays.
   report.proofs += await deps.objects.direct.sweepProofs(deps.now - RECOVERY_WINDOW_MS, guard).catch(() => 0);
-  const left = new Set<string>();
-  if (generation !== undefined) report.strays += await strays(deps, generation, left);
+  if (generation !== undefined) report.strays += await strays(deps, generation);
 
   // 5. Charges.
   // A pending charge whose row was never seen is held for a begin's whole life (the stage lifetime) plus
   // the recovery window before it is judged by its row.
-  report.chargesReleased += await deps.charges.reconcile(async (id) => (await liveRow<UploadRow>(deps.kv.reserve, directUploadKey(id)))?.value.state, deps.now, ARTIFACT_STAGE_TTL_MS + RECOVERY_WINDOW_MS, left);
+  report.chargesReleased += await deps.charges.reconcile(async (id) => {
+    const r = await rowAt<UploadRow>(deps.kv.reserve, directUploadKey(id));
+    if (r === "refused") return "unknown";
+    return r === undefined || (endedRow(r.value) && !r.value.left) ? undefined : endedRow(r.value) ? "left" : "open";
+  }, deps.now, ARTIFACT_STAGE_TTL_MS + RECOVERY_WINDOW_MS);
   return report;
 }
 
@@ -309,9 +316,16 @@ async function orphanMarkers(deps: DirectSweepDeps): Promise<number> {
   return n;
 }
 
-/** Pass 4: stage objects and durable copies with no live claim, at most {@link STRAY_BATCH} a pass. Adds to `left` each
- *  upload whose bytes may still be there after it, and charges one that ended to its caller again. */
-async function strays(deps: Pass, generation: string, left: Set<string>): Promise<number> {
+/** Whether the copy of `digest` that upload `id` made has to stay: the pointer names it, or may. With no pointer, a
+ *  channel row may name it, and so may a refused value in a reservation's place. */
+async function copyHeld(deps: Pass, digest: string, id: string): Promise<boolean> {
+  const p = await rowAt<PointerRow>(deps.kv.possess, directPointerKey(digest));
+  if (p === "refused" || p?.value.uploadId === id) return true;
+  return p === undefined && (deps.holds.has(digest) || (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some((e) => e.operation === "REFUSED"));
+}
+
+/** Pass 4: stage objects and durable copies with no live claim, at most {@link STRAY_BATCH} a pass. */
+async function strays(deps: Pass, generation: string): Promise<number> {
   const at = deps.objects.direct.at(generation);
   const { staged, durable } = await at.inventory();
   let n = 0;
@@ -319,38 +333,27 @@ async function strays(deps: Pass, generation: string, left: Set<string>): Promis
     const r = await rowAt<UploadRow>(deps.kv.reserve, directUploadKey(id));
     return r === "refused" ? r : r?.value;
   };
-  const stays = (id: string, row: UploadRow | undefined): void => {
-    left.add(id);
-    if (row !== undefined) deps.charges.restore([{ uploadId: id, caller: callerOf(row), size: row.size }], deps.now);
-  };
   for (const s of staged) {
-    if (n >= STRAY_BATCH) { left.add(s.key); continue; }
+    if (n >= STRAY_BATCH) break;
     const row = await rowOf(s.key);
     if (row === "refused") continue;
     const ended = row === undefined || row.state === "committed" || row.state === "failed";
-    // It can end before the charges are judged, so it is not cleared yet.
-    if (!ended) { left.add(s.key); continue; }
-    // The key of a stage that a request on its link can still reach stays, or the same link could store it
-    // again. Its bytes go. With no row, the store's own time says how old it is.
-    const spent = row !== undefined ? stageRemovable(row, deps.now) : deps.now - s.lastModifiedMs >= ARTIFACT_LINK_MAX_TTL_SECONDS * 1000 + LATE_ARRIVAL_MS;
-    if (!spent && (row === undefined || s.size === 0)) continue;
-    await (spent ? at.removeStaged(s.key, (w) => deps.fence(w)) : at.emptyStaged(s.key, (w) => deps.fence(w)))
-      .catch(() => { if (s.size > 0) stays(s.key, row); });
+    if (!ended) continue;
+    // A stage whose link can still start a request stays, or the same link could store it again. With
+    // no row, the store's own time says how old it is.
+    if (row !== undefined ? !stageRemovable(row, deps.now) : deps.now - s.lastModifiedMs < (ARTIFACT_LINK_MAX_TTL_SECONDS * 1000 + LATE_ARRIVAL_MS)) continue;
+    await at.removeStaged(s.key, (w) => deps.fence(w)).catch(() => {});
     n++;
   }
   for (const d of durable) {
-    if (n >= STRAY_BATCH) { left.add(d.key.uploadId); continue; }
+    if (n >= STRAY_BATCH) break;
     await deps.locks.run(d.key.digest, async () => {
       const row = await rowOf(d.key.uploadId);
       if (row === "refused") return;
       const ended = row === undefined || row.state === "committed" || row.state === "failed";
       if (!ended) return;
-      const p = await rowAt<PointerRow>(deps.kv.possess, directPointerKey(d.key.digest));
-      if (p === "refused" || p?.value.uploadId === d.key.uploadId) return;
-      // With no pointer, a channel row may name this copy, and so may a refused value in a reservation's place.
-      if (p === undefined && (deps.holds.has(d.key.digest)
-        || (await deps.kv.reserve.scan(digestPrincipalFilter(d.key.digest))).some((e) => e.operation === "REFUSED"))) return;
-      await at.removeDurable(d.key.digest, d.key.uploadId, (w) => deps.fence(w)).catch(() => stays(d.key.uploadId, row));
+      if (await copyHeld(deps, d.key.digest, d.key.uploadId)) return;
+      await at.removeDurable(d.key.digest, d.key.uploadId, (w) => deps.fence(w)).catch(() => {});
       n++;
     });
   }
