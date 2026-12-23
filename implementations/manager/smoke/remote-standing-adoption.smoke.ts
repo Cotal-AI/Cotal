@@ -274,6 +274,29 @@ try {
     assert.deepEqual(holders(), previous, "a late PONG cannot adopt the abandoned family");
     mode = "good";
   });
+  await cell("a goal-writer connection that is never idle adopts its renewed credential, loses no request and reports the wait once", async () => {
+    const { nc } = m.goalWriterComponent.goalWriter!, client = nc.info!.client_id, lines: string[] = [], log = console.error;
+    // The next request leaves as soon as the last one is answered, as overlapping turn sweeps over a
+    // slow link do, so no check finds the connection without a request in flight.
+    let answered = 0, lost = 0, stop = false;
+    const traffic = (async () => { while (!stop) await nc.request("$JS.API.INFO", "", { timeout: 5_000 }).then(() => { answered++; }, () => { lost++; }); })();
+    console.error = (...args: unknown[]) => { lines.push(args.join(" ")); };
+    try {
+      await m.renewRemoteStandingBundle(true);
+      for (let i = 0; i < 100 && nc.info!.client_id === client; i++) await wait(200);
+      await wait(500);
+    } finally {
+      console.error = log;
+      stop = true;
+      await traffic;
+    }
+    const deferred = lines.filter((line) => line.includes("credential push deferred"));
+    assert.notEqual(nc.info!.client_id, client, `the connection never reconnected; ${deferred.length} deferrals logged, last: ${deferred.at(-1)}`);
+    assert.ok(answered > 0);
+    assert.equal(lost, 0, "a request was lost across the reconnect");
+    assert.equal(deferred.length, 1, deferred.join("\n"));
+    assert.match(deferred[0]!, /goal-writer.*1 outgoing request/);
+  });
   await cell("a post-adoption reconnect wait expires without undoing adoption or inventing unadopted debt", async () => {
     const reconnect = m.ep.refreshCredsRequestSafe;
     let finishReconnect!: () => void;

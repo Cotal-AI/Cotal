@@ -410,6 +410,24 @@ try {
     check("and stops itself once the prune leaves it nothing to do: no pending turn, no answer to serve",
       turnRelayOf(sweepDoors).turnSweepTimer === undefined && turnRelayOf(retryDoors).turnAcceptances.size === 0,
       { timer: turnRelayOf(sweepDoors).turnSweepTimer !== undefined, answers: turnRelayOf(retryDoors).turnAcceptances.size });
+    // AND ONE PASS SETTLES AT A TIME. Each elapsed turn costs reads over the goal-writer connection,
+    // so over a slow link a pass outlasts the sweep interval. Overlapping passes repeated each
+    // other's reads, and the connection was never idle long enough to take a renewed credential.
+    const slowDoors = seeded as unknown as { turnRelay: { expireTurnHold: () => Promise<undefined>; sweepTurnDeadlines: () => Promise<void> } };
+    const expireTurnHold = turnRelayOf(slowDoors).expireTurnHold;
+    let reading = 0, most = 0, reads = 0;
+    turnRelayOf(slowDoors).expireTurnHold = async () => {
+      reads++;
+      most = Math.max(most, ++reading);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      reading--;
+      return undefined;
+    };
+    for (const id of ["slow-a", "slow-b"]) turnRelayOf(seeded).pendingTurns.set(id, turnRow(id, t0 - 60_000, t0 - 1_000));
+    await Promise.all([turnRelayOf(slowDoors).sweepTurnDeadlines(), turnRelayOf(slowDoors).sweepTurnDeadlines()]);
+    check("a sweep that starts during another joins its pass instead of reading the same turns beside it", most === 1 && reads === 2, { most, reads });
+    turnRelayOf(slowDoors).expireTurnHold = expireTurnHold;
+    for (const id of ["slow-a", "slow-b"]) turnRelayOf(seeded).pendingTurns.delete(id);
   }
 
   await starting;
@@ -938,7 +956,7 @@ try {
   await broker.stop().catch(() => {});
 }
 
-const EXPECTED_CELLS = 33;
+const EXPECTED_CELLS = 34;
 console.log(`\n${fail === 0 ? "MANAGER RECONCILE STARTUP SMOKE OK ✅" : "MANAGER RECONCILE STARTUP SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

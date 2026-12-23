@@ -244,6 +244,7 @@ export class TurnRelay {
   /** The deadline sweep behind {@link pendingTurns}: takes the hold's fire into an expired
    *  settle and commits the deadline terminal. Unref'd; idle when no turn is pending. */
   private turnSweepTimer?: ReturnType<typeof setInterval>;
+  private turnSettling?: Promise<void>;
   /** Once tasks whose ending is owed, by {@link goalKey}: the task can no longer run (its seat's
    *  exit is proved, or it was never served), so it is cancelled if it has no terminal and its index
    *  entry is dropped. A settle that fails stays here and the turn sweep retries it. */
@@ -780,6 +781,12 @@ export class TurnRelay {
     for (const p of heads.values()) if (p.pulledAt === undefined) this.deps.noticeSeatTurns(p.seat);
     for (const stop of this.onceStops.values()) if (!stop.told) this.deps.noticeSeatTurns(stop);
     for (const owed of [...this.onceSettles.values()]) if (!owed.flight) void this.settleOnceTurn(owed.ref, owed.reason);
+    this.turnSettling ??= this.settleElapsedTurns(now).finally(() => { this.turnSettling = undefined; });
+    await this.turnSettling;
+  }
+  /** One pass at a time: it reads each turn over the goal-writer connection in turn, so over a slow
+   *  link it can outlast the sweep interval, and overlapping passes would only repeat its reads. */
+  private async settleElapsedTurns(now: number): Promise<void> {
     if (this.onceInherited.size > 0) await this.settleInheritedOnce().catch((e) => console.error(`! inherited once tasks: ${rejectionText(e)}`));
     for (const p of [...this.pendingTurns.values()]) {
       if (p.deadlineAt === undefined || now < p.deadlineAt) continue;
