@@ -657,8 +657,12 @@ not distinguish the two states either. Each of these refusals carries
 `unreadable`, `garbled` or `behind` when the registration could not read that gate or read it below
 the stamp. A remote Manager briefly retries registration on `in-flight` using exponential backoff
 with jitter. Each attempt reads the governance head again. If the holder is still in flight when
-the retry budget runs out, the Manager can ask its host for a guarded gate reconciliation. A
-definite governance-slot CAS loss still reports a conflict.
+the retry budget runs out, the Manager can ask its host for a guarded gate reconciliation.
+
+A registration that loses the write of the slot to another one refuses with `conflict`, and core
+throws it as `GovernanceSlotCasLost`. It has published nothing, so a remote Manager reads the head
+again and retries within the same budget. Two Managers that start in one space at the same moment
+both register.
 
 For the instance that cannot cooperate, an operator names it:
 `cotal endpoint deregister <endpoint> <full-instance-id>`
