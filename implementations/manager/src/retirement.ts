@@ -192,11 +192,25 @@ export class Retirement {
     const key = JSON.stringify([a.name, a.lifecycleUid]); // ASCII-safe, delimiter-collision-free
     const inflight = this.deprovisioningFlight.get(key);
     if (inflight) return inflight;
-    const flight = this.withRetirementSlot(() => this.driveDeprovision(a)).finally(() => {
+    const flight = this.withRetirementSlot(() => this.driveDeprovision(a)).catch((e) => {
+      // The next refusal quotes this attempt, also when it failed before the terminal rail. A static
+      // teardown has already recorded its own copy.
+      const held = this.retiring.get(a.name);
+      if (held?.target.lifecycleUid === a.lifecycleUid && (this.remoteAuthority || this.userMode || a.userOwner))
+        held.lastError = rejectionText(e);
+      throw e;
+    }).finally(() => {
       if (this.deprovisioningFlight.get(key) === flight) this.deprovisioningFlight.delete(key);
     });
     this.deprovisioningFlight.set(key, flight);
     return flight;
+  }
+
+  /** Re-drive a held name's teardown for a caller that refuses without waiting for it. An attempt
+   *  already in flight is reported by the caller that started it. */
+  redrive(a: TeardownTarget): void {
+    if (this.deprovisioningFlight.has(JSON.stringify([a.name, a.lifecycleUid]))) return;
+    void this.deprovision(a).catch((e) => console.error(`deprovision ${a.name} (${a.id}): ${rejectionText(e)}`));
   }
 
   /** The actual footprint teardown (wrapped by {@link deprovision}'s single-flight). */
