@@ -5,12 +5,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
-import { CotalEndpoint, createSpaceAuth, mintCreds, newIdentity, requestSafeReconnect, mintLifecycleUid, setupSpaceStreams, standaloneConnectOpts, controlServiceSubject, DEV_OWNER } from "@cotal-ai/core";
+import { CotalEndpoint, createSpaceAuth, mintCreds, newIdentity, ReconnectBusyError, requestSafeReconnect, mintLifecycleUid, setupSpaceStreams, standaloneConnectOpts, controlServiceSubject, DEV_OWNER } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, countedAssert, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
 const counted = countedAssert(assertBase);
 const assert: typeof assertBase = counted.assert;
+
+// ReconnectBusyError is public, so callers may construct it like any Error. The typecheck of this
+// file refuses a constructor that drops one of these forms.
+const busyErrors = [new ReconnectBusyError(), new ReconnectBusyError("busy"), new ReconnectBusyError("busy", { cause: "in flight" })];
+assert.deepEqual(busyErrors.map((error) => [error.message, error.cause]), [["", undefined], ["busy", undefined], ["busy", "in flight"]]);
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const binary = process.env.NATS_SERVER_BIN ?? "nats-server";

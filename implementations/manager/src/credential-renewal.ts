@@ -413,7 +413,8 @@ export class CredentialRenewal {
 
   /** The first try waits for a moment with no request in flight. Steady traffic never leaves one, so
    *  a try after a busy one holds new requests, within their own timeouts, until those in flight end.
-   *  Each reason is logged once per push, not once per try. */
+   *  A held request whose timeout runs out first fails unsent. Tries that fail in a row for the same
+   *  reason log it once. */
   private async pushRenewedCredsOnce(nc: NatsConnection, duty: string): Promise<void> {
     const pending = this.pendingCredentialPushes.get(nc) ?? { duty };
     this.pendingCredentialPushes.set(nc, pending);
