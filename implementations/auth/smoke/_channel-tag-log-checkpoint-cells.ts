@@ -206,12 +206,12 @@ async function checkpointRows(broker: HostedAuthFixture, account: HostedAuthAcco
 }
 
 async function openRowSlots(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  for (const ownMarker of [false, true]) {
+  for (const mode of ["recovery", "marker-recovery", "lost-result"] as const) {
     const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 14, capacity: 8 });
     try {
       assert(policyModule && f.pinnedStore);
-      const original = await f.register(person, "7", "team:eng", operation(ownMarker ? 21 : 22));
-      if (ownMarker) {
+      const original = await f.register(person, "7", "team:eng", operation(mode === "recovery" ? 21 : mode === "marker-recovery" ? 22 : 23));
+      if (mode !== "recovery") {
         const nc = f.writer.nc, request = nc.request;
         nc.request = function(subject, data, options) {
           if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("save:")) throw new Error("withheld result");
@@ -220,18 +220,20 @@ async function openRowSlots(broker: HostedAuthFixture, account: HostedAuthAccoun
         try { assert.equal((await decide(f, original, await pin(f))).kind, "unresolved"); }
         finally { nc.request = request; }
       }
-      f.loseOwner();
-      const ticket = ownMarker ? f.abandoned.at(-1) : { key: original.key, attempt: original.attempt, basis: (await f.read()).position };
-      assert(ticket);
-      const nc = f.writer.nc, request = nc.request;
-      nc.request = function(subject, data, options) {
-        if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("terminal:")) throw new Error("withheld recovery result");
-        return request.call(this, subject, data, options);
-      };
-      try { assert.equal(await recoverChannelTagEntries(f.pinnedStore, ticket), "owed"); }
-      finally { nc.request = request; }
+      if (mode !== "lost-result") {
+        f.loseOwner();
+        const ticket = mode === "marker-recovery" ? f.abandoned.at(-1) : { key: original.key, attempt: original.attempt, basis: (await f.read()).position };
+        assert(ticket);
+        const nc = f.writer.nc, request = nc.request;
+        nc.request = function(subject, data, options) {
+          if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("terminal:")) throw new Error("withheld recovery result");
+          return request.call(this, subject, data, options);
+        };
+        try { assert.equal(await recoverChannelTagEntries(f.pinnedStore, ticket), "owed"); }
+        finally { nc.request = request; }
+      }
       await appendControl(f.pinnedStore);
-      const before = await secondHistory(f), expected = ownMarker ? 2 : 3;
+      const before = await secondHistory(f), expected = mode === "marker-recovery" ? 2 : 3;
       assert.equal(before.rows.get(original.attempt)?.slots, expected);
       await forceCheckpoint(f);
       const after = await secondHistory(f);
