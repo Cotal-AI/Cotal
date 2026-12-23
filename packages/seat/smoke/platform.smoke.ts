@@ -165,7 +165,17 @@ if (process.platform !== "linux") {
       pin.headers = createHash("sha256").update("headers").digest("hex");
       writeFileSync(join(tree, "workspace", "native", "node-sdk.json"), JSON.stringify(pin));
       const preload = join(tree, "windows.mjs");
-      writeFileSync(preload, 'Object.defineProperty(process, "platform", { value: "win32" });\n');
+      const waits = join(tree, "waits");
+      // The retry wait is logged and skipped, so a row proves each wait without sleeping it.
+      writeFileSync(preload, `import { appendFileSync } from "node:fs";
+Object.defineProperty(process, "platform", { value: "win32" });
+const wait = Atomics.wait;
+Atomics.wait = (array, index, value, ms) => {
+  if (ms !== 2000) return wait(array, index, value, ms);
+  appendFileSync(${JSON.stringify(waits)}, ms + "\\n");
+  return "timed-out";
+};
+`);
       const curl = join(bin, "curl.exe");
       const cases = [
         { name: "empty stderr", body: "exit 22", detail: 'status 22, signal null, stderr ""' },
@@ -196,6 +206,50 @@ if (process.platform !== "linux") {
           `SDK download failure preserves ${scenario.name} diagnostics`,
           compile.status === 1 && compile.stderr.includes(`Node SDK download failed for ${path}: ${scenario.detail}`),
           { status: compile.status, stdout: compile.stdout, stderr: compile.stderr },
+        );
+      }
+      // Retries: the fake curl answers from a list, one exit per call, and logs each call's argv.
+      const calls = join(tree, "curl-calls");
+      const headersPath = `node-v${pin.version}-headers.tar.gz`;
+      const retries = [
+        { name: "timed out twice, then answered", exits: [28, 28, 0], calls: 4, waits: "2000,2000",
+          says: `Node SDK checksum mismatch for win-${process.arch}/node.lib` },
+        { name: "no connection three times", exits: [7, 7, 7], calls: 3, waits: "2000,2000",
+          says: `Node SDK download failed for ${headersPath}: status 7, signal null, stderr "", after 3 attempts` },
+        { name: "a server's answer", exits: [22], calls: 1, waits: "",
+          says: `Node SDK download failed for ${headersPath}: status 22, signal null, stderr "", after 1 attempt` },
+        { name: "a checksum mismatch", exits: [0], bytes: "other bytes", calls: 1, waits: "",
+          says: `Node SDK checksum mismatch for ${headersPath}` },
+      ];
+      for (const row of retries) {
+        rmSync(calls, { force: true });
+        rmSync(waits, { force: true });
+        writeFileSync(curl, `#!/bin/sh
+echo "$*" >> ${JSON.stringify(calls)}
+n=$(wc -l < ${JSON.stringify(calls)})
+set -- ${row.exits.join(" ")} 0 0 0 0
+shift $((n - 1))
+code=$1
+if [ "$code" = 0 ]; then
+  last=$(tail -n 1 ${JSON.stringify(calls)})
+  out=\${last#*--output }; out=\${out%% *}
+  case "$out" in *headers.tar.gz) printf ${JSON.stringify(row.bytes ?? "headers")} > "$out";; *) printf lib > "$out";; esac
+fi
+exit $code
+`);
+        chmodSync(curl, 0o755);
+        const compile = spawnSync(process.execPath, ["--import", preload, join(seat, "scripts", "build-native.mjs"), "--host"], {
+          cwd: seat,
+          encoding: "utf8",
+          env: childEnv({ PATH: `${bin}:/usr/bin:/bin`, TEMP: tree, VCToolsVersion: "fixture" }),
+        });
+        const argv = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [];
+        const waited = existsSync(waits) ? readFileSync(waits, "utf8").trim().split("\n").join(",") : "";
+        check(
+          `SDK download ${row.name}: ${row.calls} curl call(s), waits [${row.waits}]`,
+          compile.status === 1 && compile.stderr.includes(row.says) && argv.length === row.calls && waited === row.waits &&
+            argv.every((line) => line.includes("--connect-timeout 10 --max-time 60")),
+          { status: compile.status, stderr: compile.stderr, argv, waited },
         );
       }
     } finally {
