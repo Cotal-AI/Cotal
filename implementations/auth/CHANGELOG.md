@@ -1,5 +1,22 @@
 # @cotal-ai/auth
 
+## 0.223.0
+
+### Patch Changes
+
+- 1e6ed18: When a sleeping agent's presence keeper cannot be shut out, the refused wake or stop says what failed.
+  Before, it quoted the endpoint registration barrier: a barrier that retries, a gate that stays
+  frozen, or a delivery daemon to start while that daemon was running and had refused. The registration
+  barrier's own refusals keep their words.
+- 050b614: Access readers now accept a stored forbid that names one agent outside the author's owner reach. Owner-reach grants to another owner's agent and owner-reach rules naming a person still refuse. A rule naming an agent nobody recorded still refuses too. Nothing stores this kind of rule yet.
+- Updated dependencies [ce8cd2e]
+- Updated dependencies [1e6ed18]
+- Updated dependencies [81f374e]
+- Updated dependencies [5875ecb]
+  - @cotal-ai/core@0.223.0
+  - @cotal-ai/workspace@0.223.0
+  - @cotal-ai/lang@0.223.0
+
 ## 0.222.0
 
 ### Patch Changes
