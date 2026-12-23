@@ -1,5 +1,14 @@
 # @cotal-ai/manager
 
+## 0.223.1
+
+### Patch Changes
+
+- b4603d0: An agent's next workflow turn now arrives as soon as its ask answer is accepted. The Manager retires only the matching ask relay while preserving later attempts and checkpoint relays.
+- @cotal-ai/core@0.223.1
+  - @cotal-ai/seat@0.223.1
+  - @cotal-ai/workspace@0.223.1
+
 ## 0.223.0
 
 ### Patch Changes
