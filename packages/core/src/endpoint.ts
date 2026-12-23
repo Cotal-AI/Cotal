@@ -73,6 +73,7 @@ import { EndpointConsumers } from "./endpoint-consumers.js";
 import { EndpointPrincipalServe } from "./endpoint-principal-serve.js";
 import { EndpointSubscriptions, membershipConsumerReleased } from "./endpoint-subscriptions.js";
 import { EndpointChannelDiscovery } from "./endpoint-channel-discovery.js";
+import { EndpointChannelPositions, type PluginChannelPosition } from "./endpoint-channel-positions.js";
 import { EndpointLiveness } from "./endpoint-liveness.js";
 import { EndpointCredentials } from "./endpoint-credentials.js";
 import { EndpointReconnect } from "./endpoint-reconnect.js";
@@ -92,12 +93,8 @@ import { newDeliveryState, type DeliveryState } from "./endpoint-delivery-state.
 import type { AnycastStatus } from "./anycast-requests.js";
 import {
   MEMBERSHIP_FEED_KEY,
-  isConcreteChannel,
   spaceWildcard,
 } from "./subjects.js";
-import { readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
-
-import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isPermissionDenied } from "./permission-denied.js";
 export { isPermissionDenied };
 import {
@@ -147,14 +144,7 @@ export {
   isFromSubjectSender,
 } from "./endpoint-messages.js";
 export type { MulticastOptions } from "./endpoint-messaging.js";
-
-/** A retained position on one concrete plugin channel. It carries no authority. */
-export interface PluginChannelPosition {
-  readonly space: string;
-  readonly channel: string;
-  readonly epoch: number;
-  readonly seq: number;
-}
+export type { PluginChannelPosition } from "./endpoint-channel-positions.js";
 
 export class CotalEndpoint extends EventEmitter {
   readonly card: AgentCard;
@@ -963,7 +953,7 @@ export class CotalEndpoint extends EventEmitter {
   private readonly subscriptions: EndpointSubscriptions = new EndpointSubscriptions(this.identity, this.conn, this.lifecycle, this.channelRegistry, this.delivery, {
     authed: () => this.authed,
     notLiveMsg: () => this.notLiveMsg(),
-    armJoin: (channels) => this.armJoin(channels),
+    armJoin: (channels) => this.positions.armJoin(channels),
     watchConsumerDeleteDenied: (stream, name, owner) => this.watchConsumerDeleteDenied(stream, name, owner),
     deleteMembershipConsumer: (jsm, stream, name) => this.deleteMembershipConsumer(jsm, stream, name),
     emit: (event, ...args) => this.emit(event, ...args),
@@ -1386,29 +1376,10 @@ export class CotalEndpoint extends EventEmitter {
     return this.deliveryLease.renewDeliveryLease(shardIndex, revision);
   }
 
-  /** Release the held lease on clean shutdown so a replacement daemon re-acquires immediately (a
-   *  crash just lets the bucket TTL expire it).
-   *
-   *  THE REVISION IS WHAT MAKES THIS A RELEASE RATHER THAN A DELETE. An unconditional delete removes
-   *  whatever row is there, and by shutdown time the row is not necessarily still ours: the exit
-   *  paths that matter most are precisely the ones where another daemon has taken the shard, so the
-   *  departing process would delete the REPLACEMENT's lease on its way out and leave the shard with
-   *  no holder at all. Passing the revision this endpoint last owned makes the delete a compare-and-
-   *  swap (`previousSeq` becomes JetStream's `ExpectedLastSubjectSequence`), so a row that has moved
-   *  on is left alone.
-   *
-   *  A RELEASE THAT DID NOT COMMIT REJECTS. The broker's CAS refusal and any broker failure reach the
-   *  caller, because only the caller knows whether that matters: a shutdown that must finish anyway
-   *  catches it, and a close that reports whether a successor can start learns the outcome here.
-   *
-   *  THE ARGUMENT IS REQUIRED, AND EXPLICITLY NULLABLE RATHER THAN OPTIONAL. `undefined` means "this
-   *  process no longer holds a revision it can argue for", which is the takeover paths' honest
-   *  answer and correctly releases nothing, the bucket TTL is the crash-safe authority and expires
-   *  a genuinely stale row. But if that were the DEFAULT, every existing `releaseDeliveryLease(0)`
-   *  call site would keep compiling and silently stop releasing: the same omission hole
-   *  `standaloneConnectOpts` closed by deleting its `= {}`. Measured, not theorised, this landed as
-   *  a red in `smoke:delivery-lease`, where a caller that genuinely held the lease released nothing
-   *  and the next acquire was refused. A caller must now say which it means. */
+  /** Release the held lease on clean shutdown so a replacement daemon re-acquires immediately. It
+   *  deletes only the row at `revision`, and rejects when the release did not commit. `undefined`
+   *  says this process holds no revision it can argue for, and releases nothing. See
+   *  {@link EndpointDeliveryLease.releaseDeliveryLease}. */
   async releaseDeliveryLease(shardIndex: number, revision: number | undefined): Promise<void> {
     return this.deliveryLease.releaseDeliveryLease(shardIndex, revision);
   }
@@ -1420,23 +1391,9 @@ export class CotalEndpoint extends EventEmitter {
     return this.deliveryLease.readDeliveryLease(shardIndex);
   }
 
-  /** Watch THIS shard's lease key and nothing else, for the daemon's loss trigger (#1596).
-   *
-   *  A KV watch is the native JetStream push for "the row changed hands NOW": a filtered ordered
-   *  consumer on the lease bucket delivers the row's own writes the moment the broker applies them,
-   *  instead of the daemon waiting for its next renew tick to notice. The watch is a TRIGGER, never a
-   *  decision: every event is handed to `onEvent` with the row as the broker now states it (PUT) or
-   *  the fact it is gone (DEL/PURGE, `info` undefined), and the caller re-runs the SAME decision tree
-   *  its renew tick would (`leaseAction`, `mayServeOn`, `readOwnLease`-style ownership tests). An
-   *  event the daemon itself caused (its acquire, its renew, its ready flip) is an ordinary input to
-   *  that tree — the row still reads `held` by this endpoint — so it never quiesces on its own write;
-   *  no event filtering happens here.
-   *
-   *  Like the presence watch, this survives a connection rebuild as INTENT: the iterator dies with
-   *  its connection and {@link EndpointConnection.connectAndBind} rebinds it onto the fresh one, so a reconnect can
-   *  never leave the daemon blind to the row for the rest of its life. The rebind replays the
-   *  bucket's current last-per-subject state, so a change that landed during the null window is
-   *  delivered on the fresh watch. Resolves a stop handle. */
+  /** Watch this shard's lease key and nothing else, for the daemon's loss trigger. Every event is a
+   *  trigger and never a decision, and the watch survives a connection rebuild. Resolves a stop
+   *  handle. See {@link EndpointDeliveryLease.watchDeliveryLease}. */
   async watchDeliveryLease(shardIndex: number, onEvent: (info: DeliveryLeaseInfo | undefined) => void): Promise<() => void> {
     return this.deliveryLease.watchDeliveryLease(shardIndex, onEvent);
   }
@@ -1942,9 +1899,16 @@ export class CotalEndpoint extends EventEmitter {
     authed: () => this.authed,
     notLiveMsg: () => this.notLiveMsg(),
     requireLifecycleUid: (what) => this.requireLifecycleUid(what),
-    armJoin: (channels) => this.armJoin(channels),
+    armJoin: (channels) => this.positions.armJoin(channels),
     emitRecoverable: (err) => this.emitRecoverable(err),
     emit: (event, ...args) => this.emit(event, ...args),
+  }, this.parts);
+
+  /** Where the chat stream and each plugin channel stand, and recall from a saved position. Every
+   *  dependency is read when it is used. */
+  private readonly positions = new EndpointChannelPositions(this.identity, this.conn, {
+    channelRoutingMode: () => this.channelRoutingMode(),
+    chatFrontier: () => this.chatFrontier(),
   }, this.parts);
 
   /** The route admitted on the current connection, or undefined while it is unknown. */
@@ -1952,41 +1916,12 @@ export class CotalEndpoint extends EventEmitter {
     return this.connection.channelRoutingMode();
   }
 
-  /** A saved plugin position must agree with both this bind and the current registry,
-   *  even if a switch finished before this connection was cut. */
-  private async inPluginEpoch<T>(channel: string, epoch: number | undefined, read: (epoch: number) => Promise<T>): Promise<T> {
-    const nc = this.conn.nc;
-    if (!nc || epoch === undefined || this.channelRoutingMode() !== "isolated" || this.conn.pluginChannelEpoch !== epoch ||
-        !isConcreteChannel(channel) || !isRoutedPluginChannel(true, channel))
-      throw new Error("plugin channel position is no longer current");
-    const verify = async () => {
-      const projection = await readPluginChannelRouteProjection(nc, this.identity.space);
-      if (!projection.enabled || projection.epoch !== epoch || this.conn.nc !== nc ||
-          this.channelRoutingMode() !== "isolated" || this.conn.pluginChannelEpoch !== epoch)
-        throw new Error("plugin channel position is no longer current");
-    };
-    await verify();
-    const result = await read(epoch);
-    await verify();
-    return result;
-  }
-
   /** Save a position for recall on this isolated plugin channel only. */
   async channelFrontier(channel: string, options: { bindEpoch: true }): Promise<PluginChannelPosition>;
   /** The CHAT stream frontier or the last matching plugin sequence. Never mix the two positions. */
   async channelFrontier(channel: string): Promise<number>;
   async channelFrontier(channel: string, options?: { bindEpoch: true }): Promise<number | PluginChannelPosition> {
-    if (options?.bindEpoch) return this.inPluginEpoch(channel, this.conn.pluginChannelEpoch, async epoch => ({
-      space: this.identity.space, channel, epoch, seq: await this.history.channelFrontier(channel),
-    }));
-    if (!isRoutedPluginChannel(true, channel)) return this.chatFrontier();
-    const mode = this.channelRoutingMode();
-    if (mode === undefined) throw new Error("channel routing is not ready");
-    const epoch = this.conn.pluginChannelEpoch;
-    const seq = await this.history.channelFrontier(channel);
-    if (this.channelRoutingMode() !== mode || this.conn.pluginChannelEpoch !== epoch)
-      throw new Error("channel routing changed during frontier read");
-    return seq;
+    return options?.bindEpoch ? this.positions.bound(channel) : this.positions.channelFrontier(channel);
   }
 
   /** Current frontier of the ordinary chat stream, including on a non-consuming endpoint. */
@@ -2007,44 +1942,10 @@ export class CotalEndpoint extends EventEmitter {
     return this.consumers.storedBytes();
   }
 
-  /** Capture the legacy CHAT frontiers before opening live subscriptions. */
-  private async armJoin(channels: string[]): Promise<Map<string, number>> {
-    const frontiers = new Map<string, number>();
-    for (const ch of channels) {
-      frontiers.set(ch, await this.chatFrontier());
-    }
-    return frontiers;
-  }
-
-  /**
-   * Replay-gated pull of a channel's retained ambient from `sinceSeq` (exclusive) forward — the
-   * focus-recall read behind `cotal_inbox`. Returns the messages (NOT emitted — this is a pull,
-   * not a push into context) plus `dropped: true` when the window may not be complete: the stream's
-   * limits may have removed posts after the watermark ({@link EndpointHistory.chatMayHaveLost}: a sender at the
-   * per-sender limit, or the stream's oldest post already past the watermark), or replay is off
-   * for the channel below. Either way the caller must say so rather than silently reporting an
-   * empty, complete window. `seqs[i]` is the chat
-   * stream sequence of `messages[i]`, the one identity two identical messages do not share.
-   * `unanswered` is true when no history read answered (replay is off, or the read failed), so
-   * `messages` says nothing about what the channel retains.
-   *
-   * Honors the **same** per-channel replay gate as join-backfill ({@link EndpointHistory.joinPolicyFresh}): a
-   * `replay=off` channel returns no messages, so `focus` can't become a history bypass for a
-   * channel that denies replay to everyone else (the read ACL bounds *which* channels recall can
-   * touch; this app gate bounds *whether* a permitted channel replays). Ingest still ack-drops
-   * focus-mode ambient/mentions on this channel on the promise that they stay recallable (#977) —
-   * the gate means that promise cannot be kept, so it reports `dropped: true` rather than pretend
-   * the window was empty and complete.
-   */
-  async recallChannel(
-    channel: string,
-    sinceSeq: number | PluginChannelPosition,
-  ): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }> {
-    if (typeof sinceSeq === "number") return this.history.recallChannel(channel, sinceSeq);
-    const { space, channel: savedChannel, epoch, seq } = sinceSeq;
-    if (space !== this.identity.space || savedChannel !== channel || !Number.isSafeInteger(seq) || seq < 0 || seq >= Number.MAX_SAFE_INTEGER)
-      throw new Error("invalid plugin channel position");
-    return this.inPluginEpoch(channel, epoch, () => this.history.recallChannel(channel, seq));
+  /** Pull a channel's retained posts after `sinceSeq`: the focus recall behind `cotal_inbox`. See
+   *  {@link EndpointChannelPositions.recallChannel} for `dropped`, `seqs` and `unanswered`. */
+  recallChannel(channel: string, sinceSeq: number | PluginChannelPosition): ReturnType<EndpointChannelPositions["recallChannel"]> {
+    return this.positions.recallChannel(channel, sinceSeq);
   }
 
   /** #1356: the presence bucket has been refusing writes since this time, or `undefined` when the

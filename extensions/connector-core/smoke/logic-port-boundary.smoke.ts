@@ -22,6 +22,7 @@ const LOGIC_MODULES = [
   "agent-inbox.ts",
   "agent-inbox-model.ts",
   "agent-inbox-commits.ts",
+  "recall-walk.ts",
   "agent-presence.ts",
   "agent-quiesce.ts",
   "agent-channels.ts",
