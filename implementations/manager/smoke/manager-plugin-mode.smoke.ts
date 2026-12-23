@@ -267,6 +267,8 @@ try {
   check("static spawn, record absent: the legacy shape", shapeOfSeat(absentSpawn.seat) === "legacy", absentSpawn.reply);
   const absentChat = await openChat({ allowSubscribe: ["review"] });
   check("chat session, record absent: the legacy shape", absentChat.shape === "legacy", absentChat);
+  const absentLaunch = await launch({ subscribe: ["review"], allowSubscribe: ["review"] });
+  check("manifest launch, record absent: the legacy shape", shapeOfSeat(absentLaunch.seat) === "legacy", absentLaunch.reply);
   const absentUser = await spawnUser("plain");
   check("user-mode spawn, record absent: the callout mints the legacy shape for the row it wrote", absentUser.ok === true && await calloutShape(absentUser) === "legacy", absentUser);
   const absentRun = await startRun("run-absent");
@@ -281,6 +283,8 @@ try {
   check("static spawn, record off: chat `>` covers a plugin channel, so the read list is accepted", offCrossed.reply.ok === true, offCrossed.reply);
   const offChat = await openChat({ subscribe: ["ext.fixture.issue"], allowSubscribe: [">"] });
   check("chat session, record off: the legacy shape, with chat `>` covering a plugin channel", offChat.shape === "legacy", offChat);
+  const offLaunch = await launch({ subscribe: ["review"], allowSubscribe: ["review"] });
+  check("manifest launch, record off: the legacy shape", shapeOfSeat(offLaunch.seat) === "legacy", offLaunch.reply);
   const offUser = await spawnUser("crossed");
   check("user-mode spawn, record off: the durables take the read list and the callout mints the legacy shape", offUser.ok === true && await calloutShape(offUser) === "legacy", offUser);
   const offRun = await startRun("run-off");

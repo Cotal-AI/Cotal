@@ -165,6 +165,12 @@ try {
   check("record on: the record is read on the provisioner rows a mint without the mode gives",
     rowsWithoutId(claimsOf(on.reads[0]!.jwt)) === rowsWithoutId(plain), { read: claimsOf(on.reads[0]!.jwt).nats, plain: plain.nats });
 
+  const from = seen.length;
+  await withScopedEndpoint(target, "provisioner", "scoped-provisioner", async () => {});
+  const scoped = seen.slice(from).find((c) => c.name.includes("scoped-provisioner"));
+  check("record on: a provisioner minted through the scoped endpoint carries the rows a plain mint gives",
+    scoped !== undefined && rowsWithoutId(claimsOf(scoped.jwt)) === rowsWithoutId(plain), { scoped: scoped && claimsOf(scoped.jwt).nats, plain: plain.nats });
+
   answer = "refuse";
   const refused = await diagnosed();
   check("a refused query diagnoses again with its own read, and names the held lease",
