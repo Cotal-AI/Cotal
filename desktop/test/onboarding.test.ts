@@ -3820,6 +3820,64 @@ const UNCHECKED = "Cotal couldn’t check whether any agents are running.";
 const UNCHECKED_OTHER = "Cotal couldn’t check whether any other agents are running.";
 const NONE = "No agents are running.";
 const UNREADABLE = "The agents could not be read.";
+const unmanaged = [
+  [known(0), NONE],
+  [known(1), "1 agent is running, but Cotal isn’t managing it right now."],
+  [known(2), "2 agents are running, but Cotal isn’t managing them right now."],
+  [{ state: "unknown" }, "No agents are listed."],
+] as const;
+
+for (const [heldAgents, expected] of unmanaged) test(`running service: ${expected}`, async () => {
+  const a = await app({ installed: true, connected: true,
+    serviceControl: r => r.op === "service" ? { ...runningService, heldAgents } : undefined });
+  try {
+    await a.click("view-settings");
+    const row = visibleText(a.node("service-manage-row"));
+    assert.equal(occurrences(row, expected), 1);
+    assert.equal(row.includes(NONE), expected === NONE);
+    assert.ok(!row.includes("couldn’t check"));
+  } finally { a.dom.window.close(); }
+});
+
+for (const [op, control] of [["restart", "restart-service"], ["stop", "stop-service"], ["remove-service", "remove-service"]] as const) {
+  test(`running ${op} asks with a fresh unmanaged count and Cancel sends nothing`, async () => {
+    let heldAgents = known(0);
+    const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, heldAgents }
+      : r.op === "stop" ? { state: "needs-confirm", lines: [], heldAgents } : undefined });
+    try {
+      await a.click("view-settings");
+      assert.match(visibleText(a.node("service-manage-row")), /No agents are running\./);
+      heldAgents = known(2);
+      await a.click(control);
+      const panel = op === "stop" ? "service-confirmation" : "service-manage-confirmation";
+      const cancel = op === "stop" ? "service-cancel" : "service-manage-cancel";
+      const copy = visibleText(a.node(panel));
+      assert.equal(occurrences(copy, unmanaged[2][1]), 1);
+      assert.ok(!copy.includes(NONE));
+      await a.click(cancel);
+      assert.deepEqual(sent(a, op), []);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("the unmanaged note disappears after a Manager reports the adopted agent", async () => {
+  let adopted = false;
+  const before = { state: "ready", version: "test", managers: [], agents: [{ space: "team", state: "read", agents: [] }] };
+  const a = await app({ installed: true, connected: true, homeStatus: before,
+    serviceControl: r => r.op === "service" ? adopted ? { ...runningService, heldAgents: known(0), agents: [reviewer.label], lines: [reviewer] }
+      : { ...runningService, heldAgents: known(1) } : undefined });
+  try {
+    await a.click("view-settings");
+    assert.equal(a.node("service-held-note").textContent, unmanaged[1][1]);
+    adopted = true;
+    a.options.homeStatus = { ...before, agents: [{ space: "team", state: "read", agents: [{ name: reviewer.label, lifecycleUid: reviewer.id, state: "running", startedAt: "2026-12-23T00:00:00Z", cwd: "/fixture", application: "codex" }] }] };
+    await a.push();
+    assert.equal(a.node("service-held-note").hidden, true);
+    assert.equal(a.node("service-agent-names").textContent, reviewer.label);
+    assert.equal(a.calls.filter(r => r.op === "service").length, 2);
+  } finally { a.dom.window.close(); }
+});
+
 const withOps = (service: Record<string, unknown>) => (r: Request): Record<string, unknown> | undefined => r.op === "service" ? service
   : r.op === "restart" ? (r.confirm === true ? { state: "restarted" } : { state: "needs-confirm", agents: [], lines: [] })
   : r.op === "remove-service" ? (r.confirm === true ? { state: "kept" } : { state: "needs-confirm", agents: [], lines: [] }) : undefined;

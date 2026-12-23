@@ -14,6 +14,7 @@ import { applyInstall, installationOwner, installedDaemonIdentity, nativeDaemonP
 import { InvalidServiceReceipt, readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { holdServiceAgents, manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
+import { heldAgentsForDisplay } from "./held-display.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, logoutConsentRefusal, readStoppedDaemonLogoutReview, repairStoppedLogoutAccess, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
 import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
@@ -331,12 +332,12 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
   const ids = asked.lines.map(line => line.id);
   const named = req.agents;
   const same = named !== undefined && named.length === ids.length && named.every((id, index) => id === ids[index]);
-  if (req.confirm !== true || !same) return confirmLines(asked.lines);
+  if (req.confirm !== true || !same) return confirmLines(asked.lines, asked.running, home);
   const fresh = await runningAgentNames(paths, opts, home);
   if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped");
   const freshIds = fresh.lines.map(line => line.id);
   const unchanged = freshIds.length === ids.length && freshIds.every((id, index) => id === ids[index]);
-  if (!unchanged) return confirmLines(fresh.lines);
+  if (!unchanged) return confirmLines(fresh.lines, fresh.running, home);
   let held: Awaited<ReturnType<typeof holdServiceAgents>> | undefined;
   try {
     const stopped = await withAppMutation(paths, () => stopInstalled(paths, home, freshIds, async () => {
@@ -345,13 +346,14 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
     }));
     return { state: "stopped", unit: stopped.unit, agents: stopped.agents };
   } catch (error) {
-    if (error instanceof CommandFailure && error.code === "CONFLICT" && error.native?.code === "AGENTS_CHANGED" && held) return confirmLines(held.lines);
+    if (error instanceof CommandFailure && error.code === "CONFLICT" && error.native?.code === "AGENTS_CHANGED" && held) return confirmLines(held.lines, held.running, home);
     throw error;
   } finally { held?.release(); }
 }
 
-function confirmLines(lines: readonly ServiceLine[]): { state: "needs-confirm"; agents: string[]; lines: ServiceLine[] } {
-  return { state: "needs-confirm", agents: lines.map(line => line.label), lines: [...lines] };
+async function confirmLines(lines: readonly ServiceLine[], running: boolean, home: string | undefined) {
+  return { state: "needs-confirm", agents: lines.map(line => line.label), lines: [...lines],
+    ...(running ? { heldAgents: await heldAgentsForDisplay(home) } : {}) };
 }
 
 function stoppedServiceAccountDetail(home: string | undefined): { readonly idpUrl: string; readonly label?: string } | undefined {

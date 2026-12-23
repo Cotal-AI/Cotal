@@ -23,7 +23,7 @@ import { cancelledWatchRecovery, noServiceSetUp, reportReadFailure, servicePower
 import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type Silence } from "./surface-hold";
 import { OPEN_ROW_LABEL, ROW_COPY, SURFACE_COPY, SURFACE_DOT, removeConfirmationCopy, surfaceOf, type SurfaceCause } from "./surface-copy";
 import { confirmRemoval, keepRemovalConfirmation, removalHasFocus } from "./remove-confirmation";
-import { bindServiceManagement, clearServiceReview, describeWarning, readServiceLines, renderServiceManagement, servicePowerShown, stopAsk, warnsOfHistory, type ServiceLine } from "./service-manage";
+import { bindServiceManagement, clearServiceReview, describeWarning, readServiceLines, renderServiceManagement, servicePowerShown, stopPreviewCopy, warnsOfHistory, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
 import { beginActionProgress, hasPressedControl, progressCopy, showActionProgress, trackActionControls, waitForAction } from "./action-progress";
@@ -2682,10 +2682,10 @@ async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<vo
       }
     }
     const next = result?.state === "needs-confirm" ? readServiceLines(result.lines ?? result.agents) : undefined;
-    if (next) {
+    if (next && result) {
       if (review !== stopReviewGeneration) return;
       stopNames = next;
-      text("service-confirm-copy", stopAsk(next));
+      text("service-confirm-copy", stopPreviewCopy(result, next));
       describeWarning(el("service-confirm-title"), "service-confirm-copy", warnsOfHistory(next));
       el("service-confirm-agents").replaceChildren(...stopNames.map(line => Object.assign(document.createElement("li"), { textContent: line.label })));
       el<HTMLDetailsElement>("service-log").open = false;

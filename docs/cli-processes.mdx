@@ -724,9 +724,11 @@ A successful reply includes `installed` and the last `status` read. If the versi
 
 Settings checks the service version, process ID and start time. If any of these changes while a restart or removal is open, the app reads the service again and disables the old confirmation.
 
+On Linux, Settings and `cotal daemon status` report agents that are still running without a Manager. The count covers every space on this computer, also with `--space`. JSON has it as `heldAgents`: `{"state":"known","count":2}`, or `{"state":"unknown"}`. If Cotal cannot check for those agents, an empty list says no agents are listed. Settings checks again when the service or its agent list changes.
+
 **Stop** and **Restart** ask for confirmation even when no agents are running. A bare `stop` or `restart` request reports `needs-confirm` and includes `lines` with stable ids and display names. A confirmation sends `confirm: true` and `agents` with the same ids in the same order, or an empty array. If the list changes, the app asks again. The daemon holds admission for new hosted agents through the native operation. **Start** and a confirmed **Restart** of a stopped service turn automatic start back on. **Stop** leaves the service installed.
 
-**Remove** shows which agents stop and explains that the app and command-line installation stay available. The window sends `{"op":"remove-service","confirm":true,"agents":[]}` when no agents are running. The operation removes the native service registration, its receipt and the local service records. The sign-in, spaces and Cotal Cloud computer registration stay in place.
+**Remove** shows which managed agents stop and explains that the app and command-line installation stay available. The window sends `{"op":"remove-service","confirm":true,"agents":[]}` when no managed agents are listed. A bare request also asks first when agents are running without a Manager or Cotal cannot check for them. The operation removes the native service registration, its receipt and the local service records. The sign-in, spaces and Cotal Cloud computer registration stay in place.
 
 If setup on macOS or Windows, removal on Linux, or an application search path update on macOS is interrupted, Setup or Repair can finish it from the saved record of the operation. A source or receipt that does not match that record is left in place.
 
