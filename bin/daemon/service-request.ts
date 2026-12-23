@@ -1,13 +1,15 @@
 import { withIdpSessionDir } from "@cotal-ai/auth";
 import { findMesh, isDiskFull, isMeshRegistryError, meshFile, readMeshRegistry, spaceSegment } from "@cotal-ai/workspace";
 import { join } from "node:path";
+import { runningTimer } from "@cotal-ai/core";
 import type { createAccountComputer } from "./account.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 import { diskFullRefusal } from "./disk-state.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import type { createHostedManagers } from "./manager.js";
-import type { DaemonRequest, ServiceConnectionResult } from "./protocol.js";
+import { reviewAgentRows } from "./logout-computer.js";
+import type { DaemonRequest, ReviewedServiceDisconnect, ServiceConnectionResult, ServiceDisconnectReview } from "./protocol.js";
 import type { createServiceConnections } from "./service.js";
 
 type Request = Extract<DaemonRequest, { op: "service-connect" | "service-disconnect" | "service-status" }>;
@@ -20,7 +22,30 @@ type Dependencies = {
   observeDiskFull: ObserveWrite;
 };
 
-export async function serviceRequest({ op, space }: Request, { home, services, managers, account, reconciler, observeDiskFull }: Dependencies): Promise<ServiceConnectionResult> {
+export async function serviceDisconnectReview(space: string, managers: Dependencies["managers"]): Promise<ServiceDisconnectReview> {
+  let timer: ReturnType<typeof runningTimer> | undefined;
+  const unavailable = new Promise<null>(resolve => { timer = runningTimer(1500, () => resolve(null)); });
+  try {
+    const agents = await Promise.race([reviewAgentRows([space], managers).then(rows => rows[0]?.agents ?? null, () => null), unavailable]);
+    return { kind: "service-disconnect-review", space, agents };
+  } finally { timer?.clear(); }
+}
+
+export class ServiceDisconnectReviewRequired extends Error {
+  constructor(readonly review: ServiceDisconnectReview, hadReview: boolean) {
+    super(hadReview ? "The running agents changed. Check the list again." : "Review which agents will stop before you remove this space. Nothing was stopped or removed.");
+  }
+}
+
+function disconnectReviewMatches({ agents }: ServiceDisconnectReview, reviewed?: ReviewedServiceDisconnect): boolean {
+  if (!reviewed) return agents?.length === 0;
+  if (agents === null || reviewed.agents === null) return agents === reviewed.agents;
+  const ids = new Set(reviewed.agents);
+  return ids.size === agents.length && agents.every(agent => ids.has(agent.id));
+}
+
+export async function serviceRequest(request: Request, { home, services, managers, account, reconciler, observeDiskFull }: Dependencies): Promise<ServiceConnectionResult> {
+  const { op, space } = request;
   const notRegistered = {
     space, state: "not-registered" as const, message: `Space ${space} is not registered on this machine.`,
     remedy: missingSpaceRemedy(home),
@@ -35,6 +60,10 @@ export async function serviceRequest({ op, space }: Request, { home, services, m
     }
     // Disconnect retires local authority even when sign-in or the account host is gone.
     // The local removal revision fences account reconciliation until a fresh enable.
+    if (request.op === "service-disconnect") {
+      const review = await serviceDisconnectReview(space, managers);
+      if (!disconnectReviewMatches(review, request.reviewed)) throw new ServiceDisconnectReviewRequired(review, request.reviewed !== undefined);
+    }
     const disconnect = op === "service-disconnect" ? services.disconnect(space) : undefined;
     void disconnect?.catch(() => {});
     return reconciler.serial(() => withIdpSessionDir(home, async () => {
@@ -50,6 +79,7 @@ export async function serviceRequest({ op, space }: Request, { home, services, m
     }));
   };
   const result = await run().catch((error: unknown): ServiceConnectionResult => {
+    if (error instanceof ServiceDisconnectReviewRequired) throw error;
     if (op === "service-status") throw error;
     if (isDiskFull(error)) {
       observeDiskFull(error, writeDirectory(error, join(home, "daemon", spaceSegment(space))));

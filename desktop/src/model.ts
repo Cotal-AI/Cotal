@@ -10,7 +10,8 @@ export type ReviewedLogout = {
   spaces: { space: string; agents: string[] | null }[];
 };
 export type AccessTarget = { path: string; kind: "file" | "folder"; from: string; to: string };
-export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; reviewed?: ReviewedLogout; targets?: readonly AccessTarget[]; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; handover?: { target: string; until: number } };
+export type ReviewedDisconnect = { agents: readonly string[] | null };
+export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; reviewed?: ReviewedLogout | ReviewedDisconnect; targets?: readonly AccessTarget[]; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; handover?: { target: string; until: number } };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
 /** One sentence family for a Mac copy that runs from a temporary place: setup's refusal and the update
  *  path both name the same place and the same fix, the one Move to Applications command. */

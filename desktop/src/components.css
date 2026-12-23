@@ -251,8 +251,8 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
   animation: spin 1s linear infinite;
 }
 /* A row's last action keeps its idle box while busy: every row shares its column, so a wider button reflows them all. */
-.space-actions > button:last-child[data-progress-control] { position: relative; }
-.space-actions > button:last-child[data-progress-control]::after { position: absolute; margin: 0; inset-inline-end: -7px; box-sizing: border-box; }
+.space-actions > button:last-child[data-progress-control] { position: relative; padding-inline: 3px 17px; }
+.space-actions > button:last-child[data-progress-control]::after { position: absolute; margin: 0; inset-inline-end: 2px; box-sizing: border-box; }
 .switch:has(input[data-progress-control]) > span::before {
   border: 2px solid currentColor;
   border-inline-end-color: transparent;

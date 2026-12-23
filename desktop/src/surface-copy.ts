@@ -9,7 +9,10 @@ export const SURFACE_DOT: Record<SurfaceWord, "ok" | "waiting" | "problem"> = { 
 /** The one question every Remove on a space row asks, before it removes. */
 export const removeConfirmationCopy = {
   title: (space: string): string => `Remove ${space} from this computer?`,
-  body: "Its agents on this computer will stop.",
+  checking: "Checking which agents are running…",
+  unknown: "Cotal couldn't check which agents are running. Any that are running from this space stop.",
+  changed: "The running agents changed. Check the list again.",
+  older: "Cotal can't show which agents stop until its background service restarts. Restart it, then remove the space again. Nothing was stopped or removed.",
   cancel: "Cancel",
   remove: "Remove",
 } as const;

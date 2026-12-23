@@ -463,6 +463,10 @@ export function nativeStub(scenario) {
         delete row.custodyRecovery; delete row.lastRefusal; row.observed = "connected";
         return ok({ state: "ready" });
       }
+      if (request.op === "service-disconnect-review") {
+        if (state.holdDisconnectReview) await new Promise(() => {});
+        return ok({ kind: "service-disconnect-review", space: request.space, agents: state.disconnectReviewAgents === undefined ? [] : state.disconnectReviewAgents });
+      }
       if (request.op === "service-disconnect") {
         if (state.holdDisconnect) {
           state.accountRequests.push({ ...request });
@@ -667,7 +671,7 @@ const spacesCardGeometry = async page => {
   assert.deepEqual(failures, [], "spaces card geometry");
 };
 const auditAgents = [{ space: "acme-team", state: "read", agents: Array.from({ length: 12 }, (_, i) => ({ name: `writer-${i + 1}`, application: "codex", model: "gpt-model", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" })) }];
-const longAccountSpaces = Array.from({ length: 12 }, (_, index) => ({ space: `team-${index + 1}-${"nested-project-path-".repeat(5)}`, label: `Organization / engineering / projects / ${index + 1} / ${"long-unbroken-label".repeat(5)}`, idp: "https://cloud.cotal.ai/api/auth", mode: "user", kind: "team", role: "owner" }));
+const longAccountSpaces = Array.from({ length: 12 }, (_, index) => ({ space: `team-${index + 1}-${"nested-project-path-".repeat(5)}`.slice(0, 64), label: `Organization / engineering / projects / ${index + 1} / ${"long-unbroken-label".repeat(5)}`, idp: "https://cloud.cotal.ai/api/auth", mode: "user", kind: "team", role: "owner" }));
 const appState = (name, state, extra = {}) => ({ name, title: { claude: "Claude Code", codex: "Codex", opencode: "OpenCode", pi: "pi", jcode: "Jcode", hermes: "Hermes" }[name], maker: { claude: "Anthropic", codex: "OpenAI", opencode: "Anomaly", pi: "Earendil", jcode: "Jeremy Huang", hermes: "Nous Research" }[name], state, ...(state === "missing" ? { missing: [{ claude: "claude", codex: "codex", opencode: "opencode", pi: "pi", jcode: "jcode", hermes: "uv" }[name]] } : { version: "1.4.2" }), install: { source: { claude: "claude.ai", codex: "chatgpt.com", opencode: "opencode.ai", pi: "pi.dev", jcode: "jcode.sh", hermes: "astral.sh" }[name] }, ...(["claude", "codex"].includes(name) ? { signIn: true } : {}), ...extra });
 const connectedApps = { installed: true, signedIn: true, connected: true };
 /** The Remove question as a person sees it on opening: the heading focused and the heading, its sentence, the first and last
@@ -1694,6 +1698,35 @@ export const scenarios = [
     assert.equal(await page.locator("#service-held-note").isVisible(), false);
     assert.equal(await page.locator("#service-agent-names").textContent(), "writer");
   } },
+  { name: "remove-space-review-checking", state: { installed: true, connected: true, signedIn: true, holdDisconnectReview: true },
+    act: async page => {
+      await page.locator('#connected-spaces button[data-action="remove"]').first().click();
+      await page.locator('[role="status"][data-action-progress]').waitFor();
+    }, expect: async page => {
+      const progress = page.locator('[role="status"][data-action-progress]');
+      assert.equal(await progress.count(), 1);
+      assert.equal(await progress.textContent(), "Checking which agents are running…");
+      assert.equal(await progress.getAttribute("data-progress-spinner"), null, "one spinner, on the pressed Remove");
+      assert.equal(await page.locator('#connected-spaces button[data-action="remove"][data-progress-control][aria-busy="true"]').count(), 1);
+      assert.equal(await page.locator('.remove-confirmation [data-part="remove"]').isDisabled(), true);
+    } },
+  ...[
+    ["named", [{ id: "uid_writer", name: "Writer", application: "codex" }], "This stops 1 running agent (Writer (Codex))."],
+    ["unknown", null, "Cotal couldn't check which agents are running. Any that are running from this space stop."],
+  ].map(([label, disconnectReviewAgents, expected]) => ({
+    name: `remove-space-review-${label}`,
+    state: { installed: true, connected: true, signedIn: true, disconnectReviewAgents },
+    act: async page => {
+      await page.locator('#connected-spaces button[data-action="remove"]').first().click();
+      await page.locator(".remove-confirmation").getByText(expected, { exact: true }).waitFor();
+    },
+    expect: async page => {
+      const question = page.locator(".remove-confirmation");
+      assert.equal(await question.locator("#remove-confirmation-copy").textContent(), expected);
+      assert.equal(await question.locator('[data-part="cancel"]').evaluate(node => document.activeElement === node), true);
+      assert.equal(await question.locator('[data-part="remove"]').isEnabled(), true);
+    },
+  })),
   ...earlyWindowRenderScenarios,
   ...appsScenarios,
   ...[false, true].map(confirm => ({
@@ -1755,7 +1788,9 @@ export const scenarios = [
         await rows.first().locator(".space-actions button").click();
         const question = rows.first().locator(".remove-confirmation");
         assert.equal(await question.locator("h3").textContent(), "Remove Acme team from this computer?");
-        assert.equal(await question.locator("p").textContent(), "Its agents on this computer will stop.");
+        await question.locator('[data-part="remove"]:enabled').waitFor();
+        assert.equal(await question.locator("p").count(), 1, "the sentence about the check is gone");
+        assert.equal(await question.locator("p").textContent(), "");
         assert.deepEqual(await question.locator("button").allTextContents(), ["Cancel", "Remove"]);
         assert.equal(await question.getByRole("button", { name: "Cancel" }).evaluate(button => button === document.activeElement), true, "Cancel has focus");
         await question.getByRole("button", { name: "Cancel" }).click();
@@ -3907,7 +3942,7 @@ export const scenarios = [
         assert.equal(await page.locator("#account-confirmation").isVisible(), mode !== "cancel");
         if (mode !== "cancel") {
           assert.equal(await page.locator("#account-confirm-title").textContent(), action === "signout" ? "Sign out of Cotal Cloud, cloud.cotal.ai?" : "Disconnect this computer from Cotal Cloud, cloud.cotal.ai?");
-          assert.equal(await page.locator("#account-confirm-copy").textContent(), action === "signout" ? (mode === "agents-confirmation" ? "Signing out stops 1 running agent (writer-1 (Codex)) and disconnects this computer from your spaces. Your spaces come back automatically when you sign in again." : "Signing out disconnects this computer from your spaces and ends your sign-in here. Your spaces come back automatically when you sign in again.") : "Disconnect these spaces from this computer, one at a time. Agents from these spaces stop running here. You can connect them again later; the space owner will be asked to approve this computer again. This computer stays in your dashboard.");
+          assert.equal(await page.locator("#account-confirm-copy").textContent(), action === "signout" ? (mode === "agents-confirmation" ? "Signing out stops 1 running agent (writer-1 (Codex)) and disconnects this computer from your spaces. Your spaces come back automatically when you sign in again." : "Signing out disconnects this computer from your spaces and ends your sign-in here. Your spaces come back automatically when you sign in again.") : "Disconnect these spaces from this computer, one at a time. You can connect them again later; the space owner will be asked to approve this computer again. This computer stays in your dashboard.");
           assert.equal(await page.locator("#account-cancel").evaluate(el => el === document.activeElement), true);
           if (action === "disconnect") {
             assert.match(await page.locator("#account-confirm-spaces").textContent(), /acme-team/);
@@ -6478,7 +6513,7 @@ for (const removed of [true, false]) scenarios.push({
     assert.ok(await progress.isHidden());
     if (removed) assert.equal(await row.count(), 0);
     else assert.equal(await row.locator(".space-state").textContent(), "Couldn't remove this space from this computer.");
-    assert.deepEqual(await requests(), [{ op: "service-disconnect", space: "acme-team" }]);
+    assert.deepEqual(await requests(), [{ op: "service-disconnect", space: "acme-team", reviewed: { agents: [] } }]);
     assert.equal(await page.evaluate(() => window.__renderState.daemonOps.filter(op => ["setup", "space-intent", "agent-stop"].includes(op)).length), 0);
   },
 });

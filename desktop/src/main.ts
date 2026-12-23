@@ -23,7 +23,8 @@ import { sayLiveRegions } from "./linux-announcements";
 import { cancelledWatchRecovery, noServiceSetUp, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type Silence } from "./surface-hold";
 import { OPEN_ROW_LABEL, ROW_COPY, SURFACE_COPY, SURFACE_DOT, removeConfirmationCopy, surfaceOf, type SurfaceCause } from "./surface-copy";
-import { confirmRemoval, keepRemovalConfirmation, removalHasFocus } from "./remove-confirmation";
+import { cancelRemoval, changedDisconnect, confirmRemoval, disconnectAgentsCopy, disconnectReviewFailure, keepRemovalConfirmation, readDisconnectReview, removalHasFocus, reviewedDisconnect, type DisconnectReview } from "./remove-confirmation";
+import type { ReviewedDisconnect } from "./model";
 import { bindServiceManagement, clearServiceReview, describeWarning, readServiceLines, renderServiceManagement, servicePowerShown, stopPreviewCopy, warnsOfHistory, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
@@ -849,7 +850,8 @@ function renderSettings(skipPortraitLoad = false): void {
 }
 type LogoutAction = { kind: "logout"; provider: string; localFile?: LogoutFile; reviewed?: ReviewedLogout; accessFixed?: true };
 type AccessAction = { kind: "fix-access"; provider: string; targets: readonly AccessTarget[]; localFile: LogoutFile };
-type AccountAction = LogoutAction | AccessAction | { kind: "disconnect"; provider: string; spaces: string[] };
+type DisconnectAction = { kind: "disconnect"; provider: string; spaces: string[]; reviews?: DisconnectReview[] };
+type AccountAction = LogoutAction | AccessAction | DisconnectAction;
 let pendingAccountAction: AccountAction | undefined;
 let accountOutcomeOpen = false, accountOutcomeDetail = "", accountOutcomeRetry: LogoutAction | undefined;
 let accountOutcomeAction: LogoutRecoveryAction = { kind: "retry", label: "Try again" };
@@ -920,23 +922,41 @@ function clearAccountOutcomeState(): void {
   accountOutcomeDoneLabel = false;
   el<HTMLDetailsElement>("account-outcome-details").open = false;
 }
-function confirmDisconnect(): void {
+async function confirmDisconnect(previous?: DisconnectAction, fresh?: { space: string; refusal: DaemonRefusal }): Promise<void> {
   if (busy || loginActive) return;
-  const provider = accountProvider();
+  const provider = previous?.provider ?? accountProvider();
   if (!provider) return;
-  const spaces = disconnectSpaces(provider);
+  const spaces = previous?.spaces ?? disconnectSpaces(provider);
   if (!spaces.length) return;
   clearAccountOutcomeState();
-  pendingAccountAction = { kind: "disconnect", provider, spaces };
+  const target: DisconnectAction = { kind: "disconnect", provider, spaces };
+  pendingAccountAction = target;
   text("account-confirm-title", `Disconnect this computer from ${accountHost(provider)}?`);
-  text("account-confirm-copy", "Disconnect these spaces from this computer, one at a time. Agents from these spaces stop running here. You can connect them again later; the space owner will be asked to approve this computer again. This computer stays in your dashboard.");
+  const copy = [fresh && changedDisconnect, "Disconnect these spaces from this computer, one at a time. You can connect them again later; the space owner will be asked to approve this computer again. This computer stays in your dashboard."].filter(Boolean).join(" ");
+  text("account-confirm-copy", copy);
   el("account-confirm-spaces").setAttribute("aria-label", "Spaces to disconnect");
-  el("account-confirm-spaces").replaceChildren(...spaces.map(space => {
-    const li = document.createElement("li"); const label = spaceName(space);
-    li.textContent = label !== space ? `${label} (${space})` : space; return li;
-  }));
+  const item = (space: string, stops = "") => {
+    const label = spaceName(space);
+    return Object.assign(document.createElement("li"), { textContent: [label !== space ? `${label} (${space})` : space, stops].filter(Boolean).join(": ") });
+  };
+  el("account-confirm-spaces").replaceChildren(...spaces.map(space => item(space)));
   text("account-confirm", "Disconnect listed spaces");
-  renderSettings(); el("account-cancel").focus();
+  renderSettings(); el(fresh ? "account-confirm-title" : "account-cancel").focus();
+  try {
+    const reviews = await Promise.all(spaces.map(async space => {
+      const offered = space === fresh?.space ? fresh.refusal.review : undefined;
+      return readDisconnectReview(offered ?? await request({ op: "service-disconnect-review", space }), space);
+    }));
+    if (pendingAccountAction !== target) return;
+    target.reviews = reviews;
+    const rows = reviews.map(review => item(review.space, disconnectAgentsCopy(review)));
+    el("account-confirm-spaces").replaceChildren(...rows);
+    renderSettings(); announce([copy, ...rows.map(row => row.textContent)].join(" "), { again: true });
+  } catch (error) {
+    if (pendingAccountAction !== target) return;
+    pendingAccountAction = undefined; accountOutcomeOpen = true;
+    text("account-outcome", disconnectReviewFailure(error)); renderSettings(); el("account-outcome").focus();
+  }
 }
 function showLogoutOutcome(target: LogoutAction, out: ReturnType<typeof logoutOutcome>): void {
   accountOutcomeAction = out.action;
@@ -1007,11 +1027,11 @@ function recordSignedOut(target: AccountAction, spaces: readonly unknown[]): voi
 async function runAccountAction(): Promise<void> {
   const target = pendingAccountAction;
   const reviewed = target?.kind === "logout" ? target.reviewed : undefined;
-  if (!target || busy || loginActive || target.kind === "logout" && !reviewed) return;
+  if (!target || busy || loginActive || target.kind === "logout" && !reviewed || target.kind === "disconnect" && !target.reviews) return;
   if (target.kind === "fix-access") { await fixLogoutAccess(target); return; }
   const endProgress = beginActionProgress(target.kind === "disconnect" ? progressCopy.disconnectAccount : target.localFile ? progressCopy.signOutLocal : progressCopy.signOut);
   busy = true; refreshGeneration++; buttons(); renderSettings();
-  if (reviewed) el("account-confirm-title").focus();
+  el("account-confirm-title").focus();
   const outcomes: string[] = [];
   const targetSpaces = target.kind === "disconnect" ? target.spaces : reviewed?.spaces.map(row => row.space) ?? [];
   const spaceLabels = new Map(targetSpaces.map(space => [space, spaceName(space)]));
@@ -1019,6 +1039,7 @@ async function runAccountAction(): Promise<void> {
   const acknowledged = new Set<string>();
   let catalogRefreshed = false;
   let signedOutSuccess = false, logoutNotice = "", rereview: DaemonRefusal | undefined, failure: ReturnType<typeof logoutOutcome> | undefined;
+  let changedSpace: string | undefined;
   try {
     if (target.kind === "logout" && reviewed) {
       try {
@@ -1041,14 +1062,18 @@ async function runAccountAction(): Promise<void> {
           : logoutOutcome(error, spaceName, false, !!target.localFile);
         outcomes.push(failure.summary);
       }
-    } else if (target.kind === "disconnect") {
-      for (const space of target.spaces) {
+    } else if (target.kind === "disconnect" && target.reviews) {
+      for (const review of target.reviews) {
+        const { space } = review;
         try {
-          const result = await request({ op: "service-disconnect", space });
+          const result = await request({ op: "service-disconnect", space, reviewed: reviewedDisconnect(review) });
           if (result.state !== "disconnected" || launchReady(result.manager)) throw new Error(typeof result.message === "string" ? result.message : `Disconnect not confirmed (${typeof result.state === "string" ? result.state : "unknown status"}).`);
           acknowledged.add(space);
           outcomes.push(`${spaceLabel(space)}: service reports disconnected; checking current status.`);
-        } catch (error) { outcomes.push(`${spaceLabel(space)}: ${error instanceof Error ? error.message : String(error)}`); }
+        } catch (error) {
+          if (error instanceof DaemonRefusal && error.code === "REVIEW_REQUIRED") { rereview = error; changedSpace = space; break; }
+          outcomes.push(`${spaceLabel(space)}: ${error instanceof Error ? error.message : String(error)}`);
+        }
         text("account-outcome", outcomes.join("\n"));
       }
     }
@@ -1089,6 +1114,9 @@ async function runAccountAction(): Promise<void> {
     if (rereview && target.kind === "logout" && reviewed) {
       selectView("view-settings");
       void confirmLogout(target.provider, target.localFile, { reviewed, review: rereview.review }, target.accessFixed);
+    } else if (rereview && changedSpace && target.kind === "disconnect") {
+      selectView("view-settings");
+      void confirmDisconnect({ ...target, spaces: target.spaces.filter(space => !acknowledged.has(space)) }, { space: changedSpace, refusal: rereview });
     } else if (signedOutSuccess) {
       if (computerAccount?.mode !== "signed-out" && (!computerAccount?.idpUrl || sameProvider(computerAccount.idpUrl, target.provider))) {
         computerAccount = { idpUrl: target.provider, mode: "signed-out", hostSupport: "unknown", spaces: [] };
@@ -1448,13 +1476,13 @@ function spaceRow({ space, state, accountRow, shown }: ReturnType<typeof listedR
     button.setAttribute("aria-label", kind === "remove" || kind === "add" ? `${label} ${display}` : `${label} for ${display}`);
     button.addEventListener("click", () => {
       if (!button.isConnected || button.disabled || button.closest("[hidden]")) return;
-      if (kind === "remove") confirmRemoval(space, display, target => void rowAction(target, "remove"));
+      if (kind === "remove") void askToRemove(space, display);
       else if (kind === "add" || kind === "ask-again") void rowAction(space, kind);
       else if (kind === "recover" && recovery) { if (window.confirm(`Move ${display} to the account you're signed in with?`)) void rowAction(space, { move: recovery }); }
       else if (kind === "sign-in") { beginSignIn(space); el<HTMLFormElement>("login-form").requestSubmit(); }
       else if (kind === "apps") openApps();
       else if (kind === "repair") void action(progressCopy.planRepair, () => openRepair(space, accountRow?.serviceIdentityNeedsRepair === "unconfirmed"));
-      else if (kind === "repair-removal") void rowAction(space, "remove");
+      else if (kind === "repair-removal") void askToRemove(space, display);
       else if (kind === "retry-manager") void action(progressCopy.startSpace(display), async () => { await request({ op: "manager-start", space }); refreshAfterAction = !watchActive; });
       else if (kind === "check") void action(progressCopy.checkConnection, adds.review(space) ? () => refresh("check-add") : checkNow);
     });
@@ -1524,21 +1552,26 @@ const rowProgress = {
   add: [progressCopy.addSpace, "Adding"], remove: [progressCopy.removeSpace, "Removing"],
   move: [progressCopy.moveSpace, "Moving"], "ask-again": [() => progressCopy.askAgain, "Requesting approval for"],
 } as const;
-type SpaceChange = "add" | "remove" | "ask-again" | { move: NonNullable<ComputerSpace["custodyRecovery"]> };
+function askToRemove(space: string, shown: string, changed?: DaemonRefusal): Promise<void> {
+  return confirmRemoval(space, shown, () => changed?.review === undefined ? request({ op: "service-disconnect-review", space }) : Promise.resolve(changed.review),
+    (target, reviewed) => void rowAction(target, { remove: reviewed }), message => announce(message, { again: true }), !!changed);
+}
+type SpaceChange = "add" | "ask-again" | { remove: ReviewedDisconnect } | { move: NonNullable<ComputerSpace["custodyRecovery"]> };
 async function rowAction(space: string, change: SpaceChange): Promise<void> {
   const restore = change === "add";
   if (busy || rowOperation || restore && (!ready || standing(space) !== "removed")) return;
   const name = spaceName(space);
-  const [message, verb] = rowProgress[typeof change === "string" ? change : "move"];
+  const removing = typeof change !== "string" && "remove" in change;
+  const [message, verb] = rowProgress[typeof change === "string" ? change : removing ? "remove" : "move"];
   const endProgress = beginActionProgress(message(name));
   const operation = { space, label: `${verb} ${name}` };
   rowOperation = operation; refreshGeneration++; renderConnections(); buttons();
   const hold = restore ? adds.begin(space) : undefined;
-  let refreshAfterRow = false;
+  let refreshAfterRow = false, rereview: DaemonRefusal | undefined;
   try {
     const timeout = `${operation.label} did not finish within 15 seconds. The background service may still complete the request. Check this space’s status before trying again.`;
     await waitForAction(15_000, timeout, async () => {
-      if (change === "remove") return removeSpace(space, () => rowOperation === operation);
+      if (typeof change !== "string" && "remove" in change) return removeSpace(space, change.remove, () => rowOperation === operation);
       if (change === "ask-again") {
         const result = await request({ op: "register-again", space });
         if (rowOperation !== operation) return;
@@ -1555,16 +1588,18 @@ async function rowAction(space: string, change: SpaceChange): Promise<void> {
   } catch (error) {
     if (hold) hold();
     else if (change === "ask-again") approvalFailures.set(space, "unconfirmed");
+    else if (removing && error instanceof DaemonRefusal && error.code === "REVIEW_REQUIRED") rereview = error;
     else refusal(error);
   } finally {
     endProgress(); rowOperation = undefined; refreshGeneration++;
     if (restore && addingSpace) closePicker(); else showStage(stage);
     applyPendingStatus(refreshAfterRow);
+    if (rereview && activeView === "view-connection") void askToRemove(space, name, rereview);
     if (restore && activeView === "view-connection") el("another-space").focus();
   }
 }
-async function removeSpace(space: string, current: () => boolean): Promise<void> {
-  const result = await request({ op: "service-disconnect", space });
+async function removeSpace(space: string, reviewed: ReviewedDisconnect, current: () => boolean): Promise<void> {
+  const result = await request({ op: "service-disconnect", space, reviewed });
   if (!current()) return;
   if (result.state === "local-state-error") {
     incompleteRemovalRows.add(space);
@@ -2643,6 +2678,7 @@ function syncViewTabs(): void {
 }
 function selectView(id: string, showAppsProgress = false): void {
   const changed = id !== activeView;
+  if (changed && activeView === "view-connection") cancelRemoval(false);
   if (id !== "view-connection") appsServiceCard = undefined;
   if (id !== "view-apps") agentApps.leave();
   if (changed && activeView === "view-settings") { stopReviewGeneration++; clearStopReview(); clearServiceReview(); if (!busy) pendingAccountAction = undefined; }
@@ -2895,7 +2931,7 @@ el("account-outcome-retry").addEventListener("click", () => {
 });
 el("settings-account-picker").addEventListener("change", () => { settingsProvider = el<HTMLSelectElement>("settings-account-picker").value; renderSettings(); });
 el("settings-signout").addEventListener("click", () => void confirmLogout());
-el("settings-disconnect").addEventListener("click", confirmDisconnect);
+el("settings-disconnect").addEventListener("click", () => void confirmDisconnect());
 el("settings-repair").addEventListener("click", () => { if (!busy) { selectView("view-connection"); void action(progressCopy.planRepair, openRepair); } });
 el("account-cancel").addEventListener("click", closeAccountConfirmation);
 el("account-confirm").addEventListener("click", () => void runAccountAction());
