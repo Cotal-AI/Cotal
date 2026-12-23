@@ -15,7 +15,8 @@
  *  - U1 guard: an untyped refusal leaves the seat unclaimed, running, and its record and reference on disk;
  *  - U2 guard: a timeout reading the authority does the same.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONTROL_PROTOCOL_VERSION, REMOTE_RETAINED_AGENT_REFUSAL_REASONS, type AgentHandle, type ControlEndpoint, type RemoteRetainedAgentRefusalResult } from "@cotal-ai/core";
@@ -39,10 +40,16 @@ const grade = (line: string, ok: boolean, facts: Record<string, unknown>): void 
 const root = mkdtempSync(join(tmpdir(), "cotal-adopt-typed-refusal-"));
 const space = "refusal-space";
 const owner = `u_${"a".repeat(26)}`;
-const fileRef = (path: string) => ({ kind: "file" as const, path, sha256: "a".repeat(64) });
+const MATERIAL = "retained-refusal-fixture";
+const DIGEST = createHash("sha256").update(MATERIAL).digest("hex");
+const fileRef = (path: string) => ({ kind: "file" as const, path, sha256: DIGEST });
 const uidOf = (i: number) => String(i).padStart(26, "u");
 
 function seed(name: string, lifecycleUid: string, id: string): void {
+  const configPath = join(root, `${name}.md`);
+  const tokenPath = join(root, `${name}.actor-token`);
+  const sentinelPath = join(root, `${name}.sentinel.creds`);
+  for (const path of [configPath, tokenPath, sentinelPath]) writeFileSync(path, MATERIAL, { mode: 0o600 });
   writeSeatRecord(root, {
     version: "cotal-seat-record/v1",
     instanceId: "refusal-instance",
@@ -50,13 +57,13 @@ function seed(name: string, lifecycleUid: string, id: string): void {
     agent: {
       space, name,
       identity: { mode: "user", owner, actor: name, lifecycleUid,
-        actorToken: fileRef(join(root, `${name}.actor-token`)),
-        sentinelCredential: fileRef(join(root, `${name}.sentinel.creds`)),
+        actorToken: fileRef(tokenPath),
+        sentinelCredential: fileRef(sentinelPath),
         health: { kind: "file", path: join(root, `${name}.health`) } },
       launch: { connector: "pi", runtime: "pty", cwd: root,
-        source: { kind: "persona", ref: name, configPath: join(root, `${name}.md`), configSha256: "a".repeat(64) },
+        source: { kind: "persona", ref: name, configPath, configSha256: DIGEST },
         allowSubscribe: [], events: false },
-      dependencies: [], spawner: "operator", startedAt: "2026-12-14T00:00:00.000Z",
+      dependencies: [configPath], spawner: "operator", startedAt: "2026-12-14T00:00:00.000Z",
     },
   });
   writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid, kind: "pty", id });
@@ -89,6 +96,7 @@ async function start(name: string, lifecycleUid: string, failure: Error): Promis
   const deps = {
     agents: () => agents,
     runtimeFor: () => runtime,
+    fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
     validateRetainedAuthority: async () => { throw failure; },
     watchExit: () => {},
     recordContinuityAtStop: () => {},
