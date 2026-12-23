@@ -178,6 +178,30 @@ async function oneCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccou
     assert(stale && oldStore);
     await assert.rejects(() => oldStore.append(stale, { ...stale.head, fence: stale.head.fence + 1 }), /stale or unproved writer epoch/);
   } finally { await f.close(); }
+
+  await checkpointRows(broker, account);
+}
+
+async function checkpointRows(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 14, capacity: 8 });
+  try {
+    assert(f.pinnedStore);
+    await finishSave(f, 1);
+    const open = await f.register(person, "7", "team:eng", operation(2));
+    const recovered = await f.register(person, "7", "team:eng", operation(3));
+    f.loseOwner();
+    assert.equal((await decide(f, recovered, await pin(f))).kind, "unresolved");
+    const ticket = f.abandoned.at(-1);
+    assert(ticket);
+    assert.equal(await recoverChannelTagEntries(f.pinnedStore, ticket), "owed");
+    const before = await secondHistory(f);
+    assert(before.rows.get(open.attempt));
+    assert(before.rows.get(recovered.attempt)?.recovery);
+    await forceCheckpoint(f);
+    const after = await secondHistory(f);
+    assert.deepEqual([...after.rows], [...before.rows]);
+    assert.equal((await firstRetained(f)).kind, "checkpoint");
+  } finally { await f.close(); }
 }
 
 async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount) {
