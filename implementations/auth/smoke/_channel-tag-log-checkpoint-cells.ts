@@ -129,6 +129,13 @@ async function oneCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccou
     const retained = await kinds(f);
     assert.equal(retained.state.first_seq, before.revision + 1);
     assert.deepEqual(retained.result, ["checkpoint"]);
+    f.placementAuthority.advanceEpoch();
+    const nextEpoch = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
+    assert.deepEqual(await nextEpoch.read(), await other.read(), "a new epoch reads the old checkpoint");
+    const stale = await f.pinnedStore.read();
+    const oldStore = f.pinnedStore;
+    assert(stale && oldStore);
+    await assert.rejects(() => oldStore.append(stale, { ...stale.head, fence: stale.head.fence + 1 }), /stale or unproved writer epoch/);
   } finally { await f.close(); }
 }
 
@@ -336,21 +343,48 @@ async function refusedCheckpointForms(broker: HostedAuthFixture, account: Hosted
 }
 
 async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 12 });
-  try {
-    const original = await f.register(person, "7"), basis = await pin(f);
-    const nc = f.writer.nc, request = nc.request;
-    nc.request = function(subject, data, options) {
-      if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("save:")) throw new Error("withheld terminal");
-      return request.call(this, subject, data, options);
-    };
-    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: { kind: "silent" } }); }
-    finally { nc.request = request; }
-    const before = await f.read();
-    assert.deepEqual(await f.call(person, "submit", "blocked", operationId.replace(/1$/, "2"), "7"), reply("blocked", "V"));
-    assert.deepEqual(await f.read(), before);
-    assert.equal((await kinds(f)).result.at(-1), "prepare-save");
-  } finally { await f.close(); }
+  for (const kind of ["prepare", "prepare-save", "recovery"] as const) {
+    for (const overtaken of [false, true]) {
+      const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 9 });
+      try {
+        assert(policyModule && f.pinnedStore);
+        const expected = kind === "prepare" ? "9007199254740992" : "7";
+        const original = await f.register(person, expected), basis = await pin(f);
+        const nc = f.writer.nc, request = nc.request;
+        if (kind === "recovery") {
+          f.loseOwner();
+          assert.equal((await decide(f, original, basis)).kind, "unresolved");
+        }
+        nc.request = function(subject, data, options) {
+          const transition = options?.headers?.get(eventHeader);
+          if (subject === f.subject && (kind === "prepare-save" ? transition?.startsWith("save:") : transition?.startsWith("terminal:"))) {
+            throw new Error("withheld terminal");
+          }
+          return request.call(this, subject, data, options);
+        };
+        try {
+          if (kind === "recovery") {
+            const ticket = f.abandoned[0];
+            assert(ticket);
+            assert.equal(await recoverChannelTagEntries(f.pinnedStore, ticket), "owed");
+          } else {
+            assert.equal((await decide(f, original, basis)).kind, "unresolved");
+          }
+        } finally { nc.request = request; }
+        assert.equal((await kinds(f)).result.at(-1), kind);
+        if (overtaken) {
+          const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
+          await appendControl(other);
+          const result = await f.call(person, "submit", `${kind}-overtaken`, operationId.replace(/1$/, "2"), expected);
+          assert.equal(result.kind, "registered");
+        } else {
+          const before = await f.read();
+          assert.deepEqual(await f.call(person, "submit", `${kind}-blocked`, operationId.replace(/1$/, "2"), expected), reply(`${kind}-blocked`, "V"));
+          assert.deepEqual(await f.read(), before);
+        }
+      } finally { await f.close(); }
+    }
+  }
 }
 
 export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
