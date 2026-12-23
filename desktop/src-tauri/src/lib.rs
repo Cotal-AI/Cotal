@@ -554,7 +554,8 @@ mod tests {
 
     #[test]
     fn native_app_version_uses_the_package_info_without_the_bridge() {
-        let source = include_str!("app.rs");
+        // Windows checks the source out with CRLF line ends.
+        let source = include_str!("app.rs").replace("\r\n", "\n");
         assert!(source.contains("fn app_version(app: AppHandle) -> String {\n    app.package_info().version.to_string()\n}"));
         assert!(source.contains("            app_version,"));
         let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
