@@ -115,11 +115,12 @@ function showBlocks(space: string, bound: string | undefined, settings: Artifact
     if (s.proofFailed === true) lines.push("The store failed its last daily proof; new links are refused until it proves again.");
   } else rows.push(["Daemon", `not serving artifacts: ${String(serve.cause)}`]);
   if (holders !== undefined && !("unanswered" in holders)) {
-    const owner = holders.marker === null ? "belongs to jetstream"
+    const owner = holders.marker === null ? holders.consistent ? "belongs to jetstream" : "not known: it has a direct store's rows and no generation marker"
       : `belongs to a direct store${named(holders.marker.configId) ? ` (${named(holders.marker.configId)})` : ""} at configId ${holders.marker.configId.slice(0, 12)}`;
     rows.push(["Index", owner]);
     rows.push(["Live rows", `${holders.capped ? "at least " : ""}${holders.live}`]);
-    if (!holders.consistent) lines.push("The artifact index holds rows of two stores. Store changes are refused until nothing is live and `cotal clean store` has run with the mesh stopped.");
+    if (!holders.consistent && holders.marker === null) lines.push("The delivery daemon puts the generation marker back at the next upload or sweep, or when it starts. Check the daemon's repair log and look again after the marker is restored. If it is still missing, verify which store owns the index before changing it.");
+    else if (!holders.consistent) lines.push("The artifact index holds rows of two stores. Store changes are refused until nothing is live and `cotal clean store` has run with the mesh stopped.");
   }
   return [{ kind: "fields", rows }, ...(lines.length ? [{ kind: "lines" as const, lines }] : [])];
 }

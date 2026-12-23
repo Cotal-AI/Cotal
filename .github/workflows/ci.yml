@@ -107,7 +107,7 @@ jobs:
       - name: Changeset consumption controls
         run: pnpm smoke:changeset-consumed
       - name: Docs bundle in sync
-        run: pnpm check:docsbundle
+        run: pnpm check:docsbundle:built
       # Broker-free and network-free; it reads the connector built by Typecheck.
       # It was reachable from `check` and executed by nothing, which is how it sat red on main.
       - name: Docs smoke

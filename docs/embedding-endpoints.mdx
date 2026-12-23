@@ -34,6 +34,16 @@ Recall starts after `seq` and omits the reader's own posts. Match `messages[i]` 
 `seqs[i]`. Treat `unanswered` as no answer and `dropped` as possible loss. On rejection,
 keep the saved position for reconciliation. Taking a new frontier skips retained posts.
 
+For a plugin channel, `dropped: false` means no gap was observed from `seq` through the last
+position the read fetched. It gives no assurance beyond that position, because a removed post
+with nothing retained above it cannot be detected. An answered read that fetches nothing above
+`seq` also answers `false`.
+
+Posts that the read fetches but does not return, such as the reader's own, still count at
+their positions. An empty `messages` can therefore come with either answer. It is `false`
+when the fetched positions run from `seq + 1` without a hole, and `true` when one is missing,
+for example when the reader's own post is the only one fetched and it sits above `seq + 1`.
+
 `multiChannelHistory(channels, { limit, signal })` returns the newest matching chat messages,
 oldest first by stream sequence. Each row contains `{ channel, seq, msg }`. The channel comes
 from the broker subject, not the message payload. The default limit is 100.

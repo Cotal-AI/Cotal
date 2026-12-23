@@ -93,6 +93,7 @@ import { startSessionConnectionSweep } from "./session-connections.js";
 import { SESSION_SWEEP_INTERVAL_MS, startSessionStoreSweep } from "./session-store-sweep.js";
 import { openSessionAuthStore, sessionCredentialRevoker } from "./session-ledger.js";
 import { CorruptNativeIssuanceEvidence, NativeIssuanceWalk, pruneNativeIssuance } from "./native-issuance.js";
+import { interactiveRootCredential } from "./root-renewal.js";
 import { ensureRootCredential } from "./root-credential.js";
 import { readRetainedRootExpiresAt } from "./continuity.js";
 import { activateLifecycleAtUid, observeGate, openLifecycleRegistry, readLifecycleHeadForOperation, tryReserveUid, type LifecycleRegistry } from "./lifecycle-registry.js";
@@ -408,14 +409,25 @@ function rootRepairCoordinates(dir: string, space: string, args: { owner: string
 /** Root-credential mint and expiry read for the authority plane. The expiry read mints nothing. */
 function rootCredentialPlane(
   registry: LifecycleRegistry,
+  barrierRegistry: LifecycleRegistry,
   refuseIfFenced: () => void,
   dir: string,
   space: string,
+  serialize: <T>(owner: string, actor: string, run: () => Promise<T>) => Promise<T>,
 ): Pick<AuthAuthorityPlane, "mintConnectCredential" | "readRetainedRootExpiresAt"> {
   return {
     mintConnectCredential: (args) => {
       refuseIfFenced();
-      return ensureRootCredential(registry, { ...args, managerInstance: `auth-service:${space}` }, rootRepairCoordinates(dir, space, args));
+      const coordinates = { owner: args.owner, actor: args.actor, lifecycleUid: args.lifecycleUid, managerInstance: `auth-service:${space}` };
+      if (args.interactive !== true)
+        return ensureRootCredential(registry, coordinates, rootRepairCoordinates(dir, space, args));
+      return interactiveRootCredential({
+        dir,
+        mintRegistry: registry,
+        barrierRegistry,
+        serialize,
+        repair: rootRepairCoordinates(dir, space, args),
+      }, coordinates, args.renewal === true);
     },
     readRetainedRootExpiresAt: (args) => {
       refuseIfFenced();
@@ -1063,7 +1075,8 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       return chat.retire(args);
     },
     recordToolResultConsent,
-    ...rootCredentialPlane(registry, refuseIfFenced, opts.dir, space),
+    ...rootCredentialPlane(registry, barrierReg, refuseIfFenced, opts.dir, space,
+      (owner, actor, run) => serializedForAlias(opts.dir, owner, actor, run)),
     readRetainedLifecycleHead: retainedLifecycleHeadReader(recordsJsm, space, refuseIfFenced),
     selectManagerInstance,
     listManagerInstances,
@@ -1302,7 +1315,7 @@ export interface HandlerCtx {
   dir: string;
   /** The authority plane's root-credential ensure — the agent-exchange arm stamps from it (the
    *  human arm stamps inside the bridge). */
-  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<string>;
+  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string; interactive?: boolean; renewal?: boolean }) => Promise<string>;
   resolvePluginChannelState: AuthAuthorityPlane["resolvePluginChannelState"];
   selectManagerInstance: AuthAuthorityPlane["selectManagerInstance"];
   listManagerInstances: AuthAuthorityPlane["listManagerInstances"];

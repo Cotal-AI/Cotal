@@ -3,15 +3,14 @@
  * every serving generation), the handles a staged set adds when its store takes bytes directly, and
  * the sweep's direct passes. A store without the direct facet gets none of this.
  */
-import type { Kvm } from "@nats-io/kv";
-import { artifactPossessBucket, artifactReserveBucket, scanKvEntries, type ArtifactStoreSpace } from "@cotal-ai/core";
-import type { KV } from "@nats-io/kv";
+import type { ArtifactStoreSpace } from "@cotal-ai/core";
 import { DirectCharges } from "./artifact-direct-charges.js";
-import { DirectIndex, type UploadRow } from "./artifact-direct-index.js";
+import { DirectIndex, type GenerationRow, type UploadRow } from "./artifact-direct-index.js";
 import { isDirect, type DirectObjects } from "./artifact-direct-objects.js";
 import { directSweep } from "./artifact-direct-sweep.js";
+import type { IndexSet } from "./artifact-index-rows.js";
 import { DIRECT_UPLOAD_FILTER, directUploadId } from "./artifact-keys.js";
-import type { DirectDeps } from "./artifact-direct.js";
+import { ownedGeneration, type DirectDeps } from "./artifact-direct.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 
 /** Lives as long as the endpoint. */
@@ -26,33 +25,30 @@ export interface DirectState {
 /** The parts of a store set the direct path reads. */
 interface SetLike {
   objects: ArtifactStoreSpace;
-  sweepKv: { attach: KV; possess: KV; reserve: KV };
+  sweepKv: IndexSet;
   directIndex?: DirectIndex;
 }
 
 /** Bind the data connection's index to a direct store's adapter, and rebuild the charges from the live
- *  rows once per process. Called by the stage, before the set is installed. */
-export async function attachDirect(set: SetLike, kvmData: Kvm, space: string, state: DirectState): Promise<void> {
+ *  rows once per process. Called by the stage, before the set is installed. `marker` is the generation
+ *  marker the stage judged the index by, if it had one. */
+export async function attachDirect(set: SetLike, data: IndexSet, state: DirectState, marker: GenerationRow | undefined): Promise<void> {
   if (!isDirect(set.objects)) return;
-  const index = new DirectIndex({ possess: await kvmData.open(artifactPossessBucket(space)), reserve: await kvmData.open(artifactReserveBucket(space)) });
+  const index = new DirectIndex({ possess: data.possess, reserve: data.reserve });
   // The space's artifacts live in the store its generation marker names. A candidate over another
-  // store is refused here, before it is installed: nothing reads, signs or sweeps through it.
-  const marker = await index.generation();
-  if (marker.value !== undefined && marker.value.configId !== set.objects.direct.configId)
-    throw new Error(`the space's artifacts are in another store (${marker.value.configId.slice(0, 12)}); put that store back, or clean the space's store`);
+  // store, or one whose marker went away since the stage judged it, is refused here, before it is
+  // installed: nothing reads, signs or sweeps through it.
+  index.known = marker;
+  await ownedGeneration(index, "artifacts");
   set.objects.bindIndex(index);
   set.directIndex = index;
   state.charges ??= new DirectCharges();
   if (!state.restored) {
-    const { entries } = await scanKvEntries(set.sweepKv.reserve, DIRECT_UPLOAD_FILTER);
-    const last = new Map<string, (typeof entries)[number]>();
-    for (const e of entries) last.set(e.key, e);
     const rows: { uploadId: string; caller: { owner: string; actor: string; uid: string }; size: number }[] = [];
-    for (const e of last.values()) {
+    for (const e of await set.sweepKv.reserve.live(DIRECT_UPLOAD_FILTER)) {
       const id = directUploadId(e.key);
-      if (id === undefined || e.operation !== "PUT") continue;
-      let row: UploadRow;
-      try { row = e.json<UploadRow>(); } catch { continue; }
+      if (id === undefined) continue;
+      const row = e.json<UploadRow>();
       if (row.state === "open" || row.state === "finalizing" || row.state === "publishing")
         rows.push({ uploadId: id, caller: { owner: row.owner, actor: row.actor, uid: row.uid }, size: row.size });
     }

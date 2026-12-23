@@ -4,6 +4,7 @@ import { AuthorizationError, UserAuthenticationExpiredError, type NatsConnection
 const reconnects = new WeakMap<NatsConnection, Promise<void>>();
 const proofRequestScope = new AsyncLocalStorage<object>();
 
+/** Requests stayed in flight for the whole wait, so the transport and its old credential were kept. */
 export class ReconnectBusyError extends Error {}
 
 interface ReconnectOptions {
@@ -63,10 +64,11 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
       const mux = (nc as unknown as { protocol?: { muxSubscriptions?: { size?: () => number } } }).protocol?.muxSubscriptions;
       if (typeof mux?.size !== "function")
         throw new Error("credential reconnect: native request multiplexer unavailable; connection retained");
-      if (mux.size() + additionalPending() === 0) break;
+      const pending = mux.size() + additionalPending();
+      if (pending === 0) break;
       if (options.deadline !== undefined && Date.now() >= options.deadline)
         throw new Error("credential reconnect: credential refresh deadline elapsed");
-      if (Date.now() >= deadline) throw new ReconnectBusyError("credential reconnect: outgoing requests remained busy for 5000ms; connection retained, refresh must be retried");
+      if (Date.now() >= deadline) throw new ReconnectBusyError(`credential reconnect: ${pending} outgoing request${pending === 1 ? "" : "s"} remained busy for 5000ms; connection retained, refresh must be retried`);
       await new Promise<void>((resolve) => setTimeout(resolve, 10));
     }
     // Native reconnect returns before disconnect/prepare. Gate requests in the same turn as

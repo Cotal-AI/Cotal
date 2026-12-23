@@ -1885,6 +1885,9 @@ inheritance** and remove inherited permissions. Remove any remaining grants exce
 your account, SYSTEM and Administrators, and verify the owner.
 
 For the default daemon, omit `--daemon-home` and its value. Passing the shared Cotal home does not select it.
+On Linux, `cotal daemon` refuses `CONFLICT` if `<COTAL_HOME>/daemon` is a symbolic link, even when the link is broken.
+Put the daemon folder itself back at that path, or remove the link if the folder is gone, then rerun.
+
 A relative path or the Cotal home refuses `USAGE_INVALID`, a missing
 directory `TARGET_NOT_FOUND`, and a symlinked, foreign or loose one `PERMISSION_DENIED`. Nothing is
 created or repaired. Bash and Zsh completion offer file paths for `--daemon-home`, including

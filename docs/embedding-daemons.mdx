@@ -246,6 +246,8 @@ reconnect in place.
 The supervisor, goal writer and session ledger retain their connections during planned renewal.
 They wait up to five seconds for outgoing requests to finish before requesting a native reconnect.
 If requests stay busy, the manager reports the deferred refresh and retries after one second.
+On the goal writer and session ledger, that retry holds new requests until those in flight finish.
+A held request keeps its own timeout, and fails unsent if that runs out first.
 Credential adoption releases scoped maintenance before the retired serve connection drains, so an
 admitted session handler does not wait for its own completion. Broker failures and credential
 expiry can still interrupt requests. The manager never replays a mutation after a lost reply.

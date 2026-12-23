@@ -9,6 +9,9 @@
  *  - `artifact-sweeper`: completeness-proven scans of the index buckets (an ordered consumer on the
  *    primary, leader-served), and the artifact store's removals and inventory. `list` pages one
  *    channel with it.
+ * Both reach the index only through `artifact-index-rows.ts`: every row is tagged under a key the space's
+ * secret store holds, and a value without a valid tag authorizes nothing.
+ *
  * The bytes sit in the artifact store this endpoint is built with: the daemon resolved it from the
  * space's binding before it dialed anything, and the endpoint opens it over these two connections.
  * The live read ACL rides the daemon's own delivery connection, which holds the ACL KV read.
@@ -18,25 +21,28 @@
  * channel must be in BOTH the live `allowSubscribe` and the mint-time ceiling. The gate runs before
  * any index read, and every refusal before an effect says `not-executed`.
  */
-import { Kvm, type KV } from "@nats-io/kv";
+import { randomBytes } from "node:crypto";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
   AmbiguousAclAlias, ARTIFACTS_COMMANDS, ARTIFACTS_CONTRACTS, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_LIST_PAGE_LIMIT,
   ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PIN_COMMAND,
   ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, type EpCommandDef,
-  artifactAttachBucket, artifactIndexStreamNames, artifactPossessBucket, artifactReserveBucket,
+  artifactIndexStreamNames,
   artifactsClusterArtifacts, assertLifecycleToken, channelInAllow, dialerFor, drainAndClose,
-  EpEnvelopeError, liveKvEntries, principalKey, standaloneConnectOpts, watchNativeConnection,
+  EpEnvelopeError, principalKey, standaloneConnectOpts, watchNativeConnection,
   type ArtifactsListInput, type ArtifactsListOutput, type ArtifactsListRow, type EpCaller, type EpServeContext,
   type ArtifactStore, type ArtifactStoreSpace, type NativeConnectionBinding,
 } from "@cotal-ai/core";
 import {
-  ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, daemonEndpointKey, readDirectMaterialSnapshot, snapshotMaterialReader, snapshotProofMismatch,
+  ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, artifactIndexKey, daemonEndpointKey, readArtifactIndexKey, readDirectMaterialSnapshot, snapshotMaterialReader, snapshotProofMismatch,
   type ArtifactStoreResidueRecord,
 } from "@cotal-ai/workspace";
 import { attachmentKeyDigest, channelAttachmentsFilter, concreteChannel } from "./artifact-keys.js";
 import { ArtifactIndex } from "./artifact-index.js";
+import { IndexSeal, IndexTails, openIndex, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
+import { ownedGeneration } from "./artifact-direct.js";
+import type { GenerationRow } from "./artifact-direct-index.js";
 import { DirectObjects } from "./artifact-direct-objects.js";
 import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals } from "./artifact-verbs.js";
 import { readChatEntryForConfirm } from "./artifact-chat-read.js";
@@ -44,8 +50,8 @@ import { startSweeps, UNCONFIRMED_COMMIT_EVENT } from "./artifact-sweep.js";
 import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-bind.js";
 import type { ServedEndpointContext } from "./served-endpoints.js";
 import { attachDirect, directDepsOf, directInstalled, directSweepFor, type DirectState } from "./artifact-direct-wire.js";
-import { holdersOf, readIndex, type BoundStore, type HolderKv } from "./artifact-holders.js";
-import { checkOwnership, finishPending, pendingTakeover, StoreChangeRefused, takeOver, type StoreChangeContext } from "./artifact-store-change.js";
+import { holdersOf, readIndex, type BoundStore } from "./artifact-holders.js";
+import { checkOwnership, finishPending, pendingTakeover, restoreMarker, StoreChangeRefused, takeOver, type StoreChangeContext } from "./artifact-store-change.js";
 
 /** How often the lease holder sweeps. The lifetimes it enforces are hours and days long. */
 const ARTIFACT_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -108,6 +114,8 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
   /** The installed set: what the handlers read and write now. Replaced only by a committed stage. */
   let installed: StoreSet | undefined;
   const locks = new DigestLocks();
+  /** Where this endpoint's writes left each index stream, for both of its store connections. */
+  const tails = new IndexTails();
   /** The direct path's endpoint-wide state: its charges outlive every serving generation. */
   const direct: DirectState = { charges: undefined, proofFailedFor: undefined, restored: false };
   const verbs = new ArtifactVerbs({
@@ -173,9 +181,16 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       const objects = openStore(store, ctx.space, data.nc, sweeper.nc, material);
       candidate = objects;
       await proveStreams(data.nc, artifactIndexStreamNames(ctx.space), "artifact-data");
-      const sweepKv = await holderKv(sweeper.nc, ctx.space);
+      stillOurs("before the artifact index key");
+      const indexKey = await artifactIndexKey(ctx.store, ctx.space);
+      const indexOn = (nc: NatsConnection, of: string) => openIndex(nc, ctx.space, new IndexSeal(ctx.space, indexKey, of), tails);
+      // Rows are tagged for the store bound now: a direct store by the location its material names, any
+      // other by name.
+      const owner = bound.direct ? bound.configId : store.name;
+      const dataKv = await indexOn(data.nc, owner);
+      const sweepKv = await indexOn(sweeper.nc, owner);
       const change: StoreChangeContext = {
-        space: ctx.space, bound, kv: sweepKv, store: ctx.store,
+        space: ctx.space, bound, kv: sweepKv, writable: (of) => indexOn(data.nc, of), store: ctx.store,
         now: () => Date.now(), log: ctx.log, stillOurs,
       };
       const ownership = await judgeOwnership(change, installed === undefined);
@@ -184,9 +199,8 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       // After the proofs, before anything reads the old marker: the left store's rows go.
       if (ownership.kind === "finish") await finishPending(change, ownership.record);
       else if (ownership.kind === "take-over") await takeOver(change);
-      const kvmData = new Kvm(data.nc);
-      const set = await storeSet(ctx.space, data, sweeper, sweepKv, kvmData, objects);
-      await attachDirect(set, kvmData, ctx.space, direct);
+      const set: StoreSet = { data, sweeper, sweepKv, index: new ArtifactIndex(dataKv), objects };
+      await attachDirect(set, dataKv, direct, ownership.kind === "serve" ? ownership.marker : undefined);
       return {
         install: (scope) => {
           const previous = installed;
@@ -219,7 +233,10 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
 
   /** delivery-admin `artifactHolders`: a fresh scan, on the installed set's sweeper when one serves,
    *  otherwise on a connection opened for this request from the stored sweeper credential. */
-  const list = listHandler(ctx, () => installed?.attachScan);
+  const list = listHandler(ctx, () => installed?.sweepKv.attach, async () => {
+    const d = directDepsOf(installed, direct);
+    if (d !== undefined) await ownedGeneration(d.index, "list");
+  });
 
   return {
     endpoint: ARTIFACTS_ENDPOINT,
@@ -270,9 +287,10 @@ function artifactsCommandDefs(
   });
 }
 
-/** The `list` handler: read gate first, then a filtered scan of the channel's attachment rows on the
- *  sweeper connection, paged so the actual reply fits one broker message. */
-function listHandler(ctx: ServedEndpointContext, scan: () => KV | undefined) {
+/** The `list` handler: read gate first, then on a direct store that the index is still its own (`owned`),
+ *  then a filtered scan of the channel's attachment rows on the sweeper connection, paged so the actual
+ *  reply fits one broker message. */
+function listHandler(ctx: ServedEndpointContext, scan: () => IndexRows | undefined, owned: () => Promise<void>) {
   return (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsListOutput> => {
     const { generation, fence } = scope;
     const args = (sctx.request.args ?? {}) as unknown as ArtifactsListInput;
@@ -281,11 +299,12 @@ function listHandler(ctx: ServedEndpointContext, scan: () => KV | undefined) {
     catch (e) { throw notExecuted("bad-request", `list: ${(e as Error).message}`); }
     await assertMayReadChannel(ctx.delivery, sctx.subject.caller, channel, "list");
     fence.check(generation, "the attachment scan");
+    await owned();
     const kv = scan();
     if (kv === undefined) throw notExecuted("unavailable", "list: the artifacts store connection is not open; retry");
     if (!sctx.replyFits) throw notExecuted("unavailable", "list: this serving connection cannot measure a reply, so no page is sent");
     const fitsFn = sctx.replyFits;
-    const entries = await liveKvEntries(kv, channelAttachmentsFilter(channel));
+    const entries = await kv.live(channelAttachmentsFilter(channel));
     // Expiry is applied at READ time (E14): an unpinned row past its expiresAt is not listed even
     // before the sweep turns it into a tombstone.
     const now = Date.now();
@@ -293,9 +312,7 @@ function listHandler(ctx: ServedEndpointContext, scan: () => KV | undefined) {
     for (const e of entries) {
       let digest: string;
       try { digest = attachmentKeyDigest(channel, e.key); } catch { continue; }
-      let parsed: unknown;
-      try { parsed = e.json(); } catch { continue; }
-      const row = listRow(digest, parsed, now);
+      const row = listRow(digest, e.json(), now);
       if (row !== undefined) rows.push(row);
     }
     rows.sort((a, b) => (a.digest < b.digest ? -1 : a.digest > b.digest ? 1 : 0));
@@ -322,9 +339,8 @@ function listHandler(ctx: ServedEndpointContext, scan: () => KV | undefined) {
 interface StoreSet {
   data: StoreConn;
   sweeper: StoreConn;
-  attachScan: KV;
   /** The three index buckets on the sweeper connection: scans, deletes and tombstones only. */
-  sweepKv: { attach: KV; possess: KV; reserve: KV };
+  sweepKv: IndexSet;
   index: ArtifactIndex;
   objects: ArtifactStoreSpace;
   /** Present when the store takes bytes directly: the direct rows on the data connection. */
@@ -349,27 +365,17 @@ function openStore(store: ArtifactStore, space: string, data: NatsConnection, sw
   return objects;
 }
 
-/** The handlers' handles over one candidate's two connections. */
-async function storeSet(space: string, data: StoreConn, sweeper: StoreConn, sweepKv: HolderKv, kvmData: Kvm, objects: ArtifactStoreSpace): Promise<StoreSet> {
-  return {
-    data, sweeper,
-    attachScan: await new Kvm(sweeper.nc).open(artifactAttachBucket(space)),
-    sweepKv,
-    index: new ArtifactIndex({
-      attach: await kvmData.open(artifactAttachBucket(space)),
-      possess: await kvmData.open(artifactPossessBucket(space)),
-      reserve: await kvmData.open(artifactReserveBucket(space)),
-    }),
-    objects,
-  };
-}
-
 /** delivery-admin `artifactHolders`: a fresh scan, on the installed set's sweeper when one serves,
  *  otherwise on a connection opened for this request from the stored sweeper credential. */
-async function holdersAnswer(ctx: ServedEndpointContext, store: ArtifactStore, installedKv: HolderKv | undefined, openSweeper: () => Promise<StoreConn>): Promise<unknown> {
+async function holdersAnswer(ctx: ServedEndpointContext, store: ArtifactStore, installedKv: IndexSet | undefined, openSweeper: () => Promise<StoreConn>): Promise<unknown> {
   if (installedKv !== undefined) return { ...holdersOf(await readIndex(installedKv), Date.now()), serving: store.name };
   const conn = await openSweeper();
-  try { return { ...holdersOf(await readIndex(await holderKv(conn.nc, ctx.space)), Date.now()), serving: null }; }
+  try {
+    // The answer counts rows of every store, so the store named here changes nothing. Without a key no row
+    // was ever tagged, and a key of this request's own says the same of every value. Nothing is written.
+    const seal = new IndexSeal(ctx.space, await readArtifactIndexKey(ctx.store, ctx.space) ?? randomBytes(32), store.name);
+    return { ...holdersOf(await readIndex(await openIndex(conn.nc, ctx.space, seal, new IndexTails())), Date.now()), serving: null };
+  }
   finally { await drainAndClose(conn.nc).catch(() => {}); }
 }
 
@@ -394,27 +400,23 @@ async function stageMaterial(store: ArtifactStore, ctx: ServedEndpointContext): 
   return { material, bound };
 }
 
-/** Read-only, before the proof. A pending takeover (initial bind only) is checked and finished after
- *  the proofs: once finished the index holds nothing, so the bound store owns it. Otherwise an index
- *  whose owner is not the bound store and that holds anything refuses. Only an initial bind may change
- *  the index; a hot adoption over another store is refused. */
+/** Before the proof. A pending takeover (initial bind only) is checked and finished after the proofs: once
+ *  finished the index holds nothing, so the bound store owns it. Otherwise a lost generation marker is put
+ *  back, and an index whose owner is not the bound store and that holds anything refuses. Nothing else is
+ *  written here. Only an initial bind may move the index to another store; a hot adoption over another store
+ *  is refused. */
 async function judgeOwnership(change: StoreChangeContext, initial: boolean):
-  Promise<{ kind: "serve" } | { kind: "take-over" } | { kind: "finish"; record: ArtifactStoreResidueRecord }> {
+  Promise<{ kind: "serve"; marker: GenerationRow | undefined } | { kind: "take-over" } | { kind: "finish"; record: ArtifactStoreResidueRecord }> {
   const record = await pendingTakeover(change);
   if (record !== undefined) {
     if (!initial) throw new StoreChangeRefused("a store change is not finished; the last-good store keeps serving until the daemon restarts and finishes it");
     return { kind: "finish", record };
   }
+  await restoreMarker(change);
   const ownership = await checkOwnership(change);
   if (ownership.kind === "take-over" && !initial)
     throw new StoreChangeRefused("the bound store does not own the space's artifact index; the last-good store keeps serving until the daemon restarts");
-  return { kind: ownership.kind };
-}
-
-/** The three index buckets of `space` on one connection. */
-async function holderKv(nc: NatsConnection, space: string): Promise<HolderKv> {
-  const kvm = new Kvm(nc);
-  return { attach: await kvm.open(artifactAttachBucket(space)), possess: await kvm.open(artifactPossessBucket(space)), reserve: await kvm.open(artifactReserveBucket(space)) };
+  return ownership.kind === "serve" ? { kind: "serve", marker: ownership.holders.marker ?? undefined } : { kind: "take-over" };
 }
 
 /** The bound store, as the ownership rule compares it: a direct store by the configId its material

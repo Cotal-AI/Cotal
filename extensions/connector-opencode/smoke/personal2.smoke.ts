@@ -68,6 +68,7 @@ try {
   const stop = await setupPersonal(ctx, { env: {}, cotal: () => [process.execPath, cli] });
   const connect = added.find((t) => t.name === "cotal_connect");
   check("the personal tools are registered in process", !!connect && added.some((t) => t.name === "cotal_inbox") && added.some((t) => t.name === "cotal_disconnect"));
+  check("the file tools are registered with them", ["cotal_artifact_fetch", "cotal_artifact_send"].every((name) => added.some((t) => t.name === name)));
   // A tool OpenCode's `execute` can reach has its result stored inside `execute`'s payload, under a
   // name the `cotal_*` withholding does not match. `options.codemode: false` keeps it out of that
   // catalog, and the personal gateway serves the same tools as every other path.

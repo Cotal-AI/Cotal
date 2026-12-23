@@ -382,6 +382,9 @@ export class TurnAsk {
       }
       throw new Error(`turn(${name}#${uid}) failed at the ${this.binding.endpoint} endpoint: ${typeof d?.error === "string" ? d.error : JSON.stringify(fact.data)}`);
     }
+    // The relay ends a turn `uncertain` only past its deadline, when the seat's answer was never saved.
+    if (fact.state === "uncertain")
+      throw new EffectError("L4003", "turn-deadline", `turn(${name}#${uid}) deadline elapsed before a yield was saved: ${String((fact.data as { reason?: unknown } | undefined)?.reason ?? "no reason recorded")}`);
     if (fact.state !== "succeeded")
       throw new Error(`turn(${name}#${uid}) settled ${fact.state}; a turn's yield is a succeeded terminal or a reasoned failure, never this`);
     const d = fact.data as { status?: unknown; to?: unknown; note?: unknown; at?: unknown } | undefined;

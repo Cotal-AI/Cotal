@@ -21,7 +21,7 @@
     {
       "name": "an unresolved retirement hold refuses without re-driving its teardown",
       "file": "implementations/manager/src/preserved-resume.ts",
-      "find": "          void this.deprovision(held.target).catch(() => {});",
+      "find": "          this.retirement.redrive(held.target);",
       "replace": "          void held;",
       "expectRed": "resume re-drives the exact held lifecycle teardown",
       "cell": "resume re-drives the exact held lifecycle teardown"

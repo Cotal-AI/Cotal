@@ -10,7 +10,7 @@
  */
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { GATEWAY_CONNECTING, GATEWAY_TOOLS, serveGatewayStdio, type GatewayConnection } from "@cotal-ai/connector-core";
+import { GATEWAY_CONNECTING, GATEWAY_FILE_TOOLS, GATEWAY_TOOLS, serveGatewayStdio, type GatewayConnection } from "@cotal-ai/connector-core";
 import { readCliRecord } from "./cli-record.js";
 import { connectedCodexNative } from "./native-connected.js";
 import { CodexController, codexParentBinary, isCodexRefusal } from "./native-queue.js";
@@ -49,7 +49,7 @@ const LISTENING =
   "pending `cotal_connect` says how to finish it. After a denial or expiry, do not ask again on your own.";
 
 /** What a personal conversation may be offered. Workflow turns are addressed to managed seats only. */
-const TOOLS: ReadonlySet<string> = new Set([...GATEWAY_TOOLS, "cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn", "cotal_run", "cotal_reconnect"]);
+const TOOLS: ReadonlySet<string> = new Set([...GATEWAY_TOOLS, ...GATEWAY_FILE_TOOLS, "cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn", "cotal_run", "cotal_reconnect"]);
 
 const log = (line: string) => process.stderr.write(`[cotal-codex] ${line}\n`);
 

@@ -7,7 +7,7 @@ import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
-import { generateKeyPair, exportJWK, SignJWT } from "jose";
+import { decodeJwt, generateKeyPair, exportJWK, SignJWT } from "jose";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import { authorizeServeGrant, compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, epAuthBucket,
@@ -26,6 +26,7 @@ import { serviceEndpointHostCall, type ServiceEndpointValues } from "../src/serv
 import { deriveOwnerForIdpSubject } from "../src/derive.js";
 import { startAuthService, type AuthServiceHandle } from "../src/service-host.js";
 import { openAuthorityClient } from "../src/authority-client.js";
+import { credRowKey, parseLedgerRow } from "../src/credential-ledger.js";
 import { checks } from "./_service-custody-fixture.js";
 import { privateUserHome } from "@cotal-ai/smoke-kit";
 privateUserHome();
@@ -222,8 +223,11 @@ try {
   const dial = async (actor: string) => {
     const actorToken = managedTokens.get(actor);
     const exchange = await post("/exchange", actorToken ? { owner, actor, actorToken } : { idpToken, actor }); const nonce = rid();
+    return dialToken(exchange.token as string, nonce);
+  };
+  const dialToken = async (token: string, nonce = rid()) => {
     const nc = await connect({ servers: fx.servers, name: nonce, inboxPrefix: `_INBOX_${nonce}`, maxReconnectAttempts: 0, timeout: 5000,
-      authenticator: [credsAuthenticator(enc.encode(a.sentinelCreds)), tokenAuthenticator(exchange.token)] }); connections.push(nc); return nc;
+      authenticator: [credsAuthenticator(enc.encode(a.sentinelCreds)), tokenAuthenticator(token)] }); connections.push(nc); return nc;
   };
   const invoke = async (actor: string, uid: string, requestedCommand = command) => {
     const nc = await dial(actor); const target = await resolveService(nc, a.space, endpoint, { owner, actor, uid }, { instanceId, deadlineMs: 3000 });
@@ -231,15 +235,45 @@ try {
     if (reply.reply.ok && second) assert.deepEqual(reply.reply.data, { squared: 49 });
     return reply;
   };
+  const invokeToken = async (token: string, uid: string) => {
+    const nc = await dialToken(token);
+    const target = await resolveService(nc, a.space, endpoint, { owner, actor: "caller", uid }, { instanceId, deadlineMs: 3000 });
+    return invokeCommand(nc, a.space, target, command, second ? { n: 7 } : {}, { deadlineMs: 3000 });
+  };
   console.log(`CONTRACT endpoint=${endpoint} command=${command} input=${schema.closureDigest} output=${output.closureDigest}`);
   let reached = false;
   try { reached = (await invoke("caller", callerRow.lifecycleUid!)).reply.ok; } catch (e) { console.log(`CALLER_RESULT ${e instanceof Error ? e.message : String(e)}`); }
   c.check(baseline ? "BEFORE active exact policy still has no generic caller resolve/invoke" : "AFTER exact policy reaches endpoint through real user-auth callout resolve/invoke", baseline ? !reached && runs === 0 : reached && runs === 1);
   if (!baseline) {
+    // The real service host and caller policy stay untouched while this fixture advances only the
+    // grantee's root expiry. Recovery then goes through the ordinary IdP /exchange route.
+    const firstExchange = await post("/exchange", { idpToken: await mintIdpToken(), actor: "caller" });
+    const firstAct = decodeJwt(firstExchange.token as string).act as { lifecycleUid: string; credentialId: string };
+    assert.equal(firstAct.lifecycleUid, callerRow.lifecycleUid);
+    const rootKey = credRowKey(firstAct.lifecycleUid, firstAct.credentialId), rootEntry = await authKv.get(rootKey);
+    if (!rootEntry) throw new Error(`caller renewal fixture has no root row ${rootKey}`);
+    const rootRow = parseLedgerRow(rootEntry.value, rootKey);
+    await authKv.update(rootKey, enc.encode(JSON.stringify({ ...rootRow, exp: Date.now() - 1 })), rootEntry.revision);
+    let withoutSignIn = "";
+    try { await invokeToken(firstExchange.token as string, callerRow.lifecycleUid!); } catch (e) { withoutSignIn = (e as Error).message; }
+    c.check("expired interactive caller remains refused without a fresh sign-in",
+      /authorization|authentication/i.test(withoutSignIn) && runs === 1, withoutSignIn);
+    const renewed = await post("/exchange", { idpToken: await mintIdpToken(), actor: "caller" });
+    const renewedAct = decodeJwt(renewed.token as string).act as { lifecycleUid: string; credentialId: string };
+    c.check("ordinary exchange renews the service caller root without changing lifecycle", renewedAct.lifecycleUid === callerRow.lifecycleUid
+      && renewedAct.credentialId !== firstAct.credentialId, renewedAct);
+    let afterRenewal = false;
+    try { afterRenewal = (await invokeToken(renewed.token as string, callerRow.lifecycleUid!)).reply.ok; } catch (e) { console.log("RENEWED_CALLER_RESULT", (e as Error).message); }
+    c.check("the renewed interactive caller keeps its active endpoint caller grant", afterRenewal && runs === 2);
+    let supersededDenied = "";
+    try { await invokeToken(firstExchange.token as string, callerRow.lifecycleUid!); } catch (e) { supersededDenied = (e as Error).message; }
+    c.check("the pre-renewal bearer stays denied after the head moves to the replacement",
+      /authorization|authentication/i.test(supersededDenied) && runs === 2, supersededDenied);
+
     let reachedManaged = false; try { reachedManaged = (await invoke("managed", managedRow.lifecycleUid!)).reply.ok; } catch (e) { console.log("MANAGED_RESULT", (e as Error).message); }
-    c.check("actual managed actor secret exchange and callout resolves/invokes generic endpoint", reachedManaged && runs === 2);
+    c.check("actual managed actor secret exchange and callout resolves/invokes generic endpoint", reachedManaged && runs === 3);
     let staleRefused = false; try { await invoke("managed", rid()); } catch { staleRefused = true; }
-    c.check("managed connection cannot publish as a different caller lifecycle", staleRefused && runs === 2);
+    c.check("managed connection cannot publish as a different caller lifecycle", staleRefused && runs === 3);
     // An unpinned call, the way `cotal_invoke` sends one: the grant holds only the instance rail.
     let reachedUnpinned = false;
     try {
@@ -247,7 +281,7 @@ try {
       const target = await resolveService(nc, a.space, endpoint, { owner, actor: "caller", uid: callerRow.lifecycleUid! }, { deadlineMs: 3000 });
       reachedUnpinned = (await invokeCommand(nc, a.space, target, command, second ? { n: 7 } : {}, { deadlineMs: 3000 })).reply.ok;
     } catch (e) { console.log("UNPINNED_RESULT", (e as Error).message); }
-    c.check("an unpinned resolve/invoke reaches an instance-only grant on the instance that answered describe", reachedUnpinned && runs === 3);
+    c.check("an unpinned resolve/invoke reaches an instance-only grant on the instance that answered describe", reachedUnpinned && runs === 4);
     const expectedRuns = runs;
     let refused = false; try { await invoke("stranger", strangerRow.lifecycleUid!); } catch { refused = true; }
     c.check("ungranted lifecycle cannot invoke and handler count unchanged", refused && runs === expectedRuns);

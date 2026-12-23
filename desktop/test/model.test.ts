@@ -307,6 +307,20 @@ test("another installation's service offers Repair, and a bare conflict is not t
   assert.throws(refused, (error: { remedy?: string; message: string }) => error.remedy === undefined && !/\/usr\/local|`/.test(error.message));
 });
 
+test("linked daemon folder guidance survives removal of the local path", () => {
+  const path = "/home/example/.cotal/daemon";
+  const remedy = 'In your Cotal folder, "daemon" is a link. Put the real folder back in its place, or remove the link if that folder is gone, then try again.';
+  assert.throws(() => requireResult({ v: 1, event: "result", ok: false, error: {
+    code: "CONFLICT", message: `${path} is a symbolic link, not a daemon folder; nothing was changed`, remedy,
+  } }), (error: unknown) => {
+    assert.ok(error instanceof DaemonRefusal);
+    assert.equal(error.code, "CONFLICT");
+    assert.ok(error.message.includes(`Next: ${remedy}`));
+    assert.ok(!error.message.includes(path));
+    return true;
+  });
+});
+
 test("kept credential notice omits file details and is empty without a well-formed entry", () => {
   assert.equal(keptCredentialsNotice({ outcome: "signed-in" }), "");
   assert.equal(keptCredentialsNotice({ outcome: "signed-in", credentialsKept: [] }), "");

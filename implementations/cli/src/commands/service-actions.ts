@@ -34,7 +34,7 @@ import { assertManagerStartOptions, checkManagerStartRoster } from "../lib/servi
 import { adapterInstallRefusal, serviceListStep, stopPreviewStep, type PresetServiceTarget } from "../lib/service-preset-target.js";
 import { definitionListeners, exposedPlaintext, listenerRow } from "../lib/stack-listeners.js";
 import { instanceProjection, observeServiceProcess, serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
-import { assertNoServiceUnitAttempts, assertRestartAdmitted, PROCESS_STOP_GRACE_MS, prepareKernelServiceStop, prepareNativeServiceStop, prepareProcessService, readinessAddressSurvivors, readServiceLog, retainedStopRequest, selectServiceInstance, startProcessService, stopProcessService } from "../lib/service-process.js";
+import { assertNoServiceUnitAttempts, assertRestartAdmitted, PROCESS_STOP_GRACE_MS, prepareKernelServiceStop, prepareNativeServiceStop, prepareProcessService, readinessAddressSurvivors, readServiceLog, retainedStopRequest, selectServiceInstance, settlePublishedStop, startProcessService, stopProcessService } from "../lib/service-process.js";
 import { recordTelemetryError } from "../telemetry.js";
 
 function foregroundServiceSignalExit(signal: "SIGINT" | "SIGTERM"): number {
@@ -256,13 +256,13 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
   }
   // A preset name resolved to another saved name keeps the name the person typed beside it.
   const scope = { space, name, ...(resolved && resolved.requested !== name ? { requested: resolved.requested } : {}) };
-  const selected = values["new-instance"] ? undefined : selectServiceInstance(rows, scope, id, mode === "start" || mode === "stop" || mode === "install" || mode === "status" || mode === "logs");
+  let selected = values["new-instance"] ? undefined : selectServiceInstance(rows, scope, id, mode === "start" || mode === "stop" || mode === "install" || mode === "status" || mode === "logs");
   const target = { ...scope, instanceId: selected?.name ?? null };
   // A reseed this CLI may finish is the start's own work. It passes this gate only when it is the one retained attempt
   // naming the definition; any other attempt still refuses here.
   const recovering = mode === "start" && selected !== undefined && recoverableReseed(space, selected.name, definition) !== undefined &&
     ![...serviceInstallIntents(space), ...serviceUninstallIntents(space)].some(row => row.record.value.definition === name) &&
-    serviceUnitActionStore(space).list().every(row => row.record.value.definition !== name || row.name === selected.name);
+    serviceUnitActionStore(space).list().every(row => row.record.value.definition !== name || row.name === selected?.name);
   if (["start", "stop", "restart"].includes(mode) && !recovering) assertNoServiceUnitAttempts(space, name);
   // The owned unit entry runs only a direct process, so an adapter definition's install refuses
   // before anything is allocated.
@@ -456,6 +456,7 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
   const confirmStop = mode === "stop" || mode === "restart" && !["gone", "previous-boot", "foreign-pid"].includes(observeServiceProcess(selected!.record.value));
   if (confirmStop && !values.yes && (!canPrompt() || presentation === "json")) throw new ConfirmationRequired(yesRequired(mode, presentation === "json"), { target, remedy: `confirm with \`${serviceConfirmCommand(mode, name, space, values, presentation)}\`, or preview it with --dry-run` });
   if (mode === "restart") assertRestartAdmitted(definition);
+  if (mode === "stop" || mode === "restart") selected = await settlePublishedStop(definition, selected!);
   let nativePlan: Awaited<ReturnType<typeof prepareNativeServiceStop>> | undefined;
   try { nativePlan = mode === "stop" || mode === "restart" ? await prepareNativeServiceStop(definition, selected!, values["with-agents"] === true) : undefined; }
   catch (error) {

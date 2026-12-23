@@ -47,6 +47,10 @@ it. You can also supply text for the post, an attachment name, or a media type. 
 outside the workspace, including through a symlink, is refused. The reply gives the digest, channel,
 and chat sequence.
 
+A chat you connect yourself in Claude Code, Codex or OpenCode sends from the folder it works in. It
+needs `artifacts` in the access you approve for it. Files in the Cotal home, which holds your sign-in,
+are not sent, except attachments the chat fetched.
+
 Sharing is three steps, and the bytes are visible to nobody until the last one.
 
 1. **Put.** The agent uploads the bytes. The daemon hashes them and refuses unless they match the
@@ -79,7 +83,8 @@ An agent reads an attachment with the [`cotal_artifact_fetch`](mcp-tools.mdx#cot
 the digest and the channel. The tool checks the bytes and saves them privately at
 `<workspace>/.cotal/attachments/<hex>/<name>`, where the workspace is the root the manager launched
 the agent in, usually your project folder. The attachments folder carries its own `.gitignore`, so
-`git add -A` does not pick up fetched files. An image of up to 2 MiB also comes back as an image in
+`git add -A` does not pick up fetched files. A chat you connect yourself saves under
+`~/.cotal/.cotal/attachments/`. An image of up to 2 MiB also comes back as an image in
 hosts that show tool images.
 
 ## How long it lasts
@@ -97,6 +102,54 @@ that is a new upload: the earlier one gives no right to attach.
 
 The artifact store is left out of a [backup](operate-and-upgrade.mdx#offline-backups). A restore brings the store back
 empty, so attachments from before the backup are gone after a restore.
+
+## The index
+
+The daemon keeps an index of what is attached where, in three buckets on the broker. Each row carries a
+tag made with a key that only the space's secret store holds. The tag covers the space, the bucket and
+when it was made, the row's key, the artifact store, the row itself and its position in the bucket's
+stream. The daemon uses no row without a valid tag: a row written by anything else, moved to another
+key or published again gives no access.
+
+What a value the daemon does not use held is not known. While one stands in an attachment's or a
+reservation's place, the sweep does not start removing the last copy of the file it may have named. A
+later put or attachment in the same place replaces the value.
+[`cotal artifacts store`](cli-services.mdx#artifacts-store) counts only the daemon's own rows as live,
+so a count of 0 does not show that no older file is stored. If something overwrites or deletes an
+attachment's row, that file becomes unavailable in that channel until its sender attaches it again. On
+the default store, the record of the stored bytes themselves is not part of the index and carries no
+tag.
+
+On a direct store, one of the rows is the generation marker, which says that the index belongs to that
+store. If something overwrites or deletes it, a daemon that had read it opens, lists, attaches and pins
+no file of that space until it has put the marker back: at the next upload or sweep, or from its other
+rows before it serves after a restart. The sweep is scheduled every five minutes. Until then those calls
+answer `unavailable`, and a commit can answer that it does not know the upload. Retry after the repair.
+While other rows of the direct store are left, `cotal artifacts store` says that the marker is missing.
+An index in which the marker was the only row reads there as an empty one of the default store, and
+after a restart nothing tells the two apart.
+
+A position is only as fresh as the stream it is in. If the broker's own data is put back to an earlier
+point, the index is as it was then, removed attachments included.
+
+### Files that need attaching again
+
+The daemon says at its start how many values it does not use. This happens after:
+
+- **An upgrade** from a release that did not tag rows. Files sent before it answer `unknown digest`. An
+  upload that was under way has to start again, and so does one that finished if its answer was lost. A
+  direct store stores new files under a new generation and leaves the earlier one in place.
+- **A lost key.** The daemon creates the key at its first start and never replaces it. If it is deleted
+  from the secret store, the next start makes another, and rows under the lost one stay unused.
+
+An index that was deleted and made again is empty, and no row of the earlier one counts in it. Restart
+the daemon after that: a row it writes before it notices can be one that does not count later.
+
+Nobody can approve the old values, because nothing shows who wrote them. The sender puts the same file
+again and confirms the message it was sent in, or sends it in a new message. While the old values are in
+the index, no sweep starts to remove the last copy of a file they may name. On the default store,
+`cotal clean store` with the mesh stopped removes them with the rest of the space's broker data; on a
+direct store, the store's own tool removes a generation.
 
 ## Where the bytes are stored
 
@@ -181,18 +234,22 @@ at its start, for a binding that changed while something was live. This keeps ev
 channel still references reachable, and keeps each store's sweep from running over the other store's
 rows. The daemon's refusal says what puts the binding back, and the rest of the daemon keeps serving.
 
-Only a daemon serving `artifacts` can say what the index holds. Stop serving a direct store only after
-it is unbound, or serve it again to ask; a question nobody answers is never taken as an empty index.
+Only a delivery daemon that is set to serve `artifacts` can say what the index holds. Stop serving a
+direct store only after it is unbound, or serve it again to ask; a question nobody answers is never
+taken as an empty index.
 
 When the new binding takes effect with nothing live, the daemon removes the old store's rows from the
 artifact index before it serves the new store. It records what it removed first, so a restart in the
 middle finishes the job, and logs it. It never removes bytes: the old store's objects stay until you
-remove them, and `cotal artifacts store` lists them as an old generation to remove. For a direct
-store, the store's own tool removes them; for `jetstream`, `cotal clean store` with the mesh stopped.
+remove them, and `cotal artifacts store` lists them as an old generation to remove. When the old store's
+files were under several generations, it lists the marker's one and the daemon's log names the others.
+For a direct store, the store's own tool removes them; for `jetstream`, `cotal clean store` with the
+mesh stopped.
 
 An index that holds rows of two stores at once, which only a hand edit made before this release can
 leave, is served as before and logged at every start. `cotal artifacts store` refuses to change its
-store until nothing is live and `cotal clean store` has run.
+store until nothing is live and `cotal clean store` has run. An index that only lost its generation
+marker needs neither: the daemon puts the marker back, as described in [The index](#the-index).
 
 ## Limits in this release
 

@@ -32,6 +32,7 @@ import { briefing } from "./briefing.js";
 import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortfall.js";
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
+import type { AttachmentFolders } from "./tool-specs-artifacts.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
 
 export type { OverviewPresence } from "./tool-overview.js";
@@ -69,6 +70,10 @@ export interface GatewayConnection {
   /** The tools this connection may call. Defaults to {@link GATEWAY_TOOLS}.
    *  Only tools the embedder registers count (see {@link GatewayOptions.tools}). */
   readonly tools?: ReadonlySet<string>;
+  /** Where this connection's {@link GATEWAY_FILE_TOOLS} work, set only by a host that runs on the
+   *  computer the conversation works on. Without it those tools are not offered, whatever `tools`
+   *  lists: a hosted embedder's disk is not the person's. */
+  readonly files?: AttachmentFolders;
   /** What the host reports about the request it opened this connection for. Display only: the
    *  connect result shows it beside what the call asked for and what the configuration holds, and it
    *  cannot add, hide or change either. `approved` is the selection the host reports approved, with
@@ -145,7 +150,11 @@ export const GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_leave",
 ]);
 
-/** What an embedder may register beyond {@link GATEWAY_TOOLS}: process, workflow and
+/** The tools that send a file to a channel and fetch one from it. A connection is offered them when its
+ *  grant holds `artifacts`, its host lists them and it names its {@link GatewayConnection.files}. */
+export const GATEWAY_FILE_TOOLS: ReadonlySet<string> = new Set(["cotal_artifact_fetch", "cotal_artifact_send"]);
+
+/** What an embedder may register beyond {@link GATEWAY_TOOLS}: process, workflow, file and
  *  reconnect tools, and the images of a turn the connection's own connector holds. A connection
  *  calls one only when its host lists it in
  *  {@link GatewayConnection.tools}, and the manager or endpoint that serves the call still decides
@@ -162,6 +171,7 @@ export const NATIVE_GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_yield",
   "cotal_reconnect",
   "cotal_turn_images",
+  ...GATEWAY_FILE_TOOLS,
 ]);
 
 /** The service endpoint tools an embedder may also register: list, describe and invoke the endpoints
@@ -367,6 +377,7 @@ const ADVERTISED: AgentConfig = {
   subscribe: [],
   allowSubscribe: [],
   allowPublish: [],
+  capabilities: ["artifacts"],
   kind: "agent",
   tls: false,
 };
@@ -549,7 +560,7 @@ function registerRoutedGatewayTools(
         const c = await host.find(account, connection_id);
         if (!c) return connectionRequired(host, account);
         // A tool the host did not grant this connection, or whose capability its credential lacks.
-        const own = cotalToolSpecs(c.config, source, undefined, toolsOf(c)).find((s) => s.name === spec.name);
+        const own = cotalToolSpecs(c.config, source, undefined, toolsOf(c), undefined, c.files).find((s) => s.name === spec.name);
         if (!own) return refuse(`${spec.name} is not available on this connection.`);
         const run = async () => {
           try {
@@ -597,7 +608,8 @@ export function registerCotalGatewayTools(
   for (const name of offered)
     if (!NATIVE_GATEWAY_TOOLS.has(name) && !GATEWAY_ENDPOINT_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
   // What one connection may call: what is registered and what its host granted it.
-  const toolsOf = (c: GatewayConnection) => new Set([...offered].filter((name) => (c.tools ?? GATEWAY_TOOLS).has(name)));
+  const toolsOf = (c: GatewayConnection) => new Set([...offered].filter((name) =>
+    (c.tools ?? GATEWAY_TOOLS).has(name) && (c.files !== undefined || !GATEWAY_FILE_TOOLS.has(name))));
   const wake = options.wake;
   // Connections signalled and not read since, how many waits and reads hold each one, those that
   // got something while held, the check each one's last hold runs, and the check for each watched
