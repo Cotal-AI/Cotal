@@ -1239,7 +1239,7 @@ export class SeatStart {
             const reason = wake?.commandReaderReason ?? "the command reader did not attach before the startup bound ended";
             const error = `${name} joined, but it has no proven idle wake: channels were not confirmed and ${claudeWakeRemedy(reason)}`;
             this.watchExit(managed);
-            this.stopAndTrack(managed, "launch-failed");
+            this.stopAndTrack(managed, "idle-wake-unavailable");
             await hooks?.onOutcome?.({ kind: "failed", data: { error } });
             return { ok: false, error };
           }
