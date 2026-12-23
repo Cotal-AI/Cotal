@@ -23,7 +23,7 @@ import {
   type AuthProvider, type EpCaller,
 } from "@cotal-ai/core";
 import { daemonArgv } from "@cotal-ai/cli/self-exec";
-import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, preflightManagerAuthorityRoute, withIdpSessionDir } from "@cotal-ai/auth";
+import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, managerAuthorityDenialKind, preflightManagerAuthorityRoute, withIdpSessionDir, type ManagerAuthorityDenialKind } from "@cotal-ai/auth";
 import { loadRemoteManagerInstanceId } from "@cotal-ai/manager/remote-authority";
 import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, executionIdentity, findMesh, homeCotalDir, isCommandFailure, isConnectRefusal, isDiskFull, isWorkflowUpdateWait, liveUpdateClosureOwner, loginRecoveryCommand, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, updateActivationBlocked, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
@@ -1003,6 +1003,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let nativeReason: string | undefined, nativeCode: ManagerStartFailureCode | undefined;
     let authorityTerminal = false;
     let authorityStatus: number | undefined;
+    let authorityDenial: ManagerAuthorityDenialKind | undefined;
     const stderr = managerStderrTail();
     const env = managerLaunchEnv(version);
     const args = [...argv, "__machine-manager", "--space", space, "--runtime", "pty", "--console-port", "0", "--session-directory", home, "--expected-connector-generation", version, ...(daemonHome !== undefined ? ["--explicit-daemon-home"] : [])];
@@ -1027,13 +1028,14 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let ready = false;
     const report = (message: unknown) => {
       if (!message || typeof message !== "object") return;
-      const frame = message as { kind?: unknown; instanceId?: unknown; reason?: unknown; terminal?: unknown; status?: unknown; code?: unknown; line?: unknown };
+      const frame = message as { kind?: unknown; instanceId?: unknown; reason?: unknown; terminal?: unknown; status?: unknown; code?: unknown; refusal?: unknown; line?: unknown };
       if (frame.kind === "manager-startup-line" && typeof frame.line === "string") startupLine(frame.line);
       if ((frame.kind === "manager-refusal" || frame.kind === "manager-start-failure") && isManagerStartFailureCode(frame.code)) nativeCode = frame.code;
       if (frame.kind === "manager-refusal" && typeof frame.reason === "string") {
         nativeReason = safeDiagnostic(frame.reason).slice(0, 1500);
         authorityTerminal = frame.terminal === true;
         authorityStatus = typeof frame.status === "number" ? frame.status : undefined;
+        authorityDenial = managerAuthorityDenialKind(frame.refusal);
         return;
       }
       if (frame.kind === "manager-ready" && frame.instanceId === instanceId && instanceId !== undefined) {
@@ -1147,7 +1149,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     l.startupFailure = nativeCode ?? managerStartupCode(last);
     if (nativeCode === "manager-cleanup-repair-required") return refuse(l, reason, CLEANUP_REPAIR, nativeCode);
     if (authorityTerminal) return refuse(l, reason, authorityStatus === 403
-      ? `ask the space owner to grant your cli actor the supervise scope, then run \`cotal daemon setup --space ${space}\``
+      ? `${authorityDenial === "scope-missing" ? "ask the space owner to grant your cli actor the supervise scope"
+        : authorityDenial === "instance-owned-by-another" ? `sign in with the account that registered this computer's Manager, using \`cotal daemon login --idp ${entry.userAuth.idp.url}\``
+        : "ask the space owner to help with this refusal"}, then run \`cotal daemon setup --space ${space}\``
       : `run \`cotal daemon login --idp ${entry.userAuth.idp.url}\`, correct the reported cause, then run \`cotal daemon setup --space ${space}\``, l.startupFailure);
     l.exits = nextExitRun(l.exits, l.startupFailure);
     const connection = nativeCode === "space-unavailable" && !ready && child.exitCode === 1 && child.signalCode === null &&

@@ -526,6 +526,8 @@ let retainedDesiredSpace: string | undefined;
 const jwtsIssued: string[] = [];
 /** R11: the IdP rejects the session handle, as for an expired or revoked session. */
 let idpRevoked = false;
+/** The member the provider signs in, when it is not the fixture's own. */
+let signedInMember: string | undefined;
 let signOutRequests = 0;
 let signOutSuccesses = 0;
 let signOutHttp = 200;
@@ -729,7 +731,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (res.destroyed) return;
     if (catalog) res.setHeader("link", `</catalog>; rel="https://cotal.ai/relations/space-catalog"`);
     const now = Math.floor(Date.now() / 1000);
-    const token = await new SignJWT({ email: "operator@example.test" }).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setIssuer(idpOrigin).setAudience(idpOrigin).setSubject(custodySubject(req.headers.host).sub ?? "machine-owner").setIssuedAt(now).setExpirationTime(now + idpJwtTtl).sign(key.privateKey);
+    const token = await new SignJWT({ email: "operator@example.test" }).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setIssuer(idpOrigin).setAudience(idpOrigin).setSubject(signedInMember ?? custodySubject(req.headers.host).sub ?? "machine-owner").setIssuedAt(now).setExpirationTime(now + idpJwtTtl).sign(key.privateKey);
     jwtsIssued.push(token);
     return void res.end(JSON.stringify({ token }));
   }
@@ -5702,6 +5704,31 @@ process.stdin.once('data', () => {
           const human = await plainCommand("status", "--space", ON);
           assert.equal(human.code, 0);
           assert.ok(!human.out.includes("Last refusal:"), "human status omits the superseded refusal");
+          // A second member, who holds the supervise scope, signs in on this computer. The Manager's instance
+          // stays registered to the first (#12663).
+          const member = "second-member", stateDir = ctx[0]!.stateDir;
+          const secondOwner = deriveOwnerForIdpSubject((await loadOwnerSecret(ctx[0]!.store, ON))!, idpOrigin, member);
+          const grantSecond = (scope: string[]) => grantActor(stateDir, { owner: secondOwner, actor: "cli", scope, allowSubscribe: [], allowPublish: [] });
+          await cli("service-disconnect", "--space", ON);
+          grantSecond(["supervise", "spawn"]);
+          signedInMember = member;
+          saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: member });
+          const foreign = resultOf(await ask(paths.socket, { op: "manager-start", space: ON }, 100_000));
+          console.log("HOSTED_REFUSAL another member", JSON.stringify(foreign));
+          assert.equal(foreign.state, "refused");
+          assert.match(foreign.lastRefusal, /gate belongs to/, "the refusal names the member the instance is registered to");
+          assert.doesNotMatch(foreign.next, /scope/, "a member who holds the scope is not told to ask for it");
+          assert.match(foreign.next, /account that registered this computer's Manager.*cotal daemon login --idp /);
+          grantSecond(["spawn"]);
+          const scopeless = resultOf(await ask(paths.socket, { op: "manager-start", space: ON }, 100_000));
+          assert.equal(scopeless.state, "refused");
+          assert.match(scopeless.lastRefusal, /needs scope "supervise"/);
+          assert.match(scopeless.next, /grant your cli actor the supervise scope/, "a member without the scope is told to ask for it");
+          signedInMember = undefined;
+          saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
+          const returned = resultOf(await ask(paths.socket, { op: "manager-start", space: ON }, 100_000));
+          assert.equal(returned.state, "answering", "signing in with the account that registered the Manager starts it again");
+          assert.equal(returned.instanceId, manager.instanceId);
           return;
         }
         if (retiredAppRuntime) {

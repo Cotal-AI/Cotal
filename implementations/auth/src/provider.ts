@@ -1,6 +1,7 @@
 import { exchangeRateLimit, readAuthResponseJson, type ExchangeRateLimit } from "./response-json.js";
 import { conversationLogoutLogin, idpSessionDir } from "./session-context.js";
 import { exchangeBody, isGatewayOutage, postRemoteExchange } from "./remote-exchange.js";
+import { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
 import { foldCloudManagerAuthorityRoute, loadManagerAuthorityRoute, managerAuthorityRouteUrl, pinManagerAuthorityRoute } from "./manager-authority-route.js";
 /**
  * The core `auth-provider` extension — how a composition root gets user-mode auth WITHOUT importing
@@ -1150,8 +1151,11 @@ function isRunAuthorityOutage(error: unknown, space: string): error is Error {
 
 /** A host's non-2xx answer to a manager-authority request, with the HTTP status and body it answered. */
 class ManagerAuthorityRefusal extends Error {
+  /** Why the host refused, when its answer says so in a kind this build knows. */
+  readonly refusal?: ManagerAuthorityDenialKind;
   constructor(message: string, readonly status: number, readonly body: unknown, readonly retryAfterSeconds?: number) {
     super(message);
+    this.refusal = managerAuthorityDenialKind((body as { refusal?: unknown } | null | undefined)?.refusal);
   }
 }
 

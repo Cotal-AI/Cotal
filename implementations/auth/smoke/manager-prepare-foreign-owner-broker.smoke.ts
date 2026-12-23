@@ -146,6 +146,26 @@ try {
     assert.equal(answer.status, 403, `expected HTTP 403, got ${answer.status}`);
     assert.equal(answer.body.credentials, undefined, "the refusal carries credentials");
     assert.match(String(answer.body.error), /not serve principal/);
+    assert.equal(answer.body.refusal, "instance-owned-by-another");
+  });
+
+  await cell("the 403 says why in a typed field only for the refusals that have a next step of their own (#12663)", async () => {
+    const own = remote.remoteManagerAuthorityRequest(stateB, "cli", "prepare");
+    grantActor(acct.stateDir, { owner: ownerB, actor: "cli", scope: ["spawn"], allowSubscribe: [], allowPublish: [] });
+    const scopeless = await ask(tokenB, own);
+    assert.equal(scopeless.status, 403);
+    assert.match(String(scopeless.body.error), /needs scope "supervise"/);
+    assert.equal(scopeless.body.refusal, "scope-missing");
+    grantActor(acct.stateDir, { owner: ownerB, actor: "cli", scope: ["supervise"], allowSubscribe: [], allowPublish: [] });
+    for (const [why, answer] of [
+      ["an invalid sign-in proof", await ask("invalid", own)],
+      ["an actor without a grant", await ask(tokenB, { ...own, actor: "not_granted" })],
+      ["a renewal of an instance that was never registered", await ask(tokenB, remote.remoteManagerAuthorityRequest(stateB, "cli", "renew", { registrationProof: `sha256:${"0".repeat(64)}` }))],
+    ] as const) {
+      assert.equal(answer.status, 403, `${why}: HTTP ${answer.status}`);
+      assert.equal(typeof answer.body.error, "string");
+      assert.ok(!("refusal" in answer.body), `${why}: the answer carries ${JSON.stringify(answer.body.refusal)}`);
+    }
   });
 
   await cell("after B's attempt A's gate row is unchanged and A's own renewal still succeeds", async () => {
