@@ -171,6 +171,22 @@ try {
   assert.match(flat(refused.stderr), /1 agent is running from this installation/);
   assert.match(flat(refused.stderr), /Nothing was changed/);
 
+  // `cotal update --auto` from the app's own copy sets the choice the app reads, except on Linux.
+  for (const [platform, effective] of [["darwin", true], ["win32", true], ["linux", false]] as const) {
+    const cell: Cell = { ...tree(`choice-${platform}`, platform === "win32" ? "win32" : "darwin"), platform };
+    const { env } = command(cell), choiceHome = join(root, `choice-home-${platform}`);
+    mkdirSync(choiceHome, { mode: 0o700 });
+    const choice = (...args: string[]) => spawnSync(process.execPath, [...process.execArgv, cell.entry, "update", "--auto", ...args], { env: { ...env, COTAL_HOME: choiceHome }, encoding: "utf8", timeout: 30_000 });
+    const on = choice("on");
+    assert.equal(on.status, 0, on.stderr);
+    if (effective) assert.match(flat(on.stdout), /Automatic updates: on Cotal Desktop uses this choice for its own updates\./);
+    else assert.match(flat(on.stdout), /have no effect here; update the desktop app with its signed platform installer/);
+    const result = JSON.parse(choice("--json").stdout).result;
+    assert.deepEqual([result.enabled, result.effective], [true, effective], `${platform}: ${JSON.stringify(result)}`);
+    assert.equal(JSON.parse(choice("off", "--json").stdout).result.effective, false);
+    assert.deepEqual(log(cell), [], "a choice starts no update");
+  }
+
   // Linux packages have no updater: refuse with the package manager as the remedy, and start nothing.
   const linux: Cell = { ...tree("linux", "darwin"), platform: "linux" };
   const none = run(linux);
