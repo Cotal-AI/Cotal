@@ -521,6 +521,43 @@ async function refusedCheckpointForms(broker: HostedAuthFixture, account: Hosted
   } finally { await purged.close(); }
 }
 
+async function refusedInfoTotals(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const shape of ["genesis", "later", "checkpoint"] as const) {
+    for (const field of ["bytes", "messages"] as const) {
+      const f = await fixture(broker, account, { maxRetainedMessages: 8 });
+      try {
+        assert(policyModule && f.pinnedStore);
+        if (shape !== "genesis") await appendControl(f.pinnedStore);
+        if (shape === "checkpoint") await forceCheckpoint(f);
+        const nc = f.inspector.nc, request = nc.request, subject = `$JS.API.STREAM.INFO.${f.stream}`;
+        nc.request = async function(name, data, options) {
+          const reply = await request.call(this, name, data, options);
+          if (name !== subject) return reply;
+          const value = reply.json<{ state: { bytes: number; messages: number } }>();
+          return changedReply(reply, { ...value, state: { ...value.state, [field]: value.state[field] + 1 } });
+        };
+        try { await assert.rejects(() => policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }),
+          /incomplete retained history|checkpoint cannot prove current history|invalid retained history/); }
+        finally { nc.request = request; }
+      } finally { await f.close(); }
+    }
+  }
+  const honest = await fixture(broker, account, { maxRetainedMessages: 6 });
+  try {
+    assert(policyModule && honest.pinnedStore);
+    await appendControl(honest.pinnedStore);
+    await appendControl(honest.pinnedStore);
+    await appendControl(honest.pinnedStore);
+    const restore = await retainRemovedPrefix(honest, 1);
+    try {
+      const before = await honest.pinnedStore.read();
+      assert(before);
+      assert.equal(await honest.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "moved");
+      assert(await policyModule.openChannelTagPolicyStore({ ...honest.openOptions, ...honest.writer }));
+    } finally { restore(); }
+  } finally { await honest.close(); }
+}
+
 async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const kind of ["prepare", "prepare-save", "recovery"] as const) {
     for (const overtaken of [false, true]) {
@@ -585,6 +622,7 @@ export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAc
     ["the checkpoint carries the exact closed body and rejects each changed form", async () => {
       await exactCheckpoint(broker, account);
       await refusedCheckpointForms(broker, account);
+      await refusedInfoTotals(broker, account);
     }],
     ["an open Save marker prevents checkpointing for another registration", () => openMarkerBlocksCheckpoint(broker, account)],
   ] as const;
