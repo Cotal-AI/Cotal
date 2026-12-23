@@ -277,8 +277,7 @@ async function claimIfUnheld(deps: Pass, digest: string): Promise<boolean> {
  *  after its insert and rolls back unless it is still `kept`, so once the pointer is `claiming` no new
  *  attachment can stay. An attachment that landed before that is seen here: the pointer goes back to
  *  `kept` and nothing is removed. Otherwise it becomes `deleting`, and only then may anything be removed.
- *  The attachments themselves are read, all of them, and not their index rows: one that a daemon of an
- *  earlier release made may have lost its index row.
+ *  The attachments themselves are read, all of them: the last word does not depend on their index rows.
  *  Returns whether the pointer is now `deleting`. */
 async function resolveClaim(deps: Pass, digest: string): Promise<boolean> {
   const key = directPointerKey(digest);

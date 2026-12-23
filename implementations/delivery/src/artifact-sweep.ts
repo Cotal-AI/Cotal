@@ -84,8 +84,7 @@ function splitPrincipalKey(key: string): { digest: string; principal: string; li
 }
 
 /** How old an index row without an attachment has to be before it goes. A daemon of an earlier release may still be
- *  writing the attachment. Where it takes longer only its index row is missing: before a file goes, on either store, the
- *  attachments themselves are read. */
+ *  writing the attachment. Where it takes longer only its index row is missing: {@link reclaim} reads the attachments. */
 const ORPHAN_INDEX_ROW_MS = 60 * 60 * 1000;
 
 /** Delete an index row whose attachment is not stored. */
@@ -214,7 +213,9 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
     let place: string, digest: string;
     if (isIndexKey(e.key)) {
       try { ({ place, digest } = parseIndexKey(e.key)); } catch { continue; }
-      if (!stored.has(attachmentKey(place, digest))) await dropOrphanIndexRow(deps, e.key, now);
+      // Not on a direct store: what holds a file is found by these rows there, also while a daemon of an earlier
+      // release is writing the attachment.
+      if (deps.direct === undefined && !stored.has(attachmentKey(place, digest))) await dropOrphanIndexRow(deps, e.key, now);
       continue;
     }
     try { ({ place, digest } = parseAttachmentKey(e.key)); } catch { continue; }
@@ -222,12 +223,12 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
     await deps.locks.ifFree(digest, async () => {
       // The sweeper holds no `STREAM.MSG.GET` (plan section 1): every point read here is an exact-key scan.
       // The index row goes at the revision read before its attachment, so one a new attachment wrote
-      // meanwhile stays.
+      // meanwhile stays. One newer than the attachment belongs to one that is being made again, and stays too.
       const idx = await deps.kv.attach.one(attachmentIndexKey(digest, place));
       const cur = await deps.kv.attach.one(e.key);
       if (cur?.operation !== "PUT") return;
       const live = cur.json<AttachmentRow>();
-      const dropIndex = async (what: string) => { if (idx?.operation === "PUT") await dropIndexRow(deps.kv.attach, (at) => deps.kv.attach.one(at), place, digest, idx.revision, () => deps.fence(what)); };
+      const dropIndex = async (what: string) => { if (idx?.operation === "PUT" && idx.revision < cur.revision) await dropIndexRow(deps.kv.attach, (at) => deps.kv.attach.one(at), place, digest, idx.revision, () => deps.fence(what)); };
       if (live.state === "attached" && !live.pinned && live.expiresAt <= now) {
         // Tombstone first, then drop its index row (plan obligation 1, S19): an expired row is not a
         // live attachment, so its bytes are reclaimed on schedule while fetch still says `artifact expired`.

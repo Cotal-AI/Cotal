@@ -745,15 +745,22 @@ try {
       state: "attached", confirmerLifecycleUid: carol.uid, name: "f", mediaType: "x/y", size: bytes.length, createdAt: clock, expiresAt: clock + 14 * 24 * 60 * 60 * 1000, pinned: false,
       objectEpoch: (await pointer(d))!.epoch,
     }, () => {});
+    // It opens while the sweep still decides, once that sweep has failed, and after the next one. A claimed file
+    // takes no new attachment.
+    const opens = () => refusal(verbs.fetchBegin(s)(ctx(bob, { digest: d, channel: "team.gap" })));
+    const reads = [await opens()];
     cut.crash();
     await dying;
     const mid = (await pointer(d))?.state;
+    reads.push(await opens());
+    const another = await refusal(confirm(carol, "team.other", d));
     // Recovery: the next pass resolves the claim before anything is removed.
     const rep = await dsweep();
     const after = await pointer(d);
+    reads.push(await opens());
     const durable = (await keys(`objects/${seg}/`)).filter((k) => k.includes(d.slice(7)));
-    check("a removal that crashed after its claim and before its attachment re-check: recovery sees the attachment, hands the pointer back, and removes nothing",
-      att !== undefined && mid === "claiming" && after?.state === "kept" && durable.length === 1 && rep.removalsFinished === 0, { mid, after: after?.state, durable: durable.length, rep });
+    check("a removal that crashed after its claim and before its attachment re-check: recovery sees the attachment, hands the pointer back, and removes nothing; the attachment opens all the while, and no other one is made meanwhile",
+      att !== undefined && reads.join() === "ok,ok,ok" && another !== "ok" && mid === "claiming" && after?.state === "kept" && durable.length === 1 && rep.removalsFinished === 0, { reads, another, mid, after: after?.state, durable: durable.length, rep });
   }
 
   // ---- a stage whose stored checksum is not full-object is refused at commit ----
