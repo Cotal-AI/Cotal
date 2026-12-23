@@ -132,8 +132,9 @@ point, the index is as it was then, removed attachments included.
 
 The daemon says at its start how many values it does not use. This happens after:
 
-- **An upgrade** from a release that did not tag rows. Files sent before it answer `unknown digest`. A
-  direct store stores new files under a new generation and leaves the earlier one in place.
+- **An upgrade** from a release that did not tag rows. Files sent before it answer `unknown digest`, and
+  an upload that was under way has to start again. A direct store stores new files under a new
+  generation and leaves the earlier one in place.
 - **A lost key.** The daemon creates the key at its first start and never replaces it. If it is deleted
   from the secret store, the next start makes another, and rows under the lost one stay unused.
 

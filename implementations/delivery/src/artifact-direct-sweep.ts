@@ -7,7 +7,8 @@
  *
  * A refused value (`artifact-index-rows.ts`) keeps what the row it stands in for may have held: a refused
  * pointer keeps every copy of its digest, a refused upload its own copies, a refused attachment or
- * reservation its digest. No pass deletes one.
+ * reservation its digest. No pass deletes one. A channel row holds its digest whether or not its index row
+ * exists.
  *
  *  0. Finish every claimed removal, whatever else exists for the digest.
  *  1. Reconcile uploads: resume a stale `publishing` row, fail an `open` or `finalizing` row past its
@@ -16,6 +17,7 @@
  *     is claimed, then removed.
  *  3. Stale rows: possession and reservation rows of an epoch that is not the pointer's.
  *  4. Strays: stage objects and durable copies no live row and no pointer holds, and old proof objects.
+ *     With no pointer at all, a digest that a channel row still holds keeps its copies.
  *  5. Release charges whose rows ended.
  */
 import type { ArtifactStoreGuard } from "@cotal-ai/core";
@@ -25,7 +27,7 @@ import {
   PRINCIPAL_ROW_FILTER,
   directPointerKey, directUploadId, directUploadKey, DIRECT_POINTER_FILTER, DIRECT_UPLOAD_FILTER, indexKeyChannel,
 } from "./artifact-keys.js";
-import type { AttachmentRow } from "./artifact-index.js";
+import { channelHolds, type AttachmentRow } from "./artifact-index.js";
 import type { DirectCharges } from "./artifact-direct-charges.js";
 import { deleteAt, writeAt, type DirectIndex, type PointerRow, type UploadRow } from "./artifact-direct-index.js";
 import { currentGeneration, inOtherStore, LATE_ARRIVAL_MS, publish, RECEIPT_WINDOW_MS, RECONCILE_AFTER_MS, RECOVERY_WINDOW_MS, stageRemovable } from "./artifact-direct.js";
@@ -89,7 +91,11 @@ const markers = async (kv: IndexRows, filter: string) => (await kv.scan(filter))
 const callerOf = (row: UploadRow) => ({ owner: row.owner, actor: row.actor, uid: row.uid });
 const liveState = (s: string | undefined) => s === "open" || s === "finalizing" || s === "publishing";
 
-export async function directSweep(deps: DirectSweepDeps): Promise<DirectSweepReport> {
+/** One pass's dependencies, and the channel rows it found holding bytes. */
+type Pass = DirectSweepDeps & { holds: Awaited<ReturnType<typeof channelHolds>> };
+
+export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepReport> {
+  const deps: Pass = { ...opts, holds: await channelHolds(opts.kv.attach) };
   const report: DirectSweepReport = { removalsFinished: 0, claimed: 0, reconciled: 0, expired: 0, rowsDeleted: 0, staleRows: 0, strays: 0, markersDeleted: 0, proofs: 0, chargesReleased: 0 };
   const guard: ArtifactStoreGuard = (w) => deps.fence(w);
   // Before any pass: the index must be this store's. A marker of another store stops the sweep, so
@@ -162,7 +168,8 @@ export async function directSweep(deps: DirectSweepDeps): Promise<DirectSweepRep
 }
 
 /** Whether any channel holds a live attachment of the object kept for `digest` at `epoch`. */
-async function attached(deps: DirectSweepDeps, digest: string, epoch: string): Promise<boolean> {
+async function attached(deps: Pass, digest: string, epoch: string): Promise<boolean> {
+  if (deps.holds.get(digest)?.some((r) => r === "refused" || r.objectEpoch === epoch)) return true;
   for (const idx of (await deps.kv.attach.scan(digestIndexFilter(digest))).filter(isStored)) {
     let channel: string;
     try { channel = indexKeyChannel(digest, idx.key); } catch { continue; }
@@ -174,7 +181,7 @@ async function attached(deps: DirectSweepDeps, digest: string, epoch: string): P
 
 /** Whether a live attachment, a reservation at the pointer's epoch, or a pending upload holds `digest`.
  *  If none does, claim it: CAS the pointer `kept → deleting` at the revision read. */
-async function claimIfUnheld(deps: DirectSweepDeps, digest: string): Promise<boolean> {
+async function claimIfUnheld(deps: Pass, digest: string): Promise<boolean> {
   const p = await liveRow<PointerRow>(deps.kv.possess, directPointerKey(digest));
   if (p === undefined || p.value.state !== "kept") return false;
   if (await attached(deps, digest, p.value.epoch)) return false;
@@ -202,7 +209,7 @@ async function claimIfUnheld(deps: DirectSweepDeps, digest: string): Promise<boo
  *  attachment can stay. An attachment that landed before that is seen here: the pointer goes back to
  *  `kept` and nothing is removed. Otherwise it becomes `deleting`, and only then may anything be removed.
  *  Returns whether the pointer is now `deleting`. */
-async function resolveClaim(deps: DirectSweepDeps, digest: string): Promise<boolean> {
+async function resolveClaim(deps: Pass, digest: string): Promise<boolean> {
   const key = directPointerKey(digest);
   const claim = await liveRow<PointerRow>(deps.kv.possess, key);
   if (claim === undefined || claim.value.state !== "claiming") return claim?.value.state === "deleting";
@@ -302,7 +309,7 @@ async function orphanMarkers(deps: DirectSweepDeps): Promise<number> {
 }
 
 /** Pass 4: stage objects and durable copies with no live claim, at most {@link STRAY_BATCH} a pass. */
-async function strays(deps: DirectSweepDeps, generation: string): Promise<number> {
+async function strays(deps: Pass, generation: string): Promise<number> {
   const at = deps.objects.direct.at(generation);
   const { staged, durable } = await at.inventory();
   let n = 0;
@@ -330,7 +337,7 @@ async function strays(deps: DirectSweepDeps, generation: string): Promise<number
       const ended = row === undefined || row.state === "committed" || row.state === "failed";
       if (!ended) return;
       const p = await rowAt<PointerRow>(deps.kv.possess, directPointerKey(d.key.digest));
-      if (p === "refused" || p?.value.uploadId === d.key.uploadId) return;
+      if (p === "refused" || p?.value.uploadId === d.key.uploadId || (p === undefined && deps.holds.has(d.key.digest))) return;
       await at.removeDurable(d.key.digest, d.key.uploadId, (w) => deps.fence(w)).catch(() => {});
       n++;
     });
