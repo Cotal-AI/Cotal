@@ -85,7 +85,8 @@ async function stopFailedBootstrap(space: string, definition: ServiceDefinitionS
  * On failure, stop only that exact replacement and return the terminal diagnosis. */
 export async function finishDeliveryReplacement(root: string, space: string, definition: ServiceDefinitionSnapshot, started: ServiceInstanceSnapshot): Promise<string | undefined> {
   const launch = definition.record.value.launch;
-  const serve = launch.type === "adapter" && Array.isArray(launch.options.serve) ? launch.options.serve.filter((name): name is string => typeof name === "string") : [];
+  if (launch.type !== "adapter") return undefined;
+  const serve = Array.isArray(launch.options.serve) ? launch.options.serve.filter((name): name is string => typeof name === "string") : [];
   if (!serve.length) return undefined;
   if (!exactReadyReplacement(space, started)) return "The delivery replacement changed before its served endpoints could be registered; auth remains unavailable and the foreground hold is ending.";
   let failure: string | undefined;
