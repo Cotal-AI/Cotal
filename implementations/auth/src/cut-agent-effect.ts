@@ -1,9 +1,10 @@
 /**
  * A dormant, values-only cut comparison. It compares evaluator decisions and the rows before
  * credential placement. Credential byte budgets are outside this module. Nothing may be written,
- * revoked or evicted when this comparison refuses or is unsupported.
+ * revoked or evicted when this comparison refuses or is unsupported. Request rows are supplied
+ * after lowering each side's forbids; this module cannot prove that they match that side's rules.
  */
-import { channelInAllow, eventChannelPrincipal, patternCovers, patternsOverlap } from "@cotal-ai/core";
+import { channelInAllow, eventChannelPrincipal, patternCovers, patternsOverlap, subjectPatternCovers } from "@cotal-ai/core";
 import { isCall } from "./access-call.js";
 import { CLOSURE_LIMIT, relevantClosure, sourcesAt } from "./access-grants.js";
 import {
@@ -24,9 +25,19 @@ export type CutRecords = Omit<AccessInput, "queries"> & { readonly observe?: Fix
 export type CutComparisonFacts = {
   readonly boundEndpoints: readonly (readonly [name: string, owner: string])[];
   readonly ownerActors: ReadonlyMap<string, readonly string[]>;
+  readonly requestRows: {
+    readonly before: ReadonlyMap<string, CutRequestRows>;
+    readonly after: ReadonlyMap<string, CutRequestRows>;
+  };
 };
 
-export type CutEffectInput = CutRecords & CutComparisonFacts & { readonly rule: AccessRule };
+export type CutEffectInput = CutRecords & Omit<CutComparisonFacts, "requestRows"> & {
+  readonly rule: AccessRule;
+  readonly requestRows: {
+    readonly before: ReadonlyMap<string, CutRequestRows>;
+    readonly after: ReadonlyMap<string, CutRequestRows>;
+  };
+};
 
 export type CutFinding = {
   readonly principal: AccessPrincipal | "snapshot";
@@ -36,11 +47,15 @@ export type CutFinding = {
   readonly item: string;
 };
 
-export type CutRequestRow = {
-  readonly form: "one" | "all" | "inst";
-  readonly endpoint: readonly [name: string, owner: string];
-  readonly command: string;
-  readonly instanceId?: string;
+export type CutRequestAllow = {
+  readonly subject: string;
+  /** Present only when this row came from one exact-instance stored rule or grant. */
+  readonly call?: AccessCall;
+};
+
+export type CutRequestRows = {
+  readonly allow: readonly CutRequestAllow[];
+  readonly deny: readonly string[];
 };
 
 export type CutLoweredLists = {
@@ -49,7 +64,7 @@ export type CutLoweredLists = {
   readonly foreignPayloadRows: readonly string[];
   readonly ownEventRows: readonly string[];
   readonly eventActors: readonly string[];
-  readonly requestRows: readonly CutRequestRow[];
+  readonly requestRows: CutRequestRows;
 };
 
 export type CutChangedPrincipal = {
@@ -76,7 +91,7 @@ export type CutEffectResult =
   }
   | { readonly kind: "effect"; readonly changed: boolean; readonly principals: readonly CutChangedPrincipal[] };
 
-type Prepared = { readonly records: Records; readonly principals: readonly AccessPrincipal[] };
+type Prepared = { readonly records: Records; readonly principals: readonly AccessPrincipal[]; readonly requestRows: ReadonlyMap<string, CutRequestRows> };
 type Compiled = { readonly lists: CutLoweredLists; readonly gaps: readonly ChannelGap[] };
 type DecisionPair = { readonly query: AccessQuery; readonly before: boolean; readonly after: boolean };
 type ChannelSamples = { readonly action: "read" | "post" | "tags"; readonly names: readonly string[] };
@@ -92,7 +107,6 @@ const stablePrincipal = (principal: AccessPrincipal): string => principalKey(pri
 const stableObject = (object: AccessObject): string => JSON.stringify(object);
 const stableAction = (action: AccessAction): string => typeof action === "string" ? action : JSON.stringify(action);
 const stableQuery = (query: AccessQuery): string => `${stablePrincipal(query.subject)} ${stableAction(query.action)} ${stableObject(query.object)}`;
-const stableRequest = (row: CutRequestRow): string => JSON.stringify(row);
 
 function refusal(row: "snapshotUnavailable" | "notNarrowing", message: string): CutRefusalReply {
   const spec = CUT_REFUSALS[row];
@@ -124,7 +138,20 @@ function livePrincipals(records: Records): AccessPrincipal[] {
 
 const endpointKey = (endpoint: readonly [string, string]): string => JSON.stringify(endpoint);
 
-function checkFacts(records: Records, facts: CutComparisonFacts): void {
+const validRequestSubject = (row: string): boolean => !row.split(".").slice(0, -1).includes(">");
+
+function requestForm(subject: string): "one" | "all" | "inst" | "epj" | undefined {
+  const tokens = subject.split("."), epj = tokens.indexOf("epj");
+  if (epj >= 0) return tokens[epj + 1] === undefined || tokens[epj + 2] === undefined ? undefined : "epj";
+  const ep = tokens.indexOf("ep"), at = ep >= 0 ? (tokens[ep + 1] === "v1" ? ep + 2 : ep + 1) : -1;
+  if (at < 0) return undefined;
+  const form = tokens[at];
+  if (form === "inst") return tokens[at + 1] !== undefined && tokens[at + 2] !== undefined && tokens[at + 3] !== undefined ? form : undefined;
+  return (form === "one" || form === "all") && tokens[at + 1] !== undefined && tokens[at + 2] !== undefined ? form : undefined;
+}
+
+function checkFacts(records: Records, facts: CutComparisonFacts, requestRows: ReadonlyMap<string, CutRequestRows>): void {
+  if (!(typeof requestRows.get === "function" && typeof requestRows.keys === "function")) throw new Error("the request rows are not a map");
   const seen = new Set<string>();
   for (const endpoint of facts.boundEndpoints) {
     const key = endpointKey(endpoint);
@@ -137,23 +164,72 @@ function checkFacts(records: Records, facts: CutComparisonFacts): void {
     if (new Set(actors).size !== actors.length) throw new Error(`the actor list of ${owner} repeats an actor`);
     for (const actor of actors) if (records.agents.get(actor)?.owner !== owner) throw new Error(`the actor list of ${owner} names an actor it does not own`);
   }
+  for (const principal of livePrincipals(records)) if (!requestRows.has(principalKey(principal)))
+    throw new Error(`the request rows of live principal ${principalKey(principal)} were not read`);
+  const live = new Set(livePrincipals(records).map(principalKey));
+  for (const key of requestRows.keys()) if (!live.has(key)) throw new Error(`request rows name non-live principal ${key}`);
+  for (const rows of requestRows.values()) {
+    if (!Array.isArray(rows.allow) || !Array.isArray(rows.deny)) throw new Error("a request row entry is not two lists");
+    for (const row of rows.allow) {
+      if (typeof row.subject !== "string") throw new Error("a request allow subject is not a string");
+      if (!validRequestSubject(row.subject)) throw new Error("a request allow has a non-terminal >");
+      if (requestForm(row.subject) === undefined) throw new Error(`the request allow ${row.subject} has no request form`);
+      if (row.call !== undefined && row.call.call.length !== 1) throw new Error("a request row call does not name one command");
+    }
+    if (!rows.deny.every(row => typeof row === "string" && validRequestSubject(row))) throw new Error("a request deny is malformed");
+    validateCallRows(rows);
+  }
 }
 
-function prepare(input: CutRecords, facts: CutComparisonFacts): Prepared {
+function validateCallRows(rows: CutRequestRows): void {
+  for (const row of rows.allow) {
+    if (row.call === undefined) continue;
+    if (requestForm(row.subject) !== "inst") throw new Error("a request row call is not on the instance form");
+    const tokens = row.subject.split("."), inst = tokens.indexOf("inst");
+    if (inst < 0) throw new Error("a request row call has no instance token");
+    const command = tokens[inst + 3], expected = row.call.call[0];
+    if (tokens[inst + 2] !== row.call.instanceId || tokens[inst + 1] === undefined || command !== expected)
+      throw new Error("a request row call names another instance than its subject");
+  }
+}
+
+function sortedRequestAllows(rows: readonly CutRequestAllow[]): CutRequestAllow[] {
+  return [...rows].sort((a, b) => {
+    const subject = a.subject.localeCompare(b.subject);
+    return subject !== 0 ? subject : JSON.stringify(a.call ?? null).localeCompare(JSON.stringify(b.call ?? null));
+  });
+}
+
+function normalizedRequestRows(rows: CutRequestRows): CutRequestRows {
+  const seen = new Set<string>();
+  return {
+    allow: sortedRequestAllows(rows.allow.filter(row => {
+      const key = JSON.stringify(row);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })),
+    deny: sorted(rows.deny),
+  };
+}
+
+function prepare(input: CutRecords, facts: CutComparisonFacts, side: "before" | "after"): Prepared {
   if (input.instances === undefined) throw new Error("the registered instance list was not read");
   if (facts.ownerActors === undefined) throw new Error("the owner actor map was not read");
   if (!Array.isArray(facts.boundEndpoints)) throw new Error("the bound endpoint list was not read");
+  const requestRows = facts.requestRows?.[side];
+  if (requestRows === undefined) throw new Error("the request row map was not read");
   const { observe, ...stored } = input;
   const snapshot = readInput({ ...stored, queries: [] });
   const indexed = readRecords(snapshot);
   const records: Records = { ...indexed, ...(observe === undefined ? {} : { observe }) };
-  checkFacts(records, facts);
+  checkFacts(records, facts, requestRows);
   const principals = livePrincipals(records);
   for (const principal of principals) {
     const owner = ownerOf(records, principal);
     if (!facts.ownerActors.has(owner)) throw new Error(`the actor list of live principal owner ${owner} was not read`);
   }
-  return { records, principals };
+  return { records, principals, requestRows };
 }
 
 function snapshotRefusal(side: "R" | "R'", cause: unknown): CutEffectResult {
@@ -175,7 +251,7 @@ function rowsOf(result: ChannelRowsResult): { readonly compiled?: Compiled; read
         foreignPayloadRows: [],
         ownEventRows: [],
         eventActors: rows.eventActors,
-        requestRows: [],
+        requestRows: { allow: [], deny: [] },
       },
       gaps: result.kind === "partial" ? result.unrepresentable : [],
     },
@@ -197,23 +273,8 @@ function ownEvents(records: Records, principal: AccessPrincipal, rows: ChannelRo
   return rows.eventActors.map(actor => `events.${owner}.${actor}`).sort();
 }
 
-function requestRows(records: Records, principal: AccessPrincipal): CutRequestRow[] {
-  const rows = new Map<string, CutRequestRow>();
-  for (const instance of records.instances) for (const command of instance.commands) {
-    const action = { call: [command], endpoint: instance.endpoint, instanceId: instance.instanceId };
-    const query: AccessQuery = { subject: principal, action, object: { kind: "endpoint", id: instance.endpoint } };
-    if (!decideFromRecords(records, query).allowed) continue;
-    const forms: CutRequestRow[] = [
-      { form: "one", endpoint: instance.endpoint, command },
-      { form: "all", endpoint: instance.endpoint, command },
-      { form: "inst", endpoint: instance.endpoint, instanceId: instance.instanceId, command },
-    ];
-    for (const row of forms) rows.set(stableRequest(row), row);
-  }
-  return [...rows.values()].sort((a, b) => stableRequest(a).localeCompare(stableRequest(b)));
-}
-
-function compile(records: Records, principal: AccessPrincipal, facts: CutComparisonFacts): { readonly compiled?: Compiled; readonly over?: number } {
+function compile(prepared: Prepared, principal: AccessPrincipal, facts: CutComparisonFacts): { readonly compiled?: Compiled; readonly over?: number } {
+  const { records } = prepared;
   const actors = facts.ownerActors.get(ownerOf(records, principal));
   if (actors === undefined) throw new Error("the principal owner's actor list was not read");
   const base = rowsOf(compileChannelRowsFromRecords(records, actors, principal));
@@ -221,19 +282,20 @@ function compile(records: Records, principal: AccessPrincipal, facts: CutCompari
   const rows = base.compiled.lists;
   return {
     compiled: {
-      lists: enrichRows(records, principal, rows),
+      lists: enrichRows(records, principal, rows, prepared.requestRows.get(principalKey(principal))),
       gaps: base.compiled.gaps,
     },
   };
 }
 
 /** Foreign payload and own-event rows change with the read compile, so this one compile answers both. */
-function enrichRows(records: Records, principal: AccessPrincipal, lists: CutLoweredLists): CutLoweredLists {
+function enrichRows(records: Records, principal: AccessPrincipal, lists: CutLoweredLists, requestRows: CutRequestRows | undefined): CutLoweredLists {
+  if (requestRows === undefined) throw new Error("the principal's request rows were not read");
   return {
     ...lists,
     foreignPayloadRows: foreignPayload(records, principal, lists.read),
     ownEventRows: ownEvents(records, principal, { read: lists.read, post: lists.post, eventActors: lists.eventActors }),
-    requestRows: requestRows(records, principal),
+    requestRows: normalizedRequestRows(requestRows),
   };
 }
 
@@ -422,6 +484,69 @@ function setDelta(before: readonly string[], after: readonly string[]): { lost: 
   return { lost: [...l].some(item => !r.has(item)), gained: [...r].some(item => !l.has(item)) };
 }
 
+/** A request row covers only rows on its own request form. */
+function requestAllowCovers(cap: string, row: string): boolean {
+  return requestForm(cap) === requestForm(row) && subjectPatternCovers(cap, row);
+}
+
+function requestEffective(rows: CutRequestRows, subject: string): boolean {
+  return rows.allow.some(allow => requestAllowCovers(allow.subject, subject))
+    && !rows.deny.some(deny => subjectPatternCovers(deny, subject));
+}
+
+function requestClosure(rows: readonly string[]): string[] {
+  if (!rows.every(validRequestSubject)) throw new Error("a request row has a non-terminal >");
+  const closure = sorted(rows);
+  for (let i = 0; i < closure.length; i++) for (let j = 0; j < i; j++) {
+    if (requestForm(closure[i] ?? "") !== requestForm(closure[j] ?? "")) continue;
+    const meet = meetPattern(closure[i] ?? "", closure[j] ?? "", false);
+    if (meet !== undefined && !closure.includes(meet)) closure.push(meet);
+  }
+  return closure.sort();
+}
+
+const requestFresh = (patterns: readonly string[]): string => {
+  const used = new Set(patterns.flatMap(pattern => pattern.split(".")));
+  for (let serial = 0; ; serial++) if (!used.has(`zreq${serial}`)) return `zreq${serial}`;
+};
+
+function requestAtom(pattern: string, patterns: readonly string[]): string {
+  const fresh = requestFresh(patterns);
+  return pattern.split(".").flatMap(token => token === ">" ? [fresh, fresh] : [token === "*" ? fresh : token]).join(".");
+}
+
+function requestDepthSamples(pattern: string, patterns: readonly string[]): string[] {
+  if (!pattern.endsWith(".>")) return [requestAtom(pattern, patterns)];
+  const fresh = requestFresh(patterns), base = pattern.split(".").slice(0, -1);
+  const depth = Math.max(1, ...patterns.map(item => item.split(".").length - base.length)) + 1;
+  return Array.from({ length: depth }, (_, i) => [...base, ...Array<string>(i + 1).fill(fresh)].join("."));
+}
+
+function requestSamples(before: CutRequestRows, after: CutRequestRows): string[] {
+  const patterns = requestClosure([
+    ...before.allow.map(row => row.subject), ...before.deny,
+    ...after.allow.map(row => row.subject), ...after.deny,
+  ]);
+  return sorted(patterns.flatMap(pattern => requestDepthSamples(pattern, patterns)));
+}
+
+function requestDelta(before: CutRequestRows, after: CutRequestRows): { lost: boolean; gained: boolean } {
+  const subjects = sorted([
+    ...requestSamples(before, after),
+    ...before.allow.flatMap(row => requestDepthSamples(row.subject, before.allow.map(item => item.subject))),
+    ...after.allow.flatMap(row => requestDepthSamples(row.subject, after.allow.map(item => item.subject))),
+  ]);
+  let lost = false, gained = false;
+  for (const subject of subjects) {
+    const left = requestEffective(before, subject), right = requestEffective(after, subject);
+    lost ||= left && !right;
+    gained ||= !left && right;
+  }
+  return { lost, gained };
+}
+
+const requestAllowsAt = (rows: CutRequestRows, subject: string): CutRequestAllow[] => rows.allow.filter(row => requestAllowCovers(row.subject, subject));
+
 function listDeltas(before: CutLoweredLists, after: CutLoweredLists, plugin: boolean): Record<keyof CutLoweredLists, { lost: boolean; gained: boolean }> {
   return {
     read: routedDelta(before.read, after.read, plugin),
@@ -431,7 +556,7 @@ function listDeltas(before: CutLoweredLists, after: CutLoweredLists, plugin: boo
       { exact: [], literals: [], patterns: [...before.ownEventRows], deny: [] },
       { exact: [], literals: [], patterns: [...after.ownEventRows], deny: [] }, plugin),
     eventActors: setDelta(before.eventActors, after.eventActors),
-    requestRows: setDelta(before.requestRows.map(stableRequest), after.requestRows.map(stableRequest)),
+    requestRows: requestDelta(before.requestRows, after.requestRows),
   };
 }
 
@@ -512,7 +637,7 @@ function findingForDecision(principal: AccessPrincipal, check: CutFinding["check
 function compareOne(before: Prepared, after: Prepared, principal: AccessPrincipal, facts: CutComparisonFacts): CutEffectResult | PrincipalComparison {
   const samples = channelSamples(before.records, after.records, principal);
   if (!Array.isArray(samples)) return samples;
-  const l = compile(before.records, principal, facts), r = compile(after.records, principal, facts);
+  const l = compile(before, principal, facts), r = compile(after, principal, facts);
   if (l.over !== undefined || r.over !== undefined) {
     const side = l.over !== undefined && r.over !== undefined ? "both together" : l.over !== undefined ? "R" : "R'";
     return unsupported(principal, "read", side);
@@ -544,9 +669,24 @@ function narrowingFailure(comparison: PrincipalComparison, plugin: boolean): Cut
     const overlap = exactAllowOverlapFailure(comparison.before.lists[list], comparison.after.lists[list], plugin);
     if (overlap !== undefined) return { principal: comparison.principal, check: "narrowing", list, item: overlap };
   }
+  const request = requestNarrowingFailure(comparison.before.lists.requestRows, comparison.after.lists.requestRows);
+  if (request !== undefined) return { principal: comparison.principal, check: "narrowing", list: "requestRows", item: request };
   const deltas = listDeltas(comparison.before.lists, comparison.after.lists, plugin);
   for (const list of Object.keys(deltas) as (keyof CutLoweredLists)[])
     if (deltas[list].gained) return { principal: comparison.principal, check: "narrowing", list, item: "the effective set gained a subject" };
+  return undefined;
+}
+
+function requestNarrowingFailure(before: CutRequestRows, after: CutRequestRows): string | undefined {
+  for (const allow of after.allow) {
+    const covered = before.allow.some(row => requestAllowCovers(row.subject, allow.subject));
+    if (!covered) return allow.subject;
+  }
+  const uncovered = requestSamples(before, after).find(subject =>
+    before.deny.some(deny => subjectPatternCovers(deny, subject)) && requestEffective(after, subject)
+    && !after.deny.some(deny => subjectPatternCovers(deny, subject)));
+  if (uncovered !== undefined) return uncovered;
+  if (requestDelta(before, after).gained) return "the effective request set gained a subject";
   return undefined;
 }
 
@@ -593,13 +733,14 @@ function payloadLossExplained(before: Records, after: Records, principal: Access
     && rules.every(rule => ruleCause(before, after, rule, query));
 }
 
-function requestLossExplained(before: Records, after: Records, principal: AccessPrincipal, row: CutRequestRow): boolean {
-  const instances = before.instances.filter(instance => instance.endpoint[0] === row.endpoint[0] && instance.endpoint[1] === row.endpoint[1]
-    && instance.commands.includes(row.command) && (row.form !== "inst" || instance.instanceId === row.instanceId));
-  return instances.length > 0 && instances.every(instance => {
-    const action = { call: [row.command], endpoint: instance.endpoint, instanceId: instance.instanceId };
-    const query: AccessQuery = { subject: principal, action, object: { kind: "endpoint", id: instance.endpoint } };
-    return exactDecisionLoss(before, after, { query, before: decideFromRecords(before, query).allowed, after: decideFromRecords(after, query).allowed });
+function requestLossExplained(before: Records, after: Records, principal: AccessPrincipal, subject: string, rows: CutRequestRows, afterRows: CutRequestRows): boolean {
+  if (afterRows.deny.some(deny => subjectPatternCovers(deny, subject))) return true;
+  const suppliers = requestAllowsAt(rows, subject);
+  if (suppliers.length === 0 || suppliers.some(item => item.call === undefined)) return false;
+  return suppliers.every(item => {
+    if (item.call === undefined) return false;
+    const query: AccessQuery = { subject: principal, action: item.call, object: { kind: "endpoint", id: item.call.endpoint } };
+    return !decideFromRecords(after, query).allowed && capLoss(before, after, query);
   });
 }
 
@@ -616,8 +757,9 @@ function listLossExplained(before: Records, after: Records, principal: AccessPri
     return !afterRows.some(cap => patternCovers(cap, row, before.pluginChannelsEnabled));
   }).every(row => comparison.after.lists.read.deny.some(deny => patternsOverlap(deny, row, before.pluginChannelsEnabled)));
   if (list !== "requestRows") return false;
-  const afterRows = new Set(comparison.after.lists.requestRows.map(stableRequest));
-  return comparison.before.lists.requestRows.filter(row => !afterRows.has(stableRequest(row))).every(row => requestLossExplained(before, after, principal, row));
+  const left = comparison.before.lists.requestRows, right = comparison.after.lists.requestRows;
+  return requestSamples(left, right).filter(subject => requestEffective(left, subject) && !requestEffective(right, subject))
+    .every(subject => requestLossExplained(before, after, principal, subject, left, right));
 }
 
 function changedPrincipal(comparison: PrincipalComparison, plugin: boolean): CutChangedPrincipal | undefined {
@@ -642,10 +784,10 @@ function changedPrincipal(comparison: PrincipalComparison, plugin: boolean): Cut
 /** Compare two readable record sets. This function knows nothing about how the second set was made. */
 export function compareSnapshots(beforeInput: CutRecords, afterInput: CutRecords, facts: CutComparisonFacts): CutEffectResult {
   let before: Prepared;
-  try { before = prepare(beforeInput, facts); }
+  try { before = prepare(beforeInput, facts, "before"); }
   catch (cause) { return snapshotRefusal("R", cause); }
   let after: Prepared;
-  try { after = prepare(afterInput, facts); }
+  try { after = prepare(afterInput, facts, "after"); }
   catch (cause) { return snapshotRefusal("R'", cause); }
   if (!sameFacts(before.records, after.records)) return snapshotRefusal("R'", new Error("the comparison facts differ between snapshots"));
   const sameKeys = (left: ReadonlyMap<string, unknown>, right: ReadonlyMap<string, unknown>): boolean =>
@@ -677,7 +819,8 @@ export function compareSnapshots(beforeInput: CutRecords, afterInput: CutRecords
 
 /** Build R' by appending the cut's forbid, then compare it with the committed R. */
 export function cutEffect(input: CutEffectInput): CutEffectResult {
-  const { rule, boundEndpoints, ownerActors, ...before } = input;
+  const { rule, boundEndpoints, ownerActors, requestRows, ...before } = input;
   const after: CutRecords = { ...before, rules: [...before.rules, rule] };
-  return compareSnapshots(before, after, { boundEndpoints, ownerActors });
+  if (requestRows === undefined) return snapshotRefusal("R", new Error("the request row maps were not read"));
+  return compareSnapshots(before, after, { boundEndpoints, ownerActors, requestRows });
 }
