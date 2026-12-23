@@ -207,7 +207,7 @@ function validateMarker(rows: Map<string, RequestAllocation>, previous: Registra
 }
 
 function applyRowEvent(rows: Map<string, RequestAllocation>, previous: RegistrationHead, next: RegistrationHead,
-  event: Exclude<RequestLogEvent, { kind: "genesis" | "control" | "external" }>, position: number, id: string, previousId: string, digest: string) {
+  event: Exclude<RequestLogEvent, { kind: "genesis" | "control" | "checkpoint" | "external" }>, position: number, id: string, previousId: string, digest: string) {
   const existing = rows.get(event.ref);
   if (event.kind === "registration") {
     const changed = logChanges(previous, next);
