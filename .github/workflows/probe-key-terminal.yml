@@ -1,0 +1,50 @@
+name: Probe key in a terminal
+on:
+  push:
+    branches: ['lane/probe-key-terminal']
+permissions:
+  contents: read
+jobs:
+  rehearse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: https://cloud-images.ubuntu.com/releases/26.04/release
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the virtual machine tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -qy qemu-system-x86 qemu-utils cloud-image-utils python3-pexpect python3-nacl
+          sudo chmod 666 /dev/kvm
+          sudo install -d -o "$USER" /mnt/work
+      - name: Fetch and check the Ubuntu image
+        working-directory: /mnt/work
+        run: |
+          set -euo pipefail
+          name=ubuntu-26.04-server-cloudimg-amd64.img
+          curl -fsSL --retry 3 -o "$name" "$IMAGE/$name"
+          curl -fsSL --retry 3 "$IMAGE/SHA256SUMS" | grep -F " *$name" | sha256sum -c
+          qemu-img convert -O raw "$name" system.img
+          rm "$name"
+          truncate -s 12G system.img
+          truncate -s 3G second.img
+      - name: The script holds main's three key scripts
+        run: |
+          set -euo pipefail
+          for script in check-linux-package-key check-linux-signing-subkey create-linux-repository-key; do
+            sed -n "/scripts\/$script\.sh\" <<'END_OF_SCRIPT'\$/,/^END_OF_SCRIPT\$/p" probe/key | sed '1d;$d' | cmp - "desktop/scripts/$script.sh"
+          done
+      - name: Follow the steps
+        run: /usr/bin/python3 -I probe/rehearse.py /mnt/work probe/key desktop/scripts
+      - name: Keep the console
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: key-terminal-rehearsal
+          path: /mnt/work/console.log
+          retention-days: 3
+          if-no-files-found: ignore
