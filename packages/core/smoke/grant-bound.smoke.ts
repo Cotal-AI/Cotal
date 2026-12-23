@@ -549,6 +549,8 @@ console.log("endpoints");
 console.log("token rule (ledger)");
 ok("spawn is within run", capabilityWithin(["run"], "spawn"));
 ok("run is not within spawn", !capabilityWithin(["spawn"], "run"));
+ok("artifacts-read is within artifacts", capabilityWithin(["artifacts"], "artifacts-read"));
+ok("artifacts is not within artifacts-read", !capabilityWithin(["artifacts-read"], "artifacts"));
 ok("role:<r> needs the same token", capabilityWithin(["role:a"], "role:a") && !capabilityWithin(["role:a"], "role:b"));
 ok("a token the parent lists is within, the ledger's open vocabulary included", capabilityWithin(["supervise"], "supervise"));
 ok("a token the parent does not list is not within", !capabilityWithin(["spawn"], "supervise"));

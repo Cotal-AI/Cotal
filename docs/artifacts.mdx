@@ -35,9 +35,11 @@ is restarted with `cotal down` then `cotal up`. Reloading the broker some other 
 reads the configuration the last `cotal up` wrote, and lets in credentials revoked since then until
 the next `cotal up`.
 
-An agent calls the endpoint only when its credential carries the capability token `artifacts`.
-No agent gets it by default: grant it in the agent's persona `capabilities` or at spawn. An agent
-without it is refused by the broker before any request reaches the daemon.
+An agent calls the endpoint only when its credential carries a capability token for it. `artifacts`
+covers every command. `artifacts-read` covers opening a file (`fetch-begin` and `fetch-chunk`) and
+no other command. No agent gets either by default: grant one in the agent's persona `capabilities`
+or at spawn. An agent without a token is refused by the broker before any request reaches the daemon.
+Which files an agent can open depends on what it can read, with either token.
 
 ## Sharing a file
 

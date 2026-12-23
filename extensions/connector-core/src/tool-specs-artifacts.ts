@@ -28,7 +28,7 @@ import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import {
-  AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, assertValidChannel, channelInAllow,
+  AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, assertValidChannel, channelInAllow, mayFetchArtifacts,
   confirmAttach, createPrivateFileParts, createPrivateRecord, ensureDirNoSymlink, fetchArtifactTo, hardenPrivate, isConcreteChannel,
   putArtifact, type ArtifactsCaller, type ArtifactSource, type Part,
 } from "@cotal-ai/core";
@@ -111,12 +111,12 @@ function caller(agent: MeshAgent, space: string): ArtifactsCaller {
   return { space, invokeService: (endpoint, command, args, opts) => agent.invokeEndpoint(endpoint, command, args, opts) };
 }
 
-/** Whether the tool `name` is offered to `config`: attachment tools need the `artifacts`
- *  capability, the grant the endpoint's commands need. There is no open-mode exception: open mode
+/** Whether the tool `name` is offered to `config`: each attachment tool needs the grant of the commands it
+ *  calls. `artifacts` covers both, `artifacts-read` the one that opens a file. There is no open-mode exception: open mode
  *  serves no artifacts endpoint, so the tool would only ever refuse there. */
 export function artifactsOffered(config: { capabilities?: string[] }, name: string): boolean {
-  return (name !== "cotal_artifact_fetch" && name !== "cotal_artifact_send") ||
-    (config.capabilities?.includes(ARTIFACTS_CAPABILITY) ?? false);
+  if (name === "cotal_artifact_fetch") return mayFetchArtifacts(config.capabilities);
+  return name !== "cotal_artifact_send" || (config.capabilities?.includes(ARTIFACTS_CAPABILITY) ?? false);
 }
 
 /** The tool. `env` is read on each call for the workspace root. */
