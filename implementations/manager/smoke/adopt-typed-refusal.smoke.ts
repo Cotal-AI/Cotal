@@ -98,7 +98,10 @@ async function start(name: string, lifecycleUid: string, failure: Error): Promis
     agents: () => agents,
     runtimeFor: () => runtime,
     fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
-    validateRetainedAuthority: async () => { authorityChecks++; throw failure; },
+    validateRetainedAuthority: async (entry: { name: string; identity: { lifecycleUid: string } }) => {
+      if (entry.name === name && entry.identity.lifecycleUid === lifecycleUid) authorityChecks++;
+      throw failure;
+    },
     watchExit: () => {},
     recordContinuityAtStop: () => {},
     stopHandle: (a: ManagedAgent) => { a.handle.stop({ graceful: true }); return undefined; },
