@@ -207,8 +207,9 @@ function intentRecord() {
   ];
   for (const intent of invalid) assert.ok(refused(withIntents({ [pendingKey]: intent })), `unresolved form ${JSON.stringify(intent.unresolved)} is refused`);
   assert.ok(refused(withIntents({ [key]: { ...good, unresolved: [bobEntity] } })), "a cut intent with unresolved principals is refused");
-  const encoded = JSON.stringify({ ...baseObject, cut: { ...emptyCut, intents: { [intentKey(hex(5))]: end } } });
-  assert.equal(JSON.stringify(decode(JSON.parse(encoded))), encoded, "an intent without unresolved re-encodes to the bytes it was read from");
+  const rewritten = cutOf(landed(setStartedMark(headOf(withIntents({ [intentKey(hex(5))]: end, [pendingKey]: pendingEnd })))));
+  assert.equal(JSON.stringify(rewritten.intents[intentKey(hex(5))]), JSON.stringify(end), "a builder that rewrites the head leaves the bytes of an intent without the field");
+  assert.equal(JSON.stringify(rewritten.intents[pendingKey]), JSON.stringify(pendingEnd), "control: the same rewrite keeps the field of the intent that has it");
 }
 
 function enforcementRecord() {
@@ -247,8 +248,10 @@ function endRecordCell() {
   for (const record of invalid) assert.ok(refused(withEnds({ [key]: record })), `end form ${JSON.stringify(record)} is refused`);
   const different = { ...good, unresolved: [bobEntity], inputs: hex(1, 64), decisionOnly: [{ kind: "agent", id: target }] };
   assert.ok(!refused(withEnds({ [key]: different })), "different unresolved and decision-only principals read together");
-  const encoded = JSON.stringify({ ...baseObject, cut: { ...emptyCut, ends: { [key]: good } } });
-  assert.equal(JSON.stringify(decode(JSON.parse(encoded))), encoded, "an end without unresolved and inputs re-encodes to the bytes it was read from");
+  const other = endRecord(hex(6), "5", "6", pending);
+  const rewritten = cutOf(landed(setStartedMark(headOf(withEnds({ [key]: good, [endKey(hex(6))]: other })))));
+  assert.equal(JSON.stringify(rewritten.ends[key]), JSON.stringify(good), "a builder that rewrites the head leaves the bytes of an end without the fields");
+  assert.equal(JSON.stringify(rewritten.ends[endKey(hex(6))]), JSON.stringify(other), "control: the same rewrite keeps both fields of the end that has them");
 }
 
 function intentStep() {
@@ -334,7 +337,7 @@ function resolutionJoinsNewer() {
   const open = { ...resultRecord(hex(8), bobEntity, "8", "7"), holders: [hex(8)], targets: [agentUid(8)], superseded: [credential(8)],
     readNarrowed: true, replace: false, step: "complete" as const, ackAt: 1_700_000_000_500 };
   const withOpen = cutHead({ ...cutOf(pending), enforce: { [enforceKey(uid)]: open } },
-    { members: pending.members, policy: { v: 1, revision: "6", assignments: [] } });
+    { members: pending.members, policy: { v: 1, revision: "8", assignments: [] } });
   const incoming = { ...resultRecord(id, bobEntity), targets: [target], superseded: [credential(1)] };
   const joined = cutOf(landed(resolveEndPrincipal(withOpen, { endId: id, principal: bobEntity, decisionOnly: false, enforcement: { [uid]: incoming } })));
   const record = joined.enforce[enforceKey(uid)];
@@ -357,6 +360,10 @@ function resolutionJoinsNewer() {
   assert.deepEqual([equal?.targetRevision, equal?.enforcedRevision, equal?.step, equal?.ackAt, equal?.replace], ["6", "5", "revoke", null, false],
     "an equal target with a new superseded id restarts below 6 and does not restore replace");
   assert.deepEqual(equal?.superseded, [credential(7), credential(1)]);
+  const earlierHead = cutHead({ ...cutOf(pending), enforce: { [enforceKey(uid)]: { ...resultRecord(hex(7), bobEntity, "4", "3"), holders: [hex(7)] } } },
+    { members: pending.members, policy: { v: 1, revision: "6", assignments: [] } });
+  const raised = cutOf(landed(resolveEndPrincipal(earlierHead, { endId: id, principal: bobEntity, decisionOnly: false, enforcement: { [uid]: incoming } }))).enforce[enforceKey(uid)];
+  assert.deepEqual([raised?.targetRevision, raised?.enforcedRevision, raised?.holders], ["6", "3", [hex(7), id]], "an earlier stored target rises to the end revision and keeps its lower confirmation");
   const control = cutOf(landed(resolveEndPrincipal(pending, { endId: id, principal: bobEntity, decisionOnly: false, enforcement: { [uid]: incoming } })));
   assert.deepEqual(control.enforce[enforceKey(uid)], incoming, "with no open record the result opens one at the end revision");
 }

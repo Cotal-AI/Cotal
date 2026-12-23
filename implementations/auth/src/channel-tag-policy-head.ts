@@ -373,8 +373,7 @@ export function commitMembershipEnd(head: RegistrationHead, input: EndCommit): B
 
 type EndResolution = { endId: string; principal: Entity; decisionOnly: boolean; enforcement: Record<string, unknown> };
 
-function resolutionRecord(end: EndRecord, principal: Entity, lifecycleUid: string, raw: unknown): Enforcement {
-  lifecycle(lifecycleUid);
+function resolutionRecord(end: EndRecord, principal: Entity, raw: unknown): Enforcement {
   const record = parseEnforcement(raw);
   if (!sameEntity(record.principal, principal) || record.holders.length !== 1 || record.holders[0] !== end.endId || record.targetRevision !== end.revision
     || !below(record.enforcedRevision, end.revision) || record.step !== "revoke" || record.ackAt !== null)
@@ -394,7 +393,7 @@ function joinResolution(open: Enforcement | undefined, incoming: Enforcement): E
 export function resolveEndPrincipal(head: RegistrationHead, input: EndResolution): Built {
   const state = stateOf(head), key = endKey(input.endId), end = held(state.ends, key), principal = entity(input.principal);
   if (end === undefined || !end.unresolved?.some(name => sameEntity(name, principal))) return { status: "no-commit" };
-  const records = Object.entries(input.enforcement).map(([uid, raw]) => [uid, resolutionRecord(end, principal, uid, raw)] as const);
+  const records = Object.entries(input.enforcement).map(([uid, raw]) => [uid, resolutionRecord(end, principal, raw)] as const);
   if (input.decisionOnly && records.length > 0) return fail("a decision-only resolution opens no enforcement record");
   const enforce = { ...state.enforce };
   for (const [uid, record] of records) {
@@ -403,7 +402,7 @@ export function resolveEndPrincipal(head: RegistrationHead, input: EndResolution
   }
   const unresolved = end.unresolved.filter(name => !sameEntity(name, principal));
   const lifecycles = [...new Set([...end.lifecycles, ...records.map(([uid]) => uid)])];
-  const decisionOnly = input.decisionOnly && !end.decisionOnly.some(name => sameEntity(name, principal)) ? [...end.decisionOnly, principal] : end.decisionOnly;
+  const decisionOnly = input.decisionOnly ? [...end.decisionOnly, principal] : end.decisionOnly;
   const { unresolved: _pending, inputs, ...settled } = end;
   const resolved: EndRecord = unresolved.length === 0 ? { ...settled, lifecycles, decisionOnly }
     : { ...settled, lifecycles, decisionOnly, unresolved, inputs: inputs ?? fail("an unresolved end retains its comparison inputs") };

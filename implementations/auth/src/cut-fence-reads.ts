@@ -154,21 +154,23 @@ function failClosed(why: FailClosedWhy, reason: string, intents: string[], enfor
  * Whether the head fences a release for the subject. Every stored intent is open: the read takes no
  * clock and lifts nothing, so an intent whose base revision is not the head's still fences. Lifting a
  * fence with no commit after it is recovery's job, not this read's (SPEC 10965-10967).
- * `fenced` names each matching intent, enforcement and unresolved end key; an enforcement matches
- * on its stored principal and its key is only the row's name. `unfenced-by-reach` says intents are open but none
- * reaches the subject: the caller still owes the result check at each intent's new revision before it
+ * `fenced` names every matching key: an intent that reaches the subject or names its principal
+ * unresolved, an enforcement record of the principal, and an end record that names it unresolved. An
+ * enforcement matches on its stored principal and its key is only the row's name. An unresolved name
+ * matches the principal alone, never an entity of its chain, for the change names each principal it
+ * could not compare. `unfenced-by-reach` says intents are open but none reaches the subject or names
+ * its principal: the caller still owes the result check at each intent's new revision before it
  * releases, and the answer carries each open intent with its key as the head stores it and the head's
- * revision. `clear` says the head holds no intent, open record or unresolved end of the principal.
- * A subject whose
- * principal is outside its grammar, a subject whose chain record names another agent, a subject whose
- * chain breaks the chain grammar, and an open intent under a head with no policy revision, answer
- * `fenced`. A chain failure (absent, another agent's record or unreadable) names every stored intent
- * key, since no chain can be matched to an intent, and every open enforcement key of the principal.
- * A principal outside its grammar names the stored intent keys and no enforcement key, for no record
- * can be matched to it. A subject with no recorded chain answers `fenced` once the head has started
- * enablement or holds an open intent, for a policy-enabled space refuses a subject with no chain as
- * unreadable; on any other head it reads as no chain. An explicit empty chain is a readable chain
- * that records no starter.
+ * revision. `clear` says the head holds no intent at all, and no open record and no unresolved end of
+ * the principal. A subject whose principal is outside its grammar, a subject whose chain record names
+ * another agent, a subject whose chain breaks the chain grammar, and an open intent under a head with
+ * no policy revision, answer `fenced`. A chain failure (absent, another agent's record or unreadable)
+ * names every stored intent key, since no chain can be matched to an intent, and every enforcement and
+ * end key of the principal. A principal outside its grammar names the stored intent keys and no
+ * enforcement or end key, for no record can be matched to it. A subject with no recorded chain answers
+ * `fenced` once the head has started enablement or holds an open intent, for a policy-enabled space
+ * refuses a subject with no chain as unreadable; on any other head it reads as no chain. An explicit
+ * empty chain is a readable chain that records no starter.
  */
 export function issuanceFenceRead(head: RegistrationHead, subject: FenceSubject): FenceRead {
   const who = principalOf(subject);

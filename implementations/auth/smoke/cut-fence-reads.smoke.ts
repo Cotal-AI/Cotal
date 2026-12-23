@@ -432,7 +432,8 @@ function unresolvedCommittedEndCell(ck: Ck) {
     ["pending first link", { kind: "pending-first-link", journal: planOf({ agent: U, owner: M, lifecycle: 92, startChain: [] }) }],
     ["pending later link", { kind: "pending-later-link", journal: planOf({ agent: U, owner: M, lifecycle: 93, linkSeq: 2 }), chain: chainRecord(U, []) }],
   ];
-  for (const [label, subject] of controls) ck.eq(`${label} of another principal is clear`, fence(unresolved, subject), "clear");
+  for (const [label, subject] of controls.slice(0, 2)) ck.eq(`${label} of another principal is clear`, fence(personHead, subject), "clear");
+  for (const [label, subject] of controls.slice(2)) ck.eq(`${label} of another principal is clear`, fence(unresolved, subject), "clear");
   const without = headOf(activeMembers, cutOf({ ends: { [key]: { v: 1, endId, person: N, baseRevision: "5", revision: "6", lifecycles: [],
     decisionOnly: [], waitsFor: [], swept: false, at: 1_700_000_000_003 } } }));
   for (const [label, subject] of shapes) ck.eq(`${label} is clear when the end has no unresolved field`, fence(without, subject), "clear");
@@ -455,9 +456,9 @@ function resolutionFenceCell(ck: Ck) {
 function twoUnresolvedEndsCell(ck: Ck) {
   const firstId = hex(90), secondId = hex(91), principal = agentRef(D), onlyFirst = agentRef(U);
   const first = unresolvedEnd(90, principal, onlyFirst);
-  const opened = landed(openIntent(first, openEnd(91, N, [], [principal], "6")[1]));
+  const opened = landed(openIntent(first, openEnd(91, Q, [], [principal], "6")[1]));
   const both = landed(commitMembershipEnd(opened, { attempt: "attempt-91", endId: secondId, baseRevision: "6", enforcement: {}, end: {
-    v: 1, endId: secondId, person: N, baseRevision: "6", revision: "7", lifecycles: [], decisionOnly: [], waitsFor: [], swept: false,
+    v: 1, endId: secondId, person: Q, baseRevision: "6", revision: "7", lifecycles: [], decisionOnly: [], waitsFor: [], swept: false,
     unresolved: [principal], inputs: hex(91, 64), at: 1_700_000_000_004,
   } }));
   const subject = (id: string): FenceSubject => ({ kind: "agent", record: { agentUid: id }, chain: chainRecord(id, []) });
@@ -466,6 +467,10 @@ function twoUnresolvedEndsCell(ck: Ck) {
   ck.eq("only the other end remains listed", fencedRead(afterFirst, subject(D)).ends, [endKey(secondId)]);
   const afterBoth = landed(resolveEndPrincipal(afterFirst, { endId: secondId, principal, decisionOnly: false, enforcement: {} }));
   ck.eq("resolving the second end makes the principal clear", fence(afterBoth, subject(D)), "clear");
+  const narrowedFirst = fencedRead(landed(resolveEndPrincipal(both, { endId: firstId, principal, decisionOnly: false,
+    enforcement: { [lifecycle(90)]: resolutionRecord(firstId, principal) } })), subject(D));
+  ck.eq("a principal narrowed by one end and unresolved in the other keeps the reached reason", narrowedFirst.why, "reached");
+  ck.eq("its answer lists the enforcement record and the other end", [narrowedFirst.enforcements, narrowedFirst.ends], [[enforceKey(lifecycle(90))], [endKey(secondId)]]);
   const onlyFirstResolved = landed(resolveEndPrincipal(both, { endId: firstId, principal: onlyFirst, decisionOnly: false, enforcement: {} }));
   ck.eq("a principal named in only the first end is clear after that resolution", fence(onlyFirstResolved, subject(U)), "clear");
 }
@@ -482,14 +487,16 @@ function unresolvedIntentCell(ck: Ck) {
   ck.eq("an agent whose starter is named unresolved but which is not named itself is not fenced by it",
     fence(open, { kind: "agent", record: { agentUid: X }, chain: chainRecord(X, [agentEntry(D)]) }), "unfenced-by-reach");
   const committed = unresolvedEnd(91, agentRef(D));
-  const reachedOpen = landed(openIntent(committed, openEnd(90, N, [agentRef(D)], [agentRef(D)], "6")[1]));
-  const reached = fencedRead(reachedOpen, d);
+  const namedOnly = landed(openIntent(committed, openEnd(92, P, [agentRef(U)], [agentRef(D)], "6")[1]));
+  const reached = fencedRead(landed(openIntent(namedOnly, openEnd(90, Q, [agentRef(D)], undefined, "6")[1])), d);
   ck.eq("a reached and unresolved principal keeps the reached reason", reached.why, "reached");
-  ck.eq("the reached answer lists every matching intent and end", [reached.intents, reached.ends], [[intentKey(endId)], [endKey(hex(91))]]);
+  ck.eq("the reached answer lists every matching intent and end", [[...reached.intents].sort(), reached.ends], [[intentKey(endId), intentKey(hex(92))], [endKey(hex(91))]]);
   const failed = fencedRead(end, { kind: "agent", record: { agentUid: D }, chain: undefined });
   ck.eq("a chain failure keeps its own reason", failed.why, "absent-chain");
   ck.eq("a chain failure still lists the unresolved end", failed.ends, [endKey(endId)]);
-  ck.eq("a principal outside its grammar lists no unresolved end", fencedRead(end, { kind: "person", person: M.toUpperCase() }).ends, []);
+  const personEnd = unresolvedEnd(93, personRef(M));
+  ck.eq("a principal outside its grammar lists no unresolved end", fencedRead(personEnd, { kind: "person", person: M.toUpperCase() }).ends, []);
+  ck.eq("control: the same person in the grammar lists it", fencedRead(personEnd, { kind: "person", person: M }).ends, [endKey(hex(93))]);
 }
 
 function answersCell(ck: Ck) {
