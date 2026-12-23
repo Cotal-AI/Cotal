@@ -121,8 +121,12 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
 
   // 1. Reconcile uploads.
   const uploads = await liveRows<UploadRow>(deps.kv.reserve, DIRECT_UPLOAD_FILTER);
-  const clear = (id: string, digest: string) => deps.locks.run(digest, () =>
-    clearUpload({ index: deps.index, charges: deps.charges, now: () => deps.now, objects: deps.objects as never }, id, guard, (row) => copyStanding(deps, row.digest, id)));
+  // A store that does not answer one of these is not asked for the rest, so the other passes get their turn.
+  let answers = true;
+  const clear = async (id: string, digest: string): Promise<void> => {
+    if (answers) answers = await deps.locks.run(digest, () =>
+      clearUpload({ index: deps.index, charges: deps.charges, now: () => deps.now, objects: deps.objects as never }, id, guard, (row) => copyStanding(deps, row.digest, id)));
+  };
   for (const u of uploads) {
     const id = directUploadId(u.key);
     if (id === undefined) continue;

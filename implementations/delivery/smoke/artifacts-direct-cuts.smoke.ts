@@ -62,7 +62,7 @@ import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 51;
+const EXPECTED_CELLS = 53;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -196,7 +196,7 @@ try {
     check("an upload link used again after its commit, before it expires, is refused (412) and stores nothing: the key stays, without its bytes",
       firstPut === 200 && secondPut === 412 && stageKeys.length === 1 && stageKeys[0]!.size === 0, { firstPut, secondPut, stageKeys });
     // Once the link is spent, the stray pass removes the stage.
-    clock += 11 * 60 * 1000;
+    clock += 12 * 60 * 1000;
     await dsweep();
     const after = (await keys(`staging/${seg}/`)).filter((k) => k.endsWith(b.uploadId));
     check("once the link is spent, the stray pass removes the committed upload's stage", stageKeys.length === 1 && after.length === 0, { before: stageKeys.length, after: after.length });
@@ -288,7 +288,7 @@ try {
     await cut.reached; cut.crash();
     await first;
     const mid = await row(b.uploadId);
-    clock += 11 * 60 * 1000;
+    clock += 12 * 60 * 1000;
     const rep = await dsweep();
     const after = await row(b.uploadId);
     const retry = await commit(bob, b.uploadId);
@@ -777,7 +777,7 @@ try {
   {
     const bytes = randomBytes(19_000);
     const b = await begin(carol, bytes);
-    clock += 11 * 60 * 1000;
+    clock += 12 * 60 * 1000;
     const r = await refusal(commit(carol, b.uploadId));
     check("a commit after the link expired and nothing arrived: refused as expired, and the upload ends", /link expired before the bytes arrived/.test(r) && (await row(b.uploadId))?.state === "failed", r);
   }
@@ -787,7 +787,7 @@ try {
     // 16 MiB take 64 s at the slowest rate that is waited for.
     const bytes = randomBytes(16 * 1024 * 1024);
     const b = await begin(carol, bytes);
-    clock += 10 * 60 * 1000 + 60_000;
+    clock += 12 * 60 * 1000;
     const early = await refusal(commit(carol, b.uploadId));
     const sent = await send(b, bytes);
     const late = await refusal(commit(carol, b.uploadId));
@@ -875,6 +875,45 @@ try {
       { unsure, copies: kept(), after: charges.countOf(gina) });
   }
 
+  // ---- a link that ends later than its row says ----
+  {
+    const ivan = who("ivan", "i"), bytes = randomBytes(2345), store = ref as unknown as { at: typeof ref.at }, real = ref.at.bind(ref);
+    const signed = await begin(ivan, bytes), named = (await row(signed.uploadId))!.linkExpiresAt;
+    const shifted = (ms: number) => { store.at = (g) => { const at = real(g); return { ...at, uploadLink: async (...a) => {
+      const link = await at.uploadLink(...a);
+      return { ...link, expiresAt: new Date(clock + 300_000 + ms).toISOString() };
+    } }; }; };
+    shifted(59_000);
+    const slow = await refusal(begin(ivan, bytes));
+    shifted(61_000);
+    const late = await refusal(begin(ivan, bytes));
+    store.at = real;
+    check("a row never says that its link ends before it does: a link that ends later than the row allows for is not handed out, and its upload keeps no place",
+      named >= Date.parse((signed as unknown as { upload: { expiresAt: string } }).upload.expiresAt) && slow === "ok" && /could not sign an upload link/.test(late) && charges.countOf(ivan) === 2, { named, slow, late, charged: charges.countOf(ivan) });
+  }
+
+  // ---- a store that takes the bytes and then never answers while the uploads are cleared ----
+  {
+    const jana = who("jana", "j"), store = ref as unknown as { empty: typeof ref.empty }, real = ref.empty.bind(ref);
+    let asked = 0;
+    store.empty = () => { asked++; return new Promise<void>(() => {}) as unknown as void; };
+    const files = [randomBytes(1111), randomBytes(2222)], started = Date.now();
+    const puts = await Promise.all(files.map((bytes) => putAll(jana, bytes)));
+    const replied = Date.now() - started, before = asked;
+    const never = await begin(jana, randomBytes(3333));
+    clock += 3 * 60 * 60 * 1000;
+    // Emptying is not asked for once the link is spent, so the rows are kept young for this sweep.
+    for (const p of puts) { const r = await dindex.upload(p.uploadId); await dindex.writeUpload(p.uploadId, r, { ...r.value!, linkExpiresAt: clock }, () => {}, "a younger link"); }
+    const from = Date.now();
+    await dsweep();
+    const swept = { ms: Date.now() - from, asked: asked - before, never: (await row(never.uploadId))?.state, charged: charges.countOf(jana, "ended") };
+    store.empty = real;
+    await dsweep();
+    check("a store that never answers holds up a commit's reply and a sweep for seconds: the sweep asks once and goes on, and the uploads stay charged until it answers",
+      puts.every((p, i) => (p.receipt as { digest: string }).digest === sha(files[i]!)) && replied < 9_000 && swept.ms < 9_000 && swept.asked === 1 && swept.never === "failed" && swept.charged >= 2 && charges.countOf(jana) === 0,
+      { replied, swept, after: charges.countOf(jana) });
+  }
+
   // ---- an upload so large that a request on its link can land after the receipt window ----
   {
     const hugo = who("hugo", "h"), bytes = randomBytes(3456), day = 24 * 60 * 60 * 1000;
@@ -885,11 +924,12 @@ try {
     const stage = () => objectServer.list(`staging/${seg}/`).filter((o) => o.key.endsWith(b.uploadId)).map((o) => o.size);
     clock += 8 * day;
     await dsweep(); await dsweep();
-    const early = { row: (await row(b.uploadId))?.state, stage: stage(), charged: charges.countOf(hugo), again: await send(b, bytes) };
+    const early = { row: (await row(b.uploadId))?.state, stage: stage(), charged: charges.countOf(hugo), again: await send(b, bytes),
+      receipt: await commit(hugo, b.uploadId).then((o) => (o as { digest: string }).digest, (e: Error) => e.message) };
     clock += 2 * day;
     await dsweep(); await dsweep();
-    check("the row of an ended upload and its stage's empty key stay past the receipt window while a request on its link can still land, uncharged, and go after that",
-      early.row === "committed" && JSON.stringify(early.stage) === "[0]" && early.charged === 0 && early.again === 412 && (await row(b.uploadId)) === undefined && stage().length === 0,
+    check("the row of an ended upload and its stage's empty key stay past the receipt window while a request on its link can still land, uncharged, a retried commit gets its receipt, and both go after that",
+      early.row === "committed" && JSON.stringify(early.stage) === "[0]" && early.charged === 0 && early.again === 412 && early.receipt === sha(bytes) && (await row(b.uploadId)) === undefined && stage().length === 0,
       { early, row: await row(b.uploadId), stage: stage() });
   }
 

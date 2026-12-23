@@ -9445,7 +9445,8 @@ direct store:
   link cannot store the bytes again. An ended upload whose bytes the server could not remove counts for the bound
   on the number of the lifecycle's uploads until they are gone, or until the space changes its store. A store-side `412` or a
   lost reply to the PUT is not proof of anything: only the store's record decides. A commit retried
-  after a lost reply returns the same `{digest, size}` for at least 7 days. Possession is written only
+  after a lost reply returns the same `{digest, size}` for at least 7 days, or until the space changes its
+  store. Possession is written only
   after the server read back a durable copy of this caller's own upload with the declared SHA-256.
 - `fetch-chunk` without `accept: ["link"]` is refused after the read check: `fetch-chunk: this
   space's store needs a client that downloads directly`. With it, the reply is `{link: {url, headers,

@@ -24,6 +24,12 @@ const unknown = (code: Code, message: string): EpEnvelopeError => new EpEnvelope
 
 /** How long past the time its bytes take a request that started in time may still land. */
 export const LATE_ARRIVAL_MS = 5 * 60 * 1000;
+/** How long the row's write and the store's signature may take. The row is written first and has to name an expiry
+ *  no earlier than the link's own, so it allows for this, and a link that ends later is not handed out. */
+const SIGNING_MS = 60 * 1000;
+/** How long clearing an ended upload waits for one answer of the store. A commit's reply and the digest's lock wait
+ *  with it, and so does a sweep. */
+const CLEAR_WAIT_MS = 5 * 1000;
 
 /** Until when an upload may still land: a request may start until its link expires, and then sends all its bytes. */
 const landsBy = (row: Pick<UploadRow, "linkExpiresAt" | "size">): number => row.linkExpiresAt + artifactSendMs(row.size) + LATE_ARRIVAL_MS;
@@ -149,15 +155,17 @@ export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { n
     const ttl = Math.min(deps.objects.direct.linkTtlSeconds, ARTIFACT_LINK_MAX_TTL_SECONDS);
     const row: UploadRow = {
       state: "open", digest: args.digest, owner: caller.owner, actor: caller.actor, uid: caller.uid, size: args.size,
-      name: args.name, mediaType: args.mediaType, linkExpiresAt: now + ttl * 1000, deadline: now + ARTIFACT_STAGE_TTL_MS + artifactSendMs(args.size),
+      name: args.name, mediaType: args.mediaType, linkExpiresAt: now + ttl * 1000 + SIGNING_MS, deadline: now + ARTIFACT_STAGE_TTL_MS + artifactSendMs(args.size),
       configId: deps.objects.direct.configId, generation: generation!,
     };
     const created = await deps.index.writeUpload(uploadId, { value: undefined, expect: 0 }, row, (w) => { guard(w); rowSent = true; }, "the upload row");
     if (created === undefined) throw notExecuted("unavailable", "put-begin: the upload id was taken; retry");
     deps.charges.settle(uploadId);
     let upload;
-    try { upload = await deps.objects.direct.at(generation!).uploadLink(uploadId, args.digest, args.size); }
-    catch { await dropUpload(deps, uploadId, guard); throw unknown("unavailable", "put-begin: the store could not sign an upload link; retry"); }
+    try {
+      upload = await deps.objects.direct.at(generation!).uploadLink(uploadId, args.digest, args.size);
+      if (!(Date.parse(upload.expiresAt) <= row.linkExpiresAt)) throw new Error("the link ends later than its row says");
+    } catch { await dropUpload(deps, uploadId, guard); throw unknown("unavailable", "put-begin: the store could not sign an upload link; retry"); }
     const out: ArtifactsPutBeginOutput = { uploadId, upload };
     if (!fits(out)) { await dropUpload(deps, uploadId, guard); throw unknown("failed-precondition", `put-begin: ${DIRECT.linkTooBig}`); }
     reply("the put-begin reply");
@@ -199,25 +207,37 @@ type ClearDeps = Pick<DirectDeps, "index" | "charges" | "now" | "objects">;
  *  and `unknown` when the index does not say. */
 export type CopyStanding = "kept" | "stray" | "unknown";
 
+class NoAnswer extends Error {}
+
+/** `work`, or a {@link NoAnswer} once it took {@link CLEAR_WAIT_MS}. What the store does later still counts only once
+ *  it is asked again: both removals can be repeated. */
+async function answered(work: Promise<void>): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try { await Promise.race([work, new Promise<never>((_, refuse) => { timer = setTimeout(() => refuse(new NoAnswer()), CLEAR_WAIT_MS); })]); }
+  finally { clearTimeout(timer); }
+}
+
 /** Remove what an ended upload left in the store: the bytes of its stage, and its copy when that is a stray. Its row
  *  says `left` from its end until both are settled. That long it is charged, and a later sweep, by whichever daemon,
- *  tries again. `standing` judges the copy. With no pointer only the sweep can, so it passes its own. */
-export async function clearUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard, standing = (row: UploadRow) => copyByPointer(deps, uploadId, row)): Promise<void> {
+ *  tries again. `standing` judges the copy. With no pointer only the sweep can, so it passes its own. Returns false
+ *  when the store did not answer in time. */
+export async function clearUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard, standing = (row: UploadRow) => copyByPointer(deps, uploadId, row)): Promise<boolean> {
   try {
     const r = await deps.index.upload(uploadId);
-    if (r.value === undefined || !endedRow(r.value)) return;
+    if (r.value === undefined || !endedRow(r.value)) return true;
     const { left, ...row } = r.value;
     if (left) {
       deps.charges.end(uploadId, { owner: row.owner, actor: row.actor, uid: row.uid }, row.size, deps.now());
       const at = deps.objects.direct.at(row.generation);
-      await (stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard));
+      await answered(stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard));
       const copy = row.verified === undefined ? undefined : await standing(row);
-      if (copy === "unknown") return;
-      if (copy === "stray") await at.removeDurable(row.digest, uploadId, guard);
-      if ((await deps.index.writeUpload(uploadId, r, row, guard, "the cleared upload")) === undefined) return;
+      if (copy === "unknown") return true;
+      if (copy === "stray") await answered(at.removeDurable(row.digest, uploadId, guard));
+      if ((await deps.index.writeUpload(uploadId, r, row, guard, "the cleared upload")) === undefined) return true;
     }
-  } catch { return; }
+  } catch (e) { return !(e instanceof NoAnswer); }
   deps.charges.release(uploadId);
+  return true;
 }
 
 async function copyByPointer(deps: Pick<DirectDeps, "index">, uploadId: string, row: UploadRow): Promise<CopyStanding> {
