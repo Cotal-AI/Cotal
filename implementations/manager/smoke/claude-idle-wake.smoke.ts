@@ -54,7 +54,7 @@ try {
   writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
   chmodSync(claude, 0o700);
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
-  const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-no-channel-mods-off"];
+  const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off"];
   for (const name of names) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -99,6 +99,8 @@ try {
     for (const name of names.slice(0, 4)) assert.equal(started.get(name)?.ok, true, `${name} starts with a proven idle wake`);
     assert.equal(started.get("idle-command-old-no-channel")?.ok, false);
     assert.match(started.get("idle-command-old-no-channel")?.error ?? "", /older than 2\.1\.330.*Upgrade Claude Code/s);
+    assert.equal(started.get("idle-command-mismatch-no-channel")?.ok, false);
+    assert.match(started.get("idle-command-mismatch-no-channel")?.error ?? "", /mod is 0\.0\.0-mismatch and the server is .*reload the plugin or restart the session/s);
     assert.equal(started.get("idle-no-channel-mods-off")?.ok, false);
     assert.match(started.get("idle-no-channel-mods-off")?.error ?? "", /command reader did not attach.*Enable Claude Code modules/s);
 

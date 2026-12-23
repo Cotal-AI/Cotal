@@ -17,6 +17,7 @@ import { openCommandFeed, type CommandFeed } from "./command-feed.js";
 import type { ModDelta } from "./command-frames.js";
 import { claudeForkSource, type ClaudeTurnState } from "./fork-source.js";
 import { createClaudeHandle, createWakePolicy, type WakePolicy } from "./hooks.js";
+import { armManagedWakeReport, managedWake, watchManagedWake } from "./managed-wake.js";
 import { claudeNaming } from "./naming.js";
 import { createClaudePrompts, launchedSessionHooks } from "./prompts.js";
 import { claudeLocalStore } from "./saved-session-record.js";
@@ -26,8 +27,6 @@ import type { ClaudeHandoffState, ClaudeSupervisorSurface, ClaudeWorkerHandle } 
 
 export const WORKER_API_VERSION = 1;
 export { connectorVersion };
-
-const CLAUDE_WAKE_META_KEY = "ai.cotal.claude.idle-wake";
 
 function buildWorkerFork(
   env: NodeJS.ProcessEnv,
@@ -55,6 +54,11 @@ function buildWorkerFork(
   });
 }
 
+function stopManagedWake(stopReport: (() => void) | undefined, stopWatch: (() => void) | undefined): void {
+  stopReport?.();
+  stopWatch?.();
+}
+
 export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: ClaudeHandoffState): ClaudeWorkerHandle {
   const { env, config, warn } = surface;
   let channelActive = handoff ? handoff.negotiated.claudeChannel : surface.negotiated.claudeChannel;
@@ -64,45 +68,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   let plane: ClaudeEventPlane | undefined;
   let swapDraining = false;
   let commandReaderWatchStop: (() => void) | undefined;
-  let wakeProofTimer: ReturnType<typeof setTimeout> | undefined;
-  let wakeFailureSince: number | undefined;
-  let wakeConditionSet = false;
-
-  const reportWakeProof = (): void => {
-    const status = feed?.readerStatus();
-    void agent.setCardMeta({ [CLAUDE_WAKE_META_KEY]: {
-      connectorVersion: connectorVersion(),
-      ...(status?.claudeVersion ? { harnessVersion: status.claudeVersion } : {}),
-      commandReader: status?.attached ? "attached" : "not-attached",
-    } }).catch(() => {});
-    if (status?.attached) {
-      clearTimeout(wakeProofTimer);
-      wakeProofTimer = undefined;
-      wakeFailureSince = undefined;
-      if (wakeConditionSet && agent.connected && agent.status !== "working") {
-        wakeConditionSet = false;
-        void agent.setCondition(null).catch(() => {});
-      }
-      return;
-    }
-    const reason = status?.reason ?? "the command reader did not attach; idle wake depends on Claude channel admission";
-    wakeFailureSince ??= Date.now();
-    if (agent.connected) {
-      wakeConditionSet = true;
-      void agent.setCondition({ code: "failed", source: "claude-idle-wake", message: reason, since: wakeFailureSince }).catch(() => {});
-    }
-  };
-
-  const commandWake = (): ((text: string) => Promise<void>) | undefined => {
-    const current = feed;
-    if (!current || current.unsupported() !== undefined) return undefined;
-    return async (text: string): Promise<void> => {
-      const answer = await current.request({ op: "wake", text });
-      if (answer.op === "error") throw new Error(answer.reason);
-      if (answer.op !== "wake") throw new Error(`the command mod answered a wake request with ${answer.op}`);
-      if (answer.outcome === "refused") throw new Error(answer.reason);
-    };
-  };
+  let stopWakeReport: (() => void) | undefined;
 
   const claude = createClaudeHandle({
     env,
@@ -135,6 +101,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     ...(handoff ? { handoff: handoff.agent } : {}),
   });
   const turns = commandTurns(agent);
+  const managed = managedWake(agent, surface.claudePid, () => channelActive, () => feed);
   plane = armed ? createClaudeEventPlane(agent, config, env) : undefined;
   events = plane?.events;
 
@@ -149,7 +116,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     handoff ? { session: handoff.session, turnOpen: handoff.turnOpen } : undefined,
   );
 
-  wake = createWakePolicy(agent, (params) => surface.notifyChannel(params), warn, commandWake);
+  wake = createWakePolicy(agent, (params) => surface.notifyChannel(params), warn, managed.commandWake);
   wake.setChannelActive(channelActive);
 
   const specs = cotalToolSpecs(config, "claude-code", env, undefined, claude.inboxDeliveryNote);
@@ -159,7 +126,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   const openCommandSocket = async (): Promise<void> => {
     if (surface.claudePid === undefined) return;
     feed = await openCommandFeed(surface.claudePid, { warn });
-    commandReaderWatchStop = feed.watch(() => { wake?.commandReaderChanged(); reportWakeProof(); });
+    commandReaderWatchStop = watchManagedWake(feed, () => wake, managed.report);
     if (plane) feed.stream((list: ModDelta[]) => plane.deltas(list), (edge) => plane.compaction(edge), () => plane.feedLost());
   };
 
@@ -167,29 +134,17 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     version: connectorVersion(),
     get capabilities() { return { claudeChannel: channelActive }; },
     agent,
-    wakeStatus: () => {
-      const reader = feed?.readerStatus() ?? { attached: false, awaiting: surface.claudePid !== undefined };
-      return {
-        connectorVersion: connectorVersion(),
-        channelActive,
-        commandReaderAttached: reader.attached,
-        commandReaderAwaiting: reader.awaiting,
-        ...(reader.claudeVersion ? { claudeVersion: reader.claudeVersion } : {}),
-        ...(reader.reason ? { commandReaderReason: reader.reason } : {}),
-      };
-    },
+    wakeStatus: managed.status,
     async start(): Promise<void> {
       await openCommandSocket();
       void agent.start().catch((error) => surface.startRefused(error));
-      wakeProofTimer = setTimeout(reportWakeProof, 15_000);
-      wakeProofTimer.unref?.();
+      stopWakeReport = armManagedWakeReport(managed.report);
     },
     async startFromHandoff(): Promise<void> {
       await openCommandSocket();
       void agent.start().catch(() => {}); // The readiness wait below reports the refusal.
       await agent.waitUntilConnected(15_000);
-      wakeProofTimer = setTimeout(reportWakeProof, 15_000);
-      wakeProofTimer.unref?.();
+      stopWakeReport = armManagedWakeReport(managed.report);
     },
     async callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
       const spec = byName.get(name);
@@ -218,9 +173,8 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     cancelSwapDrain(): void { swapDraining = false; },
     async suspendForHandoff(): Promise<ClaudeHandoffState> {
       prompts.sessionEnd();
-      clearTimeout(wakeProofTimer);
+      stopManagedWake(stopWakeReport, commandReaderWatchStop);
       plane?.stop();
-      commandReaderWatchStop?.();
       feed?.close();
       wake?.stop();
       await events?.close();
@@ -237,9 +191,8 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     },
     async abortSwap(): Promise<void> {
       prompts.sessionEnd();
-      clearTimeout(wakeProofTimer);
+      stopManagedWake(stopWakeReport, commandReaderWatchStop);
       plane?.stop();
-      commandReaderWatchStop?.();
       feed?.close();
       wake?.stop();
       await events?.close().catch(() => {});
@@ -247,9 +200,8 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     },
     async close(): Promise<void> {
       prompts.sessionEnd();
-      clearTimeout(wakeProofTimer);
+      stopManagedWake(stopWakeReport, commandReaderWatchStop);
       plane?.stop();
-      commandReaderWatchStop?.();
       feed?.close();
       wake?.stop();
       await events?.close().catch(() => {});

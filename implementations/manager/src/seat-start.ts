@@ -2,7 +2,7 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkillStack, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type UserAuthLaunch } from "@cotal-ai/core";
+import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkillStack, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, resolveSkillStacks, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
@@ -168,6 +168,31 @@ export class SeatStart {
   private withIssuer<T>(fn: (i: { store: IssuedStore; accepted: KV }) => Promise<T>): Promise<T> { return this.deps.withIssuer(fn); }
   private withLifecycleExecutor<T>(pin: { owner: string; actor: string; lifecycleUid: string; alias: string }, fn: (t: LifecycleStateTransport) => Promise<T>): Promise<T> { return this.deps.withLifecycleExecutor(pin, fn); }
   private withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>): Promise<T> { return this.deps.withProvisioner(fn); }
+
+  private startupDiagnostics(startup: StartupOutcome, wake: Awaited<ReturnType<typeof controlWakeStatus>> | undefined) {
+    return {
+      connectorVersion: wake?.connectorVersion ?? "unknown",
+      startupOutcome: startup,
+      promptMatched: startup === "confirmed",
+      commandReaderAttached: wake?.commandReaderAttached === true,
+      ...(wake?.claudeVersion ? { harnessVersion: wake.claudeVersion } : {}),
+      ...(wake?.commandReaderReason ? { commandReaderReason: wake.commandReaderReason } : {}),
+    };
+  }
+
+  private async recordIdleWake(managed: ManagedAgent, startup: StartupOutcome, launchedAt: number, readinessTimeoutMs: number, hooks?: SpawnHooks): Promise<ControlReply | undefined> {
+    const wake = managed.control ? (startup === "ready"
+      ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS))
+      : await controlWakeStatus(managed.control).catch(() => undefined)) : undefined;
+    managed.startupDiagnostics = this.startupDiagnostics(startup, wake);
+    if (startup !== "ready" || wake?.commandReaderAttached) return undefined;
+    const reason = wake?.commandReaderReason ?? "the command reader did not attach before the startup bound ended";
+    const error = `${managed.name} joined, but it has no proven idle wake: channels were not confirmed and ${claudeWakeRemedy(reason)}`;
+    this.watchExit(managed);
+    this.stopAndTrack(managed, "idle-wake-unavailable");
+    await hooks?.onOutcome?.({ kind: "failed", data: { error } });
+    return { ok: false, error };
+  }
 
   // The SeatLaunch methods startActive calls, under their SeatLaunch names.
   private checkSpawnCwd(...args: Parameters<SeatLaunch["checkSpawnCwd"]>): ReturnType<SeatLaunch["checkSpawnCwd"]> { return this.launch.checkSpawnCwd(...args); }
@@ -1225,35 +1250,8 @@ export class SeatStart {
           await hooks?.onOutcome?.({ kind: "failed", data: { error } });
           return { ok: false, error };
         }
-        if (startup === "ready") {
-          const wake = managed.control ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS)) : undefined;
-          managed.startupDiagnostics = {
-            connectorVersion: wake?.connectorVersion ?? "unknown",
-            startupOutcome: startup,
-            promptMatched: false,
-            commandReaderAttached: wake?.commandReaderAttached === true,
-            ...(wake?.claudeVersion ? { harnessVersion: wake.claudeVersion } : {}),
-            ...(wake?.commandReaderReason ? { commandReaderReason: wake.commandReaderReason } : {}),
-          };
-          if (!wake?.commandReaderAttached) {
-            const reason = wake?.commandReaderReason ?? "the command reader did not attach before the startup bound ended";
-            const error = `${name} joined, but it has no proven idle wake: channels were not confirmed and ${claudeWakeRemedy(reason)}`;
-            this.watchExit(managed);
-            this.stopAndTrack(managed, "idle-wake-unavailable");
-            await hooks?.onOutcome?.({ kind: "failed", data: { error } });
-            return { ok: false, error };
-          }
-        } else {
-          const wake = managed.control ? await controlWakeStatus(managed.control).catch(() => undefined) : undefined;
-          managed.startupDiagnostics = {
-            connectorVersion: wake?.connectorVersion ?? "unknown",
-            startupOutcome: startup,
-            promptMatched: startup === "confirmed",
-            commandReaderAttached: wake?.commandReaderAttached === true,
-            ...(wake?.claudeVersion ? { harnessVersion: wake.claudeVersion } : {}),
-            ...(wake?.commandReaderReason ? { commandReaderReason: wake.commandReaderReason } : {}),
-          };
-        }
+        const wakeRefusal = await this.recordIdleWake(managed, startup, launchedAt, readinessTimeoutMs, hooks);
+        if (wakeRefusal) return wakeRefusal;
       }
       if (managed.launch.carried) {
         const refused = await this.sessionRecovery.refuseCarriedFork(managed, readinessTimeoutMs);

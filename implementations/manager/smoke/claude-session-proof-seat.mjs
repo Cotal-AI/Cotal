@@ -30,6 +30,7 @@ import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
+import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 
 const args = process.argv.slice(2);
 const flag = (name) => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
@@ -107,8 +108,8 @@ send({ method: "notifications/initialized" });
 
 if (commandReader) {
   const commandDir = join(tmpdir(), `cotal-claude-cmd-${process.getuid()}`);
-  const connectorVersion = JSON.parse(readFileSync(join(flag("--plugin-dir"), ".claude-plugin", "plugin.json"), "utf8")).version;
   const claudeVersion = name === "idle-command-old-no-channel" ? "2.1.329" : "2.1.330";
+  const modVersion = name === "idle-command-mismatch-no-channel" ? "0.0.0-mismatch" : CONNECTOR_VERSION;
   const commandWakes = [];
   const answer = (route, frame) => {
     const socket = createConnection(route, () => socket.write(`${JSON.stringify(frame)}\n`));
@@ -131,7 +132,7 @@ if (commandReader) {
     const entry = readdirSync(commandDir).find((file) => file.startsWith(`${process.pid}-`) && file.endsWith(".sock"));
     if (!entry) return false;
     const route = join(commandDir, entry);
-    const reader = createConnection(route, () => reader.write(`${JSON.stringify({ op: "hello", mod: connectorVersion, claude: claudeVersion })}\n`));
+    const reader = createConnection(route, () => reader.write(`${JSON.stringify({ op: "hello", mod: modVersion, claude: claudeVersion })}\n`));
     createInterface({ input: reader }).on("line", (line) => {
       const request = JSON.parse(line);
       if (request.op !== "wake") return;
