@@ -15,7 +15,7 @@ import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, pa
 import { custodyRoot } from "./runtime/custodial-pty.js";
 import { RetainedAgentRefusalError } from "./remote-authority.js";
 import type { ReleaseOutcome } from "@cotal-ai/seat";
-import { requireRuntimeReap } from "./runtime/index.js";
+import { requireRuntimeReap, type CustodialRuntime } from "./runtime/index.js";
 import { recordsItsStop, unendedRecorded } from "./runtime/linux-stop.js";
 import type { AgentHandle } from "./runtime/index.js";
 import type { ManagedAgent } from "./seat-types.js";
@@ -849,7 +849,7 @@ export class Preservation {
     name: string,
     reference: RuntimeReference,
     quiet: boolean,
-    runtime: ReturnType<Preservation["runtimeFor"]>,
+    runtime: CustodialRuntime,
   ): Promise<AgentHandle | "retry"> {
     try {
       return await runtime.adopt(reference);
