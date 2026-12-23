@@ -8,7 +8,7 @@ import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
 import { writeRetainedControlRecord } from "./control-custody.js";
-import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus } from "./control-wake-status.js";
+import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, setControlWakeChannel } from "./control-wake-status.js";
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
@@ -181,12 +181,17 @@ export class SeatStart {
   }
 
   private async recordIdleWake(managed: ManagedAgent, startup: StartupOutcome, launchedAt: number, readinessTimeoutMs: number, hooks?: SpawnHooks): Promise<ControlReply | undefined> {
+    let channelUpdate: string | undefined;
+    if (managed.control && (startup === "ready" || startup === "confirmed")) try {
+      await setControlWakeChannel(managed.control, startup === "confirmed");
+    } catch (error) { channelUpdate = rejectionText(error); }
     const wake = managed.control ? (startup === "ready"
       ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS))
       : await controlWakeStatus(managed.control).catch(() => undefined)) : undefined;
     managed.startupDiagnostics = this.startupDiagnostics(startup, wake);
     if (startup !== "ready" || wake?.commandReaderAttached) return undefined;
-    const reason = wake?.commandReaderReason ?? "the command reader did not attach before the startup bound ended";
+    const reason = channelUpdate ? `the connector did not accept the startup Channel state: ${channelUpdate}`
+      : wake?.commandReaderReason ?? "the command reader did not attach before the startup bound ended";
     const error = `${managed.name} joined, but it has no proven idle wake: channels were not confirmed and ${claudeWakeRemedy(reason)}`;
     this.watchExit(managed);
     this.stopAndTrack(managed, "idle-wake-unavailable");

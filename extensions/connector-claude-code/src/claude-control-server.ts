@@ -144,6 +144,11 @@ export function startClaudeControlServer(endpoint: ControlEndpoint, deps: Claude
     }
     if (op === "version") { sendSealed(sock, seal, { ok: true, version: worker.version }); return; }
     if (op === "wake-status") { sendSealed(sock, seal, { ok: true, ...worker.wakeStatus() }); return; }
+    if (op === "wake-channel" && typeof frame.active === "boolean") {
+      worker.setChannelActive(frame.active);
+      sendSealed(sock, seal, { ok: true });
+      return;
+    }
     if (op === "quiesce") {
       const reply: QuiesceReply = worker.quiesce();
       sendSealed(sock, seal, reply);

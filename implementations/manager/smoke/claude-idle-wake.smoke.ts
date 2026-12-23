@@ -134,7 +134,7 @@ try {
     assert.equal(busy.filter((entry) => entry.commandWake).length, 2, "busy delivery waits for the next turn instead of interrupting");
 
     type StatusRow = { name: string; startupNotice?: string; condition?: { source?: string; message?: string }; presenceIdentityVerified?: boolean; startupDiagnostics?: { startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; harnessVersion?: string; connectorVersion: string } };
-    type Managed = { control?: Parameters<typeof controlWakeStatus>[0] };
+    type Managed = { control?: Parameters<typeof controlWakeStatus>[0]; lifecycleUid: string };
     const managerView = manager as unknown as { agents: Map<string, Managed>; ep: { getRoster: () => unknown[]; presenceView: () => unknown }; list(): StatusRow[] };
     const readerGone = async (name: string): Promise<boolean> => {
       if (!entries().some((entry) => entry.seat === name && entry.commandReaderDropped)) return false;
@@ -154,9 +154,21 @@ try {
     assert.ok(noChannelRows[0]?.startupDiagnostics?.connectorVersion);
     writeFileSync(join(root, "drop-reader-idle-command-drop-no-channel"), "");
     assert.ok(await until(() => readerGone("idle-command-drop-no-channel"), 10_000), "the command server observes its reader leave");
-    assert.ok(await until(() => managerView.list().some((item) => item.name === "idle-command-drop-no-channel" &&
-      item.startupNotice?.includes("no proven idle wake") && item.condition?.source === "claude-idle-wake"), 60_000),
-    "the Manager projection reports the published condition after both idle-wake paths disappear");
+    const dropped = managerView.agents.get("idle-command-drop-no-channel")!;
+    assert.ok(await until(() => row("idle-command-drop-no-channel")?.condition?.source === "claude-idle-wake", 60_000),
+      `the seat publishes its raw idle-wake condition: ${JSON.stringify(row("idle-command-drop-no-channel")?.condition)}`);
+    const raw = row("idle-command-drop-no-channel")!;
+    assert.equal(raw.lifecycleUid, dropped.lifecycleUid, "the raw idle-wake condition belongs to this lifecycle");
+    assert.match(raw.condition?.message ?? "", /command reader.*channel admission is off/i);
+    assert.ok(await until(() => {
+      const seen = managerView.ep.getRoster() as Array<{ card: { id: string; name: string }; lifecycleUid?: string; condition?: { source?: string } }>;
+      return (managerView.ep.presenceView() as { state?: string }).state === "current" && seen.some((item) =>
+        item.card.id === raw.card.id && item.lifecycleUid === dropped.lifecycleUid && item.condition?.source === "claude-idle-wake");
+    }, 60_000), `the Manager accepts the exact current raw condition: ${JSON.stringify({ view: managerView.ep.presenceView(), roster: managerView.ep.getRoster() })}`);
+    const projected = managerView.list().find((item) => item.name === "idle-command-drop-no-channel")!;
+    assert.equal(projected.presenceIdentityVerified, true);
+    assert.equal(projected.condition?.source, "claude-idle-wake", `the list row projects the condition: ${JSON.stringify(projected.condition)}`);
+    assert.match(projected.startupNotice ?? "", /no proven idle wake/, `the list row projects the notice: ${JSON.stringify(projected.startupNotice)}`);
     writeFileSync(join(root, "drop-reader-idle-command-channel"), "");
     assert.ok(await until(() => readerGone("idle-command-channel"), 10_000), "the command server observes the Channel seat's reader leave");
     assert.ok(managerView.list().some((item) => item.name === "idle-command-channel" && item.startupNotice === undefined && item.condition?.source !== "claude-idle-wake"),

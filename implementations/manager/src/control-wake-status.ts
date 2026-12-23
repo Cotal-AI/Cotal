@@ -36,6 +36,15 @@ export async function controlWakeStatus(endpoint: ControlEndpoint, timeoutMs = C
   };
 }
 
+/** Tell a managed Claude seat what its startup watch established about Channel admission. */
+export async function setControlWakeChannel(endpoint: ControlEndpoint, active: boolean): Promise<void> {
+  const raw = await controlCall(endpoint, { op: "wake-channel", active }, { timeoutMs: CLAUDE_WAKE_STATUS_MAX_WAIT_MS, maxReplyBytes: MAX_REPLY_BYTES });
+  let reply: Record<string, unknown>;
+  try { reply = JSON.parse(raw) as Record<string, unknown>; }
+  catch { throw new Error("idle-wake channel update returned malformed JSON"); }
+  if (reply.ok !== true) throw new Error("idle-wake channel update was refused");
+}
+
 /** Wait within the launch's existing 35-second outcome window for a reader to attach or refuse. */
 export async function awaitControlWakeStatus(endpoint: ControlEndpoint, deadline: number): Promise<ClaudeWakeStatus | undefined> {
   for (;;) {
