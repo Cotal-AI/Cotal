@@ -185,7 +185,7 @@ async function claimIfUnheld(deps: Pass, digest: string): Promise<boolean> {
   const p = await liveRow<PointerRow>(deps.kv.possess, directPointerKey(digest));
   if (p === undefined || p.value.state !== "kept") return false;
   if (await attached(deps, digest, p.value.epoch)) return false;
-  // A reservation holds only at the pointer's epoch, and only until its deadline (the sweep's pass 2
+  // A reservation holds only at the pointer's epoch, and only until its deadline (the sweep's pass 1
   // deletes a lapsed one and emits its audit event).
   for (const e of (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).filter(isStored)) {
     if (e.operation === "REFUSED") return false;

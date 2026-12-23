@@ -9412,10 +9412,10 @@ attachment does, and it consumes the reservation as a confirm does. A digest wit
 attachment or share and no live reservation is removed, with its possession rows; a re-put after that is a new
 commit, and an old possession row never authorizes it. When a reservation lapses for a commit that
 finished, and no attachment or share is recorded as made from that commit, the server emits the audit event
-`artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. When no record names that commit and the
-server cannot read one that may, or the possession row, it does not emit that event. The reference then
-emits `artifact.undecided-commit` with the same fields. It emits both as a named line in the daemon's log;
-no audit stream carries them.
+`artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. When no record names that commit and a value
+the server did not write stands in the place of one that may, or of the possession row, it does not emit that
+event. The reference then emits `artifact.undecided-commit` with the same fields. It emits both as a named
+line in the daemon's log; no audit stream carries them.
 
 **Direct path (revision 3).** A store MAY take bytes directly. On such a store no artifact byte
 passes through the server or the broker, and the server signs short-lived links after the same checks

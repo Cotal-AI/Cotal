@@ -78,13 +78,14 @@ export async function channelHolds(attach: IndexRows): Promise<Map<string, (Atta
 }
 
 /** Whether an attachment or a share of `digest`, ended or not, was made from the commit that `reservationId`
- *  belongs to. Undefined when none says so and one of them cannot be read. By scans, as the sweep reads. */
+ *  belongs to. Undefined when none says so and one of them cannot be read. A row this service wrote for another
+ *  store says what it says here too. By scans, as the sweep reads. */
 export async function attachedFrom(attach: IndexRows, digest: string, reservationId: string): Promise<boolean | undefined> {
-  const rows = await attach.scan(digestSharesFilter(digest));
+  const rows = await attach.scan(digestSharesFilter(digest), { anyStore: true });
   for (const idx of (await attach.scan(digestIndexFilter(digest))).filter(isStored)) {
     let place: string;
     try { place = indexKeyPlace(digest, idx.key); } catch { continue; }
-    const row = await attach.one(attachmentKey(place, digest));
+    const row = await attach.one(attachmentKey(place, digest), { anyStore: true });
     if (row !== undefined) rows.push(row);
   }
   if (rows.some((e) => e.operation === "PUT" && e.json<AttachmentRow>().reservationId === reservationId)) return true;

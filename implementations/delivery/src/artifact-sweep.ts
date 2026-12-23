@@ -8,11 +8,11 @@
  *     principal's possession row carries the same `reservationId` (S20) and no attachment or share was
  *     made from that commit: a daemon that stopped between an attachment and its last step leaves the
  *     reservation too. Both are read before the delete, and before pass 2 removes any row: a reservation
- *     lapses long before an attachment made from its commit does. When none of the
- *     rows says so and one of them, or the possession row, cannot be read, that is not known and never will
- *     be, since a value that fails its tag stays that way: it emits `artifact.undecided-commit` instead. On a store that takes bytes directly
- *     the event is the same, and the delete is made at the revision this pass read, so a re-put's fresh
- *     reservation is never taken.
+ *     lapses long before an attachment made from its commit does. A row written for another store counts
+ *     like any other here. When no attachment or share names the commit and one of them, or the possession
+ *     row, fails its tag, that is not known and never will be, since such a value stays that way: it emits
+ *     `artifact.undecided-commit` instead. On a store that takes bytes directly the events are the same,
+ *     and the delete is made at the revision this pass read, so a re-put's fresh reservation is never taken.
  *  2. An attachment past `expiresAt` and not pinned becomes a tombstone (`state: expired`), so the next
  *     fetch says `artifact expired`; a tombstone 14 days past its own `expiresAt` is deleted, channel row
  *     first, then its index row (S19).
@@ -40,7 +40,7 @@ import type { DirectSweepReport } from "./artifact-direct-sweep.js";
 
 /** The audit event a lapsed reservation of a finished commit emits. */
 export const UNCONFIRMED_COMMIT_EVENT = "artifact.unconfirmed-commit";
-/** Emitted in its place when a row that would tell cannot be read. */
+/** Emitted in its place when no row names the commit and a value that may have fails its tag. */
 export const UNDECIDED_COMMIT_EVENT = "artifact.undecided-commit";
 
 export interface SweepDeps {
@@ -54,7 +54,7 @@ export interface SweepDeps {
   fence: (what: string) => void;
   /** On a direct store, its passes (`artifact-direct-sweep.ts`), run in place of passes 3 and 4. */
   direct?: (now: number) => Promise<DirectSweepReport>;
-  /** One `artifact.unconfirmed-commit` event. */
+  /** One audit event for a lapsed reservation. */
   emit: (event: { event: typeof UNCONFIRMED_COMMIT_EVENT | typeof UNDECIDED_COMMIT_EVENT; digest: string; principal: string; lifecycleUid: string }) => void;
   now?: () => number;
   /** Ordered test barriers, awaited under the digest lock: after the reclaim decision, and between the
@@ -93,10 +93,10 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       if (cur?.operation !== "PUT") return;
       const live = cur.json<ReservationRow>();
       if (live.deadline > now) return;
-      const possession = await deps.kv.possess.one(e.key);
-      const held = possession?.operation === "PUT" ? possession.json<PossessionRow>() : undefined;
-      const finished = possession?.operation === "REFUSED" ? undefined : held?.reservationId === live.reservationId;
-      const used = finished === true ? await attachedFrom(deps.kv.attach, k.digest, live.reservationId) : finished === false ? true : undefined;
+      const possession = await deps.kv.possess.one(e.key, { anyStore: true });
+      const finished = possession?.operation === "REFUSED" ? undefined
+        : possession?.operation === "PUT" && possession.json<PossessionRow>().reservationId === live.reservationId;
+      const used = finished === false ? undefined : await attachedFrom(deps.kv.attach, k.digest, live.reservationId);
       const guard = () => deps.fence("the reservation delete");
       // A direct store deletes at the revision observed, so a re-put's fresh hold is never taken.
       if (deps.direct !== undefined) {
@@ -104,8 +104,10 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         catch (err) { if (isCasLoss(err)) return; throw err; }
       } else await deps.kv.reserve.delete(e.key, { guard });
       report.reservationsDeleted++;
-      if (used !== true) deps.emit({ event: used === false ? UNCONFIRMED_COMMIT_EVENT : UNDECIDED_COMMIT_EVENT, digest: k.digest, principal: k.principal, lifecycleUid: k.lifecycleUid });
-      if (used === false) report.unconfirmedCommits++;
+      if (finished === false || used === true) return;
+      const unconfirmed = finished === true && used === false;
+      deps.emit({ event: unconfirmed ? UNCONFIRMED_COMMIT_EVENT : UNDECIDED_COMMIT_EVENT, digest: k.digest, principal: k.principal, lifecycleUid: k.lifecycleUid });
+      if (unconfirmed) report.unconfirmedCommits++;
     });
   }
 

@@ -41,7 +41,7 @@ import { directSweep } from "../src/artifact-direct-sweep.js";
 import { ArtifactIndex, type AttachmentRow } from "../src/artifact-index.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
 import { attachmentKey, digestSharesFilter, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
-import { sweepOnce, UNCONFIRMED_COMMIT_EVENT } from "../src/artifact-sweep.js";
+import { sweepOnce, UNCONFIRMED_COMMIT_EVENT, UNDECIDED_COMMIT_EVENT } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ServeScope } from "../src/endpoint-bind.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
@@ -307,8 +307,8 @@ async function run(kind: Kind): Promise<void> {
     objects = o;
     directPass = (now) => directSweep({ objects: o, index, kv: sweepKv, charges: new DirectCharges(), locks: new DigestLocks(), fence: () => {}, now, log: () => {} });
   } else objects = new ArtifactObjects(data, space, sweeper);
-  const unconfirmed: string[] = [], undecided: string[] = [];
-  const sweep = (offset: number) => sweepOnce({ space, objects, kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: (e) => { (e.event === UNCONFIRMED_COMMIT_EVENT ? unconfirmed : undecided).push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
+  const unconfirmed: string[] = [], events: string[] = [];
+  const sweep = (offset: number) => sweepOnce({ space, objects, kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: (e) => { events.push(JSON.stringify(e)); if (e.event === UNCONFIRMED_COMMIT_EVENT) unconfirmed.push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
 
   // ---- the handlers, held inside the digest's lock ----
   const index = new ArtifactIndex(await servedIndex(data, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE));
@@ -390,13 +390,22 @@ async function run(kind: Kind): Promise<void> {
   const held = await put(ann, randomBytes(900)), dropped = await put(ann, randomBytes(901));
   const holds = await share(ann, op(held, ben)), drops = await share(ann, op(dropped, ben));
   await unshareArtifact(ben.ep, { digest: dropped, ref: drops.ref });
-  // A value that the daemon did not write in the place of a share, beside a share that can be read, and in the place of a possession.
-  const noShare = await stopped(), oneOfTwo = await stopped(), noPossession = await put(ann, randomBytes(45));
+  // A value that the daemon did not write: in the place of a share, beside a share that can be read, in the place
+  // of a possession, and there beside a share that can be read.
+  const noShare = await stopped(), oneOfTwo = await stopped(), noPossession = await put(ann, randomBytes(45)), shareOnly = await stopped();
   for (const [ref, d] of [[noShare.o.ref, noShare.d], ["cd".repeat(16), oneOfTwo.d]] as const) await shares.put(attachmentKey(sharePlace(ref), d), "not a row");
-  await (await new Kvm(sweeper).open(artifactPossessBucket(space))).put(principalDigestKey(noPossession, as(ann)), "not a row");
+  const possessions = await new Kvm(sweeper).open(artifactPossessBucket(space));
+  for (const d of [noPossession, shareOnly.d]) await possessions.put(principalDigestKey(d, as(ann)), "not a row");
+  // Rows that the daemon wrote for another store: a share, and the possession of an upload that nothing used.
+  const otherShare = await stopped(), otherPossession = await put(ann, randomBytes(46)), elsewhere = await servedIndex(sweeper, space, store, "another-store");
+  for (const [bucket, key] of [["attach", attachmentKey(sharePlace(otherShare.o.ref), otherShare.d)], ["possess", principalDigestKey(otherPossession, as(ann))]] as const)
+    await elsewhere[bucket].put(key, (await sweepKv[bucket].one(key))!.json<object>(), { guard: () => {} });
+  const judged = { noShare: noShare.d, oneOfTwo: oneOfTwo.d, noPossession, shareOnly: shareOnly.d, otherShare: otherShare.d, otherPossession };
   await sweep(ARTIFACT_RESERVATION_TTL_MS + HOUR);
-  cell("where the record that would tell cannot be read the sweep says that it is not known, and never that nothing used the upload; a record that can be read and tells is enough",
-    noShare.left && oneOfTwo.left && JSON.stringify([...undecided].sort()) === JSON.stringify([noShare.d, noPossession].sort()) && ![noShare.d, noPossession, oneOfTwo.d].some((d) => unconfirmed.includes(d)), { undecided, unconfirmed });
+  const told = Object.fromEntries(await Promise.all(Object.entries(judged).map(async ([how, d]) => [how, [...events.filter((e) => e.includes(d)), ...(await index.readReservation(d, as(ann)) === undefined ? [] : ["its reservation is still there"])]])));
+  const event = (name: string, d: string) => [JSON.stringify({ event: name, digest: d, principal: principalKey(ann.who.owner, ann.who.actor).key, lifecycleUid: ann.who.lifecycleUid })];
+  cell("where no record names the upload and a value the daemon did not write is in the place of one that may, the sweep says once that it is not known; one record that names it is enough, and a record written for another store says what it says",
+    [noShare, oneOfTwo, shareOnly, otherShare].every((s) => s.left) && JSON.stringify(told) === JSON.stringify({ noShare: event(UNDECIDED_COMMIT_EVENT, noShare.d), oneOfTwo: [], noPossession: event(UNDECIDED_COMMIT_EVENT, noPossession), shareOnly: [], otherShare: [], otherPossession: event(UNCONFIRMED_COMMIT_EVENT, otherPossession) }), told);
   cell("an attachment or a share whose daemon stopped before its last step is one like any other: a day later the sweep reports no unconfirmed upload for it, ended or not, and reports a later upload of the file, any other that nothing used, and one whose attachment does not name its upload",
     reported(soon) === ONLY_THE_UNUSED && await opens(ben, soon.cuts.alone.d, soon.cuts.alone.o.ref), reported(soon));
   const day = { held: await opens(ben, held, holds.ref), dropped: await objects.stat(dropped), lone: await objects.stat(lone) };
