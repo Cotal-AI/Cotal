@@ -67,7 +67,7 @@ export function spacesNeedYouTitle(count: number, working: boolean): string {
 /** What a space row says, by the sentence the row's state or saved refusal gives it. */
 export const ROW_COPY = {
   spaceAccessUnconfirmed: "Cotal couldn't confirm this computer's access to this space. Your agents there keep running. Cotal keeps trying.",
-  spaceOwnerMustAllow: "The space owner needs to allow this computer to start agents in this space. Cotal starts it as soon as they do.",
+  spaceOwnerMustAllow: "The space owner needs to allow this computer to start agents in this space. When they have, choose Check again.",
   starting: `Starting this space. ${KEEPS_TRYING}`,
   keepsStopping: `This space's agent host keeps stopping while it starts. ${KEEPS_TRYING}`,
   unreachable: `Can't reach this space. ${KEEPS_TRYING}`,

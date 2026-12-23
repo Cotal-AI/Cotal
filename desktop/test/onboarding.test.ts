@@ -3406,7 +3406,7 @@ test("a live spawn-scope refusal says which permission is missing, is Needs you,
     { space: "team", desired: true, observed: "refused", lastRefusal: refused.lastRefusal },
   ] } }, [{ ...refused, space: "team" }]);
   try {
-    assert.match(a.node("connected-spaces").textContent ?? "", /space owner needs to allow this computer to start agents in this space\. Cotal starts it as soon as they do\./i);
+    assert.match(a.node("connected-spaces").textContent ?? "", /space owner needs to allow this computer to start agents in this space\. When they have, choose Check again\./i);
     const row = a.doc.querySelector('#connected-spaces [data-space="team"]');
     assert.equal(row?.querySelector(".space-word")?.textContent, "Needs you");
     assert.deepEqual([...row!.querySelectorAll("button")].map(button => button.textContent), ["Check again", "Remove"]);
@@ -5076,10 +5076,11 @@ for (const fault of ["approval", "remove", "headline", "inventory"] as const) {
       if (fault === "approval") {
         assert.doesNotMatch(row.textContent!, /Can't connect/);
         assert.ok(labels.includes("Ask again"), row.textContent!);
-        assert.match(row.textContent!, /The request to approve this computer's background service expired\./);
+        assert.match(row.textContent!, /Connected\. The request to approve this computer's background service expired\./);
         assert.doesNotMatch(row.textContent!, /agents in this space keep running/i);
         assert.equal(row.querySelector(".space-word")?.textContent, "Needs you", "the row asks for the person");
         assert.ok(row.querySelector(".dot.error"));
+        assert.ok(labels.includes("Remove"), row.textContent!);
         assert.equal(a.node("sidebar-status-word").textContent, "Reconnecting", "the computer does not go red beside a working agent host");
       } else if (fault === "remove") {
         assert.ok(labels.includes("Remove"), row.textContent!);
@@ -5126,6 +5127,7 @@ for (const [code, label] of [["not-signed-in", "Sign in"], ["local-state-error",
       assert.match(a.doc.querySelector('[data-space="cotal_cloud"]')!.textContent!, /The approval request could not be sent\./);
       assert.doesNotMatch(a.doc.querySelector('[data-space="cotal_cloud"]')!.textContent!, /agents in this space keep running/i);
       assert.deepEqual(buttons().map(button => button.textContent), label === "Remove" ? ["Remove"] : [label, "Remove"]);
+      assert.equal(a.doc.querySelector('[data-space="cotal_cloud"] .space-word')?.textContent, "Needs you");
       if (label === "Repair" || label === "Sign in") {
         buttons()[0]!.click(); await settle();
         if (label === "Repair") assert.equal(a.calls.filter(call => call.op === "repair-plan").at(-1)?.space, "cotal_cloud");

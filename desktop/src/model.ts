@@ -102,6 +102,11 @@ export function approvalFailure(code: string): SpaceRowRefusal {
 export function closedApproval(row: ComputerSpace): boolean {
   return row.lastRefusal === "proposal-expired" || row.lastRefusal === "proposal-refused";
 }
+/** A closed approval needs the person. The approval is optional, so beside a working agent host the row says the space is connected. */
+export function closedApprovalView(row: ComputerSpace, ready: boolean, fix: SpaceRowRefusal): { word: SurfaceWord; text: string; fix: SpaceRowRefusal } {
+  const works = ready && row.observed === "connected" && fix.action === "ask-again";
+  return { word: "Needs you", text: works ? `Connected. ${fix.text}` : fix.text, fix };
+}
 export function spaceConnectionRefused(row: ComputerSpace | undefined): boolean {
   return Boolean(row?.lastRefusal) && row !== undefined && !(row.observed === "connected" && closedApproval(row));
 }
@@ -160,6 +165,7 @@ export function spacePresentation(row: ComputerSpace, ready = false): { word?: S
     // Restart belongs in Settings. A deferred update alone says nothing about readiness.
     if (fix.action === "restart-service") return ready ? { word: "Working", text: ROW_COPY.updatingConnected }
       : { word: "Reconnecting", text: ROW_COPY.updatingSpace };
+    if (fix.action === "ask-again") return closedApprovalView(row, ready, fix);
     return fix.retrying ? { word: "Reconnecting", text: fix.text } : { word: "Needs you", text: fix.text, fix };
   }
   if (keepsStopping(row)) return { word: "Reconnecting", text: ROW_COPY.keepsStopping };
