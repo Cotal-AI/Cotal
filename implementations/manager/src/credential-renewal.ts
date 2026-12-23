@@ -490,7 +490,7 @@ export class CredentialRenewal {
         }, spec());
         out.push({ file, ok: true });
       } catch (e) {
-        console.error(`! credential renewal: endpoint ${name} was not renewed (${rejectionText(e)}); its last-good serve connection keeps serving until its credential expires`);
+        console.error(`! credential renewal: endpoint ${name} was not renewed (${rejectionText(e)}); what still serves it does so until its credentials expire`);
         out.push({ file, ok: false, error: rejectionText(e) });
       }
     }

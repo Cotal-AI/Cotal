@@ -50,6 +50,8 @@ export interface UploadRow {
   committedAt?: number;
   /** Epoch ms the row became terminal. */
   endedAt?: number;
+  /** On an ended row: bytes of it may still be in the store. Written with the end, and removed once they are gone. */
+  left?: true;
 }
 
 export interface PointerRow {
