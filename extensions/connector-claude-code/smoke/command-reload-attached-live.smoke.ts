@@ -258,7 +258,6 @@ try {
   if (waitForExit && !exited) await Promise.race([waitForExit, wait(5_000)]);
   if (pty && !exited) pty.kill("SIGKILL");
   if (waitForExit && !exited) await Promise.race([waitForExit, wait(5_000)]);
-  observation?.server.closeAllConnections();
   if (observation?.server.listening) await new Promise<void>((resolveClose) => observation!.server.close(() => resolveClose()));
   rmSync(root, { recursive: true, force: true });
 }
