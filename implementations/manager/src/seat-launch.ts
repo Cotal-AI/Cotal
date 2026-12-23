@@ -3,6 +3,7 @@ import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } 
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, parsePersonaEndpoints, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
+import type { ChannelMode } from "./plugin-channel-mode.js";
 import { loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, PersonaSourceError, resolveAgentType } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
@@ -653,15 +654,15 @@ export class SeatLaunch {
    *  the helper's own event plane will be minted: that row is keyed on a principal allocated later,
    *  so it is measured as the spawner's own, the rule the ledger applies. `door` names the command
    *  being bounded: a persona definition is bounded against its definer as a spawn is. */
-  spawnBoundRefusal(bound: StaticSpawnBound, grant: DelegatedGrant, armsEvents: boolean, door: "spawn" | "define-persona" = "spawn"): string | undefined {
+  spawnBoundRefusal(bound: StaticSpawnBound, grant: DelegatedGrant, armsEvents: boolean, channelMode: ChannelMode, door: "spawn" | "define-persona" = "spawn"): string | undefined {
     if (bound.kind === "exempt") return undefined;
     if (bound.kind === "refused") return `${door}: ${bound.reason}`;
     let over: GrantOverreach[];
     let eventsOver: boolean;
     try {
-      over = bound.kind === "none" ? grantParts(grant) : grantOverreach(this.config.space, bound.caller, bound.ceiling, grant);
+      over = bound.kind === "none" ? grantParts(grant) : grantOverreach(this.config.space, bound.caller, bound.ceiling, grant, channelMode.enabled);
       eventsOver = armsEvents && (bound.kind === "none"
-        || grantOverreach(this.config.space, bound.caller, bound.ceiling, { allowPublish: [eventChannel({ owner: bound.caller.owner, actor: bound.caller.actor })] }).length > 0);
+        || grantOverreach(this.config.space, bound.caller, bound.ceiling, { allowPublish: [eventChannel({ owner: bound.caller.owner, actor: bound.caller.actor })] }, channelMode.enabled).length > 0);
     } catch (e) {
       return `${door}: ${rejectionText(e)}`;
     }

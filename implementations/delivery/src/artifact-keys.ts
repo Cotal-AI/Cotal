@@ -16,7 +16,7 @@
  * `digestToken` is the 64 lowercase hex digits of the sha256: one subject token, and the digest is
  * `sha256:<digestToken>`.
  */
-import { assertLifecycleToken, assertValidChannel, isConcreteChannel, principalKey } from "@cotal-ai/core";
+import { assertLifecycleToken, assertValidChannel, assertValidOwnerToken, isConcreteChannel, principalKey } from "@cotal-ai/core";
 
 const DIGEST = /^sha256:([0-9a-f]{64})$/;
 const TOKEN = /^[0-9a-f]{64}$/;
@@ -172,6 +172,19 @@ export function parsePendingKey(key: string): { digest: string; uploadId: string
 
 /** Every possession or reservation row: `<digestToken>.<owner>.<actor>.<uid>`. */
 export const PRINCIPAL_ROW_FILTER = "*.*.*.*";
+
+/** One owner's possession or reservation rows. */
+export function ownerPrincipalFilter(owner: string): string {
+  assertValidOwnerToken(owner);
+  return `*.${owner}.*.*`;
+}
+
+/** The digest and owner a possession or reservation key names, or `undefined` when it is no such key. */
+export function parsePrincipalKey(key: string): { digest: string; owner: string } | undefined {
+  const parts = key.split(".");
+  if (parts.length !== 4) return undefined;
+  try { return { digest: digestOfToken(parts[0]!), owner: parts[1]! }; } catch { return undefined; }
+}
 
 /** Every digest-index row, of every digest and channel. */
 export const DIGEST_INDEX_ALL = "=d.>";

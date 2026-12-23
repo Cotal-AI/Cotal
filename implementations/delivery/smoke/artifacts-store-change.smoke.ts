@@ -37,9 +37,10 @@ import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smo
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
+import { withRequestAccount } from "./_request-account.js";
 import { bindReference, referenceBinding } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 25;
+const EXPECTED_CELLS = 26;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -72,9 +73,10 @@ const broker = await createBrokerAuth("artifacts-store-change");
 const space = `artchg-${Date.now()}`;
 const account = await createSpaceAccountAuth(broker, space);
 const auth = composeSpaceAuth(broker, account);
+const requestAccount = await withRequestAccount(broker, account, auth);
 const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const confPath = join(brokerDir, "server.conf");
-writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js") }));
+writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: requestAccount.extraAccounts }));
 const nats = spawn("nats-server", ["-c", confPath], { stdio: "ignore" });
 const release = teardownOnSignal(nats, brokerDir);
 const daemonLog: string[] = [];
@@ -103,6 +105,7 @@ try {
   await provisionerEp.start();
 
   const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
+  await requestAccount.save(store);
   const composition = { injected: true as const };
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
   await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));
@@ -361,6 +364,27 @@ try {
     const done = await readArtifactStoreResidue(store, space);
     check("with the material fixed, the next start finishes the pending change",
       finished === "ok" && done !== undefined && done !== "does not parse" && done.state === "done" && (await marker()) === undefined, { finished, done });
+  }
+
+  // ---- an ended upload whose bytes the store did not let go: the space can still leave that store ----
+  {
+    await share(alice, randomBytes(10_000));
+    const m = (await marker())!, own = await servedIndex(nc, space, store, m.configId);
+    for (const k of await keys(kv.attach)) await kv.attach.delete(k);
+    for (const k of await keys(kv.reserve)) if (!k.startsWith("=u.")) await kv.reserve.delete(k);
+    const uploads = await own.reserve.live("=u.*"), ended = uploads[0]!, earlier = "1".repeat(16);
+    await own.reserve.put(ended.key, { ...ended.json<object>(), left: true }, unfenced);
+    await own.reserve.put(`=u.${"2".repeat(32)}`, { ...ended.json<object>(), left: true, generation: earlier }, unfenced);
+    const holders = await ask("artifactHolders"), from = daemonLog.length;
+    await bindTo(store, B);
+    const moved = await start();
+    const rec = await readArtifactStoreResidue(store, space);
+    const lines = daemonLog.slice(from).filter((l) => /leaves/.test(l));
+    check("an ended upload that left bytes does not hold the space at its store: the store change removes its row, and names each generation in which bytes stay",
+      holders.live === 0 && moved === "ok" && rec !== undefined && rec !== "does not parse" && rec.state === "done" && rec.generation === m.generation
+        && rec.completed?.uploads === uploads.length + 1 && (await own.reserve.live("=u.*")).length === 0
+        && serverA.list("objects/").some((o) => o.key.includes(`/${m.generation}/`)) && lines.some((l) => l.includes(m.generation)) && lines.some((l) => l.includes(earlier)),
+      { holders, moved, rec, uploads: uploads.length, lines });
   }
 
   // ---- no link anywhere ----

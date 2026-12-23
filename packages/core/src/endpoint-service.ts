@@ -619,7 +619,7 @@ export async function brokerRevocationPlan(
  *  revision, or `null` when none is kept. Throws on any step it cannot complete. */
 async function revokeAndEvictSupersededFamily(barrier: EpIssuanceBarrier, token: number, opId: string | undefined): Promise<number | null> {
   let progressRevision: number | null = null;
-  const family = await barrier.enumerate();
+  const family = await barrier.enumerate(barrier.onFamilyRead);
   // Independent row CASes overlap so historical renewals do not cost two serial round trips
   // apiece. Drain the whole bounded batch, including synchronous throws, before any refusal
   // or eviction. A failed batch leaves completed revocations durable and the gate frozen.

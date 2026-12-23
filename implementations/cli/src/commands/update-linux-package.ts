@@ -209,11 +209,14 @@ export function attributed(mode: PackageUpdateMode, before: StartObservation["be
 } {
   const attribute = (after: StartObservation["after"]) => attributeStart({ mode, before, after, startExit });
   const result = (reading: LinuxUpdateReading, after: StartObservation["after"]) => {
-    const file = after.files.find((candidate): candidate is RunFile => isRun(candidate) && candidate.run === reading.run);
+    const named = (run?: string) => after.files.find((candidate): candidate is RunFile => isRun(candidate) && candidate.run === run);
+    const file = named(reading.run);
+    // A joined invocation's own record decides the sentence, even when its mode is not this unit's.
+    const joined = before.unit.activeState === "activating" ? named(before.unit.invocationId) : undefined;
     const pointers = io.pointers();
     const installed = pointers.lastInstalled;
     const installedRun = installed.reading === "names" ? after.files.find(candidate => isRun(candidate) && candidate.run === installed.run) : undefined;
-    return { reading, file, runMode: mode, pointers: { ...pointers, installedRun } };
+    return { reading, file, runMode: (file ?? joined)?.mode ?? mode, pointers: { ...pointers, installedRun } };
   };
   const unknown = { reading: { reading: "unknown" }, runMode: mode };
   for (let read = 1; ; read++) {

@@ -931,7 +931,7 @@ Linux worker and hosted Manager units receive their environment through private 
 on systemd versions that require explicit values for `--setenv`. Cotal keeps the file while the
 unit can restart and removes it after the unit is gone.
 
-On Linux, `daemon install` and `daemon uninstall` can recover after the daemon's local home was deleted when the surviving service source matches this installation. They verify the protected unit file and the user manager's loaded fragment, and refuse modified sources or drop-ins. A missing explicit `--daemon-home` leaf can also recover when its parent resolves and the surviving service verifies that same home; other daemon commands still require the directory. Installation restarts that verified service to rebuild its local state.
+On Linux, `daemon install` and `daemon uninstall` can recover after the daemon's local home was deleted when the surviving service source matches this installation. They verify the protected unit file and the user manager's loaded fragment, and refuse modified sources or drop-ins. A missing explicit `--daemon-home` leaf can also recover when its parent resolves and the surviving service verifies that same home; other daemon commands still require the directory. Installation rebuilds the service's local state and doesn't stop or start the service. If the folder is still there but empty, `daemon uninstall` refuses and tells you to run `daemon install` first.
 For a first install with `--daemon-home`, create the directory with mode 0700 first. If the directory is absent and no unit survives for it, `daemon install` points to the missing directory.
 
 Connect this computer to Cotal Cloud with `cotal daemon setup --cloud`, or use

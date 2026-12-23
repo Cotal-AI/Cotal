@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { globalConfigDir } from "@cotal-ai/core";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { recordMesh } from "@cotal-ai/workspace";
@@ -22,6 +23,8 @@ writeFileSync(stamp, JSON.stringify({ generation: JSON.parse(readFileSync(resolv
 
 const quiet = join(home, "quiet");
 const repeated = "startup-repeat";
+const reading = "startup-reading";
+const registrationProgress = pathToFileURL(resolve("implementations/manager/src/registration-progress.ts")).href;
 const fixture = `if (process.argv.includes('__machine-manager')) {
   const { existsSync } = await import('node:fs');
   process.once('disconnect', () => process.exit(0));
@@ -29,9 +32,12 @@ const fixture = `if (process.argv.includes('__machine-manager')) {
     if (frame.kind === 'machine-generation') process.send({ ...frame, kind: 'machine-generation-result', ok: true, seats: 0 });
   });
   const repeating = process.argv.includes(${JSON.stringify(repeated)});
+  // The Manager's own progress lines for a slow read of its retained credential rows.
+  const read = process.argv.includes(${JSON.stringify(reading)}) ? (await import(${JSON.stringify(registrationProgress)})).registrationProgress().onFamilyRead : undefined;
   let completed = 0;
   const tick = () => {
     if (repeating) console.error('manager startup: binding the service endpoint');
+    else if (read) { if (!existsSync(${JSON.stringify(quiet)})) read({ received: 100 * ++completed, expected: 22162 }); }
     else if (!existsSync(${JSON.stringify(quiet)})) console.error('manager registration: revoked ' + ++completed + ' of 200 superseded credential rows');
   };
   tick();
@@ -41,13 +47,15 @@ const fixture = `if (process.argv.includes('__machine-manager')) {
 process.execArgv.push("--import", `data:text/javascript,${encodeURIComponent(fixture)}`);
 const managers = createHostedManagers(home);
 try {
-  for (const name of [space, repeated]) recordMesh({ space: name, server: "nats://127.0.0.1:1", root: home, mode: "user", origin: "manual", ts: new Date().toISOString(),
+  for (const name of [space, repeated, reading]) recordMesh({ space: name, server: "nats://127.0.0.1:1", root: home, mode: "user", origin: "manual", ts: new Date().toISOString(),
     userAuth: { provider: "cotal", remote: true, idp: { url: idp, issuer: idp, audience: idp }, endpoints: { url: idp } } });
   saveIdpSession(home, idp, { token: "synthetic-session", sub: "fixture", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
   const launched = managers.start(space);
   const repeatedLaunch = managers.start(repeated);
+  const readingLaunch = managers.start(reading);
   void launched.catch(() => {});
   void repeatedLaunch.catch(() => {});
+  void readingLaunch.catch(() => {});
   const created = performance.now();
   while (!managers.hasLiveChild(space) && performance.now() - created < 15_000) await pause(50);
   const { pid } = managers.status(space);
@@ -63,14 +71,23 @@ try {
   assert.equal(observed.view.pid, pid);
   assert.ok((observed.view.startup?.elapsedSeconds ?? 0) >= 90);
   assert.match(observed.view.startup?.lastLine ?? "", /revoked \d+ of 200/);
+  // Its launch began after the first one, so give it the same time past the limit.
+  const readingPid = managers.status(reading).pid;
+  while (managers.status(reading).state === "starting" && (managers.status(reading).startup?.elapsedSeconds ?? 0) < 95) await pause(250);
+  const readingView = managers.status(reading);
+  assert.equal(readingView.state, "starting", "the daemon stopped a Manager that was still receiving its retained credential rows");
+  assert.ok(readingView.pid && readingView.pid === readingPid);
+  assert.match(readingView.startup?.lastLine ?? "", /^manager registration: read \d+ of 22162 retained credential rows$/);
+  assert.ok((readingView.startup?.progress ?? 0) >= 10, "each reported count that rises is progress");
   const quietAt = performance.now();
   writeFileSync(quiet, "done");
   const repeatResult = await repeatedLaunch;
-  const stalled = await Promise.race([launched, pause(105_000, undefined, { ref: false }).then(() => assert.fail("silent child did not stop"))]);
+  const [stalled, stalledRead] = await Promise.race([Promise.all([launched, readingLaunch]), pause(105_000, undefined, { ref: false }).then(() => assert.fail("silent child did not stop"))]);
   assert.ok(performance.now() - quietAt >= 86_000, "the stall wait began at the last progress, not at launch");
   const repeatedLog = readFileSync(join(daemonManagerRoot(repeated, home), "manager.log"), "utf8");
   assert.ok([...repeatedLog.matchAll(/^manager startup: binding the service endpoint$/gm)].length >= 25, "the repeated line was still being emitted");
-  for (const [view, evidence] of [[repeatResult, /binding the service endpoint/], [stalled, /revoked \d+ of 200/]] as const) {
+  for (const [view, evidence] of [[repeatResult, /binding the service endpoint/], [stalled, /revoked \d+ of 200/],
+    [stalledRead, /read \d+ of 22162 retained credential rows/]] as const) {
     assert.equal(view.state, "restarting");
     assert.match(view.reason ?? "", /no startup progress for 90 seconds/);
     assert.match(view.lastExit ?? "", evidence);

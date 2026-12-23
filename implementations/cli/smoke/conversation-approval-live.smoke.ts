@@ -72,6 +72,8 @@ const decide = (requestId: string, decision: { approve: Selection } | "deny" | "
 let originalRegistration: ReturnType<typeof bundle> | undefined;
 let movedRegistration: ReturnType<typeof bundle> | undefined;
 let enforceNames = false, terminalNameRefusals = true;
+/** The hosted route checks a request's shape before it looks for or stores anything: 120 characters less its own prefix. */
+let labelMax = 106;
 const retiredActors = new Set<string>();
 const server = createServer({ key, cert: ca }, async (req, res) => {
   const send = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
@@ -85,6 +87,7 @@ const server = createServer({ key, cert: ca }, async (req, res) => {
     const body = JSON.parse(raw);
     posts.push(body);
     assert(Object.keys(body).every((k) => ["v", "requestId", "tokenHash", "label", "selection"].includes(k)));
+    if (body.label.length > labelMax) return send(400, { error: `String must contain at most ${labelMax} character(s)` });
     const digest = canonicalJson(body);
     let a = approvals.get(body.requestId);
     if (a && a.digest !== digest) return send(409, { error: "requestId reused with a different request" });
@@ -508,6 +511,31 @@ try {
     assert(existsSync(c.retire.dir));
     await retireUserApp(c.retire.dir);
   });
+  await check("a new request the authority does not accept is refused, says what to change, and leaves nothing saved", async () => {
+    const before = identities().length, sent = posts.length;
+    const r = await cli({ name: "n".repeat(107), space: SPACE, session: "session-unaccepted", events: true });
+    assert.equal(posts.length, sent + 1);
+    assert.equal(r.reply.refused, "refused", r.reply.error);
+    assert.match(r.reply.error, /HTTP 400\. The request asked for a name of 107 characters\. Connect again with a shorter name$/);
+    assert(!r.out.includes("String must contain"));
+    assert.equal(identities().length, before);
+  });
+  await check("…so the same conversation connects under a shorter name", async () => {
+    const p = await pendingOf(provisionUserApp(target, "shorter", "session-unaccepted", true));
+    assert.equal(approvals.get(p.requestId)?.state, "pending");
+  });
+  await check("a replay the authority no longer accepts keeps its request, since an earlier copy may have been issued", async () => {
+    labelMax = 128;
+    const name = "r".repeat(107), values = { name, space: SPACE, session: "session-narrowed", events: true };
+    const p = await pendingOf(provisionUserApp(target, name, values.session, true));
+    labelMax = 106;
+    const r = await cli(values);
+    assert.equal(r.reply.refused, undefined);
+    assert.equal(r.reply.retryable, false);
+    assert.match(r.reply.error, /answered HTTP 400; its original request was retained\. .*A new conversation can ask again$/);
+    assert(!r.out.includes("String must contain"));
+    assert(savedFor(p.requestId));
+  });
   await check("transient HTTP failures keep the request retryable without echoing an arbitrary body", async () => {
     const p = await pendingOf(provisionUserApp(target, "transient", "session-transient", true));
     decide(p.requestId, { approve: EMPTY });
@@ -855,7 +883,7 @@ try {
     assert.deepEqual(JSON.parse(readFileSync(preserved, "utf8")), record);
     enforceNames = false;
   });
-  assert.equal(assertions, 53);
+  assert.equal(assertions, 56);
   console.log(`conversation-approval-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

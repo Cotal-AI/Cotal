@@ -33,7 +33,7 @@ import {
   type dialerFor,
 } from "@cotal-ai/core";
 import { agentSecretKeyForFile, userAuthStateDir } from "@cotal-ai/workspace";
-import { makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
+import { isUnansweredDeliveryAdmin, makeHolderEvictor } from "./endpoint-evict.js";
 import type { ManagerConfig } from "./manager-config.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -193,7 +193,9 @@ export async function fencePresenceKeepers(
         else lastError = `keeper holder ${holder} was not verified gone`;
       });
     } catch (error) {
-      lastError = rejectionText(error);
+      lastError = isUnansweredDeliveryAdmin(error)
+        ? `the delivery daemon did not answer the eviction (${rejectionText(error)}); start it (\`cotal up\` runs it) and retry`
+        : rejectionText(error);
     }
   }
   const remaining = active.filter((k) => !verifiedHolders.has(k.holderPrincipal));
@@ -507,7 +509,7 @@ export function buildKeeperAuthorityDeps(
         return out;
       }
       if (!state.auth) return principals.map(() => false);
-      return makeManagerEndpointHolderEvictor({ space: config.space, servers: config.servers ?? DEFAULT_SERVER, auth: state.auth, log: (line) => console.error(`  ${line}`) })(principals);
+      return makeHolderEvictor({ space: config.space, servers: config.servers ?? DEFAULT_SERVER, auth: state.auth, log: (line) => console.error(`  ${line}`) })(principals);
     },
     persistKeepers: (keepers) => {
       const cur = getRecord();
