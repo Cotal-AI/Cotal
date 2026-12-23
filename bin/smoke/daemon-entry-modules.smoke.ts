@@ -116,7 +116,9 @@ for (const word of ["run", "r"]) {
 }
 
 // The repeated commands hold every process row and preset the whole CLI holds, and load no daemon.
-// The usage refusal itself loads the preset reader, so that module says nothing here.
+// They load the preset reader: `lib/broker-store-health.js` takes the broker's pidfile state from
+// `commands/down.js`, which imports the service registry and its presets. So that module is left out of
+// the absent list.
 // Each package's own entry point is not enough: the rows come from another entry point, which could
 // load the daemon on its own.
 const DAEMON_MODULES = ["/manager/dist/manager.js", "/manager/dist/runtime/index.js", "/delivery/dist/delivery.js", "/delivery/dist/feedback-intake.js", "/auth/dist/service-host.js", "/auth/dist/service.js", "/auth/dist/callout-host.js"];
