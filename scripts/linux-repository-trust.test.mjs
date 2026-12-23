@@ -1,4 +1,4 @@
-// Who may hold the Linux repository's signing subkey and storage secrets, and when the workflows that hold them run.
+// Who may hold the Linux repository's signing subkey, and when the workflows that hold it run.
 // Reads the two workflows as the repository holds them and runs their gate steps with stand-in settings. Needs bash.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -11,7 +11,7 @@ import { parse } from 'yaml';
 const WORKFLOWS = new URL('../.github/workflows/', import.meta.url);
 const desktop = parse(readFileSync(new URL('desktop.yml', WORKFLOWS), 'utf8'));
 const refresh = parse(readFileSync(new URL('linux-repository-refresh.yml', WORKFLOWS), 'utf8'));
-const NAMES = ['URL', 'PUBLIC_KEY', 'SIGNING_FINGERPRINT', 'BUCKET', 'ENDPOINT', 'SIGNING_SUBKEY', 'ACCESS_KEY_ID', 'SECRET_ACCESS_KEY'];
+const NAMES = ['URL', 'PUBLIC_KEY', 'SIGNING_FINGERPRINT', 'SIGNING_SUBKEY'];
 const posix = process.platform !== 'win32';
 
 /** Runs a step's script with `env`, as GitHub runs a bash step, and returns its exit, stdout and GITHUB_OUTPUT. */
@@ -24,7 +24,7 @@ function runStep(step, env) {
   rmSync(dir, { recursive: true, force: true });
   return { status: result.status, stdout: result.stdout + result.stderr, output: written };
 }
-const flags = present => Object.fromEntries(NAMES.map((name, i) => [`HAS_${name}`, present(i) ? 'true' : 'false']));
+const flags = (present, cloudflare = true) => ({ ...Object.fromEntries(NAMES.map((name, i) => [`HAS_${name}`, present(i) ? 'true' : 'false'])), HAS_CLOUDFLARE: String(cloudflare) });
 
 test('the two jobs that hold the repository secrets run only in the linux-repository environment', () => {
   assert.equal(desktop.jobs['repository-publish'].environment, 'linux-repository');
@@ -70,11 +70,14 @@ test('an active refresh with no repository setting fails', { skip: !posix }, () 
   }
   const all = runStep(gate, { SCHEDULED: 'true', ACTIVE: 'true', ...flags(() => true) });
   assert.deepEqual([all.status, all.output], [0, 'refresh=true\n'], 'control: fully configured and active');
+  const undeployable = runStep(gate, { SCHEDULED: 'true', ACTIVE: 'true', ...flags(() => true, false) });
+  assert.equal(undeployable.status, 1, 'a refresh that could not deploy stops before it reads anything');
+  assert.match(undeployable.stdout, /missing: CLOUDFLARE_API_TOKEN\/CLOUDFLARE_ACCOUNT_ID$/m);
 });
 
-// The package job holds no secret (desktop-linux-split.test.mjs), so it checks the five repository variables, the public signing
-// fingerprint among them; the three secrets are checked by the publish job, in the environment that holds them.
-const VARIABLES = ['URL', 'PUBLIC_KEY', 'SIGNING_FINGERPRINT', 'BUCKET', 'ENDPOINT'];
+// The package job holds no secret (desktop-linux-split.test.mjs), so it checks the three repository variables, the public signing
+// fingerprint among them; the signing subkey is checked by the publish job, in the environment that holds it.
+const VARIABLES = ['URL', 'PUBLIC_KEY', 'SIGNING_FINGERPRINT'];
 test('a tag build of the Linux package fails before building when only some repository settings exist', { skip: !posix }, () => {
   const steps = desktop.jobs['linux-package'].steps;
   const gate = steps.find(step => step.id === 'repository');
@@ -83,7 +86,7 @@ test('a tag build of the Linux package fails before building when only some repo
   const run = (release, which) => runStep(gate, { RELEASE_BUILD: String(release), COTAL_LINUX_REPOSITORY_URL: '', COTAL_LINUX_REPOSITORY_PUBLIC_KEY: '', ...present(which) });
   const none = run(true, () => false);
   assert.deepEqual([none.status, none.output], [0, 'config=\n'], 'control: nothing configured builds the package with no updater');
-  for (const missing of [0, 1, 2, 3, 4]) {
+  for (const missing of VARIABLES.keys()) {
     const r = run(true, i => i !== missing);
     assert.equal(r.status, 1, `${VARIABLES[missing]} missing on a tag build`);
     assert.match(r.stdout, new RegExp(`COTAL_LINUX_REPOSITORY_${VARIABLES[missing]}`));
