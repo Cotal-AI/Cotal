@@ -3,8 +3,7 @@ import { randomUUID } from "node:crypto";
 import { openRequestLog, readRequestLog, type RequestLogHistory } from "../src/channel-tag-log-broker.js";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import { recoverChannelTagEntries, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
-import { encodeCheckpoint, encodeLogEvent, logDigest, transitionHeader, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
-import { tagPolicyRevision } from "../src/channel-tag-terminal.js";
+import { encodeCheckpoint, encodeLogEvent, transitionHeader, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
 import { tagAppendHeaders } from "../src/tag-store-broker.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 import { decide, fixture, operationId, person, pin, policyModule, reply, type Fixture } from "./_channel-tag-decision-fixture.js";
@@ -133,27 +132,36 @@ async function forceCheckpoint(f: Fixture) {
 
 async function continuingLog(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const run = async (maxRetainedMessages: number) => {
-    const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages, capacity: 32 });
+    const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages, maxRetainedBytes: 48 * 1024 * 1024, capacity: 32 });
     try {
       assert(f.pinnedStore);
       const results: { kind: string; reason?: string; order: number }[] = [];
-      for (let count = 1; count <= 8; count++) {
+      let last = 1, checkpoints = 0;
+      for (let count = 1; count <= 14; count++) {
         const saved = await finishSave(f, count);
         results.push({ ...saved.result, order: count });
-        assert((await f.manager.streams.info(f.stream)).state.messages <= maxRetainedMessages);
+        const info = await f.manager.streams.info(f.stream);
+        assert(info.state.last_seq > last);
+        assert(info.state.messages <= maxRetainedMessages);
+        last = info.state.last_seq;
+        if ((await firstRetained(f)).kind === "checkpoint") checkpoints++;
         const history = await secondHistory(f);
         for (const prior of results) {
           const row = history.snapshot?.head.registrations[JSON.stringify(["person", person.id, operation(prior.order)])];
           assert.equal(row?.terminal?.kind, prior.kind === "stored" ? "stored" : "stop");
         }
       }
-      return { results, first: await firstRetained(f) };
+      const history = await secondHistory(f);
+      assert.equal(history.rows.size, 14);
+      return { results, first: await firstRetained(f), checkpoints };
     } finally { await f.close(); }
   };
   const compact = await run(9), control = await run(64);
   assert.deepEqual(compact.results, control.results);
   assert.equal(compact.first.kind, "checkpoint");
+  assert(compact.checkpoints > 1);
   assert.deepEqual(control.first, { position: 1, kind: "genesis" });
+  assert.equal(control.checkpoints, 0);
 }
 
 async function oneCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -450,17 +458,21 @@ async function exactCheckpoint(broker: HostedAuthFixture, account: HostedAuthAcc
   } finally { await f.close(); }
 }
 
-async function publishCheckpointVariant(f: Fixture, edit: (checkpoint: RequestCheckpoint, rollup: () => void) => RequestCheckpoint) {
+async function exactCheckpointBody(f: Fixture) {
+  const history = await secondHistory(f), before = history.points.at(-1), snapshot = history.snapshot;
+  assert(before && snapshot);
+  return { v: 1, before: { position: before.seq, id: before.id, digest: before.digest, revision: before.revision, floor: before.floor },
+    rows: [...history.rows].map(([attempt, row]) => ({ attempt, ...row })), head: snapshot.head } satisfies RequestCheckpoint;
+}
+
+async function publishCheckpointVariant(f: Fixture, base: RequestCheckpoint,
+  edit: (checkpoint: RequestCheckpoint, rollup: () => void) => RequestCheckpoint,
+) {
   const previous = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
   assert(previous?.header);
-  const snapshot = await f.pinnedStore?.read();
-  assert(snapshot);
   const previousId = previous.header.get("Nats-Msg-Id"), id = `${f.openOptions.incarnation}:${randomUUID()}`;
   assert(previousId);
   let includeRollup = true;
-  const base: RequestCheckpoint = { v: 1, before: { position: previous.seq, id: previousId,
-    digest: logDigest("fixture-before"), revision: tagPolicyRevision((snapshot.head as { policy?: unknown }).policy), floor: snapshot.head.floor },
-    rows: [], head: snapshot.head };
   const checkpoint = edit(base, () => { includeRollup = false; });
   const body = encodeCheckpoint(checkpoint), header = tagAppendHeaders(f.stream, id, previous.seq, previousId);
   header.set(transitionHeader, encodeLogEvent({ kind: "checkpoint", epoch: f.placementAuthority.read()?.epoch ?? 1 }));
@@ -479,29 +491,40 @@ async function refusedCheckpointForms(broker: HostedAuthFixture, account: Hosted
     (checkpoint: RequestCheckpoint) => Object.assign(checkpoint, { extra: true }),
   ] satisfies readonly ((checkpoint: RequestCheckpoint, rollup: () => void) => RequestCheckpoint)[];
   for (const variant of variants) {
-    const f = await fixture(broker, account, { maxRetainedMessages: 8 });
+    const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 16, capacity: 8 });
     try {
       assert(policyModule && f.pinnedStore);
-      await publishCheckpointVariant(f, variant);
-      const second = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
-      await assert.rejects(() => second.read(), /invalid retained history transition/);
+      await finishSave(f, 80);
+      await f.register(person, "7", "team:eng", operation(81));
+      const base = await exactCheckpointBody(f);
+      await publishCheckpointVariant(f, base, variant);
+      await assert.rejects(() => policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }), /invalid retained history transition/);
     } finally { await f.close(); }
   }
+  const accepted = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 16, capacity: 8 });
+  try {
+    const { f } = accepted;
+    assert(policyModule && f.pinnedStore);
+    await finishSave(f, 82);
+    await f.register(person, "7", "team:eng", operation(83));
+    const base = await exactCheckpointBody(f);
+    await publishCheckpointVariant(f, base, checkpoint => checkpoint);
+    assert(await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }));
+  } finally { await accepted.f.close(); }
   const purged = await fixture(broker, account, { maxRetainedMessages: 8 });
   try {
     assert(policyModule && purged.pinnedStore);
     await appendControl(purged.pinnedStore);
     await appendControl(purged.pinnedStore);
     await purged.manager.streams.purge(purged.stream, { seq: 3 });
-    const second = await policyModule.openChannelTagPolicyStore({ ...purged.openOptions, ...purged.inspector });
-    await assert.rejects(() => second.read(), /incomplete retained history|invalid retained history/);
+    await assert.rejects(() => policyModule.openChannelTagPolicyStore({ ...purged.openOptions, ...purged.inspector }), /incomplete retained history|invalid retained history/);
   } finally { await purged.close(); }
 }
 
 async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const kind of ["prepare", "prepare-save", "recovery"] as const) {
     for (const overtaken of [false, true]) {
-      const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 9 });
+      const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 16 });
       try {
         assert(policyModule && f.pinnedStore);
         const expected = kind === "prepare" ? "9007199254740992" : "7";
@@ -531,8 +554,11 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
         if (overtaken) {
           const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
           await appendControl(other);
+          const before = await f.read();
           const result = await f.call(person, "submit", `${kind}-overtaken`, operationId.replace(/1$/, "2"), expected);
           assert.equal(result.kind, "registered");
+          assert((await f.read()).position > before.position + 1, "the overtaken marker needs a checkpoint before registration");
+          assert.equal((await firstRetained(f)).kind, "checkpoint");
         } else {
           const before = await f.read();
           assert.deepEqual(await f.call(person, "submit", `${kind}-blocked`, operationId.replace(/1$/, "2"), expected), reply(`${kind}-blocked`, "V"));
