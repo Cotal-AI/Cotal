@@ -298,7 +298,7 @@ async function prompt($, { text }) {
 // Connector-authored notice that starts an idle turn. The UserPromptSubmit hook carries the
 // attributed inbox; unlike an owner `prompt`, this is not stored as the person's words.
 async function wake($, { text }) {
-  const submitted = await $.prompt.submit({ text });
+  const submitted = await $.prompt.submit({ text, asUser: false });
   if (submitted.drop !== undefined) return { op: 'wake', outcome: 'refused', reason: submitted.drop || 'Claude Code dropped the wake notice' };
   return { op: 'wake', outcome: 'submitted' };
 }
