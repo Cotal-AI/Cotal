@@ -39,6 +39,7 @@ import {
 import { openLifecycleRegistry, openSessionAuthStore } from "../src/index.js";
 import { activateLifecycle, observeGate, freezeGate, readLifecycleHeadForOperation } from "../src/lifecycle-registry.js";
 import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
+import { makeRecordsScannerOverConnection } from "../src/records-scanner.js";
 import {
   stageAgentMint, finalizeAgentMint, enumerateAgentFamily,
   createSourceGateOpen, observeSourceGate, freezeSourceGate, revokeHandleSource,
@@ -568,6 +569,20 @@ try {
     const [stA, stB] = await Promise.all([liveScanner.scanStageFamily(), makeLedgerScannerOverConnection(nc, SPACE).scanStageFamily()]);
     c("two branded same-space auth scanners scanning CONCURRENTLY return the identical stage family (module-level serialization, fact-5)",
       JSON.stringify(stA.map((r) => `${r.key}@${r.seq}`)) === JSON.stringify(stB.map((r) => `${r.key}@${r.seq}`)), { a: stA.length, b: stB.length });
+  }
+
+  console.log("N. a scanner whose first request gets no answer scans again once the broker answers");
+  {
+    const ledger = makeLedgerScannerOverConnection(nc, SPACE), records = makeRecordsScannerOverConnection(nc, SPACE);
+    const scans = () => Promise.allSettled([ledger.scanStageFamily(), records.scanObligations("oblig.>")]);
+    // A paused broker keeps the connection open and answers nothing, so the request times out.
+    broker.kill("SIGSTOP");
+    let paused: Awaited<ReturnType<typeof scans>>;
+    try { paused = await scans(); } finally { broker.kill("SIGCONT"); }
+    c("both scans fail while the broker is paused", paused.every((r) => r.status === "rejected"), paused);
+    const answered = await scans();
+    c("the next ledger scan succeeds on the same scanner", answered[0].status === "fulfilled", answered[0]);
+    c("the next records scan succeeds on the same scanner", answered[1].status === "fulfilled", answered[1]);
   }
 
   await nc.drain().catch(() => {});
