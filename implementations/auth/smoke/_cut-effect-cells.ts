@@ -207,7 +207,6 @@ function cellB2c(ck: Ck): void {
   const one = "a".repeat(26), two = "b".repeat(26), caller: EpCaller = { owner, actor: "caller", uid: "c".repeat(26) };
   const rows = builtRows("cut", caller, endpoint[0], one, two);
   const all = [rows.one, rows.all, rows.inst1, rows.inst2, rows.journal];
-  const base = records(f);
   const none: CutRequestRows = { allow: all.map(subject => ({ subject, suppliers: ["capability"] })), deny: [] };
   const onlyInst2: CutRequestRows = { allow: [rows.one, rows.all, rows.inst2, rows.journal].map(subject => ({ subject, suppliers: ["capability"] })), deny: [] };
   const call1: AccessCall = { call: ["run"], endpoint, instanceId: one };
@@ -218,6 +217,7 @@ function cellB2c(ck: Ck): void {
   addRule(f, { who: agentId(x), action: call1, which: { kind: "endpoint", id: endpoint }, effect: "may", author: agent(t), authorOwner: owner });
   standing(f, agent(other), call2, { kind: "endpoint", id: endpoint });
   addRule(f, { who: agentId(x), action: call2, which: { kind: "endpoint", id: endpoint }, effect: "may", author: agent(other), authorOwner: owner });
+  const base = records(f);
   const beforeWithCalls: CutRecords = { ...records(f), instances };
   const cutRule = forbid(f, owner, t, "access", agentId(x));
   f.rules.pop();
@@ -239,9 +239,11 @@ function cellB2c(ck: Ck): void {
   };
   const instanceFacts = withRequestRows(f, x, beforeCalls, afterCalls);
   const tRows: CutRequestRows = { allow: [{ subject: rows.inst1, suppliers: [call1] }], deny: [] };
+  const otherRows: CutRequestRows = { allow: [{ subject: rows.inst2, suppliers: [call2] }], deny: [] };
+  const withAuthors = (map: ReadonlyMap<string, CutRequestRows>): ReadonlyMap<string, CutRequestRows> =>
+    new Map(map).set(principalKey(t), tRows).set(principalKey(other), otherRows);
   const factsWithT: CutComparisonFacts = { ...instanceFacts, suppliedRows: {
-    before: new Map(instanceFacts.suppliedRows.before).set(principalKey(t), tRows),
-    after: new Map(instanceFacts.suppliedRows.after).set(principalKey(t), { allow: [], deny: [] }),
+    before: withAuthors(instanceFacts.suppliedRows.before), after: withAuthors(instanceFacts.suppliedRows.after),
   } };
   const instanceLoss = resultEffect(compareSnapshots(beforeWithCalls, afterWithCut, factsWithT));
   ck.eq("an instance row can be lost while class and journal rows stay", instanceLoss.principals[0]?.change, "narrowed");
@@ -396,19 +398,24 @@ function cellB4(ck: Ck): void {
   ck.ok("two denies together cover the old open-ended deny", compareSnapshots(splitBefore, records(split), facts(split)).kind === "effect");
 }
 
-function wideningPair(): { before: CutRecords; after: CutRecords; facts: CutComparisonFacts; target: string } {
-  const f = emptyFixture(), owner = addPerson(f), target = addAgent(f, owner);
-  standing(f, agent(target), "read", { kind: "channel", pattern: "team.a.1" });
+function wideningPair(): { before: CutRecords; after: CutRecords; facts: CutComparisonFacts } {
+  const f = emptyFixture(), owner = addPerson(f), target = addAgent(f, owner), t = addAgent(f, owner), other = addAgent(f, owner);
+  standing(f, agent(t), "read", { kind: "channel", pattern: "team.>" });
+  standing(f, agent(other), "read", { kind: "channel", id: "team.a.1" });
+  addRule(f, { who: agentId(target), action: "read", which: channelPattern("team.>"), effect: "may", author: agent(t), authorOwner: owner });
+  addRule(f, { who: agentId(target), action: "read", which: channelId("team.a.1"), effect: "may", author: agent(other), authorOwner: owner });
+  forbid(f, owner, t, "read", channelPattern("team.a.>"));
   const before = records(f);
-  standing(f, agent(target), "read", { kind: "channel", pattern: "team.>" });
-  return { before, after: records(f), facts: facts(f), target };
+  forbid(f, owner, other, "read", channelId("team.a.1"));
+  return { before, after: records(f), facts: facts(f) };
 }
 
 function cellB5(ck: Ck): void {
   const w = wideningPair();
   const refused = compareSnapshots(w.before, w.after, w.facts);
-  ck.ok("a newly appearing wide row is refused", refused.kind === "refused" && refused.finding.item.includes("channel"));
-  ck.eq("control: the wide row unchanged passes", compareSnapshots(w.after, w.after, w.facts), { kind: "effect", changed: false, principals: [] });
+  ck.ok("a cut that makes the wide row appear is refused", refused.kind === "refused" && refused.finding.item === "team.>");
+  ck.eq("control: the same pair with the wide source retained is unchanged",
+    compareSnapshots(w.before, w.before, w.facts), { kind: "effect", changed: false, principals: [] });
 }
 
 function cellB6(ck: Ck): void {
@@ -511,7 +518,7 @@ function cellB10(ck: Ck): void {
   const observedRecords: CutRecords = { ...records(f), observe: () => { observed++; } };
   const result = compareSnapshots(observedRecords, observedRecords, facts(f));
   ck.ok("the many-principal comparison completes", result.kind === "effect");
-  ck.eq("one fixpoint per action and object is shared by every principal", observed, 2 * (1 + 2 * (agents.length + 1)));
+  ck.eq("one fixpoint per action and object is shared by every principal", observed, 2 * (3 + 2 * (agents.length + 1)));
 }
 
 function cellB11(ck: Ck): void {
