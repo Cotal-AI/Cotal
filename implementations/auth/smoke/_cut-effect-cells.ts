@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { epDescribeAllGrantRow, epGoalProgressGrantRow, epJournalGrantRow, epRequestGrantRows, permissionsFor, subjectPatternCovers, type EpCaller } from "@cotal-ai/core";
 import {
   accessInput, addAgent, addPerson, addRule, agent, agentId, channelId, channelPattern,
-  emptyFixture, launch, person, standing, type Fixture,
+  compileInput, completeRows, emptyFixture, launch, person, standing, type Fixture,
 } from "./_access-lowering-fixture.js";
 import {
   compareSnapshots, cutEffect,
@@ -436,25 +436,31 @@ function cellB3(ck: Ck): void {
 
 function cellB4(ck: Ck): void {
   const f = emptyFixture(), owner = addPerson(f), target = addAgent(f, owner);
-  standing(f, agent(target), "read", { kind: "channel", pattern: "work.>" });
-  forbid(f, owner, target, "read", channelPattern("work.secret.>"));
+  standing(f, agent(target), "read", { kind: "channel", pattern: "top.>" });
+  forbid(f, owner, target, "read", channelPattern("top.a.>"));
   const before = records(f);
-  const kept = compareSnapshots(before, before, facts(f));
-  ck.eq("a deny kept as a set leaves the effective rows equal", kept, { kind: "effect", changed: false, principals: [] });
   f.rules.pop();
-  forbid(f, owner, target, "read", channelPattern("work.>"));
-  ck.ok("a wider deny in place of the old one narrows", resultEffect(compareSnapshots(before, records(f), facts(f))).changed);
-  const uncovered: CutRecords = { ...records(f), rules: [] };
-  const refused = compareSnapshots(before, uncovered, facts(f));
-  ck.ok("removing the old deny while its allow stays is refused", refused.kind === "refused" && refused.finding.check === "narrowing");
-  const split = emptyFixture(), so = addPerson(split), sx = addAgent(split, so);
-  standing(split, agent(sx), "read", { kind: "channel", pattern: "a.>" });
-  forbid(split, so, sx, "read", channelPattern("a.>"));
-  const splitBefore = records(split);
-  split.rules.pop();
-  forbid(split, so, sx, "read", channelPattern("a.*"));
-  forbid(split, so, sx, "read", channelPattern("a.*.>"));
-  ck.ok("two denies together cover the old open-ended deny", compareSnapshots(splitBefore, records(split), facts(split)).kind === "effect");
+  forbid(f, owner, target, "read", channelPattern("top.a.*"));
+  forbid(f, owner, target, "read", channelPattern("top.a.*.>"));
+  const together = records(f);
+  ck.eq("two denies together preserve the old denied set", compareSnapshots(before, together, facts(f)),
+    { kind: "effect", changed: false, principals: [] });
+  ck.eq("the compile reaches the deny test with its allow and both denies",
+    completeRows(compileInput(f), agent(target)).read,
+    { exact: [], literals: [], patterns: ["top.>"], deny: ["top.a.*", "top.a.*.>"] });
+  f.rules.pop();
+  const half = compareSnapshots(before, records(f), facts(f));
+  ck.ok("one deny alone leaves part of the old deny uncovered", half.kind === "refused" && half.finding.check === "narrowing");
+  f.rules.pop();
+  forbid(f, owner, target, "read", channelPattern("top.a.>"));
+  const widerBefore = records(f);
+  f.rules.pop();
+  forbid(f, owner, target, "read", channelPattern("top.>"));
+  ck.ok("a wider deny under the kept allow narrows", resultEffect(compareSnapshots(widerBefore, records(f), facts(f))).changed);
+  f.rules.pop();
+  const exactBefore = records(f);
+  forbid(f, owner, target, "read", channelId("top.one"));
+  ck.ok("a new exact-name deny under the kept allow narrows", resultEffect(compareSnapshots(exactBefore, records(f), facts(f))).changed);
 }
 
 function wideningPair(): { before: CutRecords; after: CutRecords; facts: CutComparisonFacts } {
