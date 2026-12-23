@@ -1,8 +1,12 @@
 /** Update keeps recovery guidance and suggests an upgrade only after successful reconciliation. */
 import "./update-isolation.js";
 import rawAssert from "node:assert/strict";
+import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { CommandFailure, runOperation, type OperationScope } from "@cotal-ai/workspace";
+import { admitReconciliation } from "../src/commands/update-continuity.js";
+import { reportRestartAdmission } from "../src/commands/update-release.js";
 import { executeUpdate, updateRuntime, type UpdateRuntime } from "../src/commands/update.js";
 
 const counted = countedAssert(rawAssert);
@@ -92,4 +96,52 @@ for (const denied of [false, true]) {
     assert.match(errors.join("\n"), /scope denied.*package replacement already occurred.*parent may retry or restore/);
   } else assert.ok(effects.includes("reconcile"));
 }
+
+// An automatic update waits for agents only when agents hold it back. Any other stop names its step and code, and never the error's text.
+const attemptFile = join(process.env.COTAL_HOME!, "update-attempt.json");
+const agentsRunning = new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the daemon refused managers-prepare-restart: hosted Manager for team holds 1 active seat(s)", { native: { code: "SEATS_ACTIVE" } });
+const agentsNotStopped = new CommandFailure("refused", "LIFECYCLE_BLOCKED", "cannot preserve running agents on this computer during update (team: 1 agent); restarting would end them");
+const unprivate = new Error("connector retention path is not private: /srv/shared/cotal is owned by another account");
+const unreachable = new CommandFailure("refused", "TARGET_UNAVAILABLE", "Cannot reach nats://someone:secret@127.0.0.1:4222");
+const busy = new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the daemon refused managers-prepare-restart: another restart is being prepared", { native: { code: "MANAGER_UNAVAILABLE" } });
+const previousAuto = process.env.COTAL_AUTO_UPDATE;
+process.env.COTAL_AUTO_UPDATE = "1";
+try {
+  const runtime = (manager: UpdateRuntime["reportRunningManager"], auto: boolean): UpdateRuntime => ({
+    ...updateRuntime, env: auto ? { COTAL_AUTO_UPDATE: "1" } : {}, version: () => "0.13.1", checkout: () => false, isCurrent: () => false,
+    canDeferConnectorBootstrap: () => false, reportRunningManager: manager, reconcile: async () => { throw new Error("a stopped update reconciled"); },
+    refreshConnectors: async () => {}, refreshClients: async () => [], extensions: () => [], claimUpdatePass: () => () => {},
+    npm: args => { assert.equal(args[0], "view", "a stopped update never requests installation"); return { status: 0, stdout: JSON.stringify("0.13.2"), stderr: "" }; },
+    out: () => {}, err: () => {},
+  });
+  const stopWith = (error: Error) => async (): Promise<never> => { throw error; };
+  const noManager = async () => "none" as const;
+  const sites: [string, string, (manager: UpdateRuntime["reportRunningManager"], error?: Error) => Promise<unknown>][] = [
+    ["replacing the CLI", "the running Manager check", manager => executeUpdate(true, runtime(manager, false))],
+    ["refreshing connectors", "the running Manager check", manager => admitReconciliation("0.13.1", runtime(manager, true), {})],
+    ["restarting the service", "the service restart check", async (_manager, error) => reportRestartAdmission(error, "0.13.2", runtime(noManager, true))],
+  ];
+  for (const [site, step, stop] of sites) {
+    for (const [error, reason] of [
+      [agentsRunning, "waiting for agents to stop"],
+      [agentsNotStopped, "waiting for agents to stop"],
+      [unprivate, `${step} stopped the update; see update-attempt.log`],
+      [unreachable, `${step} stopped the update (TARGET_UNAVAILABLE); see update-attempt.log`],
+      [busy, `${step} stopped the update (MANAGER_UNAVAILABLE); see update-attempt.log`],
+    ] as const) {
+      rmSync(attemptFile, { force: true });
+      await stop(stopWith(error), error);
+      const record = JSON.parse(readFileSync(attemptFile, "utf8")) as { deferred?: string; result?: string; failures?: number };
+      assert.deepEqual([record.deferred, record.result, record.failures], [reason, reason, 0], `${site}: ${error.message}`);
+    }
+  }
+  for (const [site, , stop] of sites.slice(0, 2)) {
+    rmSync(attemptFile, { force: true });
+    await stop(async () => "legacy");
+    assert.equal((JSON.parse(readFileSync(attemptFile, "utf8")) as { deferred?: string }).deferred, "waiting for agents to stop", `${site}: a Manager that cannot hand over`);
+  }
+} finally {
+  if (previousAuto === undefined) delete process.env.COTAL_AUTO_UPDATE; else process.env.COTAL_AUTO_UPDATE = previousAuto;
+}
+console.log("update-refusal.smoke: an automatic update's recorded reason passed");
 emitSentinel({ passed: cells(), failed: 0 });
