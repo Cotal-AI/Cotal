@@ -1092,14 +1092,15 @@ async function checkFailedWakeReplies(manager: Manager, peer: CotalEndpoint, wor
       silent.attempts === 1 && silent.children === 1 && silent.state === "asleep", silent);
     manager["config"].readinessTimeoutMs = budget;
     const noisy = await checkWakeRelaunchFault(manager, name, (spec) => {
-      const line = `\u001b[31m${"x".repeat(180)}\u001b[0m\u200b${"\u{1F600}".repeat(120)}`;
+      const line = `\u001b[31m${"x".repeat(181)}\u001b[0m${"\u{1F600}".repeat(120)}`;
       return { ...spec, command: process.execPath, args: ["-e", "process.stdout.write(process.argv[1]); setTimeout(() => process.exit(17), 300)", line], confirm: undefined, cols: 1000 };
     });
-    const error = noisy.reply.ok ? "" : noisy.reply.error ?? "";
-    const said = error.replace(/; its process has exited and it stays asleep$/, "");
+    // The cut falls inside the 35th emoji, so the quote ends one code unit early, before it.
+    const quoted = `${name} exited on launch - last output: ${"x".repeat(181)}${"\u{1F600}".repeat(34)}\u2026`;
     check("Cell 29r: a wake whose process exited quotes its last output cleaned and bounded",
-      !noisy.reply.ok && noisy.reply.code === "OPERATION_FAILED" && said !== error && said.startsWith(`${name} exited on launch`) &&
-      said.length <= 301 && isWellFormedUnicode(said) && !/[\p{Cc}\p{Cf}]/u.test(said) && noisy.state === "asleep", { length: said.length, said });
+      !noisy.reply.ok && noisy.reply.code === "OPERATION_FAILED" &&
+      noisy.reply.error === `${quoted}; its process has exited and it stays asleep` &&
+      noisy.attempts === 1 && noisy.children === 1 && noisy.state === "asleep", { ...noisy, quoted });
   } finally {
     manager["config"].readinessTimeoutMs = budget;
     await manager["opStop"]({ name }, "operator", true);
