@@ -33,8 +33,17 @@
  * R2 and R3 each control with the same receipt-less home without the swap: removed, stop and disable recorded.
  * R4 is R1 with the dangling link made at systemctl show instead, after the unit's source was verified. `--dry-run` refuses symlink
  * CONFLICT with no native writes. Control: absent home without a swap, would-remove.
- * Check total: 23 (12 existing PASS lines, 2 existing ROW lines, 2 linked record ROW lines, 3 parked receipt ROW lines and 4 race
- * ROW lines).
+ * ROW lost home absent | dry run: would-remove | real: removed | native: stop, stop, disable | home: 0700 daemon.lock | unit and receipt: absent | intact control: would-remove, removed, stop, disable
+ * ROW lost home empty | dry run and real: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed | native writes: none | home: 0755 empty | unit and saved receipt: unchanged
+ * ROW lost home created before the lock | dry run: would-remove | real: CONFLICT: <home> changed after it was read; nothing was changed | native writes: none | home: 0755 empty | unit and saved receipt: unchanged
+ * ROW lost home with an entry | dry run and real: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed | native writes: none | home: 0700 marker | unit and saved receipt: unchanged
+ * ROW lost home with a foreign lock | dry run and real: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed | native writes: none | home: 0700 service-repair.lock | unit and saved receipt: unchanged
+ * ROW lost home disable fails | dry run: would-remove | real: OPERATION_UNKNOWN: the native disable request did not confirm completion; its exact user-unit state must be inspected before reconciliation | remedy: inspect the native service, then delete <home> before retrying uninstall | native: stop, stop, disable | home: 0700 daemon.lock | unit and saved receipt: unchanged | after following remedy: removed
+ * ROW lost home disable fails with another file | dry run: would-remove | real: OPERATION_UNKNOWN: the native disable request did not confirm completion; its exact user-unit state must be inspected before reconciliation | remedy: none | native: stop, stop, disable | home: 0700 daemon.lock and marker | unit and saved receipt: unchanged
+ * The recording supervisor stops the exact fixture daemon and observes the unit and receipt at each native stop or disable.
+ * The race hook creates the home immediately before uninstall's exclusive mkdir. The foreign lock is held by the smoke
+ * process while both commands refuse the missing retained Node; neither command can use that lock as recovery evidence.
+ * Check total: 30 (23 existing checks and 7 lost-home rows).
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
