@@ -64,6 +64,8 @@ interface Options {
   helperReply?: (frame: Frame) => string
   /** Session state present before the mod starts. */
   state?: Record<string, unknown>
+  /** Fail the numbered Cotal state read. */
+  stateReadFailsAt?: number
 }
 
 // Stands in for Claude Code under the mod and for the seat server beyond its reader and helper.
@@ -73,6 +75,7 @@ function seat(on: On, options: Options = {}) {
   const lines: string[] = []
   const answers = new Map<string, (frame: Frame) => void>()
   const state = new Map(Object.entries(options.state ?? {}))
+  let stateReads = 0
   let wake = () => {}
   mock.env(on, options.env ?? { COTAL_NAME: 'seat-a' })
   on('fs.read', (_, e) => e.path.endsWith('/.mcp.json')
@@ -103,7 +106,10 @@ function seat(on: On, options: Options = {}) {
   on('session.start', () => ({ cwd: '/work' }))
   on('session.version', () => ({ value: { version: options.version ?? '2.1.330' } }))
   on('state.get', { plugin: 'engine' }, ($, e) => ({ value: { value: options.engine?.[e.key], version: options.engine ? 1 : 0 } }))
-  on('state.get', { plugin: 'cotal' }, ($, e) => ({ value: { value: state.get(e.key), version: state.has(e.key) ? 1 : 0 } }))
+  on('state.get', { plugin: 'cotal' }, ($, e) => {
+    if (++stateReads === options.stateReadFailsAt) throw new Error('state read failed')
+    return { value: { value: state.get(e.key), version: state.has(e.key) ? 1 : 0 } }
+  })
   on('state.set', { plugin: 'cotal' }, ($, e) => {
     state.set(e.key, structuredClone(e.value))
     return { value: undefined }
@@ -323,6 +329,16 @@ describe('plugin reload', () => {
     expect(record.runs).toHaveLength(0)
   })
 
+  test('reload arguments on an absent command are not-found before the argument refusal', async ($, on) => {
+    const { ask, record } = seat(on, { list: LIST.filter((entry) => entry.name !== 'reload-plugins') })
+    await start($)
+    expect(await ask({ op: 'run', command: 'reload-plugins', args: 'now' })).toEqual({
+      id: 'r1', op: 'run', outcome: 'not-found', reason: 'no command named /reload-plugins in this session',
+    })
+    expect(record.helperFrames).toHaveLength(0)
+    expect(record.runs).toHaveLength(0)
+  })
+
   test('a list beyond the handoff bound refuses reload before arming', async ($, on) => {
     const list = [builtin('reload-plugins'), ...Array.from({ length: 2048 }, (_, i) => ({ ...builtin(`c${i}`), source: 'user' as const }))]
     const { ask, record } = seat(on, { list })
@@ -355,6 +371,7 @@ describe('plugin reload', () => {
     for (let i = 0; i < 10 && record.runs.length === 0; i++) await real(1)
     state.set('reload', {})
     await clock.advance(5_000)
+    await clock.settle()
     expect(answer).toBeUndefined()
     expect(record.helperFrames).toHaveLength(1)
   })
@@ -368,6 +385,7 @@ describe('plugin reload', () => {
     for (let i = 0; i < 10 && record.runs.length === 0; i++) await real(1)
     state.set('reload', { pending: { ...(state.get('reload') as { pending: Record<string, unknown> }).pending, id: 'newer', at: 2 } })
     await clock.advance(5_000)
+    await clock.settle()
     expect(answer).toBeUndefined()
     expect(record.helperFrames).toHaveLength(1)
   })
@@ -382,8 +400,21 @@ describe('plugin reload', () => {
     const pending = (state.get('reload') as { pending: Record<string, unknown> }).pending
     state.set('reload', { pending: { ...pending, phase: 'handoff', claim: 'fresh' } })
     await clock.advance(5_000)
+    await clock.settle()
     expect(answer).toBeUndefined()
     expect(record.helperFrames).toHaveLength(1)
+  })
+
+  test('a failed post-run state read answers uncertain and attempts to clear', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record, state } = seat(on, { helperReply: (frame) => frame.op === 'reload-arm' ? 'armed\n' : 'ok\n', stateReadFailsAt: 2 })
+    await start($)
+    const answer = ask({ op: 'run', command: 'reload-plugins', args: '' })
+    for (let i = 0; i < 10 && record.runs.length === 0; i++) await real(1)
+    await clock.advance(5_000)
+    await clock.settle()
+    expect(await answer).toEqual({ id: 'r1', op: 'error', reason: 'Claude Code started reloading its plugins, but Cotal could not confirm the result. Check the session.' })
+    expect(state.get('reload')).toEqual({})
   })
 
   test('the fresh module proves an unchanged list and hands off that result', async ($, on) => {
