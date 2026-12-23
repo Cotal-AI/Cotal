@@ -66,7 +66,7 @@ import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 52;
+const EXPECTED_CELLS = 53;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -634,7 +634,8 @@ try {
   };
   const within = (p: Promise<string>, ms: number) => Promise.race([p, wait(ms).then(() => "still waiting")]);
   const partedBound = await adoptBy(parted), slow = await held();
-  const next = await within(adoptBy(parted), 20_000), since = performance.now(), nextState = parted.serveState();
+  const inventory = (): string => { try { return parted.nativeConnections().map((r) => r.label).join(","); } catch (e) { return (e as Error).message; } };
+  const next = await within(adoptBy(parted), 20_000), since = performance.now(), nextState = parted.serveState(), whileHeld = inventory();
   check("a new bind answers while the one before it still runs a call", partedBound === "bound" && next === "bound" && nextState.bound && nextState.state.reached === false, { partedBound, next, nextState });
   for (let t = 0; t < 70_000 && parted.serveState().bound; t += 100) await wait(100);
   const limit = { state: parted.serveState(), after: performance.now() - since };
@@ -642,6 +643,10 @@ try {
   const slowReply = await slow.reply;
   check("a bind that nothing reaches ends after its 60 seconds, also while the one before it still runs a call, and that call then finishes",
     !limit.state.bound && /no request of the space reached it within 60 seconds of its bind/.test(limit.state.cause) && limit.after < 62_000 && slowReply.ok, { limit, slowReply });
+
+  for (let t = 0; t < 5_000 && /unsettled/.test(inventory()); t += 20) await wait(20);
+  check("the connection inventory is unsettled until the replaced bind has closed its connections",
+    /inventory is unsettled: an earlier bind of artifacts is still retiring/.test(whileHeld) && !/unsettled/.test(inventory()), { whileHeld, after: inventory() });
 
   const afresh = await adoptBy(parted), cut = await held(), cutState = await loseRequests(), rebound = await within(adoptBy(parted), 20_000);
   cut.finish();

@@ -452,7 +452,7 @@ export class DaemonEndpointBinder {
     setTimeout(() => { if (!proof.reached) this.end(bound, `no request of the space reached it within ${REACH_MS / 1000} seconds of its bind`); }, REACH_MS).unref();
     this.unbound = "";
     this.lastRefusal = undefined;
-    // Answered once every new request reaches this bind. A call the one before it still runs may take longer.
+    // Answered once the bind before it takes no more requests. A call that one still runs may take longer.
     await previous?.requests.closed();
     await this.opts.hold?.("retiring");
     // A quiesce or a lost connection during those awaits ended this generation: what it bound is not serving now.
@@ -543,9 +543,11 @@ export class DaemonEndpointBinder {
   }
 
   /** The serve connection and the handlers' own connections, for the native inventory of the data account.
-   *  The request connection is not of that account. */
+   *  The request connection is not of that account. It throws while an earlier bind retires: that one's
+   *  connections are still open, and nothing here names them. */
   nativeConnections(): { label: string; binding: NativeConnectionBinding }[] {
     const { endpoint } = this.opts.endpoint;
+    if (this.retiring.size) throw new Error(`delivery connection inventory is unsettled: an earlier bind of ${endpoint} is still retiring`);
     return [
       ...(this.served ? [{ label: `${endpoint}-serve`, binding: this.served.native.binding() }] : []),
       ...(this.opts.endpoint.nativeConnections?.() ?? []),
