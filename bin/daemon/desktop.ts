@@ -850,6 +850,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
   let target: ReturnType<DesktopBridgeOptions["resolveTarget"]> | undefined;
   let startedAt: number | undefined;
   let omittedRelativePathEntries: readonly string[] = [];
+  let terminalPathNote: string | undefined;
   try {
     if (req.op === "update-policy") {
       emit(updatePolicyFrame(req));
@@ -891,6 +892,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       const discovered = await discoverDesktopApplicationPath();
       process.env.PATH = discovered.path;
       omittedRelativePathEntries = discovered.omittedRelativeEntries;
+      terminalPathNote = discovered.terminalPathNote;
+      if (terminalPathNote) emit({ v: 1, event: "setup-progress", line: `service: ${terminalPathNote}`, progress: { step: "install", outcome: "running", detail: terminalPathNote } });
       if (omittedRelativePathEntries.length) {
         const detail = `left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}`;
         emit({ v: 1, event: "setup-progress", line: `service: ${detail}`, progress: { step: "install", outcome: "running", detail } });
@@ -1016,9 +1019,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       : code === "PEER_UID_MISMATCH" || code === "PEER_NOT_LOCK_OWNER" ? "The local daemon identity could not be verified. The requested change was not sent."
       : code === "DAEMON_LOST" ? "The background service stopped before this could finish, so it did not complete. Try again when the service is running."
       : "The operation could not be completed, and no success is assumed. Settings shows the background service log.";
-    const message = (req.op === "setup" || req.op === "install") && omittedRelativePathEntries.length
-      ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.`
-      : baseMessage;
+    const pathNotes = [omittedRelativePathEntries.length ? `Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.` : undefined, terminalPathNote].filter(Boolean);
+    const message = pathNotes.length ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} ${pathNotes.join(" ")}` : baseMessage;
     emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : noService ? { detail: { installed: false } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),
       ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native } : {}),
     } });
