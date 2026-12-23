@@ -12,7 +12,7 @@ export const REFUSAL_CODES: Readonly<Record<string, RuleZeroAction>> = {
   NOT_ANSWERING: "repair", DAEMON_LOST: "repair", OPERATION_UNKNOWN: "repair", TARGET_UNAVAILABLE: "repair", TARGET_NOT_FOUND: "repair",
   // Generic computer-side failures the catch-all used to answer with a status re-read.
   OPERATION_FAILED: "repair", OPERATION_PARTIAL: "repair", DEPENDENCY_UNAVAILABLE: "repair", LIFECYCLE_BLOCKED: "repair",
-  MANAGER_UNAVAILABLE: "repair", GENERATION_PENDING: "repair", PERMISSION_DENIED: "repair", NO_RUNTIME_DIR: "repair",
+  MANAGER_UNAVAILABLE: "repair", GENERATION_PENDING: "repair", PERMISSION_DENIED: "repair",
   // A hosted Manager setup refused, for example because the agent app connectors could not be set up:
   // setup's refusal carries the Manager's state as its cause. Repair's connectors step fixes that one.
   REFUSED: "repair",
@@ -22,6 +22,8 @@ export const REFUSAL_CODES: Readonly<Record<string, RuleZeroAction>> = {
   NO_AVAILABLE_CONNECTOR: "connect", SEATS_ACTIVE: "connect", VERSION_MISMATCH: "connect", NO_SPACES: "spaces",
   // Waiting on someone or something outside this computer, or a failure inside the window: checking again is the fix.
   APPROVAL_PENDING: "refresh", UNREACHABLE: "refresh", RETRY: "refresh",
+  // The account's session folder is gone. Signing in to the computer again makes it, and Repair can't.
+  NO_RUNTIME_DIR: "refresh",
   // A setup is running now: it finishes by itself, so checking again is the fix.
   SETUP_RUNNING: "refresh",
   // This copy of the app is incomplete; only its installer can fix it.
