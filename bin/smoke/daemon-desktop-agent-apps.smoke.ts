@@ -2316,6 +2316,7 @@ async function routingCells(target: Isolated) {
     // Keep the lifetime acquired before exposing the endpoint, as the real daemon does.
     const ops: string[] = [];
     let dropMutation = false;
+    let busySignIn: { code: string; message: string; detail?: { cause: string } } | undefined;
     let refusal: { code: string; message: string } | undefined;
     let cancelAnswer = false;
     // C3: when set, the stand-in's sign-in sends one progress frame with this line before its result, with the attempt if given.
@@ -2339,6 +2340,7 @@ async function routingCells(target: Isolated) {
           ops.push(op);
           assert.equal(wire.appVersion, "0.183.1", "agent app operations use the compatible service's version");
           if (dropMutation && op === "agent-app-sign-in") { peer.destroy(); return; }
+          if (busySignIn && op === "agent-app-sign-in") { peer.write(`${JSON.stringify({ id, v, ok: false, error: busySignIn })}\n`); return; }
           if (refusal) {
             assert.equal(Object.keys(wire)[2], "appVersion");
             assert.equal(typeof wire.appVersion, "string");
@@ -2410,6 +2412,14 @@ async function routingCells(target: Isolated) {
       check(relayedLine === 1 && relayed === 0 && newer.length === 1 && controlRelayed === 1 && unknown.ok === false && unknown.error?.code === "UNKNOWN_OP" && answered.ok === true
         && (answered.result as { outcome?: string; attempt?: string }).outcome === "cancelled" && (answered.result as { attempt?: string }).attempt === attempt,
         `C3: ${JSON.stringify({ older, newer, unknown, answered })}`);
+      const wait = "Wait for the current change to finish, then try again.";
+      busySignIn = { code: "LIFECYCLE_BLOCKED", message: wait, detail: { cause: "APP_CHANGE_RUNNING" } };
+      const busy = resultOf(await request(target, { op: "agent-app-sign-in", name: "claude" }));
+      check(!busy.ok && busy.error?.code === "LIFECYCLE_BLOCKED" && busy.error.message === wait && busy.error.native === undefined,
+        `a service busy with another app change asks the person to wait: ${JSON.stringify(busy)}`);
+      busySignIn = { code: "LIFECYCLE_BLOCKED", message: "The background service could not be confirmed. Nothing was changed." };
+      const unconfirmed = resultOf(await request(target, { op: "agent-app-sign-in", name: "claude" }));
+      check(!unconfirmed.ok && unconfirmed.error?.native?.code === "APP_UNRECORDED_SERVICE", `a service that can't be confirmed keeps its own refusal: ${JSON.stringify(unconfirmed)}`);
     } finally {
       await new Promise<void>(resolve => daemon.close(() => resolve()));
       lifetime.release();

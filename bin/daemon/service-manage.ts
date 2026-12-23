@@ -8,10 +8,10 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { acquireLockAsync, inspectLock } from "@cotal-ai/core";
+import { acquireLockAsync } from "@cotal-ai/core";
 import { submitSystemdUnitRegistration } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure, findMesh, isCommandFailure } from "@cotal-ai/workspace";
-import { tryServiceAdmission, withAppMutation } from "./agent-app-admission.js";
+import { repairLockHeld, tryServiceAdmission, withAppMutation } from "./agent-app-admission.js";
 import { openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { encode, type DaemonResponse } from "./protocol.js";
@@ -198,12 +198,6 @@ function serviceBusy(): CommandFailure {
   return new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service is busy.", { native: { code: "LIFECYCLE_BLOCKED" } });
 }
 
-function repairLockHeld(paths: Pick<DaemonPaths, "state">): boolean {
-  if (process.platform !== "darwin" && process.platform !== "linux") return false;
-  const held = inspectLock(join(paths.state, "service-repair.lock"));
-  return held.state === "active" && held.owner.pid !== process.pid;
-}
-
 function keptRestart(): CommandFailure {
   return new CommandFailure("refused", "CONFLICT", "Another copy of Cotal runs the background service, so it was not restarted.", { native: { code: "SERVICE_KEPT" } });
 }
@@ -238,7 +232,10 @@ async function readServicePortrait(paths: DaemonPaths, home: string | undefined,
     const runningVersion = versionOf(reply.result.version);
     return { portrait: portraitOf(identity, "running", runningVersion ?? installed, lines), runningVersion };
   } catch (error) {
-    if (error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) {
+    // On Linux a service that answers without its lifetime record is still running, and Repair restores the record.
+    const stopped = error instanceof EndpointRefusal
+      && (error.code === "NOT_RUNNING" || (error.code === "PEER_NOT_LOCK_OWNER" && process.platform !== "linux"));
+    if (stopped) {
       const lines = (await runningAgentNames(paths, opts, home))?.lines;
       return { portrait: portraitOf(identity, lines === undefined ? "unknown" : "stopped", installed, lines ?? null), runningVersion: null };
     }

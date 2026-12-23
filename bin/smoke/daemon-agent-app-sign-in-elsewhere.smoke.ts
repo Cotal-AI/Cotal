@@ -1,10 +1,11 @@
 /** The local daemon socket, the real sign-in worker, and two provider stand-ins. */
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
+import { lockExclusiveNb } from "@cotal-ai/seat";
 import { smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { checkedHarnessInstall } from "@cotal-ai/workspace";
 import { daemonPathsFor } from "../daemon/endpoint.js";
@@ -174,6 +175,17 @@ async function providerCases() {
   check("Claude Code is refused before any Claude process starts", hasError(await request({ ...start, name: "claude" }), "UNSUPPORTED", /does not support/)
     && !existsSync(byRun("claude-started")));
   check("elsewhere must be true when present", hasError(await request({ ...start, elsewhere: false }), "BAD_FIELD", /elsewhere/));
+
+  mode("success");
+  const gate = openSync(join(paths.state, "agent-app.lock"), constants.O_RDWR | constants.O_CREAT, 0o600);
+  try {
+    const held = lockExclusiveNb(gate);
+    for (const [kind, body] of [["sign-in", start], ["setup", { op: "agent-app-setup", name: "codex" }], ["update", { op: "agent-app-update", name: "codex" }]] as const) {
+      const busy = await request(body);
+      check(`${kind} during another app change asks the person to wait and starts nothing`, held && hasError(busy, "LIFECYCLE_BLOCKED", /^Wait for the current change to finish, then try again\.$/)
+        && !busy.ok && busy.error.detail?.cause === "APP_CHANGE_RUNNING" && !existsSync(byRun("provider.pid")));
+    }
+  } finally { closeSync(gate); }
 }
 
 function scan() {

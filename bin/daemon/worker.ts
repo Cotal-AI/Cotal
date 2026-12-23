@@ -25,7 +25,7 @@ import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { logoutConsentRefusal, readDaemonLogoutReview, repairLogoutAccess, runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
-import { withAppMutation } from "./agent-app-admission.js";
+import { APP_CHANGE_RUNNING, AppChangeRunning, withAppMutation } from "./agent-app-admission.js";
 import { createSignInAttempts } from "./agent-app-sign-in-attempts.js";
 import { ElsewhereSignInFailure } from "./agent-app-sign-in-elsewhere.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
@@ -125,6 +125,10 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
     const result = await (req.op === "agent-apps" ? run() : withAppMutation(opts.paths, run));
     await write({ ...base, ok: true, result });
   } catch (error) {
+    if (error instanceof AppChangeRunning) {
+      await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: APP_CHANGE_RUNNING } } });
+      return;
+    }
     if (elsewhere && error instanceof ElsewhereSignInFailure) {
       await write({ ...base, ok: false, error: { code: error.code, message: error.message } });
       return;
