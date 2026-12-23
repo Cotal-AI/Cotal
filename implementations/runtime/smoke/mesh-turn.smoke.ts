@@ -253,11 +253,12 @@ const spawnHandler = async (ctx: EpServeContext): Promise<unknown> => {
  *  a `complete succeeded` proving the SEAT's live executor currency (the goal is target-pinned),
  *  and a deadline is a DENY over the goal-bound hold's recorded expired settle — there is no
  *  complete-failed arm at all, because a dead target has no honest early terminal (SPEC 13.6
- *  item 7). An empty queue scripts NO ending (the deadline and death cells need a turn nobody
- *  answers). */
+ *  item 7). An answer the relay never saved is a `readiness` terminal past the deadline. An empty
+ *  queue scripts NO ending (the deadline and death cells need a turn nobody answers). */
 type TurnEnding =
   | { state: "succeeded"; status: "done" | "blocked" | "handoff"; to?: string; note?: string; delayMs?: number }
-  | { state: "deadline"; delayMs?: number; agentDownAt?: number };
+  | { state: "deadline"; delayMs?: number; agentDownAt?: number }
+  | { state: "uncertain"; delayMs?: number };
 const turnEndings: TurnEnding[] = [];
 const turnAccepts = new Map<string, Record<string, unknown>>();
 /** Scripted faults for the NEXT turn invokes, one per invoke, in order. `entry` throws before the
@@ -322,6 +323,15 @@ const turnHandler = async (ctx: EpServeContext): Promise<unknown> => {
           committer: { instanceId: MGR_IID, epoch: EXEC_EPOCH },
           executor: { lifecycleUid: t.lifecycleUid, epoch: 0 },
           resolveCurrentEpoch: () => 0,
+        });
+        return;
+      }
+      if (ending.state === "uncertain") {
+        // The relay commits this past the deadline. The commit's clock stands past it here, so the
+        // client reads the terminal while its own pause is still armed.
+        await commitGoalResult(goalCtx, {
+          ref, now: Date.now() + deadlineMs + 1_000, cause: "readiness", data: { reason: "the answer was not saved" },
+          committer: { instanceId: MGR_IID, epoch: EXEC_EPOCH },
         });
         return;
       }
@@ -586,6 +596,17 @@ if (!placedHostOnly) {
       (got2 as { code?: string })?.code === "L4002" && (got2 as { kind?: string })?.kind === "turn"
         && String((got2 as { message?: string })?.message).includes("carries its death"),
       JSON.stringify(got2));
+  }
+  // An answer the relay never managed to save ends the goal `uncertain`, past the deadline.
+  const a3 = await spawnSeat(handler, "j3");
+  if (a3 !== undefined) {
+    const T3 = token("k3");
+    turnEndings.push({ state: "uncertain", delayMs: 300 });
+    const got3 = await withDeadline(safe(handler.turn({ agent: a3, deadline: "5m" }, stepCtx(T3).ctx)), 20_000, "the turn whose answer was not saved");
+    c("a turn that ended uncertain is the catchable L4003, and it says why",
+      (got3 as { code?: string })?.code === "L4003" && (got3 as { kind?: string })?.kind === "turn-deadline"
+        && String((got3 as { message?: string })?.message).includes("the answer was not saved"),
+      JSON.stringify(got3));
   }
 }
 
@@ -1357,7 +1378,7 @@ async function readGoalResultData(goalId: string): Promise<Record<string, unknow
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = placedHostOnly ? 18 : 108;
+const EXPECTED_CELLS = placedHostOnly ? 18 : 109;
 const ran = ok + fail;
 console.log(`mesh-turn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
