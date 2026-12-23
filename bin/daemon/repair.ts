@@ -15,6 +15,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { CommandFailure, homeCotalDir, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
@@ -31,16 +32,18 @@ import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
 import type { DaemonStatus, HostedManager } from "./protocol.js";
-import { withAppMutation } from "./agent-app-admission.js";
+import { repairLockHeld, withAppMutation } from "./agent-app-admission.js";
 import { StaleCleanupRefusal, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
-import { finishLogoutCleanup, pendingLogoutCleanups } from "./logout-cleanup.js";
+import { finishLogoutCleanup, pendingLogoutCleanups, planLogoutCleanupAccess } from "./logout-cleanup.js";
+import type { FileAccessTarget, PlannedFileAccess } from "./logout-entry-permissions.js";
 import { readDesktopHandover } from "./desktop-handover.js";
 
 /** Which Cotal copy runs the background service. Only its kind is public, never its path. */
 export type ServiceOwner = ReturnType<typeof installationOwner>;
 
 export type RepairStepName = "service-owner" | "service-running" | "agent-apps" | "connectors" | "spaces" | "stale-registration" | "service-registration" | "sign-out-cleanup" | "space-reconnect" | "account";
-export const REPAIR_CONSENTS = ["takeover", "start-stopped", "remove-old-registration", "replace-service-registration"] as const;
+export const REPAIR_CONSENTS = ["takeover", "start-stopped", "remove-old-registration", "replace-service-registration", "fix-file-access"] as const;
+const cleanupAccess = new WeakMap<RepairStep, { planned: PlannedFileAccess; changed: boolean }>();
 export type RepairConsent = (typeof REPAIR_CONSENTS)[number];
 export type RepairOutcome = "ok" | "fix" | "needs-you" | "cannot" | "unchecked";
 
@@ -53,6 +56,7 @@ export interface RepairStep {
   readonly change?: string;
   /** A fix that stops something the person may be using or removes a registration. Apply must name it in `consent`. */
   readonly consent?: RepairConsent;
+  readonly access?: FileAccessTarget;
   /** The space a per-space step acts on. */
   readonly space?: string;
   /** The state the daemon reported for the hosted Manager of `space`, on a spaces row that only reports it. */
@@ -115,6 +119,9 @@ export interface RepairOptions {
 export interface RepairHandover { readonly target: string; readonly until: number }
 export const HANDOVER_PENDING_WORDS = "Cotal is finishing an update and restarts the background service itself. Repair leaves the service alone until the update is done.";
 
+export const SERVICE_CHANGE_WORDS = "Another change to the background service is still running. Repair leaves the service alone until it finishes.";
+const SERVICE_CHANGE_WAIT_MS = 10_000;
+
 /** Whether Repair must leave the service alone: the app reported a hand-over to this version, its deadline has not
  *  come, and the service does not yet answer on that version. The deadline is the app's; no number is kept here. A
  *  missing or unusable deadline never holds Repair back. */
@@ -137,6 +144,8 @@ export interface RepairProbe {
   readonly statusUnknown: boolean;
   /** An installed update is handing the service over to this version; see `handoverPending`. */
   readonly handoverPending?: true;
+  /** Another process was still changing the service, so its record could not be read. */
+  readonly changeRunning?: true;
   readonly service:
     | { readonly kind: "none" }
     | { readonly kind: "this" }
@@ -184,11 +193,28 @@ export function probeFailure(error: unknown): RepairProbe | undefined {
   return code === "CONFLICT" || code === "TARGET_NOT_FOUND" ? { status: undefined, statusUnknown: true, service: { kind: "unverified" } } : undefined;
 }
 
+/** The record reads as unfinished while another process changes the service. Wait for that change and read again, so
+ *  only a record that fails twice with no change running is one Cotal can't verify. */
+async function readSettledProbe(opts: RepairOptions): Promise<RepairProbe> {
+  const deadline = performance.now() + SERVICE_CHANGE_WAIT_MS;
+  for (let first = true; ; first = false) {
+    try { return await readProbe(opts); }
+    catch (error) {
+      const failure = probeFailure(error);
+      if (!failure) throw error;
+      const changing = repairLockHeld(opts.paths);
+      while (repairLockHeld(opts.paths)) {
+        if (performance.now() >= deadline) return { ...failure, changeRunning: true };
+        await delay(250);
+      }
+      if ((!first && !changing) || performance.now() >= deadline) return failure;
+    }
+  }
+}
+
 /** Read this computer for planning. Changes nothing. */
 export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
-  let probe: RepairProbe;
-  try { probe = await readProbe(opts); }
-  catch (error) { const failure = probeFailure(error); if (!failure) throw error; probe = failure; }
+  const probe = await readSettledProbe(opts);
   const now = Date.now();
   const disk = opts.daemonHome === undefined ? readDesktopHandover(now) : undefined;
   return [opts.handover, disk].some(fact => handoverPending(fact, opts.version, probe.status, now)) ? { ...probe, handoverPending: true } : probe;
@@ -451,7 +477,10 @@ function digestRows(steps: readonly RepairStep[]): readonly RepairStep[] {
 }
 
 function digestOf(steps: readonly RepairStep[], recordDigest?: string): string {
-  return createHash("sha256").update(JSON.stringify(digestRows(steps).map(({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity }) => ({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity })))).update(recordDigest ?? "").digest("hex");
+  return createHash("sha256").update(JSON.stringify(digestRows(steps).map(row => {
+    const { step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, access } = row;
+    return { step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, access, accessIdentity: cleanupAccess.get(row)?.planned.identity };
+  }))).update(recordDigest ?? "").digest("hex");
 }
 
 /** The spaces and the account one request may act on. */
@@ -490,8 +519,8 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
 export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistrations = false): RepairPlan {
-  if (probe.handoverPending) {
-    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: HANDOVER_PENDING_WORDS };
+  if (probe.handoverPending || probe.changeRunning) {
+    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: probe.handoverPending ? HANDOVER_PENDING_WORDS : SERVICE_CHANGE_WORDS };
     return { digest: digestOf([waiting]), steps: [waiting] };
   }
   const { status } = probe;
@@ -520,12 +549,20 @@ export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
 
 function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
   const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
-  if (probe.handoverPending) return plan;
+  if (probe.handoverPending || probe.changeRunning) return plan;
   if (opts.repairSpace === undefined) {
-    const cleanup = pendingLogoutCleanups(opts.daemonHome ?? homeCotalDir()).map((space): RepairStep => ({
-      step: "sign-out-cleanup", outcome: "fix", space,
-      found: "Some of your spaces still need cleaning up after you signed out.", change: "Finish cleaning up after sign-out.",
-    }));
+    const home = opts.daemonHome ?? homeCotalDir();
+    const pending = pendingLogoutCleanups(home);
+    const planned = pending.length ? planLogoutCleanupAccess(home) : undefined;
+    const access = planned ? { planned, changed: false } : undefined;
+    const cleanup = pending.map((space): RepairStep => {
+      const step: RepairStep = { step: "sign-out-cleanup", outcome: "fix", space,
+        found: "Some of your spaces still need cleaning up after you signed out.", change: "Finish cleaning up after sign-out.",
+        ...(access ? { consent: "fix-file-access", access: access.planned.target } : {}),
+      };
+      if (access) cleanupAccess.set(step, access);
+      return step;
+    });
     if (!cleanup.length) return plan;
     const steps = [...plan.steps, ...cleanup];
     return recordConnectorFailures({ steps, digest: digestOf(steps, plan.digest) }, probe.status);
@@ -622,6 +659,7 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
     probe = await probeRepair(opts);
   }
   if (handoverRefusal(probe)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${HANDOVER_PENDING_WORDS} Nothing was changed.`, { native: { code: "HANDOVER_PENDING" } });
+  if (probe.changeRunning) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${SERVICE_CHANGE_WORDS} Nothing was changed.`, { native: { code: "SERVICE_CHANGE_RUNNING" } });
   const plan = scoped(repairPlanFor(opts, probe));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
@@ -663,7 +701,9 @@ export function pickupOutcome(result: AgentAppResult): string {
 
 async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["service"], scope?: RepairScope): Promise<string> {
   if (step.step === "sign-out-cleanup") {
-    finishLogoutCleanup(opts.daemonHome ?? homeCotalDir(), step.space!);
+    const planned = cleanupAccess.get(step);
+    if (step.access && !planned) throw new Error("Cotal couldn't verify the planned file access change.");
+    finishLogoutCleanup(opts.daemonHome ?? homeCotalDir(), step.space!, planned);
     return "Cotal finished cleaning up after you signed out.";
   }
   if (step.step === "space-reconnect") {

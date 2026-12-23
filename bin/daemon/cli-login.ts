@@ -1,5 +1,5 @@
 /** CLI sign-in cancellation shared by login and setup, not the desktop bridge. */
-import { CommandFailure } from "@cotal-ai/workspace";
+import { CommandFailure, explicitNoInputFlag } from "@cotal-ai/workspace";
 import { loginViaDaemon, type LoginOptions, type LoginReply } from "./client.js";
 import { createLoginCoordinator } from "./login.js";
 import type { LoginResult } from "./protocol.js";
@@ -33,8 +33,17 @@ export function loginFailure(r: Extract<LoginResult, { outcome: "failed" }>): Co
   return new CommandFailure("failed", "OPERATION_FAILED", `${r.message}; a session may have been saved before the failure, so sign in again`, native);
 }
 
+/** How a person names the account when the daemon holds no sign-in. */
+export const CHOOSE_ACCOUNT = "pass --cloud for Cotal Cloud, or --idp <url> for another provider";
+
+/** Every sign-in here waits for a person to approve it in a browser, and `--no-input` never waits for one. */
+export function refuseSignInWithoutInput(): void {
+  if (explicitNoInputFlag()) throw new CommandFailure("refused", "AUTH_REQUIRED", "a person must approve this sign-in in a browser, and --no-input does not wait for one; no approval was requested", { remedy: "run the same command without --no-input" });
+}
+
 /** Keep the command alive until the daemon answers cancellation, then restore signal handling. */
 export async function loginFromCli(opts: Omit<LoginOptions, "signal">) {
+  refuseSignInWithoutInput();
   const reply: LoginReply = await withLoginSignals(signal => loginViaDaemon({ ...opts, signal }));
   if (!reply.ok && reply.code === "ABANDONED") {
     throw new CommandFailure("refused", "USAGE_INVALID", reply.message, { selfContained: true, native: { code: reply.code } });
@@ -45,6 +54,7 @@ export async function loginFromCli(opts: Omit<LoginOptions, "signal">) {
 
 /** With no service yet, approve into the same session directory the daemon will use. */
 export async function loginBeforeInstall(opts: Omit<LoginOptions, "signal">, sessionDir: string) {
+  refuseSignInWithoutInput();
   return withLoginSignals(async signal => {
     const login = createLoginCoordinator({ sessionDir });
     let prompted = false;

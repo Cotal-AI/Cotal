@@ -15,6 +15,12 @@ const failureSentence = key => {
   return value;
 };
 
+const unsupportedSentence = key => {
+  const value = resultWords.unsupportedSentences[key];
+  assert.equal(typeof value, "string", `result-cases.json holds unsupportedSentences.${key}`);
+  return value;
+};
+
 const OFF_PRECLICK = "Updating now requires administrator approval. Automatic updates will stay off.";
 const UNCONFIRMED_START = "Cotal couldn’t confirm whether the update started.";
 const UNCONFIRMED_SWITCH = "Cotal couldn’t confirm whether automatic updates are on.";
@@ -55,7 +61,7 @@ const counters = page => page.evaluate(() => ({
 }));
 
 export const linuxUpdateScenarios = [
-  // An earlier install whose result is unresolved pauses installs. With automatic updates on, Settings says so and offers
+  // An earlier install whose result is unresolved pauses installs. In every setting, Settings says so and offers
   // the one way out: Install as administrator, which asks the system updater for the administrator install through its own
   // command, never through the Update button's apply.
   {
@@ -64,7 +70,7 @@ export const linuxUpdateScenarios = [
     act: openSettings,
     expect: async page => {
       const summary = page.locator("#settings-update-summary");
-      assert.equal(await summary.textContent(), "Automatic updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.");
+      assert.equal(await summary.textContent(), resultWords.pausedSentences.on);
       const button = page.locator("#resolve-update");
       assert.equal(await button.isVisible(), true, "Install as administrator is offered");
       assert.equal(await button.textContent(), "Install as administrator");
@@ -75,6 +81,19 @@ export const linuxUpdateScenarios = [
       assert.deepEqual(got.applies, [], "it never goes through the Update button's apply");
       // invoke("app_update_resolve") from @tauri-apps/api/core sends its default {}: one call, carrying no arguments.
       assert.deepEqual(await page.evaluate(() => window.__renderState.appResolveArgs), [{}], "the administrator install takes no arguments");
+    },
+  },
+  {
+    name: "linux-unresolved-paused-off",
+    state: linuxManaged({ linuxPolicy: "off", appUpdate: { phase: "unconfirmed", unresolved: true, policy: "off" } }),
+    act: openSettings,
+    expect: async page => {
+      assert.equal(await page.locator("#settings-update-summary").textContent(), resultWords.pausedSentences.off);
+      assert.equal(await page.locator("#resolve-update").isVisible(), true, "Install as administrator is offered");
+      assert.equal(await page.locator("#update-preference").isChecked(), false, "the switch stays Off");
+      const got = await counters(page);
+      assert.equal(got.resolves, 0, "nothing starts before a press");
+      assert.equal(got.policyWrites, 0);
     },
   },
   {
@@ -117,14 +136,14 @@ export const linuxUpdateScenarios = [
       assert.deepEqual((await counters(page)).applies, []);
     },
   },
-  // R1: Closed unsupported reason word maps to the lead's one sentence, never painting raw word or offering install/download.
+  // R1: Closed unsupported reason word maps to its own sentence, never painting raw word or offering install/download.
   {
     name: "linux-unsupported-closed-words",
     state: linuxManaged({ appUpdate: { phase: "unsupported", reason: "no-polkit" } }),
     act: openSettings,
     expect: async page => {
       const summary = page.locator("#settings-update-summary");
-      assert.equal(await summary.textContent(), sentence("unsupported"));
+      assert.equal(await summary.textContent(), unsupportedSentence("no-polkit"));
       assert.equal(await summary.getAttribute("data-update-state"), "unsupported");
       assert.doesNotMatch(await summary.textContent(), /no-polkit|undefined/);
       assert.equal(await page.locator("#restart-update").isVisible(), false);
@@ -258,9 +277,9 @@ export const linuxUpdateScenarios = [
       assert.equal(got.policyWrites, 0, "Off stays Off");
       assert.equal(await page.locator("#update-preference").isChecked(), false);
 
-      // A confirmed package hold / non-available view wins over any prior offer.
-      await page.evaluate(() => window.__emitTauri("desktop-update", { phase: "failed", reason: "unsupported", policy: "off" }));
-      await page.waitForFunction(expected => document.querySelector("#settings-update-summary")?.textContent === expected, failureSentence("unsupported"));
+      // A confirmed package hold wins over any prior offer.
+      await page.evaluate(() => window.__emitTauri("desktop-update", { phase: "failed", reason: "held", policy: "off" }));
+      await page.waitForFunction(expected => document.querySelector("#settings-update-summary")?.textContent === expected, failureSentence("held"));
       assert.equal(await page.locator("#restart-update").isVisible(), false);
     },
   },
@@ -678,7 +697,7 @@ export const linuxUpdateScenarios = [
     expect: async page => {
       assert.equal(await page.locator("#restart-update").isVisible(), true, "Update button is visible on available");
       await page.click("#restart-update");
-      await page.waitForFunction(expected => document.querySelector("#settings-message")?.textContent === expected, sentence("unsupported"));
+      await page.waitForFunction(expected => document.querySelector("#settings-message")?.textContent === expected, unsupportedSentence("no-polkit"));
       assert.doesNotMatch(await page.locator("#settings-message").textContent(), /unsupported:no-polkit/);
 
       await page.evaluate(() => { window.__renderState.applyError = "unsupported:unpackaged"; });

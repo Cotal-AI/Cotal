@@ -16,8 +16,9 @@
  * contradictory answer throws too; the barrier treats all of these as fail-closed. Verified-gone is
  * conclusive only as (scan complete, none remain).
  */
-import { CotalEndpoint, EVICT_PRINCIPALS_MAX, LEASE_TTL_MS, mintCreds, newIdentity, type ControlReply, type EvictionResult, type SpaceAuth } from "@cotal-ai/core";
-import { RequestError, TimeoutError } from "@nats-io/transport-node";
+import { CotalEndpoint, EVICT_PRINCIPALS_MAX, LEASE_TTL_MS, mintCreds, newIdentity, readPluginChannelSpaceState, rejectionText, type ControlReply, type EvictionResult, type PluginChannelSpaceSnapshot, type SpaceAuth } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { RequestError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 
 /** How long a manager BOOT waits out a `ctl.delivery-admin` rail that does not answer (#871): two
  *  delivery lease TTLs. `cotal up` starts the daemon before the manager, but a daemon that binds
@@ -85,13 +86,29 @@ export async function untilDeliveryAdminAnswers<T>(
  *  place the evictors, the liveness probe and spawn onboarding decide how they connect. The lifetime
  *  is 60s, which bounds a copied credential to a minute, unless the caller names a longer window; the
  *  profile default is never used because `observer` has none. A failed stop never replaces the
- *  outcome. */
+ *  outcome. Only an `observer` takes the space's plugin channel mode. */
+export function withScopedEndpoint<T>(
+  opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean },
+  profile: "observer",
+  name: string,
+  work: (ep: CotalEndpoint) => Promise<T>,
+  expiresInSeconds: number,
+  pluginChannelsEnabled: boolean,
+): Promise<T>;
+export function withScopedEndpoint<T>(
+  opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean },
+  profile: "endpoint-evictor" | "observer" | "provisioner",
+  name: string,
+  work: (ep: CotalEndpoint) => Promise<T>,
+  expiresInSeconds?: number,
+): Promise<T>;
 export async function withScopedEndpoint<T>(
   opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean },
   profile: "endpoint-evictor" | "observer" | "provisioner",
   name: string,
   work: (ep: CotalEndpoint) => Promise<T>,
   expiresInSeconds = 60,
+  pluginChannelsEnabled?: boolean,
 ): Promise<T> {
   const id = newIdentity();
   let ep: CotalEndpoint | undefined;
@@ -100,7 +117,7 @@ export async function withScopedEndpoint<T>(
       space: opts.space,
       servers: opts.servers,
       tls: opts.tlsRequired,
-      creds: await mintCreds(opts.auth, id, profile, { expiresInSeconds }),
+      creds: await mintCreds(opts.auth, id, profile, { expiresInSeconds, pluginChannelsEnabled }),
       card: { id: id.id, name, kind: "endpoint" },
       channels: [],
       consume: false,
@@ -111,6 +128,45 @@ export async function withScopedEndpoint<T>(
     ep.on("error", () => {});
     await ep.start();
     return await work(ep);
+  } finally {
+    await ep?.stop().catch(() => {});
+  }
+}
+
+/** A space's plugin channel record as one operation read it from the leader. */
+export type ScopedPluginChannelState = PluginChannelSpaceSnapshot & { readonly space: string };
+
+/** Read the space's plugin channel record on a `provisioner` credential that lives 60s. Only this
+ *  function sees the connection, and the endpoint stops before it returns. The connect and the read
+ *  each give up after 5s. A failed read throws; it never reads as a space with plugin channels off. */
+export async function readScopedPluginChannelState(
+  opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean },
+): Promise<ScopedPluginChannelState> {
+  const id = newIdentity();
+  let connection: NatsConnection | undefined;
+  let ep: CotalEndpoint | undefined;
+  try {
+    ep = new CotalEndpoint({
+      space: opts.space,
+      servers: opts.servers,
+      tls: opts.tlsRequired,
+      creds: await mintCreds(opts.auth, id, "provisioner", { expiresInSeconds: 60 }),
+      card: { id: id.id, name: "plugin-channel-state", kind: "endpoint" },
+      channels: [],
+      consume: false,
+      watchChannels: false,
+      watchPresence: false,
+      registerPresence: false,
+      transportConnectTimeoutMs: 5_000,
+      onConnection: (nc) => { connection = nc; },
+    });
+    ep.on("error", () => {});
+    await ep.start();
+    if (!connection) throw new Error("the provisioner connection is not available");
+    const read = await readPluginChannelSpaceState(await jetstreamManager(connection, { checkAPI: false, timeout: 5_000 }), opts.space);
+    return { space: opts.space, ...read };
+  } catch (error) {
+    throw new Error(`plugin-channel-state-unavailable: ${rejectionText(error)}`, { cause: error });
   } finally {
     await ep?.stop().catch(() => {});
   }
@@ -182,35 +238,45 @@ export function makeManagerEndpointEvictionEvidence(opts: {
   };
 }
 
-/** The family evictor of the registration barrier and the frozen-gate repair: verify-evict a SET of
- *  holders with one `evictPrincipals` request (one shared daemon sweep) per
+type HolderEvictor = (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]>;
+
+/** Verify-evict a SET of holders with one `evictPrincipals` request (one shared daemon sweep) per
  *  {@link EVICT_PRINCIPALS_MAX} holders. Answers `verifiedGone` per holder in input order. A daemon
- *  that does not serve the batch verb, or any unreachable or unusable reply, throws naming the cure:
- *  nothing is reported verified. */
-export function makeManagerEndpointHolderEvictor(opts: Parameters<typeof makeManagerEndpointEvictionEvidence>[0]): (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]> {
+ *  that refuses, does not answer or answers unusably throws what happened, and nothing is reported
+ *  verified. The caller adds what that leaves behind and the cure. */
+export function makeHolderEvictor(opts: Parameters<typeof makeManagerEndpointEvictionEvidence>[0]): HolderEvictor {
+  return async (principals, userKeys) => {
+    const verified: boolean[] = [];
+    for (let i = 0; i < principals.length; i += EVICT_PRINCIPALS_MAX) {
+      const chunk = principals.slice(i, i + EVICT_PRINCIPALS_MAX);
+      // Each attempt mints its own 60s credential, so waiting out a silent rail never leaves a
+      // request riding a credential that expired during the wait.
+      const ask = (requestMs: (capMs: number) => number): Promise<ControlReply> =>
+        withScopedEndpoint(opts, "endpoint-evictor", "manager-endpoint-evict", (ep) =>
+          ep.requestDeliveryAdmin("evictPrincipals", { principals: chunk, ...(userKeys?.length ? { userKeys: [...userKeys] } : {}) }, requestMs(15_000)));
+      const r = await untilDeliveryAdminAnswers(opts.unreachableWaitMs ?? 0, ask, (reason, delayMs) =>
+        opts.log(`manager-endpoint-evict: the ctl.delivery-admin rail did not answer (${reason}); retrying in ${delayMs / 1000}s`));
+      if (!r.ok) {
+        opts.log(`manager-endpoint-evict: the delivery daemon refused the family eviction: ${r.error ?? "(no error copy)"}`);
+        throw new Error(`the delivery daemon refused the family eviction: ${r.error ?? "no error copy"}`);
+      }
+      if (!Array.isArray(r.data) || r.data.length !== chunk.length) {
+        opts.log(`manager-endpoint-evict: the family eviction answered ${Array.isArray(r.data) ? r.data.length : "no"} result(s) for ${chunk.length} holder(s); a result set that does not match the request never authorizes`);
+        throw new Error(`the delivery daemon returned a family eviction result set that does not match the ${chunk.length} holder(s) asked about`);
+      }
+      chunk.forEach((p, j) => verified.push(checkedEviction(p, (r.data as unknown[])[j], opts.log).verifiedGone));
+    }
+    return verified;
+  };
+}
+
+/** {@link makeHolderEvictor} for the registration barrier and the frozen-gate repair: every failure
+ *  leaves their gate frozen, and says so with the cure. */
+export function makeManagerEndpointHolderEvictor(opts: Parameters<typeof makeManagerEndpointEvictionEvidence>[0]): HolderEvictor {
+  const evict = makeHolderEvictor(opts);
   return async (principals, userKeys) => {
     try {
-      const verified: boolean[] = [];
-      for (let i = 0; i < principals.length; i += EVICT_PRINCIPALS_MAX) {
-        const chunk = principals.slice(i, i + EVICT_PRINCIPALS_MAX);
-        // Each attempt mints its own 60s credential, so waiting out a silent rail never leaves a
-        // request riding a credential that expired during the wait.
-        const ask = (requestMs: (capMs: number) => number): Promise<ControlReply> =>
-          withScopedEndpoint(opts, "endpoint-evictor", "manager-endpoint-evict", (ep) =>
-            ep.requestDeliveryAdmin("evictPrincipals", { principals: chunk, ...(userKeys?.length ? { userKeys: [...userKeys] } : {}) }, requestMs(15_000)));
-        const r = await untilDeliveryAdminAnswers(opts.unreachableWaitMs ?? 0, ask, (reason, delayMs) =>
-          opts.log(`manager-endpoint-evict: the ctl.delivery-admin rail did not answer (${reason}); retrying in ${delayMs / 1000}s`));
-        if (!r.ok) {
-          opts.log(`manager-endpoint-evict: the delivery daemon refused the family eviction: ${r.error ?? "(no error copy)"}`);
-          throw new Error(`the delivery daemon refused the family eviction: ${r.error ?? "no error copy"}`);
-        }
-        if (!Array.isArray(r.data) || r.data.length !== chunk.length) {
-          opts.log(`manager-endpoint-evict: the family eviction answered ${Array.isArray(r.data) ? r.data.length : "no"} result(s) for ${chunk.length} holder(s); a result set that does not match the request never authorizes`);
-          throw new Error(`the delivery daemon returned a family eviction result set that does not match the ${chunk.length} holder(s) asked about`);
-        }
-        chunk.forEach((p, j) => verified.push(checkedEviction(p, (r.data as unknown[])[j], opts.log).verifiedGone));
-      }
-      return verified;
+      return await evict(principals, userKeys);
     } catch (e) {
       throw new Error(
         `the delivery daemon could not verify-evict the credential family on the ctl.delivery-admin rail (${e instanceof Error ? e.message : String(e)}); ` +

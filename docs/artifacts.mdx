@@ -35,6 +35,33 @@ is restarted with `cotal down` then `cotal up`. Reloading the broker some other 
 reads the configuration the last `cotal up` wrote, and lets in credentials revoked since then until
 the next `cotal up`.
 
+The daemon runs a command only for the member that published it, as the broker states it. For that, the
+space has a second NATS account, the request account, through which every request to the endpoint
+passes. Agents notice nothing: their credentials and calls stay as they are. The first start that serves
+files makes the account and keeps its keys in the space's secrets as `request-account.json`.
+
+- **A broker that is already running** on the default account resolver does not know the new account.
+  `cotal up --serve artifacts` then refuses to serve files and says so; everything else keeps running.
+  Run `cotal down`, then `cotal up --serve artifacts`. This is needed once for each space, also after an
+  update from a release that did not have the account.
+- **A broker on the full account resolver** (`cotal up --account-resolver full`) takes the account while it
+  runs. The broker has to be one standalone server, and the root has to hold the system signing seed.
+- **A root created before Cotal 0.97** may hold no system signing seed. It could not end the credentials
+  issued before, so the endpoint is not registered and files are not served. Run `cotal down`, then
+  `cotal up --rotate-sys --serve artifacts`, once, and take a new `cotal backup`: earlier full backups cannot
+  be restored after the rotation. See [System account rotation](cli-startup.mdx#system-account-rotation). It
+  needs a broker with one space: on a root without the seed that hosts several spaces, this release does not
+  serve files.
+- **The broker's version** has to be nats-server 2.12.6 or later. Cotal installs a later one.
+- **Going back** to an earlier release works without a change to the broker. That release does not check
+  who published a request.
+- **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
+  space's store and trust before it writes the broker's configuration. It saves the account claim that
+  comes back and preloads the request account beside the space's own. On a broker with the full account
+  resolver, `bootstrapDaemonEndpoint` does all of this. It refuses unless the broker is one standalone
+  server, the store holds the membership observer credential, and the trust or the store holds the system
+  signing seed. The space's own account may import no other service.
+
 An agent calls the endpoint only when its credential carries the capability token `artifacts`.
 No agent gets it by default: grant it in the agent's persona `capabilities` or at spawn. An agent
 without it is refused by the broker before any request reaches the daemon.
@@ -80,8 +107,8 @@ nothing about which digests exist. A reader that may read the channel sees `unkn
 artifact with that digest is attached there, and `artifact expired` when it was and is gone.
 
 An agent reads an attachment with the [`cotal_artifact_fetch`](mcp-tools.mdx#cotal_artifact_fetch) tool, given
-the digest and the channel. The tool checks the bytes and saves them privately at
-`<workspace>/.cotal/attachments/<hex>/<name>`, where the workspace is the root the manager launched
+the digest and the channel. The tool saves the bytes privately at
+`<workspace>/.cotal/attachments/<hex>/<name>`, and only once they match the digest, where the workspace is the root the manager launched
 the agent in, usually your project folder. The attachments folder carries its own `.gitignore`, so
 `git add -A` does not pick up fetched files. A chat you connect yourself saves under
 `~/.cotal/.cotal/attachments/`. An image of up to 2 MiB also comes back as an image in
@@ -204,20 +231,34 @@ the attachment, then hands the caller a short-lived link, and the bytes go betwe
 store. Cotal ships no such store; one comes from an installed extension or from whatever provisions
 the space.
 
-- **Put.** `put-begin` returns a link for one upload. The declared SHA-256 and length are signed into
+- **Put.** `put-begin` returns a link for one upload, unless the file is larger than the store takes. The upload is
+  held for an hour, and longer for a large file: an hour more for each 900 MiB. One that nobody commits
+  counts against a [storage limit](#storage-limits) until a cleanup ends it, an hour or more after that.
+  The declared SHA-256 and length are signed into
   it, so the store refuses any other bytes. The client sends the bytes, then calls `put-commit`.
   Commit asks the store for its own record of the upload: its SHA-256, which must be a full-object
   checksum, and its length. Anything else is refused by name and the upload ends. Only then does the
-  store copy the upload to its kept place, with fixed safe headers. The uploaded copy is removed once
-  its link has expired, so the link cannot be used to store it again.
+  store copy the upload to its kept place, with fixed safe headers. The daemon then empties the uploaded copy,
+  and removes its key later, once no request on the link can land, so the link cannot be used to store it
+  again. When the store does not let the bytes go, a cleanup tries again, and until then the upload counts as
+  one of the agent's uploads, unless the space changes its store. An upload that started before its link expired may land for as long as its bytes
+  take at 256 KiB a second, and at least five minutes more. If it is not there, a commit says until then that it has not
+  arrived, and after that that the link has expired.
 - **Fetch.** Each `fetch-chunk` returns a link for one byte range of at most 8 MiB, after the same read
   and attachment checks as before. Revoking a reader stops the next range, not one already handed out.
 - **Links.** A link works for at most 5 minutes and is good for one key or one range. It is a bearer:
   anyone who holds it can use it until it expires. Links appear only in the endpoint's replies. They
   are never written to a message, a history row or a log.
 - **Clients.** `putArtifact` and `fetchArtifact` in `@cotal-ai/core` handle both kinds of store. A
-  client from before this release cannot upload to or download from a space on a direct store. It gets
+  client that does not take links cannot upload to or download from a space on a direct store. It gets
   a refusal that says so.
+- **Large files.** `putArtifact` also takes a source in place of the bytes, such as an open file: its size,
+  and a function that reads a part of it. It reads the source twice, at most 1 MiB at a time, and once more if
+  it has to send it again.
+  `fetchArtifactTo` hands on each piece as it arrives and checks the digest after the last one, so throw
+  the pieces away if it rejects. `fetchArtifact` holds the whole file, so it refuses one of more than 256 MiB.
+  `cotal_artifact_send` and `cotal_artifact_fetch` read and write a file a piece at a time, and hold only an
+  image that they also show. A fetch that is cut off can leave a `.cotal-part.*` file in the attachment's folder.
 - **Cancelling.** `fetchArtifact`, `beginPut` and `commitPut` take an optional `{ signal }`. When the
   signal aborts, the call rejects with the signal's reason and sends no further request, including a
   range request still waiting on the store.
@@ -242,8 +283,9 @@ when it is installed, the last bind proof, and what the daemon reports.
 Before it serves a store, the daemon runs the store's own proof against the bound location, then once
 a day. A store must show that a link refuses other bytes, a missing or changed checksum, a different
 length, another content type, unsigned extra headers, a second use and another range. It must also
-show that it reports a full-object SHA-256, that its copy keeps it with the safe headers, and that a
-missing object reads as missing. A store that fails is not used. If the daily proof fails, new links
+show that it reports a full-object SHA-256, that its copy keeps it with the safe headers, that it can empty
+an uploaded copy whose link then stores nothing again, and that a missing object reads as missing. A store
+that fails is not used, and neither is one whose package is too old to empty an uploaded copy. If the daily proof fails, new links
 are refused until it passes again.
 
 ### Storage generations
@@ -282,8 +324,9 @@ marker needs neither: the daemon puts the marker back, as described in [The inde
 
 - On a direct store, a link already handed out keeps working until it expires, even after the reader
   loses access. The store also sees each uploader's and reader's network address.
-- On a direct store, an upload is one request, so the per-artifact limit stays at 256 MiB.
-
+- The default store takes files of up to 256 MiB, because the daemon holds an upload in memory until its
+  commit. On a direct store, an upload is one request, and the store says how large one can be. A direct
+  store that says nothing takes 256 MiB.
 - A reference posted on a second channel for bytes already attached on another channel, and never
   confirmed there, is not logged. Readers on that channel are refused with nothing logged.
 - Pinning has no quota.

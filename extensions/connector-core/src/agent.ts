@@ -1166,7 +1166,8 @@ export class MeshAgent extends EventEmitter {
       const roster = await this.logicPort.read.readRoster();
       const live = roster.filter(p => p.status !== "offline" && p.status !== "asleep" &&
         (!this.config.userAuth || p.card.id.startsWith(`${this.config.userAuth.owner}.`)));
-      const peer = resolvePeerInRoster(live, args!.name as string);
+      const held = live.filter(p => opts.instanceId !== undefined && p.card.meta?.["ai.cotal.manager.instance"] === opts.instanceId);
+      const peer = resolvePeerInRoster(held, args!.name as string) ?? resolvePeerInRoster(live, args!.name as string);
       if (!peer) throw new EpEnvelopeError("not-found", `no agent ${JSON.stringify(args!.name)} is held in live presence`, undefined, "not-executed");
       const instance = peer.card.meta?.["ai.cotal.manager.instance"];
       if (typeof instance !== "string")

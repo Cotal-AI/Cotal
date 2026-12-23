@@ -1,13 +1,13 @@
 /**
  * The held-agents read of a stopped service, in this process, with no daemon, no service manager and no signal (`bin/daemon/held-display.ts`, `bin/daemon/held-agents.ts`).
  *
- * Off Linux: `heldAgentsOfStoppedService` answers known 0 with no read. The cell sets the platform in its own process and sets `COTAL_SEAT_ROOT`, a home a real read refuses
+ * Off Linux: `heldAgentsForDisplay` answers known 0 with no read. The cell sets the platform in its own process and sets `COTAL_SEAT_ROOT`, a home a real read refuses
  * (held-agents.ts:79 answers unknown for it). So known 0 can only come from the guard at held-display.ts:11, and an unknown there would show the guard missing. The same
  * environment on the real platform reads unknown, which shows the home is one a read refuses.
  *
  * Two real inputs that could make the read throw past its own handling, for the reviewer's rule that no seam exists only for a test: a seat root that is a regular file, and
  * a record that parses and holds a value of the wrong kind (a child pid that is an integer and no pid). Each is read by `readHeldAgents` itself, with the throw caught here and
- * printed as a closed word. If one throws, that input is the cell for the catch in `heldAgentsOfStoppedService`, and the cell fails with `threw`. If neither does, both pass and the gap is the
+ * printed as a closed word. If one throws, that input is the cell for the catch in `heldAgentsForDisplay`, and the cell fails with `threw`. If neither does, both pass and the gap is the
  * one the PR names.
  *
  * Nothing printed names a path, a seat or an identity: closed words and counts only.
@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { bootToken, processStartToken, seatId } from "@cotal-ai/seat";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { readHeldAgents, type HeldAgents } from "../daemon/held-agents.js";
-import { heldAgentsOfStoppedService } from "../daemon/held-display.js";
+import { heldAgentsForDisplay } from "../daemon/held-display.js";
 
 if (process.platform !== "linux") {
   console.log("GATED the probes read /proc and a Linux custody root; nothing was read");
@@ -56,9 +56,9 @@ try {
   process.env.COTAL_SEAT_ROOT = join(scratch, "a-root-the-manager-never-uses");
   let off = "none", on = "none";
   try {
-    on = word(await heldAgentsOfStoppedService(refused.cotal));
+    on = word(await heldAgentsForDisplay(refused.cotal));
     Object.defineProperty(process, "platform", { value: "darwin" });
-    off = word(await heldAgentsOfStoppedService(refused.cotal));
+    off = word(await heldAgentsForDisplay(refused.cotal));
   } finally {
     Object.defineProperty(process, "platform", platform);
     if (before === undefined) delete process.env.COTAL_SEAT_ROOT; else process.env.COTAL_SEAT_ROOT = before;

@@ -30,10 +30,17 @@ export function offlineHostedAgents(paths: DaemonPaths, home?: string): Promise<
   return withUnits(paths, home, async (space, unit) => ({ space, state: "read", observedAt: new Date().toISOString(), agents: await readHostedAgents(unit) }));
 }
 
-export function offlineManagerInventory(paths: DaemonPaths, home: string) {
+export function offlineManagerInventory(paths: DaemonPaths, home: string, allowUnknownAgents = false) {
   return withUnits(paths, home, async (space, unit) => {
     const target = await unit.withdrawalTarget();
-    const agents: HostedAgents = { space, state: "read", observedAt: new Date().toISOString(), agents: await readHostedAgents(unit) };
+    const observedAt = new Date().toISOString();
+    const agents = await readHostedAgents(unit).then(
+      (agents): HostedAgents => ({ space, state: "read", observedAt, agents }),
+      (error): HostedAgents => {
+        if (!allowUnknownAgents) throw error;
+        return { space, state: "unreadable", observedAt, message: "Could not read agents for this space." };
+      },
+    );
     return { space, target, agents };
   });
 }

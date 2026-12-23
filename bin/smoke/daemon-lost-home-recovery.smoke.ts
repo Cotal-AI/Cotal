@@ -404,6 +404,13 @@ try {
     const refused = `PERMISSION_DENIED: ${home} has mode 0755, not 0700`;
     assert.equal(line, `ROW an empty home at 0755 | dry run: ${refused} | real install: ${refused} | receipt: absent | mode after: 755`);
     chmodSync(home, 0o700);
+    // Uninstall in the same explicit folder, empty at 0700: both forms name that folder in each command of the remedy.
+    for (const flag of ["--dry-run", "--yes"]) {
+      const refusedEmpty = call("uninstall", flag);
+      assert.deepEqual([refusedEmpty.error?.code, refusedEmpty.error?.message, refusedEmpty.error?.remedy], ["CONFLICT", "The daemon folder is empty. Nothing was removed.",
+        `Run \`cotal daemon install --daemon-home ${home}\` to rebuild the local state. If it succeeds, run \`cotal daemon uninstall --daemon-home ${home}\` again.`], flag);
+      assert.deepEqual([readdirSync(home), modeOf(home)], [[], "700"], flag);
+    }
     assert.equal(call("install").result?.recovered, true);
     assert.ok(existsSync(receipt));
   }

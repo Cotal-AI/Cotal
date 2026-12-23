@@ -23,7 +23,7 @@ import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartToken, writeSecretFileAtomic } from "@cotal-ai/core";
-import { codeSpan, CommandFailure, executionIdentity, homeCotalDir, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, executionIdentity, homeCotalDir, isCommandFailure, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import { checkDir, daemonUnitName, daemonUserServiceEnv, EndpointRefusal, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "./endpoint.js";
 import { ClosedPeerRefusal, isDaemonConnectBusy, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
@@ -523,6 +523,28 @@ export function planUninstall(paths: DaemonPaths, daemonHome: string | undefined
   return recordedUnit(paths, daemonHome, nativeRun, true, false, missingReceipt).plan;
 }
 
+/** The plan the uninstall command shows, or checks before it changes anything. A folder that was there before and is empty
+ *  stays refused, since nothing proves why it is empty. When the install's own dry run would recover this service from that
+ *  folder, the refusal says how to go on. */
+export function planUninstallCommand(paths: DaemonPaths, daemonHome: string | undefined): UninstallPlan {
+  try { return planUninstall(paths, daemonHome); }
+  catch (error) {
+    if (!isCommandFailure(error) || error.code !== "CONFLICT" || !installRecoversEmptyHome(paths, daemonHome)) throw error;
+    throw new CommandFailure("refused", "CONFLICT", "The daemon folder is empty. Nothing was removed.", {
+      remedy: `Run ${codeSpan(daemonCommandCopy("install", daemonHome))} to rebuild the local state. If it succeeds, run ${codeSpan(daemonCommandCopy("uninstall", daemonHome))} again.`,
+      cause: error,
+    });
+  }
+}
+
+function installRecoversEmptyHome(paths: DaemonPaths, daemonHome: string | undefined): boolean {
+  if (process.platform !== "linux") return false;
+  try {
+    const home = snapshotHome(paths.state);
+    return home.kind === "dir" && home.entries.length === 0 && planInstallFrom(paths, daemonHome, home).recovered === true;
+  } catch { return false; }
+}
+
 /** Update only the PATH field the installer wrote. Windows tasks have no PATH pin. */
 function pinnedPathMatch(mechanism: Exclude<ServiceMechanism, "scheduled-task">, source: string): { pattern: RegExp; match: RegExpExecArray; old: string } {
   const pattern = mechanism === "systemd-user" ? /^Environment=PATH="((?:\\.|[^"\\])*)"$/m : /(<key>PATH<\/key>\s*<string>)([^<]*)(<\/string>)/;
@@ -612,19 +634,19 @@ export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: stri
 }
 
 /** Validate a present service receipt from persistent state without runtime discovery. Return false only when absent. */
-export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[]): boolean {
+export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[], mode?: "observe"): boolean {
   try { lstatSync(unitReceiptFile(paths)); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     if (process.platform !== "linux" || !existsSync(startupRecoveryParkedReceiptFile(paths))) return false;
     const startupReconcileChild = process.env.COTAL_UPDATE_PARENT === String(process.ppid) && readUpdateRecovery()?.phase === "restoring";
-    assertNoServiceRepair(paths, undefined, startupReconcileChild);
+    assertNoServiceRepair(paths, undefined, mode ?? startupReconcileChild);
     if (!lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return false;
   }
   if (expectedArgv) {
-    const { receipt, plan } = recordedUnit(paths, daemonHome);
+    const { receipt, plan } = recordedUnit(paths, daemonHome, nativeRun, false, mode);
     recordedSourceIdentity(receipt, plan.mechanism, () => [...expectedArgv]);
-  } else installedDaemonIdentity(paths, daemonHome);
+  } else installedDaemonIdentity(paths, daemonHome, undefined, mode);
   return true;
 }
 
@@ -649,8 +671,8 @@ export function nativeDaemonPresence(paths: DaemonPaths, daemonHome?: string, ob
 
 /** The caller still needs lifetime exclusion. In particular, an installed service whose
  * supervisor reports activation or a restart must not be replaced by the Desktop sidecar. */
-export function installedDaemonActivity(paths: DaemonPaths, daemonHome?: string): "stopped" | "transition" | "unverified" | "unavailable" {
-  const recorded = recordedUnit(paths, daemonHome);
+export function installedDaemonActivity(paths: DaemonPaths, daemonHome?: string, mode?: "observe"): "stopped" | "transition" | "unverified" | "unavailable" {
+  const recorded = recordedUnit(paths, daemonHome, nativeRun, false, mode);
   if (!recordedDaemonIdentity(recorded).same) return "unverified";
   if (recorded.service) return recorded.service.stopped(recorded.receipt) ? "stopped" : "unverified";
   const observed = nativeRun("systemctl", ["--user", "show", "--no-pager", "--property=ActiveState", "--value", recorded.receipt.unit], daemonUserServiceEnv(), 3000);

@@ -354,7 +354,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const HOOK = join(repo, "desktop/src-tauri/installers/linux-update/package-update-pre-invoke");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 135;
+const EXPECTED_CELLS = 149;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -545,6 +545,10 @@ case $name in
     # 'systemctl show' answers them. STANDIN_UNITS lists '<mode>=<state>:<invocation>' entries, space separated; a unit it does not
     # name is inactive with no invocation.
     printf 'systemctl\n' >> /run/standin.events
+    if [[ -e /run/standin-finish-install ]]; then
+      rm -f /run/standin-finish-install
+      cp /var/lib/cotal-package-update/last-install.json /var/lib/cotal-package-update/last-installed.json
+    fi
     unit='' unit_state=inactive unit_invocation=''
     for arg in "$@"; do [[ $arg == cotal-package-update@*.service ]] && { unit=${"$"}{arg#cotal-package-update@}; unit=${"$"}{unit%.service}; }; done
     for entry in ${"$"}{STANDIN_UNITS:-}; do
@@ -553,7 +557,13 @@ case $name in
     if [[ " $* " == *" show "* ]]; then
       for arg in "$@"; do
         case $arg in
-          --property=ActiveState) printf 'ActiveState=%s\n' "$unit_state" ;;
+          --property=ActiveState)
+            case $unit_state in
+              fail) exit 1 ;;
+              missing) ;;
+              duplicate) printf 'ActiveState=inactive\nActiveState=active\n' ;;
+              *) printf 'ActiveState=%s\n' "$unit_state" ;;
+            esac ;;
           --property=InvocationID) printf 'InvocationID=%s\n' "$unit_invocation" ;;
         esac
       done
@@ -732,6 +742,52 @@ function work(box: Box, mode: string, id: string | undefined, env: Readonly<Reco
 }
 
 const shell = (box: Box, script: string) => docker(["exec", box.id, "bash", "-c", script]);
+
+/** Use the worker's real state location inside Docker; setup and observations run as root, the query does not. */
+function pauseWorkerCases(): void {
+  const rows = [
+    ["matched pointers", "same", "", 0, "clear"],
+    ["mismatched pointers and idle units", "different", "", 0, "paused"],
+    ["mismatched pointers and a live unit", "different", "install=refreshing:", 0, "running"],
+    ["malformed pointer text", "text", "", 0, "paused"],
+    ["a pointer link", "link", "", 0, "paused"],
+    ["an unreadable regular pointer", "private", "", 1, ""],
+    ["a state folder that cannot be searched", "closed", "", 1, ""],
+    ["no state folder", "absent", "", 1, ""],
+    ["a failed unit read", "different", "install=fail:", 1, ""],
+    ["duplicate unit state", "different", "install=duplicate:", 1, ""],
+    ["a live unit and a failed unit read", "different", "scheduled=fail: install=active:", 0, "running"],
+    ["a removal marker", "removing", "", 1, ""],
+    ["an install that finishes during the unit read", "finishes", "scheduled=active:", 0, "clear"],
+  ] as const;
+  for (const [label, shape, units, status, word] of rows) inBoxWhy(`paused query: ${label}`, box => {
+    const pointer = (id: string) => `'{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"${id.repeat(32)}"}'`;
+    const setup = [
+      `printf '%s\\n' ${pointer("a")} > ${STATE}/last-install.json`,
+      `printf '%s\\n' ${pointer(shape === "same" ? "a" : "b")} > ${STATE}/last-installed.json`,
+      "touch /run/standin.log && chmod 666 /run/standin.log /run/standin.events",
+    ];
+    if (shape === "text") setup.push(`echo damaged > ${STATE}/last-install.json`);
+    if (shape === "link") setup.push(`ln -sfn last-installed.json ${STATE}/last-install.json`);
+    if (shape === "private") setup.push(`chmod 600 ${STATE}/last-install.json`);
+    if (shape === "closed") setup.push(`chmod 700 ${STATE}`);
+    if (shape === "absent") setup.push(`mv ${STATE} ${STATE}.fixture`);
+    if (shape === "removing") setup.push(`touch ${STATE}/removing`);
+    if (shape === "finishes") setup.push(`touch /run/standin-finish-install && chmod 777 ${STATE} && chmod 666 ${STATE}/last-installed.json`);
+    if (shell(box, setup.join(" && ")).status !== 0) return "could not set the fixture state";
+    const snap = () => shell(box, `if [ -d ${STATE} ]; then tar --sort=name -cf - -C /var/lib cotal-package-update | sha256sum; fi`).stdout;
+    const before = snap();
+    const query = () => docker(["exec", "-u", "65534", "-e", `STANDIN_UNITS=${units}`, box.id, "/bin/bash", "/usr/lib/Cotal/package-update", "paused"]);
+    const actual = query();
+    const after = snap();
+    const control = shape === "finishes" ? query() : docker(["exec", "-u", "65534", box.id, "/bin/bash", "/usr/lib/Cotal/package-update", "unrecognized"]);
+    const controlOk = shape === "finishes" ? control.status === 0 && control.stdout === "clear\n" && snap() === after
+      : control.status === 2 && control.stdout === "" && snap() === after;
+    const noLock = shell(box, `test ! -e ${STATE}/lock`).status === 0;
+    return actual.status === status && actual.stdout === (word ? `${word}\n` : "") && actual.stderr === "" && controlOk && noLock
+      && (shape === "finishes" ? before !== after : before === after);
+  });
+}
 /**
  * A dpkg hold selection, as a labelled stand-in fact: the stand-in `dpkg --get-selections` answers `<package>\thold` for the package
  * named here. Nothing is installed, registered or set in a package database; what dpkg itself would answer is not claimed.
@@ -1707,6 +1763,9 @@ try {
   });
   for (const [name, state] of [[names.w85, "active"], [names.w86, "activating"], [names.w87, "deactivating"], [names.w88, "reloading"]] as const)
     adminPaused(name, `unresolved_admin_unit_${state}`, u => ({ STANDIN_UNITS: `install=${state}:${u}` }), "refused", "unresolved");
+  adminPaused("the administrator refuses when a unit does not report ActiveState", "unresolved_admin_unit_unreadable",
+    () => ({ STANDIN_UNITS: "install=missing:" }), "refused", "unresolved");
+  pauseWorkerCases();
   // An unresolved earlier install on rpm, whose stand-in cannot be stopped inside its install: after P, a run at running/install
   // that last-install names and last-installed does not, as U is.
   const seededU = (box: Box): { p: string; u: string } | undefined => {

@@ -159,6 +159,34 @@ if (process.platform !== "linux") {
         && busyRestart.frame.error.message === "The background service is busy.", busyRestart.frame ?? busyRestart.stderr);
     } finally { repairHeld.release(); }
 
+    type Plan = { digest: string; steps: { step: string; outcome: string; found: string }[] };
+    const planOf = (reply: ReturnType<typeof desktop>) => (reply.frame?.ok === true ? reply.frame.result as unknown as Plan : undefined);
+    const settled = planOf(desktop({ op: "repair-plan" }));
+    check("with no change running, Repair reads the service and plans its start", settled?.steps[0]?.step === "service-owner" && settled.steps[0].outcome === "ok"
+      && settled.steps[1]?.step === "service-running" && settled.steps[1].outcome === "fix", settled);
+    const changeWords = "Another change to the background service is still running. Repair leaves the service alone until it finishes.";
+    const beforeChange = operations().length;
+    const changing = acquireLock(repairLock, { waitMs: 0, label: "service-repair" });
+    let heldMs: number;
+    try {
+      const began = performance.now();
+      const held = planOf(desktop({ op: "repair-plan" }));
+      heldMs = performance.now() - began;
+      check("a change that outlasts the wait is one line that says so, with nothing to fix or reinstall", heldMs >= 10_000
+        && JSON.stringify(held?.steps) === JSON.stringify([{ step: "service-running", outcome: "unchecked", found: changeWords }]), { heldMs, held });
+      const refused = desktop({ op: "repair-apply", digest: settled?.digest ?? "a".repeat(64), consent: ["start-stopped"] }, 60_000);
+      check("an approved Repair refuses while that change runs, with its own code", refused.frame?.ok === false && refused.frame.error?.code === "LIFECYCLE_BLOCKED"
+        && refused.frame.error.native?.code === "SERVICE_CHANGE_RUNNING" && refused.frame.error.message === `${changeWords} Nothing was changed.`, refused.frame ?? refused.stderr);
+    } finally { changing.release(); }
+    const finishing = acquireLock(repairLock, { waitMs: 0, label: "service-repair" });
+    const during = desktopLive({ op: "repair-plan" });
+    // The held read above took this long: its start-up plus the whole wait. Release two seconds into the wait.
+    await new Promise<void>(resolve => setTimeout(resolve, heldMs - 8_000));
+    finishing.release();
+    const finished = planOf(await during);
+    check("a change that finishes during the wait leaves the same plan as before it", settled !== undefined && JSON.stringify(finished) === JSON.stringify(settled), { finished, settled });
+    check("none of those reads changed the service", operations().slice(beforeChange).every(op => !["start", "stop", "restart", "enable", "disable"].includes(op)), operations().slice(beforeChange));
+
     const marker = join(home, "service-stopped-by-you");
     const confirmedRestart = { op: "restart", confirm: true, agents: [] };
     for (const op of ["stop", "restart"]) {
@@ -326,6 +354,15 @@ if (process.platform !== "linux") {
       && running.frame.result.own === true && JSON.stringify(running.frame.result.agents) === JSON.stringify(shown)
       && JSON.stringify(runningLines.map((line) => line.id)) === JSON.stringify(ids)
       && new Set(runningLines.map((line) => line.id)).size === ids.length, running.frame ?? running.stderr);
+    const lifetimeRecord = readFileSync(livePaths.lock, "utf8");
+    rmSync(livePaths.lock);
+    const unrecorded = await desktopLive({ op: "service" });
+    writeFileSync(livePaths.lock, lifetimeRecord, { mode: 0o600 });
+    check("a service that answers without its lifetime record could not be read, and is not called stopped", unrecorded.frame?.ok === true
+      && unrecorded.frame.result?.availability === "unknown" && unrecorded.frame.result.identityKnown === true && unrecorded.frame.result.own === true
+      && unrecorded.frame.result.agents === null, unrecorded.frame ?? unrecorded.stderr);
+    const recordedAgain = await desktopLive({ op: "service" });
+    check("the same service with its record back reads as running", recordedAgain.frame?.ok === true && recordedAgain.frame.result?.availability === "running", recordedAgain.frame ?? recordedAgain.stderr);
     const asked = operations().length;
     const held = await desktopLive({ op: "restart" });
     check("restart without that agent list does not restart", held.frame?.ok === true && held.frame.result?.state === "needs-confirm"

@@ -76,6 +76,8 @@ on:
       - 'implementations/cli/src/commands/setup-current-connectors.ts'
       - 'implementations/cli/src/commands/setup-harness-readiness.ts'
       - 'implementations/cli/src/commands/update.ts'
+      - 'implementations/cli/src/commands/update-linux-package.ts'
+      - 'bin/smoke/update-linux-package.smoke.ts'
       - 'implementations/cli/src/commands/spawn.ts'
       - 'implementations/cli/src/lib/manifest/apply.ts'
       - 'implementations/cli/src/lib/spawn-defaults.ts'
@@ -775,22 +777,20 @@ jobs:
           # The public fingerprint of the repository signing subkey: the key the package carries must be one public key holding it.
           COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT }}
           # Whether each repository variable exists, never its value. A release ships the updater only with the whole repository.
-          # This job holds no secret: the three repository secrets are checked by the publish job, in the linux-repository
-          # environment that holds them.
+          # This job holds no secret: the signing subkey is checked by the publish job, in the linux-repository environment
+          # that holds it.
           HAS_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL != '' }}
           HAS_PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY != '' }}
           HAS_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT != '' }}
-          HAS_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET != '' }}
-          HAS_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT != '' }}
         run: |
           set -euo pipefail
           if [[ $RELEASE_BUILD == true ]]; then
             missing=()
-            for name in URL PUBLIC_KEY SIGNING_FINGERPRINT BUCKET ENDPOINT; do
+            for name in URL PUBLIC_KEY SIGNING_FINGERPRINT; do
               flag=HAS_$name
               [[ ${!flag} == true ]] || missing+=("COTAL_LINUX_REPOSITORY_$name")
             done
-            if (( ${#missing[@]} > 0 && ${#missing[@]} < 5 )); then
+            if (( ${#missing[@]} > 0 && ${#missing[@]} < 3 )); then
               echo "::error::The Linux repository is partly configured; a release needs all of its settings or none. Missing: ${missing[*]}"
               exit 1
             fi
@@ -879,6 +879,14 @@ jobs:
           pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-owner-only
       - name: Verify retention from a pnpm global installation
         run: pnpm exec tsx bin/smoke/daemon-pnpm-runtime.smoke.ts
+      # Last in the job: it leaves the system updater's state folder on this disposable machine.
+      - name: Verify cotal update against the Linux system updater, without and with its state folder
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test ! -e /var/lib/cotal-package-update
+          COTAL_SMOKE_TEST_OWNED_STATE=0 pnpm exec tsx bin/smoke/update-linux-package.smoke.ts
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /var/lib/cotal-package-update
+          COTAL_SMOKE_TEST_OWNED_STATE=1 pnpm exec tsx bin/smoke/update-linux-package.smoke.ts
   linux-systemd-installed:
     if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
@@ -1077,6 +1085,20 @@ jobs:
             dnf install -y rpm-build rpm-sign createrepo_c gnupg2 systemd
             bash /scripts/check-linux-repository.sh rpm /scripts/build-linux-repository.sh
           '
+      # The publication and refresh scripts, on the system their jobs run on, and the redirects to the release as APT and DNF
+      # follow them.
+      - name: Verify the published Linux package repository
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/desktop/scripts:/scripts:ro" ubuntu:24.04 bash -ec '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y apt-utils createrepo-c curl gnupg jq python3 rpm systemd zstd
+            bash /scripts/check-linux-repository-site.sh apt
+          '
+          docker run --rm -v "$PWD/desktop/scripts:/scripts:ro" fedora:44 bash -ec '
+            dnf install -y createrepo_c curl gnupg2 jq python3 rpm-build rpm-sign systemd
+            bash /scripts/check-linux-repository-site.sh rpm
+          '
       - name: Verify the cotal command from the Linux deb
         run: |
           set -euo pipefail
@@ -1144,6 +1166,132 @@ jobs:
           path: ${{ runner.temp }}/desktop-service/
           if-no-files-found: warn
           retention-days: 7
+  # Starts from a runner whose Node, npm and other package managers the script deletes first, as on a new person's computer.
+  # It decides nothing about a release: no job waits for it, its name is none the release job reads, and a version tag does
+  # not run it. The version pull request does, on the packages of the same version.
+  clean-computer-linux:
+    needs: [linux-package]
+    if: '!inputs.linux_package_update && !startsWith(github.ref, ''refs/tags/v'') && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [first-install, older-version]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-validation-Linux-X64
+          path: desktop/src-tauri/target/release/bundle
+      - name: Check these are the packages that were built
+        env:
+          PACKAGES: ${{ needs.linux-package.outputs.packages }}
+        run: |
+          set -euo pipefail
+          cd desktop/src-tauri/target/release/bundle
+          digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
+          [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
+      - name: Prepare the disposable Linux user manager
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$USER" = "$(id -un)"
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user show-environment > /dev/null
+          test "$(loginctl show-user "$USER" --property=Linger --value)" = yes
+          printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+      - name: Fetch a version that needed npm
+        if: matrix.mode == 'older-version'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/older.deb" "https://github.com/Cotal-AI/Cotal/releases/download/v0.184.1/Cotal_0.184.1_amd64.deb"
+          sha256sum -c <<< "f7c3b16fc5e2d0e0ca940363997fd8ea63102c2abad40479a2fee85d358ccd3b  $RUNNER_TEMP/older.deb"
+      - name: Install Cotal on a computer that has no Node and no npm
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          packages=("$(find "$PWD/desktop/src-tauri/target/release/bundle/deb" -name '*.deb' -print -quit)")
+          [ "$MODE" = first-install ] || packages+=("$RUNNER_TEMP/older.deb")
+          bash desktop/scripts/check-clean-computer.sh "$MODE" "${packages[@]}"
+      - name: What the service says when a step failed
+        if: failure()
+        run: journalctl --user --no-pager -n 200 -u 'cotal-daemon*'
+  # The same check on Windows and macOS. Each waits for the whole native build, because its three builds are one job here.
+  # Of all pull requests only the version pull request runs them, on the version it releases, to keep runners free.
+  clean-computer-windows:
+    needs: [native-build]
+    if: '!inputs.linux_package_update && !startsWith(github.ref, ''refs/tags/v'') && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again) && (github.event_name != ''pull_request'' || github.head_ref == ''changeset-release/main'')'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [first-install, older-version]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-validation-Windows-X64
+          path: desktop/src-tauri/target/release/bundle
+      - name: Install Cotal on a computer that has no Node and no npm
+        shell: pwsh
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setups = @(Get-ChildItem -LiteralPath desktop/src-tauri/target/release/bundle/nsis -Filter '*-setup.exe')
+          if ($setups.Count -ne 1) { throw "expected one setup program, found $($setups.Count)" }
+          $old = @{}
+          if ($env:MODE -eq 'older-version') {
+            # A version that needed npm.
+            $old.Old = Join-Path $env:RUNNER_TEMP 'older-setup.exe'
+            Invoke-WebRequest 'https://github.com/Cotal-AI/Cotal/releases/download/v0.184.1/Cotal_0.184.1_x64-setup.exe' -OutFile $old.Old
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $old.Old).Hash -ne '04c46c80f1c23ac36e37750805da7ce4a8c6b53f215525f985cc39d93471449f') { throw 'this is not the published 0.184.1' }
+          }
+          ./desktop/scripts/check-clean-computer-windows.ps1 -New $setups[0].FullName @old
+      - name: What the service says when a step failed
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-ScheduledTask -TaskName 'cotal-daemon-*' -ErrorAction SilentlyContinue | Select-Object TaskName, State | Format-Table
+          Get-ChildItem -Path "$env:USERPROFILE\.cotal" -Recurse -Filter daemon.log -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName; Get-Content -Tail 100 -LiteralPath $_.FullName }
+  clean-computer-macos:
+    needs: [native-build]
+    if: '!inputs.linux_package_update && !startsWith(github.ref, ''refs/tags/v'') && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again) && (github.event_name != ''pull_request'' || github.head_ref == ''changeset-release/main'')'
+    runs-on: macos-15
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [first-install, older-version]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-validation-macOS-ARM64
+          path: desktop/src-tauri/target/release/bundle
+      - name: Fetch a version that needed npm
+        if: matrix.mode == 'older-version'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/older.dmg" "https://github.com/Cotal-AI/Cotal/releases/download/v0.184.1/Cotal_0.184.1_aarch64.dmg"
+          printf '%s  %s\n' a261aa499be8ba26edf9dbe4e88f6ea05fb1fc9bf48f56935e5e0df296b2d999 "$RUNNER_TEMP/older.dmg" | shasum -a 256 -c
+      - name: Install Cotal on a computer that has no Node and no npm
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          packages=("$(find "$PWD/desktop/src-tauri/target/release/bundle/dmg" -name '*.dmg' -print -quit)")
+          [ "$MODE" = first-install ] || packages+=("$RUNNER_TEMP/older.dmg")
+          /bin/bash desktop/scripts/check-clean-computer.sh "$MODE" "${packages[@]}"
+      - name: What the service says when a step failed
+        if: failure()
+        run: tail -n 200 ~/.cotal/daemon/daemon.log || true
   linux-rpm-command:
     needs: [linux-package]
     if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
@@ -1216,15 +1364,19 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   # Signs the staged packages into the Linux repository and publishes it, once the release is GitHub Latest: the same gate
-  # the macOS and Windows apps update through. With no repository configured it skips after one line; with part of one it
-  # fails, naming what is missing. Its name keeps it out of the release job's wait for the linux- jobs. The refresh job
-  # shares the concurrency group, so one writer at a time.
+  # the macOS and Windows apps update through. The packages stay on the release; a Cloudflare Pages site serves the signed index
+  # files and redirects to them. With no repository configured it skips after one line; with part of one it fails, naming
+  # what is missing. Its name keeps it out of the release job's wait for the linux- jobs. The refresh job shares the
+  # concurrency group, so one writer at a time.
   repository-publish:
     needs: [linux-package, linux-stage, promote-release]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: linux-repository
+    # To add the signed RPM package to the release.
+    permissions:
+      contents: write
     concurrency:
       group: cotal-linux-repository
       cancel-in-progress: false
@@ -1235,23 +1387,24 @@ jobs:
           HAS_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL != '' }}
           HAS_PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY != '' }}
           HAS_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT != '' }}
-          HAS_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET != '' }}
-          HAS_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT != '' }}
           HAS_SIGNING_SUBKEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY != '' }}
-          HAS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID != '' }}
-          HAS_SECRET_ACCESS_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SECRET_ACCESS_KEY != '' }}
+          HAS_CLOUDFLARE: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
         run: |
           set -euo pipefail
           missing=()
-          for name in URL PUBLIC_KEY SIGNING_FINGERPRINT BUCKET ENDPOINT SIGNING_SUBKEY ACCESS_KEY_ID SECRET_ACCESS_KEY; do
+          # Only the three variables configure a repository, for the package build as well. The signing secret may be there first.
+          for name in URL PUBLIC_KEY SIGNING_FINGERPRINT; do
             flag=HAS_$name
             [[ ${!flag} == true ]] || missing+=("COTAL_LINUX_REPOSITORY_$name")
           done
-          if (( ${#missing[@]} == 8 )); then
+          if (( ${#missing[@]} == 3 )); then
             echo 'No Linux repository is configured; nothing is published.'
             echo 'publish=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          [[ $HAS_SIGNING_SUBKEY == true ]] || missing+=(COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY)
+          # The docs site deploys with these too, so they say nothing about whether a Linux repository is configured.
+          [[ $HAS_CLOUDFLARE == true ]] || missing+=(CLOUDFLARE_API_TOKEN/CLOUDFLARE_ACCOUNT_ID)
           if (( ${#missing[@]} > 0 )); then
             echo "::error::The Linux repository is partly configured; missing: ${missing[*]}"
             exit 1
@@ -1291,21 +1444,14 @@ jobs:
           cd desktop/src-tauri/target/release/bundle
           digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
           [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
-      # An interrupted publication may already hold these packages. They are fetched here, with the storage credentials
-      # and no signing material, so the build can keep the same bytes rather than meet them as a conflict.
+      # An interrupted publication may already have put the signed package on the release. It is fetched here, with no signing
+      # material, so the build can keep the same bytes rather than meet them as a conflict.
       - name: Fetch the published Linux packages
         if: steps.latest.outputs.latest == 'true'
         env:
-          COTAL_LINUX_REPOSITORY_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET }}
-          COTAL_LINUX_REPOSITORY_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq rpm
-          bash desktop/scripts/fetch-published-rpms.sh "$RUNNER_TEMP/published-rpm" desktop/src-tauri/target/release/bundle/rpm/*.rpm
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: bash desktop/scripts/fetch-published-rpms.sh "$RUNNER_TEMP/published-rpm" "$TAG" desktop/src-tauri/target/release/bundle/rpm/*.rpm
       - name: Sign the Linux repository with the signing subkey only
         if: steps.latest.outputs.latest == 'true'
         env:
@@ -1325,15 +1471,37 @@ jobs:
           COTAL_LINUX_REPOSITORY_PINNED_KEY="$RUNNER_TEMP/linux-repository-public.asc" \
           bash desktop/scripts/build-linux-repository.sh "$RUNNER_TEMP/linux-repository" \
             desktop/src-tauri/target/release/bundle/deb/*.deb desktop/src-tauri/target/release/bundle/rpm/*.rpm
-      - name: Publish the Linux repository
+      - name: Prepare the Linux repository site
         if: steps.latest.outputs.latest == 'true'
         env:
-          COTAL_LINUX_REPOSITORY_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET }}
-          COTAL_LINUX_REPOSITORY_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-        run: bash desktop/scripts/publish-linux-repository.sh "$RUNNER_TEMP/linux-repository" "$RUNNER_TEMP/linux-repository-public.asc"
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
+        run: |
+          set -euo pipefail
+          bash desktop/scripts/publish-linux-repository.sh prepare "$RUNNER_TEMP/linux-repository" "$RUNNER_TEMP/linux-repository-public.asc" \
+            "$TAG" "$RUNNER_TEMP/linux-repository-site"
+          mkdir "$RUNNER_TEMP/linux-repository-deploy"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.latest.outputs.latest == 'true'
+        with:
+          node-version: 22
+      # An empty directory of its own, because the action installs wrangler where it runs.
+      - name: Deploy the Linux repository site
+        if: steps.latest.outputs.latest == 'true'
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: ${{ runner.temp }}/linux-repository-deploy
+          packageManager: npm
+          wranglerVersion: 4.156.0
+          command: pages deploy ${{ runner.temp }}/linux-repository-site --project-name=cotal-linux-packages --branch=main
+      - name: Read the published Linux repository back
+        if: steps.latest.outputs.latest == 'true'
+        env:
+          COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
+        run: bash desktop/scripts/publish-linux-repository.sh confirm "$RUNNER_TEMP/linux-repository" "$RUNNER_TEMP/linux-repository-site"
   updater-arm:
     if: inputs.updater_apply
     uses: ./.github/workflows/desktop-mac-updater.yml
