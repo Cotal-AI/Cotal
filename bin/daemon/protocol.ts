@@ -458,7 +458,10 @@ function ackFieldRefusal(obj: Record<string, unknown>, op: DaemonOp): string | u
   return undefined;
 }
 
-function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): ParsedRequest {
+type AgentAppOp = Extract<DaemonOp, `agent-app${string}`>;
+const isAgentAppOp = (op: DaemonOp): op is AgentAppOp => op.startsWith("agent-app");
+
+function parseAgentAppOp(obj: Record<string, unknown>, op: AgentAppOp, id: string): ParsedRequest {
   const v = DAEMON_PROTOCOL_VERSION;
   const appVersion = typeof obj.appVersion === "string" && /^[A-Za-z0-9.+-]{1,80}$/.test(obj.appVersion) ? obj.appVersion : undefined;
   if (op === "agent-app-versions") {
@@ -484,11 +487,14 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
     }
     return { ok: true, request: { v, id, op, appVersion, name: obj.name } };
   }
-  if (op === "agent-app-setup") {
-    const space = obj.space === undefined ? undefined : isDaemonSpaceName(obj.space) ? obj.space : null;
-    if (!appVersion || typeof obj.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(obj.name) || space === null) return bad(id, "invalid desktop version, application name or space");
-    return { ok: true, request: { v, id, op, appVersion, name: obj.name, ...(space !== undefined ? { space } : {}) } };
-  }
+  const space = obj.space === undefined ? undefined : isDaemonSpaceName(obj.space) ? obj.space : null;
+  if (!appVersion || typeof obj.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(obj.name) || space === null) return bad(id, "invalid desktop version, application name or space");
+  return { ok: true, request: { v, id, op, appVersion, name: obj.name, ...(space !== undefined ? { space } : {}) } };
+}
+
+function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): ParsedRequest {
+  const v = DAEMON_PROTOCOL_VERSION;
+  if (isAgentAppOp(op)) return parseAgentAppOp(obj, op, id);
   if (op === "update-settings") {
     if ([obj.auto, obj.notify].some(value => value !== undefined && typeof value !== "boolean")) return bad(id, "auto and notify must be booleans");
     return { ok: true, request: { v, id, op, ...(obj.auto !== undefined ? { auto: obj.auto as boolean } : {}), ...(obj.notify !== undefined ? { notify: obj.notify as boolean } : {}) } };
