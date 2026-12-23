@@ -55,13 +55,14 @@ export interface IndexSnapshot {
 
 export async function readIndex(kv: IndexSet): Promise<IndexSnapshot> {
   const refused = new Set<string>();
-  /** Every row under `filter`, whichever store it was written for. A scan that cannot finish throws:
-   *  never a short answer. */
+  /** Every row under `filter`, whichever store it was written for, and one that a sweep has taken too: it can be
+   *  written back. A scan that cannot finish throws: never a short answer. */
   const rows = async (bucket: keyof IndexSet, filter: string): Promise<Row[]> => {
     const out: Row[] = [];
-    for (const e of (await kv[bucket].scan(filter, { anyStore: true })).filter(isStored)) {
+    for (const e of await kv[bucket].scan(filter, { anyStore: true })) {
+      if (e.taken === undefined && !isStored(e)) continue;
       if (e.store === undefined) refused.add(`${bucket} ${e.key}`);
-      else out.push({ key: e.key, value: e.json<Record<string, unknown>>(), revision: e.revision, store: e.store });
+      else out.push({ key: e.key, value: (e.taken ?? e.json()) as Record<string, unknown>, revision: e.revision, store: e.store });
     }
     return out;
   };

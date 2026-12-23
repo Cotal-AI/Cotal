@@ -505,8 +505,9 @@ export class ArtifactVerbs {
       const row = await index.readAttachment(place, args.digest);
       if (row === undefined || endOf(row.value, caller) === undefined) throw notExecuted("not-found", `unshare: ${SHARE_CLOSED}`);
       if (row.value.state === "attached") await index.end(place, args.digest, row, this.now(), fence.guard);
-      // Also when the share had ended: the request that ended it may have stopped before this.
-      await index.dropIndexRow(place, args.digest, indexed, () => fence.guard("the ended share's index row"));
+      // Also when the share had ended: the request that ended it may have stopped before this. The share is over
+      // whether or not this works, and the sweep does it again.
+      await index.dropIndexRow(place, args.digest, indexed, () => fence.guard("the ended share's index row")).catch(() => {});
     });
     fence.reply("the unshare reply");
     return {};

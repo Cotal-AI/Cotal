@@ -40,6 +40,8 @@ export interface IndexEntry {
    *  a refused one it names another store than the bound one. */
   readonly store?: string;
   readonly operation: "PUT" | "DEL" | "PURGE" | "REFUSED";
+  /** When it was stored, in epoch ms. */
+  readonly at: number;
   /** On a deletion marker that {@link IndexRows.take} left: the row it took. */
   readonly taken?: object;
   /** The row. Throws unless the operation is `PUT`. */
@@ -48,6 +50,20 @@ export interface IndexEntry {
 
 /** Called immediately before one publish; throws to stop it. */
 type Guard = () => void;
+
+/** What one write may ask for. */
+interface WriteOptions {
+  guard: Guard;
+  /** The revision the key must still be at; 0 when it must never have held a message. */
+  previousSeq?: number;
+  /** Whether the write may land, by what the bucket holds now. What it reads still holds when the message lands: it is
+   *  asked after the end of the stream was read, and the message lands only at that end. When it answers false, the
+   *  write throws {@link NoLonger} and stores nothing. */
+  only?: () => Promise<boolean>;
+}
+
+/** What a write was conditional on no longer holds. */
+export class NoLonger extends Error {}
 
 /** Whether something is stored on the key: a row, or a refused value. */
 export const isStored = (e: IndexEntry | undefined): e is IndexEntry => e !== undefined && (e.operation === "PUT" || e.operation === "REFUSED");
@@ -133,18 +149,18 @@ export class IndexRows {
   constructor(private readonly o: Bound) {}
 
   /** The row that {@link take} left in a deletion marker. */
-  private taken(e: KvEntry): object | undefined {
+  private taken(e: KvEntry): { row: object; store: string } | undefined {
     const own = e.operation === "DEL" && e.value.byteLength > 0 ? this.o.seal.open(this.o.at, e.key, e.revision, e.value) : undefined;
-    return own?.store === this.o.seal.store && typeof own.row.taken === "object" && own.row.taken !== null ? own.row.taken : undefined;
+    return typeof own?.row.taken === "object" && own.row.taken !== null ? { row: own.row.taken, store: own.store } : undefined;
   }
 
   private entry(e: KvEntry, anyStore: boolean): IndexEntry {
-    const at = { key: e.key, revision: e.revision };
+    const at = { key: e.key, revision: e.revision, at: e.created.getTime() };
     const none = (operation: "DEL" | "PURGE" | "REFUSED", store?: string): IndexEntry =>
       ({ ...at, operation, ...(store === undefined ? {} : { store }), json: () => { throw new Error(`artifact index key ${e.key} holds no row (${operation})`); } });
     if (e.operation !== "PUT") {
       const taken = this.taken(e);
-      return { ...none(e.operation), ...(taken === undefined ? {} : { taken }) };
+      return taken !== undefined && (anyStore || taken.store === this.o.seal.store) ? { ...none(e.operation, taken.store), taken: taken.row } : none(e.operation);
     }
     const own = this.o.seal.open(this.o.at, e.key, e.revision, e.value);
     if (own === undefined || (!anyStore && own.store !== this.o.seal.store)) return none("REFUSED", own?.store);
@@ -176,7 +192,7 @@ export class IndexRows {
 
   /** Write `row` on `key`. With `previousSeq` the key must still be at that revision (0: it never held
    *  a message). Returns the row's revision. A key that moved throws the broker's own CAS error. */
-  put(key: string, row: object, opts: { guard: Guard; previousSeq?: number }): Promise<number> {
+  put(key: string, row: object, opts: WriteOptions): Promise<number> {
     return this.publish(key, opts, (seq) => this.o.seal.seal(this.o.at, key, seq, row));
   }
 
@@ -192,7 +208,7 @@ export class IndexRows {
   }
 
   /** Leave a deletion marker, which goes by itself after a day. With `previousSeq` the key must still be at that revision. */
-  async delete(key: string, opts: { guard: Guard; previousSeq?: number }): Promise<void> {
+  async delete(key: string, opts: WriteOptions): Promise<void> {
     await this.publish(key, opts, undefined);
   }
 
@@ -221,14 +237,16 @@ export class IndexRows {
   }
 
   /** One message on `key`. A row (`payload`) names the sequence it lands at, so it publishes only while
-   *  the stream ends where this write last read it. When the stream moved, the end is read again and the
-   *  write repeated; when it did not, the refusal is about the key, and it is the caller's. */
-  private publish(key: string, opts: { guard: Guard; previousSeq?: number }, payload: ((seq: number) => Uint8Array) | undefined, marker = payload === undefined): Promise<number> {
+   *  the stream ends where this write last read it. So does a conditional write. When the stream moved, the
+   *  end is read again and the write repeated; when it did not, the refusal is about the key, and it is the
+   *  caller's. */
+  private publish(key: string, opts: WriteOptions, payload: ((seq: number) => Uint8Array) | undefined, marker = payload === undefined): Promise<number> {
     const { js, tail, name, markerTtlMs } = this.o;
     const subject = `$KV.${name}.${key}`;
     return tail.run(async () => {
       for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt++) {
-        const last = payload === undefined ? undefined : tail.last ?? await this.streamEnd();
+        const last = payload === undefined && opts.only === undefined ? undefined : tail.last ?? await this.streamEnd();
+        if (opts.only !== undefined && !(await opts.only())) throw new NoLonger(`what the write of ${key} depends on is no longer so`);
         const h = headers();
         if (marker) h.set("KV-Operation", "DEL");
         opts.guard();

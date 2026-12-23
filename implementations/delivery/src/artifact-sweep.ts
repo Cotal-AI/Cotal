@@ -15,12 +15,12 @@
  *     like any other here. When no attachment or share names the commit and one of them, or the possession
  *     row, fails its tag, that is not known and never will be, since such a value stays that way: it emits
  *     `artifact.undecided-commit` instead. After the delete the rows are read once more, for what another
- *     daemon wrote meanwhile; when that read fails, it is not known either. On a store that takes bytes directly the events are the same,
- *     and the delete is made at the revision this pass read, so a re-put's fresh reservation is never taken.
+ *     daemon wrote meanwhile; when that read fails, it is not known either. On a store that takes bytes
+ *     directly the events are the same, and the delete is made at the revision this pass read, so a re-put's fresh reservation is never taken.
  *  2. An attachment past `expiresAt` and not pinned becomes a tombstone (`state: expired`), so the next
  *     fetch says `artifact expired`; a tombstone 14 days past its own `expiresAt` is deleted, channel row
  *     first, then its index row (S19). An index row with nothing stored in its attachment's place is deleted
- *     too: a daemon that stops between the two leaves it.
+ *     too once it is an hour old: a daemon that stops between the two leaves it.
  *  3 and 4. A digest the store holds anything for, or with possession rows, that has no live attachment
  *     and no live reservation, is reclaimed ({@link reclaim}): its possession rows are taken, it is judged
  *     again, and then its commit record goes and then its bytes. What holds a digest is read from the
@@ -38,7 +38,7 @@ import { ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_INDEX_MARKER_TTL_MS, isCasLoss, ty
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
 import { attachmentIndexKey, attachmentKey, digestOfToken, digestPrincipalFilter, isIndexKey, parseAttachmentKey, parseIndexKey } from "./artifact-keys.js";
-import { attachedFrom, attachmentsByDigest, channelHolds, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
+import { attachedFrom, attachmentsByDigest, channelHolds, dropIndexRow, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
 
@@ -83,15 +83,18 @@ function splitPrincipalKey(key: string): { digest: string; principal: string; li
   catch { return undefined; }
 }
 
-/** Delete an index row whose attachment is not stored. A refused value in the attachment's place counts as one. */
-async function dropOrphanIndexRow(deps: SweepDeps, key: string): Promise<void> {
+/** How old an index row without an attachment has to be before it goes. A daemon of an earlier release writes the
+ *  attachment without looking at the index row again, and takes far less than this between the two. */
+const ORPHAN_INDEX_ROW_MS = 60 * 60 * 1000;
+
+/** Delete an index row whose attachment is not stored. */
+async function dropOrphanIndexRow(deps: SweepDeps, key: string, now: number): Promise<void> {
   let place: string, digest: string;
   try { ({ place, digest } = parseIndexKey(key)); } catch { return; }
   await deps.locks.ifFree(digest, async () => {
-    // The index row first: one written again after this read is another revision, and stays.
     const idx = await deps.kv.attach.one(key);
-    if (idx?.operation !== "PUT" || isStored(await deps.kv.attach.one(attachmentKey(place, digest)))) return;
-    await deleteAt(deps.kv.attach, key, idx.revision, deps.fence, "the orphan index row delete");
+    if (idx?.operation !== "PUT" || now - idx.at < ORPHAN_INDEX_ROW_MS) return;
+    await dropIndexRow(deps.kv.attach, (at) => deps.kv.attach.one(at), place, digest, idx.revision, () => deps.fence("the orphan index row delete"));
   });
 }
 
@@ -209,7 +212,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
     let place: string, digest: string;
     if (isIndexKey(e.key)) {
       try { ({ place, digest } = parseIndexKey(e.key)); } catch { continue; }
-      if (!stored.has(attachmentKey(place, digest))) await dropOrphanIndexRow(deps, e.key);
+      if (!stored.has(attachmentKey(place, digest))) await dropOrphanIndexRow(deps, e.key, now);
       continue;
     }
     try { ({ place, digest } = parseAttachmentKey(e.key)); } catch { continue; }
@@ -218,25 +221,24 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       // The sweeper holds no `STREAM.MSG.GET` (plan section 1): every point read here is an exact-key scan.
       // The index row goes at the revision read before its attachment, so one a new attachment wrote
       // meanwhile stays.
-      const indexKey = attachmentIndexKey(digest, place);
-      const idx = await deps.kv.attach.one(indexKey);
+      const idx = await deps.kv.attach.one(attachmentIndexKey(digest, place));
       const cur = await deps.kv.attach.one(e.key);
       if (cur?.operation !== "PUT") return;
       const live = cur.json<AttachmentRow>();
-      const dropIndexRow = async (what: string) => { if (idx?.operation === "PUT") await deleteAt(deps.kv.attach, indexKey, idx.revision, deps.fence, what); };
+      const dropIndex = async (what: string) => { if (idx?.operation === "PUT") await dropIndexRow(deps.kv.attach, (at) => deps.kv.attach.one(at), place, digest, idx.revision, () => deps.fence(what)); };
       if (live.state === "attached" && !live.pinned && live.expiresAt <= now) {
         // Tombstone first, then drop its index row (plan obligation 1, S19): an expired row is not a
         // live attachment, so its bytes are reclaimed on schedule while fetch still says `artifact expired`.
         await deps.kv.attach.update(e.key, { ...live, state: "expired", expiresAt: now + ARTIFACT_ATTACHMENT_TTL_MS }, cur.revision, () => deps.fence("the attachment tombstone"));
-        await dropIndexRow("the tombstone's index row delete");
+        await dropIndex("the tombstone's index row delete");
         report.tombstoned++;
       } else if (live.state === "expired" && live.expiresAt <= now) {
         if (!(await deleteAt(deps.kv.attach, e.key, cur.revision, deps.fence, "the tombstone delete"))) return;
-        await dropIndexRow("the tombstone's index row delete");
+        await dropIndex("the tombstone's index row delete");
         report.tombstonesDeleted++;
       } else if (live.state === "expired" && live.share !== undefined) {
         // The daemon that ended this share stopped before its index row went. No share is made here again.
-        await dropIndexRow("the ended share's index row delete");
+        await dropIndex("the ended share's index row delete");
       }
     });
   }

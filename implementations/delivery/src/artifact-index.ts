@@ -16,16 +16,17 @@
  *    `=d.<digestToken>.<place>`, which holds nothing its key does not say.
  *
  * Order (S19): an attach writes the index row, then the channel row; a removal deletes the channel row,
- * then the index row. So one daemon never leaves a LIVE channel row without its index row. Two around a
- * lease change can, and so can anything else that writes the bucket, so the sweeps also read what holds
- * bytes from the channel rows themselves ({@link channelHolds}).
+ * then the index row. Between daemons too: a channel row lands only while its index row stands, and an index row
+ * goes only while no attachment stands in its place ({@link dropIndexRow}). An earlier release does not make these
+ * checks, and anything else can write the bucket, so the sweeps also read what holds bytes from the channel rows
+ * themselves ({@link channelHolds}).
  *
  * Every write takes a `guard` and calls it immediately before that one publish, CAS retries and
  * rollback included, so the serve fence is checked at each actual mutation and never upstream of an
  * await (E18).
  */
 import { ARTIFACT_ATTACHMENT_TTL_MS, EpEnvelopeError, isCasLoss } from "@cotal-ai/core";
-import { isStored, type IndexEntry, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
+import { isStored, NoLonger, type IndexEntry, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
 import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, indexKeyPlace, isIndexKey, parseAttachmentKey, principalDigestKey } from "./artifact-keys.js";
 
 export interface Caller { owner: string; actor: string; uid: string }
@@ -67,6 +68,18 @@ export interface ShareEnds { from: { owner: string; actor: string }; to: Caller 
 async function live<T>(kv: IndexRows, key: string): Promise<{ value: T; revision: number } | undefined> {
   const e = await kv.get(key);
   return e === null || e.operation !== "PUT" ? undefined : { value: e.json<T>(), revision: e.revision };
+}
+
+/** Delete the index row of an attachment at `revision`, unless an attachment stands in its place when the delete
+ *  lands, or a value that cannot be read. An index row written since belongs to an attachment being made, and stays.
+ *  `read` reads the latest message of one key. */
+export async function dropIndexRow(attach: IndexRows, read: (key: string) => Promise<IndexEntry | null | undefined>, place: string, digest: string, revision: number, guard: () => void): Promise<void> {
+  const only = async () => {
+    const e = await read(attachmentKey(place, digest)) ?? undefined;
+    return !isStored(e) || (e.operation === "PUT" && e.json<AttachmentRow>().state === "expired");
+  };
+  try { await attach.delete(attachmentIndexKey(digest, place), { guard, previousSeq: revision, only }); }
+  catch (err) { if (!isCasLoss(err) && !(err instanceof NoLonger)) throw err; }
 }
 
 /** What is stored in the place of each attachment and share, by digest. One scan of the bucket, so a row is found
@@ -184,11 +197,11 @@ export class ArtifactIndex {
     catch (err) { if (!isCasLoss(err)) throw err; }
   }
 
-  /** Insert-if-absent attach, index row first (S19). Returns `false` when a live channel row already
-   *  exists, which is left exactly as it is: attach is idempotent and lifetime-neutral. An `expired`
-   *  tombstone is not live, nor is a row made for another stored object, so a confirm over one is a new
-   *  attachment with a new expiry. A share is written once: whatever is stored in its place stays. Returns the
-   *  revisions it wrote, or undefined when it wrote no attachment. */
+  /** Insert-if-absent attach, index row first (S19), and the attachment only while that row stands. A live
+   *  channel row that already exists is left exactly as it is: attach is idempotent and lifetime-neutral. An
+   *  `expired` tombstone is not live, nor is a row made for another stored object, so a confirm over one is a
+   *  new attachment with a new expiry. A share is written once: whatever is stored in its place stays. Returns
+   *  the revisions it wrote, or undefined when it wrote no attachment. */
   async attachIfAbsent(place: string, digest: string, row: AttachmentRow, guard: WriteGuard): Promise<Attached | undefined> {
     const key = attachmentKey(place, digest);
     const read = async () => {
@@ -198,15 +211,17 @@ export class ArtifactIndex {
       return { e, holds: r?.state === "attached" && r.objectEpoch === row.objectEpoch };
     };
     if ((await read()).holds) return undefined;
-    const index = await this.kv.attach.put(attachmentIndexKey(digest, place), {}, { guard: () => guard("the attachment index row") });
+    const indexKey = attachmentIndexKey(digest, place);
     for (let attempt = 0; attempt < 4; attempt++) {
+      const index = await this.kv.attach.put(indexKey, {}, { guard: () => guard("the attachment index row") });
       const { e, holds } = await read();
       if (holds) return undefined;
       try {
-        return { row: await this.kv.attach.put(key, row, { guard: () => guard("the attachment"), previousSeq: e?.revision ?? 0 }), index };
+        return { row: await this.kv.attach.put(key, row, { guard: () => guard("the attachment"), previousSeq: e?.revision ?? 0, only: async () => (await this.kv.attach.get(indexKey))?.operation === "PUT" }), index };
       } catch (err) {
-        // Whatever took the key meanwhile is judged like the first read: it may not be this attachment.
-        if (!isCasLoss(err)) throw err;
+        // Whatever took the key meanwhile is judged like the first read: it may not be this attachment. An index row
+        // that another daemon's sweep removed meanwhile is written again.
+        if (!isCasLoss(err) && !(err instanceof NoLonger)) throw err;
       }
     }
     throw new Error("the attachment kept changing underneath its write; retry the confirm");
@@ -227,11 +242,9 @@ export class ArtifactIndex {
     return e?.operation === "PUT" ? e.revision : undefined;
   }
 
-  /** Delete the index row at `revision`. One written since belongs to an attachment being made, and stays. */
+  /** {@link dropIndexRow}, where there was one. */
   async dropIndexRow(place: string, digest: string, revision: number | undefined, guard: () => void): Promise<void> {
-    if (revision === undefined) return;
-    try { await this.kv.attach.delete(attachmentIndexKey(digest, place), { guard, previousSeq: revision }); }
-    catch (err) { if (!isCasLoss(err)) throw err; }
+    if (revision !== undefined) await dropIndexRow(this.kv.attach, (key) => this.kv.attach.get(key), place, digest, revision, guard);
   }
 
   /** End an attachment now: it becomes the tombstone an expiry leaves, so nothing opens it and it holds no
