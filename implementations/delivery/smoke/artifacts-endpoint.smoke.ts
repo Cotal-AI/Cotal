@@ -29,8 +29,10 @@
  *    (cell 6);
  *  - a takeover whose broker step fails stays frozen, names the cause and publishes no new spec; a later
  *    takeover with the step completes (cell 8);
- *  - a bind whose request connection is lost ends at once, what it still ran writes nothing, and the next bind
- *    and the close wait for it;
+ *  - a new bind answers while the one before it still runs a call, which finishes on its stores; and a bind that
+ *    nothing reaches ends after its time limit, whatever the one before it still runs;
+ *  - a bind whose request connection is lost ends at once, what it still ran writes nothing, the next bind serves
+ *    without waiting for it, and the close waits for it;
  *  - nativeConnections lists artifacts-serve, artifact-data and artifact-sweeper beside the rest.
  *
  * The caller's `artifacts list` row comes from the `artifacts` capability token (option A): the
@@ -64,7 +66,7 @@ import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 50;
+const EXPECTED_CELLS = 52;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -609,7 +611,7 @@ try {
       && /ended before the reply was sent/.test(gatedLate.error?.message ?? "") && !("data" in gatedLate), { gatedBound, gatedControl, gatedLate });
   await gated.close();
 
-  // ---- a request connection lost while a handler runs ----
+  // ---- a call that still runs while its bind is replaced, or loses its request connection ----
   // A binder of the cell's own again, whose `list` waits before it does anything.
   let go: (() => void) | undefined;
   const parted = new DaemonEndpointBinder({
@@ -618,32 +620,40 @@ try {
       ...def, handler: async (ctx) => { await new Promise<void>((r) => { go = r; }); return def.handler(ctx); },
     }) },
   });
-  const loseRequests = () => (parted as unknown as { served: { requests: NatsConnection } }).served.requests.close();
-  /** Start a `list`, and lose the request connection once its handler runs. */
-  const cutWhileListing = async () => {
+  /** A `list` whose handler runs, and what lets it go on. */
+  const held = async () => {
     go = undefined;
-    const call = member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 }).then((r) => r.reply);
+    const reply = member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 }, { deadlineMs: 100_000 }).then((r) => r.reply);
     for (let t = 0; t < 5_000 && !go; t += 20) await wait(20);
-    await loseRequests();
-    await wait(50);
-    return call;
+    return { reply, finish: go! };
   };
-  const soon = (p: Promise<unknown>) => Promise.race([p.then(() => true), wait(1_000).then(() => false)]);
-  const partedBound = await adoptBy(parted);
-  const during = cutWhileListing();
-  for (let t = 0; t < 5_000 && parted.serveState().bound; t += 20) await wait(20);
-  const cutState = parted.serveState(), rebind = adoptBy(parted), rebindEarly = await soon(rebind);
-  go?.();
-  const late = await during, rebound = await rebind;
-  check("a bind whose request connection is lost is unbound at once and says why; a call it still ran does nothing, and the next bind waits for it",
-    partedBound === "bound" && !cutState.bound && /its request connection is closed for good/.test(cutState.cause) && !rebindEarly && rebound === "bound"
-      && !late.ok && late.error?.code === "unavailable" && late.error.outcome === "not-executed", { partedBound, cutState, rebindEarly, rebound, late });
-  const last = cutWhileListing();
-  for (let t = 0; t < 5_000 && parted.serveState().bound; t += 20) await wait(20);
-  const closing = parted.close(), closedEarly = await soon(closing);
-  go?.();
-  await closing;
-  check("a close after such a loss waits for the call that still runs", !closedEarly && !(await last).ok, { closedEarly });
+  const loseRequests = async () => {
+    await (parted as unknown as { served: { requests: NatsConnection } }).served.requests.close();
+    for (let t = 0; t < 5_000 && parted.serveState().bound; t += 20) await wait(20);
+    return parted.serveState();
+  };
+  const within = (p: Promise<string>, ms: number) => Promise.race([p, wait(ms).then(() => "still waiting")]);
+  const partedBound = await adoptBy(parted), slow = await held();
+  const next = await within(adoptBy(parted), 20_000), since = performance.now(), nextState = parted.serveState();
+  check("a new bind answers while the one before it still runs a call", partedBound === "bound" && next === "bound" && nextState.bound && nextState.state.reached === false, { partedBound, next, nextState });
+  for (let t = 0; t < 70_000 && parted.serveState().bound; t += 100) await wait(100);
+  const limit = { state: parted.serveState(), after: performance.now() - since };
+  slow.finish();
+  const slowReply = await slow.reply;
+  check("a bind that nothing reaches ends after its 60 seconds, also while the one before it still runs a call, and that call then finishes",
+    !limit.state.bound && /no request of the space reached it within 60 seconds of its bind/.test(limit.state.cause) && limit.after < 62_000 && slowReply.ok, { limit, slowReply });
+
+  const afresh = await adoptBy(parted), cut = await held(), cutState = await loseRequests(), rebound = await within(adoptBy(parted), 20_000);
+  cut.finish();
+  const cutReply = await cut.reply;
+  check("a bind whose request connection is lost is unbound at once and says why; a call it still ran does nothing, and the next bind serves without waiting for it",
+    afresh === "bound" && !cutState.bound && /its request connection is closed for good/.test(cutState.cause) && rebound === "bound"
+      && !cutReply.ok && cutReply.error?.code === "unavailable" && cutReply.error.outcome === "not-executed", { afresh, cutState, rebound, cutReply });
+  const last = await held();
+  await loseRequests();
+  const closing = parted.close().then(() => "closed"), closedEarly = await within(closing, 1_000);
+  last.finish();
+  check("a close after such a loss waits for the call that still runs", closedEarly === "still waiting" && await closing === "closed" && !(await last.reply).ok, { closedEarly });
 } catch (e) {
   check("the cell ran to completion", false, (e as Error).stack ?? String(e));
 } finally {

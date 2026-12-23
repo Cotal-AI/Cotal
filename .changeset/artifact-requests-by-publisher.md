@@ -2,6 +2,7 @@
 "@cotal-ai/core": minor
 "@cotal-ai/workspace": minor
 "@cotal-ai/delivery": minor
+"@cotal-ai/manager": minor
 "@cotal-ai/cli": minor
 "cotal-ai": minor
 ---

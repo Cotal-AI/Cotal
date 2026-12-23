@@ -19,8 +19,9 @@
  *  6. write `ready` only when the endpoint answered, and the daemon then still reports the bind of the op id just
  *     sent, and that a request reached it.
  *
- * Any failure throws, so the caller (`ensureDelivery`) reports the endpoint loudly unbound. Nothing
- * here falls back to serving without the daemon's proof.
+ * Any failure throws and `ready` is not written, so the caller (`ensureDelivery`) reports the endpoint loudly.
+ * Nothing here falls back to serving without the daemon's proof. A bind that a request did reach may serve on
+ * when a later step failed.
  */
 import {
   ARTIFACTS_ENDPOINT, artifactsClusterArtifacts, artifactsContractArtifactValues, describeEndpoint, DEV_OWNER, dialerFor, drainAndClose,

@@ -139,8 +139,8 @@ interface Served {
   proof: { reached: boolean };
 }
 
-/** How long a finished bind serves before a request of the space has reached it. The signer holder sends one when
- *  the adoption is answered; without it nothing would tell a bind that no request can reach from one that nobody
+/** How long a bind serves before a request of the space has reached it. The signer holder sends one when the
+ *  adoption is answered; without it nothing would tell a bind that no request can reach from one that nobody
  *  calls. */
 const REACH_MS = 60_000;
 
@@ -438,44 +438,49 @@ export class DaemonEndpointBinder {
       credentialFingerprint: credsFingerprint(args.creds), adoptionOpId: args.adoptionOpId,
     };
     // ONE synchronous transition (E19): the lease and generation were proven just above with no await
-    // since, and the store set, the sweep scope and the bound generation are published together before
-    // anything is retired. A quiesce can only come after it, and it then ends this generation too.
+    // since, and the store set, the sweep scope and the bound generation are published together. The
+    // retirement of what served before is under way from here, so a quiesce or a close that comes at any
+    // point after it ends this generation too and waits for the one before it.
     const retireStores = staged?.install({ generation, fence: this.fence });
     const previous = this.served;
     const bound: Served = { generation, nc, requests, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state, proof };
     this.served = bound;
+    void this.retire(previous, retireStores);
     // It takes both connections to serve: without the one no request arrives, without the other no reply leaves.
     for (const [what, open] of [["serve", nc], ["request", requests]] as const)
       void open.closed().then((e) => this.end(bound, `its ${what} connection is closed for good${e instanceof Error ? ` (${e.message})` : ""}`));
+    setTimeout(() => { if (!proof.reached) this.end(bound, `no request of the space reached it within ${REACH_MS / 1000} seconds of its bind`); }, REACH_MS).unref();
     this.unbound = "";
     this.lastRefusal = undefined;
+    // Answered once every new request reaches this bind. A call the one before it still runs may take longer.
+    await previous?.handle.release();
     await this.opts.hold?.("retiring");
-    // The handlers before it drain first, on the stores they began with; only then are those stores retired, so
-    // no request still running loses its store under it.
-    if (previous) void this.retire(previous);
-    await this.retired();
-    await retireStores?.().catch(() => { /* a superseded store connection that will not drain is already replaced */ });
-    // A quiesce or a lost connection during the retirement awaits ended this generation: what it bound is not serving now.
+    // A quiesce or a lost connection during those awaits ended this generation: what it bound is not serving now.
     if (this.served !== bound)
       throw new EpEnvelopeError("unavailable", `nothing is bound, it ended while the bind retired its predecessor: ${this.unbound}`);
-    setTimeout(() => { if (!proof.reached) this.end(bound, `no request of the space reached it within ${REACH_MS / 1000} seconds of its bind`); }, REACH_MS).unref();
     this.opts.log(`✓ ${endpoint}: bound at epoch ${grant.epoch} (instance ${args.instanceId})`);
     return state;
   }
 
-  /** Stop a superseded connection. `stop()` drains its subscriptions and awaits its in-flight
-   *  handlers, which keep their generation until then unless it has ended; nothing it took is left half-done. */
-  private retire(served: Served): Promise<void> {
+  /** Retire what served before, then the `stores` it leaves. `stop()` drains its subscriptions and awaits its
+   *  in-flight handlers, which keep their generation until then unless it has ended; nothing it took is left
+   *  half-done. The stores go once no handler of an earlier bind runs either, so none loses its store under it. */
+  private retire(served: Served | undefined, stores?: () => Promise<void>): Promise<void> {
+    const earlier = this.retired();
     const done = (async () => {
-      try { await served.handle.stop(); } catch { /* its connections close below */ }
-      this.live.delete(served.generation);
-      for (const open of [served.requests, served.nc]) try { await drainAndClose(open); } catch { /* already gone */ }
+      if (served) {
+        try { await served.handle.stop(); } catch { /* its connections close below */ }
+        this.live.delete(served.generation);
+        for (const open of [served.requests, served.nc]) try { await drainAndClose(open); } catch { /* already gone */ }
+      }
+      await earlier;
+      try { await stores?.(); } catch { /* a superseded store connection that will not drain is already replaced */ }
     })();
     this.retiring.add(done);
     return done.finally(() => this.retiring.delete(done));
   }
 
-  /** Every retirement under way is over: no handler of an earlier bind runs on a store that is about to close. */
+  /** Every retirement under way is over. */
   private async retired(): Promise<void> {
     await Promise.all(this.retiring);
   }
@@ -512,7 +517,7 @@ export class DaemonEndpointBinder {
     const served = this.served;
     this.served = undefined;
     this.unbound = `${this.opts.endpoint.endpoint}: ${cause}`;
-    if (served) void this.retire(served);
+    void this.retire(served);
     await this.retired();
   }
 

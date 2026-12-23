@@ -470,6 +470,8 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
 // ---- the serve loop ------------------------------------------------------------------------------
 
 export interface EpServeHandle {
+  /** Take no more requests: resolves once the broker delivers none here. Handlers under way go on. */
+  release(): Promise<void>;
   /** Drain every serve subscription, then await every in-flight handler: after `stop()`
    *  resolves this incarnation performs no further effects and publishes no further replies. */
   stop(): Promise<void>;
@@ -792,17 +794,22 @@ export function serveEndpoint(
     }
   }
 
+  let released: Promise<void> | undefined;
+  // No new deliveries. A drain settles on the server's PONG, and nats-core rejects no pending
+  // flush when the connection closes, so a close mid-drain would strand stop() forever: each
+  // drain is bounded by the connection's own closed() instead.
+  const release = (): Promise<void> => released ??= (async () => {
+    const gone = from.closed().then(() => undefined);
+    await Promise.all(subs.map((s) => Promise.race([s.drain().catch(() => undefined), gone])));
+  })();
   return {
     async bound() {
       await from.flush();
       if (refusal !== undefined) throw refusal;
     },
+    release,
     async stop() {
-      // No new deliveries. A drain settles on the server's PONG, and nats-core rejects no pending
-      // flush when the connection closes, so a close mid-drain would strand stop() forever: each
-      // drain is bounded by the connection's own closed() instead.
-      const gone = from.closed().then(() => undefined);
-      await Promise.all(subs.map((s) => Promise.race([s.drain().catch(() => undefined), gone])));
+      await release();
       await Promise.allSettled([...pending]); // in-flight handlers finish before "stopped"
     },
   };
