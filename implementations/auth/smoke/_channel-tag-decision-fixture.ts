@@ -190,7 +190,8 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
   const read = async () => {
     const message = await manager.streams.getMessage(stream, { last_by_subj: subject });
     assert(message && !message.header?.get("KV-Operation"), "inspect the real ordered head");
-    return { position: message.seq, head: message.json<FixtureHead>() };
+    const body = message.json<FixtureHead | { head: FixtureHead }>();
+    return { position: message.seq, head: "head" in body ? body.head : body };
   };
   const editHere = async (edit: (head: FixtureHead, position: number) => FixtureHead) => {
     const { head, position } = await read();

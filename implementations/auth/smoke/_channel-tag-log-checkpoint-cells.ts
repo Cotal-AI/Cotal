@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import { recoverChannelTagEntries, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
+import { encodeCheckpoint, encodeLogEvent, logDigest, transitionHeader, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
+import { tagPolicyRevision } from "../src/channel-tag-terminal.js";
+import { tagAppendHeaders } from "../src/tag-store-broker.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 import { decide, fixture, operationId, person, pin, policyModule, reply, type Fixture } from "./_channel-tag-decision-fixture.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -202,6 +206,54 @@ async function exactCheckpoint(broker: HostedAuthFixture, account: HostedAuthAcc
   } finally { await f.close(); }
 }
 
+async function publishCheckpointVariant(f: Fixture, edit: (checkpoint: RequestCheckpoint, rollup: () => void) => RequestCheckpoint) {
+  const previous = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
+  assert(previous?.header);
+  const snapshot = await f.pinnedStore?.read();
+  assert(snapshot);
+  const previousId = previous.header.get("Nats-Msg-Id"), id = `${f.openOptions.incarnation}:${randomUUID()}`;
+  assert(previousId);
+  let includeRollup = true;
+  const base: RequestCheckpoint = { v: 1, before: { position: previous.seq, id: previousId,
+    digest: logDigest("fixture-before"), revision: tagPolicyRevision((snapshot.head as { policy?: unknown }).policy), floor: snapshot.head.floor },
+    rows: [], head: snapshot.head };
+  const checkpoint = edit(base, () => { includeRollup = false; });
+  const body = encodeCheckpoint(checkpoint), header = tagAppendHeaders(f.stream, id, previous.seq, previousId);
+  header.set(transitionHeader, encodeLogEvent({ kind: "checkpoint", epoch: f.placementAuthority.read()?.epoch ?? 1 }));
+  if (includeRollup) header.set("Nats-Rollup", "sub");
+  f.placementAuthority.witness.noteExternal(id, previous.seq + 1, body);
+  await f.js.publish(f.subject, body, { headers: header, retries: 1 });
+}
+
+async function refusedCheckpointForms(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const variants = [
+    (checkpoint: RequestCheckpoint) => ({ ...checkpoint, head: { ...checkpoint.head, fence: checkpoint.head.fence + 1 } }),
+    (checkpoint: RequestCheckpoint) => ({ ...checkpoint, rows: checkpoint.rows.slice(1) }),
+    (checkpoint: RequestCheckpoint) => ({ ...checkpoint, rows: [{ attempt: randomUUID(), key: "missing", epoch: 1, slots: 5 }] }),
+    (checkpoint: RequestCheckpoint) => ({ ...checkpoint, before: { ...checkpoint.before, digest: "0".repeat(64) } }),
+    (checkpoint: RequestCheckpoint, rollup: () => void) => { rollup(); return checkpoint; },
+    (checkpoint: RequestCheckpoint) => Object.assign(checkpoint, { extra: true }),
+  ] satisfies readonly ((checkpoint: RequestCheckpoint, rollup: () => void) => RequestCheckpoint)[];
+  for (const variant of variants) {
+    const f = await fixture(broker, account, { maxRetainedMessages: 8 });
+    try {
+      assert(policyModule && f.pinnedStore);
+      await publishCheckpointVariant(f, variant);
+      const second = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
+      await assert.rejects(() => second.read(), /invalid retained history transition/);
+    } finally { await f.close(); }
+  }
+  const purged = await fixture(broker, account, { maxRetainedMessages: 8 });
+  try {
+    assert(policyModule && purged.pinnedStore);
+    await appendControl(purged.pinnedStore);
+    await appendControl(purged.pinnedStore);
+    await purged.manager.streams.purge(purged.stream, { seq: 3 });
+    const second = await policyModule.openChannelTagPolicyStore({ ...purged.openOptions, ...purged.inspector });
+    await assert.rejects(() => second.read(), /incomplete retained history|invalid retained history/);
+  } finally { await purged.close(); }
+}
+
 async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 12 });
   try {
@@ -230,7 +282,10 @@ export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAc
       await oneMissedRemoval(broker, account);
     }],
     ["registration room keeps promised, control and checkpoint berths", () => roomBound(broker, account)],
-    ["the checkpoint carries the exact closed body and rollup header", () => exactCheckpoint(broker, account)],
+    ["the checkpoint carries the exact closed body and rejects each changed form", async () => {
+      await exactCheckpoint(broker, account);
+      await refusedCheckpointForms(broker, account);
+    }],
     ["an open Save marker prevents checkpointing for another registration", () => openMarkerBlocksCheckpoint(broker, account)],
   ] as const;
 }
