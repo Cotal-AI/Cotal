@@ -690,7 +690,8 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
       {
         const hosted = process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
         const how = hosted ? "sudo -n" : "unshare --map-root-user --map-auto", tools = hosted ? "sudo" : "unshare or newuidmap";
-        const asRoot = (command: string) => { const [file, ...args] = how.split(" "); return spawnSync(file!, [...args, "sh", "-c", command], { encoding: "utf8" }); };
+        const asRoot = (...argv: string[]) => hosted ? spawnSync("sudo", ["-n", ...argv], { encoding: "utf8" })
+          : spawnSync("unshare", ["--map-root-user", "--map-auto", ...argv], { encoding: "utf8" });
         const tool = spawnSync("sh", ["-c", hosted ? "command -v sudo" : "command -v unshare && command -v newuidmap"], { encoding: "utf8" });
         if (tool.status !== 0) {
           console.log(`  NOT REACHED: ${tools} is not available`);
@@ -699,7 +700,7 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
         rmSync(defaultHome, { recursive: true, force: true });
         mkdirSync(defaultHome, { mode: 0o755 });
         chmodSync(defaultHome, 0o755);
-        const chown = asRoot(`chown 1:1 '${defaultHome}'`);
+        const chown = asRoot("chown", "1:1", defaultHome);
         const foreign = lstatSync(defaultHome).uid, me = process.geteuid!();
         if (chown.status !== 0 || foreign === me) {
           console.log(`  NOT REACHED: a chown through ${how} is not available`);
@@ -715,7 +716,7 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
           receiptAfter = receiptNow();
           assert.equal(readdirSync(defaultHome).length, 0, "the foreign-owned home stays empty");
         } finally {
-          const removed = asRoot(`rmdir '${defaultHome}'`);
+          const removed = asRoot("rmdir", defaultHome);
           assert.equal(removed.status, 0, `the foreign-owned home is removed through ${how}: ${removed.stderr}`);
         }
         let left = 0;
