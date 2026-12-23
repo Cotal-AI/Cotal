@@ -1267,8 +1267,7 @@ async function resumeOpenOperations(reg: LifecycleRegistry, evictPrincipal: Evic
 }
 /** The HTTP routes authenticate a human, so they only ever supply the human arm. */
 type HumanHolder = Extract<ManagerAuthorityHolder, { scope: string[] }>;
-
-export interface HandlerCtx {
+export interface HandlerCtx extends Record<"exchangeDispatcher", import("./exchange-dispatch.js").ExchangeDispatcher> {
   deregisterEndpoint: AuthAuthorityPlane["deregisterEndpoint"];
   /** The callout's connect limits, which the exchange checks before it mints. */
   connectLimiter: ConnectLimiter;

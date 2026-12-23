@@ -36,6 +36,7 @@
     "smoke:callout-load": "tsx smoke/callout-load.smoke.ts",
     "smoke:callout-replica": "tsx smoke/callout-replica.smoke.ts",
     "smoke:auth-stock-rotation-continuity:live": "tsx smoke/auth-stock-rotation-continuity.smoke.ts",
+    "smoke:exchange-handler-g0": "tsx smoke/exchange-handler-g0.smoke.ts",
     "smoke:callout-multi-tenant": "tsx smoke/callout-multi-tenant.smoke.ts",
     "smoke:auth-service-multi-space": "tsx smoke/auth-service-multi-space.smoke.ts",
     "prepublishOnly": "pnpm run build",

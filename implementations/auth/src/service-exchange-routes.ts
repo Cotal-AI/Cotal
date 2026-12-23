@@ -4,6 +4,7 @@ import { decodeJwt } from "jose";
 import { ConnectRateLimited } from "./connect-limit.js";
 import { checkConversationResumeExchange } from "./conversation-resume-exchange.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
+import type { ExchangeBranchInput } from "./exchange-handler-contract.js";
 import { verifyIdpToken } from "./idp.js";
 import { AGENT_BEARER_TTL_SEC, ledgerAuthorizeAgentExchange } from "./ledger.js";
 import type { HandlerCtx, ManagerCaller } from "./service.js";
@@ -38,6 +39,11 @@ const PUBLIC_PINNED_SELECTION_THROTTLED_REASON =
  *  the exchange's credential verified, and it describes the caller's own owner, so it is not probing:
  *  the exchange arms neither count it against the refused-exchange budget nor hide it behind 429. */
 export class ManagerSelectionRefusal extends Error {}
+
+async function dispatchExchangeBranch(ctx: HandlerCtx, input: ExchangeBranchInput): Promise<void> {
+  const decision = await ctx.exchangeDispatcher.dispatch(input);
+  if (decision.kind !== input.kind) throw new Error("exchange handler returned the wrong branch decision");
+}
 
 /** Per-listener policy for `POST /exchange` — how a caller is proven, attributed, and throttled on
  *  the face the request arrived on. The loopback face demands the per-start capability (a same-uid
@@ -257,12 +263,14 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
     const readRouting = () => ctx.resolvePluginChannelState(ctx.space);
     if (req.headers["cotal-conversation-resume"] === "1") {
       if (view !== undefined || ttlSec !== undefined) return send(res, 400, { error: "conversation resume cannot mint a bearer" });
+      await dispatchExchangeBranch(ctx, { kind: "conversation-resume" });
       const answer = await checkConversationResumeExchange(ctx.dir, owner, actor, actorToken, conversationResume, readRouting);
       if (answer.status === 401) return refuseExchange(res, ctx, policy, peer, peerThrottled, "refused an agent exchange: conversation resume was refused", 401, answer.body);
       if (answer.status === 503) console.error("auth-service: could not complete a verified conversation resume check");
       return send(res, answer.status, answer.body);
     }
     try {
+      await dispatchExchangeBranch(ctx, { kind: "managed-agent" });
       const grant = await ledgerAuthorizeAgentExchange(ctx.dir, owner, actor, actorToken, readRouting);
       if (typeof grant.lifecycleUid !== "string" || !grant.lifecycleUid)
         throw new Error(`actor "${actor}" has no lifecycleUid on its ledger row - respawn it (bearers are lifecycle-bound from v0.4)`);
@@ -315,6 +323,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
   if (typeof idpToken !== "string" || !idpToken || typeof actor !== "string" || !actor)
     return send(res, 400, { error: "exchange needs { idpToken: string, actor: string, ttlSec?: number, view?: string }" });
   try {
+    await dispatchExchangeBranch(ctx, { kind: view === "manager-caller" ? "human-manager-caller" : "human" });
     // The bridge validates `view` against the closed enum and the fresh ledger grant — an
     // unknown or under-scoped view is a refused exchange (audited + throttled like any other).
     let selectedManagerInstanceId: string | undefined;

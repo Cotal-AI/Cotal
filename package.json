@@ -14,6 +14,7 @@
     "smoke:session-connection-guards": "tsx implementations/auth/smoke/session-connection-guards.smoke.ts",
     "smoke:connection-records": "pnpm --filter @cotal-ai/auth... build && tsx implementations/auth/smoke/connection-records.smoke.ts",
     "smoke:session-caller-eviction": "tsx implementations/auth/smoke/session-caller-eviction.smoke.ts",
+    "smoke:exchange-handler-g0": "pnpm --filter @cotal-ai/auth smoke:exchange-handler-g0",
     "smoke:session-ledger-isolation": "tsx implementations/auth/smoke/session-ledger-isolation.smoke.ts",
     "smoke:session-sweep-grants": "tsx implementations/auth/smoke/session-sweep-grants.smoke.ts",
     "smoke:session-expiry-sweep": "tsx implementations/auth/smoke/session-expiry-sweep.smoke.ts",

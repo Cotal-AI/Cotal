@@ -2,6 +2,8 @@
  *  multi-tenant host runners, `startAuthService` with its handle and platform control input, and
  *  `startAuthContext`, which serves one authority plane's routes and user bundle. */
 import { makePublicPolicy } from "./service-exchange-routes.js";
+import { ExchangeDispatcher } from "./exchange-dispatch.js";
+import { G0ExchangeHandler } from "./exchange-handler-g0.js";
 import { createToolResultConsentSigner, type ToolResultConsentSignerOptions } from "./tool-result-consent.js";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
@@ -681,6 +683,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     });
     const serviceEngine = plane.serviceEndpointHost !== undefined ? serviceHostEngineOf(plane.serviceEndpointHost) : undefined;
     const ctx: HandlerCtx = {
+      exchangeDispatcher: new ExchangeDispatcher(new G0ExchangeHandler()),
       connectLimiter,
       ...(issueToolResultConsent ? { issueToolResultConsent } : {}),
       ...(serviceEngine !== undefined ? { serviceAuthority: { space, accountPublicKey: keys.dataAccount.pub, engine: serviceEngine, material: issuer } } : {}),
