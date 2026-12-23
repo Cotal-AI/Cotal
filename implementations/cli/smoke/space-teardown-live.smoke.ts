@@ -553,6 +553,10 @@ try {
     check("before the up, history and send refuse TARGET_UNAVAILABLE: the streams are not on the broker, and cotal up there creates them",
       [readGone, sendGone].every((r) => r.status === 2 && r.env?.error?.code === "TARGET_UNAVAILABLE" && r.env.error.message?.startsWith(`the streams of ${space} are not on its broker; a space delete removes them`) === true
         && r.env.error.remedy === `run \`cotal up\` in ${root} to create them again, empty`), { history: shown(readGone), send: shown(sendGone) });
+    // These open a watch on the space's buckets, and used to answer the broker's own "stream not found".
+    const watched = [["history", "--dms"], ["who"], ["channel", "members", "general"]].map((args) => cli(root, ...args, "--space", space, "--json"));
+    check("before the up, history --dms, who and channel members refuse the same way",
+      watched.every((r) => r.status === 2 && r.env?.error?.code === "TARGET_UNAVAILABLE" && r.env.error.remedy === `run \`cotal up\` in ${root} to create them again, empty`), watched.map(shown));
     const statusGone = cli(root, "status", "--json");
     const streamsGone = (statusGone.env?.result?.selected as { spaceStreams?: { state: string; stack: string | null } } | undefined)?.spaceStreams;
     check("status says the streams are not on the broker while the stack's other members are stopped", statusGone.status === 0 && streamsGone?.state === "absent" && streamsGone.stack === "stopped", shown(statusGone));
@@ -1133,6 +1137,6 @@ try {
 } finally {
   for (const root of roots) if (anchors.has(root)) cli(root, "down", "--yes", "--json");
 }
-const EXPECTED_CHECKS = 213;
+const EXPECTED_CHECKS = 214;
 if (passed() + failed() !== EXPECTED_CHECKS) check(`the suite ran ${EXPECTED_CHECKS} checks`, false, { ran: passed() + failed() });
 finish();

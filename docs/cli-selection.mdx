@@ -503,9 +503,10 @@ to see what remains. After every delete was acknowledged and before the check th
 it is `unknown`.
 
 The receipt's Next names the route back. On a space this machine started, the broker keeps running
-without the streams. Until they are created again, `cotal history`, `cotal send` and `cotal run`
-refuse `TARGET_UNAVAILABLE`, exit 2, on an auth or user space and on an open space this machine
-started: the streams are not on the broker, and the remedy names `cotal up` in the space's root.
+without the streams. Until they are created again, `cotal history`, `cotal who`, `cotal send`,
+`cotal channel members` and `cotal run` refuse `TARGET_UNAVAILABLE`, exit 2, on an auth or user space
+and on an open space this machine started: the streams are not on the broker, and the remedy names
+`cotal up` in the space's root.
 `cotal status` shows `Space streams: not on the broker` and puts the same step first in its Next.
 On a controller stack whose other members are stopped, a bare `cotal up` in its root creates them
 again, empty, on that broker, the way a broker start does, and starts the other members. Its receipt says
