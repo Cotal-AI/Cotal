@@ -437,7 +437,7 @@ export interface AuthProvider extends Extension {
     idpUrl: string;
     method: "POST" | "DELETE";
     signal?: AbortSignal;
-    body?: { v: 1; requestId: string; tokenHash: string; label?: string; selection?: ConversationSelection; suggested?: ConversationSuggested };
+    body?: { v: 1; requestId: string; tokenHash: string; label?: string; selection?: ConversationSelection; suggested?: ConversationSuggested; selectionVersions?: readonly [1, 2] };
   }): Promise<{ status: number; body: unknown }>;
   /**
    * CLIENT side of a REMOTE mesh's one-time enrollment redeem: GET the secret-bearing enrollment

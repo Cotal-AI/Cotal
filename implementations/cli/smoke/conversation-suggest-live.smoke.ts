@@ -32,10 +32,11 @@ const ca = readFileSync(join(home, "server.crt"), "utf8");
 setDefaultCACertificates([...rootCertificates, ca]);
 const key = readFileSync(join(home, "server.key"));
 const SPACE = "suggest_fixture", owner = "u_suggest_fixture";
-type Selection = { v: 1; channels: { channel: string; access: string }[]; role: string | null; capabilities: string[]; endpoints: [] };
+type Selection = { v: 1 | 2; channels: { channel: string; access: string }[]; role: string | null; capabilities: string[]; endpoints: [] };
 type Entry = { id: string; expiresAt: string; proposed: unknown; approved?: Selection; decidedAt?: string; material?: Record<string, any> };
 const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
 const selectionWith = (capabilities: string[]): Selection => ({ v: 1, channels: [], role: null, capabilities, endpoints: [] });
+let selectionV2 = false;
 let base = "", suggestions: "v1" | "absent" | "old" = "v1", authenticated = 0, exchanges = 0;
 const posts: Record<string, any>[] = [];
 const requests = new Map<string, Entry>();
@@ -47,7 +48,7 @@ const bundle = () => ({ space: SPACE, server: "nats://127.0.0.1:1", tlsRequired:
   userAuth: { provider: "cotal", idp: { url: `${base}/idp`, issuer: `${base}/idp`, audience: "cotal-cli" }, endpoints: { url: `${base}/s/${SPACE}` } },
   policy: { events: "required" as const }, sentinelCreds: "fixture-sentinel",
   cloudCapabilities: { conversationIdentity: { version: 1, url: `${base}/api/spaces/${SPACE}/conversation-identities` }, connectionApproval: { version: 1 },
-    conversationIdentitySelection: { version: 1 }, conversationResume: { version: 1 },
+    conversationIdentitySelection: { version: 1 }, ...(selectionV2 ? { conversationIdentitySelectionV2: { version: 2 } } : {}), conversationResume: { version: 1 },
     ...(suggestions === "absent" ? {} : { conversationIdentitySuggestions: { version: suggestions === "old" ? 2 : 1 } }) } });
 const approve = (requestId: string, approved: Selection) => Object.assign(requests.get(requestId)!, { approved, decidedAt: new Date().toISOString() });
 const server = createServer({ key, cert: ca }, async (req, res) => {
@@ -64,7 +65,7 @@ const server = createServer({ key, cert: ca }, async (req, res) => {
   assert.equal(req.headers.authorization, "Bearer isolated-fixture-human-session");
   const body = JSON.parse(raw);
   posts.push(body);
-  assert(Object.keys(body).every((k) => ["v", "requestId", "tokenHash", "label", "selection", "suggested"].includes(k)));
+  assert(Object.keys(body).every((k) => ["v", "requestId", "tokenHash", "label", "selection", "suggested", "selectionVersions"].includes(k)));
   let entry = requests.get(body.requestId);
   if (!entry) requests.set(body.requestId, entry = { id: token(26), expiresAt: new Date(Date.now() + 600_000).toISOString(), proposed: body.selection ?? null });
   if (!entry.approved) return send(202, { v: 1, requestId: body.requestId, status: "pending",
@@ -304,7 +305,78 @@ try {
     for (const bad of [[], ["spawn", "run"], ["run", "run"], ["artifacts"], ["run", "spawn", "spawn"], "run", null, {}, [1]])
       assert.throws(() => checkConversationSuggested(bad), /suggested/);
   });
-  assert.equal(assertions, 20);
+  const TEAM: Selection = { v: 1, channels: [{ channel: "team", access: "read" }], role: null, capabilities: [], endpoints: [] };
+  const TEAM_FILES: Selection = { ...TEAM, v: 2, capabilities: ["artifacts-read"] };
+  const ask = (name: string, session: string, selection?: Selection, suggest = false) => provisionUserApp(target, name, session, true, selection as never, false, suggest);
+  await check("without selection v2 in discovery a request with a channel stays exactly version 1", async () => {
+    assert("pending" in await ask("v1_team", "session-v1-team", TEAM));
+    assert.deepEqual(posts.at(-1)!.selection, TEAM);
+    assert(!("selectionVersions" in posts.at(-1)!));
+  });
+  await check("a version 1 request refuses an approval in version 2", async () => {
+    approve(posts.at(-1)!.requestId, TEAM_FILES);
+    await assert.rejects(ask("v1_team", "session-v1-team", TEAM), /approved in selection version 2, which this request did not ask for/);
+  });
+  const old = await ask("held", "session-held", TEAM);
+  assert("pending" in old);
+  const oldPost = posts.at(-1)!;
+  selectionV2 = true;
+  await check("a request that was pending before the authority took version 2 is replayed unchanged", async () => {
+    const again = await ask("held", "session-held", TEAM);
+    assert("pending" in again && again.pending.requestId === old.pending.requestId);
+    assert.deepEqual(posts.at(-1), oldPost);
+  });
+  await check("a chat approved in version 1 reconnects on its own grant, with no new approval", async () => {
+    approve(old.pending.requestId, TEAM);
+    assert(!("pending" in await ask("held", "session-held", TEAM)));
+    const before = posts.length;
+    assert(!("pending" in await ask("held", "session-held", TEAM)));
+    assert(posts.slice(before).every((post) => post.requestId === old.pending.requestId));
+    assert.deepEqual(savedFor("session-held")[0]!.remote.material.grant.scope, []);
+  });
+  await check("a new request with a channel asks to open files, says that it reads version 2, and asks for no more", async () => {
+    assert("pending" in await ask("files", "session-files", TEAM));
+    assert.deepEqual(posts.at(-1)!.selection, TEAM_FILES);
+    assert.deepEqual(posts.at(-1)!.selectionVersions, [1, 2]);
+  });
+  await check("the approved grant opens files, and the same request resumes it without another approval", async () => {
+    approve(posts.at(-1)!.requestId, TEAM_FILES);
+    assert(!("pending" in await ask("files", "session-files", TEAM)));
+    assert.deepEqual(savedFor("session-files")[0]!.remote.material.grant.scope, ["artifacts-read"]);
+    assert(!("pending" in await ask("files", "session-files", TEAM)), "the caller's own selection still matches");
+  });
+  await check("a person who takes opening files out gets exactly that, and it stays out on a reconnect", async () => {
+    assert("pending" in await ask("without", "session-without", TEAM));
+    approve(posts.at(-1)!.requestId, { ...TEAM, v: 2 });
+    assert(!("pending" in await ask("without", "session-without", TEAM)));
+    assert(!("pending" in await ask("without", "session-without", TEAM)));
+    assert.deepEqual(savedFor("session-without")[0]!.remote.material.grant.scope, []);
+  });
+  await check("an approval in version 2 narrowed to nothing connects with nothing", async () => {
+    assert("pending" in await ask("nothing", "session-nothing", TEAM));
+    approve(posts.at(-1)!.requestId, { ...selectionWith([]), v: 2 });
+    assert(!("pending" in await ask("nothing", "session-nothing", TEAM)));
+    assert.deepEqual(savedFor("session-nothing")[0]!.remote.material.grant.allowSubscribe, []);
+  });
+  await check("the full permission is not asked for twice, and a selection without a channel asks for nothing more", async () => {
+    assert("pending" in await ask("full", "session-full", { ...TEAM, capabilities: ["artifacts"] }));
+    assert.deepEqual(posts.at(-1)!.selection, { ...TEAM, v: 2, capabilities: ["artifacts"] });
+    assert("pending" in await ask("runner", "session-runner", selectionWith(["run"])));
+    assert.deepEqual(posts.at(-1)!.selection, { ...selectionWith(["run"]), v: 2 });
+  });
+  await check("a plain connect only says that it reads version 2, and takes the channel and files the person picks", async () => {
+    assert("pending" in await ask("page", "session-page", undefined, true));
+    assert(!("selection" in posts.at(-1)!));
+    assert.deepEqual(posts.at(-1)!.selectionVersions, [1, 2]);
+    approve(posts.at(-1)!.requestId, TEAM_FILES);
+    assert(!("pending" in await ask("page", "session-page", undefined, true)));
+    assert.deepEqual(savedFor("session-page")[0]!.remote.material.grant.scope, ["artifacts-read"]);
+  });
+  await check("a caller that asked for nothing at all does not say that it reads version 2", async () => {
+    await baselineRun("bare", "session-bare");
+    assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
+  });
+  assert.equal(assertions, 31);
   console.log(`conversation-suggest-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

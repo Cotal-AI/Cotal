@@ -20,12 +20,13 @@ interface ConversationBinding {
   requestId: string;
   selection?: ConversationSelection;
   suggested?: ConversationSuggested;
+  selectionVersions?: readonly [1, 2];
 }
 
-/** `suggested` is part of the original request when present and adds nothing when absent, so a
+/** `suggested`, and `selectionVersions` likewise, is part of the original request when present and adds nothing when absent, so a
  *  commitment made without it is the one made before suggestions existed. */
 const bindingOf = (r: ConversationBinding): string =>
-  hash(canonicalJson([r.trust, r.session, r.label, r.requestId, r.selection ?? null, ...(r.suggested ? [r.suggested] : [])]));
+  hash(canonicalJson([r.trust, r.session, r.label, r.requestId, r.selection ?? null, ...(r.suggested ? [r.suggested] : []), ...(r.selectionVersions ? [{ selectionVersions: r.selectionVersions }] : [])]));
 export const matchesResumeBinding = (r: ConversationBinding, proof: ConversationResumeProof): boolean => proof.binding === bindingOf(r);
 
 export function createResumeProof(r: ConversationBinding): { proof: ConversationResumeProof; tokenHash: string } | undefined {

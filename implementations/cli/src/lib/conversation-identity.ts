@@ -9,6 +9,8 @@ export interface ConversationAuthority {
   bundle: UserBundle;
   /** The authority advertises selection v1, so a request may carry a {@link ConversationSelection}. */
   selection: boolean;
+  /** The authority also takes and answers selection v2, so a new request may carry `selectionVersions`. */
+  selectionV2: boolean;
   /** The authority advertises connection approval v1: a person decides every new request. */
   approval: boolean;
   /** The authority advertises conversation suggestions v1, so a creation request may carry `suggested`. */
@@ -41,6 +43,7 @@ export async function discoverConversationAuthority(target: Pick<MeshTarget, "sp
   if (authority.origin !== url.origin || authority.pathname !== `/api/spaces/${encodeURIComponent(target.space)}/conversation-identities` || authority.search)
     throw new Error("conversation identity authority does not name the selected origin and space");
   return { url: authority.href, bundle, selection: capabilities?.conversationIdentitySelection?.version === 1,
+    selectionV2: capabilities?.conversationIdentitySelection?.version === 1 && capabilities?.conversationIdentitySelectionV2?.version === 2,
     approval: capabilities?.connectionApproval?.version === 1, suggestions: capabilities?.conversationIdentitySuggestions?.version === 1, resume: capabilities?.conversationResume?.version === 1 };
 }
 
@@ -101,10 +104,10 @@ function secureUrl(value: string): URL {
  *  person approved. When `approval` is not required, for an identity requested before approval, an
  *  answer may carry no decision; its grant is then the one the request implies: the selection's, or
  *  the own-event-only grant without one. `approval.id` binds a decision to the pending approval the
- *  client saw. */
+ *  client saw. An approval in selection version 2 is taken only when the request said that it reads one. */
 export function checkConversationMaterial(
   value: unknown, authority: ConversationAuthority, requestId: string, selection?: ConversationSelection,
-  approval?: { required: true; id?: string }, use: "connect" | "retire" = "connect",
+  approval?: { required: true; id?: string; selectionV2?: boolean }, use: "connect" | "retire" = "connect",
 ): ConversationMaterial {
   const body = object(value);
   const known = ["v", "requestId", "space", "owner", "actor", "lifecycleUid", "grant", "policy", "sentinelCreds", "exchangeUrl", "retire", "approval"];
@@ -123,7 +126,7 @@ export function checkConversationMaterial(
   } else {
     const decision = checkConversationApprovalDecision(body.approval);
     if (approval?.id !== undefined && decision.id !== approval.id) throw new Error("conversation identity names another approval than the one requested");
-    if (decision.approved.v === 2 && selection?.v !== 2) throw new Error("conversation identity was approved in selection version 2, which this request did not ask for");
+    if (decision.approved.v === 2 && !approval?.selectionV2) throw new Error("conversation identity was approved in selection version 2, which this request did not ask for");
     if (canonicalJson(object(body.grant)) !== canonicalJson(conversationGrant(principal, decision.approved)))
       throw new Error("conversation identity grant is not the exact grant the person approved");
   }
