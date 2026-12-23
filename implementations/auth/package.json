@@ -23,6 +23,10 @@
     "./provider": {
       "types": "./dist/provider.d.ts",
       "import": "./dist/provider.js"
+    },
+    "./service-adapter": {
+      "types": "./dist/service-adapter.d.ts",
+      "import": "./dist/service-adapter.js"
     }
   },
   "scripts": {

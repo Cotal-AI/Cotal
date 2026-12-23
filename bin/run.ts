@@ -68,6 +68,18 @@ registry.provide({ provides: commands("run", "r"), load: async () => {
   await import("@cotal-ai/auth/provider");
 } });
 
+// The commands an agent or a script repeats. Each reads or writes one space through the base surface
+// and the auth provider. Its refusals say which daemons the space has, so it also needs the process
+// rows of all three daemon packages, which load without the daemons.
+registry.provide({ provides: commands("who", "ps", "send", "history", "h", "whoami", "stop", "input"), load: async () => {
+  await surfaces.cli();
+  await import("@cotal-ai/manager/service-adapter");
+  await import("@cotal-ai/delivery/service-adapter");
+  await import("@cotal-ai/auth/provider");
+  await import("@cotal-ai/auth/service-adapter");
+  await surfaces.aguiRender();
+} });
+
 // `ext` starts with the base surface only, which holds its own command. `runCli` completes the surface
 // before anything but a bare `ext seed` reads the registry, so `ext add` still refuses a name a built-in holds.
 registry.provide({ provides: commands("ext", "x"), load: importing("cli") });
