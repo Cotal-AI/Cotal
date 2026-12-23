@@ -543,8 +543,13 @@ export class ManagedStaticLifecycle {
     const classSelfRoute = epRequestGrantRows(space, {
       endpoint: "manager", command: "turn-pending", target: { mode: "self" },
     }, caller)[0]!;
-    const managerInstanceId = issuedPermitsPattern(evidence.permissions.publish, selfRoute) &&
-      !issuedPermitsPattern(evidence.permissions.publish, classSelfRoute)
+    // The Manager-controlled launch record is the affirmative proof for a new-capable seat. For
+    // retained records from before that field existed, preserve a prior pinned ceiling if one was
+    // already issued; unknown plus class-only stays class-only.
+    const managerInstanceId = a.launch.staticManagerInstanceRoutes === true ||
+      (a.launch.staticManagerInstanceRoutes === undefined &&
+        issuedPermitsPattern(evidence.permissions.publish, selfRoute) &&
+        !issuedPermitsPattern(evidence.permissions.publish, classSelfRoute))
       ? this.managerInstanceId
       : undefined;
     const creds = await this.deps.withIssuer((i) =>

@@ -17,7 +17,7 @@ import {
   SPAWN_CREATE_COMMANDS,
   MAX_CONTROL_LINE_BYTES, CONNECT_ENVELOPE_OVERHEAD_BYTES, MAX_MINTED_JWT_BYTES,
   ARTIFACTS_CAPABILITY, isDelegableCapability, spacePrefix,
-  type EpCapability, type EpCaller,
+  type EpCapability, type EpCaller, type Connector,
 } from "../src/index.js";
 
 let ok = 0, fail = 0;
@@ -27,6 +27,10 @@ const throws = (n: string, fn: () => unknown) => { try { fn(); c(n, false); } ca
 const UID = "u".repeat(26);
 const IID = "i".repeat(26);
 const caller: EpCaller = { owner: "u_abc", actor: "cli", uid: UID };
+const currentConnector: Connector = { kind: "connector", name: "current", staticManagerInstanceRoutes: true, buildLaunch: () => ({ command: "true", args: [] }) };
+const legacyConnector: Connector = { kind: "connector", name: "legacy", buildLaunch: () => ({ command: "true", args: [] }) };
+c("connector instance-route support is explicit and defaults unknown to legacy",
+  currentConnector.staticManagerInstanceRoutes === true && legacyConnector.staticManagerInstanceRoutes === undefined);
 
 // ── caller rows against the §13.9 matrix forms ──
 const spawnCap: EpCapability = { endpoint: "manager", command: "spawn", target: { mode: "owner", tOwner: "u_abc" }, journal: true };
@@ -151,6 +155,11 @@ const pinnedExplicitPermissions = permissionsFor("agent", "demo", { owner: calle
 c("a launcher pin leaves unrelated explicit endpoint capabilities unchanged",
   pinnedExplicitPermissions.pub.allow.includes(`cotal.demo.ep.one.com_example_orders.list.u_abc.cli.${UID}.*`) &&
   !pinnedExplicitPermissions.pub.allow.some((row) => row.includes(`.inst.com_example_orders.${IID}.`)));
+c("the launcher pin adds one publish row overall: six instance self rows and exact describe replace six class self rows",
+  pinnedPermissions.pub.allow.length === (permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, {
+    lifecycleUid: caller.uid,
+  }) as { pub: { allow: string[] } }).pub.allow.length + 1,
+  { before: (permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, { lifecycleUid: caller.uid }) as { pub: { allow: string[] } }).pub.allow.length, after: pinnedPermissions.pub.allow.length });
 c("a callout agent ignores the static launcher pin and retains its class baseline",
   ((permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid, readerId: "readerconn" }, { managerInstanceId: IID }) as { pub: { allow: string[] } }).pub.allow
     .includes(`cotal.demo.ep.one.manager.turn-pending.self.u_abc.cli.${UID}.*`));

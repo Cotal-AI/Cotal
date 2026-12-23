@@ -280,6 +280,7 @@ export class PreservedResume {
       identity,
       launch: {
         connector: a.agent,
+        ...(a.launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),
         runtime: a.handle.kind,
         cwd: a.launch.cwd,
         source: a.launch.source,
@@ -1075,6 +1076,7 @@ export class PreservedResume {
           lifecycleUid: entry.identity.lifecycleUid,
           backfillFloor: entry.backfillFloor,
           acceptedToken: entry.identity.mode === "static" ? entry.identity.issued?.acceptedToken : undefined,
+          ...(entry.identity.mode === "static" && entry.launch.staticManagerInstanceRoutes === true ? { managerInstanceId: this.managerInstanceId } : {}),
           configPath: entry.launch.source.configPath,
           model: entry.launch.model,
           variant: entry.launch.variant,
@@ -1202,6 +1204,7 @@ export class PreservedResume {
         control: prepared.spec.control,
         launch: {
           runtime: entry.launch.runtime,
+          ...(entry.launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),
           source: entry.launch.source,
           cwd: entry.launch.cwd,
           model: entry.launch.model,

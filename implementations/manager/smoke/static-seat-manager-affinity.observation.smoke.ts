@@ -68,11 +68,11 @@ async function observation(): Promise<void> {
     PATH: process.env.PATH ?? "", HOME: home, COTAL_HOME: home, COTAL_SPACE: opts.space,
     COTAL_SERVERS: String(opts.servers), COTAL_CREDS: String(opts.creds), COTAL_ID: String(opts.id),
     COTAL_NAME: opts.name, COTAL_LIFECYCLE_UID: String(opts.lifecycleUid), COTAL_ACCEPTED_TOKEN: opts.acceptedToken ?? "",
-    COTAL_MANAGER_INSTANCE: String((opts as LaunchOpts & { managerInstanceId?: string }).managerInstanceId ?? ""),
+    COTAL_MANAGER_INSTANCE: String(opts.managerInstanceId ?? ""),
     COTAL_AGENT_FILE: String(opts.configPath), COTAL_SUBSCRIBE: "", COTAL_ALLOW_SUBSCRIBE: "", COTAL_ALLOW_PUBLISH: "",
     AFFINITY_OBSERVATION_OUTPUT: output,
   });
-  core.registry.register({ kind: "connector", name: "affinity-observer", requires: ["node"], buildLaunch: (opts) => ({
+  core.registry.register({ kind: "connector", name: "affinity-observer", staticManagerInstanceRoutes: true, requires: ["node"], buildLaunch: (opts) => ({
     command: process.execPath, args: [...process.execArgv, import.meta.filename, "seat"], env: envFor(opts),
   }) } satisfies Connector);
   let managerA: InstanceType<typeof Manager> | undefined, managerB: InstanceType<typeof Manager> | undefined;

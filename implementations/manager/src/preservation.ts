@@ -918,6 +918,7 @@ export class Preservation {
       launch: {
         source: launch.source,
         runtime: launch.runtime,
+        ...(launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),
         cwd: launch.cwd,
         model: launch.model,
         variant: launch.variant,

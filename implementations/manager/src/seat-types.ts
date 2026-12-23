@@ -141,6 +141,8 @@ export interface ManagedLaunch {
   source: ManagerResumeAgent["launch"]["source"];
   /** The runtime kind this seat was launched on. Absent means the manager's own runtime. */
   runtime?: string;
+  /** Manager-recorded declaration of the exact connector build launched for this lifecycle. */
+  staticManagerInstanceRoutes?: true;
   cwd: string;
   model?: string;
   variant?: string;

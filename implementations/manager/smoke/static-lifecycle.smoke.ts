@@ -56,6 +56,7 @@ import {
   headCandidate,
   gateObserve,
   inspectCredHealth,
+  credsClaims,
   idFromCreds,
   issuedHorizon,
   STANDING_RENEWABLE_TTL_SEC,
@@ -101,7 +102,7 @@ let ran = 0;
  * when a `check` is deliberately added or removed, because completeness is something only this
  * suite knows, so it has to be the thing that says it.
  */
-const EXPECTED_CHECKS = 72;
+const EXPECTED_CHECKS = 76;
 function check(label: string, cond: boolean, extra?: unknown): void {
   console.log(`${cond ? "✓" : "✗"} ${label}${cond ? "" : ` — ${JSON.stringify(extra) ?? ""}`}`);
   ran++;
@@ -126,7 +127,7 @@ const { servers: SERVERS, stop: stopBroker } = await bootBroker(auth);
 
 const workspaceRoot = mkdtempSync(join(tmpdir(), "cotal-static-lifecycle-ws-"));
 mkdirSync(join(workspaceRoot, ".cotal", "agents"), { recursive: true });
-for (const alias of ["worker", "crashy"])
+for (const alias of ["worker", "crashy", "legacy"])
   writeFileSync(
     join(workspaceRoot, ".cotal", "agents", `${alias}.md`),
     `---\nname: ${alias}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nbody\n`,
@@ -153,9 +154,11 @@ const fakeHandle = (name: string): AgentHandle => {
 };
 
 let crashLaunch = false;
+let instanceRoutes = true;
 const con: Connector = {
   kind: "connector",
   name: "smoke-sl",
+  get staticManagerInstanceRoutes(): true | undefined { return instanceRoutes ? true : undefined; },
   requires: ["node"],
   buildLaunch: () => {
     if (crashLaunch) throw new Error("smoke: injected buildLaunch crash");
@@ -166,7 +169,7 @@ registry.register(con);
 
 const M = mgr as unknown as {
   managerInstanceId: string;
-  agents: Map<string, { id: string; name: string; lifecycleUid: string; terminalizing?: boolean; secretPaths?: { creds?: string }; seed?: string; seatHome?: string }>;
+  agents: Map<string, { id: string; name: string; lifecycleUid: string; terminalizing?: boolean; secretPaths?: { creds?: string }; seed?: string; seatHome?: string; launch: { staticManagerInstanceRoutes?: true } }>;
   lifecycleMembershipRefusal: (caller: string) => string | undefined;
   renewManagedStaticCred: (a: unknown) => Promise<void>;
   reconcileStaticLifecycles: (postAdoption?: boolean) => Promise<void>;
@@ -445,6 +448,10 @@ try {
 
   // ── 3. F5(b) renewal ───────────────────────────────────────────────────────
   const beforeRenew = credsPathA ? (await import("node:fs")).readFileSync(credsPathA, "utf8") : "";
+  const beforeRenewRows = credsClaims(beforeRenew).nats?.pub?.allow ?? [];
+  check("a new known-capable seat is issued instance-only self routes",
+    beforeRenewRows.some((row) => row.includes(`.ep.v1.inst.manager.${M.managerInstanceId}.turn-pending.self.`)) &&
+    !beforeRenewRows.some((row) => row.includes(".ep.v1.one.manager.turn-pending.self.")), beforeRenewRows);
   // JWT iat/exp are second-granular: a renewal in the SAME second as the mint is byte-identical
   // (same jti) and idempotently no-ops. Step past the second boundary so the renewal is real.
   await new Promise((r) => setTimeout(r, 1100));
@@ -453,6 +460,35 @@ try {
   check("renewal appended a SECOND active ledger row (same uid family)", s3.credRows.length === 2 && s3.credRows.every((r) => r.state === "active"), s3.credRows.map((r) => r.state));
   const afterRenew = credsPathA ? (await import("node:fs")).readFileSync(credsPathA, "utf8") : "";
   check("renewal re-signed the file for the SAME nkey identity", afterRenew !== beforeRenew && idFromCreds(afterRenew) === idA, { same: afterRenew === beforeRenew });
+  const afterRenewRows = credsClaims(afterRenew).nats?.pub?.allow ?? [];
+  check("a known-capable seat renewal retains instance-only self routes",
+    afterRenewRows.some((row) => row.includes(`.ep.v1.inst.manager.${M.managerInstanceId}.turn-pending.self.`)) &&
+    !afterRenewRows.some((row) => row.includes(".ep.v1.one.manager.turn-pending.self.")), afterRenewRows);
+  managedA.launch.staticManagerInstanceRoutes = undefined;
+  await new Promise((r) => setTimeout(r, 1100));
+  await M.renewManagedStaticCred(managedA);
+  const pinnedLegacyRows = credsClaims(credsPathA ? readFileSync(credsPathA, "utf8") : "").nats?.pub?.allow ?? [];
+  check("an old record preserves the instance-only shape it was issued with",
+    pinnedLegacyRows.some((row) => row.includes(`.ep.v1.inst.manager.${M.managerInstanceId}.turn-pending.self.`)) &&
+    !pinnedLegacyRows.some((row) => row.includes(".ep.v1.one.manager.turn-pending.self.")), pinnedLegacyRows);
+  managedA.launch.staticManagerInstanceRoutes = true;
+  instanceRoutes = false;
+  const legacySpawn = await mgr.startAgent({ name: "legacy", agent: "smoke-sl", events: false });
+  const legacyManaged = M.agents.get("legacy")!;
+  const legacyPath = legacyManaged.secretPaths?.creds;
+  const legacyBeforeRows = credsClaims(legacyPath ? readFileSync(legacyPath, "utf8") : "").nats?.pub?.allow ?? [];
+  await new Promise((r) => setTimeout(r, 1100));
+  await M.renewManagedStaticCred(legacyManaged);
+  const legacyAfterRows = credsClaims(legacyPath ? readFileSync(legacyPath, "utf8") : "").nats?.pub?.allow ?? [];
+  check("an unknown-support seat keeps its class-only shape on renewal",
+    legacySpawn.ok && legacyManaged.launch.staticManagerInstanceRoutes === undefined &&
+    legacyBeforeRows.some((row) => row.includes(".ep.v1.one.manager.turn-pending.self.")) &&
+    legacyAfterRows.some((row) => row.includes(".ep.v1.one.manager.turn-pending.self.")) &&
+    !legacyAfterRows.some((row) => row.includes(`.ep.v1.inst.manager.${M.managerInstanceId}.turn-pending.self.`)), legacyAfterRows);
+  instanceRoutes = true;
+  M.namesCapacity.freeSlot(legacyManaged, false, "process-exit");
+  const legacySettled = await until(async () => !M.retirement.retiring.has("legacy"), 30_000, "the legacy seat terminal");
+  if (!legacySettled) throw new Error("the legacy seat terminal did not settle");
   managedA.terminalizing = true;
   let renewRefused = false;
   try {
@@ -504,7 +540,7 @@ try {
   const s4 = await readState("worker", idA, uidA);
   check("gate is terminally RETIRED under the retirement op (op-pinned recovery coordinate)", s4.gate?.state === "retired" && s4.gate?.op?.opId === retireOpId(uidA), s4.gate);
   check("head is RETIRED (terminal tail: gate first, head LAST)", s4.head?.state === "retired" && s4.head?.lifecycleUid === uidA, s4.head);
-  check("ALL ledger rows (root + both renewals) are REVOKED — B1 covers renewals", s4.credRows.length === 3 && s4.credRows.every((r) => r.state === "revoked"), s4.credRows.map((r) => r.state));
+  check("ALL ledger rows are REVOKED — B1 covers renewals", s4.credRows.length === 4 && s4.credRows.every((r) => r.state === "revoked"), s4.credRows.map((r) => r.state));
   check("slot is RETIRED", s4.slot?.phase === "retired", s4.slot);
   check("A's creds file is gone (cleanup ran inside the barrier)", credsPathA !== undefined && !existsSync(credsPathA));
   check("the RETIRED principal is now refused at the control surface (F5(a))", typeof M.lifecycleMembershipRefusal(principalA) === "string");

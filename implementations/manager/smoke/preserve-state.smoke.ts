@@ -291,6 +291,7 @@ const resetCapturedLaunch = () => { capturedLaunch = undefined; };
 const connector: Connector = {
   kind: "connector",
   name: "preserve-connector",
+  staticManagerInstanceRoutes: true,
   supportsModes: true,
   fixedOptions: ["approval-policy", "sandbox"],
   buildLaunch: (opts) => {
@@ -352,7 +353,9 @@ registry.register(preserveAuth as unknown as AuthProvider);
   const manager = managerWith((name) => fakeHandle(name));
   const handle = fakeHandle("worker");
   const map = (manager as unknown as { agents: Map<string, unknown> }).agents;
-  map.set("worker", managed("worker", "open_principal_1", handle));
+  const retained = managed("worker", "open_principal_1", handle);
+  retained.launch.staticManagerInstanceRoutes = true;
+  map.set("worker", retained);
   let deprovisions = 0;
   (manager as unknown as {
     retirement: {
@@ -388,6 +391,8 @@ registry.register(preserveAuth as unknown as AuthProvider);
     result.inventory.agents.length === 1 && result.inventory.agents.every((entry) => !Object.hasOwn(entry, "agentUid")));
   check("inventory records the exact same principal", result.inventory.agents[0]?.identity.mode === "open" && result.inventory.agents[0].identity.id === "open_principal_1", result.inventory.agents[0]);
   check("inventory records effective connector/runtime/cwd references", result.inventory.agents[0]?.launch.connector === "preserve-connector" && result.inventory.agents[0]?.launch.runtime === "fake" && result.inventory.agents[0]?.launch.cwd === root, result.inventory.agents[0]?.launch);
+  check("inventory records the connector build's static Manager instance-route support",
+    result.inventory.agents[0]?.launch.staticManagerInstanceRoutes === true, result.inventory.agents[0]?.launch);
   check("inventory preserves .cotal/run dependencies", result.inventory.agents[0]?.dependencies.includes(join(runDir, "r1.json")) === true && result.inventory.agents[0]?.dependencies.includes(runPersonaPath) === true, result.inventory.agents[0]?.dependencies);
   check("inventory excludes seed and control token values", !json.includes("TOP-SECRET-SEED") && !json.includes("TOP-SECRET-CONTROL"), json);
   check("inventory records the chat frontier as the seat's backfill floor", result.inventory.agents[0]?.backfillFloor === 4242, result.inventory.agents[0]?.backfillFloor);
@@ -1467,15 +1472,21 @@ let openInventory: ManagerResumeAgent;
     ...openInventory,
     name: "static-worker",
     identity: { mode: "static", id: identity.id, lifecycleUid: uidFor(identity.id), credential: { kind: "file", path: credsPath, sha256: digest(credsPath) } },
-    launch: { ...openInventory.launch, source: { kind: "persona", ref: "worker", configPath: personaPath, configSha256: digest(personaPath) }, endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] },
+    launch: { ...openInventory.launch, staticManagerInstanceRoutes: true, source: { kind: "persona", ref: "worker", configPath: personaPath, configSha256: digest(personaPath) }, endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] },
     dependencies: [personaPath],
   };
   resetCapturedLaunch();
+  (manager as unknown as { managerInstanceId: string }).managerInstanceId = "m".repeat(26);
   const ok = await manager.resumePreserved(inventoryOf(entry));
   check("static resume hands the session the endpoint commands its record carries",
     JSON.stringify(capturedLaunch?.endpoints) === JSON.stringify([{ endpoint: "com.example.orders", commands: ["list"] }]), capturedLaunch?.endpoints);
   check("static resume accepts matching retained credential", ok.ok && capturedLaunch?.id === identity.id && capturedLaunch?.creds === credsPath, ok);
   check("static resume threads the recovered incarnation uid into launch", capturedLaunch?.lifecycleUid === uidFor(identity.id), capturedLaunch?.lifecycleUid);
+  check("static resume restores the recorded Manager instance route for the connector",
+    capturedLaunch?.managerInstanceId !== undefined, capturedLaunch?.managerInstanceId);
+  const resumedStatic = (manager as unknown as { agents: Map<string, { launch: { staticManagerInstanceRoutes?: true } }> }).agents.get("static-worker");
+  check("static resume keeps the recorded connector support with the managed lifecycle",
+    resumedStatic?.launch.staticManagerInstanceRoutes === true, resumedStatic?.launch);
 
   const mismatchManager = managerWith((name) => fakeHandle(name));
   (mismatchManager as unknown as { auth: unknown }).auth = auth;
