@@ -22,6 +22,7 @@ import { serviceInstallIntentFor, serviceInstallIntentProjection, serviceInstall
 import { serviceUninstallIntentFor, serviceUninstallIntentProjection, serviceUninstallIntents } from "../lib/service-uninstall-intent.js";
 import { serviceUnitActionFor, serviceUnitActionStore } from "../lib/service-unit-action.js";
 import { followServiceJournal, readServiceJournal } from "../lib/service-journal.js";
+import { abandonServiceStop } from "./service-abandon-stop.js";
 import { followServiceLog } from "./service-log-follow.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { serviceConfirmCommand, yesRequired } from "../lib/confirmation-required.js";
@@ -264,6 +265,7 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     ![...serviceInstallIntents(space), ...serviceUninstallIntents(space)].some(row => row.record.value.definition === name) &&
     serviceUnitActionStore(space).list().every(row => row.record.value.definition !== name || row.name === selected?.name);
   if (["start", "stop", "restart"].includes(mode) && !recovering) assertNoServiceUnitAttempts(space, name);
+  if (args.values["abandon-stop"] !== undefined) return abandonServiceStop(args, commandName, definition, selected, target);
   // The owned unit entry runs only a direct process, so an adapter definition's install refuses
   // before anything is allocated.
   if (mode === "install" && definition.record.value.launch.type === "adapter") {

@@ -82,8 +82,8 @@ export type DirectHoldPoint = "after-marker" | "after-finalizing" | "after-copy"
 export const newGeneration = (): string => randomBytes(8).toString("hex");
 
 /** The generation the space's marker names, read only. Undefined while the index holds nothing of a direct
- *  store. A marker this daemon knew and cannot read any more no longer shows whose index this is, so nothing
- *  is served until the sweep, an upload or a restart has put it back. */
+ *  store. When this daemon has read a marker and cannot read one now, the index does not say whose it is, so
+ *  nothing is served until the sweep, an upload or a restart has put the marker back. */
 export async function ownedGeneration(index: DirectIndex, command: string): Promise<string | undefined> {
   const r = await index.generation();
   if (r.value !== undefined) return r.value.generation;
@@ -119,12 +119,19 @@ const safeCopy = (o: ArtifactStoredObject, digest: string, size: number): boolea
   sha256Ok(o, digest, size) === undefined && o.contentType === SAFE.contentType && o.contentDisposition === SAFE.contentDisposition
   && o.cacheControl === SAFE.cacheControl && o.contentEncoding === undefined && o.tagCount === 0;
 
-/** `put-begin` on a direct store, after the caller fence, size bounds and `admits`. */
-export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { name: string; mediaType: string; size: number; digest: string; accept?: string[] },
-  guard: WriteGuard, reply: (what: string) => void, fits: ((v: unknown) => boolean) | undefined): Promise<ArtifactsPutBeginOutput> {
+/** The refusals of `put-begin` on a direct store that depend on the caller alone. They come before the storage
+ *  limit, so a caller that cannot use a link is told so whether or not its file would fit. */
+export function directPutChecks(args: { accept?: string[] }, measures: boolean): void {
   if (!(args.accept ?? []).includes(ARTIFACTS_ACCEPT_LINK)) throw notExecuted("failed-precondition", DIRECT.needsLinkPut);
+  if (!measures) throw notExecuted("unavailable", "put-begin: this serving connection cannot measure a reply, so no link is sent");
+}
+
+/** `put-begin` on a direct store, after the caller fence, size bounds, `admits`, {@link directPutChecks} and the
+ *  storage limit. */
+export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { name: string; mediaType: string; size: number; digest: string; accept?: string[] },
+  guard: WriteGuard, reply: (what: string) => void, fits: (v: unknown) => boolean): Promise<ArtifactsPutBeginOutput> {
+  // Here and no earlier: the daily proof can fail while the upload waits for the storage limit.
   if (deps.proofFailed()) throw notExecuted("unavailable", `put-begin: ${DIRECT.proofFailed}`);
-  if (fits === undefined) throw notExecuted("unavailable", "put-begin: this serving connection cannot measure a reply, so no link is sent");
   const uploadId = randomBytes(16).toString("hex");
   // The bound check and the charge in one synchronous step: concurrent begins cannot pass it together.
   const over = deps.charges.charge(uploadId, caller, args.size, deps.now());

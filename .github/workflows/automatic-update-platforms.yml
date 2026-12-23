@@ -407,7 +407,8 @@ jobs:
           if-no-files-found: error
   release-cells:
     needs: [select, release-pack, release-next]
-    if: always() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-pack.result == 'success' && needs.release-next.result == 'success'
+    # Not always(): a cancel does not stop the queued cells of an always() job, so they keep waiting for machines.
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-pack.result == 'success' && needs.release-next.result == 'success' }}
     name: upgrade-${{ matrix.id }}
     runs-on: ${{ matrix.runner }}
     # The Windows project-trust-migration cells take 23 to 26 minutes when they pass.
@@ -708,7 +709,7 @@ jobs:
           if-no-files-found: error
   release-cells-arm-mac:
     needs: [select, release-pack, release-next]
-    if: always() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-pack.result == 'success' && needs.release-next.result == 'success'
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-pack.result == 'success' && needs.release-next.result == 'success' }}
     name: upgrade-${{ matrix.id }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.platform == 'win32' && startsWith(matrix.scenario, 'project-trust-migration') && 45 || matrix.scenario == 'aged-state' && 60 || 30 }}

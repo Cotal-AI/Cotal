@@ -1,15 +1,16 @@
 use crate::{update_receipt::Receipt, updater::UpdateView};
-use crate::linux_update_decide::{prompts, request_word, schedule_word, setup_view, support_word, RequestError, ReceiptRevision};
+use crate::linux_update_decide::{prompts, request_word, schedule_word, setup_problem, setup_view, RequestError, ReceiptRevision, DNF_UNSUPPORTED};
 pub use crate::linux_update_decide::{apply_request, check_result, check_skips, resolve_starts};
 use crate::linux_update_decide::{Policy, Schedule};
 use crate::linux_update_read::{read_applied, read_policy, read_view};
 use crate::linux_update_record::UnitAnswer;
-use std::{fs, os::unix::fs::MetadataExt, path::Path, process::{Command, Stdio}};
+use std::{fs, os::unix::fs::MetadataExt, path::Path, process::{Command, Stdio}, sync::Mutex};
 
 const STATE: &str = "/var/lib/cotal-package-update";
+const WORKER: &str = "/usr/lib/Cotal/package-update";
 
 pub fn packaged() -> bool {
-    Path::new("/usr/lib/Cotal/package-update").is_file()
+    Path::new(WORKER).is_file()
         && fs::read_link("/proc/self/exe").is_ok_and(|p| p == Path::new("/usr/bin/cotal-desktop") || p == Path::new("/usr/bin/cotal-desktop (deleted)"))
 }
 
@@ -22,7 +23,7 @@ pub async fn snapshot(current: &str) -> Result<UpdateView, String> {
 fn snapshot_view(current: &str) -> UpdateView {
     if !packaged() { return UpdateView::disabled(); }
     let format = fs::read_to_string("/usr/lib/Cotal/package-format").ok();
-    if let Some(view) = setup_view(format.as_deref().map(str::trim), |path| Path::new(path).exists(), Path::new(STATE).is_dir()) {
+    if let Some(view) = setup_view(format.as_deref().map(str::trim), |path| Path::new(path).exists(), Path::new(STATE).is_dir(), dnf_status) {
         return view;
     }
     read_view(Path::new(STATE), current, packaged, job_running, unit_answer)
@@ -65,8 +66,8 @@ pub fn applied() -> Result<Option<Receipt>, String> {
 /// Ask the system updater to start `mode`. A failure is one closed word from `requestWords`, never text.
 pub async fn request(mode: &'static str) -> Result<(), String> {
     if !packaged() { return Err(request_word(&RequestError::Unpackaged)); }
-    if let Some(word) = unsupported_word() { return Err(request_word(&RequestError::Unsupported(word))); }
     let started = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(word) = unsupported_word() { return Err(RequestError::Unsupported(word)); }
         let unit = format!("cotal-package-update@{mode}.service");
         let args: &[&str] = if prompts(mode) { &["--system", "start", unit.as_str()] } else { &["--system", "--no-ask-password", "start", unit.as_str()] };
         match Command::new("/usr/bin/systemctl").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
@@ -80,8 +81,21 @@ pub async fn request(mode: &'static str) -> Result<(), String> {
 
 fn unsupported_word() -> Option<&'static str> {
     let format = fs::read_to_string("/usr/lib/Cotal/package-format").ok();
-    support_word(format.as_deref().map(str::trim), |path| Path::new(path).exists())
-        .or_else(|| (!Path::new(STATE).is_dir()).then_some("setup-incomplete"))
+    setup_problem(format.as_deref().map(str::trim), |path| Path::new(path).exists(), Path::new(STATE).is_dir(), dnf_status)
+        .map(|(phase, reason)| reason.unwrap_or(phase))
+}
+
+/// Share a definitive answer for the process lifetime. Holding the lock through the bounded read keeps concurrent snapshots
+/// from spawning two copies. Unknown answers are retried by the next caller.
+fn dnf_status() -> Option<i32> {
+    static STATUS: Mutex<Option<i32>> = Mutex::new(None);
+    let mut cached = STATUS.lock().ok()?;
+    if cached.is_some() { return *cached; }
+    // TERM gives the worker a chance to remove its scratch directory before a hard timeout.
+    let status = Command::new("/usr/bin/timeout").args(["--kill-after=2", "5", "/bin/bash", WORKER, "supported"])
+        .env_remove("INVOCATION_ID").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?.code();
+    if matches!(status, Some(0 | DNF_UNSUPPORTED)) { *cached = status; }
+    status
 }
 
 /// The machine's automatic-install policy, from the root-owned marker only, read as the worker's own gate reads it.

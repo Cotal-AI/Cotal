@@ -167,6 +167,7 @@ test('the Linux leg is its own jobs and the native build keeps only macOS and Wi
 test('every Linux proof still runs, once, in a job the stage job waits for, and none is optional', () => {
   const where = [
     ['pnpm smoke:daemon-transport', 'linux-daemon'], ['pnpm smoke:daemon-install-native', 'linux-daemon'], ['pnpm smoke:daemon-repair-takeover', 'linux-daemon'],
+    ['pnpm smoke:daemon-lost-home-recovery', 'linux-daemon'],
     ['--runtime-copy-only', 'linux-daemon'], ['--runtime-owner-only', 'linux-daemon'], ['daemon-pnpm-runtime.smoke.ts', 'linux-daemon'], ['pnpm smoke:daemon-desktop-agent-apps', 'linux-systemd-hosted'],
     ['pnpm --dir desktop test', 'linux-desktop-unit'], ['cargo test --locked', 'linux-desktop-unit'],
     ['smoke:daemon-installed-systemd', 'linux-systemd-installed'],
