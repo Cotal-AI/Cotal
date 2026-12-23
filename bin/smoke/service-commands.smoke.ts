@@ -108,7 +108,8 @@ const adapter: LocalProcess = {
     optionsSchema: { type: "object", additionalProperties: false, required: ["root", "token"], properties: {
       root: { type: "string", description: "the root" },
       token: { type: "string", description: "a required option with no default" },
-      count: { type: "integer", description: "a number with a default" },
+      count: { type: "integer", minimum: 1, maximum: 9, description: "a number with a default" },
+      ratio: { type: "number", exclusiveMinimum: 0, maximum: 1, description: "a number above zero" },
       server: { type: "string", description: "the broker" },
       creds: { type: "string", description: "a file the space keeps" },
       logFile: { type: "string", description: "a camelCase option, taken as --log-file" },
@@ -120,6 +121,7 @@ registry.register(adapter, preset);
 const flags = servicePresetFlags(preset);
 const flag = (name: string) => flags.find((row) => row.name === name)?.description ?? "";
 check("help shows each defaulted option's default", flag("root").includes("(default: this space's root)") && flag("count").includes("(default: 3)") && flag("creds").includes("(default: this space's fixture.creds)"), flags);
+check("help shows the range a numeric option takes, before its default", flag("count") === "a number with a default (1 to 9) (default: 3)" && flag("ratio") === "a number above zero (more than 0, at most 1)", flags);
 check("  and no default for an option that has none", !flag("token").includes("(default:"), flag("token"));
 check("a camelCase option takes its dashed flag, as `cotal up --log-file` spells it", flags.some((row) => row.name === "log-file") && !flags.some((row) => row.name === "logFile"), flags.map((row) => row.name));
 
@@ -230,6 +232,9 @@ try {
   check("both manager preset help forms keep --runtime and omit the web-only option",
     managerPresetHelp.status === 0 && managerHelpCommand.status === 0 && managerPresetHelp.stdout === managerHelpCommand.stdout
     && /^  --runtime <string>/m.test(managerPresetHelp.stdout) && !noOpenOption.test(managerPresetHelp.stdout), out(managerPresetHelp));
+  check("  and say which numbers each numeric option takes",
+    /^  --console-port <integer> .*\(0 to 65535\)$/m.test(managerPresetHelp.stdout) && /^  --ws-port <integer> .*\(1 to 65535\)$/m.test(managerPresetHelp.stdout)
+    && /^  --max-sessions <integer> .*\(at least 1\)$/m.test(managerPresetHelp.stdout), out(managerPresetHelp));
   check("the manager preset refuses --no-open without listing it in the usage help",
     managerStartRefusal.status === 1 && managerStartRefusal.stdout === "" && managerStartRefusal.stderr.includes("--no-open belongs to service start web")
     && managerStartRefusal.stderr.endsWith(managerPresetHelp.stdout) && !noOpenOption.test(managerStartRefusal.stderr), out(managerStartRefusal));
