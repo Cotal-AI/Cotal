@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { canonicalJson, endpointToken, isDerivedOwner, type EpErrorDetail } from "@cotal-ai/core";
 import { evaluateAccess, type AccessAction, type AccessAgent, type AccessInput, type AccessPrincipal, type AccessRule } from "./access-evaluator.js";
-import { deadChannel, parseRule } from "./access-records.js";
+import { deadChannel } from "./access-records.js";
 import { nextPolicyRevision, ownerKey, receiptKey, type PolicyHeadState } from "./channel-tag-policy-head.js";
 import type { RegistrationHead } from "./channel-tag-store.js";
 import { CUT_DETAIL_KINDS, CUT_REFUSALS, type CutAction, type CutAgentRequest, type CutRefusalReply } from "./cut-agent-contract.js";
@@ -25,8 +25,8 @@ export type CutAgentAuthorityInput = {
   readonly pluginChannelsEnabled: boolean;
   readonly boundEndpoints: readonly (readonly [name: string, owner: string])[];
   readonly caller: CutCaller | undefined;
-  readonly ruleId: unknown;
-  readonly now: unknown;
+  readonly ruleId: string;
+  readonly now: number;
 };
 
 export type CutAgentAuthorityResult =
@@ -169,17 +169,15 @@ function exactReferenceRefusal(input: CutAgentAuthorityInput, snapshot: Snapshot
 
 const acceptedAction = (action: CutAction): action is AccessAction => action !== "manage" && action !== "see";
 
-function ruleOf(request: CutAgentRequest, caller: { readonly entity: CutEntity; readonly owner: string }, id: unknown, now: unknown, spaceOwner: boolean): AccessRule | undefined {
-  if (!acceptedAction(request.action)) return undefined;
-  if (typeof id !== "string" || typeof now !== "number") return undefined;
+function ruleOf(request: CutAgentRequest, caller: { readonly entity: CutEntity; readonly owner: string }, id: string, now: number, spaceOwner: boolean): AccessRule {
+  if (!acceptedAction(request.action)) throw new Error("the request checker admitted an unimplemented action");
   const author = principalOf(caller.entity);
   const rule: AccessRule = {
     v: 1, id, who: { kind: "agent", id: request.agent }, action: request.action, which: request.which,
     ...(request.same === undefined ? {} : { same: request.same }), effect: "may-not", author, authorOwner: caller.owner,
     reach: spaceOwner ? "space" : "owner", spaceOwnerTags: spaceOwner, createdAt: now,
   };
-  try { return parseRule(rule); }
-  catch { return undefined; }
+  return rule;
 }
 
 /** Decides admission through the reference checks. It does not check narrowing or commit the cut. */
@@ -207,7 +205,6 @@ export function authorizeCutAgent(input: CutAgentAuthorityInput): CutAgentAuthor
   const person = caller.entity.kind === "person" ? snapshot.people.find(candidate => candidate.key === caller.entity.id) : undefined;
   const key = receiptKey(caller.entity, checked.request.requestId);
   const rule = ruleOf(checked.request, caller, input.ruleId, input.now, person?.spaceOwner === true);
-  if (rule === undefined) return refused("malformedBody", "the chosen rule id or time cannot build a readable rule");
   return { status: "admitted", rule, receiptKey: key,
     inputDigest: digest, baseRevision: snapshot.baseRevision, nextRevision: nextPolicyRevision(snapshot.baseRevision) };
 }
