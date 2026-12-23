@@ -1,12 +1,13 @@
 /**
  * A dormant, values-only cut comparison. It compares evaluator decisions and the rows before
  * credential placement. Credential byte budgets are outside this module. Nothing may be written,
- * revoked or evicted when this comparison refuses or is unsupported. Request rows are supplied
- * after lowering each side's forbids; this module cannot prove that they match that side's rules.
+ * revoked or evicted when this comparison refuses or is unsupported. Request and event-read rows are
+ * supplied after lowering each side's forbids. This module cannot prove that a supplied row or deny
+ * comes from that side's rules, so whoever builds both lists must build each from its own side.
  */
 import { channelInAllow, eventChannelPrincipal, isConcreteChannel, patternCovers, patternsOverlap, subjectPatternCovers } from "@cotal-ai/core";
 import type { AccessCall } from "./access-call.js";
-import { CLOSURE_LIMIT, payloadHolders, relevantClosure, sourcesAt } from "./access-grants.js";
+import { CLOSURE_LIMIT, payloadHolders, payloadSources, relevantClosure, sourcesAt } from "./access-grants.js";
 import {
   compileChannelRowsFromRecords, decideFromRecords,
   type AccessAction, type AccessBaseGrant, type AccessInput, type AccessObject, type AccessPrincipal,
@@ -218,17 +219,17 @@ function prepare(input: CutRecords, facts: CutComparisonFacts, side: "before" | 
   const indexed = readRecords(snapshot);
   const records: Records = { ...indexed, ...(observe === undefined ? {} : { observe }) };
   checkFacts(records, facts, requestRows, eventReadRows);
-  const principals = livePrincipals(records);
-  for (const principal of principals) {
-    const owner = ownerOf(records, principal);
-    if (!facts.ownerActors.has(owner)) throw new Error(`the actor list of live principal owner ${owner} was not read`);
-  }
-  return { records, principals, requestRows, eventReadRows };
+  return { records, principals: livePrincipals(records), requestRows, eventReadRows };
 }
 
-/** Everyone live on either side is compared, so each side's rows must be read for all of them. */
-function unreadRows(side: "R" | "R'", prepared: Prepared, principals: Iterable<string>): CutEffectResult | undefined {
-  for (const key of principals) {
+/**
+ * Everyone live on either side is compared on both, so the actor list of its owner at this side and
+ * its rows at this side must be read. An agent's owner can differ between the sides.
+ */
+function unreadFacts(side: "R" | "R'", prepared: Prepared, principals: ReadonlyMap<string, AccessPrincipal>, facts: CutComparisonFacts): CutEffectResult | undefined {
+  for (const [key, principal] of principals) {
+    const owner = ownerOf(prepared.records, principal);
+    if (!facts.ownerActors.has(owner)) return snapshotRefusal(side, new Error(`the actor list of owner ${owner} was not read`));
     const label = !prepared.requestRows.has(key) ? "request" : !prepared.eventReadRows.has(key) ? "event-read" : undefined;
     if (label !== undefined) return snapshotRefusal(side, new Error(`the ${label} rows of principal ${key} were not read`));
   }
@@ -689,21 +690,27 @@ function payloadLossExplained(before: Records, after: Records, principal: Access
     && rules.every(rule => ruleCause(before, after, rule, query));
   if (!exactStill && everyCause) return true;
   const event = eventChannelPrincipal(name);
-  if (event === null) return false;
-  const beforePayload = payloadHolders(before, query.object, event.owner);
-  const afterPayload = payloadHolders(after, query.object, event.owner);
-  const lostPayload = (who: AccessPrincipal): boolean => beforePayload.has(principalKey(who)) && !afterPayload.has(principalKey(who));
-  const represented = principal.kind === "agent" ? { kind: "person" as const, id: ownerOf(before, principal) } : undefined;
-  // The other alternative needs one exact source whose payload authority, tag writer or access over X was lost.
-  const ruleAuthorityLost = rules.some(rule => lostPayload(rule.author) || (represented !== undefined && lostPayload(represented))
-    || forbids(after, rule.author, "access", principalObject(principal))
-    || tagWriters(before, rule, query).some(writer => accessLost(before, after, writer, query)));
-  const spawner = spawnerOf(before, principal);
-  const launchAuthorityLost = grants.some(grant => grant.source === "launch"
-    && ((represented !== undefined && lostPayload(represented)) || (spawner !== undefined && lostPayload(spawner))));
-  return ruleAuthorityLost || launchAuthorityLost;
+  return event !== null && payloadAuthorityLossExplained(before, after, query, event.owner);
 }
 
+/** The other alternative: the principal lost payload authority, and each exact source that gave it at R stopped giving it for a listed cause. No listed cause takes authority that comes from ownership. */
+function payloadAuthorityLossExplained(before: Records, after: Records, query: AccessQuery, owner: string): boolean {
+  const { subject, object } = query;
+  const held = payloadHolders(before, object, owner), kept = payloadHolders(after, object, owner);
+  const sources = payloadSources(before, held, subject, object, owner);
+  if (sources === undefined || kept.has(principalKey(subject))) return false;
+  const lost = (who: AccessPrincipal | undefined): boolean => who !== undefined && held.has(principalKey(who)) && !kept.has(principalKey(who));
+  const representedLost = subject.kind === "agent" && lost({ kind: "person", id: ownerOf(before, subject) });
+  return sources.grants.every(grant => grant.source === "launch" && (representedLost || lost(spawnerOf(before, subject))))
+    && sources.rules.every(rule => representedLost || lost(rule.author) || forbids(after, rule.author, "access", principalObject(subject))
+      || tagWriters(before, rule, query).some(writer => accessLost(before, after, writer, query)));
+}
+
+/**
+ * A lost supplied row needs a deny at R', or a listed cause for each call that supplied it. A forbid
+ * on the call itself is no such cause: it takes the decision, and lowering shows it in the rows as
+ * a deny. So a row that R' only leaves out is not explained by it.
+ */
 function suppliedLossExplained(
   before: Records,
   after: Records,
@@ -781,7 +788,7 @@ export function compareSnapshots(beforeInput: CutRecords, afterInput: CutRecords
     return snapshotRefusal("R'", new Error("the principals differ between snapshots"));
   const principals = new Map<string, AccessPrincipal>();
   for (const principal of [...before.principals, ...after.principals]) principals.set(stablePrincipal(principal), principal);
-  const unread = unreadRows("R", before, principals.keys()) ?? unreadRows("R'", after, principals.keys());
+  const unread = unreadFacts("R", before, principals, facts) ?? unreadFacts("R'", after, principals, facts);
   if (unread !== undefined) return unread;
   const comparisons: PrincipalComparison[] = [];
   for (const principal of [...principals.values()].sort((a, b) => ordered(stablePrincipal(a), stablePrincipal(b)))) {
