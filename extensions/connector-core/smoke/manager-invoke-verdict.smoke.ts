@@ -261,7 +261,7 @@ for (const [label, config, expected] of [
   const selfPin = await tools.find(t => t.name === "cotal_invoke")!.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: pin });
   if ("staticManagerInstancePinned" in config && config.staticManagerInstancePinned === true) {
     check(`${label} a conflicting explicit self instance is refused before dispatch`,
-      selfPin.isError && selfPin.text.includes("conflicts with this static seat's launching Manager") && calls.length === callsBeforeSelfPin, selfPin);
+      selfPin.isError === true && selfPin.text.includes("conflicts with this static seat's launching Manager") && calls.length === callsBeforeSelfPin, selfPin);
   } else {
     check(`${label} an explicit self instance follows its credential routing`, calls.at(-1)?.opts.instanceId === pin && calls.at(-1)?.opts.target?.mode === "self");
   }
@@ -303,7 +303,7 @@ for (const [label, config, expected] of [
   const beforeMismatch = calls.length;
   const mismatch = await tool.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: explicitInstance });
   check("cotal_invoke refuses a conflicting explicit instance before dispatch",
-    mismatch.isError && mismatch.text.includes("conflicts with this static seat's launching Manager") && calls.length === beforeMismatch, mismatch);
+    mismatch.isError === true && mismatch.text.includes("conflicts with this static seat's launching Manager") && calls.length === beforeMismatch, mismatch);
 }
 {
   const config = { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" };
@@ -316,7 +316,7 @@ for (const [label, config, expected] of [
   const tool = cotalToolSpecs(config).find(t => t.name === "cotal_invoke")!;
   const result = await tool.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true });
   check("a gone static launcher is reported unavailable without a class fallback",
-    result.isError && result.text.includes(`TARGET_UNAVAILABLE: manager instance ${instanceId}`));
+    result.isError === true && result.text.includes(`TARGET_UNAVAILABLE: manager instance ${instanceId}`));
 }
 {
   const schema = cotalToolSpecs(cfg).find(t => t.name === "cotal_invoke")!.schema;
