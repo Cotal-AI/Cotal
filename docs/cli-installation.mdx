@@ -401,13 +401,17 @@ install continues, and only while no earlier run is still active and the install
 verified install ends the pause. On RPM, when the installed version is already the newest, the administrator install can't
 reinstall it, so the update stays paused until a newer version is published. An install proves itself only through the updater's
 last-installed record, so a run that ended installed without it is unconfirmed. The app says the updates are paused and offers
-Install as administrator, and offers it too when it can't read the updater's record. When the run `cotal update` reports ended
-installed but the command cannot read the updater's last-installed record, it reports the update as unconfirmed (exit 3), or says
-the updates are paused when that record is damaged and automatic installs are on. It names how an administrator installs: `cotal
-update --self` while automatic installs are off, otherwise `systemctl start cotal-package-update@admin-install.service`. A refusal
-while paused names the same way out.
-The command reads each run file and the last-installed record whole, through one read bounded at 4096 bytes. It says installs are
-paused only when the reported run was refused for that reason or the last-installed record is damaged.
+Install as administrator, and offers it too when it can't read the updater's record. When the updater reports an install but the
+command cannot read its last-installed record, `cotal update` reports the update as unconfirmed (exit 3).
+
+After reporting the run, `cotal update --check` and `cotal update --self` use the updater's read-only `paused` command to learn
+whether installs are paused. A successful result says when installs are paused or when the answer could not be read. An update
+that is still running does not count as a pause. On a Linux app package, both commands accept `--json`. The result has an
+`installs` field: `clear`, `running`, `paused` or `unknown`. A pause names how an administrator installs: `cotal update --self`
+while automatic installs are off, otherwise `systemctl start cotal-package-update@admin-install.service`. An unconfirmed install
+with an unreadable or damaged last-installed record names the same command. A refusal while paused keeps its own message and
+remedy.
+The command reads each run file and the last-installed record whole, through one read bounded at 4096 bytes.
 
 When the updater refuses an update in the app, Settings says why: the computer's package settings blocked that version,
 automatic updates were off, or Cotal couldn't confirm the result of an earlier update. A refused update changes nothing.
