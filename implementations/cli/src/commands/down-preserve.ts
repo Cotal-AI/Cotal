@@ -22,6 +22,7 @@ import { join, resolve as resolvePath } from "node:path";
 import {
   CommandFailure,
   isCommandFailure,
+  isConnectRefusal,
   isMaintenanceError,
   abortMaintenanceCut,
   acquireMaintenanceLock,
@@ -64,7 +65,7 @@ import { cotalRoot } from "../lib/paths.js";
 import { directKvValue } from "./down-live-lease.js";
 import { listAdditiveTeamAttempts, retainedAdditiveTeamAttempts } from "../lib/team-additive-attempt.js";
 import { assertNoLiveServices } from "./down-services.js";
-import { connectOrExit, userViewAuthOrExit } from "../lib/connect.js";
+import { connectOrThrow, userViewAuthOrThrow } from "../lib/connect.js";
 import { waitForEndpointUnreachable } from "../lib/endpoint-cut.js";
 import { captureSeatCheckpoint } from "../lib/seat-capture.js";
 import { SeatCaptureRefusal } from "../lib/seat-capture-refusal.js";
@@ -75,6 +76,7 @@ import { restoreNextStep } from "../lib/restore.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { askManager } from "@cotal-ai/workspace/control";
 import { cliControl } from "../lib/control.js";
+import { recordTelemetryError } from "../telemetry.js";
 
 /** The fields a checkpoint reads off one retained inventory entry. The manager owns
  *  `ManagerResumeAgent`; the CLI never imports it, because implementations do not depend on each
@@ -368,8 +370,11 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
         if (deliveryFenced && mesh.mode !== "open") {
           const notRestarted = await restartFencedDelivery(mesh.space, mesh.server, target.auth.tls === true);
           if (notRestarted !== undefined) {
-            const message = `${cause instanceof Error ? cause.message : String(cause)}; the delivery daemon stopped for the cut could not be started again (${notRestarted})`;
-            throw new CommandFailure("refused", isCommandFailure(cause) ? cause.code : "LIFECYCLE_BLOCKED", message,
+            // A connection refusal is recorded first, so the service's reason stays out of telemetry.
+            if (isConnectRefusal(cause)) recordTelemetryError(cause);
+            const refusal = isConnectRefusal(cause) ? cause.failure() : cause;
+            const message = `${refusal instanceof Error ? refusal.message : String(refusal)}; the delivery daemon stopped for the cut could not be started again (${notRestarted})`;
+            throw new CommandFailure("refused", isCommandFailure(refusal) ? refusal.code : "LIFECYCLE_BLOCKED", message,
               { remedy: "start the delivery daemon with `cotal up`, then address the refusal and run `cotal down --preserve-state` again" });
           }
         }
@@ -594,16 +599,31 @@ function resolveStore(path: string): string {
   return resolved;
 }
 
+/** The connection the cut reads the broker with. A refusal is thrown and never ends the process,
+ *  because the caller holds the maintenance lock and may have fenced the manager and stopped the
+ *  delivery daemon, and only its own cleanup undoes those. */
+async function deployerConnection(space: string, server: string) {
+  const conn = await connectOrThrow({ space, server }, "deployer");
+  return { conn, user: conn.bearer ? await userViewAuthOrThrow(conn, "deployer") : undefined };
+}
+
 /** Wire-truth control-plane quiescence: a live manager/delivery daemon renews its lease
  *  continuously, so the cut publishes `ready` only once BOTH lease buckets hold no live value —
  *  a dead daemon's lease expires by TTL, a pidless live one keeps renewing and is refused here.
- *  Pidfiles are hints; leases are proof. */
+ *  Pidfiles are hints; leases are proof. It runs after those daemons were stopped, so a connection
+ *  refused here leaves the cut partly done, and the same command finishes it. */
 export async function assertControlPlaneQuiesced(space: string, server: string): Promise<void> {
-  const resolved = await connectOrExit({ space, server }, "deployer");
-  const user = resolved.bearer ? await userViewAuthOrExit(resolved, "deployer") : undefined;
+  const { conn, user } = await deployerConnection(space, server).catch((error: unknown) => {
+    if (!isConnectRefusal(error)) throw error;
+    recordTelemetryError(error);
+    const { message, remedy, target, native } = error.failure();
+    throw new CommandFailure("partial", "OPERATION_PARTIAL", `the cut stopped the manager, but could not check that no other manager or delivery daemon still runs: ${message}`, {
+      target, native, remedy: `${remedy === undefined ? "" : `${remedy}; then `}run \`cotal down --preserve-state\` again to finish the cut`,
+    });
+  });
   const nc = await dialerFor(server)({
     servers: server,
-    ...standaloneConnectOpts({ ...(user ?? { creds: resolved.creds }), tls: resolved.tls }),
+    ...standaloneConnectOpts({ ...(user ?? { creds: conn.creds }), tls: conn.tls }),
     maxReconnectAttempts: 0,
   });
   try {
@@ -651,11 +671,10 @@ export async function readPresenceWithoutConsumer(space: string, server: string)
 /** The roster and the principal holding the space's manager lease, or no holder when no manager
  *  serves the space. */
 async function readPresenceAndLease(space: string, server: string): Promise<{ roster: Presence[]; managerId?: string }> {
-  const resolved = await connectOrExit({ space, server }, "deployer");
-  const user = resolved.bearer ? await userViewAuthOrExit(resolved, "deployer") : undefined;
+  const { conn, user } = await deployerConnection(space, server);
   const nc = await dialerFor(server)({
     servers: server,
-    ...standaloneConnectOpts({ ...(user ?? { creds: resolved.creds }), tls: resolved.tls }),
+    ...standaloneConnectOpts({ ...(user ?? { creds: conn.creds }), tls: conn.tls }),
     maxReconnectAttempts: 0,
   });
   try {

@@ -450,11 +450,15 @@ After a preserved stop, `cotal up --no-manager` refuses with `LIFECYCLE_BLOCKED`
 leaves the preserved inventory in place. Run `cotal up` in the project folder to resume it.
 The cut stops the delivery daemon before it takes the manager's inventory, so no durable join or
 leave can race it. A refusal after that point (the manager refuses to prepare, an endpoint the
-manager does not manage is live, or a seat cannot be checkpointed) starts the daemon again and
+manager does not manage is live, a seat cannot be checkpointed, or the cut's own connection or
+sign-in is refused) starts the daemon again and
 leaves the mesh running and unfenced; a live unmanaged endpoint refuses `LIFECYCLE_BLOCKED`, exit 2,
 and names the endpoints. A name that is missing or only whitespace is shown as that endpoint's id. When the daemon cannot be started again, the refusal says so and names
 `cotal up`. An open mesh runs no delivery daemon, so a refusal there starts none, also when the cut
 stopped one that an earlier `up` left running.
+A refused connection or sign-in reports its own code, such as `DEPENDENCY_UNAVAILABLE` or
+`AUTH_REQUIRED`, exit 2. If it is refused after the manager stopped, the result is
+`OPERATION_PARTIAL`, exit 4, and the cut is kept. Run `cotal down --preserve-state` again to finish it.
 It also refuses `LIFECYCLE_BLOCKED`, exit 2, before it stops anything, while a saved service in the
 space still runs or cannot be verified, because the service depends on the broker it would stop.
 The refusal names each one and the `cotal service stop <name> --instance <id> --space <space> --yes`
@@ -702,7 +706,7 @@ be combined with component names, manifest teardown, or `--dry-run`.
 On a mesh that runs the delivery daemon, the cut stops it first so no join or leave can change
 membership under the manager's inventory. Before any manager-owned endpoint stops, the cut then
 reads the presence roster and refuses while an endpoint the manager does not own is live. A refusal
-leaves the delivery daemon stopped. A deleted presence key is the only row it reads as absent. Any
+starts the delivery daemon again. A deleted presence key is the only row it reads as absent. Any
 other row that is not a card with an `id` equal to the presence key it was read under and a string
 `name` refuses the cut with `presence record <subject> is malformed`. A participant can write any
 value under its own key, so the key is the identity the cut trusts.
