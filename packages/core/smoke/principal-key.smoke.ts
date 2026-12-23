@@ -203,10 +203,9 @@ for (const [o, a] of pairs) {
   console.log("✓ permanent agent ID grammar, closed records and link decisions");
 }
 
-// The chain record: a closed, create-only v1 record keyed by permanent ID. The cases whose input
-// JSON can carry are repeated in the auth link cells against the chain check a managed row is held
-// to, which reads JSON-decoded input. The cases only a live object can express (a hole, an accessor,
-// a prototype, an extra property) are tested here alone.
+// The chain record: a closed, create-only v1 record keyed by permanent ID. The auth ledger reads a
+// managed row's chain through the same parser, and its cells drive it from the stored row. The cases
+// only a live object can express (a hole, an accessor, a prototype, an extra property) are tested here.
 {
   const uid = `ag_${"a".repeat(26)}`, other = `ag_${"b".repeat(26)}`, third = `ag_${"c".repeat(26)}`;
   const person = `u_${"d".repeat(26)}`, otherPerson = `u_${"e".repeat(26)}`;
@@ -275,6 +274,10 @@ for (const [o, a] of pairs) {
     check(`strict chain: ${name} as the agent ID is refused`, throws(() => parseAgentStartChain(dense(), bad)));
   }
   check("strict chain: the agent ID check keeps a valid ID accepted", !throws(() => parseAgentStartChain(dense(), uid)));
+  check("strict chain: with no agent ID the chain names nobody as itself, and with one it does",
+    !throws(() => parseAgentStartChain([agent(uid)], undefined)) && throws(() => parseAgentStartChain([agent(uid)], uid)));
+  check("strict chain: with no agent ID a repeat is still refused, and the chain without it is accepted",
+    throws(() => parseAgentStartChain([agent(other), agent(other)], undefined)) && !throws(() => parseAgentStartChain([agent(other)], undefined)));
   check("strict chain record: the dense plain record is accepted as a fresh copy",
     parseAgentChainRecord(key, record).startChain !== record.startChain && JSON.stringify(parseAgentChainRecord(key, record)) === JSON.stringify(record));
   check("strict chain record: a record naming a malformed agent ID is refused", throws(() => parseAgentChainRecord(key, { ...record, agentUid: "alice" })));
