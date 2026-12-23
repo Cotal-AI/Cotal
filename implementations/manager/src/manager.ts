@@ -1498,18 +1498,8 @@ export class Manager {
     return caller;
   }
 
-  /** Preserve an already accepted answer when retiring its relay fails. The next pull reconciles
-   *  the durable pause again, and the relay deadline remains its final backstop. */
-  protected async afterRunAnswer(
-    input: { runId: string; stepKey: string },
-    result: unknown,
-  ): Promise<unknown> {
-    const token = (result as { token?: unknown } | null)?.token;
-    if (typeof token !== "string") return result;
-    try { await this.turnRelay.settleAnsweredAsk({ runId: input.runId, stepKey: input.stepKey, token }); }
-    catch (error) { console.error(`! answered ask relay settlement: ${rejectionText(error)}`); }
-    return result;
-  }
+  /** {@link TurnRelay.afterRunAnswer}. */
+  protected afterRunAnswer(input: { runId: string; stepKey: string }, result: unknown): Promise<unknown> { return this.turnRelay.afterRunAnswer(input, result); }
 
   /** A baseline seat may answer only the pause whose relay is pending on that exact incarnation.
    *  Explicit `run` holders and unmanaged operator instruments keep the run capability's existing
@@ -1860,16 +1850,8 @@ export class Manager {
 
   /** {@link PreservedResume.validateRetainedAuthority}. */
   protected validateRetainedAuthority(...args: Parameters<PreservedResume["validateRetainedAuthority"]>): ReturnType<PreservedResume["validateRetainedAuthority"]> { return this.preservedResumeComponent.validateRetainedAuthority(...args); }
-
-
-
   /** {@link PreservedResume.resumePreservedAgent}. */
   protected resumePreservedAgent(...args: Parameters<PreservedResume["resumePreservedAgent"]>): ReturnType<PreservedResume["resumePreservedAgent"]> { return this.preservedResumeComponent.resumePreservedAgent(...args); }
-
-
-
-
-
   protected probeStaticCredential(creds: string) {
     return probeConnect(this.config.servers ?? DEFAULT_SERVER, { creds, timeoutMs: 5_000 });
   }
@@ -1983,10 +1965,6 @@ export class Manager {
 
   /** {@link SpawnGoal.serveSpawnGoal}. */
   protected serveSpawnGoal(...args: Parameters<SpawnGoal["serveSpawnGoal"]>): ReturnType<SpawnGoal["serveSpawnGoal"]> { return this.spawnGoalComponent.serveSpawnGoal(...args); }
-
-
-
-
   // ---- the turn relay (§8 durable actions) ------------------------------------------------------
   //
   // A seat is NOT an endpoint: a run's `turn(agent, payload)` rides the manager, which accepts it
@@ -2011,12 +1989,8 @@ export class Manager {
   /** The current in-memory pending snapshot, used by answer authorization and focused relay probes. */
   protected turnPendingFor(c: { owner: string; actor: string; uid: string }): { turns: { goalId: string; payload: string; acceptedAt: number; deadlineAt?: number; once?: true }[]; notices: true; stop?: true } { return this.turnRelay.turnPendingFor(c); }
 
-  /** Read accepted ask answers from their durable pause before serving the seat's next head. */
-  protected async serveTurnPending(c: { owner: string; actor: string; uid: string }): Promise<{ turns: { goalId: string; payload: string; acceptedAt: number; deadlineAt?: number; once?: true }[]; notices: true; stop?: true }> {
-    try { await this.turnRelay.reconcileAnsweredAsks(c); }
-    catch (error) { console.error(`! answered ask relay reconciliation: ${rejectionText(error)}`); }
-    return this.turnPendingFor(c);
-  }
+  /** {@link TurnRelay.servePending}. */
+  protected serveTurnPending(c: { owner: string; actor: string; uid: string }): Promise<{ turns: { goalId: string; payload: string; acceptedAt: number; deadlineAt?: number; once?: true }[]; notices: true; stop?: true }> { return this.turnRelay.servePending(c, () => this.turnPendingFor(c)); }
 
   /** Tell a seat that its `turn-pending` answer changed (SPEC 14.3 turn notice), over the serve
    *  connection that holds this instance's reply rows. The notice carries no turn and the seat
@@ -2040,9 +2014,6 @@ export class Manager {
    *  `succeeded` carrying the TurnResult. A yield AFTER the deadline drives the deadline terminal
    *  instead and refuses — the expiry outcome stands, never a late success over it. */
   protected serveTurnYield(c: { owner: string; actor: string; uid: string }, raw: Record<string, unknown>): Promise<{ goalId: string; state: string }> { return this.turnRelay.serveTurnYield(c, raw); }
-
-  /** Release only the ask relay whose checkpoint-plane answer was accepted. */
-  protected settleAnsweredAsk(args: { runId: string; stepKey: string; token: string }): Promise<boolean> { return this.turnRelay.settleAnsweredAsk(args); }
 
   /** A once seat's report that its task's handoff to its harness was not confirmed. The seat sealed
    *  the task before it reported, so nothing hands it over again; the task fails

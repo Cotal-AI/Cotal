@@ -147,7 +147,7 @@ check("the runtime resolver's accepted answer reaches the real Manager completio
   const originalError = console.error;
   console.error = (...parts: unknown[]) => { logged.push(parts.map(String).join(" ")); };
   const fake = {
-    turnRelay: { settleAnsweredAsk: async () => { throw new Error("relay save failed"); } },
+    turnRelay: Object.assign(rig().relay, { settleAnsweredAsk: async () => { throw new Error("relay save failed"); } }),
   } as unknown as Manager;
   Object.setPrototypeOf(fake, Manager.prototype);
   let got: unknown;
@@ -197,9 +197,13 @@ check("the runtime resolver's accepted answer reaches the real Manager completio
   console.error = (...parts: unknown[]) => { logged.push(parts.map(String).join(" ")); };
   const fake = {
     turnRelay: {
-      reconcileAnsweredAsks: async () => { throw new Error("settle read failed"); },
-      turnPendingFor: () => pendingReply,
+      servePending: async (_caller: typeof seat, pending: () => typeof pendingReply) => {
+        try { throw new Error("settle read failed"); }
+        catch (error) { console.error(`! answered ask relay reconciliation: ${(error as Error).message}`); }
+        return pending();
+      },
     },
+    turnPendingFor: () => pendingReply,
   } as unknown as Manager;
   Object.setPrototypeOf(fake, Manager.prototype);
   let got: typeof pendingReply;

@@ -561,6 +561,24 @@ export class TurnRelay {
     await this.completeTurnOnce(key, pending, "done");
     return true;
   }
+  /** Preserve an accepted run-answer result when retiring its relay fails. A later pull reconciles
+   *  the durable pause, and the relay deadline remains the final backstop. */
+  async afterRunAnswer(input: { runId: string; stepKey: string }, result: unknown): Promise<unknown> {
+    const token = (result as { token?: unknown } | null)?.token;
+    if (typeof token !== "string") return result;
+    try { await this.settleAnsweredAsk({ runId: input.runId, stepKey: input.stepKey, token }); }
+    catch (error) { console.error(`! answered ask relay settlement: ${rejectionText(error)}`); }
+    return result;
+  }
+  /** Reconcile durable answers before serving the current pending snapshot. */
+  async servePending(
+    c: { owner: string; actor: string; uid: string },
+    pending: () => ReturnType<TurnRelay["turnPendingFor"]>,
+  ): Promise<ReturnType<TurnRelay["turnPendingFor"]>> {
+    try { await this.reconcileAnsweredAsks(c); }
+    catch (error) { console.error(`! answered ask relay reconciliation: ${rejectionText(error)}`); }
+    return pending();
+  }
   private completeTurnOnce(key: string, pending: PendingTurn, status: string, to?: string, note?: string): Promise<{ goalId: string; state: string }> {
     const current = this.turnCompletions.get(key);
     if (current !== undefined) return current;
