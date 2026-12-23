@@ -407,6 +407,8 @@ async function provisionRequest(
     throw new Error("this mesh requires a real native conversation event source; no identity was requested");
   const provider = resolveAuthProvider();
   if (authority) request(provider);
+  if (selection && selection.v !== 1)
+    throw new Error("a caller's own selection must be version 1; version 2 is used only where the mesh takes it, and no identity was requested");
   if (selection && authority && !authority.selection)
     throw new Error("the selected mesh does not offer selection for conversation identities; no identity was requested");
   const root = identityRoot();

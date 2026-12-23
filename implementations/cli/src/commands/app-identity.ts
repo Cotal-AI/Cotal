@@ -162,6 +162,7 @@ async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<A
   const requested: unknown = values.selection === undefined ? undefined : JSON.parse(values.selection);
   const baseline = isConversationBaseline(requested);
   const selection = requested === undefined || baseline ? undefined : checkConversationSelection(requested);
+  if (selection && selection.v !== 1) return { ok: false, error: "--selection must be version 1; version 2 is used only where the mesh takes it, and nothing was requested" };
   let t: MeshTarget;
   try { t = await target(values.space); }
   catch (error) {

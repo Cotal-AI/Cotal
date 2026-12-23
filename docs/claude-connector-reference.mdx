@@ -305,8 +305,9 @@ item. There is no fallback to the event-only identity. Its own event channel sta
 entry. A remote mesh must also advertise `conversationIdentitySelection` version 1, or a selection
 is refused before any request.
 Where the mesh also advertises `conversationIdentitySelectionV2` version 2, a new request that names a
-channel asks to open the files attached there too (`artifacts-read`), and never to send any. The person
-can take it out on the approval page. A conversation approved before keeps the access it was approved with.
+channel asks to open the files attached there too (`artifacts-read`). It does not add sending, which
+`artifacts` still covers when you ask for it. The person can take it out on the approval page.
+A conversation approved before keeps the access it was approved with.
 Endpoint calls are not selectable through this connection approval contract, which accepts only
 an empty endpoint selection. These conversations do not offer `cotal_endpoints`, `cotal_describe`
 or `cotal_invoke`.
@@ -314,7 +315,7 @@ or `cotal_invoke`.
 A connection is offered the tools its grant can use: `cotal_spawn`, `cotal_persona`,
 `cotal_personas` and `cotal_despawn` with `spawn`, and `cotal_run`,
 `cotal_turn_participate` and `cotal_yield` with `run`, `cotal_artifact_send` and
-`cotal_artifact_fetch` with `artifacts`, plus `cotal_reconnect` and
+`cotal_artifact_fetch` with `artifacts`, only `cotal_artifact_fetch` with `artifacts-read`, plus `cotal_reconnect` and
 `cotal_turn_images`, which returns the images of a turn its owner sent this conversation.
 Its manager calls exchange the conversation's own secret for a manager-call view, so they carry only
 its grant and name the manager instance when more than one could answer. A conversation is not a

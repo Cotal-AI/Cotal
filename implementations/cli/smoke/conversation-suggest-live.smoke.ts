@@ -376,7 +376,25 @@ try {
     await baselineRun("bare", "session-bare");
     assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
   });
-  assert.equal(assertions, 31);
+  for (const taken of [false, true])
+    await check(`a caller's own selection in version 2 is refused before any request, version 2 ${taken ? "" : "not "}advertised`, async () => {
+      selectionV2 = taken;
+      const before = authenticated;
+      const direct = await run({ name: `direct_${taken}`, space: SPACE, session: `session-direct-${taken}`, events: true, selection: JSON.stringify(TEAM_FILES) }).catch((e: Error) => ({ ok: false, error: e.message }));
+      assert.equal(authenticated - before, 0, `the authority got ${authenticated - before} request(s): ${JSON.stringify(posts.at(-1)?.selection)}`);
+      assert.match(String(direct.error), /version 1/);
+      await assert.rejects(ask(`inner_${taken}`, `session-inner-${taken}`, TEAM_FILES), /version 1/);
+      assert.equal(authenticated - before, 0);
+    });
+  await check("a plain connect reads version 2 also where the authority takes no suggestions, and a later bare request says nothing", async () => {
+    suggestions = "absent";
+    assert("pending" in await ask("nosugg", "session-nosugg", undefined, true));
+    assert.deepEqual(Object.keys(posts.at(-1)!).sort(), ["label", "requestId", "selectionVersions", "tokenHash", "v"]);
+    await baselineRun("nosugg", "session-nosugg-bare");
+    assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
+    suggestions = "v1";
+  });
+  assert.equal(assertions, 34);
   console.log(`conversation-suggest-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));
