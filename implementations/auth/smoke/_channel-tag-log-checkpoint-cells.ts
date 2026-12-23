@@ -170,10 +170,11 @@ async function oneCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccou
     const retained = await kinds(f);
     assert.equal(retained.state.first_seq, before.revision + 1);
     assert.deepEqual(retained.result, ["checkpoint"]);
+    const oldSnapshot = await other.read();
     f.placementAuthority.advanceEpoch();
     const nextEpoch = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
-    assert.deepEqual(await nextEpoch.read(), await other.read(), "a new epoch reads the old checkpoint");
-    const stale = await f.pinnedStore.read();
+    assert.deepEqual(await nextEpoch.read(), oldSnapshot, "a new epoch reads the old checkpoint");
+    const stale = oldSnapshot;
     const oldStore = f.pinnedStore;
     assert(stale && oldStore);
     await assert.rejects(() => oldStore.append(stale, { ...stale.head, fence: stale.head.fence + 1 }), /stale or unproved writer epoch/);
@@ -202,6 +203,42 @@ async function checkpointRows(broker: HostedAuthFixture, account: HostedAuthAcco
     assert.deepEqual([...after.rows], [...before.rows]);
     assert.equal((await firstRetained(f)).kind, "checkpoint");
   } finally { await f.close(); }
+}
+
+async function openRowSlots(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const ownMarker of [false, true]) {
+    const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 14, capacity: 8 });
+    try {
+      assert(policyModule && f.pinnedStore);
+      const original = await f.register(person, "7", "team:eng", operation(ownMarker ? 21 : 22));
+      if (ownMarker) {
+        const nc = f.writer.nc, request = nc.request;
+        nc.request = function(subject, data, options) {
+          if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("save:")) throw new Error("withheld result");
+          return request.call(this, subject, data, options);
+        };
+        try { assert.equal((await decide(f, original, await pin(f))).kind, "unresolved"); }
+        finally { nc.request = request; }
+      }
+      f.loseOwner();
+      const ticket = ownMarker ? f.abandoned.at(-1) : { key: original.key, attempt: original.attempt, basis: (await f.read()).position };
+      assert(ticket);
+      const nc = f.writer.nc, request = nc.request;
+      nc.request = function(subject, data, options) {
+        if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("terminal:")) throw new Error("withheld recovery result");
+        return request.call(this, subject, data, options);
+      };
+      try { assert.equal(await recoverChannelTagEntries(f.pinnedStore, ticket), "owed"); }
+      finally { nc.request = request; }
+      await appendControl(f.pinnedStore);
+      const before = await secondHistory(f), expected = ownMarker ? 2 : 3;
+      assert.equal(before.rows.get(original.attempt)?.slots, expected);
+      await forceCheckpoint(f);
+      const after = await secondHistory(f);
+      assert.deepEqual([...after.rows], [...before.rows]);
+      assert.equal(after.rows.get(original.attempt)?.slots, expected);
+    } finally { await f.close(); }
+  }
 }
 
 async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -278,6 +315,7 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
       }
     } finally { await recovered.f.close(); }
   }
+  await openRowSlots(broker, account);
 }
 
 async function retainedAccounting(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -303,6 +341,51 @@ async function roomBound(broker: HostedAuthFixture, account: HostedAuthAccount) 
     assert.deepEqual(await f.read(), before);
     assert.equal(before.head.registrations[original.key]?.attempt, original.attempt);
   } finally { await f.close(); }
+}
+
+async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const missed of [false, true]) {
+    const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 14 });
+    try {
+      assert(f.pinnedStore);
+      const creators = [];
+      for (let index = 30; index < 32; index++) creators.push(await f.register(person, "7", "team:eng", operation(index)));
+      let restore: (() => void) | undefined;
+      if (missed) restore = await retainRemovedPrefix(f, 1);
+      try {
+        for (const creator of creators) {
+          const result = await decide(f, creator, await pin(f));
+          assert(["stored", "stopped"].includes(result.kind));
+        }
+        const second = await secondHistory(f);
+        for (const creator of creators) {
+          assert.equal(second.rows.get(creator.attempt)?.slots, 0);
+          assert(second.snapshot?.head.registrations[creator.key]?.terminal);
+        }
+      } finally { restore?.(); }
+      const before = await f.pinnedStore.read();
+      assert(before);
+      const firstControl = await f.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 });
+      assert(["landed", "moved"].includes(firstControl));
+      const after = await f.pinnedStore.read();
+      assert(after);
+      const sent = (await f.manager.streams.info(f.stream)).state.last_seq;
+      const secondControl = await f.pinnedStore.append(after, { ...after.head, fence: after.head.fence + 1 });
+      assert(["landed", "moved", "unavailable"].includes(secondControl));
+      if (secondControl === "unavailable") assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, sent);
+    } finally { await f.close(); }
+  }
+
+  const crowded = await fixture(broker, account, { capacity: 8, maxRetainedMessages: 14 });
+  try {
+    assert(crowded.pinnedStore);
+    for (let index = 40; index < 42; index++) await crowded.register(person, "7", "team:eng", operation(index));
+    const before = await crowded.pinnedStore.read();
+    assert(before);
+    const sent = (await crowded.manager.streams.info(crowded.stream)).state.last_seq;
+    assert.equal(await crowded.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "unavailable");
+    assert.equal((await crowded.manager.streams.info(crowded.stream)).state.last_seq, sent);
+  } finally { await crowded.close(); }
 }
 
 async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -467,7 +550,10 @@ export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAc
       await retainedAccounting(broker, account);
       await oneMissedRemoval(broker, account);
     }],
-    ["registration room keeps promised, control and checkpoint berths", () => roomBound(broker, account)],
+    ["registration room keeps promised, control and checkpoint berths", async () => {
+      await roomBound(broker, account);
+      await promisedEntries(broker, account);
+    }],
     ["the checkpoint carries the exact closed body and rejects each changed form", async () => {
       await exactCheckpoint(broker, account);
       await refusedCheckpointForms(broker, account);
