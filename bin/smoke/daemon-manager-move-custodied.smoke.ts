@@ -80,7 +80,7 @@ import { DEFAULT_WORKFLOW_GATE_MS } from "../../implementations/manager/src/run-
 import { Preservation, type PreservationDeps } from "../../implementations/manager/src/preservation.js";
 import { PreservedResume } from "../../implementations/manager/src/preserved-resume.js";
 import { RetainedAgentRefusalError } from "../../implementations/manager/src/remote-authority.js";
-import { HeldSeatRecordError, heldSeatDiagnosticReported, seatRecordPath, writeReleasedSeatReference, writeSeatRecord } from "../../implementations/manager/src/resume.js";
+import { HeldSeatRecordError, heldSeatDiagnosticReported, readSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord } from "../../implementations/manager/src/resume.js";
 import { RunScopeAuthority, RunScopeDenied } from "../../implementations/runtime/src/run-scope-authority.js";
 import type { ManagerConfig } from "../../implementations/manager/src/manager-config.js";
 import type { ManagerStartState } from "../../implementations/manager/src/manager-start-state.js";
