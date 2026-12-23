@@ -11,6 +11,65 @@ import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixtur
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { eventHeader } from "./_channel-tag-saved-request.js";
 
+type FixtureRequest = Fixture["writer"]["nc"]["request"];
+
+function changedReply(reply: Awaited<ReturnType<FixtureRequest>>, value: unknown) {
+  const data = Buffer.from(JSON.stringify(value));
+  return new Proxy(reply, { get(target, property) {
+    if (property === "data") return data;
+    if (property === "json") return () => value;
+    if (property === "string") return () => data.toString();
+    const member: unknown = Reflect.get(target, property, target);
+    return typeof member === "function" ? member.bind(target) : member;
+  } });
+}
+
+async function retainRemovedPrefix(f: Fixture, missed: number) {
+  const nc = f.writer.nc, request = nc.request;
+  const infoSubject = `$JS.API.STREAM.INFO.${f.stream}`, getSubject = `$JS.API.STREAM.MSG.GET.${f.stream}`;
+  const initial = (await request.call(nc, infoSubject, new Uint8Array()))
+    .json<{ state: { first_seq: number; last_seq: number; messages: number; bytes: number } }>();
+  const ghosts = new Map<number, Awaited<ReturnType<FixtureRequest>>>();
+  for (let seq = initial.state.first_seq; seq <= initial.state.last_seq; seq++) {
+    ghosts.set(seq, await request.call(nc, getSubject, Buffer.from(JSON.stringify({ seq }))));
+  }
+  let ghostBytes = initial.state.bytes, failures = missed, active = false;
+  nc.request = async function(subject, data, options) {
+    if (active && subject === getSubject && data instanceof Uint8Array) {
+      const seq = JSON.parse(Buffer.from(data).toString()).seq as number;
+      const ghost = ghosts.get(seq);
+      if (ghost) return ghost;
+    }
+    if (active && subject === infoSubject) {
+      const reply = await request.call(this, subject, data, options);
+      const value = reply.json<{ state: { first_seq: number; messages: number; bytes: number } }>();
+      return changedReply(reply, { ...value, state: { ...value.state, first_seq: initial.state.first_seq,
+        messages: value.state.messages + ghosts.size, bytes: value.state.bytes + ghostBytes } });
+    }
+    const checkpoint = subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:") === true;
+    let prior: Awaited<ReturnType<FixtureRequest>> | undefined;
+    let priorBytes = 0;
+    if (checkpoint && active && failures > 0) {
+      const real = await request.call(this, infoSubject, new Uint8Array());
+      const state = real.json<{ state: { last_seq: number; bytes: number } }>().state;
+      prior = await request.call(this, getSubject, Buffer.from(JSON.stringify({ seq: state.last_seq })));
+      priorBytes = state.bytes;
+    }
+    const reply = await request.call(this, subject, data, options);
+    if (checkpoint) {
+      if (!active && failures > 0) { active = true; failures--; }
+      else if (active && failures > 0 && prior) {
+        failures--;
+        const seq = prior.json<{ message: { seq: number } }>().message.seq;
+        ghosts.set(seq, prior);
+        ghostBytes += priorBytes;
+      } else if (active && failures === 0) active = false;
+    }
+    return reply;
+  };
+  return () => { nc.request = request; };
+}
+
 async function appendControl(store: ChannelTagEntryStore) {
   for (;;) {
     const snapshot = await store.read();
@@ -169,8 +228,6 @@ async function roomBound(broker: HostedAuthFixture, account: HostedAuthAccount) 
 }
 
 async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  // STAND-IN: the retained-old-entry branch cannot be reached on a live broker after an acknowledged rollup.
-  // These two bounds exercise the same admission arithmetic after the real broker removes the prefix.
   for (const limit of [{ maxRetainedMessages: 6 }, { maxRetainedBytes: 38_000 }]) {
     const f = await fixture(broker, account, { maxHeadBytes: 8192, ...limit });
     try {
@@ -180,11 +237,35 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
       await appendControl(f.pinnedStore);
       const before = await f.pinnedStore.read();
       assert(before);
-      assert.equal(await f.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "moved");
-      assert.equal(await appendControl(f.pinnedStore), before.revision + 2, "the next control lands after the checkpoint removal");
+      const restore = await retainRemovedPrefix(f, 1);
+      try {
+        assert.equal(await f.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "moved");
+        assert.equal(await appendControl(f.pinnedStore), before.revision + 3, "a later checkpoint clears the retained prefix before the control lands");
+      }
+      finally { restore(); }
       assert((await kinds(f)).state.messages <= ("maxRetainedMessages" in limit ? limit.maxRetainedMessages : 6));
     } finally { await f.close(); }
   }
+
+  const full = await fixture(broker, account, { maxHeadBytes: 8192, maxRetainedMessages: 6 });
+  try {
+    assert(full.pinnedStore);
+    await appendControl(full.pinnedStore);
+    await appendControl(full.pinnedStore);
+    await appendControl(full.pinnedStore);
+    const first = await full.pinnedStore.read();
+    assert(first);
+    const restore = await retainRemovedPrefix(full, 2);
+    try {
+      assert.equal(await full.pinnedStore.append(first, { ...first.head, fence: first.head.fence + 1 }), "moved");
+      const after = await full.pinnedStore.read();
+      assert(after);
+      assert.equal(await full.pinnedStore.append(after, { ...after.head, fence: after.head.fence + 1 }), "moved");
+      const blocked = await full.pinnedStore.read();
+      assert(blocked);
+      assert.equal(await full.pinnedStore.append(blocked, { ...blocked.head, fence: blocked.head.fence + 1 }), "unavailable");
+    } finally { restore(); }
+  } finally { await full.close(); }
 }
 
 async function exactCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
