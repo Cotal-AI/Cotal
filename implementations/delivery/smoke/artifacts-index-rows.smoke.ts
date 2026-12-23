@@ -23,13 +23,13 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import { artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, isCasLoss, isReachable, setupSpaceStreams, type ArtifactStoreSpace } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { IndexSeal, IndexTails, openIndex, type IndexBucket, type IndexRows, type IndexStream } from "../src/artifact-index-rows.js";
+import { IndexSeal, IndexTails, NoLonger, openIndex, type IndexBucket, type IndexRows, type IndexStream } from "../src/artifact-index-rows.js";
 import { startSweeps } from "../src/artifact-sweep.js";
 import { DigestLocks } from "../src/artifact-verbs.js";
 import { TEST_INDEX_KEY, testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 27;
+const EXPECTED_CELLS = 28;
 const DAY = 24 * 60 * 60 * 1000;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
@@ -273,6 +273,22 @@ try {
   let asked = 0;
   const midway = await kv.attach.put("team.guard", row, { guard: () => { if (++asked === 2) throw new Error("the generation ended"); } }).then(() => "ok", (e: Error) => e.message);
   check("the guard runs again before a write is repeated, and stops it", asked === 2 && midway === "the generation ended" && (await kv.attach.get("team.guard")) === null, { asked, midway });
+
+  // ---- a write that depends on another row ----
+  {
+    const stands = async (key: string) => (await kv.attach.get(key))?.operation === "PUT", said = (p: Promise<unknown>) => p.then(() => "ok", (e: Error) => e instanceof NoLonger ? "no longer" : e.message);
+    const another = await testIndex(nc, space, STORE);
+    let asks = 0;
+    /** Asks, and right after the first time another writer does this. */
+    const only = (ask: () => Promise<boolean>, meanwhile: () => Promise<unknown>) => { asks = 0; return async () => { const is = await ask(); if (++asks === 1) await meanwhile(); return is; }; };
+    await kv.attach.put("cond.index", row, unfenced);
+    const written = await said(kv.attach.put("cond.row", row, { ...unfenced, only: only(() => stands("cond.index"), () => raw.attach.delete("cond.index")) })), askedPut = asks, none = await kv.attach.get("cond.row");
+    await kv.attach.put("cond.index", row, unfenced);
+    const deleted = await said(kv.attach.delete("cond.index", { ...unfenced, only: only(async () => !(await stands("cond.row")), () => another.attach.put("cond.row", row, unfenced)) })), askedDelete = asks, kept = await stands("cond.index");
+    const moved = await said(kv.attach.put("cond.more", row, { ...unfenced, only: only(() => stands("cond.index"), () => raw.attach.put("cond.other", "y")) })), askedMoved = asks;
+    check("a write that depends on another row is asked again when anything was written meanwhile: it stores nothing once that row has changed, and lands when it has not",
+      written === "no longer" && askedPut === 2 && none === null && deleted === "no longer" && askedDelete === 2 && kept && moved === "ok" && askedMoved === 2 && await stands("cond.more"), { written, askedPut, none, deleted, askedDelete, kept, moved, askedMoved });
+  }
 
   // ---- a stream made again under a running service ----
   await jsm.streams.delete(`KV_${names.attach}`);
