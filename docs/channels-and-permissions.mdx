@@ -95,7 +95,7 @@ Wildcards are valid in `allowSubscribe`, `allowPublish`, and `subscribe` where s
 
 A manager that holds the space's signing key reads the space's plugin channel record from the broker before it mints access for a spawn or a chat session, and before it mints a workflow run's mediator credential.
 It checks and mints for what the record says.
-A persona definition mints nothing. One that names a channel, or has to fit its definer's grant, is checked against the same record, and channel lists that a use would refuse are refused without writing the file.
+A persona definition mints nothing. One that names a channel, or has to fit its definer's grant, is checked against the same record, and channel lists that a use would refuse are refused without writing the file. A definer with no grant can hand nothing on and is refused without a read.
 When the record cannot be read these refuse with `plugin-channel-state-unavailable`.
 Renewing a static agent's credential keeps the plugin channel setting the credential was first issued with. Re-signing a run's mediator credential follows the current record.
 A manager under a hosted user authority holds no signing key and reads nothing itself. The stock auth host reads the record when it enrolls an agent. The run mediator credential that host issues does not yet follow the setting.
