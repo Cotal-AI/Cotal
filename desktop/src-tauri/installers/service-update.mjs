@@ -53,10 +53,10 @@ let keeping = 0;
 let retaining = false;
 let skippedProcesses = [];
 let executableNames = [];
-function outcome(code, message, name = code === 0 ? 'updated' : 'refused', activeAgents = 0) {
+function outcome(code, message, name = code === 0 ? 'updated' : 'refused', activeAgents = 0, service = undefined) {
   lastStep = `outcome:${code}`;
   message = message.replace(/[\r\n\x00-\x1f]/g, ' ').slice(0, 1800);
-  write(resultFile, { schema: 1, outcome: name, code, message, activeAgents, fromVersion: state?.oldVersion ?? null, toVersion: targetVersion, skippedProcesses: state?.skippedProcesses ?? skippedProcesses, executableNames: state?.executableNames ?? executableNames, completedAt: new Date().toISOString() });
+  write(resultFile, { schema: 1, outcome: name, code, message, activeAgents, service, fromVersion: state?.oldVersion ?? null, toVersion: targetVersion, skippedProcesses: state?.skippedProcesses ?? skippedProcesses, executableNames: state?.executableNames ?? executableNames, completedAt: new Date().toISOString() });
   writeFileSync(messageFile, `${message}\r\n`);
   process.stdout.write(`${message}\n`);
   process.exitCode = code;
@@ -363,7 +363,8 @@ async function finish(rollback = false, quiet = false) {
   }
   rmSync(stateFile);
   if (quiet) return 'off';
-  outcome(0, state.recoveryMessage ?? (state.foreign ? `Cotal ${version} is installed. The service from another installation was left unchanged.` : state.installed ? `Cotal ${version} is installed. The background service remains stopped.` : `Cotal ${version} is installed. No background service was installed.`));
+  outcome(0, state.recoveryMessage ?? (state.foreign ? `Cotal ${version} is installed. The service from another installation was left unchanged.` : state.installed ? `Cotal ${version} is installed. The background service remains stopped.` : `Cotal ${version} is installed. No background service was installed.`),
+    undefined, 0, !state.recoveryMessage && !state.foreign && !state.installed ? 'none' : undefined);
 }
 try {
   if (mode === 'drain') {

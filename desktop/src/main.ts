@@ -1,4 +1,4 @@
-import { activationSummary, renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, homeAppUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, hasReadableEmptyInventory, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, linuxRequestMessage, linuxResolveAction, linuxScheduleDescription, linuxNeedsCheckAgain, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "./app-update";
+import { activationSummary, renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, homeAppUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, appOnlyUpdate, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, hasReadableEmptyInventory, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, linuxRequestMessage, linuxResolveAction, linuxScheduleDescription, linuxNeedsCheckAgain, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { runningAgentNamesInSpaces } from "./agents";
 import { pendingAdds, removalPending, spaceItem, spaceSummary } from "./space-list";
@@ -228,7 +228,7 @@ function observeNoServiceMark(error: unknown): void {
  *  an installed update of the running version with no continuity loss. The mark names the target, so a receipt the updater's
  *  service record replaced for the same target stays done, whatever that record says. */
 const updateDone = (receipt: AppUpdateReceipt | undefined) => !!receipt && (receipt === verifiedUpdate
-  || receipt.phase === "installed" && receipt.target === noServiceTarget && receipt.target === appVersion && !continuityLoss(receipt));
+  || receipt.phase === "installed" && (receipt.target === noServiceTarget || appOnlyUpdate(receipt)) && receipt.target === appVersion && !continuityLoss(receipt));
 /** A service reply belongs beside the connection, not in place of its controls. */
 function activationLine(): string | undefined {
   if (continuityLoss(appliedUpdate) || appliedUpdate?.phase === "failed" || setupActive) return;
@@ -2327,7 +2327,8 @@ el("login-form").addEventListener("submit", (event) => {
       if (result.outcome !== "signed-in") {
         const reason = String(result.reason ?? "refused");
         const code = reason === "unreachable" ? "SIGN_IN_UNREACHABLE" : reason.toUpperCase().replaceAll("-", "_");
-        throw new DaemonRefusal(code, String(result.message ?? "Sign-in was not completed."));
+        const detail = reason === "authorization-refused" ? "The sign-in service refused the request." : String(result.message ?? "Sign-in was not completed.");
+        throw new DaemonRefusal(code, detail);
       }
       signedInProvider = provider;
       for (const space of approvalFailures.keys()) if (sameProvider(providers.get(space) ?? computerAccount?.idpUrl, provider)) approvalFailures.delete(space);
@@ -2465,14 +2466,30 @@ async function refreshAddSpacePicker(): Promise<void> {
   showStage("finished");
   try { await load; } catch (error) { showRefusalDetail(error); }
 }
-el("another-space").addEventListener("click", async () => {
+async function openAddSpace(target?: string, provider?: string): Promise<void> {
   await action(progressCopy.loadSpaces, async () => {
     editing = addingSpace = choosingSpace = true;
     progress = progressNames.map(() => "waiting");
     await refreshAddSpacePicker();
+    if (!target || !addingSpace) return;
+    const entry = [...accountSpaces.values()].find(item => (item.space === target || item.catalogId === target) && sameProvider(item.provider, provider));
+    if (!entry || !sameProvider(computerAccount?.idpUrl, provider) || computerAccount?.mode !== "account") {
+      closePicker();
+      notice(unavailableLinkNotice([], target, undefined, false) ?? "");
+      return;
+    }
+    const select = el<HTMLSelectElement>("space");
+    if (![...select.options].some(option => option.value === entry.space && !option.disabled)) {
+      closePicker();
+      notice(standing(entry.space) === "using" ? `${spaceName(entry.space)} is already on this computer.` : `Cotal can't add ${spaceName(entry.space)} right now. Check its status on Home.`);
+      return;
+    }
+    select.value = entry.space;
+    picker.choose();
   });
   if (addingSpace && activeView === "view-connection") el("space").focus();
-});
+}
+el("another-space").addEventListener("click", () => void openAddSpace());
 el("retry-login").addEventListener("click", () => beginSignIn());
 el("sign-in-again").addEventListener("click", () => {
   if (busy) return;
@@ -2944,11 +2961,23 @@ el("autostart").addEventListener("change", () => void action(progressCopy.autost
   const checkbox = el<HTMLInputElement>("autostart");
   await setLoginPreference(checkbox.checked);
 }, "preferences"));
+function showSignedInLink(link: ReturnType<typeof onboardingLink>): boolean {
+  if (!ready || !link.space || computerAccount?.mode !== "account" || computerAccount.hostSupport !== "supported"
+    || !sameProvider(computerAccount.idpUrl, link.idp)) return false;
+  requestedSpace = undefined;
+  linked = false;
+  selectView("view-connection");
+  void openAddSpace(link.space, link.idp);
+  return true;
+}
+
 function receiveLinks(urls: string[]): void {
   if (busy || loginActive) { refusal(new Error("Finish the current operation before opening another connection link.")); return; }
   if (urls.length !== 1) { refusal(new Error("Open one computer-connection link at a time.")); return; }
   try {
-    const link = onboardingLink(urls[0]); el<HTMLInputElement>("provider").value = link.idp;
+    const link = onboardingLink(urls[0]);
+    if (showSignedInLink(link)) return;
+    el<HTMLInputElement>("provider").value = link.idp;
     requestedSpace = link.space; linked = true; editing = true;
     text("link-context", `${link.space ? "Connecting your account at" : "Connecting with"} ${new URL(link.idp).host}. Sign in below to continue.`); el("link-context").hidden = false;
     notice(""); showStage("welcome");
@@ -3184,6 +3213,7 @@ async function start(): Promise<void> {
       if (selectedSpace()) { if (!linked && !isSignedOutComputerAccount(computerAccount)) showStage("connect"); await refresh(); }
       else if (!listOpened && !linked && !isSignedOutComputerAccount(computerAccount) && el<HTMLSelectElement>("space").options.length > 1) showStage("connect");
       if (relocated && !linked && !isSignedOutComputerAccount(computerAccount) && selectedSpace() === relocated && !connected()) connect("resume");
+      if (linked && requestedSpace) showSignedInLink({ idp: el<HTMLInputElement>("provider").value, space: requestedSpace });
     }
   } catch (error) {
     if (error instanceof DaemonRefusal && (error.code === "SETUP_INTERRUPTED" || error.code === "SETUP_RUNNING")) text("machine-details", "Computer information is unavailable while setup is incomplete.");

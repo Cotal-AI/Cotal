@@ -583,6 +583,7 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "SAVED_SERVICE_IDENTITY": return repair("This computer's saved registration for this space can't be used. Repair registers it again.", "");
     case "SAVED_SERVICE_REQUEST": return { title: "Cotal couldn't read this computer's earlier registration request for this space, so it can't safely make a new one.", description: "", action: "none", label: "" };
     case "SIGN_IN_UNREACHABLE": return { title: "The sign-in service isn't answering.", description: "Try signing in again.", action: "login", label: "Try again" };
+    case "AUTHORIZATION_REFUSED": return { title: "The sign-in service refused the request.", description: "Check the sign-in address or ask your account administrator for help.", action: "login", label: "Try again" };
     case "NO_AVAILABLE_CONNECTOR": return { title: "No agent app is installed", description: `Set up ${applications.length ? new Intl.ListFormat("en", { type: "disjunction" }).format(applications) : "an agent app"}. Cotal checks again when you return.`, action: "apps", label: "Set up agent apps" };
     case "SERVICE_MANAGER_SILENT": return { title: "The agent host can't start yet", description: "This computer's service manager didn't answer in time, so the agent host for this space can't start yet.", action: "refresh", label: "Check again" };
     // The daemon refused an explicit Manager start because Cotal was still starting up. The start never began, so nothing needs fixing.
