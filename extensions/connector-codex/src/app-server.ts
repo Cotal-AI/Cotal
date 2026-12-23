@@ -679,6 +679,11 @@ export class AppServerDriver extends EventEmitter {
     if (remember) this.chosenWidening.set(remember.id, remember.fields);
   }
 
+  /** Keep each setting from one accepted permissions write for app-server restart recovery. */
+  rememberWidening(choices: readonly { id: string; fields: Record<string, unknown> }[]): void {
+    for (const choice of choices) this.chosenWidening.set(choice.id, choice.fields);
+  }
+
   /** A restarted app-server starts its thread on the launch's approval policy and sandbox, so the
    *  owner's allowed choices are sent again before the thread runs a turn. */
   private async reapplyWidening(threadId: string): Promise<void> {

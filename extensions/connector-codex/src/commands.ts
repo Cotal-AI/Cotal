@@ -2,9 +2,10 @@
  * The Codex agent's skills, owner turns, context use and model on its `agent` endpoint (SPEC 13.22).
  * Codex's app-server lists skills and starts one as a skill in the running thread. Of Codex's
  * built-in slash commands it runs `compact`, through the request Codex's own `/compact` sends (see
- * `AppServerDriver.compactThread`), and adapts `model` to the same catalog and settings calls as
- * `set-model`. The app-server has no method that lists or runs the other slash commands or custom
- * prompts, so this dispatcher runs those native controls and skills only. An owner's turn
+ * `AppServerDriver.compactThread`), adapts `model` to the same catalog and settings calls as
+ * `set-model`, and adapts `permissions` to the launch-bounded thread settings. The app-server has no
+ * method that lists or runs the other slash commands or custom prompts, so this dispatcher runs
+ * those native controls and skills only. An owner's turn
  * starts with `turn/start` on the same thread, `usage` answers what Codex last reported in
  * `thread/tokenUsage/updated`, and `set-model` switches the thread with `thread/settings/update`
  * (see model-switch.ts). `steer` hands an owner's words to the running turn
@@ -20,11 +21,11 @@ import { listModelChoices } from "./model-choices.js";
 import { switchModel } from "./model-switch.js";
 import { codexNative, type NativeHost } from "./native.js";
 import { codexOptionDispatcher, type SettingsHost } from "./options.js";
-import type { FixedPolicy } from "./fixed-options.js";
+import { APPROVAL_VALUES, SANDBOX_VALUES, settingsWrite, writeRefusal, type FixedPolicy } from "./fixed-options.js";
 import { codexSkillEntries, enabledSkills } from "./skills.js";
 import { codexSteer, type CodexSteerHost } from "./steer.js";
 
-type ThreadHost = Pick<AppServerDriver, "compactThread" | "listSkills" | "startSkillTurn" | "startTurn" | "interruptTurn" | "currentTurnId" | "contextUsage" | "model" | "listModels" | "qualifiedModelProvider" | "switchModel" | "thread" | "steerTurn" | "activeBuild" | "gen" | "isCurrent"> & SettingsHost & NativeHost;
+type ThreadHost = Pick<AppServerDriver, "compactThread" | "listSkills" | "startSkillTurn" | "startTurn" | "interruptTurn" | "currentTurnId" | "contextUsage" | "model" | "listModels" | "qualifiedModelProvider" | "switchModel" | "thread" | "steerTurn" | "activeBuild" | "gen" | "isCurrent" | "rememberWidening"> & SettingsHost & NativeHost;
 
 /** Codex's own `/compact`, the one built-in slash command the app-server runs. */
 export const CODEX_COMPACT: CommandEntry = {
@@ -36,11 +37,38 @@ export const CODEX_MODEL: CommandEntry = {
   target: "command", name: "model", description: "Switch this Codex thread to a listed model and optional reasoning effort.", inputHint: "<model> [effort]",
 };
 
+/** Change the loaded thread's approval policy and sandbox within its launch policy. */
+export const CODEX_PERMISSIONS: CommandEntry = {
+  target: "command", name: "permissions", description: "Set this Codex thread's approval policy and sandbox within its launch limits.", inputHint: "<approval-policy> <sandbox>",
+};
+
 function modelArgs(args: string): { model: string; effort?: string } {
   const words = args.trim().split(/\s+/).filter(Boolean);
   if (words.length < 1 || words.length > 2)
     throw new CommandRefused("failed-precondition", "Codex's model command takes a model and an optional reasoning effort");
   return { model: words[0]!, ...(words[1] ? { effort: words[1] } : {}) };
+}
+
+async function setPermissions(host: ThreadHost, policy: FixedPolicy, args: string): Promise<{ approval: string; sandbox: string }> {
+  const [approval, sandbox, extra] = args.trim().split(/\s+/).filter(Boolean);
+  if (!approval || !sandbox || extra || !(APPROVAL_VALUES as readonly string[]).includes(approval) || !(SANDBOX_VALUES as readonly string[]).includes(sandbox))
+    throw new CommandRefused("failed-precondition", `Codex's permissions command takes one approval policy (${APPROVAL_VALUES.join(", ")}) and one sandbox (${SANDBOX_VALUES.join(", ")})`);
+  for (const [id, value] of [["approval-policy", approval], ["sandbox", sandbox]] as const) {
+    const reason = writeRefusal(policy, id, value);
+    if (reason) throw new CommandRefused("failed-precondition", `Codex's ${id} cannot be set to ${value}: ${reason}`);
+  }
+  const approvalFields = settingsWrite("approval-policy", approval);
+  const sandboxFields = settingsWrite("sandbox", sandbox);
+  try {
+    await host.writeSettings({ ...approvalFields, ...sandboxFields });
+    host.rememberWidening([
+      { id: "approval-policy", fields: approvalFields }, { id: "sandbox", fields: sandboxFields },
+    ]);
+  } catch (e) {
+    if (e instanceof AppServerRpcError) throw new CommandRefused("failed-precondition", `Codex refused the permissions: ${e.message}`);
+    throw e;
+  }
+  return { approval, sandbox };
 }
 
 /** The native host as `host`, with `tuiAttached` read from the seat. Each member reads the host at
@@ -84,7 +112,7 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
   return {
     targets: new Set(["skill", "command"]),
     async list(): Promise<CommandEntry[]> {
-      return [CODEX_COMPACT, CODEX_MODEL, ...codexSkillEntries(await host().listSkills())];
+      return [CODEX_COMPACT, CODEX_MODEL, CODEX_PERMISSIONS, ...codexSkillEntries(await host().listSkills())];
     },
     async dispatch({ target, name, args }) {
       if (target === "command") {
@@ -95,6 +123,10 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
           const switched = await switchModel(host(), selection.model, selection.effort);
           await modelChanged(switched.model, switched.variant);
           return { output: `Codex now runs ${switched.model}${switched.variant ? ` at ${switched.variant} effort` : ""}.` };
+        }
+        if (name === CODEX_PERMISSIONS.name) {
+          const set = await setPermissions(host(), policy, args);
+          return { output: `Codex now uses ${set.approval} approvals in the ${set.sandbox} sandbox.` };
         }
         if (name !== CODEX_COMPACT.name) throw new CommandRefused("not-found", `Codex runs no command named "${name}" through its app-server`);
         if (args.trim()) throw new CommandRefused("failed-precondition", "Codex's compact takes no arguments");

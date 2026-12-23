@@ -42,6 +42,11 @@
  * attached TUI shows on the next read. After a crash the host sends the owner's mode to the new
  * thread before any `turn/start`.
  *
+ * The `permissions` command (fake only) takes an approval policy and sandbox the launch allows,
+ * sends both in one `thread/settings/update`, reads the reported settings, and applies them to the
+ * next turn. It queues while busy, survives an app-server restart and refuses stale runtimes,
+ * unlisted values and policy-locked values before a native write.
+ *
  * Run: pnpm smoke:codex-skill-command:auth   (needs `nats-server` on PATH; local-only)
  */
 import { randomUUID } from "node:crypto";
@@ -56,7 +61,7 @@ import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { SignJWT, generateKeyPair, type CryptoKey } from "jose";
 import {
   AGENT_ENDPOINT, CotalEndpoint, EpEnvelopeError, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity,
-  provisionAgentDurables, serverConfig, setupSpaceStreams,
+  provisionAgentDurables, serverConfig, setupSpaceStreams, writeLaunchMaterial,
   type CommandEntry, type CommandState, type EndpointReply, type EpPrincipal, type Presence,
 } from "@cotal-ai/core";
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
@@ -133,7 +138,8 @@ interface FakeEntry {
   input?: { type: string; name?: string; path?: string; text?: string }[];
   model?: string;
   effort?: string;
-  runs?: { model: string; effort: string | null };
+  runs?: { model: string; effort: string | null; mode: string };
+  permissions?: { approval: string; sandbox: string };
 }
 const fakeEntries = (): FakeEntry[] => existsSync(fakeLog) ? readFileSync(fakeLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as FakeEntry) : [];
 const fakeTurns = (): FakeEntry[] => fakeEntries().filter((e) => e.method === "turn/start");
@@ -193,9 +199,10 @@ function hostEnv(bearerFile: string, sentinelFile: string): NodeJS.ProcessEnv {
     delete env.OPENAI_API_KEY;
   } else {
     const bin = join(dir, "fake-codex");
+    const material = writeLaunchMaterial({ fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] } });
     writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${join(repo, "extensions/connector-codex/smoke/skill-command-app-server.mjs")}" "$@"\n`);
     chmodSync(bin, 0o755);
-    Object.assign(env, { COTAL_CODEX_BIN: bin, FAKE_CODEX_LOG: fakeLog, COTAL_MODEL: "fake-model" });
+    Object.assign(env, { COTAL_CODEX_BIN: bin, COTAL_LAUNCH_MATERIAL: material, FAKE_CODEX_LOG: fakeLog, COTAL_MODEL: "fake-model" });
   }
   return env;
 }
@@ -297,12 +304,14 @@ try {
   const echo = catalog?.commands?.find((e) => e.name === "smoke-echo");
   const names = catalog?.commands?.map((e) => e.name) ?? [];
   const modelCommand = catalog?.commands?.find((e) => e.name === "model");
-  check("commands lists Codex's compact and model commands first, then its enabled skills as skills, once each, the repo skill first under its name and description, and leaves out the disabled one",
+  const permissionsCommand = catalog?.commands?.find((e) => e.name === "permissions");
+  check("commands lists Codex's compact, model and permissions commands first, then its enabled skills as skills, once each, the repo skill first under its name and description, and leaves out the disabled one",
     catalog?.supported === true && same(echo, { name: "smoke-echo", target: "skill", description: "Reply with the word PINEAPPLE." })
     && names.filter((n) => n === "smoke-echo").length === 1 && !names.includes("smoke-off") && names.includes("imagegen")
     && catalog.commands![0]?.target === "command" && catalog.commands![0]?.name === "compact"
     && same(modelCommand, { name: "model", target: "command", description: "Switch this Codex thread to a listed model and optional reasoning effort.", inputHint: "<model> [effort]" })
-    && catalog.commands!.slice(2).every((e) => e.target === "skill"), catalog ?? verdict(listed));
+    && same(permissionsCommand, { name: "permissions", target: "command", description: "Set this Codex thread's approval policy and sandbox within its launch limits.", inputHint: "<approval-policy> <sandbox>" })
+    && catalog.commands!.slice(3).every((e) => e.target === "skill"), catalog ?? verdict(listed));
   check("the reply carries no skill path", !JSON.stringify(catalog ?? {}).includes("SKILL.md"), catalog);
   check("listing ran nothing", turnCount() === 0, turnCount());
 
@@ -321,12 +330,12 @@ try {
   const before = turnCount();
   const unknown = await run({ target: "skill", name: "nope" });
   const off = await run({ target: "skill", name: "smoke-off" });
-  const unsupported = await Promise.all(["context", "clear", "reload", "mcp", "permissions"].map(async (name) => {
+  const unsupported = await Promise.all(["context", "clear", "reload", "mcp"].map(async (name) => {
     const ran = await run({ target: "command", name });
     return { name, ran, state: await commandState(ran.id) };
   }));
   const compactArgs = await run({ target: "command", name: "compact", args: "now" });
-  check("context, clear, reload, mcp and permissions retain the exact no-native-method refusal",
+  check("context, clear, reload and mcp retain the exact no-native-method refusal",
     unsupported.every(({ name, ran, state }) => ran.label === "refused/not-found" && state?.kind === "refused"
       && state.message === `Codex runs no command named "${name}" through its app-server`), unsupported);
   check("an unknown and a disabled skill, and compact with arguments are accepted and end refused",
@@ -585,6 +594,56 @@ try {
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
     const reborn2 = await optionsNow();
     check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
+
+    // permissions command: both bounded settings in one thread/settings/update, queued while busy.
+    const permissionsBefore = updates().length;
+    const permissions = await run({ target: "command", name: "permissions", args: "on-request read-only" });
+    check("the permissions command sends one per-thread native update and reads started",
+      permissions.label === "started" && same(updates().slice(permissionsBefore), [{ threadId: "t_skills", approvalPolicy: "on-request", sandboxPolicy: { type: "readOnly" } }]),
+      [permissions, updates().slice(permissionsBefore)]);
+    const permissionsOptions = await optionsNow();
+    check("Codex's settings event proves the permissions command changed approvals and sandbox",
+      opt(permissionsOptions, "approval-policy")?.value === "on-request" && opt(permissionsOptions, "sandbox")?.value === "read-only", permissionsOptions);
+    const permissionsStaleAt = updates().length;
+    const stalePermissions = await settled(webEp.callPrincipal({ endpoint: AGENT_ENDPOINT, principal: { ...cody!, runtimeId: `${cody!.runtimeId}-stale` }, command: "command", authority: "owner", args: { target: "command", name: "permissions", args: "never workspace-write" }, deadlineMs: 1000 }));
+    check("a permissions command sent to a stale runtime is unavailable and sends no native update",
+      verdict(stalePermissions) === "unavailable/not-executed" && updates().length === permissionsStaleAt,
+      [verdict(stalePermissions), updates().slice(permissionsStaleAt)]);
+    const permissionsTurn = await ownerTurn("AFTER-PERMISSIONS");
+    check("the next turn runs with the permissions command's approval policy and sandbox",
+      permissionsTurn?.permissions?.approval === "on-request" && permissionsTurn.permissions.sandbox === "readOnly", permissionsTurn);
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
+    const permissionsRestartAt = fakeEntries().length;
+    writeFileSync(`${fakeLog}.crash`, "");
+    await until(() => fakeEntries().slice(permissionsRestartAt).filter((e) => e.method === "thread/settings/update").length >= 2, 30_000);
+    const permissionsRestart = fakeEntries().slice(permissionsRestartAt);
+    const permissionsResume = permissionsRestart.findIndex((e) => e.method === "thread/resume");
+    const permissionsWrites = permissionsRestart
+      .map((e, i) => ({ e, i }))
+      .filter(({ e, i }) => i > permissionsResume && e.method === "thread/settings/update");
+    const permissionsFirstTurn = permissionsRestart.findIndex((e, i) => i > permissionsResume && e.method === "turn/start");
+    check("after a restart, the host reapplies both permissions settings before any turn starts",
+      permissionsResume >= 0 && permissionsWrites.some(({ e }) => e.params?.approvalPolicy === "on-request")
+      && permissionsWrites.some(({ e }) => same(e.params?.sandboxPolicy, { type: "readOnly" }))
+      && (permissionsFirstTurn < 0 || permissionsWrites.every(({ i }) => i < permissionsFirstTurn)),
+      permissionsRestart.map((e) => ({ method: e.method, params: e.params })));
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
+    const badPermissionsAt = updates().length;
+    const badPermissions = await run({ target: "command", name: "permissions", args: "anything everywhere" });
+    check("the permissions command refuses an unlisted profile before Codex is asked",
+      badPermissions.label === "refused/failed-precondition" && updates().length === badPermissionsAt, [badPermissions, updates().slice(badPermissionsAt)]);
+
+    await webEp.unicast(`${A}.cody`, "HOLD-OPEN permissions command");
+    await until(() => fakeTurns().some((t) => JSON.stringify(t.input).includes("HOLD-OPEN permissions command")));
+    const queuedPermissions = await queue({ target: "command", name: "permissions", args: "never workspace-write" });
+    await sleep(300);
+    check("a permissions command sent while a turn runs stays queued and sends no native update",
+      await readState(queuedPermissions.id) === "queued" && updates().length === badPermissionsAt,
+      [await readState(queuedPermissions.id), updates().slice(badPermissionsAt)]);
+    await call("interrupt");
+    check("after the turn ends, the queued permissions command sends its native update and reads started",
+      await settle(queuedPermissions.id) === "started" && same(updates().at(-1), { threadId: "t_skills", approvalPolicy: "never", sandboxPolicy: { type: "workspaceWrite" } }),
+      updates().at(-1));
     // A write Codex never answers (unknown, unsettled) is the option lane's, covered with a fake
     // dispatcher in smoke:option-lane.
   }

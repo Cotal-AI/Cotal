@@ -188,6 +188,14 @@ The app-server has no method that lists or runs Codex's other slash commands or 
 any other `command` name is refused as `not-found`. The `model` entry is a bounded native adapter,
 not text sent to Codex's composer.
 
+The host lists `permissions` when the running seat has a thread. Give it an approval policy and a
+sandbox, such as `on-request read-only`. The connector checks both values against the launch's
+`fixedOptions`, then sends one `thread/settings/update` for this thread. Codex reports the updated
+settings to every attached client, and the next turn uses them. The command waits in the command
+queue while a turn runs. A value the launch did not allow is refused before Codex is asked. The
+command does not open the TUI's permissions panel. After an app-server restart, the host reapplies
+both settings before the resumed thread runs another turn.
+
 ## Model reporting
 
 ```bash

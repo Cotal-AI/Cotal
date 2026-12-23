@@ -150,11 +150,15 @@ try {
       check(`with ${label}, approvals and sandbox are locked and every write is refused before Codex is asked`,
         both.every((o) => typeof o?.locked === "string") && writes.every((w) => w.startsWith("failed-precondition")) && updates().length === 0, { both, writes, updates: updates() });
       if (label === "a model policy") {
-        const modelCommand = codexCommands(() => driver, undefined, undefined, policy);
-        const modelRefusal = await modelCommand.dispatch({ target: "command", name: "model", args: "fake-model low" })
+        const commands = codexCommands(() => driver, undefined, undefined, policy);
+        const modelRefusal = await commands.dispatch({ target: "command", name: "model", args: "fake-model low" })
+          .then(() => "", (e: unknown) => (e as Error).message);
+        const permissionsRefusal = await commands.dispatch({ target: "command", name: "permissions", args: "on-request workspace-write" })
           .then(() => "", (e: unknown) => (e as Error).message);
         check("a model policy refuses the model command before Codex is asked",
           modelRefusal === "this agent's launch policy modelPolicy.reviewer locks its model" && updates().length === 0, { modelRefusal, updates: updates() });
+        check("a model policy refuses the permissions command before Codex is asked",
+          /modelPolicy\.reviewer/.test(permissionsRefusal) && updates().length === 0, { permissionsRefusal, updates: updates() });
       }
     } finally {
       await driver.stop();
