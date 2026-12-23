@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { retainManagerAuthorityRoute } from "@cotal-ai/auth";
 import { mkSecretDir } from "@cotal-ai/core";
+import { loadRemoteManagerInstanceId } from "@cotal-ai/manager/remote-authority";
 import { writeDefaultPersonaForLaunch } from "@cotal-ai/cli/default-persona";
 import { join } from "node:path";
 import { isDiskFull, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -68,12 +69,42 @@ export async function refreshHostedConnectors(live: ReadonlyMap<string, Live>, s
   if (changed.some(Boolean)) notify();
 }
 
-export async function hostedAgentInventory(cachedOnly: boolean, attachingUnits: Promise<void> | undefined, live: ReadonlyMap<string, Live>, blockedUnits: ReadonlyMap<string, string>): Promise<HostedAgents[]> {
+/** No child alone is insufficient: an earlier or unverified host can leave agents behind. */
+function refusedWithoutHost(home: string, row: Live): boolean {
+  const { space, state, instanceId, registrationCleanup, lastExit } = row.view;
+  if (state !== "refused" || row.child || row.exited || row.stopping || row.moving || instanceId || registrationCleanup || lastExit) return false;
+  try {
+    const cleanup = readManagerCleanup(home, space);
+    return !existsSync(daemonManagerIntentFile(space, home)) && (!cleanup || cleanup.phase === "hosted" && !cleanup.instanceId)
+      && !loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space);
+  } catch { return false; }
+}
+
+/** Reserve the size of the short fallback rows so replacing one never consumes the space for a later small list. */
+function limitAgentInventory(observations: HostedAgents[]): HostedAgents[] {
+  const encoded = (row: HostedAgents) => Buffer.byteLength(JSON.stringify(row));
+  const bounded = observations.map(row => {
+    const fallback: HostedAgents = row.state === "read" && row.agents.length ? {
+      space: row.space, observedAt: row.observedAt, state: "unreadable", reason: "list-too-long", message: "The agent list is too long to show.",
+    } : row;
+    return { row, fallback, size: encoded(row), fallbackSize: encoded(fallback) };
+  });
+  let bytes = 2 + Math.max(0, bounded.length - 1) + bounded.reduce((sum, item) => sum + item.fallbackSize, 0);
+  return bounded.map(({ row, fallback, size, fallbackSize }) => {
+    const next = bytes + size - fallbackSize;
+    if (next > HOSTED_AGENT_INVENTORY_BYTES && size > fallbackSize) return fallback;
+    bytes = next;
+    return row;
+  });
+}
+
+export async function hostedAgentInventory(home: string, cachedOnly: boolean, attachingUnits: Promise<void> | undefined, live: ReadonlyMap<string, Live>, blockedUnits: ReadonlyMap<string, string>): Promise<HostedAgents[]> {
   if (attachingUnits) await attachingUnits;
   const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {
     if (cachedOnly && l.agents && l.child && !l.stopping) return l.agents;
     const child = l.child;
     const space = l.view.space;
+    if (!blockedUnits.has(space) && refusedWithoutHost(home, l)) return { space, observedAt: new Date().toISOString(), state: "read" as const, agents: [] };
     // A host that is being started has no inventory to read yet, which is not the same as a running host that did not answer.
     const notRunning = (l.view.state === "starting" || l.view.state === "restarting") && (!child || l.starting !== undefined);
     try {
@@ -92,11 +123,7 @@ export async function hostedAgentInventory(cachedOnly: boolean, attachingUnits: 
     }
   }));
   for (const space of blockedUnits.keys()) if (!observations.some(row => row.space === space)) observations.push({ space, observedAt: new Date().toISOString(), state: "unreadable", message: "Could not verify the retained Manager for this space." });
-  let bytes = 0;
-  return observations.map(row => {
-    bytes += Buffer.byteLength(JSON.stringify(row));
-    return bytes <= HOSTED_AGENT_INVENTORY_BYTES ? row : { space: row.space, observedAt: row.observedAt, state: "unreadable" as const, message: "Could not read agents within the local response limit." };
-  });
+  return limitAgentInventory(observations);
 }
 
 export async function preparedEvidence(generationPrepared: () => boolean, live: ReadonlyMap<string, Live>, generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"], generationAttempts: ReadonlyMap<ManagerChild, string>): Promise<{ prepared: boolean; managers: { space: string; seats: number; fenced: boolean }[] }> {
