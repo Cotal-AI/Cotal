@@ -445,12 +445,13 @@ export class DaemonEndpointBinder {
     return !this.closed && this.leaseHeld;
   }
 
-  /** The endpoint's own `holders` or `usage`, or a refusal for an endpoint that keeps no index. */
+  /** The endpoint's own `holders` or `usage`, or a refusal for an endpoint that keeps no index. While nothing
+   *  serves because the last bind was refused, `holders` carries the reason. */
   async indexRead(read: "holders" | "usage"): Promise<unknown> {
     const h = this.opts.endpoint[read];
     if (h === undefined) throw new Error(`${this.opts.endpoint.endpoint} keeps no artifact index`);
     const answer = await h() as Record<string, unknown>;
-    return this.served || this.lastRefusal === undefined ? answer : { ...answer, refused: this.lastRefusal };
+    return read === "usage" || this.served || this.lastRefusal === undefined ? answer : { ...answer, refused: this.lastRefusal };
   }
 
   /** The lease is proven again. Nothing rebinds by itself: the signer holder's next adoption does. */

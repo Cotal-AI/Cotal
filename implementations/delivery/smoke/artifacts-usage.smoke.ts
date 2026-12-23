@@ -202,11 +202,13 @@ try {
     const admission = new StorageAdmission({ limits: async () => ({ each }), possess: () => possess, begun: () => new Map(open), log: () => {} });
     const caller = { owner: ann, actor: "one", uid: "l" };
     const first = refusal(admission.admit(caller, sha(randomBytes(6)), 10, async () => { open.set(ann, 10); return "staged"; }));
+    // Asked for while the old limit stands, and waiting behind the first.
+    const next = refusal(admission.admit(caller, sha(randomBytes(6)), 1, async () => "staged"));
     await wait(20);
     each = 0;
-    const read = admission.begun(), next = refusal(admission.admit(caller, sha(randomBytes(6)), 1, async () => "staged"));
+    const read = admission.begun();
     scanned();
-    check("a read asked after a limit fell counts the upload the old limit let in, and the next upload is judged by the new one",
+    check("a read asked after a limit fell counts the upload the old limit let in, and an upload that was waiting then is judged by the new one",
       (await first) === "ok" && (await read).get(ann) === 10 && (await next) === NO_ROOM, { first: await first, read: [...await read], next: await next });
   }
 
@@ -261,9 +263,12 @@ try {
   check("a restart changes nothing", (await refusal(put(ann2, randomBytes(25_001)))) === NO_ROOM && (await refusal(put(ann2, randomBytes(25_000)))) === "ok");
   objectServer.faults.stopped = true;
   await start();
-  const down = await usage();
+  const down = await usage(), holders = await askArtifactsEndpoint({ space, servers, auth }, "artifactHolders") as { refused?: string };
   objectServer.faults.stopped = false;
-  check("while nothing serves, the read still answers, says so, and does not know the uploads that have begun", down.serving === null && down.owners[0]?.owner === ann && down.owners[0].bytes === 45_000 && down.owners[0].pending === null, down);
+  const fields = [down, ...down.owners].map((o) => Object.keys(o).sort().join());
+  check("after a bind that was refused, the read still answers, says that nothing serves and that begun uploads are not known, and has no other field; the reason is with artifactHolders",
+    typeof holders.refused === "string" && holders.refused.length > 0 && down.serving === null && down.owners[0]?.owner === ann && down.owners[0].bytes === 45_000 && down.owners[0].pending === null
+      && fields[0] === "owners,serving" && fields.slice(1).every((f) => f === "bytes,files,owner,pending"), { down, fields, refused: holders.refused });
 } catch (e) {
   check("the suite ran to completion", false, (e as Error).stack ?? String(e));
 } finally {

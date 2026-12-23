@@ -9417,11 +9417,12 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
   `consistent` is false when the index holds rows of two stores. Fields are closed.
 - `artifactUsage` answers `{owners: [{owner, bytes, files, pending}], serving}`, from a scan made for
   the request: how many distinct digests each owner's lifecycles possess, the sum of their sizes, and in
-  `pending` the declared size of each of the owner's uploads that has begun and not ended. An upload
-  whose commit lands during the scan can be in both sums and is never in neither. The answer counts
-  every upload admitted under limits that were replaced before the request. While nothing serves,
-  `pending` is null: it is not known. An owner is an account key, not always one person. Fields are
-  closed.
+  `pending` the declared size of each of the owner's uploads that has begun and not ended. The begun
+  uploads are read before the scan: one of them whose commit lands during the scan can be in both sums
+  and is never in neither, and one that begins after that read can be in neither. The answer counts
+  every upload admitted under limits that were replaced before the request. While nothing serves, what
+  has begun is not known: `pending` is null, and an owner that has only begun uploads is not named. An
+  owner is an account key, not always one person. Fields are closed.
 
 **Residuals (named).**
 - On a direct store, a link already issued stays usable until it expires after the reader loses

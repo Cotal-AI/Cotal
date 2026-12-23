@@ -126,8 +126,8 @@ The limits are one record beside the space's artifacts endpoint material, `stora
 needs no restart. A record that does not parse stops uploads until it is fixed; files still open.
 
 An operator reads the sums with the delivery-admin read `artifactUsage`: how many files and bytes each
-owner keeps, and in `pending` the bytes of its uploads that have begun and not ended (`null` while
-nothing serves). An owner is an account key. It is one person only where the space gives each person
+owner keeps, and in `pending` the bytes of its uploads that have begun and not ended. While nothing
+serves, `pending` is `null` and an owner that has only begun uploads is missing. An owner is an account key. It is one person only where the space gives each person
 their own: on a local mesh everybody shares the owner `local`.
 
 ## The index
