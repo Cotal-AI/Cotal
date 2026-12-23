@@ -2,7 +2,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { Manager } from "../src/manager.js";
-import { TurnRelay, type PendingTurn, type TurnRelayDeps } from "../src/turn-relay.js";
+import { goalKey, TurnRelay, type PendingTurn, type TurnRelayDeps } from "../src/turn-relay.js";
 
 let pass = 0;
 let fail = 0;
@@ -76,7 +76,8 @@ function rig(): {
   return { relay, rows: internals.pendingTurns, settled, settles, reads };
 }
 
-const put = (rows: Map<string, PendingTurn>, row: PendingTurn): void => { rows.set(row.goalId, row); };
+const put = (rows: Map<string, PendingTurn>, row: PendingTurn): void => { rows.set(goalKey(row.ref), row); };
+const has = (rows: Map<string, PendingTurn>, goalId: string): boolean => [...rows.values()].some((row) => row.goalId === goalId);
 const head = (relay: TurnRelay): string | undefined => relay.turnPendingFor(seat).turns[0]?.goalId;
 
 {
@@ -95,8 +96,8 @@ const head = (relay: TurnRelay): string | undefined => relay.turnPendingFor(seat
   put(rows, pending("ordinary", 3, { run: "run-2", step: "/turn:ordinary#0" }));
   const matched = await relay.settleAnsweredAsk({ runId: "run-2", stepKey: "/ask:size#0", token: "attempt-1" });
   check("a nonconforming answer retires only attempt N, so attempt N+1 is served before the following ordinary turn",
-    matched && settled.join() === "attempt-1:done" && head(relay) === "attempt-2" && rows.has("ordinary"),
-    { settled, head: head(relay), remaining: [...rows.keys()] });
+    matched && settled.join() === "attempt-1:done" && head(relay) === "attempt-2" && has(rows, "ordinary"),
+    { settled, head: head(relay), remaining: [...rows.values()].map((row) => row.goalId) });
 }
 
 {
@@ -105,8 +106,8 @@ const head = (relay: TurnRelay): string | undefined => relay.turnPendingFor(seat
   put(rows, pending("checkpoint-3", 2, { run: "run-3", step: "/checkpoint:approve#0", checkpoint: { token: "checkpoint-3" } }));
   await relay.settleAnsweredAsk({ runId: "run-3", stepKey: "/ask:size#0", token: "ask-3" });
   check("an accepted ask answer does not settle a checkpoint relay",
-    settled.join() === "ask-3:done" && rows.has("checkpoint-3") && head(relay) === "checkpoint-3",
-    { settled, remaining: [...rows.keys()] });
+    settled.join() === "ask-3:done" && has(rows, "checkpoint-3") && head(relay) === "checkpoint-3",
+    { settled, remaining: [...rows.values()].map((row) => row.goalId) });
 }
 
 {
@@ -118,8 +119,8 @@ const head = (relay: TurnRelay): string | undefined => relay.turnPendingFor(seat
     relay.settleAnsweredAsk({ runId: "run-4", stepKey: "/ask:size#0", token: "another-token" }),
   ]);
   check("an answer for another run, step, or token settles nothing",
-    results.every((matched) => !matched) && rows.has("ask-4") && settled.length === 0,
-    { results, settled, remaining: [...rows.keys()] });
+    results.every((matched) => !matched) && has(rows, "ask-4") && settled.length === 0,
+    { results, settled, remaining: [...rows.values()].map((row) => row.goalId) });
 }
 
 {
@@ -127,7 +128,7 @@ const head = (relay: TurnRelay): string | undefined => relay.turnPendingFor(seat
   put(rows, pending("ordinary-goal", 1, { run: "run-identity", step: "/ask:size#0", ask: { token: "different-token" } }));
   const matched = await relay.settleAnsweredAsk({ runId: "run-identity", stepKey: "/ask:size#0", token: "different-token" });
   check("the immediate answer path keeps an ask-shaped ordinary turn whose relay goal is not the attempt token",
-    !matched && rows.has("ordinary-goal") && settled.length === 0, { matched, remaining: [...rows.keys()] });
+    !matched && has(rows, "ordinary-goal") && settled.length === 0, { matched, remaining: [...rows.values()].map((row) => row.goalId) });
 }
 
 const observed = await promisify(execFile)(process.execPath, [...process.execArgv, new URL("./answered-ask-turn.observation.ts", import.meta.url).pathname], {
@@ -167,8 +168,8 @@ check("the runtime resolver's accepted answer reaches the real Manager completio
   settles.set("real-ask", "answered");
   await relay.reconcileAnsweredAsks(seat);
   check("the real pull reconciliation skips a mismatched relay identity and retires a matching answered ask",
-    reads.join() === "real-ask" && rows.has("ordinary-goal") && !rows.has("real-ask") && settled.join() === "real-ask:done",
-    { reads, settled, remaining: [...rows.keys()] });
+    reads.join() === "real-ask" && has(rows, "ordinary-goal") && !has(rows, "real-ask") && settled.join() === "real-ask:done",
+    { reads, settled, remaining: [...rows.values()].map((row) => row.goalId) });
 }
 
 {
@@ -185,8 +186,8 @@ check("the runtime resolver's accepted answer reaches the real Manager completio
   finally { console.error = originalError; }
   check("the real reconciliation isolates a failed first candidate and retires a later answered ask",
     reads.join() === "ask-1,ask-2" && settled.join() === "ask-2:done" && head(relay) === "ask-1"
-      && rows.has("ask-1") && rows.has("turn-3") && logged.some((line) => line.includes("ask-1 settle read failed")),
-    { reads, settled, head: head(relay), remaining: [...rows.keys()], logged });
+      && has(rows, "ask-1") && has(rows, "turn-3") && logged.some((line) => line.includes("ask-1 settle read failed")),
+    { reads, settled, head: head(relay), remaining: [...rows.values()].map((row) => row.goalId), logged });
 }
 
 {
