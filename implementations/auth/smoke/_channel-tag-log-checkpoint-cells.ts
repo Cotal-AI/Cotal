@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { enterChannelTagWrite } from "../src/channel-tag-entry.js";
-import { openRequestLog, readRequestLog, type RequestLogHistory } from "../src/channel-tag-log-broker.js";
+import { checkpointRequestLog, openRequestLog, readRequestLog, type RequestLogHistory } from "../src/channel-tag-log-broker.js";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import { recoverChannelTagEntries, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
 import type { RequestCheckpoint } from "../src/channel-tag-log-records.js";
@@ -32,7 +32,7 @@ async function retainRemovedPrefix(f: Fixture, missed: number) {
   for (let seq = initial.state.first_seq; seq <= initial.state.last_seq; seq++) {
     ghosts.set(seq, await request.call(nc, getSubject, Buffer.from(JSON.stringify({ seq }))));
   }
-  let ghostBytes = initial.state.bytes, failures = missed, active = false, infoAnswers = 0, oldFetches = 0, reportedMessages = 0;
+  let ghostBytes = initial.state.bytes, failures = missed, active = false, infoAnswers = 0, oldFetches = 0, reportedMessages = 0, reportedBytes = 0;
   nc.request = async function(subject, data, options) {
     if (active && subject === getSubject && data instanceof Uint8Array) {
       const seq = JSON.parse(Buffer.from(data).toString()).seq as number;
@@ -44,8 +44,9 @@ async function retainRemovedPrefix(f: Fixture, missed: number) {
       const value = reply.json<{ state: { first_seq: number; messages: number; bytes: number } }>();
       infoAnswers++;
       reportedMessages = value.state.messages + ghosts.size;
+      reportedBytes = value.state.bytes + ghostBytes;
       return changedReply(reply, { ...value, state: { ...value.state, first_seq: initial.state.first_seq,
-        messages: reportedMessages, bytes: value.state.bytes + ghostBytes } });
+        messages: reportedMessages, bytes: reportedBytes } });
     }
     const checkpoint = subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:") === true;
     let prior: Awaited<ReturnType<FixtureRequest>> | undefined;
@@ -68,7 +69,8 @@ async function retainRemovedPrefix(f: Fixture, missed: number) {
     }
     return reply;
   };
-  return { restore: () => { nc.request = request; }, counts: () => ({ infoAnswers, oldFetches, reportedMessages, oldMessages: ghosts.size }) };
+  return { restore: () => { nc.request = request; }, counts: () => ({ infoAnswers, oldFetches, reportedMessages, reportedBytes,
+    oldMessages: ghosts.size, oldBytes: ghostBytes }) };
 }
 
 async function appendControl(store: ChannelTagEntryStore) {
@@ -123,6 +125,7 @@ async function secondHistory(f: Fixture): Promise<RequestLogHistory> {
 
 async function withholdAndDrain(f: Fixture, terminal: "save" | "terminal", run: () => Promise<unknown>) {
   assert(f.pinnedStore);
+  const store = f.pinnedStore;
   const nc = f.writer.nc, request = nc.request;
   let attempts = 0;
   nc.request = function(subject, data, options) {
@@ -135,11 +138,11 @@ async function withholdAndDrain(f: Fixture, terminal: "save" | "terminal", run: 
   try { await run(); }
   finally { nc.request = request; }
   assert.equal(attempts, 1);
-  await assert.rejects(() => f.pinnedStore?.read(), /checkpoint cannot prove current history/);
+  await assert.rejects(() => store.read(), /checkpoint cannot prove current history/);
   const marker = await f.read(), time = f.placementAuthority.read();
   assert(time);
   f.placementAuthority.witness.certifyDrained(marker.position + 1, time.epoch);
-  const proved = await f.pinnedStore.read();
+  const proved = await store.read();
   assert.equal(proved?.revision, marker.position);
   return proved;
 }
@@ -403,6 +406,7 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
           assert.equal(counts.oldFetches, 0);
           const real = (await f.manager.streams.info(f.stream)).state;
           assert.equal(counts.reportedMessages, counts.oldMessages + real.messages);
+          assert.equal(counts.reportedBytes, counts.oldBytes + real.bytes);
         }
       } finally { retained?.restore(); }
       const before = await f.pinnedStore.read();
@@ -469,6 +473,55 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
       assert.equal(await full.pinnedStore.append(blocked, { ...blocked.head, fence: blocked.head.fence + 1 }), "unavailable");
     } finally { retained.restore(); }
   } finally { await full.close(); }
+
+  const registration = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 9 });
+  try {
+    assert(registration.pinnedStore);
+    for (let count = 0; count < 6; count++) await appendControl(registration.pinnedStore);
+    assert.equal((await registration.manager.streams.info(registration.stream)).state.messages, 7);
+    const retained = await retainRemovedPrefix(registration, 1);
+    try {
+      const result = await submitAs(registration, "after-missed-removal", operation(60), "9007199254740993");
+      assert.equal(result.kind, "registered");
+      const history = await secondHistory(registration);
+      assert.equal(history.snapshot?.head.registrations[result.key]?.attempt, result.attempt);
+      assert.equal((await registration.manager.streams.info(registration.stream)).state.messages, 2);
+    } finally { retained.restore(); }
+  } finally { await registration.close(); }
+
+  for (const limit of [{ maxRetainedMessages: 9 }, { maxRetainedMessages: 64, maxRetainedBytes: 38_000 }]) {
+    const blocked = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
+    try {
+      assert(blocked.pinnedStore);
+      for (let count = 0; count < 6; count++) await appendControl(blocked.pinnedStore);
+      const retained = await retainRemovedPrefix(blocked, 2);
+      try {
+        const first = await blocked.pinnedStore.read();
+        assert(first);
+        assert.equal(await blocked.pinnedStore.append(first, { ...first.head, fence: first.head.fence + 1 }), "moved");
+        const second = await blocked.pinnedStore.read();
+        assert(second);
+        assert.equal(await blocked.pinnedStore.append(second, { ...second.head, fence: second.head.fence + 1 }), "moved");
+        const history = await secondHistory(blocked), bound = await openRequestLog({ ...blocked.openOptions, ...blocked.writer });
+        const nc = blocked.writer.nc, request = nc.request;
+        let publishes = 0;
+        nc.request = function(subject, data, options) {
+          if (subject === blocked.subject) publishes++;
+          return request.call(this, subject, data, options);
+        };
+        const state = (await blocked.manager.streams.info(blocked.stream)).state;
+        try {
+          const snapshot = await blocked.pinnedStore.read();
+          assert(snapshot);
+          assert.equal(await blocked.pinnedStore.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 }), "unavailable");
+          assert.equal(await checkpointRequestLog(bound, history, snapshot.head, { kind: "control", epoch: bound.epoch }), "unavailable");
+          assert.deepEqual(await submitAs(blocked, "full", operation(61), "9007199254740993"), reply("full", "V"));
+        } finally { nc.request = request; }
+        assert.equal(publishes, 0);
+        assert.equal((await blocked.manager.streams.info(blocked.stream)).state.last_seq, state.last_seq);
+      } finally { retained.restore(); }
+    } finally { await blocked.close(); }
+  }
 }
 
 async function exactCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -600,8 +653,10 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
         await withholdAndDrain(f, kind === "prepare-save" ? "save" : "terminal", async () => {
           if (kind === "recovery") {
             const ticket = f.abandoned[0];
+            const store = f.pinnedStore;
             assert(ticket);
-            assert.equal(await recoverChannelTagEntries(f.pinnedStore, ticket), "owed");
+            assert(store);
+            assert.equal(await recoverChannelTagEntries(store, ticket), "owed");
           } else {
             assert.equal((await decide(f, original, basis)).kind, "unresolved");
           }
