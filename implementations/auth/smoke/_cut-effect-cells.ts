@@ -193,6 +193,12 @@ function cellB2b(ck: Ck): void {
   ck.eq("an unrecorded actor cut keeps the event actors", changedEvent?.lists.eventActors, ["actor_0", "actor_1", "actor_2"]);
   ck.eq("and replaces the wide own-event row with exact per-actor rows", changedEvent?.lists.ownEventRows,
     ["actor_0", "actor_1", "actor_2"].map(actor => `events.${eo}.${actor}`));
+  const crowd: CutComparisonFacts = { ...facts(events), ownerActors: new Map([[eo, Array.from({ length: 300 }, (_, i) => `actor_${i}`)]]) };
+  const rule = forbid(events, eo, ex, "read", channelId(`events.${eo}.future`));
+  events.rules.pop();
+  ck.eq("per-actor rows are names, so an owner with more actors than the pattern limit is compared",
+    resultEffect(cutEffect({ ...records(events), ...crowd, rule })).principals.map(item => [item.change, item.readNarrowed, item.lists.ownEventRows.length]),
+    [["narrowed", true, 300]]);
   ck.eq("control: no event loss leaves the wide row unchanged",
     compareSnapshots(records(events), records(events), facts(events)), { kind: "effect", changed: false, principals: [] });
 }

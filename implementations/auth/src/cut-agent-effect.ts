@@ -504,15 +504,17 @@ function suppliedDelta(before: CutRequestRows, after: CutRequestRows): Delta {
 const suppliedAllowsAt = (rows: CutRequestRows, subject: string): CutRequestAllow[] =>
   rows.allow.filter(row => subjectPatternCovers(row.subject, subject));
 
+/** Own event rows as a row set. A per-actor row is one channel name, so only the wide row counts against the pattern limit. */
+const eventRowSet = (rows: readonly string[]): ChannelRows["read"] =>
+  ({ exact: rows.filter(isConcreteChannel), literals: [], patterns: patternRows(rows), deny: [] });
+
 function listDeltas(before: CutLoweredLists, after: CutLoweredLists, plugin: boolean): Record<keyof CutLoweredLists, Delta> {
   return {
     // The plugin-aware matcher keeps chat and plugin rails disjoint for every sampled name.
     read: channelDelta(before.read, after.read, plugin),
     post: channelDelta(before.post, after.post, plugin),
     foreignPayloadRows: setDelta(before.foreignPayloadRows, after.foreignPayloadRows),
-    ownEventRows: channelDelta(
-      { exact: [], literals: [], patterns: [...before.ownEventRows], deny: [] },
-      { exact: [], literals: [], patterns: [...after.ownEventRows], deny: [] }, plugin),
+    ownEventRows: channelDelta(eventRowSet(before.ownEventRows), eventRowSet(after.ownEventRows), plugin),
     eventActors: setDelta(before.eventActors, after.eventActors),
     requestRows: suppliedDelta(before.requestRows, after.requestRows),
     eventReadRows: suppliedDelta(before.eventReadRows, after.eventReadRows),
