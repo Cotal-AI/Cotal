@@ -4199,6 +4199,20 @@ for (const [id, sentence] of [["copy-code", "Approval code copied."], ["blocked"
   });
 }
 
+test("the Copy button has its icon again after it said Copied", async () => {
+  const a = await app({ loginReason: "expired" });
+  try {
+    await a.click("login");
+    const button = a.node("copy-code");
+    assert.equal(button.querySelectorAll("svg.icon-copy").length, 1, "the button starts with its icon");
+    const before = button.innerHTML;
+    await a.click("copy-code");
+    assert.equal(button.textContent, "Copied");
+    await a.quietTick();
+    assert.equal(button.innerHTML, before, "the icon is back with the word");
+  } finally { a.dom.window.close(); }
+});
+
 test("approval code counts down, copies, expires and serializes a requested replacement", async () => {
   const a = await app({ loginReason: "expired" });
   try {

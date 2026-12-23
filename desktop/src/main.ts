@@ -1569,9 +1569,9 @@ function updateCountdown(): void {
 function showCopied(id: "copy-code" | "copy-link", write: () => Promise<void>, success: () => void, failure: () => void): void {
   const button = el<HTMLButtonElement>(id);
   if (button.textContent === "Copied") return;
-  const label = button.textContent ?? "";
+  const label = [...button.childNodes];
   text(id, "Copied");
-  const restore = () => { if (button.textContent === "Copied") text(id, label); };
+  const restore = () => { if (button.textContent === "Copied") button.replaceChildren(...label); };
   const timer = window.setTimeout(restore, 1500);
   void write().then(success, () => { window.clearTimeout(timer); restore(); failure(); });
 }
