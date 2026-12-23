@@ -489,7 +489,7 @@ export class EndpointControlPlane {
       opts = { ...opts, deadlineMs: deadline - Date.now() };
     }
     const nc = this.conn.nc;
-    if (!nc) throw new Error(this.notLiveMsg());
+    if (!nc) throw new EpEnvelopeError("unavailable", this.notLiveMsg(), undefined, "not-executed");
     try {
       return await this.invokeServiceOnce(endpoint, command, args, opts, rebuilding ? deadline : undefined);
     } catch (e) {

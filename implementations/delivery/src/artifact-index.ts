@@ -12,7 +12,7 @@
  *    reservationId}`, the commit-time metadata of that lifecycle's latest completed commit;
  *  - reservation, same key shape: `{deadline, reservationId}`, written first by every commit attempt;
  *  - attachment `<place>.<digestToken>`, the place a channel or a share: `{state, confirmerLifecycleUid,
- *    name, mediaType, size, createdAt, expiresAt, pinned, objectEpoch?, reservationId?, share?}`, and its digest-index row
+ *    name, mediaType, size, createdAt, expiresAt, pinned, objectEpoch?, commitId?, reservationId?, share?}`, and its digest-index row
  *    `=d.<digestToken>.<place>`, which holds nothing its key does not say.
  *
  * Order (S19): an attach writes the index row, then the channel row; a removal deletes the channel row,
@@ -43,13 +43,19 @@ export interface AttachmentRow {
   expiresAt: number;
   pinned: boolean;
   /** On a store that takes bytes directly, the epoch of the kept object this attachment was made for.
-   *  It gives that object and no later one stored under the same digest. */
+   *  It gives that object and no later one stored under the same digest. Only a direct store's row has it. */
   objectEpoch?: string;
+  /** The same on any other store, for a share only: the `commitId` of the record it was made for. */
+  commitId?: string;
   /** The commit this attachment was made from, by its reservation. */
   reservationId?: string;
   /** On a share: who made it, and for whom. The maker's lifecycle is `confirmerLifecycleUid`. */
   share?: ShareEnds;
 }
+
+/** Whether a share was made for the stored object that `record` describes, and not for another one of its digest. */
+export const madeFor = (share: AttachmentRow, record: { epoch?: string; commitId?: string }): boolean =>
+  share.objectEpoch === record.epoch && share.commitId === (record.epoch === undefined ? record.commitId : undefined);
 
 /** The two ends of a share. */
 export interface ShareEnds { from: { owner: string; actor: string }; to: Caller }

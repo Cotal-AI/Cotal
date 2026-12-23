@@ -53,10 +53,11 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
   needs a broker with one space: on a root without the seed that hosts several spaces, this release does not
   serve files.
 - **The broker's version** has to be nats-server 2.12.6 or later. Cotal installs a later one.
-- **Going back** to an earlier release works without a change to the broker. That release does not check
-  who published a request. It cannot open a file shared with one agent, and it may delete a file that only
-  such a share keeps. After the next update that share opens nothing, so be prepared to send the file again. It
-  also attaches a file when the channel message names it with a `ref`. Do not change the space's store while the
+- **Going back** to an earlier release works without a change to the broker. A release before 0.224.0 does not
+  check who published a request. A release without `share` cannot open a file shared with one agent, and it may
+  delete a file that only such a share keeps. If it does, the share does not open the file after the next update
+  either, also when somebody puts the same file again, so be prepared to send it again. That release also attaches
+  a file when the channel message names it with a `ref`. Do not change the space's store while the
   earlier release runs: it leaves the rows of shares behind, and later store changes are then refused until
   `cotal clean store` has run.
 - **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
@@ -171,9 +172,10 @@ open it.
 
 - Take the recipient from `subject.caller`, never from an argument. `giveArtifact` does not check it.
 - A file the store refuses, and a caller that is gone, are errors of `giveArtifact`. Its outcome is
-  `not-executed` only when the upload never began, `executed` when the file was uploaded and the share refused,
-  and `unknown` in between. A handler that lets the error through answers its command with
-  it, so one that did other work before has to state the outcome of the whole command itself.
+  `not-executed` only when it is certain that no request did anything, `executed` when the file was uploaded and
+  the share refused, and `unknown` for everything else, such as an error that does not say whether its request
+  ran. A handler that lets the error through answers its command with it, so one that did other work before has
+  to state the outcome of the whole command itself.
 - After `ShareUnconfirmed` the share may stand. End it with `unshareArtifact` and answer with an error. A handler that
   lets it through answers `unknown`, with the digest and the `ref` in the error's details. The caller can end the
   share with them only when its credential covers `unshare`: `artifacts` does, `artifacts-read` does not.
@@ -380,9 +382,9 @@ new generation. The old generation's objects are not read, signed or swept again
 
 ### Changing store
 
-A space leaves a store only once nothing there is live: no attachment that is still `attached`
-(expired or not, since its confirmer can still pin it), no share that stands, no reservation before its
-deadline, and no upload in progress. `cotal artifacts store unbind` refuses otherwise, and so does the delivery daemon
+A space leaves a store only once nothing there is live: no attachment or share that is still `attached`
+(an expired one counts until the next sweep, and an attachment's confirmer can still pin it), no reservation
+before its deadline, and no upload in progress. `cotal artifacts store unbind` refuses otherwise, and so does the delivery daemon
 at its start, for a binding that changed while something was live. This keeps every artifact a
 channel still references reachable, and keeps each store's sweep from running over the other store's
 rows. The daemon's refusal says what puts the binding back, and the rest of the daemon keeps serving.
@@ -399,10 +401,10 @@ files were under several generations, it lists the marker's one and the daemon's
 For a direct store, the store's own tool removes them; for `jetstream`, `cotal clean store` with the
 mesh stopped.
 
-An index that holds rows of two stores at once, which only a hand edit made before this release can
-leave, is served as before and logged at every start. `cotal artifacts store` refuses to change its
-store until nothing is live and `cotal clean store` has run. An index that only lost its generation
-marker needs neither: the daemon puts the marker back, as described in [The index](#the-index).
+An index that holds rows of two stores at once is served as before and logged at every start.
+`cotal artifacts store` refuses to change its store until nothing is live and `cotal clean store` has run. An
+index that only lost its generation marker needs neither: the daemon puts the marker back, as described in
+[The index](#the-index).
 
 ## Limits in this release
 

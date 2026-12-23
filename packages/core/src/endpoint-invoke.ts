@@ -269,7 +269,7 @@ async function resolveDescription(
   for (const command of requested) {
     if (visible.has(command)) continue;
     if (optional.has(command)) { requested.delete(command); continue; }
-    throw new EpEnvelopeError("not-found", `command "${command}" is not in ${endpoint}'s visible surface; describe lists ${[...visible].sort().join(", ") || "(none)"}`);
+    throw new EpEnvelopeError("not-found", `command "${command}" is not in ${endpoint}'s visible surface; describe lists ${[...visible].sort().join(", ") || "(none)"}`, undefined, "not-executed");
   }
   // The store reads dominate a resolve's wall time and are all caller->broker round-trips, so they
   // are issued CONCURRENTLY and deduped through one memo rather than queued one behind another (a

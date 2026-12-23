@@ -5,7 +5,7 @@
  * finished by the next pass. Passes 1 and 2 leave a digest that a request holds to the next sweep: on a store
  * that takes bytes directly, that request may wait for the store for any time. Where pass 1 left a lapsed
  * reservation, a direct store's own passes leave the digest too, or they would delete the rows that its audit
- * event is judged by.
+ * event is judged by. Pass 2 leaves such a digest too: its old tombstone may be that evidence.
  *
  *  1. A reservation past its deadline is deleted. It emits `artifact.unconfirmed-commit` only when that
  *     principal's possession row carries the same `reservationId` (S20) and no attachment or share was
@@ -18,7 +18,8 @@
  *     and the delete is made at the revision this pass read, so a re-put's fresh reservation is never taken.
  *  2. An attachment past `expiresAt` and not pinned becomes a tombstone (`state: expired`), so the next
  *     fetch says `artifact expired`; a tombstone 14 days past its own `expiresAt` is deleted, channel row
- *     first, then its index row (S19).
+ *     first, then its index row (S19). An index row with nothing stored in its attachment's place is deleted
+ *     too: a daemon that stops between the two leaves it.
  *  3 and 4. A digest the store holds anything for, or with possession rows, that has no live attachment
  *     and no live reservation, is reclaimed: its possession rows, then its commit record, then its
  *     bytes. Absence is read by two completeness-proven scans under the lock: the digest index
@@ -36,7 +37,7 @@
 import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
-import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyPlace, isIndexKey, parseAttachmentKey } from "./artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyPlace, isIndexKey, parseAttachmentKey, parseIndexKey } from "./artifact-keys.js";
 import { attachedFrom, attachmentsByDigest, channelHolds, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
@@ -82,6 +83,18 @@ function splitPrincipalKey(key: string): { digest: string; principal: string; li
   catch { return undefined; }
 }
 
+/** Delete an index row whose attachment is not stored. A refused value in the attachment's place counts as one. */
+async function dropOrphanIndexRow(deps: SweepDeps, key: string): Promise<void> {
+  let place: string, digest: string;
+  try { ({ place, digest } = parseIndexKey(key)); } catch { return; }
+  await deps.locks.ifFree(digest, async () => {
+    // The index row first: one written again after this read is another revision, and stays.
+    const idx = await deps.kv.attach.one(key);
+    if (idx?.operation !== "PUT" || isStored(await deps.kv.attach.one(attachmentKey(place, digest)))) return;
+    await deleteAt(deps.kv.attach, key, idx.revision, deps.fence, "the orphan index row delete");
+  });
+}
+
 /** One sweep, all four passes. */
 export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   const now = deps.now?.() ?? Date.now();
@@ -118,11 +131,18 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
     if (!reached) unsettled.add(k.digest);
   }
 
-  // Pass 2: lapse attachments, and delete old tombstones.
-  for (const e of await deps.kv.attach.live()) {
-    if (isIndexKey(e.key)) continue;
+  // Pass 2: lapse attachments, and delete old tombstones and the index rows that nothing stands behind.
+  const stored = new Map((await deps.kv.attach.scan()).filter(isStored).map((e) => [e.key, e]));
+  for (const e of stored.values()) {
+    if (e.operation !== "PUT") continue;
     let place: string, digest: string;
+    if (isIndexKey(e.key)) {
+      try { ({ place, digest } = parseIndexKey(e.key)); } catch { continue; }
+      if (!stored.has(attachmentKey(place, digest))) await dropOrphanIndexRow(deps, e.key);
+      continue;
+    }
     try { ({ place, digest } = parseAttachmentKey(e.key)); } catch { continue; }
+    if (unsettled.has(digest)) continue;
     await deps.locks.ifFree(digest, async () => {
       // The sweeper holds no `STREAM.MSG.GET` (plan section 1): every point read here is an exact-key scan.
       const cur = await deps.kv.attach.one(e.key);

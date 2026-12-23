@@ -280,11 +280,11 @@ export async function invokeCommand(
 ): Promise<EpAttributedReply> {
   const resolved = service.commands.get(command);
   if (resolved === undefined)
-    throw new EpEnvelopeError("not-found", `command "${command}" is not in ${service.endpoint}'s visible surface; describe lists ${[...service.commands.keys()].sort().join(", ") || "(none)"}`);
+    throw new EpEnvelopeError("not-found", `command "${command}" is not in ${service.endpoint}'s visible surface; describe lists ${[...service.commands.keys()].sort().join(", ") || "(none)"}`, undefined, "not-executed");
   if (resolved.targeted && opts.target === undefined)
-    throw new EpEnvelopeError("bad-request", `command "${command}" is targeted (modes: ${resolved.modes.join(", ")}); an invoke needs its target`);
+    throw new EpEnvelopeError("bad-request", `command "${command}" is targeted (modes: ${resolved.modes.join(", ")}); an invoke needs its target`, undefined, "not-executed");
   if (!resolved.targeted && opts.target !== undefined)
-    throw new EpEnvelopeError("bad-request", `command "${command}" is untargeted; an invoke must not carry a target`);
+    throw new EpEnvelopeError("bad-request", `command "${command}" is untargeted; an invoke must not carry a target`, undefined, "not-executed");
   const caller = opts.caller ?? service.caller;
   if (caller.owner !== service.caller.owner || caller.actor !== service.caller.actor || caller.uid !== service.caller.uid)
     throw new EpEnvelopeError("bad-request", "a call's caller must name the triple its describe ran as");

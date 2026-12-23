@@ -98,6 +98,12 @@ export function indexKeyPlace(digest: string, key: string): string {
   return attachmentPlace(key.slice(prefix.length));
 }
 
+/** The place and digest a digest-index row key names. Throws on a key this module would not have built. */
+export function parseIndexKey(key: string): { place: string; digest: string } {
+  const digest = digestOfToken(key.split(".")[1] ?? "");
+  return { place: indexKeyPlace(digest, key), digest };
+}
+
 /** The filter that lists every possession or reservation row of one digest. */
 export function digestPrincipalFilter(digest: string): string {
   return `${digestToken(digest)}.>`;

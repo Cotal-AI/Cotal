@@ -34,7 +34,7 @@ import {
   type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsUnshareInput,
   type ArtifactStoreSpace, type EpCaller, type EpServeContext,
 } from "@cotal-ai/core";
-import type { ArtifactIndex, AttachmentRow, Caller, ShareEnds, WriteGuard } from "./artifact-index.js";
+import { madeFor, type ArtifactIndex, type AttachmentRow, type Caller, type ShareEnds, type WriteGuard } from "./artifact-index.js";
 import { concreteChannel, sharePlace } from "./artifact-keys.js";
 import type { ChatEntryForConfirm } from "./artifact-chat-read.js";
 import { stagedBlocks, StagingLedger } from "./artifact-staging.js";
@@ -324,7 +324,7 @@ export class ArtifactVerbs {
     const row = await index.readAttachment(sharePlace(ref), digest);
     if (row === undefined || endOf(row.value, caller) === undefined || row.value.state !== "attached" || row.value.expiresAt <= this.now()) throw gone();
     const meta = await objects.stat(digest);
-    if (meta === undefined || row.value.objectEpoch !== meta.epoch) throw gone();
+    if (meta === undefined || !madeFor(row.value, meta)) throw gone();
     return { row: row.value, meta, objects, gone };
   }
 
@@ -406,7 +406,8 @@ export class ArtifactVerbs {
     const inserted = await index.attachIfAbsent(place, digest, {
       state: "attached", confirmerLifecycleUid: caller.uid, name: possession.value.name, mediaType: possession.value.mediaType,
       size: possession.value.size, createdAt: now, expiresAt, pinned: false, reservationId: possession.value.reservationId,
-      ...(record.epoch === undefined ? {} : { objectEpoch: record.epoch }), ...(share === undefined ? {} : { share }),
+      ...(record.epoch === undefined ? {} : { objectEpoch: record.epoch }),
+      ...(share === undefined ? {} : { share, ...(record.epoch === undefined && record.commitId !== undefined ? { commitId: record.commitId } : {}) }),
     }, guard);
     // Re-read possession after the insert, and roll back only an insert of our own (S19). On a direct
     // store removal claims the kept pointer before it deletes possession, so the pointer is read again
@@ -440,7 +441,7 @@ export class ArtifactVerbs {
       if (row === "refused") throw notExecuted("failed-precondition", "share: what is stored under that ref cannot be read; use a new ref");
       if (row.share === undefined || !same({ ...row.share.from, uid: row.confirmerLifecycleUid }, caller)) throw other();
       const { record } = await this.possessed("share", caller, digest, notYourFile);
-      if (row.state !== "attached" || row.expiresAt <= this.now() || row.objectEpoch !== record.epoch) throw ended();
+      if (row.state !== "attached" || row.expiresAt <= this.now() || !madeFor(row, record)) throw ended();
       return { expiresAt: row.expiresAt, share: row.share };
     };
     if (await read() === undefined) return undefined;

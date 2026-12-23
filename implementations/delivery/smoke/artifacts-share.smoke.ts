@@ -41,7 +41,7 @@ import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { ArtifactIndex, type AttachmentRow } from "../src/artifact-index.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
-import { attachmentIndexKey, attachmentKey, digestSharesFilter, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestSharesFilter, directPointerKey, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
 import { sweepOnce, UNCONFIRMED_COMMIT_EVENT, UNDECIDED_COMMIT_EVENT } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ServeScope } from "../src/endpoint-bind.js";
@@ -53,7 +53,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 75;
+const EXPECTED_CELLS = 83;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -317,17 +317,17 @@ async function run(kind: Kind): Promise<void> {
   // ---- the stores, opened here as the daemon has them ----
   const direct = kind === "a direct store";
   const sweepKv = await servedIndex(sweeper, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE);
-  let objects: ArtifactStoreSpace, directPass: ((now: number) => ReturnType<typeof directSweep>) | undefined;
+  let objects: ArtifactStoreSpace, directPass: ((now: number, locks: Pick<DigestLocks, "ifFree">) => ReturnType<typeof directSweep>) | undefined;
   if (direct) {
     const index = new DirectIndex(await servedIndex(data, space, store, referenceConfigId(settings)));
     const o = new DirectObjects(referenceDirectStore.open(space, { material: snapshotMaterialReader(await readDirectMaterialSnapshot(store, space, referenceDirectStore)) }), referenceDirectStore);
     await o.prove();
     o.bindIndex(index);
     objects = o;
-    directPass = (now) => directSweep({ objects: o, index, kv: sweepKv, charges: new DirectCharges(), locks: new DigestLocks(), fence: () => {}, now, log: () => {} });
+    directPass = (now, locks) => directSweep({ objects: o, index, kv: sweepKv, charges: new DirectCharges(), locks, fence: () => {}, now, log: () => {} });
   } else objects = new ArtifactObjects(data, space, sweeper);
   const unconfirmed: string[] = [], events: string[] = [];
-  const sweep = (offset: number) => sweepOnce({ space, objects, kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: (e) => { events.push(JSON.stringify(e)); if (e.event === UNCONFIRMED_COMMIT_EVENT) unconfirmed.push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
+  const sweep = (offset: number, locks: Pick<DigestLocks, "run" | "ifFree"> = new DigestLocks()) => sweepOnce({ space, objects, kv: sweepKv, locks: locks as DigestLocks, fence: () => {}, emit: (e) => { events.push(JSON.stringify(e)); if (e.event === UNCONFIRMED_COMMIT_EVENT) unconfirmed.push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
 
   // ---- the handlers, held inside the digest's lock ----
   const index = new ArtifactIndex(await servedIndex(data, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE));
@@ -407,6 +407,12 @@ async function run(kind: Kind): Promise<void> {
     const unreadAtFirst = await giveWhile({}, eve, broken(0)), noError = await giveWhile({}, eve, broken(0, null)), unreadLater = await giveWhile({}, eve, broken(1));
     cell("a file that cannot be read says not-executed before the first request, also when what it throws is no error, and unknown after one that ran",
       unreadAtFirst === "unavailable not-executed the disk failed" && noError === "unavailable not-executed null" && unreadLater === "unavailable unknown the disk failed", { unreadAtFirst, noError, unreadLater });
+    // What the endpoint itself refuses before it sends anything: no connection, and a daemon that does not serve `share`.
+    const give = (caller: ArtifactsCaller) => refusal(giveArtifact(caller, randomBytes(47), { name: "given.bin", mediaType: "application/octet-stream" }, op(second, ben).to));
+    const idle = await give(new CotalEndpoint({ space, servers, channels: [], consume: false, registerPresence: false, watchPresence: false, card: { id: newIdentity().id, name: "idle", kind: "agent" } }));
+    const unserved = await give({ space, invokeService: ((endpoint, command, ...rest) => ann.ep.invokeService(endpoint, command === ARTIFACTS_SHARE_COMMAND ? "not-served" : command, ...rest)) as typeof ann.ep.invokeService });
+    cell("a file that is given over a connection that never started says not-executed, and to a daemon without `share` that it was uploaded and not shared",
+      idle === "unavailable not-executed endpoint not started" && unserved.startsWith(`not-found executed the file was uploaded and not shared: command "not-served" is not in `), { idle, unserved });
   }
   {
     const waited = await put(ann, randomBytes(40)), moved = op(waited, ben), unnamed = { ...op(waited, ben), to: { owner: ben.who.owner, actor: ben.who.actor } };
@@ -533,6 +539,56 @@ async function run(kind: Kind): Promise<void> {
   await sweep(2 * ARTIFACT_ATTACHMENT_TTL_MS + HOUR);
   cell("a first sweep four weeks late, which also removes what the attachments and shares left, reports the same; one that cannot read them reports nothing and leaves it to the next",
     broke.endsWith("the scan broke off") && reported(late) === ONLY_THE_UNUSED, { broke, reported: reported(late) });
+
+  // ---- a file whose upload the sweep could not judge, because a request held it at that moment ----
+  {
+    const kept = await stopped(), free = new DigestLocks(), keptPlace = sharePlace(kept.o.ref);
+    await unshareArtifact(ann.ep, { digest: kept.d, ref: kept.o.ref });
+    let busy = true;
+    await sweep(ARTIFACT_ATTACHMENT_TTL_MS + HOUR, { run: free.run.bind(free), ifFree: async (d, work) => { if (d === kept.d && busy) { busy = false; return undefined; } return free.ifFree(d, work); } });
+    const left = [await index.readReservation(kept.d, as(ann)) !== undefined, await index.readShare(keptPlace, kept.d) !== undefined];
+    await sweep(ARTIFACT_ATTACHMENT_TTL_MS + HOUR);
+    const judgedLater = [await index.readReservation(kept.d, as(ann)) !== undefined, await index.readShare(keptPlace, kept.d) !== undefined];
+    cell("while a request holds a file whose upload lapsed, the sweep keeps the old record of its share, and the next one that can judge the upload finds that it was shared",
+      kept.left && !busy && JSON.stringify([left, judgedLater]) === "[[true,true],[false,false]]" && !events.some((e) => e.includes(kept.d)), { left, judgedLater, told: events.filter((e) => e.includes(kept.d)) });
+  }
+
+  // ---- the stored object is removed and the same bytes are put again, as an earlier release's sweep and a new upload do ----
+  {
+    const again = randomBytes(54), before2 = await put(ann, again), replacedShare = op(before2, ben);
+    const made2 = await refusal(verbs.share(scope)(ctx(ann, replacedShare)));
+    await put(ben, again);
+    const same2 = [await refusal(verbs.share(scope)(ctx(ann, replacedShare))), await opens(ben, before2, replacedShare.ref)];
+    if (direct) {
+      const key = directPointerKey(before2), pointer = (await sweepKv.possess.one(key))!;
+      await sweepKv.possess.put(key, { ...pointer.json<object>(), epoch: "a-later-object" }, { guard: () => {} });
+    } else {
+      await objects.removeRecord(before2, () => {});
+      await objects.removeBytes(before2, () => {});
+    }
+    if (!direct) await put(ann, again);
+    const other2 = [await refusal(verbs.fetchBegin(scope)(ctx(ben, { digest: before2, ref: replacedShare.ref }))), await refusal(verbs.share(scope)(ctx(ann, replacedShare)))];
+    cell("a share opens the stored object it was made for, also after the same bytes were put again; once that object was removed and the same file is stored anew, it opens nothing and its ref answers no share",
+      made2 === "ok" && JSON.stringify(same2) === '["ok",true]' && other2[0] === closed("fetch-begin") && other2[1] === (direct ? "permission-denied not-executed share: not authorized for that file" : "failed-precondition not-executed share: the share under that ref has ended; use a new ref"), { made2, same2, other2 });
+  }
+
+  // ---- index rows that a stopped daemon left with nothing behind them ----
+  // It stops between the index row and the row itself, for a share and in the channel. Then one whose row was deleted
+  // and its index row not, a share that stands, and one with a value in its place that the daemon did not write.
+  const stops = { generation: 0, fence: { check: (_generation: number, what: string) => { if (what === "the attachment") throw new Error("the daemon stopped"); } } } as unknown as ServeScope;
+  const half = op(await put(ann, randomBytes(52)), ben), halfPosted = await put(ann, randomBytes(53)), rowGone = await stopped(), stands = await stopped(), unreadable = await stopped();
+  chat = { subject: { sender: principalKey(ann.who.owner, ann.who.actor).key, rest: channel }, artifactDigests: [halfPosted] } as unknown as ChatEntryForConfirm;
+  const cutShort = [await refusal(verbs.share(stops)(ctx(ann, half))), await refusal(verbs.confirmAttach(stops)(ctx(ann, { digest: halfPosted, channel, seq: 1 })))];
+  await sweepKv.attach.delete(attachmentKey(sharePlace(rowGone.o.ref), rowGone.d), { guard: () => {} });
+  await shares.put(attachmentKey(sharePlace(unreadable.o.ref), unreadable.d), "not a row");
+  const places = { half: [half.digest, sharePlace(half.ref)], halfPosted: [halfPosted, channel], rowGone: [rowGone.d, sharePlace(rowGone.o.ref)], stands: [stands.d, sharePlace(stands.o.ref)], unreadable: [unreadable.d, sharePlace(unreadable.o.ref)] } as const;
+  const indexed = async () => { const found: string[] = []; for (const [how, [d, place]] of Object.entries(places)) if ((await sweepKv.attach.one(attachmentIndexKey(d, place)))?.operation === "PUT") found.push(how); return found.join(" "); };
+  const unswept = await indexed();
+  await sweep(0);
+  const swept = await indexed(), askedAgain = await refusal(verbs.share(scope)(ctx(ann, half)));
+  cell("an index row that a stopped daemon left with no attachment behind it goes with the next sweep, one whose attachment stands or cannot be read stays, and the share can be asked for again under its ref",
+    cutShort.every((c) => c.endsWith("the daemon stopped")) && unswept === "half halfPosted rowGone stands unreadable" && swept === "stands unreadable" && askedAgain === "ok" && await opens(ben, half.digest, half.ref) && await opens(ben, stands.d, stands.o.ref),
+    { cutShort, unswept, swept, askedAgain });
 }
 
 try {
