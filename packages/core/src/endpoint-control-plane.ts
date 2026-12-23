@@ -26,11 +26,19 @@ import type { EpVerbTarget, EpAttributedReply } from "./endpoint-verbs.js";
 import { CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, controlServiceSubject, parseSubject } from "./subjects.js";
 import type { ControlReply, ControlRequest, ControlRequestInit, EndpointRef } from "./types.js";
 import { withServiceReplyTracking } from "./endpoint-service-replies.js";
-import { noteUnsent } from "./endpoint-unsent.js";
 
 /** True for an `unavailable` answer that says the command never ran (nobody was listening). */
 function notExecutedUnavailable(e: unknown): boolean {
   return e instanceof EpEnvelopeError && e.code === "unavailable" && e.outcome === "not-executed";
+}
+
+/** What the first lookup of a call threw. One that ran out of time says that the command was not sent (SPEC 13.3): no
+ *  attempt has run yet. Any other is as it was, since `unavailable` or `permission-denied` with that outcome would make
+ *  the call try again or reconnect. */
+function outOfTimeUnsent(e: unknown): unknown {
+  if (!(e instanceof EpEnvelopeError) || e.code !== "deadline-exceeded" || e.outcome !== undefined) return e;
+  const Kind = e instanceof RegistryDiscoveryError ? RegistryDiscoveryError : EpEnvelopeError;
+  return Object.assign(new Kind(e.code, e.message, e.details, "not-executed"), { cause: e });
 }
 
 /** What the control plane reads from its endpoint. State is read when it is used, never copied, and
@@ -727,11 +735,7 @@ export class EndpointControlPlane {
     // the caller still returns on the real outcome (UX unchanged); every other command replies directly.
     const release = this.beginServiceInvocation(nc);
     try {
-      // Whatever ends the call here, no attempt of it has run: this follows only an answer that says so.
-      if (!opts.follow) return await doInvoke(await resolveFirst().catch((e: unknown) => {
-        if (e !== opts.signal?.reason) noteUnsent(e);
-        throw e;
-      }));
+      if (!opts.follow) return await doInvoke(await resolveFirst().catch((e: unknown) => { throw e === opts.signal?.reason ? e : outOfTimeUnsent(e); }));
       // Resolve and confirm observation before submission. Hold the barrier continuously across
       // both phases, then release when the command answers so accepted goals can outlive recovery.
       let service: ResolvedService;

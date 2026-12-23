@@ -38,7 +38,6 @@ import {
 } from "./artifacts-contract.js";
 import type { EpArgsFit, EpAttributedReply } from "./endpoint-call.js";
 import { EP_ERROR_CODES, EP_UNDECLARED_ARG, EpEnvelopeError, type EpErrorCode } from "./endpoint-error.js";
-import { wasUnsent } from "./endpoint-unsent.js";
 import { ARTIFACTS_ACCEPT_LINK, type ArtifactsLink } from "./artifacts-contract.js";
 import { getFromLink, putToLink } from "./artifacts-direct-client.js";
 
@@ -275,7 +274,7 @@ export async function confirmAttach(ep: ArtifactsCaller, args: { digest: string;
 
 const messageOf = (e: unknown): string => e instanceof Error ? e.message : String(e);
 /** Whether a request that failed says of itself that it did nothing. */
-const didNothing = (e: unknown): boolean => wasUnsent(e) || (e instanceof Error && (e as { outcome?: unknown }).outcome === "not-executed");
+const didNothing = (e: unknown): boolean => e instanceof Error && (e as { outcome?: unknown }).outcome === "not-executed";
 
 /** A share whose answer was lost, and that a second request did not settle: whether it stands is not known.
  *  {@link unshareArtifact} with `share` ends it if it does. An endpoint that lets it through answers with `unknown`,
