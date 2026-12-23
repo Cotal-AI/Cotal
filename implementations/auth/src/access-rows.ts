@@ -30,7 +30,7 @@ const allows = (decide: Decide, subject: AccessPrincipal, action: AccessAction, 
   decide({ subject, action, object: { kind: "channel", id: name } }).allowed;
 
 /** A name under `pattern` and under no closure pattern inside it, or undefined when there is none. Only the depth under a final `>` varies, so each depth up to one past the deepest closure pattern is tried. */
-function atomName(pattern: string, closure: readonly string[], plugin: boolean, fresh: string, depth: number): string | undefined {
+export function atomName(pattern: string, closure: readonly string[], plugin: boolean, fresh: string, depth: number): string | undefined {
   const inner = closure.filter(other => other !== pattern && patternCovers(pattern, other, plugin));
   const tokens = pattern.split(".");
   const open = tokens[tokens.length - 1] === ">";

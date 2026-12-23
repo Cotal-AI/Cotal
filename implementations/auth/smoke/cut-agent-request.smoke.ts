@@ -297,13 +297,14 @@ function dormancyCell(ck: Ck) {
   ck.ok("dormancy control: this smoke imports the request module", importOf("cut-agent-request").test(self));
   ck.ok("dormancy control: this smoke imports the contract module", importOf("cut-agent-contract").test(self));
   ck.eq("dormancy: only the dormant authority imports the request module", importers("cut-agent-request"), ["cut-agent-authority.ts"]);
-  ck.eq("dormancy control: the same search finds both source imports of the contract", importers("cut-agent-contract"), ["cut-agent-authority.ts", "cut-agent-request.ts"]);
+  ck.eq("dormancy control: the same search finds the three source imports of the contract", importers("cut-agent-contract"), ["cut-agent-authority.ts", "cut-agent-effect.ts", "cut-agent-request.ts"]);
   ck.eq("dormancy: no file under src imports the authority module", importers("cut-agent-authority"), []);
-  ck.eq("dormancy: no other file under src names any of the three modules", files.filter(name => !name.startsWith("cut-agent-") && text.get(name).includes("cut-agent-")), []);
-  ck.ok("dormancy: the package index names none of the three modules", !text.get("index.ts").includes("cut-agent"));
+  ck.eq("dormancy: no file under src imports the effect module", importers("cut-agent-effect"), []);
+  ck.eq("dormancy: no other file under src names any of the four modules", files.filter(name => !name.startsWith("cut-agent-") && text.get(name).includes("cut-agent-")), []);
+  ck.ok("dormancy: the package index names none of the four modules", !text.get("index.ts").includes("cut-agent"));
   ck.ok("dormancy control: the package index names the modules it does export", text.get("index.ts").includes("space-quiescence"));
   const manifest = readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8");
-  ck.ok("dormancy: no export path of the package names any of the three modules", !manifest.includes("cut-agent"));
+  ck.ok("dormancy: no export path of the package names any of the four modules", !manifest.includes("cut-agent"));
   ck.ok("dormancy control: the export paths name the entries it does export", manifest.includes("./agent-bearer"));
   ck.eq("dormancy: the request module imports only its pure siblings", specifiers(text.get("cut-agent-request.ts")), ["./access-call.js", "./cut-agent-contract.js"]);
   ck.eq("dormancy: the contract imports only pure parsers, types and the core grammar", specifiers(text.get("cut-agent-contract.ts")),
@@ -320,7 +321,7 @@ for (const [name, run] of [
   ["each refusal reply has its code, outcome not-executed and one refused detail", replyCell],
   ["a passing request is returned as stated and the body is untouched", parsedCell],
   ["the contract constants", constantsCell],
-  ["dormancy: the three source modules are dormant, and neither the package index nor its export paths name them", dormancyCell],
+  ["dormancy: the four source modules are dormant, and neither the package index nor its export paths name them", dormancyCell],
   ...cutReaderCells,
   ...cutAuthorityCells,
 ] as const) await cell(name, run);
