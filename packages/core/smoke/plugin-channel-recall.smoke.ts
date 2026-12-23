@@ -10,15 +10,24 @@
  * its own documented reads: unrelated traffic on the shared stream is reported as a loss here.
  * Over-reporting is the safe direction and removing it needs a daemon-side interval walk.
  *
- * Sections B and C pin the direction that must never exist, and they are the proof of the fix in
- * this change: a real loss hidden behind the reader's own post was answered `dropped: false`.
+ * Sections B and C pin the direction that must never exist: a real loss hidden behind the reader's
+ * own post, which a test of the first fetched row alone answered `dropped: false`. They are earlier
+ * controls: a test of the returned positions alone passes them too.
  * Sections D and E hold the ground a repair must not trade away.
+ * Section G pins that every fetched position counts, returned or not. Its cells are G1 to G5 in
+ * order. G1 to G3 are complete windows
+ * holding an unreturned row, which a test of the returned positions reports as loss. G4 has a hole
+ * below an unreturned row. G5 has one above the last returned post, which a test of the returned
+ * positions answers `false`.
  */
+import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
-import type { CotalMessage } from "../src/index.js";
+import { jetstream } from "@nats-io/jetstream";
+import { connect } from "@nats-io/transport-node";
+import { standaloneConnectOpts, type CotalMessage } from "../src/index.js";
 import { startEnabledPluginSpace } from "./fixtures/enabled-plugin-space.js";
 import { setHistoryLimit } from "../src/streams.js";
-import { pluginChannelStream } from "../src/plugin-channel-route.js";
+import { pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
 
 /** A message's text, from `parts`. There is no `.text` on a CotalMessage, and reading one returns
  *  undefined for every message, which makes `!messages.some((m) => m.text?.includes(x))` true for
@@ -37,7 +46,7 @@ const check = (label: string, ok: boolean, detail?: unknown): void => {
 };
 
 const fixture = await startEnabledPluginSpace();
-const { channel, hiddenChannel, endpoint, mintAgent, space, jsm, close } = fixture;
+const { channel, hiddenChannel, endpoint, mintAgent, servers, space, jsm, close } = fixture;
 try {
   console.log("\nA. unrelated traffic on the shared stream");
 
@@ -90,10 +99,10 @@ try {
   const since3 = interleaved.seqs[0]!;
 
   // THE ORDER IS THE WHOLE POINT. The reader's OWN post has to take the position right after the
-  // watermark, because the unfiltered list still contains it when the sequence test runs: own
-  // posts are dropped by sender id further down. Before this change the own post satisfied the
-  // test on this channel's behalf and hid whatever was removed above it.
-  await reader.multicast("r1, the reader's own", { channel });
+  // watermark: a test of the first fetched row alone is satisfied by it and hides whatever was
+  // removed above it. B and C are earlier controls: a test of the returned positions alone passes
+  // them too.
+  const r1 = await reader.multicastWithAck("r1, the reader's own", { channel });
   await wait(200);
   await other.multicast("p1 from a peer", { channel });
   await wait(300);
@@ -109,7 +118,7 @@ try {
   // produced the way production produces one, and it needs no purge grant, which neither an agent
   // nor the fixture's channel-purger holds on this stream.
   await setHistoryLimit(jsm, space, "plugin-history", { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 1 });
-  await other.multicast("p2 from the same peer, displacing p1", { channel });
+  const p2 = await other.multicastWithAck("p2 from the same peer, displacing p1", { channel });
   await wait(400);
 
   const retained = await reader.recallChannel(channel, 0);
@@ -121,6 +130,12 @@ try {
   check("an evicted peer post is reported even when the reader's own post follows the watermark",
     masked.dropped === true || masked.unanswered === true,
     { dropped: masked.dropped, unanswered: masked.unanswered, n: masked.messages.length, since: since3 });
+  // The cell above also passes on an unanswered read, so this one requires the answer itself.
+  check("CONTROL that read is answered, reports the loss and returns the surviving peer post",
+    r1.seq === since3 + 1 && p2.seq === since3 + 3 && masked.unanswered === false && masked.dropped === true &&
+      JSON.stringify(masked.messages.map(textOf)) === JSON.stringify(["p2 from the same peer, displacing p1"]) &&
+      JSON.stringify(masked.seqs) === JSON.stringify([p2.seq]),
+    { own: r1.seq, survivor: p2.seq, dropped: masked.dropped, unanswered: masked.unanswered, seqs: masked.seqs, since: since3 });
 
   console.log("\nC. the cap that caused the loss is not the cap a later reader observes");
 
@@ -236,6 +251,69 @@ try {
   check("a loss strictly inside the returned window is reported",
     inner.dropped === true || inner.unanswered === true,
     { dropped: inner.dropped, unanswered: inner.unanswered, seqs: inner.seqs });
+
+  console.log("\nG. a row the read fetches and does not return");
+
+  // The cap goes high again, so nothing is removed until G4.
+  await setHistoryLimit(jsm, space, "plugin-history", { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 100 },
+    { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 1 });
+  const save = async (text: string): Promise<number> => (await writer.multicastWithAck(text, { channel })).seq;
+  // `posted` are the positions published above `since`, in order. Each cell requires them to be the
+  // next ones, so a post that was never stored cannot pass for a complete window.
+  const recallIs = async (label: string, since: number, posted: number[],
+    want: { dropped: boolean; texts: string[]; seqs: number[] }): Promise<void> => {
+    const read = await reader.recallChannel(channel, since);
+    const got = { dropped: read.dropped, texts: read.messages.map(textOf), seqs: read.seqs };
+    check(label, posted.every((seq, i) => seq === since + 1 + i) && read.unanswered === false &&
+      JSON.stringify(got) === JSON.stringify(want), { since, posted, unanswered: read.unanswered, ...got });
+  };
+
+  const beforeOwn = await save("g1 saved");
+  const alone = await reader.multicastWithAck("g1 own", { channel });
+  await recallIs("the reader's own post alone, at the next position, is a complete window",
+    beforeOwn, [alone.seq], { dropped: false, texts: [], seqs: [] });
+
+  const beforePair = await save("g2 saved");
+  const own = await reader.multicastWithAck("g2 own", { channel });
+  const after = await other.multicastWithAck("g2 peer", { channel });
+  await recallIs("the reader's own post, then a peer's post, is a complete window",
+    beforePair, [own.seq, after.seq], { dropped: false, texts: ["g2 peer"], seqs: [after.seq] });
+
+  // The peer publishes on its own subject, under its own grant, a post whose `from.id` names the
+  // writer, so the read fetches it and refuses it on the sender check.
+  const beforeRefused = await save("g3 saved");
+  const wire = await connect({ servers, ...standaloneConnectOpts({ creds: peer.creds, tls: false }) });
+  let refusedSeq: number;
+  try {
+    refusedSeq = (await jetstream(wire).publish(
+      pluginChannelSubject(space, peer.owner, peer.actor, channel),
+      JSON.stringify({ id: randomUUID(), ts: Date.now(), space, channel,
+        from: { id: sender.principal, name: "recall-writer" }, parts: [{ kind: "text", text: "g3 mismatched sender" }] }),
+    )).seq;
+  } finally {
+    await wire.close();
+  }
+  const behind = await other.multicastWithAck("g3 peer", { channel });
+  await recallIs("a post refused on its sender, then a peer's post, is a complete window",
+    beforeRefused, [refusedSeq, behind.seq], { dropped: false, texts: ["g3 peer"], seqs: [behind.seq] });
+
+  // Paired with the first cell: the same own-only read, with the position before it removed. The cap
+  // is per sender, so the reader's second post displaces its first.
+  const beforeHole = await save("g4 saved");
+  await setHistoryLimit(jsm, space, "plugin-history", { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 1 },
+    { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 100 });
+  const displaced = await reader.multicastWithAck("g4 own, displaced", { channel });
+  const kept = await reader.multicastWithAck("g4 own, retained", { channel });
+  await recallIs("the reader's own post alone, above a removed position, is possible loss",
+    beforeHole, [displaced.seq, kept.seq], { dropped: true, texts: [], seqs: [] });
+
+  // The returned rows are contiguous and the hole is above them, between two fetched positions.
+  const beforeMiddle = await save("g5 saved");
+  const survivor = await other.multicastWithAck("g5 peer", { channel });
+  const gone = await reader.multicastWithAck("g5 own, displaced", { channel });
+  const last = await reader.multicastWithAck("g5 own, retained", { channel });
+  await recallIs("a removed position between a returned post and an unreturned one is possible loss",
+    beforeMiddle, [survivor.seq, gone.seq, last.seq], { dropped: true, texts: ["g5 peer"], seqs: [survivor.seq] });
 
   console.log(`\nPLUGIN CHANNEL RECALL ${failed === 0 ? "OK ✅" : "FAILED ❌"}  (${passed} passed, ${failed} failed)`);
   console.log(`COTAL_SMOKE_SENTINEL cells=${passed + failed} passed=${passed} failed=${failed}`);
