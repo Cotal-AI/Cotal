@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { epDescribeAllGrantRow, epGoalProgressGrantRow, epJournalGrantRow, epRequestGrantRows, permissionsFor, subjectPatternCovers, type EpCaller } from "@cotal-ai/core";
 import {
   accessInput, addAgent, addPerson, addRule, agent, agentId, channelId, channelPattern,
-  emptyFixture, person, standing, type Fixture,
+  emptyFixture, launch, person, standing, type Fixture,
 } from "./_access-lowering-fixture.js";
 import {
   compareSnapshots, cutEffect,
@@ -131,8 +131,8 @@ function cellB2(ck: Ck): void {
   standing(tf, agent(tx), "tags", { kind: "channel", pattern: "lab.>" });
   const tags = resultEffect(effect(tf, to, tx, "tags", channelPattern("lab.>")));
   ck.eq("a tags-only loss is decision-only and has no channel row", tags.principals.map(item => [item.change, item.lists.read.patterns]), [["decision-only", []]]);
-  const access = resultEffect(effect(w.f, w.owner, w.target, "access", agentId(w.other)));
-  ck.ok("an access loss that removes a read supplier is read-narrowed only when rows are lost", access.principals.every(item => item.readNarrowed === false));
+  ck.eq("the same lab cut on a principal without the grant lists nobody",
+    effect(tf, to, addAgent(tf, to), "tags", channelPattern("lab.>")), { kind: "effect", changed: false, principals: [] });
   const af = emptyFixture(), ao = addPerson(af), at = addAgent(af, ao), ax = addAgent(af, ao);
   standing(af, person(ao), "read", { kind: "channel", pattern: "work.>" });
   standing(af, agent(at), "read", { kind: "channel", pattern: "work.>" });
@@ -164,6 +164,13 @@ function cellB2(ck: Ck): void {
   ck.ok("the lab cut lists the holder and not the principal without the grant", labCut.principals.some(item =>
     item.principal.kind === "agent" && item.principal.agentUid === lx) && !labCut.principals.some(item =>
     item.principal.kind === "agent" && item.principal.agentUid === ly));
+  const patterns = emptyFixture(), po = addPerson(patterns), px = addAgent(patterns, po);
+  standing(patterns, agent(px), "read", { kind: "channel", pattern: "team.*" });
+  const narrow = records(patterns);
+  standing(patterns, agent(px), "read", { kind: "channel", pattern: "team.>" });
+  const wider = compareSnapshots(narrow, records(patterns), facts(patterns));
+  ck.ok("a new wider pattern covering unrecorded names is refused as narrowing",
+    wider.kind === "refused" && wider.finding.check === "narrowing" && wider.finding.item === "team.>");
 }
 
 function cellB2b(ck: Ck): void {
@@ -267,7 +274,7 @@ function cellB2c(ck: Ck): void {
     ],
     deny: [],
   };
-  const instanceFacts = withRequestRows(f, x, beforeCalls, afterCalls);
+  const instanceFacts: CutComparisonFacts = { ...withRequestRows(f, x, beforeCalls, afterCalls), boundEndpoints: [endpoint] };
   const tRows: CutRequestRows = { allow: [{ subject: rows.inst1, suppliers: [call1] }], deny: [] };
   const otherRows: CutRequestRows = { allow: [{ subject: rows.inst2, suppliers: [call2] }], deny: [] };
   const withAuthors = (map: ReadonlyMap<string, CutRequestRows>): ReadonlyMap<string, CutRequestRows> =>
@@ -287,7 +294,7 @@ function cellB2c(ck: Ck): void {
     { kind: "effect", changed: false, principals: [] });
 
   const forbidden = lowerRequestRows("cut", owner, caller, all, one);
-  const forbidLoss = resultEffect(compareSnapshots(base, base, withRequestRows(f, x, none, forbidden)));
+  const forbidLoss = resultEffect(compareSnapshots(base, base, { ...withRequestRows(f, x, none, forbidden), boundEndpoints: [endpoint] }));
   ck.eq("a call forbid takes class, journal and the named instance and leaves the other instance",
     forbidLoss.principals[0]?.lists.requestRows.allow.map(row => row.subject), [rows.inst2]);
 
@@ -350,13 +357,15 @@ function cellB2d(ck: Ck): void {
   const readCapability = progress.replace(".goal.", ".read.");
   const both: CutRequestRows = { allow: [{ subject: progress, suppliers: [spawn, launch] }], deny: [] };
   const oneLeft: CutRequestRows = { allow: [{ subject: progress, suppliers: [launch] }], deny: [] };
-  const oneLost = compareSnapshots(before, before, withEventRows(f, x, both, oneLeft));
+  const eventFacts = (left: CutRequestRows, right: CutRequestRows): CutComparisonFacts =>
+    ({ ...withEventRows(f, x, left, right), boundEndpoints: [endpoint] });
+  const oneLost = compareSnapshots(before, before, eventFacts(both, oneLeft));
   ck.eq("one of two event-read suppliers can stop while the row stays", oneLost, { kind: "effect", changed: false, principals: [] });
 
   const rule = forbid(f, owner, other, "access", agentId(x));
   f.rules.pop();
   const after = { ...before, rules: [...before.rules, rule] };
-  const lastLost = resultEffect(compareSnapshots(before, after, withEventRows(f, x, oneLeft, { allow: [], deny: [] })));
+  const lastLost = resultEffect(compareSnapshots(before, after, eventFacts(oneLeft, { allow: [], deny: [] })));
   const changed = lastLost.principals.find(item => item.principal.kind === "agent" && item.principal.agentUid === x);
   ck.eq("the last supplier lost by a cap loss narrows without read-narrowing",
     [changed?.change, changed?.readNarrowed], ["narrowed", false]);
@@ -365,7 +374,7 @@ function cellB2d(ck: Ck): void {
     { subject: progress, suppliers: [launch] }, { subject: readCapability, suppliers: ["capability"] },
   ], deny: [] };
   const readStays: CutRequestRows = { allow: [{ subject: readCapability, suppliers: ["capability"] }], deny: [] };
-  const separate = resultEffect(compareSnapshots(before, after, withEventRows(f, x, withRead, readStays)));
+  const separate = resultEffect(compareSnapshots(before, after, eventFacts(withRead, readStays)));
   const separateX = separate.principals.find(item => item.principal.kind === "agent" && item.principal.agentUid === x);
   ck.eq("an independent read-capability row stays while the call row is lost",
     separateX?.lists.eventReadRows.allow.map(item => item.subject), [readCapability]);
@@ -416,6 +425,13 @@ function cellB3(ck: Ck): void {
   ));
   ck.ok("an access cut on T over X removes its supplied request row", callLoss.principals.some(item =>
     item.principal.kind === "agent" && item.principal.agentUid === x && item.lists.requestRows.allow.length === 0));
+  const tags = emptyFixture(), tagOwner = addPerson(tags), tagT = addAgent(tags, tagOwner), tagX = addAgent(tags, tagOwner, [tagT]);
+  standing(tags, person(tagOwner), "tags", { kind: "agent" });
+  standing(tags, agent(tagT), "tags", { kind: "agent" });
+  launch(tags, agent(tagX), "tags", { kind: "agent" });
+  const tagsLoss = resultEffect(effect(tags, tagOwner, tagT, "tags", { kind: "agent" }));
+  ck.ok("T losing tags on every agent explains X losing tags on T", tagsLoss.principals.some(item =>
+    item.principal.kind === "agent" && item.principal.agentUid === tagX && item.change === "decision-only"));
 }
 
 function cellB4(ck: Ck): void {
@@ -450,16 +466,21 @@ function wideningPair(): { before: CutRecords; after: CutRecords; facts: CutComp
   addRule(f, { who: agentId(target), action: "read", which: channelId("team.a.1"), effect: "may", author: agent(other), authorOwner: owner });
   forbid(f, owner, t, "read", channelPattern("team.a.>"));
   const before = records(f);
-  forbid(f, owner, other, "read", channelId("team.a.1"));
+  forbid(f, owner, target, "read", channelId("team.a.1"));
   return { before, after: records(f), facts: facts(f) };
 }
 
 function cellB5(ck: Ck): void {
   const w = wideningPair();
-  const refused = compareSnapshots(w.before, w.after, w.facts);
+  const cut = w.after.rules[w.after.rules.length - 1];
+  if (cut === undefined) throw new Error("the widening pair carries no cut");
+  const refused = cutEffect({ ...w.before, ...w.facts, rule: cut });
   ck.ok("a cut that makes the wide row appear is refused", refused.kind === "refused" && refused.finding.item === "team.>");
-  ck.eq("control: the same pair with the wide source retained is unchanged",
-    compareSnapshots(w.before, w.before, w.facts), { kind: "effect", changed: false, principals: [] });
+  const control = emptyFixture(), co = addPerson(control), cx = addAgent(control, co);
+  standing(control, agent(cx), "read", { kind: "channel", pattern: "team.>" });
+  const passes = effect(control, co, cx, "read", channelPattern("team.>"));
+  ck.ok("control: the cut on the whole pattern narrows X", passes.kind === "effect" && passes.principals.some(item =>
+    item.principal.kind === "agent" && item.principal.agentUid === cx && item.change === "narrowed"));
 }
 
 function cellB6(ck: Ck): void {
@@ -496,6 +517,22 @@ function cellB7(ck: Ck): void {
   const before = records(f), after: CutRecords = { ...before, rules: before.rules.filter(rule => rule.effect !== "may") };
   const refused = compareSnapshots(before, after, facts(f));
   ck.ok("the same payload loss without a cap cause is refused", refused.kind === "refused" && refused.finding.list === "foreignPayloadRows");
+  const second = emptyFixture(), o = addPerson(second), foreignOwner = addPerson(second);
+  const s = addAgent(second, o), mid = addAgent(second, o), leaf = addAgent(second, o);
+  const exact = `events.${foreignOwner}.bot`;
+  standing(second, person(o), "read", { kind: "channel", id: exact });
+  standing(second, agent(s), "read", { kind: "channel", id: exact });
+  standing(second, agent(s), "access", { kind: "agent", id: mid });
+  standing(second, person(o), "access", { kind: "agent", id: mid });
+  standing(second, person(o), "read", { kind: "channel", pattern: "events.>" });
+  addRule(second, { who: agentId(mid), action: "read", which: channelId(exact), effect: "may", author: agent(s), authorOwner: o });
+  addRule(second, { who: agentId(leaf), action: "read", which: channelId(exact), effect: "may", author: agent(mid), authorOwner: o });
+  standing(second, agent(mid), "read", { kind: "channel", pattern: "events.>" });
+  standing(second, agent(leaf), "read", { kind: "channel", pattern: "events.>" });
+  const chainLoss = resultEffect(effect(second, o, s, "access", agentId(mid)));
+  ck.ok("payload-authority loss propagates through an exact rule chain", [mid, leaf].every(uid =>
+    chainLoss.principals.some(item => item.principal.kind === "agent" && item.principal.agentUid === uid
+      && item.lists.foreignPayloadRows.length === 0 && item.lists.read.patterns.includes("events.>"))));
 }
 
 const many = (n: number): string[] => Array.from({ length: n }, (_, i) => `p${i}.>`);
@@ -509,7 +546,8 @@ function cellB8(ck: Ck): void {
   f.grants.pop();
   ck.eq("one pattern fewer completes", compareSnapshots(records(f), records(f), facts(f)), { kind: "effect", changed: false, principals: [] });
   const missingActors = { ...facts(f), ownerActors: new Map<string, readonly string[]>() };
-  ck.ok("a missing actor entry is unreadable", compareSnapshots(records(f), records(f), missingActors).kind === "refused");
+  const missingActor = compareSnapshots(records(f), records(f), missingActors);
+  ck.ok("a missing actor entry is unavailable", missingActor.kind === "refused" && missingActor.reply.error.code === "unavailable");
   const complete = records(f);
   const noInstances: CutRecords = {
     rules: complete.rules,
@@ -519,7 +557,8 @@ function cellB8(ck: Ck): void {
     grants: complete.grants,
     pluginChannelsEnabled: complete.pluginChannelsEnabled,
   };
-  ck.ok("a missing instance list is unreadable", compareSnapshots(noInstances, noInstances, facts(f)).kind === "refused");
+  const missingInstance = compareSnapshots(noInstances, noInstances, facts(f));
+  ck.ok("a missing instance list is unavailable", missingInstance.kind === "refused" && missingInstance.reply.error.code === "unavailable");
   ck.ok("empty actor and instance lists are readable", compareSnapshots(records(f), records(f), facts(f)).kind === "effect");
   const noRequestBefore = facts(f);
   const missingBefore: CutComparisonFacts = { ...noRequestBefore, suppliedRows: { ...noRequestBefore.suppliedRows, before: new Map() } };
@@ -565,12 +604,12 @@ function cellB9(ck: Ck): void {
   ck.ok("a standing grant removed without a cause fails exactness and names the item",
     removed.kind === "refused" && removed.finding.check === "exactness" && removed.finding.item.includes("removed"));
   const ruleFixture = emptyFixture(), ro = addPerson(ruleFixture), rx = addAgent(ruleFixture, ro);
-  standing(ruleFixture, person(ro), "tags", { kind: "agent", id: rx });
+  standing(ruleFixture, person(ro), "read", { kind: "channel", id: "added" });
   const noRule = records(ruleFixture);
-  addRule(ruleFixture, { who: agentId(rx), action: "tags", which: agentId(rx), effect: "may-not", author: person(ro), authorOwner: ro });
+  addRule(ruleFixture, { who: agentId(rx), action: "read", which: channelId("added"), effect: "may", author: person(ro), authorOwner: ro });
   const withRule = records(ruleFixture);
-  const gained = compareSnapshots(withRule, noRule, facts(ruleFixture));
-  ck.ok("removing a forbid that only adds a decision fails narrowing and names the item",
+  const gained = compareSnapshots(noRule, withRule, facts(ruleFixture));
+  ck.ok("adding a may rule that only adds a decision fails narrowing and names the item",
     gained.kind === "refused" && gained.finding.check === "narrowing" && gained.finding.item.includes(rx));
   ck.eq("control: restoring the standing grant gives no change", compareSnapshots(before, before, facts(f)), { kind: "effect", changed: false, principals: [] });
   ck.eq("control: restoring the rule gives no change", compareSnapshots(withRule, withRule, facts(ruleFixture)), { kind: "effect", changed: false, principals: [] });
@@ -591,17 +630,20 @@ function cellB10(ck: Ck): void {
 
 function cellB11(ck: Ck): void {
   const w = world(), before = records(w.f);
+  addRule(w.f, { who: agentId(w.target), action: "read", which: channelId("first"), effect: "may-not", author: person(w.owner), authorOwner: w.owner });
+  addRule(w.f, { who: agentId(w.other), action: "post", which: channelId("second"), effect: "may-not", author: person(w.owner), authorOwner: w.owner });
+  const withRules = records(w.f);
   const rule = forbid(w.f, w.owner, w.target, "read", channelId("changed"));
   w.f.rules.pop();
   const shuffled: CutRecords = {
-    ...before,
-    rules: [...before.rules].reverse(),
-    people: [...before.people].reverse(),
-    agents: [...before.agents].reverse(),
-    grants: [...before.grants].reverse(),
+    ...withRules,
+    rules: [...withRules.rules].reverse(),
+    people: [...withRules.people].reverse(),
+    agents: [...withRules.agents].reverse(),
+    grants: [...withRules.grants].reverse(),
   };
   const original = JSON.stringify(before);
-  const input: CutEffectInput = { ...before, ...facts(w.f), rule };
+  const input: CutEffectInput = { ...withRules, ...facts(w.f), rule };
   const shuffledInput: CutEffectInput = { ...shuffled, ...facts(w.f), rule };
   ck.eq("the same cut on shuffled records gives the same changed principals", cutEffect(shuffledInput), cutEffect(input));
   ck.eq("the input is not changed", JSON.stringify(before), original);
