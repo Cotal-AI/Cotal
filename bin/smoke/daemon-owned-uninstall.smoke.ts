@@ -34,7 +34,8 @@
  * R4 is R1 with the dangling link made at systemctl show instead, after the unit's source was verified. `--dry-run` refuses symlink
  * CONFLICT with no native writes. Control: absent home without a swap, would-remove.
  * ROW lost home absent | dry run: would-remove | real: removed | native: stop, stop, disable | home: 0700 daemon.lock | unit and receipt: absent | intact control: would-remove, removed, stop, disable
- * ROW lost home empty | dry run and real: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed | native writes: none | home: 0755 empty | unit and saved receipt: unchanged
+ * ROW lost home empty | dry run and real: CONFLICT: The daemon folder is empty. Nothing was removed. | remedy: Run `cotal daemon install` to rebuild the local state. If it succeeds, run `cotal daemon uninstall` again. | native writes: none | home: 0755 empty | unit and saved receipt: unchanged | after following remedy: installed, removed
+ * ROW lost home empty with a changed unit | dry run and real: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed | remedy: none | native writes: none | home: 0755 empty | unit and saved receipt: unchanged
  * ROW lost home created before the lock | dry run: would-remove | real: CONFLICT: <home> changed after it was read; nothing was changed | native writes: none | home: 0755 empty | unit and saved receipt: unchanged
  * ROW lost home with an entry | dry run and real: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed | native writes: none | home: 0700 marker | unit and saved receipt: unchanged
  * ROW lost home with a foreign lock | dry run and real: CONFLICT: the daemon service has an unfinished repair; run `cotal daemon status` to finish it | native writes: none | home: 0700 service-repair.lock | unit and saved receipt: unchanged
@@ -44,7 +45,7 @@
  * The recording supervisor stops the exact fixture daemon and observes the unit and receipt at each native stop or disable.
  * The race hook creates the home immediately before uninstall's exclusive mkdir. The foreign lock is held by the live smoke
  * process, so both commands refuse it as an unfinished repair; neither command can use that lock as recovery evidence.
- * Check total: 31 (23 existing checks and 8 lost-home rows).
+ * Check total: 32 (23 existing checks and 9 lost-home rows).
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -69,7 +70,7 @@ import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
 if (process.platform !== "linux") skipSuite("owned uninstall: recording Linux supervisor required");
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const entry = join(repo, "bin/dist/cotal.js");
-const EXPECTED_CHECKS = 31;
+const EXPECTED_CHECKS = 32;
 let checks = 0;
 function pass(line: string): void { checks++; console.log(line); }
 
@@ -411,7 +412,7 @@ catch (error) { process.exit(error.status ?? 1); }
 for (const race of ["R1", "R2", "R3", "R4"] as const)
   pass(`ROW ${race} recovery race | ${recoveryRace(race, true)} | no-swap control: ${recoveryRace(race, false)}`);
 
-type LostUninstall = "absent" | "empty" | "created before the lock" | "with an entry" | "with a foreign lock" | "disable fails" | "disable fails with another file" | "unit changes after the stop" | "intact";
+type LostUninstall = "absent" | "empty" | "empty with a changed unit" | "created before the lock" | "with an entry" | "with a foreign lock" | "disable fails" | "disable fails with another file" | "unit changes after the stop" | "intact";
 
 const UNIT_CHANGE = "# changed by hand\n";
 
@@ -501,7 +502,9 @@ async function checkLostUninstall(kind: LostUninstall, fixture: ReturnType<typeo
   const receipt = join(home, "service-unit.json"), savedReceipt = intact ? receipt : join(folder, "service-unit.json");
   const receiptBytes = readFileSync(savedReceipt);
   if (!intact && !initiallyAbsent) mkdirSync(home, { mode: 0o700 });
-  if (kind === "empty") chmodSync(home, 0o755);
+  const empty = kind === "empty" || kind === "empty with a changed unit";
+  if (empty) chmodSync(home, 0o755);
+  if (kind === "empty with a changed unit") { source = Buffer.concat([source, Buffer.from("# changed by hand\n")]); writeFileSync(unit, source); }
   if (kind === "with an entry") writeFileSync(join(home, "marker"), "preserve me\n");
   const foreign = kind === "with a foreign lock" ? acquireLock(join(home, "service-repair.lock")) : undefined;
   try {
@@ -514,10 +517,12 @@ async function checkLostUninstall(kind: LostUninstall, fixture: ReturnType<typeo
     assert.deepEqual(existsSync(home) ? folderContents(home) : undefined, before);
     // A repair lock held by another live process is refused before the home is read.
     const refused = { code: "CONFLICT", message: foreign ? "the daemon service has an unfinished repair; run `cotal daemon status` to finish it"
-      : "the surviving daemon source does not match this installation's protected unit; nothing was changed" };
+      : kind === "empty" ? "The daemon folder is empty. Nothing was removed." : "the surviving daemon source does not match this installation's protected unit; nothing was changed" };
+    const remedy = kind === "empty" ? "Run `cotal daemon install` to rebuild the local state. If it succeeds, run `cotal daemon uninstall` again." : undefined;
     const outcome = (reply: ServiceReply) => reply.error ? `${reply.error.code}: ${reply.error.message}` : reply.result?.state;
     const refusal = `${refused.code}: ${refused.message}`;
     assert.equal(outcome(dry), initiallyAbsent || intact ? "would-remove" : refusal);
+    assert.equal(dry.error?.remedy, remedy);
     if (failsAfterStop) return await checkLostUninstallRetry(fixture, hooks, source, receiptBytes, exited, kind);
     const race = kind === "created before the lock", beforeReal = calls().length;
     const real = await invokeWhileReaping(["uninstall", "--yes"], race ? hooks.extraEnv : undefined);
@@ -540,6 +545,7 @@ async function checkLostUninstall(kind: LostUninstall, fixture: ReturnType<typeo
     }
     const expectedReal = race ? `CONFLICT: ${home} changed after it was read; nothing was changed` : refusal;
     assert.equal(outcome(real), expectedReal);
+    assert.equal(real.error?.remedy, remedy);
     assert.doesNotMatch(calls().slice(beforeReal), /"operation":"(?:stop|disable|daemon-reload)"/);
     assert.ok(!existsSync(hooks.trace) && daemon.exitCode === null && daemon.signalCode === null);
     assert.deepEqual(readFileSync(unit), source);
@@ -552,8 +558,20 @@ async function checkLostUninstall(kind: LostUninstall, fixture: ReturnType<typeo
       return `dry run: ${outcome(dry)} | real: ${outcome(real)} | native writes: none | home: 0755 empty | unit and saved receipt: unchanged`;
     }
     assert.deepEqual(folderContents(home), before);
-    const entries = kind === "empty" ? "0755 empty" : kind === "with an entry" ? "0700 marker" : "0700 service-repair.lock";
-    return `dry run and real: ${outcome(real)} | native writes: none | home: ${entries} | unit and saved receipt: unchanged`;
+    const entries = empty ? "0755 empty" : kind === "with an entry" ? "0700 marker" : "0700 service-repair.lock";
+    const row = `dry run and real: ${outcome(real)}${empty ? ` | remedy: ${real.error?.remedy ?? "none"}` : ""} | native writes: none | home: ${entries} | unit and saved receipt: unchanged`;
+    if (kind !== "empty") return row;
+    // The remedy, followed on the same folder while the daemon still runs. This fixture moved the old home aside. A deleted one
+    // leaves the daemon's lock file without a name, and only then does the daemon make it again.
+    unlinkSync(join(folder, "daemon.lock"));
+    const installed = invoke(["install"]);
+    assert.equal(installed.result?.state, "installed", installed.error?.message);
+    assert.ok(existsSync(receipt) && daemon.exitCode === null && daemon.signalCode === null, "the install restored the record and left the daemon running");
+    const removed = await invokeWhileReaping(["uninstall", "--yes"]);
+    assert.equal(removed.result?.state, "removed", removed.error?.message);
+    assert.ok(!existsSync(unit) && !existsSync(receipt));
+    await exited;
+    return `${row} | after following remedy: ${installed.result.state}, ${removed.result.state}`;
   } finally { foreign?.release(); }
 }
 
@@ -597,7 +615,7 @@ async function checkLostUninstallRetry(fixture: ReturnType<typeof linkedHomeFixt
 const recoveredStops = await lostUninstallTrial("absent");
 const intactStops = await lostUninstallTrial("intact");
 pass(`ROW lost home absent | dry run: would-remove | real: removed | native: ${recoveredStops} | home: 0700 daemon.lock | unit and receipt: absent | intact control: would-remove, removed, ${intactStops}`);
-for (const kind of ["empty", "created before the lock", "with an entry", "with a foreign lock", "disable fails", "disable fails with another file", "unit changes after the stop"] as const)
+for (const kind of ["empty", "empty with a changed unit", "created before the lock", "with an entry", "with a foreign lock", "disable fails", "disable fails with another file", "unit changes after the stop"] as const)
   pass(`ROW lost home ${kind} | ${await lostUninstallTrial(kind)}`);
 
 const barrierRoot = mkdtempSync(join(tmpdir(), "dou-lock-"));
