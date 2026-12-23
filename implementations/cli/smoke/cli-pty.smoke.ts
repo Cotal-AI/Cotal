@@ -113,6 +113,7 @@ try {
     );
   }
 
+  // Read each page as the terminal shows it: ConPTY sends cursor moves where cotal wrote line breaks.
   // Help fits the terminal: no line is wider than it, the usage breaks only between options, and a
   // flag column too wide to leave its descriptions 30 columns puts each description under its flag.
   const lines = (text: string) => text.split(/\r?\n/).filter((line) => line.trim() !== "");
@@ -129,9 +130,10 @@ try {
       ptys.push(pty);
       const s = session(pty);
       await until(() => s.exitCode !== undefined);
-      check(`${["cotal", ...argv].join(" ")} on a ${cols}-column terminal fits every line`, s.exitCode === 0 && fit(s.text(), cols).length === 0 && lines(s.text()).length > 10, fit(s.text(), cols));
+      const shown = await screen(s.raw, cols, 200);
+      check(`${["cotal", ...argv].join(" ")} on a ${cols}-column terminal fits every line`, s.exitCode === 0 && fit(shown, cols).length === 0 && lines(shown).length > 10, fit(shown, cols));
       if (argv[1] !== "spawn") continue;
-      const all = lines(s.text());
+      const all = lines(shown);
       const usage = usageOf(all);
       check(`on ${cols} columns its usage wraps only between options`, usage.length > 1 && usage.every((line, i) => line.split("[").length === line.split("]").length && (i === 0 ? /^ {2}\S/.test(line) : line.startsWith("  ["))), usage);
       const space = all.findIndex((line) => line.trimStart().startsWith("-s, --space <s>"));
@@ -153,7 +155,7 @@ try {
     ptys.push(pty);
     const s = session(pty);
     await until(() => s.exitCode !== undefined);
-    const all = lines(s.text());
+    const all = lines(await screen(s.raw, cols, 200));
     const examples = all.indexOf("Examples");
     const end = all.findIndex((line, i) => examples !== -1 && i > examples && /^\S/.test(line));
     const example = (i: number) => examples !== -1 && i > examples && (end === -1 || i < end) && all[i]!.startsWith("  cotal ");
@@ -244,10 +246,10 @@ try {
   ptys.push(failPty);
   const f = session(failPty);
   await until(() => f.exitCode !== undefined);
-  const failLines = lines(f.text());
+  const failLines = lines(await screen(f.raw, 40, 20));
   check(
     "a failure on a 40-column terminal wraps under its text",
-    f.exitCode === 2 && fit(f.text(), 40).length === 0 &&
+    f.exitCode === 2 && fit(failLines.join("\n"), 40).length === 0 &&
       ["cotal", "cotal.cmd", "pnpm cotal"].some((cli) => failLines.join("\n") === [
         "Request refused", "  You are not signed in, and no local", "  space is available.",
         "  Outcome", "    refused", "  Code", "    TARGET_NOT_FOUND", "Next", `  ${cli} login`,
@@ -351,7 +353,7 @@ try {
     ptys.push(pty);
     const s = session(pty);
     await until(() => s.exitCode !== undefined);
-    check(`cotal help under ${label} is ${colored ? "colored" : "not colored"}`, s.exitCode === 0 && /\x1b\[[0-9;]*m/.test(s.raw) === colored && s.text().includes("cotal"), JSON.stringify(s.raw.slice(0, 200)));
+    check(`cotal help under ${label} is ${colored ? "colored" : "not colored"}`, s.exitCode === 0 && /\x1b\[[0-9;]*[1-9][0-9;]*m/.test(s.raw) === colored && s.text().includes("cotal"), JSON.stringify(s.raw.slice(0, 200)));
   }
 
   // Each stream is colored only when it is a terminal, so with stdout or stderr in a file the stream
@@ -420,8 +422,9 @@ try {
   ptys.push(showPty);
   const shownCard = session(showPty);
   await until(() => shownCard.exitCode !== undefined);
+  // ConPTY clears its screen and sets its own title before it shows any output.
   check("personas show on a terminal escapes the file's control characters",
-    shownCard.exitCode === 0 && !/\x1b\]0;|\x07|\x1b\[2J/.test(shownCard.raw) && shownCard.raw.includes("body \\u001b]0;PWN\\u0007\\u001b[2JB"), JSON.stringify(shownCard.raw.slice(-300)));
+    shownCard.exitCode === 0 && !shownCard.raw.includes("\x1b]0;PWN") && !/\x1b\]0;|\x07|\x1b\[2J/.test(shownCard.raw.slice(shownCard.raw.indexOf("subscribe: []"))) && shownCard.raw.includes("body \\u001b]0;PWN\\u0007\\u001b[2JB"), JSON.stringify(shownCard.raw.slice(-300)));
   const card = await screen(shownCard.raw, 120, 32);
   check("the terminal displays the persona's path and complete escaped source",
     shownCard.exitCode === 0 && card === `${join(catalog, ".cotal", "agents", "evb.md")}\n---\nname: evb\nsubscribe: []\n---\nbody \\u001b]0;PWN\\u0007\\u001b[2JB`, card);
