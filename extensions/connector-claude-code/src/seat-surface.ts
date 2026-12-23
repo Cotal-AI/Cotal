@@ -19,6 +19,8 @@ export interface ClaudeSupervisorSurface {
   notifyChannel(params: { content: string; meta: Record<string, string> | { kind: string } }): Promise<void>;
   warn(msg: string): void;
   onLatchCleared(): void;
+  /** The mesh refused this session's start for good, so the session ends. */
+  startRefused(error: unknown): void;
 }
 
 export interface ClaudeWorkerHandle {
