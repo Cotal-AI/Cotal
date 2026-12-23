@@ -187,10 +187,10 @@ function unacceptedRequest(record: SavedIdentity): string {
 }
 
 /** What one creation answer proves. A selection refusal, a recorded denial, expiry or cap refusal,
- *  and a pending approval each prove that nothing was issued. So does HTTP 400 to the `only` copy ever
- *  sent. To a replay it does not: an earlier copy may have been issued before the authority changed what
- *  it accepts. Any other answer than an exact issued identity leaves the outcome unknown, so it throws
- *  and the request stays saved. */
+ *  and a pending approval each prove that nothing was issued. A JSON HTTP 400 answer to the `only` send
+ *  this client made of the request also ends it. After a replay it does not, since the outcome of the
+ *  earlier send is unknown. Any other answer than an exact issued identity leaves the outcome unknown,
+ *  so it throws and the request stays saved. */
 function creationOutcome(
   record: SavedIdentity, authority: ConversationAuthority, response: { status: number; body: unknown }, what: "creation" | "recovery",
   heldName = HELD_APPROVAL_NAME, only = false,
