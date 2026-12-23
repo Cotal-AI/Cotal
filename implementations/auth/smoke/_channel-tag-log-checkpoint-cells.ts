@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
-import type { ChannelTagEntryStore } from "../src/channel-tag-store.js";
+import { recoverChannelTagEntries, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 import { decide, fixture, operationId, person, pin, policyModule, reply, type Fixture } from "./_channel-tag-decision-fixture.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -86,7 +86,57 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
     const snapshot = await f.pinnedStore.read();
     assert(snapshot);
     assert.equal(f.pinnedStore.ownsTerminal?.(snapshot, original.attempt), true);
+    const second = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
+    const secondSnapshot = await second.read();
+    assert(secondSnapshot);
+    assert.equal(second.ownsTerminal?.(secondSnapshot, original.attempt), false, "another binding does not own the compacted marker");
   } finally { await f.close(); }
+
+  const excluded = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 10 });
+  try {
+    const { f: overtaken } = excluded;
+    assert(policyModule && overtaken.pinnedStore);
+    const original = await overtaken.register(person, "7"), basis = await pin(overtaken);
+    assert(basis);
+    const other = await policyModule.openChannelTagPolicyStore({ ...overtaken.openOptions, ...overtaken.inspector });
+    const nc = overtaken.writer.nc, request = nc.request;
+    let marker: Awaited<ReturnType<ChannelTagEntryStore["read"]>> = undefined;
+    overtaken.placementAuthority.beforeAccept = async cut => { if (cut.kind === "save") marker = await other.read(); };
+    nc.request = async function(subject, data, options) {
+      if (subject === overtaken.subject && options?.headers?.get(eventHeader)?.startsWith("save:")) {
+        assert(marker);
+        assert.equal(await other.append(marker, { ...marker.head, fence: marker.head.fence + 1 }), "landed");
+      }
+      return request.call(this, subject, data, options);
+    };
+    try { assert.equal((await decide(overtaken, original, basis)).kind, "unresolved"); }
+    finally { nc.request = request; overtaken.placementAuthority.beforeAccept = undefined; }
+    const ticket = overtaken.abandoned[0];
+    assert(ticket);
+    assert.equal(await pinnedChannelTagAuthority(basis)?.inspectSaveAttempt?.(ticket), "excluded", "exactly one successor excludes the Save");
+    for (let count = 0; count < 4; count++) await appendControl(overtaken.pinnedStore);
+    assert.equal(await pinnedChannelTagAuthority(basis)?.inspectSaveAttempt?.(ticket), "excluded", "the compacted proof keeps the exclusion");
+  } finally { await excluded.f.close(); }
+
+  for (const compact of [false, true]) {
+    const recovered = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: compact ? 12 : 64 });
+    try {
+      const { f: stopped } = recovered;
+      assert(stopped.pinnedStore);
+      const original = await stopped.register(person, "7"), basis = await pin(stopped);
+      stopped.loseOwner();
+      assert.equal((await decide(stopped, original, basis)).kind, "unresolved");
+      const time = stopped.placementAuthority.read(), ticket = stopped.abandoned[0];
+      assert(time && ticket);
+      stopped.placementAuthority.witness.certifyDrained((await stopped.read()).position + 1, time.epoch);
+      assert.equal(await recoverChannelTagEntries(stopped.pinnedStore, ticket), "owed");
+      if (compact) for (let count = 0; count < 4; count++) await appendControl(stopped.pinnedStore);
+      const snapshot = await stopped.pinnedStore.read();
+      assert(snapshot);
+      assert.notEqual(snapshot.head.registrations[original.key]?.terminal?.kind, "stored");
+      assert.equal(stopped.pinnedStore.ownsTerminal?.(snapshot, original.attempt), false);
+    } finally { await recovered.f.close(); }
+  }
 }
 
 async function retainedAccounting(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -112,6 +162,25 @@ async function roomBound(broker: HostedAuthFixture, account: HostedAuthAccount) 
     assert.deepEqual(await f.read(), before);
     assert.equal(before.head.registrations[original.key]?.attempt, original.attempt);
   } finally { await f.close(); }
+}
+
+async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  // STAND-IN: the retained-old-entry branch cannot be reached on a live broker after an acknowledged rollup.
+  // These two bounds exercise the same admission arithmetic after the real broker removes the prefix.
+  for (const limit of [{ maxRetainedMessages: 6 }, { maxRetainedBytes: 38_000 }]) {
+    const f = await fixture(broker, account, { maxHeadBytes: 8192, ...limit });
+    try {
+      assert(f.pinnedStore);
+      await appendControl(f.pinnedStore);
+      await appendControl(f.pinnedStore);
+      await appendControl(f.pinnedStore);
+      const before = await f.pinnedStore.read();
+      assert(before);
+      assert.equal(await f.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "moved");
+      assert.equal(await appendControl(f.pinnedStore), before.revision + 2, "the next control lands after the checkpoint removal");
+      assert((await kinds(f)).state.messages <= ("maxRetainedMessages" in limit ? limit.maxRetainedMessages : 6));
+    } finally { await f.close(); }
+  }
 }
 
 async function exactCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -156,7 +225,10 @@ export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAc
     ["a compact log admits more completed work than its retained limit", () => continuingLog(broker, account)],
     ["a checkpoint preserves the head and becomes the first retained record", () => oneCheckpoint(broker, account)],
     ["a stored result and its owner remain proved across a checkpoint", () => savedResult(broker, account)],
-    ["retained accounting follows the broker after checkpoint removal", () => retainedAccounting(broker, account)],
+    ["missing removal and retained accounting keep the next checkpoint bounded", async () => {
+      await retainedAccounting(broker, account);
+      await oneMissedRemoval(broker, account);
+    }],
     ["registration room keeps promised, control and checkpoint berths", () => roomBound(broker, account)],
     ["the checkpoint carries the exact closed body and rollup header", () => exactCheckpoint(broker, account)],
     ["an open Save marker prevents checkpointing for another registration", () => openMarkerBlocksCheckpoint(broker, account)],

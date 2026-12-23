@@ -220,7 +220,7 @@ function pointBefore(bound: LogBinding, checkpoint: RequestCheckpoint): RequestL
     revision: checkpoint.before.revision, floor: checkpoint.before.floor });
 }
 
-function startCheckpoint(bound: LogBinding, message: StoredMsg): RequestLogHistory {
+function startCheckpoint(bound: LogBinding, message: StoredMsg, retained: number, spent: number): RequestLogHistory {
   const header = message.header, id = header?.get("Nats-Msg-Id"), event = decodeLogEvent(header?.get(transitionHeader) ?? "");
   const checkpoint = decodeCheckpoint(Buffer.from(message.data).toString(), bound.placement.incarnation);
   if (!id?.startsWith(`${bound.placement.incarnation}:`) || !isTagAttemptId(id.slice(bound.placement.incarnation.length + 1))
@@ -236,8 +236,7 @@ function startCheckpoint(bound: LogBinding, message: StoredMsg): RequestLogHisto
   const before = pointBefore(bound, checkpoint);
   const point = pointFor(bound, checkpoint.head, id, message.data, header.toString(), before);
   const rows = new Map(checkpoint.rows.map(({ attempt, ...row }) => [attempt, row]));
-  const history: RequestLogHistory = { snapshot, points: [before, point],
-    spent: message.data.byteLength + Buffer.byteLength(header.toString()) + bound.overhead, retained: 1, rows };
+  const history: RequestLogHistory = { snapshot, points: [before, point], spent, retained, rows };
   // The checkpoint body cannot show that its rows came from the removed entries. The writer compares them before publish and the witness attests these bytes.
   return history;
 }
@@ -251,11 +250,12 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
   }
   let history: RequestLogHistory | undefined;
   try {
-    const retained: StoredMsg[] = [];
+    const retained: StoredMsg[] = [], charges: number[] = [];
     for (let seq = first_seq; seq <= last_seq; seq++) {
       const message = await bound.manager.streams.getMessage(bound.stream, { seq });
       if (!message) throw new Error("missing leader message");
       retained.push(message);
+      charges.push(message.data.byteLength + Buffer.byteLength(message.header?.toString() ?? "") + bound.overhead);
     }
     let start = retained.findLastIndex(message => decodeLogEvent(message.header?.get(transitionHeader) ?? "")?.kind === "checkpoint");
     if (start < 0) start = retained[0]?.seq === 1 ? 0 : -1;
@@ -263,7 +263,8 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
     const first = retained[start];
     if (!first) throw new Error("retained history start is missing");
     const event = decodeLogEvent(first.header?.get(transitionHeader) ?? "");
-    if (event?.kind === "checkpoint") history = startCheckpoint(bound, first);
+    if (event?.kind === "checkpoint") history = startCheckpoint(bound, first, start + 1,
+      charges.slice(0, start + 1).reduce((sum, charge) => sum + charge, 0));
     else {
       history = { points: [], spent: 0, retained: 0, rows: new Map(), snapshot: undefined };
       decodeMessage(bound, history, first);
@@ -277,10 +278,8 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
   const latest = await inspectRequestLog(bound);
   logTime(bound);
   if (!history || latest.state.first_seq !== first_seq || latest.state.messages !== messages || latest.state.last_seq !== last_seq
-    || latest.state.bytes !== bytes || start === 0 && (history.spent !== bytes || history.retained !== messages)
+    || latest.state.bytes !== bytes || history.spent !== bytes || history.retained !== messages
     || !bound.proofs.witness.check(history.points, bound.epoch)) throw new ChannelTagStoreUnavailable("checkpoint cannot prove current history through possible suffix");
-  history.spent = bytes;
-  history.retained = messages;
   return history;
 }
 
