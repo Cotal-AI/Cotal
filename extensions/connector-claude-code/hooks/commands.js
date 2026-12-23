@@ -267,6 +267,7 @@ async function reloadPlugins($, commands, request, node) {
   try {
     after = await reloadRecord($);
   } catch {
+    // A live state-service failure stays uncertain; the plugin test kit cannot make `$.state.get` reject.
     await clearReload($, pending).catch(() => {});
     return { op: 'error', reason: RELOAD_UNCERTAIN };
   }
