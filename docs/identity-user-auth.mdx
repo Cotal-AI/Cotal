@@ -361,7 +361,8 @@ fully torn down before the new one takes the alias. A local file that cannot be 
 stop the rest of the teardown: the broker footprint is still deleted, the failure is reported, and
 the name stays held. If the auth service is unreachable or the standing-authority revoke fails,
 the despawn still stops the agent and *holds* the name. **A
-same-name `cotal spawn` re-drives the whole teardown** and finishes it. Retrying the despawn has no
+same-name `cotal spawn` re-drives the whole teardown** and finishes it. While the name stays held, the
+refused spawn quotes why the latest attempt failed, and the manager logs it. Retrying the despawn has no
 effect because the agent is already stopped. The operator copy tells you to recover the stack
 (`cotal supervise`) rather than reusing the name over an unretired predecessor.
 
