@@ -1,15 +1,8 @@
 import { applicationName, shownAgentName } from "./agents";
 import { progressCopy } from "./action-progress";
-import { approvalUrl, DaemonRefusal, isCotalCloudIdp, logoutFailureOutcome, type Request } from "./model";
+import { approvalUrl, DaemonRefusal, isCotalCloudIdp, logoutFailureOutcome, type LogoutAccount, type LogoutFile, type Request, type ReviewedLogout } from "./model";
 
-type LogoutMode = "ordinary" | "local" | "local-only";
-type LogoutAccount = { kind: "signed-in"; owner: string } | { kind: "absent" };
 type SpaceReview = { space: string; agents: { id: string; name: string; application: string }[] | null };
-export type LogoutFile = "account-spaces" | "meshes" | "daemon" | "session";
-export type ReviewedLogout = {
-  idp: string; mode: LogoutMode; account: LogoutAccount;
-  spaces: { space: string; agents: string[] | null }[];
-};
 type LogoutReview = Omit<ReviewedLogout, "spaces"> & { kind: "logout-review"; spaces: SpaceReview[] };
 type ReviewTarget = { provider: string; localFile?: LogoutFile };
 

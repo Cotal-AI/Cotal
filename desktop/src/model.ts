@@ -1,8 +1,14 @@
 import { SPACE_ACCESS_UNCONFIRMED, WITHDRAWAL_NEEDED } from "../../bin/daemon/account-state.js";
 import { CONNECTION_COPY, ROW_COPY, ROW_STATE, SILENCE_FIX, SURFACE_COPY, spacesNeedYouTitle, surfaceOf, type SurfaceCause } from "./surface-copy.js";
-import type { LogoutFile, ReviewedLogout } from "./logout-review";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+type LogoutMode = "ordinary" | "local" | "local-only";
+export type LogoutAccount = { kind: "signed-in"; owner: string } | { kind: "absent" };
+export type LogoutFile = "account-spaces" | "meshes" | "daemon" | "session";
+export type ReviewedLogout = {
+  idp: string; mode: LogoutMode; account: LogoutAccount;
+  spaces: { space: string; agents: string[] | null }[];
+};
 export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; reviewed?: ReviewedLogout; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; handover?: { target: string; until: number } };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
 /** One sentence family for a Mac copy that runs from a temporary place: setup's refusal and the update
