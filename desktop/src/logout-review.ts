@@ -1,5 +1,5 @@
 import { applicationName, shownAgentName } from "./agents";
-import { progressCopy } from "./action-progress";
+import { beginActionProgress, creditPress, progressCopy } from "./action-progress";
 import { approvalUrl, DaemonRefusal, isCotalCloudIdp, logoutFailureOutcome, type AccessTarget, type LogoutAccount, type LogoutFile, type Request, type ReviewedLogout } from "./model";
 
 type SpaceReview = { space: string; agents: { id: string; name: string; application: string }[] | null };
@@ -206,27 +206,37 @@ export function logoutReviewCopy(review: LogoutReview, localFile: LogoutFile | u
   return list ? `${base} Cotal couldn’t check which agents are running in ${list}. Any agents there stop too.` : base;
 }
 
-export function openLogoutQuestion(providerName: string, localOnly: boolean, reopened: boolean) {
+/** Open the question and return the sentence a reopened one starts with. */
+export function openLogoutQuestion(providerName: string, localOnly: boolean, reopened: boolean): string {
   const label = localOnly ? "Sign out on this computer only" : "Sign out";
   const warning = reopened ? `${reviewRequired} ` : "";
-  const checking = warning + progressCopy.reviewSignOut;
   document.getElementById("account-confirm-title")!.textContent = localOnly ? `${label}?` : `Sign out of ${providerName}?`;
-  document.getElementById("account-confirm-copy")!.textContent = checking;
+  document.getElementById("account-confirm-copy")!.textContent = warning.trimEnd();
   document.getElementById("account-confirm-spaces")!.replaceChildren();
   document.getElementById("account-confirm")!.textContent = label;
-  return { warning, checking };
+  return warning;
 }
+
+let endReviewProgress: (() => void) | undefined;
 
 export function renderAccountConfirmation(action: { kind: string; reviewed?: ReviewedLogout } | undefined, busy: boolean, signingIn: boolean): void {
   const checking = action?.kind === "logout" && !action.reviewed;
   const confirm = document.querySelector<HTMLButtonElement>("#account-confirm")!;
   confirm.disabled = busy || signingIn || checking;
-  if (checking) confirm.setAttribute("aria-describedby", "account-confirm-copy");
+  if (checking) confirm.setAttribute("aria-describedby", "action-progress");
   else confirm.removeAttribute("aria-describedby");
   document.querySelector<HTMLButtonElement>("#account-cancel")!.disabled = busy || signingIn;
   const region = document.getElementById("account-confirmation")!;
   region.hidden = !action;
   region.setAttribute("aria-busy", String(busy));
+  if (checking && !endReviewProgress) {
+    // The question hides the button that was pressed, so the sentence shows the spinner.
+    creditPress(undefined);
+    endReviewProgress = beginActionProgress(progressCopy.reviewSignOut, "account-confirm-copy");
+  } else if (!checking) {
+    endReviewProgress?.();
+    endReviewProgress = undefined;
+  }
 }
 
 function agentLabel(agent: { name: string; application: string }): string {

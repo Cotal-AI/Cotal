@@ -3848,12 +3848,13 @@ export const scenarios = [
       await page.click("#view-settings");
       await page.click("#settings-signout");
       if (fresh) await page.click("#account-confirm");
-      await page.waitForFunction(text => document.querySelector("#account-confirm-copy").textContent.includes(text), copy);
+      await page.waitForFunction(([id, text]) => document.getElementById(id)?.textContent.includes(text), [hold ? "action-progress" : "account-confirm-copy", copy]);
     },
     expect: async page => {
       assert.equal(await page.locator("#account-confirmation").isVisible(), true);
       assert.equal(await page.locator("#account-confirm").isDisabled(), !!hold);
-      assert.equal(await page.locator("#account-confirm").getAttribute("aria-describedby"), hold ? "account-confirm-copy" : null);
+      assert.equal(await page.locator("#account-confirm").getAttribute("aria-describedby"), hold ? "action-progress" : null);
+      assert.deepEqual(await page.locator("#account-confirmation [role='status']").evaluateAll(nodes => nodes.map(node => [node.id, node.hasAttribute("data-progress-spinner")])), hold ? [["action-progress", true]] : []);
       assert.equal(await page.locator("#account-cancel").isEnabled(), true);
       assert.equal(await page.evaluate(() => document.activeElement.id), fresh ? "account-confirm-title" : "account-cancel");
       assert.equal(await page.evaluate(() => window.__renderState.accountRequests.length), fresh ? 1 : 0);
