@@ -481,7 +481,7 @@ function wideFields(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "
   if (r.startupNotice) fields.push(["idle wake", `off: ${r.startupNotice}`]);
   if (r.startupDiagnostics) {
     const d = r.startupDiagnostics;
-    fields.push(["startup", [d.startupOutcome, `connector ${d.connectorVersion}`, d.harnessVersion ? `Claude ${d.harnessVersion}` : undefined,
+    fields.push(["startup", [d.startupOutcome ? `outcome ${d.startupOutcome}` : undefined, `connector ${d.connectorVersion}`, d.harnessVersion ? `Claude ${d.harnessVersion}` : undefined,
       d.promptMatched === undefined ? undefined : `prompt ${d.promptMatched ? "matched" : "not matched"}`,
       `command reader ${d.commandReaderAttached ? "attached" : "not attached"}`].filter(Boolean).join(" · ")]);
   }

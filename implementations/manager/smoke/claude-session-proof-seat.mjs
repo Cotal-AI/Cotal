@@ -80,6 +80,7 @@ const turns = [];
 let turning = false;
 let turnCount = 0;
 let dispatchCommandWake = () => {};
+let commandReaderSocket;
 const turn = async () => {
   if (turning || !started || !turns.length) return;
   turning = true;
@@ -132,7 +133,7 @@ if (commandReader) {
     const entry = readdirSync(commandDir).find((file) => file.startsWith(`${process.pid}-`) && file.endsWith(".sock"));
     if (!entry) return false;
     const route = join(commandDir, entry);
-    const reader = createConnection(route, () => reader.write(`${JSON.stringify({ op: "hello", mod: modVersion, claude: claudeVersion })}\n`));
+    const reader = commandReaderSocket = createConnection(route, () => reader.write(`${JSON.stringify({ op: "hello", mod: modVersion, claude: claudeVersion })}\n`));
     createInterface({ input: reader }).on("line", (line) => {
       const request = JSON.parse(line);
       if (request.op !== "wake") return;
@@ -165,8 +166,15 @@ const switching = setInterval(() => {
   transcript = transcriptOf(sessionId);
   hook({ hook_event_name: "SessionStart", source: "clear" });
 }, 100);
+const dropping = setInterval(() => {
+  if (!commandReaderSocket || !existsSync(join(process.cwd(), `drop-reader-${name}`))) return;
+  commandReaderSocket.destroy();
+  commandReaderSocket = undefined;
+  log({ commandReaderDropped: true });
+  clearInterval(dropping);
+}, 100);
 const keep = setInterval(() => {}, 1 << 30);
-const bye = () => { clearInterval(timer); clearInterval(switching); clearInterval(keep); mcp.kill("SIGTERM"); process.exit(0); };
+const bye = () => { clearInterval(timer); clearInterval(switching); clearInterval(dropping); clearInterval(keep); mcp.kill("SIGTERM"); process.exit(0); };
 process.on("SIGTERM", bye);
 process.on("SIGHUP", bye);
 mcp.on("exit", bye);

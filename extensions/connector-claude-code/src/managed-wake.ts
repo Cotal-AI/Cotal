@@ -41,11 +41,12 @@ export function managedWake(
     status,
     report(): void {
       const reader = feed()?.readerStatus();
+      const channel = channelActive();
       void agent.setCardMeta({ [CLAUDE_WAKE_META_KEY]: {
         connectorVersion: connectorVersion(), ...(reader?.claudeVersion ? { harnessVersion: reader.claudeVersion } : {}),
-        commandReader: reader?.attached ? "attached" : "not-attached",
+        commandReader: reader?.attached ? "attached" : "not-attached", channel: channel ? "active" : "off",
       } }).catch(() => {});
-      if (reader?.attached) {
+      if (reader?.attached || channel) {
         failureSince = undefined;
         if (conditionSet && agent.connected && agent.status !== "working") {
           conditionSet = false;
@@ -53,7 +54,7 @@ export function managedWake(
         }
         return;
       }
-      const reason = reader?.reason ?? "the command reader did not attach; idle wake depends on Claude channel admission";
+      const reason = reader?.reason ?? "the command reader did not attach and Claude channel admission is off";
       failureSince ??= Date.now();
       if (agent.connected) {
         conditionSet = true;

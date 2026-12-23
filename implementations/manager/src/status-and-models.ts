@@ -375,9 +375,10 @@ export class StatusAndModels {
       // The seat's own record first: `set-name` may have given it another display name than its alias.
       const seen = records.find((p) => this.parts.seatStop.isOwnPresence(a, p)) ?? roster.get(a.name);
       const presenceIdentityVerified = this.parts.seatStop.isOwnPresence(a, seen);
+      const currentOwnPresence = view.state === "current" && presenceIdentityVerified ? seen : undefined;
       const providerMeta = seen?.card.meta?.provider;
       const provider = typeof providerMeta === "string" && providerMeta ? providerMeta : undefined;
-      const wakeMeta = seen?.card.meta?.["ai.cotal.claude.idle-wake"];
+      const wakeMeta = currentOwnPresence?.card.meta?.["ai.cotal.claude.idle-wake"];
       const wakeFields = wakeMeta && typeof wakeMeta === "object" && !Array.isArray(wakeMeta) ? wakeMeta as Record<string, unknown> : undefined;
       const connectorVersionMeta = wakeFields?.connectorVersion;
       const harnessVersionMeta = wakeFields?.harnessVersion;
@@ -386,8 +387,7 @@ export class StatusAndModels {
       // `waiting` with `rate_limit` here, not a bare `waiting`. Absent when the connector reported none.
       // Projected field by field like `provider`: a malformed peer row must not fail this reply's schema.
       const reported = seen?.condition;
-      const condition =
-        reported && typeof reported.code === "string" && reported.code
+      const condition = (reported?.source !== "claude-idle-wake" || currentOwnPresence !== undefined) && typeof reported?.code === "string" && reported.code
           ? {
               code: reported.code,
               ...(typeof reported.source === "string" ? { source: reported.source } : {}),
@@ -395,12 +395,12 @@ export class StatusAndModels {
               ...(typeof reported.since === "number" && Number.isFinite(reported.since) ? { since: reported.since } : {}),
             }
           : undefined;
-      const liveWakeDiagnostics = reported?.source === "claude-idle-wake"
+      const liveWakeDiagnostics = currentOwnPresence?.condition?.source === "claude-idle-wake"
         ? { connectorVersion: typeof connectorVersionMeta === "string" ? connectorVersionMeta : a.startupDiagnostics?.connectorVersion ?? "unknown", commandReaderAttached: commandReaderMeta === "attached",
             ...(a.startupDiagnostics?.startupOutcome ? { startupOutcome: a.startupDiagnostics.startupOutcome } : {}),
             ...(a.startupDiagnostics?.promptMatched !== undefined ? { promptMatched: a.startupDiagnostics.promptMatched } : {}),
             ...(typeof harnessVersionMeta === "string" ? { harnessVersion: harnessVersionMeta } : {}),
-            ...(typeof reported.message === "string" && reported.message ? { commandReaderReason: reported.message } : {}) }
+            ...(typeof currentOwnPresence.condition.message === "string" && currentOwnPresence.condition.message ? { commandReaderReason: currentOwnPresence.condition.message } : {}) }
         : undefined;
       const currentWakeDiagnostics = commandReaderMeta === "attached"
         ? { connectorVersion: typeof connectorVersionMeta === "string" ? connectorVersionMeta : a.startupDiagnostics?.connectorVersion ?? "unknown",
@@ -409,8 +409,8 @@ export class StatusAndModels {
             ...(a.startupDiagnostics?.promptMatched !== undefined ? { promptMatched: a.startupDiagnostics.promptMatched } : {}),
             ...(typeof harnessVersionMeta === "string" ? { harnessVersion: harnessVersionMeta } : {}) }
         : liveWakeDiagnostics;
-      const liveStartupNotice = reported?.source === "claude-idle-wake" && typeof reported.message === "string"
-        ? `no proven idle wake: ${reported.message}` : undefined;
+      const liveStartupNotice = currentOwnPresence?.condition?.source === "claude-idle-wake" && typeof currentOwnPresence.condition.message === "string"
+        ? `no proven idle wake: ${currentOwnPresence.condition.message}` : undefined;
       // The seat's last harness-reported work progress (#618). `ts` is only its heartbeat, so a turn
       // that stopped advancing reads as an old `activeAt` beside a live process. Absent when none was reported.
       const activeAtReported = seen?.activeAt;

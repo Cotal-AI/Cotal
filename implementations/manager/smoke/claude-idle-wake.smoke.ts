@@ -23,7 +23,7 @@ import { bootDeliveryDaemon } from "./_boot-delivery.js";
 const observe = process.argv.includes("--observe");
 if (process.platform !== "linux") throw new Error("the scripted Claude observation needs the Linux pty runtime");
 
-type LogEntry = { seat?: string; hook?: string; reply?: string; channel?: unknown; commandWake?: boolean };
+type LogEntry = { seat?: string; hook?: string; reply?: string; channel?: unknown; commandWake?: boolean; commandReaderDropped?: boolean };
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 const here = dirname(fileURLToPath(import.meta.url));
@@ -54,7 +54,7 @@ try {
   writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
   chmodSync(claude, 0o700);
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
-  const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off"];
+  const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel"];
   for (const name of names) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -96,13 +96,15 @@ try {
   } else {
     const started = new Map<string, Awaited<ReturnType<Manager["startAgent"]>>>();
     for (const name of names) started.set(name, await manager.startAgent({ name, agent: "claude", events: false }));
-    for (const name of names.slice(0, 4)) assert.equal(started.get(name)?.ok, true, `${name} starts with a proven idle wake`);
+    for (const name of names.slice(0, 4)) assert.equal(started.get(name)?.ok, true, `${name} starts with an available idle-wake route`);
     assert.equal(started.get("idle-command-old-no-channel")?.ok, false);
     assert.match(started.get("idle-command-old-no-channel")?.error ?? "", /older than 2\.1\.330.*Upgrade Claude Code/s);
     assert.equal(started.get("idle-command-mismatch-no-channel")?.ok, false);
     assert.match(started.get("idle-command-mismatch-no-channel")?.error ?? "", /mod is 0\.0\.0-mismatch and the server is .*reload the plugin or restart the session/s);
     assert.equal(started.get("idle-no-channel-mods-off")?.ok, false);
     assert.match(started.get("idle-no-channel-mods-off")?.error ?? "", /command reader did not attach.*Enable Claude Code modules/s);
+    assert.equal(started.get("idle-channel-no-reader")?.ok, true, "a confirmed Channel needs no command reader");
+    assert.equal(started.get("idle-command-drop-no-channel")?.ok, true);
 
     for (const name of names.slice(0, 4)) assert.ok(await until(() => row(name)?.status === "idle", 10_000), `${name} is idle`);
     await sent("idle-command-no-channel", "one idle message");
@@ -130,13 +132,46 @@ try {
     const busy = entries().filter((entry) => entry.seat === "idle-command-busy");
     assert.equal(busy.filter((entry) => entry.commandWake).length, 2, "busy delivery waits for the next turn instead of interrupting");
 
-    type StatusRow = { name: string; startupDiagnostics?: { startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; harnessVersion?: string; connectorVersion: string } };
+    type StatusRow = { name: string; startupNotice?: string; condition?: { source?: string }; presenceIdentityVerified?: boolean; startupDiagnostics?: { startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; harnessVersion?: string; connectorVersion: string } };
+    const channelOnly = (manager as unknown as { list(): StatusRow[] }).list().find((item) => item.name === "idle-channel-no-reader")!;
+    assert.equal(channelOnly.startupDiagnostics?.startupOutcome, "confirmed");
+    assert.equal(channelOnly.startupDiagnostics?.commandReaderAttached, false);
+    assert.equal(channelOnly.startupNotice, undefined);
     const noChannelRows = (manager as unknown as { list(): StatusRow[] }).list().filter((item) => item.name === "idle-command-no-channel");
     assert.equal(noChannelRows[0]?.startupDiagnostics?.startupOutcome, "ready");
     assert.equal(noChannelRows[0]?.startupDiagnostics?.promptMatched, false);
     assert.equal(noChannelRows[0]?.startupDiagnostics?.commandReaderAttached, true);
     assert.equal(noChannelRows[0]?.startupDiagnostics?.harnessVersion, "2.1.330");
     assert.ok(noChannelRows[0]?.startupDiagnostics?.connectorVersion);
+    writeFileSync(join(root, "drop-reader-idle-command-drop-no-channel"), "");
+    assert.ok(await until(() => entries().some((entry) => entry.seat === "idle-command-drop-no-channel" && entry.commandReaderDropped) &&
+      (manager as unknown as { list(): StatusRow[] }).list().some((item) => item.name === "idle-command-drop-no-channel" &&
+      item.startupNotice?.includes("no proven idle wake") && item.condition?.source === "claude-idle-wake"), 10_000),
+    "the Manager projection reports a seat after both idle-wake paths disappear");
+    writeFileSync(join(root, "drop-reader-idle-command-channel"), "");
+    assert.ok(await until(() => entries().some((entry) => entry.seat === "idle-command-channel" && entry.commandReaderDropped) &&
+      (manager as unknown as { list(): StatusRow[] }).list().some((item) => item.name === "idle-command-channel" && item.startupNotice === undefined && item.condition?.source !== "claude-idle-wake"), 10_000),
+    "an active Channel remains a valid idle wake after its command reader leaves");
+    await sent("idle-command-channel", "channel-only wake");
+    assert.ok(await until(() => entries().some((entry) => entry.seat === "idle-command-channel" && entry.channel !== undefined) &&
+      entries().some((entry) => entry.seat === "idle-command-channel" && entry.hook === "UserPromptSubmit" && entry.reply?.includes("channel-only wake")), 10_000));
+
+    const ep = (manager as unknown as { ep: { getRoster: () => unknown[]; presenceView: () => unknown } }).ep;
+    const realRoster = ep.getRoster.bind(ep), realView = ep.presenceView.bind(ep);
+    const ownPresence = (realRoster() as Array<{ card: { id: string; name: string } }>).find((item) => item.card.name === "idle-command-no-channel")!;
+    ep.getRoster = () => [{ card: { id: ownPresence.card.id, name: "idle-command-no-channel", kind: "agent", meta: { "ai.cotal.claude.idle-wake": { connectorVersion: "foreign", harnessVersion: "foreign", commandReader: "not-attached" } } },
+      lifecycleUid: mintLifecycleUid(), status: "idle", condition: { code: "failed", source: "claude-idle-wake", message: "foreign wake failure", since: Date.now() }, ts: Date.now() }];
+    const foreign = (manager as unknown as { list(): StatusRow[] }).list().find((item) => item.name === "idle-command-no-channel")!;
+    assert.equal(foreign.presenceIdentityVerified, false);
+    assert.equal(foreign.condition, undefined);
+    assert.equal(foreign.startupDiagnostics?.connectorVersion, noChannelRows[0]?.startupDiagnostics?.connectorVersion, "same-name foreign metadata cannot replace retained startup evidence");
+    assert.equal(foreign.startupNotice, undefined, "same-name foreign condition cannot invent an idle-wake failure");
+    ep.getRoster = realRoster;
+    ep.presenceView = () => ({ state: "stale", fresh: false, staleSince: Date.now() });
+    const stale = (manager as unknown as { list(): StatusRow[] }).list().find((item) => item.name === "idle-command-no-channel")!;
+    assert.equal(stale.startupDiagnostics?.connectorVersion, noChannelRows[0]?.startupDiagnostics?.connectorVersion, "a stale view retains launch evidence instead of live wake metadata");
+    assert.equal(stale.startupNotice, undefined);
+    ep.presenceView = realView;
     emitSentinel({ passed: counted.cells(), failed: 0 });
   }
 } finally {
