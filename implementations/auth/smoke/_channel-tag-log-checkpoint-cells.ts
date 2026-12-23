@@ -474,20 +474,30 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
     } finally { retained.restore(); }
   } finally { await full.close(); }
 
-  const registration = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 9 });
-  try {
-    assert(registration.pinnedStore);
-    for (let count = 0; count < 6; count++) await appendControl(registration.pinnedStore);
-    assert.equal((await registration.manager.streams.info(registration.stream)).state.messages, 7);
-    const retained = await retainRemovedPrefix(registration, 1);
+  for (const limit of [{ maxRetainedMessages: 9 }, { maxRetainedMessages: 64, maxRetainedBytes: 38_000 }]) {
+    const registration = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
     try {
-      const result = await submitAs(registration, "after-missed-removal", operation(60), "9007199254740993");
+      assert(registration.pinnedStore);
+      for (let count = 0; count < 6; count++) await appendControl(registration.pinnedStore);
+      const retained = await retainRemovedPrefix(registration, 1);
+      const nc = registration.writer.nc, request = nc.request;
+      let checkpoints = 0;
+      nc.request = function(subject, data, options) {
+        if (subject === registration.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:")) checkpoints++;
+        return request.call(this, subject, data, options);
+      };
+      let result: Awaited<ReturnType<typeof submitAs>>;
+      try { result = await submitAs(registration, "after-missed-removal", operation(60), "9007199254740993"); }
+      finally { nc.request = request; retained.restore(); }
       assert.equal(result.kind, "registered");
+      assert.equal(checkpoints, 2);
       const history = await secondHistory(registration);
       assert.equal(history.snapshot?.head.registrations[result.key]?.attempt, result.attempt);
-      assert.equal((await registration.manager.streams.info(registration.stream)).state.messages, 2);
-    } finally { retained.restore(); }
-  } finally { await registration.close(); }
+      const real = await registration.manager.streams.info(registration.stream);
+      const first = await registration.manager.streams.getMessage(registration.stream, { seq: real.state.first_seq });
+      assert.equal(first?.header?.get(eventHeader)?.split(":", 1)[0], "checkpoint");
+    } finally { await registration.close(); }
+  }
 
   for (const limit of [{ maxRetainedMessages: 9 }, { maxRetainedMessages: 64, maxRetainedBytes: 38_000 }]) {
     const blocked = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
