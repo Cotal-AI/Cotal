@@ -36,7 +36,7 @@ import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRep
 import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
-import { applyDecidedHome, checkRecordedInstallHome, hardenHome, recoverLinuxServiceNode, recoveryHomeAbsent, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, snapshotHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
+import { applyDecidedHome, changedHome, checkRecordedInstallHome, classifyHome, hardenHome, recoverLinuxServiceNode, recoveryHomeAbsent, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, snapshotHome, withCreatedUninstallHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
@@ -435,7 +435,7 @@ export function withRecoveredVersion(plan: UninstallPlan, recoveredVersion: stri
   });
 }
 
-/** `homeRead` is given only by the install's own plan, dry run and real; every other caller keeps the absent-home rule. */
+/** Install plans and the uninstall that created a missing home can supply a home read. Other callers keep the absent-home rule. */
 function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: string, homeRead?: HomeRead): UnitReceipt | undefined {
   if (process.platform !== "linux") return undefined;
   const state = daemonHome ?? join(homeCotalDir(), "daemon");
@@ -491,11 +491,12 @@ export function restoreServiceReceipt(paths: DaemonPaths, home: string | undefin
 }
 
 /** The recorded unit, refused unless this OS runs its mechanism and its source and job are unchanged. */
-export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing: boolean | "observe" = false, missingReceipt?: () => CommandFailure): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
+export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing: boolean | "observe" = false, missingReceipt?: () => CommandFailure, held?: HeldRead): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
+  if (held && classifyHome(paths.state, held) !== "lost") throw changedHome(paths.state);
   if (repairing !== true) assertNoServiceRepair(paths, undefined, repairing);
   const service = nativeService(run);
   const saved = readReceipt(paths);
-  const receipt = saved ?? (recover ? recoveredLinuxUnit(daemonHome) : undefined);
+  const receipt = saved ?? (recover ? recoveredLinuxUnit(daemonHome, undefined, held) : undefined);
   if (!receipt) throw missingReceipt?.() ?? new CommandFailure("refused", "TARGET_NOT_FOUND", "this daemon has no installed unit recorded by `cotal daemon install`; nothing was removed");
   const mechanism = receipt.mechanism ?? "systemd-user";
   if (mechanism !== (service ? service.mechanism : "systemd-user")) throw new CommandFailure("refused", "CONFLICT", `the recorded unit ${receipt.unit} is a ${mechanism} unit, which this OS does not run; nothing was removed`);
@@ -1203,9 +1204,13 @@ export interface MoveResult {
 
 /** Stop it, disable autostart, erase its service records under lifetime exclusion, remove the unit
  *  and receipt, and reload the user manager (on macOS and Windows, the adapter's deregistration).
- *  The CLI and desktop bridge resolve and validate the daemon home before passing its paths here. */
+ *  Linux lost-home recovery requires a no-follow absence read before locking and a held read of the home this run created.
+ *  A caller that already holds the repair lock cannot supply that proof. The created directory is removed if still empty;
+ *  after lifetime exclusion, daemon.lock stays so current and future holders lock the same inode. */
 export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined, lockHeld = false): Promise<UninstallResult> {
   if (lockHeld) return applyUninstallUnlocked(paths, daemonHome);
+  if (process.platform === "linux" && recoveryHomeAbsent(paths.state))
+    return withCreatedUninstallHome(paths.state, daemonUnitName(daemonHome), held => applyUninstallUnlocked(paths, daemonHome, held));
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try { return await applyUninstallUnlocked(paths, daemonHome); }
   finally { lock?.release(); }
@@ -1216,7 +1221,7 @@ function uninstallUnconfirmedRemedy(daemonHome: string | undefined): string {
   return `inspect ${status} and the native service for that daemon, then retry the original uninstall command only if removal is still needed`;
 }
 
-async function applyUninstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined): Promise<UninstallResult> {
+async function applyUninstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined, held?: HeldRead): Promise<UninstallResult> {
   return stopAndDeregister(paths, daemonHome, true, "uninstall", (plan, service, receipt) => {
     let removedServiceRecords: string[];
     try { removedServiceRecords = removeAllServiceRecords(daemonHome ?? dirname(paths.state)); }
@@ -1228,7 +1233,7 @@ async function applyUninstallUnlocked(paths: DaemonPaths, daemonHome: string | u
     clearPersonStop(paths);
     // Leave published Node copies: a detached updater may still re-exec one after unregistering.
     return { ...plan, state: "removed" as const, removedServiceRecords };
-  });
+  }, held);
 }
 
 /** Retry one Linux busy connect before sending anything. Each attempt verifies a fresh socket. */
@@ -1247,19 +1252,23 @@ async function openDaemonForRemoval(paths: DaemonPaths, retryBusy: boolean) {
  * there; a move keeps every record and installs this installation's unit instead.
  */
 async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | undefined, recover: boolean, verb: "uninstall" | "move",
-  finish: (plan: UninstallPlan, service: NativeService | undefined, receipt: UnitReceipt) => T | Promise<T>): Promise<T> {
-  const { receipt, plan, service, recovered } = recordedUnit(paths, daemonHome, nativeRun, recover);
+  finish: (plan: UninstallPlan, service: NativeService | undefined, receipt: UnitReceipt) => T | Promise<T>, held?: HeldRead): Promise<T> {
+  const { receipt, plan, service, recovered } = recordedUnit(paths, daemonHome, nativeRun, recover, false, undefined, held);
   if (recovered) {
-    const home = refuseHome(paths.state, snapshotHome(paths.state));
+    const home = held ? undefined : refuseHome(paths.state, snapshotHome(paths.state));
+    if (held && classifyHome(paths.state, held) !== "lost") throw changedHome(paths.state);
     submitSystemdUnitControl("stop", plan.unit);
     const unconfirmedHome = (cause?: unknown) => new CommandFailure("unknown", "OPERATION_UNKNOWN",
       `the service was told to stop, then ${paths.state} changed; uninstall did not continue and the unit file was kept`,
       { remedy: uninstallUnconfirmedRemedy(daemonHome), ...(cause === undefined ? {} : { cause }) });
     let hardened;
-    try { hardened = hardenHome(paths.state, home); }
+    try {
+      if (held && classifyHome(paths.state, held) !== "lost") throw changedHome(paths.state);
+      if (home) hardened = hardenHome(paths.state, home);
+    }
     catch (error) { throw unconfirmedHome(error); }
-    if (!hardened) throw unconfirmedHome();
-    closeSync(hardened.fd);
+    if (home && !hardened) throw unconfirmedHome();
+    if (hardened) closeSync(hardened.fd);
   }
   checkDir(paths.state);
   // Pin a kernel-authenticated connection before removing the supervisor. It can
@@ -1341,7 +1350,15 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
     try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); throw uncertain("a daemon endpoint still answers"); }
     catch (error) { if (!(error instanceof EndpointRefusal && error.code === "NOT_RUNNING")) throw error; }
     // The wait above must not turn a changed source/receipt into deletion authority.
-    const current = recordedUnit(paths, daemonHome, nativeRun, recovered === true).receipt;
+    // Reuse the held listing: lifetime exclusion added daemon.lock, but the folder and repair lock must still match.
+    let current;
+    try { current = recordedUnit(paths, daemonHome, nativeRun, recovered === true, false, undefined, held).receipt; }
+    catch (error) {
+      if (!held) throw error;
+      throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the service was stopped, but its installation could not be verified again; uninstall did not continue and the unit file was kept",
+        { remedy: uninstallUnconfirmedRemedy(daemonHome), cause: error });
+    }
+    if (held && classifyHome(paths.state, held) !== "lost") throw uncertain("the service was stopped, but its daemon folder or repair lock changed");
     if (current.unitSha256 !== receipt.unitSha256 || current.installedAt !== receipt.installedAt) throw uncertain("the daemon installation changed during shutdown");
     return await finish(plan, service, receipt);
   } finally { socket?.destroy(); exclusion?.release(); }

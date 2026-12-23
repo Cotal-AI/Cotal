@@ -223,7 +223,7 @@ the space.
   anyone who holds it can use it until it expires. Links appear only in the endpoint's replies. They
   are never written to a message, a history row or a log.
 - **Clients.** `putArtifact` and `fetchArtifact` in `@cotal-ai/core` handle both kinds of store. A
-  client from before this release cannot upload to or download from a space on a direct store. It gets
+  client that does not take links cannot upload to or download from a space on a direct store. It gets
   a refusal that says so.
 - **Large files.** `putArtifact` also takes a source in place of the bytes, such as an open file: its size,
   and a function that reads a part of it. It reads the source twice, at most 1 MiB at a time, and once more if
