@@ -93,10 +93,11 @@ Wildcards are valid in `allowSubscribe`, `allowPublish`, and `subscribe` where s
 | `cotal auth grant` | Per-user interactive grants in user-auth spaces. | [Authentication](cli-auth.mdx) |
 | `cotal auth mint` | Static credential profiles (`agent`, `observer`, `admin`). | [Authentication](cli-auth.mdx) |
 
-A manager reads the space's plugin channel record from the broker before it issues agent access: a spawn, a chat session, a persona definition and a workflow run.
+A manager that holds the space's signing key reads the space's plugin channel record from the broker before it mints access for a spawn or a chat session, and before it mints a workflow run's mediator credential.
 It checks and mints for what the record says.
-When the record cannot be read it refuses with `plugin-channel-state-unavailable` and issues nothing.
-Renewing a running agent's credential keeps the plugin channel setting the credential was first issued with.
+A persona definition mints nothing. One that names a channel, or has to fit its definer's grant, is checked against the same record, and channel lists that a use would refuse are refused without writing the file.
+When the record cannot be read these refuse with `plugin-channel-state-unavailable`.
+Renewing a static agent's credential keeps the plugin channel setting the credential was first issued with. Re-signing a run's mediator credential follows the current record.
 
 ## Delivery classes
 

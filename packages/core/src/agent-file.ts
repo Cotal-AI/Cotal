@@ -337,8 +337,9 @@ export function parseAgentFileSource(src: string, path: string, options?: AgentF
  *  parser and refuses, writing nothing, a file it would not load; creates parent dirs. The runtime persona-definition path uses this to
  *  persist a peer-defined agent as config. The file is written 0o600 and never through a
  *  symlink ({@link writePrivateRecord}). `createOnly` refuses a name that already exists, a symlink
- *  included, and leaves it as it was ({@link createPrivateRecord}). */
-export function saveAgentFile(path: string, def: AgentDef, opts: { createOnly?: boolean } = {}): void {
+ *  included, and leaves it as it was ({@link createPrivateRecord}). With `pluginChannelsEnabled` the
+ *  channel lists are held to the rules of a space where plugin channels are on. */
+export function saveAgentFile(path: string, def: AgentDef, opts: { createOnly?: boolean; pluginChannelsEnabled?: boolean } = {}): void {
   if (!def.name) throw new Error('saveAgentFile: "name" is required');
   assertValidName(def.name);
   if (def.kind !== undefined) assertValidKind(def.kind, "saveAgentFile");
@@ -399,7 +400,7 @@ export function saveAgentFile(path: string, def: AgentDef, opts: { createOnly?: 
   // The message reaches an agent as the reason its definition was refused, so it names the rule the
   // file broke and not this function or the path of a file that was never written.
   try {
-    parseAgentFileSource(text, path);
+    parseAgentFileSource(text, path, { pluginChannelsEnabled: opts.pluginChannelsEnabled });
   } catch (e) {
     const reason = (e as Error).message;
     const prefix = `agent file ${path}: `;

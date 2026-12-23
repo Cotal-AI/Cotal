@@ -13,6 +13,8 @@ import type { ManagerStartState } from "./manager-start-state.js";
 
 type PersonaChannels = { allowSubscribe: string[]; allowPublish: string[] };
 type PersonaGrant = PersonaChannels & { capabilities: string[]; endpoints: EpCapability[]; namesEndpoints: boolean };
+/** What the definer may put into a persona, and the plugin channel setting its lists are read under. */
+type DefinerBound = { check: (grant: PersonaGrant) => string | undefined; pluginChannelsEnabled: boolean };
 
 const definerUnreadable = (refusal: string): ControlReply =>
   ({ ok: false, code: "unavailable", outcome: "not-executed", error: `define-persona: ${refusal}` });
@@ -176,9 +178,11 @@ export class PersonaCatalog {
     // The bound reads the persona as written, including saved lists. Resolving the definer's
     // grant yields, so the catalog is read again after it.
     let channels = channelsOf(composed.def);
+    let pluginChannelsEnabled = false;
     if (composed.def.capabilities?.length || composed.def.endpoints !== undefined || channels.allowSubscribe.length || channels.allowPublish.length) {
-      const refusal = await this.definerGrantRefusal(caller, authenticated);
-      if (typeof refusal !== "function") return refusal;
+      const bound = await this.definerGrantRefusal(caller, authenticated, channels);
+      if (!("check" in bound)) return bound;
+      pluginChannelsEnabled = bound.pluginChannelsEnabled;
       composed = compose();
       if ("reply" in composed) return composed.reply;
       channels = channelsOf(composed.def);
@@ -187,7 +191,7 @@ export class PersonaCatalog {
       // A user-auth persona may not name the field at all; elsewhere `[]` hands on nothing to bound.
       const namesEndpoints = composed.def.endpoints !== undefined;
       const refused = kept.length || keptEndpoints.length || channels.allowSubscribe.length || channels.allowPublish.length || (namesEndpoints && this.meshMode === "user")
-        ? refusal({ capabilities: kept, endpoints: keptEndpoints, namesEndpoints, ...channels })
+        ? bound.check({ capabilities: kept, endpoints: keptEndpoints, namesEndpoints, ...channels })
         : undefined;
       if (refused) {
         const fromSaved = [
@@ -210,7 +214,7 @@ export class PersonaCatalog {
       }
     }
     try {
-      saveAgentFile(path, composed.def);
+      saveAgentFile(path, composed.def, { pluginChannelsEnabled });
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
     }
@@ -223,31 +227,33 @@ export class PersonaCatalog {
    *  static definer is bounded by its issued evidence, as a spawner is; a user-auth definer by its
    *  own ledger row's scope and channel lists, with `admin` exempt. A user-auth persona
    *  cannot name `endpoints` at all, `[]` included (SPEC 13.15). A hosted manager reads no ledger, so
-   *  it refuses. A later spawn of the persona is bounded again against its own spawner. */
-  private async definerGrantRefusal(caller: string, authenticated: EpCaller | undefined): Promise<((grant: PersonaGrant) => string | undefined) | ControlReply> {
-    if (this.meshMode === "open") return () => undefined;
+   *  it refuses. A later spawn of the persona is bounded again against its own spawner. A static
+   *  definer nothing bounds still has the setting read for a persona that names a channel. */
+  private async definerGrantRefusal(caller: string, authenticated: EpCaller | undefined, named: PersonaChannels): Promise<DefinerBound | ControlReply> {
+    if (this.meshMode === "open") return { check: () => undefined, pluginChannelsEnabled: false };
     if (this.meshMode === "static") {
       const run = await this.spawnRun(authenticated, undefined);
       const bound = await this.staticSpawnBound(authenticated, run !== undefined && "admission" in run ? run : undefined);
-      const channelMode = bound.kind === "bounded" ? await this.deps.readChannelMode() : { enabled: false };
+      const reads = bound.kind === "bounded" || (bound.kind === "exempt" && (named.allowSubscribe.length > 0 || named.allowPublish.length > 0));
+      const channelMode = reads ? await this.deps.readChannelMode() : { enabled: false };
       if ("refusal" in channelMode) return definerUnreadable(channelMode.refusal);
-      return ({ capabilities, endpoints, allowSubscribe, allowPublish }) => {
+      return { pluginChannelsEnabled: channelMode.enabled, check: ({ capabilities, endpoints, allowSubscribe, allowPublish }) => {
         const grant = { capabilities, allowSubscribe, allowPublish, ...(endpoints.length ? { endpoints } : {}) };
         return this.parts.seatLaunch.spawnBoundRefusal(bound, grant, false, channelMode, "define-persona");
-      };
+      } };
     }
     if (this.remoteAuthority)
-      return ({ capabilities, namesEndpoints, allowSubscribe, allowPublish }) => namesEndpoints
+      return { pluginChannelsEnabled: false, check: ({ capabilities, namesEndpoints, allowSubscribe, allowPublish }) => namesEndpoints
         ? userMeshEndpointsRefusal("define-persona")
         : capabilities.length || allowSubscribe.length || allowPublish.length
           ? "define-persona: this manager's user authority is hosted, so it cannot read the definer's grant and its persona can grant no capabilities or channels. Pass `capabilities: []` to remove all capabilities."
-          : undefined;
+          : undefined };
     const p = parsePrincipalKey(caller);
     const held = p ? await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, this.config.space), owner: p.owner, actor: p.actor }) : undefined;
     const channelMode = held !== undefined ? await this.deps.readChannelMode() : { enabled: false };
     if ("refusal" in channelMode) return definerUnreadable(channelMode.refusal);
     const pluginChannelsEnabled = channelMode.enabled;
-    return ({ capabilities, namesEndpoints, allowSubscribe, allowPublish }) => {
+    return { pluginChannelsEnabled, check: ({ capabilities, namesEndpoints, allowSubscribe, allowPublish }) => {
       if (namesEndpoints) return userMeshEndpointsRefusal("define-persona");
       const admin = held?.scope.includes("admin") === true;
       if (admin && !pluginChannelsEnabled) return undefined;
@@ -262,7 +268,7 @@ export class PersonaCatalog {
       return held === undefined
         ? `define-persona: the definer ${caller} has no grant in this space, so its persona can grant nothing. This persona asks for ${over.map(([field, entries]) => `${field} ${entries.join(", ")}`).join("; ")}.`
         : `define-persona: this persona grants more than the definer holds: ${over.map(([field, entries, within]) => `${field} ${entries.join(", ")} beyond [${within.join(", ") || "none"}]`).join("; ")}. Drop these from the persona, or have the operator widen the definer's grant.`;
-    };
+    } };
   }
 
   /** Remove one machine-local persona definition without touching any running lifecycle that was
