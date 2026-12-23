@@ -26,7 +26,7 @@
  * await (E18).
  */
 import { ARTIFACT_ATTACHMENT_TTL_MS, EpEnvelopeError, isCasLoss } from "@cotal-ai/core";
-import { isStored, NoLonger, type IndexEntry, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
+import { isStored, type IndexEntry, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
 import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, indexKeyPlace, isIndexKey, parseAttachmentKey, principalDigestKey } from "./artifact-keys.js";
 
 export interface Caller { owner: string; actor: string; uid: string }
@@ -78,8 +78,7 @@ export async function dropIndexRow(attach: IndexRows, read: (key: string) => Pro
     const e = await read(attachmentKey(place, digest)) ?? undefined;
     return !isStored(e) || (e.operation === "PUT" && e.json<AttachmentRow>().state === "expired");
   };
-  try { await attach.delete(attachmentIndexKey(digest, place), { guard, previousSeq: revision, only }); }
-  catch (err) { if (!isCasLoss(err) && !(err instanceof NoLonger)) throw err; }
+  await attach.deleteIf(attachmentIndexKey(digest, place), revision, only, guard);
 }
 
 /** What is stored in the place of each attachment and share, by digest. One scan of the bucket, so a row is found
@@ -197,7 +196,7 @@ export class ArtifactIndex {
     catch (err) { if (!isCasLoss(err)) throw err; }
   }
 
-  /** Insert-if-absent attach, index row first (S19), and the attachment only while that row stands. A live
+  /** Insert-if-absent attach, index row first (S19), and the attachment right behind it. A live
    *  channel row that already exists is left exactly as it is: attach is idempotent and lifetime-neutral. An
    *  `expired` tombstone is not live, nor is a row made for another stored object, so a confirm over one is a
    *  new attachment with a new expiry. A share is written once: whatever is stored in its place stays. Returns
@@ -210,18 +209,16 @@ export class ArtifactIndex {
       const r = e?.operation === "PUT" ? e.json<AttachmentRow>() : undefined;
       return { e, holds: r?.state === "attached" && r.objectEpoch === row.objectEpoch };
     };
-    if ((await read()).holds) return undefined;
-    const indexKey = attachmentIndexKey(digest, place);
     for (let attempt = 0; attempt < 4; attempt++) {
-      const index = await this.kv.attach.put(indexKey, {}, { guard: () => guard("the attachment index row") });
       const { e, holds } = await read();
       if (holds) return undefined;
       try {
-        return { row: await this.kv.attach.put(key, row, { guard: () => guard("the attachment"), previousSeq: e?.revision ?? 0, only: async () => (await this.kv.attach.get(indexKey))?.operation === "PUT" }), index };
+        const made = await this.kv.attach.putBehind({ key: attachmentIndexKey(digest, place), guard: () => guard("the attachment index row") }, key, row,
+          { guard: () => guard("the attachment"), previousSeq: e?.revision ?? 0 });
+        return { row: made.row, index: made.first };
       } catch (err) {
-        // Whatever took the key meanwhile is judged like the first read: it may not be this attachment. An index row
-        // that another daemon's sweep removed meanwhile is written again.
-        if (!isCasLoss(err) && !(err instanceof NoLonger)) throw err;
+        // Whatever took the key meanwhile is judged like the first read: it may not be this attachment.
+        if (!isCasLoss(err)) throw err;
       }
     }
     throw new Error("the attachment kept changing underneath its write; retry the confirm");

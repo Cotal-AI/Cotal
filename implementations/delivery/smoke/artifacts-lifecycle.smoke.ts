@@ -550,13 +550,12 @@ try {
     // The key changes between the row a verb was judged by and its write, as another writer does it.
     const rawAttach = await new Kvm(nc).open(artifactAttachBucket(space));
     const takeKeyOnce = (key: string) => {
-      const own = kv.attach.put.bind(kv.attach);
-      (kv.attach as { put: typeof own }).put = async (k, r, o) => {
-        if (k !== key) return own(k, r, o);
-        (kv.attach as { put: typeof own }).put = own;
-        await rawAttach.put(key, JSON.stringify(row()));
-        return own(k, r, o);
-      };
+      const own = { put: kv.attach.put.bind(kv.attach), putBehind: kv.attach.putBehind.bind(kv.attach) };
+      const take = async (k: string) => { if (k === key) { Object.assign(kv.attach, own); await rawAttach.put(key, JSON.stringify(row())); } };
+      Object.assign(kv.attach, {
+        put: (async (k, r, o) => { await take(k); return own.put(k, r, o); }) satisfies typeof own.put,
+        putBehind: (async (f, k, r, o) => { await take(k); return own.putBehind(f, k, r, o); }) satisfies typeof own.putBehind,
+      });
     };
     const d = await put(alice, bytesOf(1_000, 50));
     takeKeyOnce(attachmentKey("team.taken", d));

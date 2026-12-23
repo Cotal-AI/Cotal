@@ -56,14 +56,7 @@ interface WriteOptions {
   guard: Guard;
   /** The revision the key must still be at; 0 when it must never have held a message. */
   previousSeq?: number;
-  /** Whether the write may land, by what the bucket holds now. What it reads still holds when the message lands: it is
-   *  asked after the end of the stream was read, and the message lands only at that end. When it answers false, the
-   *  write throws {@link NoLonger} and stores nothing. */
-  only?: () => Promise<boolean>;
 }
-
-/** What a write was conditional on no longer holds. */
-export class NoLonger extends Error {}
 
 /** Whether something is stored on the key: a row, or a refused value. */
 export const isStored = (e: IndexEntry | undefined): e is IndexEntry => e !== undefined && (e.operation === "PUT" || e.operation === "REFUSED");
@@ -193,7 +186,7 @@ export class IndexRows {
   /** Write `row` on `key`. With `previousSeq` the key must still be at that revision (0: it never held
    *  a message). Returns the row's revision. A key that moved throws the broker's own CAS error. */
   put(key: string, row: object, opts: WriteOptions): Promise<number> {
-    return this.publish(key, opts, (seq) => this.o.seal.seal(this.o.at, key, seq, row));
+    return this.o.tail.run(() => this.following((last) => this.send(key, opts, { row, last })));
   }
 
   /** Write `row` on a key that holds no row: never written, deleted, or refused. A row there throws the
@@ -207,16 +200,41 @@ export class IndexRows {
     return this.put(key, row, { guard, previousSeq: revision });
   }
 
+  /** Write an empty row on `first` and then `row` on `key` with no other message between the two, so `first` stands
+   *  when `row` lands. When another writer comes between them, both are written again. Returns both revisions. */
+  putBehind(first: { key: string; guard: Guard }, key: string, row: object, opts: WriteOptions): Promise<{ first: number; row: number }> {
+    return this.o.tail.run(() => this.following(async (last) => {
+      const at = await this.send(first.key, { guard: first.guard }, { row: {}, last });
+      return { first: at, row: await this.send(key, opts, { row, last: at }) };
+    }));
+  }
+
   /** Leave a deletion marker, which goes by itself after a day. With `previousSeq` the key must still be at that revision. */
   async delete(key: string, opts: WriteOptions): Promise<void> {
-    await this.publish(key, opts, undefined);
+    await this.o.tail.run(() => this.send(key, opts));
+  }
+
+  /** {@link delete} the row of `key` at `revision`, if `only` still holds when the marker lands. `only` is asked before
+   *  this write takes its turn, so a slow answer keeps no other write waiting. The marker lands only where the stream
+   *  ended before that, and `only` is asked again when anything was written since. Without effect when `only` does not
+   *  hold, the key has moved, or other writers never let it land. */
+  async deleteIf(key: string, revision: number, only: () => Promise<boolean>, guard: Guard): Promise<void> {
+    for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt++) {
+      const last = await this.streamEnd();
+      if (!(await only())) return;
+      try {
+        await this.o.tail.run(() => this.send(key, { guard, previousSeq: revision }, { last }));
+        return;
+      } catch (err) { if (!isCasLoss(err)) throw err; }
+      if (await this.streamEnd() === last) return;
+    }
   }
 
   /** Delete the row of `e` at its revision, and keep it in the deletion marker, so that it can be written back also
    *  after this process has ended. To every reader, an older one too, the key holds no row. This marker stays until
    *  the row is written back or {@link delete} replaces it. */
   async take(e: IndexEntry, guard: Guard): Promise<void> {
-    await this.publish(e.key, { guard, previousSeq: e.revision }, (seq) => this.o.seal.seal(this.o.at, e.key, seq, { taken: e.json<object>() }), true);
+    await this.o.tail.run(() => this.following((last) => this.send(e.key, { guard, previousSeq: e.revision }, { row: { taken: e.json<object>() }, last, marker: true })));
   }
 
   /** Give a lifetime to every deletion marker that has none: one written before setup let markers expire here, or by
@@ -236,41 +254,47 @@ export class IndexRows {
     return written;
   }
 
-  /** One message on `key`. A row (`payload`) names the sequence it lands at, so it publishes only while
-   *  the stream ends where this write last read it. So does a conditional write. When the stream moved, the
-   *  end is read again and the write repeated; when it did not, the refusal is about the key, and it is the
-   *  caller's. */
-  private publish(key: string, opts: WriteOptions, payload: ((seq: number) => Uint8Array) | undefined, marker = payload === undefined): Promise<number> {
-    const { js, tail, name, markerTtlMs } = this.o;
-    const subject = `$KV.${name}.${key}`;
-    return tail.run(async () => {
-      for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt++) {
-        const last = payload === undefined && opts.only === undefined ? undefined : tail.last ?? await this.streamEnd();
-        if (opts.only !== undefined && !(await opts.only())) throw new NoLonger(`what the write of ${key} depends on is no longer so`);
-        const h = headers();
-        if (marker) h.set("KV-Operation", "DEL");
-        opts.guard();
-        try {
-          const ack = await js.publish(subject, payload === undefined ? new Uint8Array(0) : payload(last! + 1), {
-            headers: h,
-            ...(payload === undefined && tail.markersExpire ? { ttl: `${Math.ceil(markerTtlMs / 1000)}s` } : {}),
-            expect: {
-              ...(last === undefined ? {} : { lastSequence: last }),
-              ...(opts.previousSeq === undefined ? {} : { lastSubjectSequence: opts.previousSeq }),
-            },
-          });
-          tail.last = ack.seq;
-          return ack.seq;
-        } catch (e) {
-          tail.last = undefined;
-          if (!isCasLoss(e) || last === undefined) throw e;
-          const end = await this.streamEnd();
-          if (end === last) throw e;
-          tail.last = end;
-        }
+  /** Publish one message on `key`, in this write's turn: `row`, or a deletion marker without one. With `last` it lands
+   *  only where the stream ends there. A row always says so, since it names the sequence it lands at. */
+  private async send(key: string, { guard, previousSeq }: WriteOptions, { row, last, marker = row === undefined }: { row?: object; last?: number; marker?: boolean } = {}): Promise<number> {
+    const { js, tail, name, seal, at, markerTtlMs } = this.o;
+    const h = headers();
+    if (marker) h.set("KV-Operation", "DEL");
+    try {
+      guard();
+      const ack = await js.publish(`$KV.${name}.${key}`, row === undefined ? new Uint8Array(0) : seal.seal(at, key, last! + 1, row), {
+        headers: h,
+        ...(row === undefined && tail.markersExpire ? { ttl: `${Math.ceil(markerTtlMs / 1000)}s` } : {}),
+        expect: {
+          ...(last === undefined ? {} : { lastSequence: last }),
+          ...(previousSeq === undefined ? {} : { lastSubjectSequence: previousSeq }),
+        },
+      });
+      return tail.last = ack.seq;
+    } catch (e) {
+      // Whether it was stored may be open, so the next write reads the end again.
+      if (!isCasLoss(e)) tail.last = undefined;
+      throw e;
+    }
+  }
+
+  /** Run `write` at the end of the stream, in its turn, and again when another writer moved the stream underneath it.
+   *  When nothing moved, the refusal is about the key, and it is the caller's. */
+  private async following<T>(write: (last: number) => Promise<T>): Promise<T> {
+    const { tail, name } = this.o;
+    for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt++) {
+      tail.last ??= await this.streamEnd();
+      try { return await write(tail.last); }
+      catch (e) {
+        const last = tail.last;
+        if (!isCasLoss(e)) throw e;
+        tail.last = undefined;
+        const end = await this.streamEnd();
+        if (end === last) throw e;
+        tail.last = end;
       }
-      throw new Error(`the artifact index stream KV_${name} kept moving underneath a write; retry`);
-    });
+    }
+    throw new Error(`the artifact index stream KV_${name} kept moving underneath a write; retry`);
   }
 
   private async streamEnd(): Promise<number> {

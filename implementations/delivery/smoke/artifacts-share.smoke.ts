@@ -49,12 +49,12 @@ import type { ServeScope } from "../src/endpoint-bind.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { ArtifactObjects } from "../src/stores/jetstream-store.js";
 import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
-import { servedIndex } from "./_artifact-index.js";
+import { afterWriteOf, servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 105;
+const EXPECTED_CELLS = 109;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -414,6 +414,15 @@ async function run(kind: Kind): Promise<void> {
     const unserved = await give({ space, invokeService: ((endpoint, command, ...rest) => ann.ep.invokeService(endpoint, command === ARTIFACTS_SHARE_COMMAND ? "not-served" : command, ...rest)) as typeof ann.ep.invokeService });
     cell("a file that is given over a connection that never started says not-executed, and to a daemon without `share` that it was uploaded and not shared",
       idle === "unavailable not-executed endpoint not started" && unserved.startsWith(`not-found executed the file was uploaded and not shared: command "not-served" is not in `), { idle, unserved });
+    // A connection that has not found the daemon's commands yet, with no time to read them: before the upload, and
+    // for `share` after it.
+    const cold = async (command?: string) => {
+      const { ep } = await agentOf(ANN, command === undefined ? "three" : "four");
+      return give({ space, invokeService: ((endpoint, name, args, opts) => ep.invokeService(endpoint, name, args, command === undefined || name === command ? { ...opts, deadlineMs: 1 } : opts)) as typeof ep.invokeService });
+    };
+    const unresolved = await cold(), unresolvedShare = await cold(ARTIFACTS_SHARE_COMMAND);
+    cell("a file that is given says not-executed when there was no time to look up the daemon's commands, and that it was uploaded and not shared when there was none for `share`",
+      /^\S+ not-executed /.test(unresolved) && /^\S+ executed the file was uploaded and not shared: /.test(unresolvedShare), { unresolved, unresolvedShare });
     // A recipient that is none, once the file is uploaded; and a source whose own error is about a share of another file.
     const meta = { name: "given.bin", mediaType: "application/octet-stream" };
     const noRecipient = await refusal(giveArtifact(ann.ep, randomBytes(47), meta, undefined as never));
@@ -724,14 +733,20 @@ async function run(kind: Kind): Promise<void> {
   }
 
   // ---- the sweep runs between the two rows that another daemon writes, and removes the first one ----
-  for (const where of ["share", "channel"] as const) {
+  // An earlier release writes the second row whatever became of the first, and then reads what it was judged by again.
+  for (const where of ["share", "channel", "channel of an earlier release"] as const) {
     const d = await put(ann, randomBytes(63)), o = op(d, ben), key = attachmentIndexKey(d, where === "share" ? sharePlace(o.ref) : channel), lapsed = ARTIFACT_RESERVATION_TTL_MS + HOUR;
-    const putRow = dataKv.attach.put.bind(dataKv.attach), scanRows = sweepKv.attach.scan.bind(sweepKv.attach), pass = directPass;
+    const scanRows = sweepKv.attach.scan.bind(sweepKv.attach), pass = directPass, record = (await objects.stat(d))!, free = { guard: () => {} };
+    const asBefore = async () => {
+      await dataKv.attach.put(key, {}, free);
+      await dataKv.attach.put(attachmentKey(channel, d), { state: "attached", confirmerLifecycleUid: as(ann).uid, name: "a", mediaType: "x/y", size: 63, createdAt: Date.now(), expiresAt: Date.now() + ARTIFACT_ATTACHMENT_TTL_MS, pinned: false, ...(record.epoch === undefined ? {} : { objectEpoch: record.epoch }) }, { ...free, previousSeq: 0 });
+      const held = await index.readPossession(d, as(ann));
+      if (held === undefined || held === "taken" || await objects.stat(d) === undefined) throw new Error("not held any more");
+    };
     let sweeping: Promise<unknown> | undefined, answered: () => void = () => {}, between: string | undefined;
     const answer = new Promise<void>((resolve) => { answered = resolve; });
-    dataKv.attach.put = async (k, row, opts) => {
-      const revision = await putRow(k, row, opts);
-      if (k === key && sweeping === undefined) await new Promise<void>((decided) => {
+    afterWriteOf(dataKv.attach, key, async () => {
+      await new Promise<void>((decided) => {
         const untilAnswered = async () => { between = (await sweepKv.attach.one(key))?.operation; decided(); await answer; };
         // The direct store's pass reads the attachments first, and the file's index rows right before it removes the file.
         if (pass !== undefined) directPass = (now, locks) => {
@@ -740,19 +755,18 @@ async function run(kind: Kind): Promise<void> {
         };
         sweeping = sweep(lapsed, undefined, async (point, file) => { if (point === "reclaim-decided" && file === d) await untilAnswered(); }).finally(decided);
       });
-      return revision;
-    };
+    });
     chat = { subject: { sender: principalKey(ann.who.owner, ann.who.actor).key, rest: channel }, artifactDigests: [d] } as unknown as ChatEntryForConfirm;
-    const written = await refusal(where === "share" ? verbs.share(scope)(ctx(ann, o)) : verbs.confirmAttach(scope)(ctx(ann, { digest: d, channel, seq: 1 })));
+    const written = await refusal(where === "share" ? verbs.share(scope)(ctx(ann, o)) : where === "channel" ? verbs.confirmAttach(scope)(ctx(ann, { digest: d, channel, seq: 1 })) : asBefore());
     answered();
     await sweeping;
-    dataKv.attach.put = putRow;
     sweepKv.attach.scan = scanRows;
     directPass = pass;
     await sweep(lapsed);
     const after = { index: (await sweepKv.attach.one(key))?.operation, reads: await refusal(fetchArtifact(ben.ep, d, where === "share" ? { ref: o.ref } : channel)), holds: await refusal(share(ann, op(d, ben))) };
-    cell(`a ${where === "share" ? "share" : "file attached in a channel"} whose index row the sweep removed while another daemon was making it gets that row again, keeps the file, and its holder still holds it`,
-      written === "ok" && between === "DEL" && after.index === "PUT" && after.reads === "ok" && after.holds === "ok", { written, between, after });
+    // An earlier release leaves its attachment without the index row, and the file stays all the same.
+    cell(`a file whose index row the sweep removes while another daemon attaches it stays, and its holder still holds it: ${where}`,
+      written === "ok" && between === "DEL" && after.index === (where === "channel of an earlier release" ? "DEL" : "PUT") && after.reads === "ok" && after.holds === "ok", { written, between, after });
   }
 
   // ---- the record of an old attachment goes while another daemon attaches the file again in its place ----
@@ -764,22 +778,19 @@ async function run(kind: Kind): Promise<void> {
     await sweep(ARTIFACT_ATTACHMENT_TTL_MS + HOUR);
     const old = await stateNow();
     await put(ann, bytes);
-    const putRow = dataKv.attach.put.bind(dataKv.attach), removeRow = sweepKv.attach.delete.bind(sweepKv.attach);
+    const removeRow = sweepKv.attach.delete.bind(sweepKv.attach);
     let sweeping: Promise<unknown> | undefined, answered: () => void = () => {}, removed = false;
     const answer = new Promise<void>((resolve) => { answered = resolve; });
     // The sweep reads the new index row and the old record, removes that record, and goes on once the file is attached.
-    dataKv.attach.put = async (k, row, opts) => {
-      const revision = await putRow(k, row, opts);
-      if (k === indexKey && sweeping === undefined) await new Promise<void>((decided) => {
+    afterWriteOf(dataKv.attach, indexKey, async () => {
+      await new Promise<void>((decided) => {
         sweepKv.attach.delete = async (at, how) => { await removeRow(at, how); if (at === key) { removed = true; decided(); await answer; } };
         sweeping = sweep(2 * ARTIFACT_ATTACHMENT_TTL_MS + 2 * HOUR).finally(decided);
       });
-      return revision;
-    };
+    });
     const again = await confirm();
     answered();
     await sweeping;
-    dataKv.attach.put = putRow;
     sweepKv.attach.delete = removeRow;
     const after = [await stateNow(), (await sweepKv.attach.one(indexKey))?.operation, await objects.stat(d) !== undefined];
     cell("a file that is attached again while the sweep removes the old record of it in that channel keeps its index row, and the file stays",

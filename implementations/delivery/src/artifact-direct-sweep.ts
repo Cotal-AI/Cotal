@@ -231,9 +231,14 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
   return report;
 }
 
-/** Whether any channel or lifecycle holds a live attachment of the object kept for `digest` at `epoch`. */
+/** Whether one of `holds` keeps the object of `digest` at `epoch`. */
+const holding = (holds: Pass["holds"], digest: string, epoch: string): boolean =>
+  holds.get(digest)?.some((r) => r === "refused" || r.objectEpoch === epoch) === true;
+
+/** Whether any channel or lifecycle holds a live attachment of the object kept for `digest` at `epoch`, as far as this
+ *  pass's first read and the index rows say. {@link resolveClaim} has the last word. */
 async function attached(deps: Pass, digest: string, epoch: string): Promise<boolean> {
-  if (deps.holds.get(digest)?.some((r) => r === "refused" || r.objectEpoch === epoch)) return true;
+  if (holding(deps.holds, digest, epoch)) return true;
   for (const idx of (await deps.kv.attach.scan(digestIndexFilter(digest))).filter(isStored)) {
     let place: string;
     try { place = indexKeyPlace(digest, idx.key); } catch { continue; }
@@ -272,12 +277,14 @@ async function claimIfUnheld(deps: Pass, digest: string): Promise<boolean> {
  *  after its insert and rolls back unless it is still `kept`, so once the pointer is `claiming` no new
  *  attachment can stay. An attachment that landed before that is seen here: the pointer goes back to
  *  `kept` and nothing is removed. Otherwise it becomes `deleting`, and only then may anything be removed.
+ *  The attachments themselves are read, all of them, and not their index rows: one that a daemon of an
+ *  earlier release made may have lost its index row.
  *  Returns whether the pointer is now `deleting`. */
 async function resolveClaim(deps: Pass, digest: string): Promise<boolean> {
   const key = directPointerKey(digest);
   const claim = await liveRow<PointerRow>(deps.kv.possess, key);
   if (claim === undefined || claim.value.state !== "claiming") return claim?.value.state === "deleting";
-  const back = await attached(deps, digest, claim.value.epoch);
+  const back = holding(await channelHolds(deps.kv.attach), digest, claim.value.epoch);
   const { claimedAt: _c, ...kept } = claim.value;
   const next: PointerRow = back ? { ...kept, state: "kept" } : { ...claim.value, state: "deleting" };
   if ((await writeAt(deps.kv.possess, key, claim, next, deps.fence, back ? "returning the removal claim" : "confirming the removal claim")) === undefined) return false;

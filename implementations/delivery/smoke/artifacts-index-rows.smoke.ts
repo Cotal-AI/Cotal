@@ -23,13 +23,13 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import { artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, isCasLoss, isReachable, setupSpaceStreams, type ArtifactStoreSpace } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { IndexSeal, IndexTails, NoLonger, openIndex, type IndexBucket, type IndexRows, type IndexStream } from "../src/artifact-index-rows.js";
+import { IndexSeal, IndexTails, openIndex, type IndexBucket, type IndexRows, type IndexStream } from "../src/artifact-index-rows.js";
 import { startSweeps } from "../src/artifact-sweep.js";
 import { DigestLocks } from "../src/artifact-verbs.js";
-import { TEST_INDEX_KEY, testIndex, unfenced } from "./_artifact-index.js";
+import { TEST_INDEX_KEY, afterWriteOf, testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 28;
+const EXPECTED_CELLS = 30;
 const DAY = 24 * 60 * 60 * 1000;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
@@ -276,18 +276,35 @@ try {
 
   // ---- a write that depends on another row ----
   {
-    const stands = async (key: string) => (await kv.attach.get(key))?.operation === "PUT", said = (p: Promise<unknown>) => p.then(() => "ok", (e: Error) => e instanceof NoLonger ? "no longer" : e.message);
-    const another = await testIndex(nc, space, STORE);
-    let asks = 0;
-    /** Asks, and right after the first time another writer does this. */
-    const only = (ask: () => Promise<boolean>, meanwhile: () => Promise<unknown>) => { asks = 0; return async () => { const is = await ask(); if (++asks === 1) await meanwhile(); return is; }; };
-    await kv.attach.put("cond.index", row, unfenced);
-    const written = await said(kv.attach.put("cond.row", row, { ...unfenced, only: only(() => stands("cond.index"), () => raw.attach.delete("cond.index")) })), askedPut = asks, none = await kv.attach.get("cond.row");
-    await kv.attach.put("cond.index", row, unfenced);
-    const deleted = await said(kv.attach.delete("cond.index", { ...unfenced, only: only(async () => !(await stands("cond.row")), () => another.attach.put("cond.row", row, unfenced)) })), askedDelete = asks, kept = await stands("cond.index");
-    const moved = await said(kv.attach.put("cond.more", row, { ...unfenced, only: only(() => stands("cond.index"), () => raw.attach.put("cond.other", "y")) })), askedMoved = asks;
-    check("a write that depends on another row is asked again when anything was written meanwhile: it stores nothing once that row has changed, and lands when it has not",
-      written === "no longer" && askedPut === 2 && none === null && deleted === "no longer" && askedDelete === 2 && kept && moved === "ok" && askedMoved === 2 && await stands("cond.more"), { written, askedPut, none, deleted, askedDelete, kept, moved, askedMoved });
+    const stands = async (key: string) => (await kv.attach.get(key))?.operation === "PUT", another = await testIndex(nc, space, STORE);
+    const pair = (first: string, key: string, previousSeq = 0) => kv.attach.putBehind({ key: first, guard: () => {} }, key, row, { ...unfenced, previousSeq }).then((r) => r, (e: Error) => ({ refused: isCasLoss(e) }));
+    // Another writer removes the first row as soon as it is stored.
+    afterWriteOf(kv.attach, "pair.index", () => raw.attach.delete("pair.index"));
+    const cut = await pair("pair.index", "pair.row"), taken = await pair("pair.other", "pair.row");
+    check("a row that another one stands for lands right behind it: both are written again when another writer comes between them, and a refusal about the row is the caller's",
+      "row" in cut && cut.row === cut.first + 1 && (await kv.attach.get("pair.index"))?.revision === cut.first && await stands("pair.row") && "refused" in taken && taken.refused, { cut, taken });
+
+    let asks = 0, slow: () => void = () => {};
+    /** Whether `key` does not stand; right after the first time, `meanwhile` happens. */
+    const unless = (key: string, meanwhile: () => Promise<unknown>) => { asks = 0; return async () => { const is = !(await stands(key)); if (++asks === 1) await meanwhile(); return is; }; };
+    const first = await kv.attach.put("cond.index", row, unfenced);
+    await kv.attach.deleteIf("cond.index", first, unless("cond.row", () => another.attach.put("cond.row", row, unfenced)), () => {});
+    const heldBack = [asks, await stands("cond.index")];
+    await kv.attach.deleteIf("cond.index", first, unless("cond.none", () => raw.attach.put("cond.other", "y")), () => {});
+    const landed = [asks, await stands("cond.index")];
+    const later = await kv.attach.put("cond.index", row, unfenced);
+    await kv.attach.deleteIf("cond.index", first, unless("cond.none", async () => {}), () => {});
+    const moved = [asks, (await kv.attach.get("cond.index"))?.revision === later];
+    check("a delete that depends on another row is asked again when anything was written meanwhile: it removes nothing once that row stands or its own key has moved, and lands when neither is so",
+      heldBack.join() === "2,true" && landed.join() === "2,false" && moved.join() === "1,true", { heldBack, landed, moved });
+
+    const reading = kv.attach.deleteIf("cond.index", later, unless("cond.none", () => new Promise<void>((resolve) => { slow = resolve; })), () => {});
+    while (asks === 0) await wait(5);
+    const others = await Promise.race([Promise.all([kv.attach.put("cond.free", row, unfenced), kv.attach.delete("pair.row", unfenced)]).then(() => "written"), wait(3000).then(() => "waiting")]);
+    slow();
+    await reading;
+    check("while a delete is still reading what it depends on, other writes of the bucket go on",
+      others === "written" && asks === 2 && !(await stands("cond.index")), { others, asks });
   }
 
   // ---- a stream made again under a running service ----

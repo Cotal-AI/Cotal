@@ -83,8 +83,9 @@ function splitPrincipalKey(key: string): { digest: string; principal: string; li
   catch { return undefined; }
 }
 
-/** How old an index row without an attachment has to be before it goes. A daemon of an earlier release writes the
- *  attachment without looking at the index row again, and takes far less than this between the two. */
+/** How old an index row without an attachment has to be before it goes. A daemon of an earlier release may still be
+ *  writing the attachment. Where it takes longer only its index row is missing: before a file goes, on either store, the
+ *  attachments themselves are read. */
 const ORPHAN_INDEX_ROW_MS = 60 * 60 * 1000;
 
 /** Delete an index row whose attachment is not stored. */
@@ -185,8 +186,9 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       const live = cur.json<ReservationRow>();
       if (live.deadline > now) return;
       const possession = await deps.kv.possess.one(e.key, { anyStore: true });
-      const finished = possession?.operation === "REFUSED" ? undefined
-        : possession?.operation === "PUT" && possession.json<PossessionRow>().reservationId === live.reservationId;
+      // One that another daemon's sweep has taken, and not decided about yet, counts too.
+      const row = possession?.operation === "PUT" ? possession.json<PossessionRow>() : possession?.taken as PossessionRow | undefined;
+      const finished = possession?.operation === "REFUSED" ? undefined : row !== undefined && row.reservationId === live.reservationId;
       const used = finished === false ? undefined : await attachedFrom(deps.kv.attach, k.digest, live.reservationId, attachments?.get(k.digest) ?? []);
       const guard = () => deps.fence("the reservation delete");
       // Deleted at the revision observed, so a re-put's fresh reservation is never taken.
