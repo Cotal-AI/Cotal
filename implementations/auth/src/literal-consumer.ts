@@ -6,8 +6,18 @@
  * The caller owns serialization: every scan over one literal name runs on its scanner's
  * module-level per-space chain, so two scans never share, steal or delete each other's read.
  */
-import { AckPolicy, DeliverPolicy, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
+import { AckPolicy, DeliverPolicy, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { EpEnvelopeError, isConsumerNotFound } from "@cotal-ai/core";
+
+/** Fail the current scan on an account check error and let the next scan try again. */
+export function lazyScannerManager(nc: NatsConnection): () => Promise<JetStreamManager> {
+  let managerPromise: Promise<JetStreamManager> | undefined;
+  return () => (managerPromise ??= jetstreamManager(nc).catch((error: unknown) => {
+    managerPromise = undefined;
+    throw error;
+  }));
+}
 
 /** Bounded inactivity (ns): a leaked orphan (a run that crashed before its unconditional delete)
  *  is broker-collected within this window, and the next run's pre-clean removes it by name. */
