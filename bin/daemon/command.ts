@@ -33,7 +33,7 @@ import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@co
 import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, linuxDaemonRuntimeChoice, type DaemonPaths } from "./endpoint.js";
 import { serveDaemon } from "./server.js";
 import { waitForLockHolder } from "./lock-wait.js";
-import { loginFailure, loginFromCli } from "./cli-login.js";
+import { CHOOSE_ACCOUNT, loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { confirmStart, watchStartExit } from "./start-confirmation.js";
 import { holdStopRequests } from "./stop-requests.js";
@@ -668,13 +668,13 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
         }
         if (!idp) {
           const remedy = linuxAutostartWarning(paths, home);
-          throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon cannot report its sign-in; pass --idp <url> to connect an account", remedy ? { remedy } : undefined);
+          throw new CommandFailure("refused", "AUTH_REQUIRED", `The daemon cannot report its sign-in; ${CHOOSE_ACCOUNT}`, remedy ? { remedy } : undefined);
         }
       }
       if (discovery) {
-        if (!discovery.ok || "event" in discovery || !("signedInProviders" in discovery.result)) throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon cannot report its sign-in; pass --idp <url> to connect an account");
+        if (!discovery.ok || "event" in discovery || !("signedInProviders" in discovery.result)) throw new CommandFailure("refused", "AUTH_REQUIRED", `The daemon cannot report its sign-in; ${CHOOSE_ACCOUNT}`);
         const providers = discovery.result.signedInProviders ?? [];
-        if (!providers.length) throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon is not signed in; pass --idp <url> to connect an account");
+        if (!providers.length) throw new CommandFailure("refused", "AUTH_REQUIRED", `The daemon is not signed in; ${CHOOSE_ACCOUNT}`);
         if (providers.length !== 1) throw new CommandFailure("refused", "USAGE_INVALID", `The daemon is signed in to several providers (${providers.join(", ")}); pass --idp <url> to choose one`);
         idp = providers[0]!;
       }
