@@ -34,7 +34,7 @@ import { Kvm } from "@nats-io/kv";
 import {
   ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_MAX_BYTES, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT,
   ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND,
-  artifactAttachBucket, artifactBucket, artifactPossessBucket, artifactReserveBucket, composeSpaceAuth, confirmAttach,
+  artifactAttachBucket, artifactBucket, composeSpaceAuth, confirmAttach,
   CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, idFromCreds, isReachable,
   listArtifacts, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity,
   objectStoreStream, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams, fitPutChunk, EP_REQUEST_HEADER_ALLOWANCE, beginPut, commitPut, type SecretStore,
@@ -48,6 +48,8 @@ import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.j
 import { sweepOnce, UNCONFIRMED_COMMIT_EVENT } from "../src/artifact-sweep.js";
 import { DigestLocks } from "../src/artifact-verbs.js";
 import { ArtifactObjects, metaSubject } from "../src/stores/jetstream-store.js";
+import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
+import { servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
 const EXPECTED_CELLS = 28;
@@ -240,8 +242,7 @@ try {
   // ---- the sweep, on the daemon's sweeper credential, with the clock moved forward ----
   const sweeperNc = await dial(servers, (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_SWEEPER_CREDS_KIND)))!);
   conns.push(sweeperNc);
-  const kvm = new Kvm(sweeperNc);
-  const sweepKv = { attach: await kvm.open(artifactAttachBucket(space)), possess: await kvm.open(artifactPossessBucket(space)), reserve: await kvm.open(artifactReserveBucket(space)) };
+  const sweepKv = await servedIndex(sweeperNc, space, store, JETSTREAM_ARTIFACT_STORE);
   const sweep = (offsetMs: number) => sweepOnce({ space, objects: new ArtifactObjects(dataNc, space, sweeperNc), kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: (e) => events.push(JSON.stringify(e)), now: () => Date.now() + offsetMs });
 
   // A second artifact, attached and unpinned, and a third, committed and never confirmed.

@@ -1,7 +1,9 @@
 /**
  * The daemon's side of a space changing artifact store (SPEC 13.23). It runs inside the `artifacts`
- * stage, in two parts:
+ * stage, in three parts:
  *
+ *  - `restoreMarker`, before anything judges the index: an index whose rows all name one direct store, but
+ *    whose generation marker is gone or was replaced by something else, gets its marker back.
  *  - `checkOwnership`, read-only, before the store's proof: an index whose owner is not the bound store
  *    and that still holds anything refuses the stage, naming what puts the binding back.
  *  - `takeOver`, only at the initial bind (no installed set) and only after the proofs passed: an index
@@ -9,18 +11,26 @@
  *    last, so the bound store can start its own. A record written first keeps the left generation's
  *    identity, so a crash at any point is finished at the next start. Bytes are never touched.
  *
- * An index that breaks the ownership rule is neither refused nor taken over: it is served as before.
+ * An index with rows of two stores is neither refused nor taken over: it is served as before. A refused
+ * value (`artifact-index-rows.ts`) stands in the way of neither: it is counted in one log line and left
+ * where it is.
  */
 import type { SecretStore } from "@cotal-ai/core";
 import { readArtifactStoreProof, readArtifactStoreResidue, readArtifactStoreRetained, writeArtifactStoreResidue, type ArtifactStoreResidueRecord } from "@cotal-ai/workspace";
 import { JETSTREAM_ARTIFACT_STORE } from "./stores/jetstream-name.js";
-import { countKinds, holdersOf, leftRows, outsideScope, owns, readIndex, type ArtifactHolders, type BoundStore, type HolderKv, type IndexSnapshot } from "./artifact-holders.js";
+import { countKinds, holdersOf, leftRows, lostMarker, otherGenerations, outsideScope, owns, readIndex, type ArtifactHolders, type BoundStore, type IndexSnapshot } from "./artifact-holders.js";
+import { newGeneration } from "./artifact-direct.js";
+import { DirectIndex } from "./artifact-direct-index.js";
+import type { IndexSet } from "./artifact-index-rows.js";
 
 /** What the stage knows about the store it is binding and the space. */
 export interface StoreChangeContext {
   space: string;
   bound: BoundStore;
-  kv: HolderKv;
+  /** The index on the sweeper connection: scans and deletes. */
+  kv: IndexSet;
+  /** The index on the data connection, whose rows are written for the store named. */
+  writable: (store: string) => Promise<IndexSet>;
   store: SecretStore;
   now: () => number;
   log: (line: string) => void;
@@ -47,11 +57,34 @@ function fixFor(space: string, h: ArtifactHolders, named: string | undefined): s
 /** Thrown when the bound store would orphan what the index holds. The message names the fix. */
 export class StoreChangeRefused extends Error {}
 
+/** The one line about refused values an index holds, or undefined when it holds none. */
+function refusedLine(space: string, n: number): string | undefined {
+  if (n === 0) return undefined;
+  return `${n} value${n === 1 ? "" : "s"} in space ${space}'s artifact index ${n === 1 ? "is" : "are"} not used, because this service did not write ${n === 1 ? "it" : "them"} or wrote ${n === 1 ? "it" : "them"} before index rows were tagged. What ${n === 1 ? "it holds" : "they hold"} is not known, so no sweep starts to remove the last stored copy of a file they may name while they are there, and no count of live rows includes ${n === 1 ? "it" : "them"}. A file sent before opens again once its sender attaches it again`;
+}
+
+/** Put back the generation marker of an index that lost it, from the rows this service wrote
+ *  (`lostMarker`). A marker of the service's own is never replaced. When the rows name several generations,
+ *  new files go under a new one: each kept pointer names its own. */
+export async function restoreMarker(c: StoreChangeContext): Promise<void> {
+  const lost = lostMarker(await readIndex(c.kv));
+  if (lost === undefined) return;
+  const index = new DirectIndex(await c.writable(lost.configId));
+  const at = await index.generation();
+  if (at.value !== undefined || at.otherStore !== undefined) return;
+  const row = { generation: lost.generation ?? newGeneration(), configId: lost.configId };
+  if ((await index.writeGeneration(at, row, (what) => c.stillOurs(`before ${what}`))) === undefined)
+    throw new StoreChangeRefused(`space ${c.space}'s artifact index changed while its generation marker was put back; the daemon looks again at its next start`);
+  c.log(`! artifacts: the generation marker of space ${c.space}'s artifact index was missing or not written by this service; it is back, for the direct store at configId ${row.configId.slice(0, 12)}, generation ${row.generation}`);
+}
+
 /** Read-only: classify the index against the bound store. Refuses (throws) only for a consistent index
  *  whose owner is not the bound store and that holds something. Logs an inconsistent index. */
 export async function checkOwnership(c: StoreChangeContext): Promise<OwnershipCheck> {
   const ix = await readIndex(c.kv);
   const h = holdersOf(ix, c.now());
+  const refused = refusedLine(c.space, ix.refused);
+  if (refused !== undefined) c.log(`! artifacts: ${refused}`);
   if (!h.consistent) {
     c.log(`! artifacts: space ${c.space}'s artifact index holds rows of two stores; store changes are refused until nothing is live and \`cotal clean store\` has run. Serving the bound store as before`);
     return { kind: "serve", holders: h };
@@ -110,6 +143,8 @@ export async function takeOver(c: StoreChangeContext): Promise<void> {
   c.stillOurs("before the store-change record");
   await writeArtifactStoreResidue(c.store, c.space, rec);
   c.log(`• artifacts: space ${c.space} leaves ${describe(rec)}; removing its index rows (${counts(rec.planned)}); its bytes stay`);
+  const others = otherGenerations(ix, rec.generation);
+  if (others.length > 0) c.log(`! artifacts: space ${c.space} also leaves files in that store under generation${others.length === 1 ? "" : "s"} ${others.join(", ")}`);
   await removeAll(c, ix, rec);
 }
 
@@ -117,8 +152,9 @@ export async function takeOver(c: StoreChangeContext): Promise<void> {
 async function removeAll(c: StoreChangeContext, ix: IndexSnapshot, rec: ArtifactStoreResidueRecord): Promise<void> {
   const leaving = leavingOfRecord(rec);
   for (const { kind, bucket, row } of leftRows(ix, leaving)) {
-    c.stillOurs(`before removing ${kind} of the store change`);
-    try { await c.kv[bucket].delete(row.key, { previousSeq: row.revision }); }
+    const guard = () => c.stillOurs(`before removing ${kind} of the store change`);
+    guard();
+    try { await c.kv[bucket].delete(row.key, { guard, previousSeq: row.revision }); }
     catch (e) {
       // A row that moved since the scan is not ours to remove: refuse, the next start looks again.
       throw new StoreChangeRefused(`space ${c.space}'s artifact index changed while a store change ran (${(e as Error).message}); the rest was not removed`);

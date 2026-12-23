@@ -19,7 +19,10 @@
  *       the same sweep reclaims; the next chunk of a fetch begun before a sweep says `artifact expired`;
  *       the collapsed confirm refusals read possession exactly where they must; crash cuts: index-first,
  *       channel-row delete, reservation-only, re-put before possession, chunks only, and between the meta
- *       and chunk purges, each with its pre-repair state shown.
+ *       and chunk purges, each with its pre-repair state shown; a channel row whose index row is gone.
+ *  Values the service did not write in the index: they open no file, and they keep bytes until the service
+ *       writes a row in their place. A confirm or a pin whose attachment changed after it was read is never
+ *       answered from the row it read.
  */
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -28,23 +31,26 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
-import { Kvm, type KV } from "@nats-io/kv";
+import { Kvm } from "@nats-io/kv";
 import {
-  ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_MAX_STAGED_UPLOADS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ENDPOINT, artifactAttachBucket,
-  artifactBucket, artifactPossessBucket, artifactReserveBucket, artifactsClusterArtifacts, isReachable, objectStoreStream, principalKey,
+  ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_MAX_STAGED_UPLOADS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ENDPOINT,
+  artifactAttachBucket, artifactBucket, artifactReserveBucket, artifactsClusterArtifacts, isReachable, objectStoreStream, principalKey,
   setupSpaceStreams, type ArtifactsFetchChunkOutput, type EpServeContext,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { ArtifactIndex, type AttachmentRow, type Caller } from "../src/artifact-index.js";
 import { ARTIFACT_STORE_CHUNK_BYTES, ArtifactObjects, chunkFilter, chunkSubject, metaSubject, storedChunkCount } from "../src/stores/jetstream-store.js";
 import { attachmentIndexKey, attachmentKey, principalDigestKey } from "../src/artifact-keys.js";
+import { type IndexRows } from "../src/artifact-index-rows.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
 import { DaemonEndpointBinder, type ServeScope } from "../src/endpoint-bind.js";
+import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
+import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 25;
+const EXPECTED_CELLS = 30;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -93,22 +99,21 @@ try {
   if (!up) throw new Error("broker never came up");
   await setupSpaceStreams({ servers, space });
   nc = await connect({ servers });
-  const kvm = new Kvm(nc);
-  const kv = { attach: await kvm.open(artifactAttachBucket(space)), possess: await kvm.open(artifactPossessBucket(space)), reserve: await kvm.open(artifactReserveBucket(space)) };
+  const kv = await testIndex(nc, space, JETSTREAM_ARTIFACT_STORE);
   // The handlers' possession reads are counted (S6), on their own handle.
   let possessionReads = 0;
   const counted = new Proxy(kv.possess, { get: (t, p) => {
     const v = Reflect.get(t, p) as unknown;
     if (p === "get") return (...a: unknown[]) => { possessionReads++; return (v as (...x: unknown[]) => unknown).apply(t, a); };
     return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(t) : v;
-  } }) as KV;
+  } }) as IndexRows;
   // A reservation write that quiesces right after it lands, armed per cell (E18).
   let afterReservation: (() => Promise<void>) | undefined;
   const reserveHook = new Proxy(kv.reserve, { get: (t, p) => {
     const v = Reflect.get(t, p) as unknown;
     if (p === "put") return async (...a: unknown[]) => { const r = await (v as (...x: unknown[]) => Promise<unknown>).apply(t, a); const f = afterReservation; afterReservation = undefined; await f?.(); return r; };
     return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(t) : v;
-  } }) as KV;
+  } }) as IndexRows;
   const index = new ArtifactIndex({ attach: kv.attach, possess: counted, reserve: reserveHook });
   const objects = new ArtifactObjects(nc, space, nc);
   const jsm = await jetstreamManager(nc);
@@ -427,10 +432,10 @@ try {
 
   // ---- E22: crash cuts, each with its pre-repair state shown ----
   const row = (): AttachmentRow => ({ state: "attached", confirmerLifecycleUid: alice.uid, name: "f", mediaType: "x/y", size: 1, createdAt: Date.now(), expiresAt: Date.now() + 60_000, pinned: false });
-  const settled = async (bytes: Uint8Array) => { const d = await put(alice, bytes); await kv.reserve.delete(principalDigestKey(d, alice)); return d; };
+  const settled = async (bytes: Uint8Array) => { const d = await put(alice, bytes); await kv.reserve.delete(principalDigestKey(d, alice), unfenced); return d; };
   {
     const d = await settled(bytesOf(1_000, 41));
-    await kv.attach.put(attachmentIndexKey(d, "team.b"), JSON.stringify({ channel: "team.b" }));
+    await kv.attach.put(attachmentIndexKey(d, "team.b"), { channel: "team.b" }, unfenced);
     const before = (await kv.attach.get(attachmentIndexKey(d, "team.b")))?.operation === "PUT" && await metaPresent(d) && (await kv.attach.get(attachmentKey("team.b", d))) === null;
     await sweep();
     const idx = await kv.attach.get(attachmentIndexKey(d, "team.b"));
@@ -440,11 +445,25 @@ try {
   {
     const d = await settled(bytesOf(1_000, 42));
     await index.attachIfAbsent("team.c", d, row(), () => {});
-    await kv.attach.delete(attachmentKey("team.c", d));
+    await kv.attach.delete(attachmentKey("team.c", d), unfenced);
     const before = (await kv.attach.get(attachmentIndexKey(d, "team.c")))?.operation === "PUT" && await metaPresent(d);
     await sweep();
     const idx = await kv.attach.get(attachmentIndexKey(d, "team.c"));
     check("channel-row-delete cut: the stranded index row is reconciled and the bytes reclaimed", before && (idx === null || idx.operation !== "PUT") && !(await metaPresent(d)));
+  }
+  {
+    // The index row is gone and the channel row is not: a lease change between the two writes, or another writer.
+    const mine = await settled(bytesOf(1_000, 47)), other = await settled(bytesOf(1_000, 48));
+    for (const d of [mine, other]) await index.attachIfAbsent("team.e", d, row(), () => {});
+    await (await new Kvm(nc).open(artifactAttachBucket(space))).put(attachmentKey("team.e", other), "not a row of this service");
+    for (const d of [mine, other]) await kv.attach.delete(attachmentIndexKey(d, "team.e"), unfenced);
+    await sweep();
+    const kept = [await metaPresent(mine), await metaPresent(other)], opened = await refusal(fetchAll(bob, "team.e", mine));
+    for (const d of [mine, other]) await kv.attach.delete(attachmentKey("team.e", d), unfenced);
+    await sweep();
+    const gone = [await metaPresent(mine), await metaPresent(other)];
+    check("a channel row whose index row is gone keeps its bytes, and so does a value in its place the service did not write; without either row they are reclaimed",
+      kept.every(Boolean) && opened === "ok" && !gone.some(Boolean), { kept, opened, gone });
   }
   {
     events.length = 0;
@@ -463,7 +482,7 @@ try {
     events.length = 0;
     const d = await put(alice, bytesOf(1_000, 44));
     await index.attachIfAbsent("team.d", d, { ...row(), pinned: true }, () => {});
-    await kv.reserve.delete(principalDigestKey(d, alice));
+    await kv.reserve.delete(principalDigestKey(d, alice), unfenced);
     await index.writeReservation(d, alice, { deadline: Date.now() + ARTIFACT_RESERVATION_TTL_MS, reservationId: randomUUID() }, () => {});
     const r = await sweep(lapse);
     check("re-put cut before its possession write: the lapsed reservation emits nothing, the possession row still carries the earlier id",
@@ -492,6 +511,59 @@ try {
     await sweep();
     check("a cut between the meta and chunk purges leaves chunks only, and the next sweep purges them",
       /crashed at between-purges/.test(String(crashed)) && between && (await subjects(chunkFilter(space, d))) === 0, { crashed, between });
+  }
+
+  // ---- values the service did not write, where its rows were ----
+  {
+    const d = await put(alice, bytesOf(1_000, 47));
+    await confirm(alice, "team.forged", d);
+    const forgedDigest = await put(alice, bytesOf(1_000, 48));
+    // What anything else on the mesh can do: write the bucket. One key held a row, the other never did.
+    const rawAttach = await new Kvm(nc).open(artifactAttachBucket(space));
+    await rawAttach.put(attachmentKey("team.forged", d), JSON.stringify(row()));
+    await rawAttach.put(attachmentKey("team.forged", forgedDigest), JSON.stringify(row()));
+    const overwritten = await refusal(fetchAll(bob, "team.forged", d));
+    const invented = await refusal(fetchAll(bob, "team.forged", forgedDigest));
+    const swept = await sweep(lapse);
+    const kept = await metaPresent(d);
+    await confirm(alice, "team.forged", d);
+    const again = await refusal(fetchAll(bob, "team.forged", d));
+    check("an attachment row anything else wrote opens no file, whether it replaced a row or never was one; its bytes stay through a sweep, and a new confirm by the holder serves it again",
+      /not-found|artifact/.test(overwritten) && overwritten !== "ok" && invented !== "ok" && kept && again === "ok", { overwritten, invented, swept, kept, again });
+  }
+  {
+    const d = await put(alice, bytesOf(1_000, 49));
+    const key = principalDigestKey(d, alice);
+    await (await new Kvm(nc).open(artifactReserveBucket(space))).put(key, JSON.stringify({ deadline: 0, reservationId: randomUUID() }));
+    await sweep(365 * 24 * 60 * 60 * 1000);
+    const kept = await metaPresent(d), stays = (await kv.reserve.get(key))?.operation;
+    await put(alice, bytesOf(1_000, 49));
+    await sweep(lapse);
+    check("a value anything else wrote in the reservation bucket keeps the bytes a year on, whatever it says, and stays; once a new commit replaced it, they go when that lapses",
+      kept && stays === "REFUSED" && !(await metaPresent(d)), { kept, stays });
+  }
+  {
+    // The key changes between the row a verb was judged by and its write, as another writer does it.
+    const rawAttach = await new Kvm(nc).open(artifactAttachBucket(space));
+    const takeKeyOnce = (key: string) => {
+      const own = kv.attach.put.bind(kv.attach);
+      (kv.attach as { put: typeof own }).put = async (k, r, o) => {
+        if (k !== key) return own(k, r, o);
+        (kv.attach as { put: typeof own }).put = own;
+        await rawAttach.put(key, JSON.stringify(row()));
+        return own(k, r, o);
+      };
+    };
+    const d = await put(alice, bytesOf(1_000, 50));
+    takeKeyOnce(attachmentKey("team.taken", d));
+    const confirmed = await refusal(confirm(alice, "team.taken", d));
+    const opened = await refusal(fetchAll(bob, "team.taken", d));
+    check("a confirm whose key something else wrote just before its own write is not taken for an attachment already there: it writes its own, and the file opens",
+      confirmed === "ok" && opened === "ok", { confirmed, opened });
+    takeKeyOnce(attachmentKey("team.taken", d));
+    const pinned = await refusal(verbs.pin(s)(ctx(alice, { digest: d, channel: "team.taken" })));
+    check("a pin whose attachment changed after the caller was judged by it writes nothing and says to retry",
+      /changed underneath the pin; retry/.test(pinned) && (await kv.attach.get(attachmentKey("team.taken", d)))?.operation === "REFUSED", { pinned });
   }
 } catch (e) {
   check("the cell ran to completion", false, (e as Error).stack ?? String(e));

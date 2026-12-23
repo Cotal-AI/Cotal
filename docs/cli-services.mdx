@@ -824,7 +824,7 @@ No output, error or log carries a key, a key id, or any part of a store's materi
 
 `unbind` asks the delivery daemon what the space's artifact index holds, before the confirmation and
 again after it, and refuses while the store being left holds anything live (`CONFLICT`, exit 2). Only a
-daemon serving `artifacts` can answer: with the mesh down, or the daemon not serving it, `unbind`
+daemon that is set to serve `artifacts` can answer: with the mesh down, or a daemon not set to, `unbind`
 refuses `LIFECYCLE_BLOCKED` (exit 2), except for a space that never started. An unanswered question
 is never taken as an empty index. It asks in a terminal and needs `--yes` otherwise. It holds the
 root's operation lock only while it writes.
@@ -840,7 +840,7 @@ controller stack, `cotal service stop stack-delivery --space <space> --yes`, the
 | An open space | `UNSUPPORTED` | 2 |
 | The space's root does not exist | `TARGET_NOT_FOUND` | 2 |
 | A bad flag or subcommand | `USAGE_INVALID` | 1 |
-| The store being left holds live artifacts, or the index holds rows of two stores | `CONFLICT` | 2 |
+| The store being left holds live artifacts, or the index holds rows of two stores or lost its generation marker | `CONFLICT` | 2 |
 | The delivery daemon cannot say what the index holds | `LIFECYCLE_BLOCKED` | 2 |
 | Another operation holds the root | `LIFECYCLE_BLOCKED` | 2 |
 | No terminal to ask in and no `--yes` | `USAGE_INVALID` | 1 |
