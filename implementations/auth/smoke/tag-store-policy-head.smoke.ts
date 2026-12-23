@@ -10,7 +10,7 @@ import { applyLogEvent } from "../src/channel-tag-log-records.js";
 import { decodeRegistrationHead, type RegistrationHead } from "../src/channel-tag-store.js";
 import {
   clearOwner, coalesceEnforcement, commitCut, commitMembershipEnd, completeEnforcement, endKey, enforceKey, intentKey, nextPolicyRevision,
-  openIntent, ownerKey, POLICY_HEAD_CAPS, receiptKey, setForbidMarker, setOwner, setStartedMark, updateEnforcement,
+  openIntent, ownerKey, POLICY_HEAD_CAPS, receiptKey, resolveEndPrincipal, setForbidMarker, setOwner, setStartedMark, updateEnforcement,
   type Built, type Enforcement, type PolicyHeadState,
 } from "../src/channel-tag-policy-head.js";
 import { tagRecordFits } from "../src/tag-store-head.js";
@@ -32,6 +32,7 @@ const lifecycle = (n: number): string => `lc${n}`.padEnd(26, "x");
 const credential = (n: number): string => `sha256-${hex(n, 64)}`;
 
 const alice = personKey(1), bob = personKey(2), target = agentUid(1);
+type TestEntity = { kind: "person" | "agent"; id: string };
 const aliceEntity = { kind: "person", id: alice } as const;
 const bobEntity = { kind: "person", id: bob } as const;
 const baseObject = {
@@ -77,12 +78,14 @@ function cutIntent(rule: AccessRule, attempt: string, requestId: string, baseRev
   return { v: 1, cutId: rule.id, attempt, expiresAt: 1_700_000_100_000, receiptKey: receiptKey(caller, requestId), baseRevision,
     change: { kind: "cut", rule }, principals: [], reach: [], at: 1_700_000_000_000 };
 }
-function endIntent(endId: string, attempt: string, baseRevision = "5") {
+function endIntent(endId: string, attempt: string, baseRevision = "5", unresolved?: readonly TestEntity[]) {
   return { v: 1, cutId: endId, attempt, expiresAt: 1_700_000_100_000, receiptKey: endKey(endId), baseRevision,
-    change: { kind: "end-membership", person: alice }, principals: [], reach: [], at: 1_700_000_000_000 };
+    change: { kind: "end-membership" as const, person: alice }, principals: [], reach: [],
+    ...(unresolved === undefined ? {} : { unresolved }), at: 1_700_000_000_000 };
 }
-const endRecord = (endId: string, baseRevision = "5", revision = "6") => ({
+const endRecord = (endId: string, baseRevision = "5", revision = "6", unresolved?: readonly TestEntity[]) => ({
   v: 1, endId, person: alice, baseRevision, revision, lifecycles: [], decisionOnly: [], waitsFor: [], swept: false, at: 1_700_000_000_003,
+  ...(unresolved === undefined ? {} : { unresolved, inputs: hex(91, 64) }),
 });
 function cutCommitInput(rule: AccessRule, attempt: string, base: string, requestId: string) {
   const next = nextPolicyRevision(base);
@@ -192,6 +195,20 @@ function intentRecord() {
   const agentCaller = { kind: "agent", id: target } as const;
   assert.ok(!refused(withIntents({ [key]: { ...good, receiptKey: receiptKey(agentCaller, "req-1") } })), "control: an agent caller's key is read");
   assert.ok(!refused(withIntents({ [key]: good, [intentKey(hex(5))]: end })), "both change kinds are valid");
+  const pending = Array.from({ length: POLICY_HEAD_CAPS.list }, (_, i) => ({ kind: "agent" as const, id: agentUid(20 + i) }));
+  const pendingEnd = endIntent(hex(6), "attempt-3", "5", pending), pendingKey = intentKey(hex(6));
+  assert.deepEqual(decode(withIntents({ [pendingKey]: pendingEnd }))?.cut?.intents[pendingKey], pendingEnd, "exactly the list cap of unresolved principals reads");
+  const invalid = [
+    { ...pendingEnd, unresolved: [] },
+    { ...pendingEnd, unresolved: [bobEntity, bobEntity] },
+    { ...pendingEnd, unresolved: [...pending, { kind: "agent", id: agentUid(99) }] },
+    { ...pendingEnd, unresolved: [{ kind: "agent", id: "bad" }] },
+    { ...pendingEnd, unresolved: [aliceEntity] },
+  ];
+  for (const intent of invalid) assert.ok(refused(withIntents({ [pendingKey]: intent })), `unresolved form ${JSON.stringify(intent.unresolved)} is refused`);
+  assert.ok(refused(withIntents({ [key]: { ...good, unresolved: [bobEntity] } })), "a cut intent with unresolved principals is refused");
+  const encoded = JSON.stringify({ ...baseObject, cut: { ...emptyCut, intents: { [intentKey(hex(5))]: end } } });
+  assert.equal(JSON.stringify(decode(JSON.parse(encoded))), encoded, "an intent without unresolved re-encodes to the bytes it was read from");
 }
 
 function enforcementRecord() {
@@ -213,6 +230,25 @@ function endRecordCell() {
   }
   assert.deepEqual(decode(withEnds({ [key]: good }))?.cut?.ends[key], good, "a valid end record round-trips");
   assert.deepEqual(decode(withEnds({ [key]: { ...good, swept: true } }))?.cut?.ends[key]?.swept, true);
+  const pending = Array.from({ length: POLICY_HEAD_CAPS.list }, (_, i) => ({ kind: "agent" as const, id: agentUid(20 + i) }));
+  const accepted = endRecord(id, "5", "6", pending);
+  assert.deepEqual(decode(withEnds({ [key]: accepted }))?.cut?.ends[key], accepted, "exactly the list cap of unresolved principals and its inputs digest read");
+  const invalid = [
+    { ...good, unresolved: [], inputs: hex(1, 64) },
+    { ...good, unresolved: [bobEntity, bobEntity], inputs: hex(1, 64) },
+    { ...good, unresolved: [...pending, { kind: "agent", id: agentUid(99) }], inputs: hex(1, 64) },
+    { ...good, unresolved: [{ kind: "agent", id: "bad" }], inputs: hex(1, 64) },
+    { ...good, unresolved: [aliceEntity], inputs: hex(1, 64) },
+    { ...good, unresolved: [bobEntity] },
+    { ...good, inputs: hex(1, 64) },
+    { ...good, unresolved: [bobEntity], inputs: hex(1, 63) },
+    { ...good, unresolved: [bobEntity], inputs: hex(1, 64), decisionOnly: [bobEntity] },
+  ];
+  for (const record of invalid) assert.ok(refused(withEnds({ [key]: record })), `end form ${JSON.stringify(record)} is refused`);
+  const different = { ...good, unresolved: [bobEntity], inputs: hex(1, 64), decisionOnly: [{ kind: "agent", id: target }] };
+  assert.ok(!refused(withEnds({ [key]: different })), "different unresolved and decision-only principals read together");
+  const encoded = JSON.stringify({ ...baseObject, cut: { ...emptyCut, ends: { [key]: good } } });
+  assert.equal(JSON.stringify(decode(JSON.parse(encoded))), encoded, "an end without unresolved and inputs re-encodes to the bytes it was read from");
 }
 
 function intentStep() {
@@ -263,6 +299,105 @@ function membershipEnd() {
   assert.deepEqual(cutOf(done).intents, {});
   assert.equal(status(commitMembershipEnd(done, input)), "restart", "a second end at the same revision restarts");
   assert.throws(() => commitMembershipEnd(opened, { ...input, end: endRecord(id, "5", "9") }), /policy-head/);
+}
+
+function unresolvedMembershipEnd() {
+  const id = hex(5), unresolved = [bobEntity], opened = landed(openIntent(cutHead(), endIntent(id, "attempt-1", "5", unresolved)));
+  const input = { attempt: "attempt-1", endId: id, baseRevision: "5", end: endRecord(id, "5", "6", unresolved), enforcement: {} };
+  const done = landed(commitMembershipEnd(opened, input)), stored = cutOf(done).ends[endKey(id)];
+  assert.deepEqual(stored?.unresolved, unresolved, "the committed end keeps the unresolved principal");
+  assert.equal(stored?.inputs, hex(91, 64), "the committed end keeps the comparison inputs digest");
+  assert.deepEqual(cutOf(done).enforce, {}, "an unresolved principal opens no enforcement record");
+  assert.deepEqual(cutOf(done).intents, {}, "the intent is removed in the same head");
+  assert.equal(revisionOf(done), "6", "the commit raises the revision once");
+  assert.throws(() => commitMembershipEnd(opened, { ...input, end: endRecord(id) }), /policy-head/, "a principal missing from the end is refused");
+  const plainOpened = landed(openIntent(cutHead(), endIntent(id, "attempt-1")));
+  assert.throws(() => commitMembershipEnd(plainOpened, { ...input, end: endRecord(id, "5", "6", unresolved) }), /policy-head/, "a principal missing from the intent is refused");
+  const unresolvedRecord = { ...enforcementFor(id), principal: bobEntity };
+  assert.throws(() => commitMembershipEnd(opened, { ...input, enforcement: { [lifecycle(1)]: unresolvedRecord } }), /policy-head/, "an enforcement update for the unresolved principal is refused");
+  const otherRecord = { ...enforcementFor(id), principal: { kind: "agent" as const, id: target } };
+  const accepted = landed(commitMembershipEnd(opened, { ...input, enforcement: { [lifecycle(1)]: otherRecord } }));
+  assert.deepEqual(cutOf(accepted).enforce[enforceKey(lifecycle(1))], otherRecord, "an enforcement update for another principal is accepted");
+}
+
+function unresolvedHead(endId = hex(5), unresolved: readonly TestEntity[] = [bobEntity]): RegistrationHead {
+  const opened = landed(openIntent(cutHead(), endIntent(endId, "attempt-1", "5", unresolved)));
+  return landed(commitMembershipEnd(opened, { attempt: "attempt-1", endId, baseRevision: "5", end: endRecord(endId, "5", "6", unresolved), enforcement: {} }));
+}
+
+function resultRecord(endId: string, principal: TestEntity, targetRevision = "6", enforcedRevision = "5"): Enforcement {
+  return { ...enforcementFor(endId, targetRevision, enforcedRevision), principal };
+}
+
+function resolutionJoinsNewer() {
+  const id = hex(5), uid = lifecycle(1), pending = unresolvedHead(id);
+  const open = { ...resultRecord(hex(8), bobEntity, "8", "7"), holders: [hex(8)], targets: [agentUid(8)], superseded: [credential(8)],
+    readNarrowed: true, replace: false, step: "complete" as const, ackAt: 1_700_000_000_500 };
+  const withOpen = cutHead({ ...cutOf(pending), enforce: { [enforceKey(uid)]: open } },
+    { members: pending.members, policy: { v: 1, revision: "6", assignments: [] } });
+  const incoming = { ...resultRecord(id, bobEntity), targets: [target], superseded: [credential(1)] };
+  const joined = cutOf(landed(resolveEndPrincipal(withOpen, { endId: id, principal: bobEntity, decisionOnly: false, enforcement: { [uid]: incoming } })));
+  const record = joined.enforce[enforceKey(uid)];
+  assert.equal(record?.targetRevision, "8", "a later stored target stays later");
+  assert.equal(record?.enforcedRevision, "5", "the joined confirmation is below the end revision even when the stored record was confirmed at 7");
+  assert.deepEqual(record?.holders, [hex(8), id], "both holders are retained");
+  assert.deepEqual(record?.targets, [agentUid(8), target], "both targets are retained");
+  assert.deepEqual(record?.superseded, [credential(8), credential(1)], "both superseded credential ids are retained");
+  assert.equal(record?.readNarrowed, true, "read narrowing stays once either record has it");
+  assert.equal(record?.replace, false, "replace stays only while both records have it");
+  assert.deepEqual([record?.step, record?.ackAt], ["revoke", null], "the joined run starts again at revoke with no acknowledgement");
+  assert.equal(joined.ends[endKey(id)]?.unresolved, undefined, "the resolved name leaves the end");
+  assert.deepEqual(joined.ends[endKey(id)]?.lifecycles, [uid], "the result adds its lifecycle once to the end");
+  const equalOpen = { ...resultRecord(hex(7), bobEntity, "6", "6"), holders: [hex(7)], superseded: [credential(7)],
+    step: "complete" as const, ackAt: 1_700_000_000_500 };
+  const equalHead = cutHead({ ...cutOf(pending), enforce: { [enforceKey(uid)]: equalOpen } },
+    { members: pending.members, policy: { v: 1, revision: "6", assignments: [] } });
+  const equal = cutOf(landed(resolveEndPrincipal(equalHead, { endId: id, principal: bobEntity, decisionOnly: false,
+    enforcement: { [uid]: { ...incoming, superseded: [credential(1)], replace: false } } }))).enforce[enforceKey(uid)];
+  assert.deepEqual([equal?.targetRevision, equal?.enforcedRevision, equal?.step, equal?.ackAt, equal?.replace], ["6", "5", "revoke", null, false],
+    "an equal target with a new superseded id restarts below 6 and does not restore replace");
+  assert.deepEqual(equal?.superseded, [credential(7), credential(1)]);
+  const control = cutOf(landed(resolveEndPrincipal(pending, { endId: id, principal: bobEntity, decisionOnly: false, enforcement: { [uid]: incoming } })));
+  assert.deepEqual(control.enforce[enforceKey(uid)], incoming, "with no open record the result opens one at the end revision");
+}
+
+function otherResolutionResults() {
+  const firstId = hex(5), secondId = hex(6), principal = bobEntity;
+  const decision = landed(resolveEndPrincipal(unresolvedHead(firstId), { endId: firstId, principal, decisionOnly: true, enforcement: {} }));
+  assert.deepEqual(cutOf(decision).ends[endKey(firstId)]?.decisionOnly, [principal], "a decision-only result is recorded");
+  assert.equal(cutOf(decision).ends[endKey(firstId)]?.inputs, undefined, "the last resolved name removes inputs");
+  assert.equal(cutOf(decision).ends[endKey(firstId)]?.unresolved, undefined, "the last resolved name removes unresolved");
+  const unchanged = landed(resolveEndPrincipal(unresolvedHead(firstId), { endId: firstId, principal, decisionOnly: false, enforcement: {} }));
+  assert.deepEqual(cutOf(unchanged).ends[endKey(firstId)]?.decisionOnly, [], "unchanged or widened adds no decision or enforcement record");
+  assert.deepEqual(cutOf(unchanged).enforce, {});
+  const two = unresolvedHead(firstId, [principal, { kind: "agent", id: target }]);
+  const oneLeft = landed(resolveEndPrincipal(two, { endId: firstId, principal, decisionOnly: false, enforcement: {} }));
+  assert.deepEqual(cutOf(oneLeft).ends[endKey(firstId)]?.unresolved, [{ kind: "agent", id: target }], "one of two unresolved names remains");
+  assert.equal(cutOf(oneLeft).ends[endKey(firstId)]?.inputs, hex(91, 64), "inputs remain until the last name is resolved");
+  assert.equal(status(resolveEndPrincipal(unchanged, { endId: firstId, principal, decisionOnly: false, enforcement: {} })), "no-commit", "a second resolution changes nothing");
+  assert.equal(status(resolveEndPrincipal(unresolvedHead(firstId), { endId: secondId, principal, decisionOnly: false, enforcement: {} })), "no-commit", "an absent end changes nothing");
+  assert.equal(status(resolveEndPrincipal(unresolvedHead(firstId), { endId: firstId, principal: { kind: "agent", id: target }, decisionOnly: false, enforcement: {} })), "no-commit", "a principal the end does not name changes nothing");
+  const before = unresolvedHead(firstId), uid = lifecycle(1), good = resultRecord(firstId, principal);
+  const bad = [
+    { ...good, principal: { kind: "agent" as const, id: target } },
+    { ...good, holders: [secondId] },
+    { ...good, holders: [firstId, secondId] },
+    { ...good, targetRevision: "7" },
+    { ...good, enforcedRevision: "6" },
+    { ...good, step: "evict" as const },
+    { ...good, ackAt: 1_700_000_000_500 },
+  ];
+  for (const record of bad) assert.throws(() => resolveEndPrincipal(before, { endId: firstId, principal, decisionOnly: false, enforcement: { [uid]: record } }), /policy-head/);
+  assert.throws(() => resolveEndPrincipal(before, { endId: firstId, principal, decisionOnly: true, enforcement: { [uid]: good } }), /policy-head/,
+    "a decision-only result with an enforcement record is refused");
+  const full = Array.from({ length: POLICY_HEAD_CAPS.list }, (_, i) => ({ kind: "agent" as const, id: agentUid(30 + i) }));
+  const crowdedEnd = { ...endRecord(firstId, "5", "6", [principal]), decisionOnly: full };
+  const crowded = cutHead({ ...emptyCut, ends: { [endKey(firstId)]: crowdedEnd } });
+  assert.throws(() => resolveEndPrincipal(crowded, { endId: firstId, principal, decisionOnly: true, enforcement: {} }), /policy-head/,
+    "a result past the list cap is refused");
+  assert.deepEqual(cutOf(crowded).ends[endKey(firstId)]?.unresolved, [principal], "the unchanged input head still names the principal after refusal");
+  assert.equal(revisionOf(decision), "6", "resolution raises no policy revision");
+  assert.deepEqual(decision.members, unresolvedHead(firstId).members, "resolution changes no membership");
 }
 
 function staleIntent() {
@@ -548,35 +683,40 @@ const wideEntry = (rule: AccessRule) => ({ rule, audit: { v: 1, seq: MAX, op: "w
 const wideReceipt = (n: number, revision = WIDE) => ({ v: 1, caller: widest, requestId: wideRequest(n), inputDigest: hex(7, 64), target, ruleId: hex(n), revision,
   changed: true, affected: MAX, reissued: MAX, lifecycles: wideLifecycles(n), decisionOnly: wideAgents(n), waitsFor: wideLifecycles(n + 50), at: MAX });
 
-function wideCut(nameLength: number) {
+function wideCut(nameLength: number, intentsKind: "cut" | "end" = "cut") {
   const caps = POLICY_HEAD_CAPS, count = (n: number) => Array.from({ length: n }, (_, i) => i + 1), each = <T>(n: number, make: (n: number) => [string, T]) => Object.fromEntries(count(n).map(make));
+  const intents = intentsKind === "cut" ? each(caps.intents, n => { const rule = wideRule(100 + n, nameLength);
+    return [intentKey(rule.id), { v: 1, cutId: rule.id, attempt: "a".repeat(64), expiresAt: MAX, receiptKey: receiptKey(widest, wideRequest(20 + n)), baseRevision: WIDE,
+      change: { kind: "cut", rule }, principals: wideAgents(30 + n), reach: wideAgents(40 + n), at: MAX }]; })
+    : each(caps.intents, n => [intentKey(hex(100 + n)), { v: 1, cutId: hex(100 + n), attempt: "a".repeat(64), expiresAt: MAX,
+      receiptKey: endKey(hex(100 + n)), baseRevision: WIDE, change: { kind: "end-membership", person: alice }, principals: wideAgents(30 + n),
+      reach: wideAgents(40 + n), unresolved: wideAgents(50 + n), at: MAX }]);
   return {
     rules: each(caps.rules, n => { const rule = wideRule(n, nameLength); return [rule.id, wideEntry(rule)]; }),
     receipts: each(caps.receipts, n => [receiptKey(widest, wideRequest(n)), wideReceipt(n)]),
-    intents: each(caps.intents, n => { const rule = wideRule(100 + n, nameLength);
-      return [intentKey(rule.id), { v: 1, cutId: rule.id, attempt: "a".repeat(64), expiresAt: MAX, receiptKey: receiptKey(widest, wideRequest(20 + n)), baseRevision: WIDE,
-        change: { kind: "cut", rule }, principals: wideAgents(30 + n), reach: wideAgents(40 + n), at: MAX }]; }),
+    intents,
     enforce: each(caps.enforce, n => [enforceKey(wideLifecycle(n, 0)), { v: 1, principal: widest, targetRevision: WIDE, enforcedRevision: WIDE,
       holders: count(caps.list).map(i => hex(n * 8 + i)), targets: count(caps.list).map(i => agentUid(n * 8 + i)), superseded: count(caps.list).map(i => credential(n * 8 + i)),
       replace: false, readNarrowed: false, ackAt: MAX, step: "complete" }]),
     ends: each(caps.ends, n => [endKey(hex(n)), { v: 1, endId: hex(n), person: alice, baseRevision: "8".repeat(20), revision: WIDE, lifecycles: wideLifecycles(n),
-      decisionOnly: wideAgents(n + 60), waitsFor: wideLifecycles(n + 70), swept: false, at: MAX }]),
+      decisionOnly: wideAgents(n + 60), waitsFor: wideLifecycles(n + 70), swept: false, unresolved: wideAgents(n + 80), inputs: hex(n, 64), at: MAX }]),
     forbidWrite: true, started: true,
   };
 }
 
-function fullHead(nameLength: number): RegistrationHead {
+function fullHead(nameLength: number, intentsKind: "cut" | "end" = "cut"): RegistrationHead {
   const owners = Object.fromEntries(Array.from({ length: POLICY_HEAD_CAPS.owners }, (_, i) => [ownerKey(personKey(i + 1)), true]));
-  return headOf({ policy: { v: 1, revision: WIDE, assignments: [] }, owners, cut: wideCut(nameLength) });
+  return headOf({ policy: { v: 1, revision: WIDE, assignments: [] }, owners, cut: wideCut(nameLength, intentsKind) });
 }
 
 function sizeBound() {
   const limits = { subject: "$KV.cotal_tag_operations_tagspace.entry.v1", maxMessageSize: 262_144, maxPayload: 1_048_576 }, caps = POLICY_HEAD_CAPS;
   const size = (head: RegistrationHead) => Buffer.byteLength(JSON.stringify(head));
-  const wide = fullHead(4096), empty = size(headOf()), narrow = size(fullHead(256)), widestSize = size(wide);
+  const wide = fullHead(4096), wideEnds = fullHead(4096, "end"), empty = size(headOf()), narrow = size(fullHead(256));
+  const widestSize = size(wide), endIntentsSize = size(wideEnds);
   const fits = (n: number) => tagRecordFits(limits, n, 300);
   console.log(`HEAD-SIZE empty=${empty} full-caps-256-char-names=${narrow} full-caps-4096-char-names=${widestSize} limit=${limits.maxMessageSize} `
-    + `fits(empty)=${fits(empty)} fits(256)=${fits(narrow)} fits(4096)=${fits(widestSize)}`);
+    + `end-intents=${endIntentsSize} fits(empty)=${fits(empty)} fits(256)=${fits(narrow)} fits(4096)=${fits(widestSize)} fits(end-intents)=${fits(endIntentsSize)}`);
   assert.ok(fits(empty), "control: the empty head fits");
   const state = cutOf(wide);
   assert.deepEqual([state.rules, state.receipts, state.intents, state.enforce, state.ends, wide.owners].map(table => Object.keys(table ?? {}).length),
@@ -587,6 +727,7 @@ function sizeBound() {
   assert.ok(fits(widestSize), "the head at every count cap with 4096-character channels fits one record");
   const headroom = 100_000;
   assert.ok(limits.maxMessageSize - widestSize >= headroom, `the cut fields leave at least ${headroom} bytes of the record to the rest of the head`);
+  assert.ok(limits.maxMessageSize - endIntentsSize >= headroom, `the end-intent fields leave at least ${headroom} bytes of the record to the rest of the head`);
   const extraRule = wideRule(caps.rules + 1, 4096);
   assert.ok(refused({ ...baseObject, cut: { ...wideCut(4096), rules: { ...wideCut(4096).rules, [extraRule.id]: wideEntry(extraRule) } } }), "one rule past the count is refused");
   assert.ok(refused({ ...baseObject, cut: { ...wideCut(4096), rules: { [hex(1)]: wideEntry(wideRule(1, 4097)) } } }), "a 4097-character channel is refused");
@@ -631,6 +772,9 @@ for (const [name, run] of [
   ["An intent is stored once per attempt: an exact repeat leaves the head unchanged and a changed one replaces it", intentStep],
   ["A cut commits its rule, audit entry, receipt and records at one revision", cutCommit],
   ["A membership end commits at one revision", membershipEnd],
+  ["A membership end commits with an unresolved principal and no enforcement record", unresolvedMembershipEnd],
+  ["A resolution joins an existing newer target", resolutionJoinsNewer],
+  ["A resolution's other results", otherResolutionResults],
   ["A commit refuses an intent opened at an earlier revision", staleIntent],
   ["A cut commit refuses a caller, receipt, rule author or audit writer that is not one identity", identityBinding],
   ["A moved base restarts both commits before their bodies are read", baseBeforeBody],
@@ -650,5 +794,5 @@ for (const [name, run] of [
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();
-if (total !== 27) suite.check(`cell count: ran ${total}, expected 27`, false);
+if (total !== 30) suite.check(`cell count: ran ${total}, expected 30`, false);
 suite.finish();

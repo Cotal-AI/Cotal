@@ -82,7 +82,7 @@ type ChainFailure = "absent-chain" | "chain-mismatch" | "unreadable-chain";
 type FailClosedWhy = ChainFailure | "unreadable-subject" | "no-revision";
 
 type FenceRead =
-  | { answer: "fenced"; why: "reached" | FailClosedWhy; intents: string[]; enforcements: string[]; reason: string }
+  | { answer: "fenced"; why: "reached" | "unresolved" | FailClosedWhy; intents: string[]; enforcements: string[]; ends: string[]; reason: string }
   | { answer: "unfenced-by-reach"; revision: string; open: { key: string; intent: Intent }[]; reason: string }
   | { answer: "clear" };
 
@@ -94,6 +94,7 @@ const UNREADABLE_CHAIN = "The recorded start chain repeats an entity, names the 
 const CHAIN_REASONS: Record<ChainFailure, string> = { "absent-chain": ABSENT_CHAIN, "chain-mismatch": MISMATCH, "unreadable-chain": UNREADABLE_CHAIN };
 const NO_REVISION = "The head carries no policy revision, so an open intent's base revision cannot be compared with it and the read answers fenced rather than let a release pass.";
 const BY_REACH = "No open intent reaches the principal or its chain and none of its records is open, but an intent's result at its new revision can still differ from the current one: a release made without that check could outrun the change.";
+const UNRESOLVED = "A membership end has not finished comparing the principal's access, so releasing a credential could preserve access that its result must remove.";
 
 const sameEntity = (a: Principal, b: Principal): boolean => a.kind === b.kind && a.id === b.id;
 
@@ -145,19 +146,20 @@ const reaches = (intent: Intent, who: Principal, chain: readonly AgentChainEntry
 
 const opens = (record: Enforcement, who: Principal): boolean => sameEntity(record.principal, who);
 
-function failClosed(why: FailClosedWhy, reason: string, intents: string[], enforcements: string[]): FenceRead {
-  return { answer: "fenced", why, intents, enforcements, reason };
+function failClosed(why: FailClosedWhy, reason: string, intents: string[], enforcements: string[], ends: string[]): FenceRead {
+  return { answer: "fenced", why, intents, enforcements, ends, reason };
 }
 
 /**
  * Whether the head fences a release for the subject. Every stored intent is open: the read takes no
  * clock and lifts nothing, so an intent whose base revision is not the head's still fences. Lifting a
  * fence with no commit after it is recovery's job, not this read's (SPEC 10965-10967).
- * `fenced` names each matching intent key and enforcement key; an enforcement matches on its stored
- * principal and its key is only the row's name. `unfenced-by-reach` says intents are open but none
+ * `fenced` names each matching intent, enforcement and unresolved end key; an enforcement matches
+ * on its stored principal and its key is only the row's name. `unfenced-by-reach` says intents are open but none
  * reaches the subject: the caller still owes the result check at each intent's new revision before it
  * releases, and the answer carries each open intent with its key as the head stores it and the head's
- * revision. `clear` says the head holds no intent and no open record of the principal. A subject whose
+ * revision. `clear` says the head holds no intent, open record or unresolved end of the principal.
+ * A subject whose
  * principal is outside its grammar, a subject whose chain record names another agent, a subject whose
  * chain breaks the chain grammar, and an open intent under a head with no policy revision, answer
  * `fenced`. A chain failure (absent, another agent's record or unreadable) names every stored intent
@@ -172,16 +174,20 @@ export function issuanceFenceRead(head: RegistrationHead, subject: FenceSubject)
   const who = principalOf(subject);
   const open = Object.entries(head.cut?.intents ?? {});
   const stored = open.map(([key]) => key);
-  if (!readablePrincipal(who)) return failClosed("unreadable-subject", UNREADABLE, stored, []);
+  if (!readablePrincipal(who)) return failClosed("unreadable-subject", UNREADABLE, stored, [], []);
   const enforcements = Object.entries(head.cut?.enforce ?? {}).filter(([, record]) => opens(record, who)).map(([key]) => key);
+  const ends = Object.entries(head.cut?.ends ?? {}).filter(([, end]) => end.unresolved?.some(name => sameEntity(name, who))).map(([key]) => key);
+  const unresolvedIntents = open.filter(([, intent]) => intent.unresolved?.some(name => sameEntity(name, who))).map(([key]) => key);
   const read = chainFor(head, subject, open.length > 0);
-  if ("failure" in read) return failClosed(read.failure, CHAIN_REASONS[read.failure], stored, enforcements);
+  if ("failure" in read) return failClosed(read.failure, CHAIN_REASONS[read.failure], stored, enforcements, ends);
   const { chain } = read;
   const intents = open.filter(([, intent]) => reaches(intent, who, chain)).map(([key]) => key);
-  if (intents.length > 0 || enforcements.length > 0) return { answer: "fenced", why: "reached", intents, enforcements, reason: REACHED };
+  const allIntents = [...new Set([...intents, ...unresolvedIntents])];
+  if (intents.length > 0 || enforcements.length > 0) return { answer: "fenced", why: "reached", intents: allIntents, enforcements, ends, reason: REACHED };
+  if (unresolvedIntents.length > 0 || ends.length > 0) return { answer: "fenced", why: "unresolved", intents: unresolvedIntents, enforcements, ends, reason: UNRESOLVED };
   if (open.length === 0) return { answer: "clear" };
   const { revision } = readChannelTagPolicy(head);
-  if (revision === null) return failClosed("no-revision", NO_REVISION, stored, []);
+  if (revision === null) return failClosed("no-revision", NO_REVISION, stored, [], ends);
   return { answer: "unfenced-by-reach", revision, open: open.map(([key, intent]) => ({ key, intent })), reason: BY_REACH };
 }
 
