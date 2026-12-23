@@ -6,7 +6,7 @@
  *    two owners put for both. A value the daemon did not write counts for nobody. It answers when nothing
  *    serves too.
  *  - `put-begin` refuses a file that would take its owner, or the space, past the limit, with one sentence
- *    that carries no amount and does not say which limit. The same bytes again add nothing. An upload that
+ *    that carries no amount and does not say which limit. A file the owner already keeps needs no room. An upload that
  *    has begun counts until it ends, its commit is not checked against the limit, and two that begin
  *    together cannot both take the last bytes.
  *  - A limit removes nothing, and a limits record that does not parse refuses uploads and nothing else.
@@ -171,10 +171,11 @@ try {
     const open = randomBytes(8_000);
     const b = await begin(ann1, open);
     const past = await refusal(begin(ann2, randomBytes(2_001)));
+    const twice = await refusal(begin(ann2, open)), kept30 = await refusal(put(ann2, shared));
     await limit({ owners: { [ann]: 0 } });
     const finished = await refusal(finishUpload(ann1, b.uploadId, open));
-    check("an upload that has begun counts against the limit of every agent of its owner, and its commit goes through even when the limit fell meanwhile",
-      past === NO_ROOM && finished === "ok" && (await kept(ann))?.bytes === 54_000, { past, finished });
+    check("an upload that has begun counts against the limit of every agent of its owner, the same bytes begun twice count twice, a file already kept needs no room, and its commit goes through even when the limit fell meanwhile",
+      past === NO_ROOM && twice === NO_ROOM && kept30 === "ok" && finished === "ok" && (await kept(ann))?.bytes === 54_000, { past, twice, kept30, finished });
     await limit({ owners: { [ann]: 62_000 } });
     const pair = await Promise.all([refusal(begin(ann1, randomBytes(6_000))), refusal(begin(ann2, randomBytes(6_000)))]);
     check("of two uploads that begin together, one takes the last bytes and the other is refused", pair.filter((r) => r === "ok").length === 1 && pair.filter((r) => r === NO_ROOM).length === 1, pair);

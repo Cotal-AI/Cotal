@@ -9301,10 +9301,11 @@ bytes and refuses unless they hash to the declared digest.
 When the space has a storage limit, `put-begin` also refuses an upload that would take the caller's
 owner, or the space, past it (`resource-exhausted`, `not-executed`). That refusal carries no amount and
 does not say which limit it was. An owner's sum is the sizes of the distinct digests its lifecycles
-possess, plus the declared sizes of its uploads that have begun and not ended; the space's is the sum
-over its owners. A file two owners put counts for both, so a sum is not the bytes on the store. The same
-digest put again by the same owner adds nothing. A storage limit removes no file, and `put-commit` does
-not check it; a commit can still fail for any other reason.
+possess, plus the declared size of each of its uploads that has begun and not ended, whatever digest it
+declares; the space's is the sum over its owners. A file two owners put counts for both, so a sum is not
+the bytes on the store. An upload of a digest its owner already possesses needs no room to begin. A
+storage limit removes no file, and `put-commit` does not check it; a commit can still fail for any other
+reason.
 A commit writes, in this order, a reservation row, the chunks, the meta record and the caller's
 possession row. The server stores the bytes in fixed-size chunks whatever chunks they arrived in, and
 every object chunk and meta write is create-only, so a re-put of the same digest in another chunking,

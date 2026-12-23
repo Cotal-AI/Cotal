@@ -74,7 +74,8 @@ export class StorageAdmission {
       if (possess === undefined) throw new EpEnvelopeError("unavailable", "put-begin: the artifacts store connection is not open; retry", undefined, "not-executed");
       const usage = await ownerUsage(possess, space === undefined ? caller.owner : undefined);
       const mine = usage.get(caller.owner);
-      // The same bytes again add nothing.
+      // Bytes the owner already keeps need no room. The same bytes in another open upload do: which of the
+      // two commits, if either, is not known yet.
       if (mine?.has(digest) !== true) {
         const used = bytesOf(mine) + this.o.pending(caller.owner);
         const all = [...usage.values()].reduce((n, files) => n + bytesOf(files), 0) + this.o.pending();
