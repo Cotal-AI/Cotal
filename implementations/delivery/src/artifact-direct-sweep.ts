@@ -337,7 +337,10 @@ async function strays(deps: Pass, generation: string): Promise<number> {
       const ended = row === undefined || row.state === "committed" || row.state === "failed";
       if (!ended) return;
       const p = await rowAt<PointerRow>(deps.kv.possess, directPointerKey(d.key.digest));
-      if (p === "refused" || p?.value.uploadId === d.key.uploadId || (p === undefined && deps.holds.has(d.key.digest))) return;
+      if (p === "refused" || p?.value.uploadId === d.key.uploadId) return;
+      // With no pointer, a channel row may name this copy, and so may a refused value in a reservation's place.
+      if (p === undefined && (deps.holds.has(d.key.digest)
+        || (await deps.kv.reserve.scan(digestPrincipalFilter(d.key.digest))).some((e) => e.operation === "REFUSED"))) return;
       await at.removeDurable(d.key.digest, d.key.uploadId, (w) => deps.fence(w)).catch(() => {});
       n++;
     });

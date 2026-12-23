@@ -840,7 +840,7 @@ controller stack, `cotal service stop stack-delivery --space <space> --yes`, the
 | An open space | `UNSUPPORTED` | 2 |
 | The space's root does not exist | `TARGET_NOT_FOUND` | 2 |
 | A bad flag or subcommand | `USAGE_INVALID` | 1 |
-| The store being left holds live artifacts, or the index holds rows of two stores | `CONFLICT` | 2 |
+| The store being left holds live artifacts, or the index holds rows of two stores or lost its generation marker | `CONFLICT` | 2 |
 | The delivery daemon cannot say what the index holds | `LIFECYCLE_BLOCKED` | 2 |
 | Another operation holds the root | `LIFECYCLE_BLOCKED` | 2 |
 | No terminal to ask in and no `--yes` | `USAGE_INVALID` | 1 |
