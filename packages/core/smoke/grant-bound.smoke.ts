@@ -384,6 +384,12 @@ console.log("capabilities");
   const art = names(over(evidence({ capabilities: ["spawn", "run"] }), { capabilities: ["artifacts"] }));
   ok("artifacts from a spawner without it is refused, even one holding spawn and run", same(art, ["capabilities:artifacts"]), art);
   ok("artifacts from an artifacts holder is within", over(evidence({ capabilities: ["artifacts"] }), { capabilities: ["artifacts"] }).length === 0);
+  ok("artifacts-read from an artifacts holder is within", over(evidence({ capabilities: ["artifacts"] }), { capabilities: ["artifacts-read"] }).length === 0);
+  ok("artifacts-read from an artifacts-read holder is within", over(evidence({ capabilities: ["artifacts-read"] }), { capabilities: ["artifacts-read"] }).length === 0);
+  const wider = names(over(evidence({ capabilities: ["artifacts-read"] }), { capabilities: ["artifacts"] }));
+  ok("artifacts from an artifacts-read holder is refused", same(wider, ["capabilities:artifacts"]), wider);
+  const none = names(over(evidence({ capabilities: ["spawn", "run"] }), { capabilities: ["artifacts-read"] }));
+  ok("artifacts-read from a spawner with neither token is refused", same(none, ["capabilities:artifacts-read"]), none);
 }
 
 console.log("ceiling modes");
