@@ -1144,6 +1144,61 @@ jobs:
           path: ${{ runner.temp }}/desktop-service/
           if-no-files-found: warn
           retention-days: 7
+  # Starts from a runner whose Node, npm and other package managers the script deletes first, as on a new person's computer.
+  # It decides nothing about a release: no job waits for it, its name is none the release job reads, and a version tag does
+  # not run it. The version pull request does, on the packages of the same version.
+  clean-computer-linux:
+    needs: [linux-package]
+    if: '!inputs.linux_package_update && !startsWith(github.ref, ''refs/tags/v'') && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [first-install, older-version]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-validation-Linux-X64
+          path: desktop/src-tauri/target/release/bundle
+      - name: Check these are the packages that were built
+        env:
+          PACKAGES: ${{ needs.linux-package.outputs.packages }}
+        run: |
+          set -euo pipefail
+          cd desktop/src-tauri/target/release/bundle
+          digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
+          [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
+      - name: Prepare the disposable Linux user manager
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$USER" = "$(id -un)"
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user show-environment > /dev/null
+          test "$(loginctl show-user "$USER" --property=Linger --value)" = yes
+          printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+      - name: Fetch a version that needed npm
+        if: matrix.mode == 'older-version'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/older.deb" "https://github.com/Cotal-AI/Cotal/releases/download/v0.184.1/Cotal_0.184.1_amd64.deb"
+          sha256sum -c <<< "f7c3b16fc5e2d0e0ca940363997fd8ea63102c2abad40479a2fee85d358ccd3b  $RUNNER_TEMP/older.deb"
+      - name: Install Cotal on a computer that has no Node and no npm
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          packages=("$(find desktop/src-tauri/target/release/bundle/deb -name '*.deb' -print -quit)")
+          [ "$MODE" = first-install ] || packages+=("$RUNNER_TEMP/older.deb")
+          bash desktop/scripts/check-clean-computer-linux.sh "$MODE" "${packages[@]}"
+      - name: What the service says when a step failed
+        if: failure()
+        run: journalctl --user --no-pager -n 200 -u 'cotal-daemon*'
   linux-rpm-command:
     needs: [linux-package]
     if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'

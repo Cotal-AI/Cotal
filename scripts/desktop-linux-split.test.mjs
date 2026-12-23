@@ -209,6 +209,17 @@ test('the stage job uploads the packages that were built and the proofs saw, and
   assert.match(JSON.stringify(package_.outputs), /packages/, 'the package job publishes the digest the others check');
 });
 
+test('the check on a clean computer runs on the built packages and decides nothing about a release', () => {
+  const name = 'clean-computer-linux';
+  assert.deepEqual(workflow.jobs[name].strategy.matrix.mode, ['first-install', 'older-version']);
+  assert.match(textOf(name), /check-clean-computer-linux\.sh "\$MODE"/);
+  assert.deepEqual(workflow.jobs[name].needs, ['linux-package']);
+  assert.match(textOf(name), /sha256sum/, 'it checks the digest of what it downloaded');
+  assert.ok(!JSON.stringify(workflow.jobs[name]).includes('secrets.') && workflow.jobs[name].permissions === undefined);
+  for (const [other, job] of Object.entries(workflow.jobs)) assert.ok(![].concat(job.needs ?? []).includes(name), `${other} does not wait for it`);
+  assert.doesNotMatch(name, /^(linux-|mac-|native-build)/, 'the release job counts jobs with these names');
+});
+
 test('no Linux job holds a secret or can write', () => {
   // The Linux packages are never signed, so no Linux job needs a credential. The macOS and Windows build keeps the
   // signing steps and their secrets as they are.
@@ -622,6 +633,7 @@ const RECORDED = {
   'linux-deb': DEFAULT_GUARD,
   'linux-rpm-command': DEFAULT_GUARD,
   'linux-deb-service': DEFAULT_GUARD,
+  'clean-computer-linux': `!startsWith(github.ref, 'refs/tags/v') && ${DEFAULT_GUARD}`,
   'native-build': "!inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == 'off' || !inputs.updater_windows_install_again)",
   'control-feedback': VERSION_PR_SKIP,
   'mac-stage': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
