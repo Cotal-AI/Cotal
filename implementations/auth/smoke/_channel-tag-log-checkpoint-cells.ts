@@ -33,16 +33,17 @@ async function retainRemovedPrefix(f: Fixture, missed: number) {
   for (let seq = initial.state.first_seq; seq <= initial.state.last_seq; seq++) {
     ghosts.set(seq, await request.call(nc, getSubject, Buffer.from(JSON.stringify({ seq }))));
   }
-  let ghostBytes = initial.state.bytes, failures = missed, active = false;
+  let ghostBytes = initial.state.bytes, failures = missed, active = false, infoAnswers = 0, oldFetches = 0;
   nc.request = async function(subject, data, options) {
     if (active && subject === getSubject && data instanceof Uint8Array) {
       const seq = JSON.parse(Buffer.from(data).toString()).seq as number;
       const ghost = ghosts.get(seq);
-      if (ghost) return ghost;
+      if (ghost) { oldFetches++; return ghost; }
     }
     if (active && subject === infoSubject) {
       const reply = await request.call(this, subject, data, options);
       const value = reply.json<{ state: { first_seq: number; messages: number; bytes: number } }>();
+      infoAnswers++;
       return changedReply(reply, { ...value, state: { ...value.state, first_seq: initial.state.first_seq,
         messages: value.state.messages + ghosts.size, bytes: value.state.bytes + ghostBytes } });
     }
@@ -67,7 +68,7 @@ async function retainRemovedPrefix(f: Fixture, missed: number) {
     }
     return reply;
   };
-  return () => { nc.request = request; };
+  return { restore: () => { nc.request = request; }, counts: () => ({ infoAnswers, oldFetches }) };
 }
 
 async function appendControl(store: ChannelTagEntryStore) {
@@ -113,6 +114,29 @@ async function firstRetained(f: Fixture) {
 async function secondHistory(f: Fixture): Promise<RequestLogHistory> {
   const bound = await openRequestLog({ ...f.openOptions, ...f.inspector });
   return readRequestLog(bound);
+}
+
+async function withholdAndDrain(f: Fixture, terminal: "save" | "terminal", run: () => Promise<unknown>) {
+  assert(f.pinnedStore);
+  const nc = f.writer.nc, request = nc.request;
+  let attempts = 0;
+  nc.request = function(subject, data, options) {
+    if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith(`${terminal}:`)) {
+      attempts++;
+      throw new Error("withheld result");
+    }
+    return request.call(this, subject, data, options);
+  };
+  try { await run(); }
+  finally { nc.request = request; }
+  assert.equal(attempts, 1);
+  await assert.rejects(() => f.pinnedStore?.read(), /checkpoint cannot prove current history/);
+  const marker = await f.read(), time = f.placementAuthority.read();
+  assert(time);
+  f.placementAuthority.witness.certifyDrained(marker.position + 1, time.epoch);
+  const proved = await f.pinnedStore.read();
+  assert.equal(proved?.revision, marker.position);
+  return proved;
 }
 
 async function forceCheckpoint(f: Fixture) {
@@ -178,13 +202,16 @@ async function oneCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccou
     const retained = await kinds(f);
     assert.equal(retained.state.first_seq, before.revision + 1);
     assert.deepEqual(retained.result, ["checkpoint"]);
-    const oldSnapshot = await other.read();
+    const oldStore = f.pinnedStore;
+    const oldSnapshot = await oldStore.read();
+    assert(oldSnapshot);
+    const landed = await oldStore.append(oldSnapshot, { ...oldSnapshot.head, fence: oldSnapshot.head.fence + 1 });
+    assert.equal(landed, "landed");
+    const stale = await oldStore.read();
+    assert(stale);
     f.placementAuthority.advanceEpoch();
     const nextEpoch = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
-    assert.deepEqual(await nextEpoch.read(), oldSnapshot, "a new epoch reads the old checkpoint");
-    const stale = oldSnapshot;
-    const oldStore = f.pinnedStore;
-    assert(stale && oldStore);
+    assert.deepEqual(await nextEpoch.read(), stale, "a new epoch reads the old checkpoint");
     await assert.rejects(() => oldStore.append(stale, { ...stale.head, fence: stale.head.fence + 1 }), /stale or unproved writer epoch/);
   } finally { await f.close(); }
 
@@ -220,25 +247,15 @@ async function openRowSlots(broker: HostedAuthFixture, account: HostedAuthAccoun
       assert(policyModule && f.pinnedStore);
       const original = await f.register(person, "7", "team:eng", operation(mode === "recovery" ? 21 : mode === "marker-recovery" ? 22 : 23));
       if (mode !== "recovery") {
-        const nc = f.writer.nc, request = nc.request;
-        nc.request = function(subject, data, options) {
-          if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("save:")) throw new Error("withheld result");
-          return request.call(this, subject, data, options);
-        };
-        try { assert.equal((await decide(f, original, await pin(f))).kind, "unresolved"); }
-        finally { nc.request = request; }
+        await withholdAndDrain(f, "save", async () => { assert.equal((await decide(f, original, await pin(f))).kind, "unresolved"); });
       }
       if (mode !== "lost-result") {
         f.loseOwner();
         const ticket = mode === "marker-recovery" ? f.abandoned.at(-1) : { key: original.key, attempt: original.attempt, basis: (await f.read()).position };
         assert(ticket);
-        const nc = f.writer.nc, request = nc.request;
-        nc.request = function(subject, data, options) {
-          if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("terminal:")) throw new Error("withheld recovery result");
-          return request.call(this, subject, data, options);
-        };
-        try { assert.equal(await recoverChannelTagEntries(f.pinnedStore, ticket), "owed"); }
-        finally { nc.request = request; }
+        const store = f.pinnedStore;
+        assert(store);
+        await withholdAndDrain(f, "terminal", async () => { assert.equal(await recoverChannelTagEntries(store, ticket), "owed"); });
       }
       await appendControl(f.pinnedStore);
       const before = await secondHistory(f), expected = mode === "marker-recovery" ? 2 : 3;
@@ -360,9 +377,9 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
       assert(f.pinnedStore);
       const creators = [];
       for (let index = 30; index < 32; index++) creators.push(await f.register(person, "7", "team:eng", operation(index)));
-      let restore: (() => void) | undefined;
-      if (missed) restore = await retainRemovedPrefix(f, 1);
+      const retained = missed ? await retainRemovedPrefix(f, 1) : undefined;
       try {
+        if (missed) await forceCheckpoint(f);
         for (const creator of creators) {
           const result = await decide(f, creator, await pin(f));
           assert(["stored", "stopped"].includes(result.kind));
@@ -372,29 +389,33 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
           assert.equal(second.rows.get(creator.attempt)?.slots, 0);
           assert(second.snapshot?.head.registrations[creator.key]?.terminal);
         }
-      } finally { restore?.(); }
+        if (retained) {
+          const counts = retained.counts();
+          assert(counts.infoAnswers > 0);
+          assert.equal(counts.oldFetches, 0);
+        }
+      } finally { retained?.restore(); }
       const before = await f.pinnedStore.read();
       assert(before);
       const firstControl = await f.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 });
       assert(["landed", "moved"].includes(firstControl));
       const after = await f.pinnedStore.read();
       assert(after);
-      const sent = (await f.manager.streams.info(f.stream)).state.last_seq;
       const secondControl = await f.pinnedStore.append(after, { ...after.head, fence: after.head.fence + 1 });
-      assert(["landed", "moved", "unavailable"].includes(secondControl));
-      if (secondControl === "unavailable") assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, sent);
+      assert.equal(secondControl, "landed");
     } finally { await f.close(); }
   }
 
   const crowded = await fixture(broker, account, { capacity: 8, maxRetainedMessages: 14 });
   try {
     assert(crowded.pinnedStore);
-    for (let index = 40; index < 42; index++) await crowded.register(person, "7", "team:eng", operation(index));
+    for (let index = 40; index < 43; index++) await crowded.register(person, "7", "team:eng", operation(index));
     const before = await crowded.pinnedStore.read();
     assert(before);
-    const sent = (await crowded.manager.streams.info(crowded.stream)).state.last_seq;
+    const sent = (await crowded.manager.streams.info(crowded.stream)).state;
     assert.equal(await crowded.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "unavailable");
-    assert.equal((await crowded.manager.streams.info(crowded.stream)).state.last_seq, sent);
+    const after = (await crowded.manager.streams.info(crowded.stream)).state;
+    assert.deepEqual({ last_seq: after.last_seq, messages: after.messages }, { last_seq: sent.last_seq, messages: sent.messages });
   } finally { await crowded.close(); }
 }
 
@@ -408,12 +429,12 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
       await appendControl(f.pinnedStore);
       const before = await f.pinnedStore.read();
       assert(before);
-      const restore = await retainRemovedPrefix(f, 1);
+      const retained = await retainRemovedPrefix(f, 1);
       try {
         assert.equal(await f.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "moved");
         assert.equal(await appendControl(f.pinnedStore), before.revision + 3, "a later checkpoint clears the retained prefix before the control lands");
       }
-      finally { restore(); }
+      finally { retained.restore(); }
       assert((await kinds(f)).state.messages <= ("maxRetainedMessages" in limit ? limit.maxRetainedMessages : 6));
     } finally { await f.close(); }
   }
@@ -426,7 +447,7 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
     await appendControl(full.pinnedStore);
     const first = await full.pinnedStore.read();
     assert(first);
-    const restore = await retainRemovedPrefix(full, 2);
+    const retained = await retainRemovedPrefix(full, 2);
     try {
       assert.equal(await full.pinnedStore.append(first, { ...first.head, fence: first.head.fence + 1 }), "moved");
       const after = await full.pinnedStore.read();
@@ -435,7 +456,7 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
       const blocked = await full.pinnedStore.read();
       assert(blocked);
       assert.equal(await full.pinnedStore.append(blocked, { ...blocked.head, fence: blocked.head.fence + 1 }), "unavailable");
-    } finally { restore(); }
+    } finally { retained.restore(); }
   } finally { await full.close(); }
 }
 
@@ -548,13 +569,13 @@ async function refusedInfoTotals(broker: HostedAuthFixture, account: HostedAuthA
     await appendControl(honest.pinnedStore);
     await appendControl(honest.pinnedStore);
     await appendControl(honest.pinnedStore);
-    const restore = await retainRemovedPrefix(honest, 1);
+    const retained = await retainRemovedPrefix(honest, 1);
     try {
       const before = await honest.pinnedStore.read();
       assert(before);
       assert.equal(await honest.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "moved");
       assert(await policyModule.openChannelTagPolicyStore({ ...honest.openOptions, ...honest.writer }));
-    } finally { restore(); }
+    } finally { retained.restore(); }
   } finally { await honest.close(); }
 }
 
