@@ -31,6 +31,9 @@ const SPACE = "connected-reply-stream";
 const MANAGED_SESSION = "fdac2a57-a0fe-49e3-84d0-e57f44405430";
 const BOUND_SESSION = "e84dfa97-c9b4-4bd0-8d15-ce630bb20e37";
 const OTHER_SESSION = "702bc117-73c5-4920-b3ff-343857beaf65";
+const MANAGED_PROMPT = "managed-prompt";
+const BOUND_PROMPT = "prompt-1";
+const BOUND_STREAM_KEY = `stream:${BOUND_PROMPT}:1`;
 const MANAGED_CHANNEL = "events.local.managed";
 const BOUND_CHANNEL = "events.local.connected";
 const DELTAS = ["one ", "two ", "three"];
@@ -110,7 +113,8 @@ function hookContext(route: string, env: NodeJS.ProcessEnv) {
 async function display(context: HookContext, session: string, transcript: string, message: string, delta: string,
   next: () => Promise<unknown> = async () => undefined, source = hooks): Promise<void> {
   await source.get("classic.MessageDisplay")!(context, {
-    session_id: session, transcript_path: transcript, prompt_id: "prompt-1", message_id: message, delta,
+    session_id: session, transcript_path: transcript,
+    prompt_id: session === MANAGED_SESSION ? MANAGED_PROMPT : BOUND_PROMPT, message_id: message, delta,
   }, next);
   await sleep(300);
 }
@@ -176,9 +180,10 @@ async function scenario(): Promise<void> {
     void managedAgent.start().catch(() => {});
     await managedAgent.waitUntilConnected(10_000);
     writeFileSync(managedTranscript, record(MANAGED_SESSION,
-      { type: "user", uuid: "managed-user", promptId: "prompt-1", origin: { kind: "human" }, message: { content: "managed prompt" } }));
+      { type: "user", uuid: "managed-user", promptId: MANAGED_PROMPT, origin: { kind: "human" }, message: { content: "managed prompt" } }));
     managedPlane.events.adopt(managedTranscript, "startup");
     managedPlane.events.flush(managedTranscript);
+    await managedPlane.events.settled();
     feed.stream(managedPlane.deltas, managedPlane.compaction, managedPlane.feedLost);
     const managedStream = requireStream(await withDeadline(mod.next(), 5_000, "managed reply stream"), "managed reply stream");
     streamTo({ ...managedStream, route }, process.execPath);
@@ -208,8 +213,8 @@ async function scenario(): Promise<void> {
     check("activation starts at its transcript boundary and replays no earlier reply text",
       !text(afterActivation).includes("before connection"), text(afterActivation));
     appendFileSync(boundTranscript, record(BOUND_SESSION,
-      { type: "user", uuid: "bound-user", promptId: "prompt-1", origin: { kind: "human" }, message: { content: "bound prompt" } }));
-    await native("UserPromptSubmit", { prompt_id: "prompt-1" });
+      { type: "user", uuid: "bound-user", promptId: BOUND_PROMPT, origin: { kind: "human" }, message: { content: "bound prompt" } }));
+    await native("UserPromptSubmit", { prompt_id: BOUND_PROMPT });
 
     hook.setSession(BOUND_SESSION);
     await display(hook.context, BOUND_SESSION, boundTranscript, "bound-message", DELTAS[0]!);
@@ -243,7 +248,7 @@ async function scenario(): Promise<void> {
     hook.setSession(BOUND_SESSION);
     const beforeSubagent = hook.answers.length;
     await reloadedHooks.get("classic.MessageDisplay")!(hook.context, {
-      session_id: BOUND_SESSION, transcript_path: boundTranscript, prompt_id: "prompt-1", message_id: "subagent-message",
+      session_id: BOUND_SESSION, transcript_path: boundTranscript, prompt_id: BOUND_PROMPT, message_id: "subagent-message",
       agent_id: "subagent-1", delta: "private subagent reply",
     }, async () => undefined);
     await sleep(300);
@@ -251,15 +256,15 @@ async function scenario(): Promise<void> {
 
     appendFileSync(boundTranscript, record(BOUND_SESSION,
       { type: "assistant", uuid: "bound-answer", message: { id: "answer", content: [{ type: "text", text: SAVED }] } }));
-    await native("Stop", { prompt_id: "prompt-1" });
+    await native("Stop", { prompt_id: BOUND_PROMPT });
     let saved = await events(observer, BOUND_CHANNEL);
     const savedDeadline = Date.now() + 5_000;
     while (!saved.some((event) => event.type === "TEXT_MESSAGE_END" && "messageId" in event &&
-      (event as { messageId?: unknown }).messageId === "stream:prompt-1:1") && Date.now() < savedDeadline) {
+      (event as { messageId?: unknown }).messageId === BOUND_STREAM_KEY) && Date.now() < savedDeadline) {
       await sleep(50);
       saved = await events(observer, BOUND_CHANNEL);
     }
-    const answerEvents = saved.filter((event) => "messageId" in event && (event as { messageId?: unknown }).messageId === "stream:prompt-1:1");
+    const answerEvents = saved.filter((event) => "messageId" in event && (event as { messageId?: unknown }).messageId === BOUND_STREAM_KEY);
     const answerText = text(answerEvents).join("");
     const starts = answerEvents.filter((event) => event.type === "TEXT_MESSAGE_START").length;
     const ends = answerEvents.filter((event) => event.type === "TEXT_MESSAGE_END").length;
