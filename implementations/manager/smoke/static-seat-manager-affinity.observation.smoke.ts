@@ -115,15 +115,16 @@ async function observation(): Promise<void> {
   let runner: InstanceType<typeof core.CotalEndpoint> | undefined;
   try {
     await core.setupSpaceStreams({ servers: broker.servers, space, creds: await core.mintCreds(auth, core.newIdentity(), "provisioner") });
-    delivery = await bootDeliveryDaemon({ space, servers: broker.servers, auth, reloadStoreIdentity: workspaceSecretStore(rootA).identity! });
+    const sharedSecretStore = workspaceSecretStore(rootA);
+    delivery = await bootDeliveryDaemon({ space, servers: broker.servers, auth, reloadStoreIdentity: sharedSecretStore.identity! });
     writerNc = await connect({
       servers: broker.servers,
       ...core.standaloneConnectOpts({ creds: await core.mintCreds(auth, core.newIdentity(), "delivery"), tls: false }),
       maxReconnectAttempts: 0,
     });
-    writer = await hostTimerWriter(writerNc, space, { pollMs: 250 });
-    managerA = new Manager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: rootA });
-    managerB = new Manager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: rootB });
+    writer = await hostTimerWriter(writerNc, space, { pollMs: 1_000 });
+    managerA = new Manager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: rootA, secretStore: sharedSecretStore });
+    managerB = new Manager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: rootB, secretStore: sharedSecretStore });
     await managerA.start();
     await managerB.start();
     const instanceA = (managerA as unknown as { managerInstanceId: string }).managerInstanceId;
@@ -151,14 +152,17 @@ async function observation(): Promise<void> {
     observeYields(managerB, instanceB);
     console.log(`Managers: launch=${instanceA} sibling=${instanceB}`);
 
-    const launched = await managerA.startAgent({ name: "observer", agent: "affinity-observer", cwd: resolve(import.meta.dirname, "../../.."), events: false });
+    const runnerId = core.newIdentity();
+    const runnerUid = core.mintLifecycleUid();
+    const caller: EpCaller = { owner: core.DEV_OWNER, actor: runnerId.id, uid: runnerUid };
+    const launched = await managerA.startAgent(
+      { name: "observer", agent: "affinity-observer", cwd: resolve(import.meta.dirname, "../../.."), events: false },
+      core.principalKey(caller.owner, caller.actor).key,
+    );
     if (!launched.ok) throw new Error(`seat launch refused: ${JSON.stringify(launched)}`);
     const managed = (managerA as unknown as { agents: Map<string, { id: string; lifecycleUid: string }> }).agents.get("observer");
     if (!managed) throw new Error("the launched seat is absent from its Manager");
 
-    const runnerId = core.newIdentity();
-    const runnerUid = core.mintLifecycleUid();
-    const caller: EpCaller = { owner: core.DEV_OWNER, actor: runnerId.id, uid: runnerUid };
     runner = new core.CotalEndpoint({
       space,
       servers: broker.servers,
