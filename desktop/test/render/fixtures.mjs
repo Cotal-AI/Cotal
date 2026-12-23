@@ -5208,6 +5208,30 @@ export const scenarios = [
     await page.click("#login");
     await page.waitForFunction(() => window.__renderState.loginRequests?.some(request => request.idp === "https://cotal.cloud/api/auth"));
   } },
+  ...[
+    ["damaged", "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer."],
+    ["cloud-retry", "Cotal Cloud refused this computer. Cotal asks again by itself."],
+    ["empty", undefined],
+  ].map(([kind, message]) => {
+    const account = {
+      idpUrl: "https://cloud.cotal.ai/api/auth", sub: "account-owner", mode: "account", spaces: [],
+      hostSupport: kind === "damaged" ? "unknown" : "supported",
+      ...(kind === "damaged" ? {} : { machineId: "fixture-machine" }),
+      ...(message === undefined ? {} : { message }),
+      ...(kind === "cloud-retry" ? { cloud: { state: "retrying", reason: "refused", notice: message } } : {}),
+    };
+    return {
+      name: `settings-account-message-${kind}`,
+      state: { installed: true, signedIn: true, empty: true, account: { ...account, accounts: [account] } },
+      act: page => page.click("#view-settings"),
+      expect: async page => {
+        const paragraph = page.locator("#settings-account-message");
+        assert.equal(await paragraph.textContent(), message ?? "");
+        assert.equal(await paragraph.isHidden(), message === undefined);
+        if (message) assert.equal((await page.locator("body").innerText()).split(message).length - 1, 1);
+      },
+    };
+  }),
   { name: "settings-before-sign-in-tray", state: {}, act: page => page.evaluate(() => window.__emitTauri("desktop-open-settings", null)), expect: async page => {
     assert.equal(await page.locator("#settings-panel").isVisible(), true, "the tray's Settings opens Settings before sign-in");
     assert.match(await page.locator("#settings-versions").textContent(), /^App /);

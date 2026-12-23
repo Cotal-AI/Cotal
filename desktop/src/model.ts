@@ -328,7 +328,7 @@ export function disconnectSpacesForProvider(
   return [...names];
 }
 
-export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; spaces: ComputerSpace[] }
+export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; spaces: ComputerSpace[] }
 
 /** The name the settings account line shows beside the host. A missing or whitespace-only label is not
  *  one, so the line uses the subject. Both blank leaves the host by itself. */

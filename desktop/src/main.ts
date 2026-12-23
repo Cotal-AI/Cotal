@@ -917,6 +917,10 @@ function renderAccountActions(): void {
   const spaceCount = disconnectSpaces(accountProvider()).length;
   text("settings-spaces", signedIn ? (spaceCount ? `Signed in · ${spaceCount} ${spaceCount === 1 ? "space" : "spaces"}` : "Signed in") : "");
   el("settings-spaces").hidden = !signedIn;
+  const account = settingsAccount(accountProvider());
+  const message = account?.mode === "account" ? account.message : undefined;
+  text("settings-account-message", message ?? "");
+  el("settings-account-message").hidden = !message;
   el<HTMLButtonElement>("settings-signout").disabled = blocked || !signedIn;
   el<HTMLButtonElement>("settings-disconnect").disabled = blocked || !spaceCount;
   el<HTMLButtonElement>("settings-repair").disabled = busy;

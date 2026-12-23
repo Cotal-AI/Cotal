@@ -144,8 +144,8 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 #settings-panel:has(#service-log[open]) > section:not(:has(#service-log)),
 #settings-panel:has(#service-log[open]) .row-group:has(#service-log) > :not(#settings-service-tools),
 #settings-service-tools:has(#service-log[open]) > :not(#service-log) { display: none; }
-.confirming-account #settings-account, .confirming-account #settings-spaces, .confirming-account #account-outcome,
-.account-outcome-view #settings-account, .account-outcome-view #settings-spaces,
+.confirming-account :is(#settings-account, #settings-spaces, #settings-account-message, #account-outcome),
+.account-outcome-view :is(#settings-account, #settings-spaces, #settings-account-message),
 .confirming-account .account-actions:has(#settings-signout), .account-outcome-view .account-actions:has(#settings-signout) { display: none; }
 #settings-startup > p, #pin-offer { padding-inline: 12px; }
 #settings-startup > p, #pin-offer > p { margin: 4px 0; font-size: 12px; }
