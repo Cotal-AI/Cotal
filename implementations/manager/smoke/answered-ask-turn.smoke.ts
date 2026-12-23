@@ -195,14 +195,10 @@ check("the runtime resolver's accepted answer reaches the real Manager completio
   const logged: string[] = [];
   const originalError = console.error;
   console.error = (...parts: unknown[]) => { logged.push(parts.map(String).join(" ")); };
+  const relay = rig().relay;
+  relay.reconcileAnsweredAsks = async () => { throw new Error("settle read failed"); };
   const fake = {
-    turnRelay: {
-      servePending: async (_caller: typeof seat, pending: () => typeof pendingReply) => {
-        try { throw new Error("settle read failed"); }
-        catch (error) { console.error(`! answered ask relay reconciliation: ${(error as Error).message}`); }
-        return pending();
-      },
-    },
+    turnRelay: relay,
     turnPendingFor: () => pendingReply,
   } as unknown as Manager;
   Object.setPrototypeOf(fake, Manager.prototype);
@@ -213,7 +209,8 @@ check("the runtime resolver's accepted answer reaches the real Manager completio
     }).serveTurnPending.call(fake, seat);
   } finally { console.error = originalError; }
   check("a failed answer reconcile logs the failure and still serves the pending snapshot",
-    got === pendingReply && logged.some((line) => line.includes("settle read failed")), logged);
+    got === pendingReply && got.turns[0]?.goalId === "still-pending"
+      && logged.some((line) => line.includes("! answered ask relay reconciliation: settle read failed")), logged);
 }
 
 const expected = 10;
