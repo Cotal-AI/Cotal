@@ -22,6 +22,8 @@
  *  5. Release charges whose rows ended.
  *
  * Every removal waits a bounded time for the store, and none keeps the others from their turn ({@link Removals}).
+ * A digest that a request holds when its turn comes is left to a later sweep, because that request may wait for the
+ * store for any time.
  */
 import type { ArtifactStoreGuard } from "@cotal-ai/core";
 import { isStored, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
@@ -164,9 +166,9 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
   for (const p of pointers.items) {
     const digest = directPointerDigest(p.key);
     if (digest === undefined) continue;
-    if (p.value.state === "claiming" && !(await deps.locks.run(digest, () => resolveClaim(deps, digest)))) continue;
+    if (p.value.state === "claiming" && !(await deps.locks.ifFree(digest, () => resolveClaim(deps, digest)))) continue;
     if (p.value.state === "claiming" || p.value.state === "deleting")
-      if (await deps.locks.run(digest, () => finishRemoval(deps, digest, (remove) => pointers.ask(p, remove)))) report.removalsFinished++;
+      if (await deps.locks.ifFree(digest, () => finishRemoval(deps, digest, (remove) => pointers.ask(p, remove)))) report.removalsFinished++;
   }
 
   // 1. Reconcile uploads.
@@ -176,9 +178,9 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
     const id = directUploadId(u.key);
     if (id === undefined) continue;
     const row = u.value;
-    const clear = () => uploads.ask(u, () => deps.locks.run(row.digest, () => clearUpload(clearing, id, guard, (r) => copyStanding(deps, r.digest, id))));
+    const clear = () => deps.locks.ifFree(row.digest, () => uploads.ask(u, () => clearUpload(clearing, id, guard, (r) => copyStanding(deps, r.digest, id))));
     if (row.state === "publishing" && deps.now - (row.publishingSince ?? 0) >= RECONCILE_AFTER_MS) {
-      await deps.locks.run(row.digest, () => publish({ ...clearing, clearsLater: true, hold: deps.publishHold }, callerOf(row), id, guard));
+      if ((await deps.locks.ifFree(row.digest, () => publish({ ...clearing, clearsLater: true, hold: deps.publishHold }, callerOf(row), id, guard))) === undefined) continue;
       await clear();
       report.reconciled++;
     } else if ((row.state === "open" || row.state === "finalizing") && deps.now >= row.deadline + RECOVERY_WINDOW_MS) {
@@ -202,10 +204,10 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
     const digest = directPointerDigest(p.key);
     // Nothing is claimed that this sweep would not go on to remove: a claimed file takes no new upload.
     if (digest === undefined || p.value.state !== "kept" || pointers.over(p)) continue;
-    const claimed = await deps.locks.run(digest, () => claimIfUnheld(deps, digest));
+    const claimed = await deps.locks.ifFree(digest, () => claimIfUnheld(deps, digest));
     if (claimed) {
       report.claimed++;
-      if (await deps.locks.run(digest, () => finishRemoval(deps, digest, (remove) => pointers.ask(p, remove)))) report.removalsFinished++;
+      if (await deps.locks.ifFree(digest, () => finishRemoval(deps, digest, (remove) => pointers.ask(p, remove)))) report.removalsFinished++;
     }
   }
 
@@ -311,7 +313,7 @@ async function finishRemoval(deps: DirectSweepDeps, digest: string, ask: (remove
   // Step 4: the exact object this pointer named.
   await deps.hold?.("before-object-delete", digest);
   const { generation, uploadId } = claim.value;
-  if (!(await ask(() => removed(deps.objects.direct.at(generation).removeDurable(digest, uploadId, (w) => deps.fence(w)),
+  if (!(await ask(() => removed(() => deps.objects.direct.at(generation).removeDurable(digest, uploadId, (w) => deps.fence(w)),
     (e) => deps.log(`! artifacts: the store refused to remove a file that nothing holds (${e.message}); a later sweep asks again`))))) return false;
   // Step 5: the pointer, at the claim's revision.
   return deleteAt(deps.kv.possess, key, claim.revision, deps.fence, "the kept pointer delete");
@@ -335,7 +337,7 @@ async function staleRows(deps: DirectSweepDeps): Promise<number> {
   }
   let n = 0;
   for (const [digest, rows] of byDigest) {
-    n += await deps.locks.run(digest, async () => {
+    n += (await deps.locks.ifFree(digest, async () => {
       const p = await rowAt<PointerRow>(deps.kv.possess, directPointerKey(digest));
       if (p === "refused") return 0;
       const held = new Set<string>();
@@ -352,7 +354,7 @@ async function staleRows(deps: DirectSweepDeps): Promise<number> {
         if (await deleteAt(r.kv, r.key, r.revision, deps.fence, "a stale-epoch row")) deleted++;
       }
       return deleted;
-    });
+    })) ?? 0;
   }
   return n;
 }
@@ -366,7 +368,7 @@ async function orphanMarkers(deps: DirectSweepDeps): Promise<number> {
     if (parsed === undefined || m.operation !== "PUT") continue;
     const u = await rowAt<UploadRow>(deps.kv.reserve, directUploadKey(parsed.uploadId));
     if (u === "refused" || (u !== undefined && liveState(u.value.state))) continue;
-    if (await deps.locks.run(parsed.digest, () => deleteAt(deps.kv.reserve, m.key, m.revision, deps.fence, "an ended upload's pending marker"))) n++;
+    if (await deps.locks.ifFree(parsed.digest, () => deleteAt(deps.kv.reserve, m.key, m.revision, deps.fence, "an ended upload's pending marker"))) n++;
   }
   return n;
 }
@@ -403,17 +405,17 @@ async function strays(deps: Pass, generation: string): Promise<number> {
     // A stage whose link can still start a request stays, or the same link could store it again. With
     // no row, the store's own time says how old it is.
     if (row !== undefined ? !stageRemovable(row, deps.now) : deps.now - s.lastModifiedMs < (ARTIFACT_LINK_MAX_TTL_SECONDS * 1000 + LATE_ARRIVAL_MS)) continue;
-    if (await stages.ask(s, () => removed(at.removeStaged(s.key, (w) => deps.fence(w))))) n++;
+    if (await stages.ask(s, () => removed(() => at.removeStaged(s.key, (w) => deps.fence(w))))) n++;
   }
   for (const d of copies.items) {
     if (copies.over(d)) continue;
-    await deps.locks.run(d.key.digest, async () => {
+    await deps.locks.ifFree(d.key.digest, async () => {
       const row = await rowOf(d.key.uploadId);
       if (row === "refused" || row?.left) return;
       const ended = row === undefined || row.state === "committed" || row.state === "failed";
       if (!ended) return;
       if ((await copyStanding(deps, d.key.digest, d.key.uploadId)) !== "stray") return;
-      if (await copies.ask(d, () => removed(at.removeDurable(d.key.digest, d.key.uploadId, (w) => deps.fence(w))))) n++;
+      if (await copies.ask(d, () => removed(() => at.removeDurable(d.key.digest, d.key.uploadId, (w) => deps.fence(w))))) n++;
     });
   }
   return n;

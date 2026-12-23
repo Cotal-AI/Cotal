@@ -115,6 +115,8 @@ export interface ArtifactStoreDirectAt {
   /** Put an empty object in the place of the stage of an ended upload, in one step. Its bytes go, and its key
    *  stays taken, so its link stores nothing again. */
   emptyStaged(uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
+  /** Delete the stage of `uploadId`. Deleting what is not there succeeds, here and in {@link removeDurable}: a caller
+   *  that got no answer asks again. */
   removeStaged(uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
   removeDurable(digest: string, uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
   /** Names only: stage upload ids and durable (digest, uploadId) pairs, with the store's times. */

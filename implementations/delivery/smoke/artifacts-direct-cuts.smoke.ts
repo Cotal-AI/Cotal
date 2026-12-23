@@ -62,7 +62,7 @@ import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 55;
+const EXPECTED_CELLS = 57;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -951,6 +951,62 @@ try {
         && JSON.stringify(two.left) === "[true,true,false,false]" && two.charged === 2 && fits === "ok" && JSON.stringify(during) === '["deleting","deleting"]' && log.some((l) => /refused to remove a file that nothing holds/.test(l))
         && three.left.every((l) => !l) && three.charged === 0 && (await pointers()).every((p) => p === undefined) && (await pointer(d))?.state === "kept",
       { one, two, three, during, after: await pointers(), fits, log });
+  }
+
+  // ---- a store that throws before it makes a request ----
+  {
+    const mona = who("mona", "m"), store = ref as unknown as { at: typeof ref.at; empty: typeof ref.empty; remove: typeof ref.remove };
+    const real = { at: ref.at.bind(ref), empty: ref.empty.bind(ref), remove: ref.remove.bind(ref) };
+    const bytes = randomBytes(3131), d = sha(bytes), unheld = randomBytes(1313);
+    await putAll(mona, bytes); await confirm(mona, "team.mona", d);
+    const dropped = await putAll(mona, unheld);
+    store.empty = store.remove = () => { throw new Error("the store did not answer"); };
+    const second = await putAll(mona, bytes);
+    store.empty = real.empty; store.remove = real.remove;
+    clock += ARTIFACT_RESERVATION_TTL_MS + 60_000;
+    const unconfigured = (): never => { throw new Error("the store is not configured"); };
+    store.at = (g) => { const at = real.at(g); return { ...at, removeStaged: unconfigured, removeDurable: (digest, id, guard) => (id === dropped.uploadId ? unconfigured() : at.removeDurable(digest, id, guard)) }; };
+    const copies = () => objectServer.list(`objects/${seg}/`).filter((o) => o.key.endsWith(second.uploadId)).length;
+    const log: string[] = [], had = copies();
+    const one = await dsweep({ log: (l) => log.push(l) }).then(() => "ok", (e: Error) => e.message);
+    const during = { copies: copies(), left: (await row(second.uploadId))?.left, dropped: (await pointer(sha(unheld)))?.state, charged: charges.countOf(mona, "ended") };
+    store.at = real.at;
+    await dsweep();
+    check("a removal that throws before it makes a request counts as refused: the sweep goes on, and a second copy goes although its upload's stage does not",
+      one === "ok" && had === 1 && during.copies === 0 && during.left === true && during.dropped === "deleting" && during.charged === 1 && log.some((l) => /refused to remove a file that nothing holds \(the store is not configured\)/.test(l))
+        && (await row(second.uploadId))?.left === undefined && (await pointer(sha(unheld))) === undefined && charges.countOf(mona) === 0 && (await pointer(d))?.state === "kept",
+      { one, had, during, log, after: charges.countOf(mona) });
+  }
+
+  // ---- a commit that the store keeps waiting, while the sweep runs beside it with the daemon's own lock ----
+  {
+    const nora = who("nora", "n"), store = ref as unknown as { at: typeof ref.at; empty: typeof ref.empty; remove: typeof ref.remove };
+    const real = { at: ref.at.bind(ref), empty: ref.empty.bind(ref), remove: ref.remove.bind(ref) };
+    const bytes = randomBytes(5151), d = sha(bytes), other = randomBytes(1515);
+    await putAll(nora, bytes); await confirm(nora, "team.nora", d);
+    store.empty = store.remove = () => { throw new Error("the store did not answer"); };
+    const [ended, free] = [await putAll(nora, bytes), await putAll(nora, other)];
+    store.empty = real.empty; store.remove = real.remove;
+    clock += ARTIFACT_RESERVATION_TTL_MS + 60_000;
+    const waiting = await begin(nora, bytes); await send(waiting, bytes);
+    let answer!: () => void, reached!: () => void;
+    const answered = new Promise<void>((r) => { answer = r; }), asked = new Promise<void>((r) => { reached = r; });
+    store.at = (g) => { const at = real.at(g); return { ...at, staged: async (id) => { if (id === waiting.uploadId) { reached(); await answered; } return at.staged(id); } }; };
+    const committing = commit(nora, waiting.uploadId);
+    await asked;
+    const from = Date.now();
+    const outcome = await Promise.race([
+      sweepOnce({ space, objects, kv: sweepKv, locks, fence: () => {}, emit: () => {}, now, direct: () => dsweep({ locks }) }).then(() => "ok", (e: Error) => e.message),
+      new Promise<string>((r) => setTimeout(() => r("the sweep still waits"), 20_000)),
+    ]);
+    const during = { outcome, ms: Date.now() - from, ended: (await row(ended.uploadId))?.left, free: (await row(free.uploadId))?.left, other: await pointer(sha(other)) };
+    answer();
+    const receipt = await committing as { digest: string };
+    store.at = real.at;
+    await dsweep({ locks });
+    check("a commit that the store keeps waiting holds up its own file only: the sweep passes that file by and does the rest, and a sweep after the commit clears it",
+      outcome === "ok" && during.ended === true && during.free === undefined && during.other === undefined && receipt.digest === d && (await row(ended.uploadId))?.left === undefined
+        && (await pointer(d))?.state === "kept" && charges.countOf(nora) === 0, { during, receipt, after: charges.countOf(nora) });
   }
 
   // ---- spent stage keys and stray copies whose removals fail, while new ones keep coming ----

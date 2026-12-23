@@ -211,12 +211,13 @@ type ClearDeps = Pick<DirectDeps, "index" | "charges" | "now" | "objects"> & {
 export type CopyStanding = "kept" | "stray" | "unknown";
 
 /** What came of a removal: `late` when the store had not answered within {@link REMOVAL_WAIT_MS}. One it finishes after
- *  that counts only once it is asked again: every removal here can be repeated. */
+ *  that counts only once it is asked again: every removal here can be repeated. A store that throws before it returns a
+ *  promise has `refused`, like one whose promise fails. */
 export type Removed = "done" | "refused" | "late";
 
-export async function removed(removal: Promise<void>, refusal: (e: Error) => void = () => {}): Promise<Removed> {
+export async function removed(remove: () => Promise<void>, refusal: (e: Error) => void = () => {}): Promise<Removed> {
   let timer: NodeJS.Timeout | undefined;
-  const answer = removal.then((): Removed => "done", (e: Error): Removed => { refusal(e); return "refused"; });
+  const answer = (async () => remove())().then((): Removed => "done", (e: Error): Removed => { refusal(e); return "refused"; });
   try { return await Promise.race([answer, new Promise<Removed>((r) => { timer = setTimeout(() => r("late"), REMOVAL_WAIT_MS); })]); }
   finally { clearTimeout(timer); }
 }
@@ -234,9 +235,9 @@ export async function clearUpload(deps: ClearDeps, uploadId: string, guard: Writ
     if (left) {
       deps.charges.end(uploadId, { owner: row.owner, actor: row.actor, uid: row.uid }, row.size, deps.now());
       const at = deps.objects.direct.at(row.generation);
-      const stage = await removed(stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard));
+      const stage = await removed(() => stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard));
       const made = row.verified === undefined ? "kept" : await standing(row);
-      const copy = made === "stray" ? await removed(at.removeDurable(row.digest, uploadId, guard)) : made === "kept" ? "done" : "refused";
+      const copy = made === "stray" ? await removed(() => at.removeDurable(row.digest, uploadId, guard)) : made === "kept" ? "done" : "refused";
       if (stage === "late" || copy === "late") return "late";
       if (stage === "refused" || copy === "refused") return "refused";
       if ((await deps.index.writeUpload(uploadId, r, row, guard, "the cleared upload")) === undefined) return "refused";

@@ -2,7 +2,8 @@
  * The artifacts sweep (A1, plan section 6). Runs on the `artifact-sweeper` connection of the lease
  * holder only, every pass under the per-digest lock the request path also takes, and re-checks the serve
  * fence before every write. Each step is a delete keyed by digest, so a crash between any two is
- * finished by the next pass.
+ * finished by the next pass. Passes 1 and 2 leave a digest that a request holds to the next sweep: on a store
+ * that takes bytes directly, that request may wait for the store for any time.
  *
  *  1. A reservation past its deadline is deleted. It emits `artifact.unconfirmed-commit` only when that
  *     principal's possession row carries the same `reservationId` (S20) and no attachment or share was
@@ -90,7 +91,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   for (const e of lapsed) {
     const k = splitPrincipalKey(e.key);
     if (k === undefined) continue;
-    await deps.locks.run(k.digest, async () => {
+    await deps.locks.ifFree(k.digest, async () => {
       const cur = await deps.kv.reserve.one(e.key);
       if (cur?.operation !== "PUT") return;
       const live = cur.json<ReservationRow>();
@@ -118,7 +119,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
     if (isIndexKey(e.key)) continue;
     let place: string, digest: string;
     try { ({ place, digest } = parseAttachmentKey(e.key)); } catch { continue; }
-    await deps.locks.run(digest, async () => {
+    await deps.locks.ifFree(digest, async () => {
       // The sweeper holds no `STREAM.MSG.GET` (plan section 1): every point read here is an exact-key scan.
       const cur = await deps.kv.attach.one(e.key);
       if (cur?.operation !== "PUT") return;

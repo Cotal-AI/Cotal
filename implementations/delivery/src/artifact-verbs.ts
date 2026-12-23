@@ -72,6 +72,11 @@ export class DigestLocks {
       if (this.tails.get(digest) === tail) this.tails.delete(digest);
     }
   }
+  /** Run `work` now, or not at all while any other work holds or awaits `digest`: then this answers undefined at once.
+   *  A sweep takes its turns this way, so a request that a store keeps waiting holds up its own digest only. */
+  async ifFree<T>(digest: string, work: () => Promise<T>): Promise<T | undefined> {
+    return this.tails.has(digest) ? undefined : this.run(digest, work);
+  }
 }
 
 /** One request's view of the serve fence: checks before each write, and says `unknown` once any write
