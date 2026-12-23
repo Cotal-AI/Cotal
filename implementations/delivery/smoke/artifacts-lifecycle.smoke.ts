@@ -170,6 +170,8 @@ try {
   };
   const subjects = async (filter: string) => Object.keys((await jsm.streams.info(stream, { subjects_filter: filter })).state.subjects ?? {}).length;
   const metaPresent = async (d: string) => (await subjects(metaSubject(space, d))) > 0;
+  /** Later than the hour that an index row with no attachment stays. */
+  const ORPHANED = 2 * 60 * 60 * 1000;
   const sweep = (offsetMs = 0) => sweepOnce({ space, objects, kv, locks, fence: () => {}, emit: (e) => events.push(e.digest), now: () => Date.now() + offsetMs, hold: (point, d) => hold(`${point}:${d}`) });
   const lapse = ARTIFACT_RESERVATION_TTL_MS + 60_000;
 
@@ -438,16 +440,18 @@ try {
     await kv.attach.put(attachmentIndexKey(d, "team.b"), { channel: "team.b" }, unfenced);
     const before = (await kv.attach.get(attachmentIndexKey(d, "team.b")))?.operation === "PUT" && await metaPresent(d) && (await kv.attach.get(attachmentKey("team.b", d))) === null;
     await sweep();
+    const young = (await kv.attach.get(attachmentIndexKey(d, "team.b")))?.operation;
+    await sweep(ORPHANED);
     const idx = await kv.attach.get(attachmentIndexKey(d, "team.b"));
-    check("index-first cut: an index row with no channel row holds the bytes until the sweep reconciles it, then they are reclaimed",
-      before && (idx === null || idx.operation !== "PUT") && !(await metaPresent(d)));
+    check("index-first cut: an index row with no channel row goes once it is an hour old, and the bytes are reclaimed",
+      before && young === "PUT" && (idx === null || idx.operation !== "PUT") && !(await metaPresent(d)));
   }
   {
     const d = await settled(bytesOf(1_000, 42));
     await index.attachIfAbsent("team.c", d, row(), () => {});
     await kv.attach.delete(attachmentKey("team.c", d), unfenced);
     const before = (await kv.attach.get(attachmentIndexKey(d, "team.c")))?.operation === "PUT" && await metaPresent(d);
-    await sweep();
+    await sweep(ORPHANED);
     const idx = await kv.attach.get(attachmentIndexKey(d, "team.c"));
     check("channel-row-delete cut: the stranded index row is reconciled and the bytes reclaimed", before && (idx === null || idx.operation !== "PUT") && !(await metaPresent(d)));
   }
