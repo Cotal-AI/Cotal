@@ -62,11 +62,20 @@ export function chunkFilter(space: string, digest: string): string {
   return `$O.${artifactBucket(space)}.C.${digestToken(digest)}.*`;
 }
 
-/** `$O.<obj>.C.<h>.<u>.<i>`: chunk `index` of upload `uploadId` of `digest`, or every chunk of it for `*`. */
-export function uploadChunkSubject(space: string, digest: string, uploadId: string, index: number | "*"): string {
+/** How many chunks of an upload share a subject group: 256 MiB of bytes. The broker takes no write to the store while
+ *  a purge runs, and a purge of a whole 10 GB upload took it longer than a write waits for its answer. */
+export const UPLOAD_GROUP_CHUNKS = 4096;
+
+/** `$O.<obj>.C.<h>.<u>.<g>.*`: the chunks of group `group` of upload `uploadId` of `digest`, or of all its groups. */
+export function uploadChunkFilter(space: string, digest: string, uploadId: string, group: number | "*"): string {
   if (!UPLOAD_ID.test(uploadId)) throw new Error("an upload id is 32 lowercase hex characters");
-  if (index !== "*" && (!Number.isSafeInteger(index) || index < 0)) throw new Error(`chunk index ${index} is not an unsigned integer`);
-  return `$O.${artifactBucket(space)}.C.${digestToken(digest)}.${uploadId}.${index}`;
+  return `$O.${artifactBucket(space)}.C.${digestToken(digest)}.${uploadId}.${group}.*`;
+}
+
+/** `$O.<obj>.C.<h>.<u>.<g>.<k>`: chunk `index` of upload `uploadId` of `digest`, as chunk `k` of group `g`. */
+export function uploadChunkSubject(space: string, digest: string, uploadId: string, index: number): string {
+  if (!Number.isSafeInteger(index) || index < 0) throw new Error(`chunk index ${index} is not an unsigned integer`);
+  return uploadChunkFilter(space, digest, uploadId, Math.floor(index / UPLOAD_GROUP_CHUNKS)).slice(0, -1) + String(index % UPLOAD_GROUP_CHUNKS);
 }
 const UPLOAD_ID = /^[0-9a-f]{32}$/;
 
@@ -268,16 +277,23 @@ export class ArtifactObjects implements ArtifactStoreSpace {
     list: async () => {
       // The caller sends no other block before block 0 landed (`StagingLedger.write`), so an upload that has any has it.
       const prefix = `$O.${artifactBucket(this.space)}.C.`;
-      const info = await (await this.sweeperManager()).streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: `${prefix}*.*.0` });
+      const info = await (await this.sweeperManager()).streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: `${prefix}*.*.0.0` });
       return Object.keys(info.state.subjects ?? {}).flatMap((subject) => {
         const [digest, uploadId] = subject.slice(prefix.length).split(".") as [string, string];
         return /^[0-9a-f]{64}$/.test(digest) && UPLOAD_ID.test(uploadId) ? [{ digest: `sha256:${digest}`, uploadId }] : [];
       });
     },
     remove: async (digest, uploadId, guard) => {
-      const jsm = await this.sweeperManager();
-      guard("the upload purge");
-      await jsm.streams.purge(objectStoreStream(artifactBucket(this.space)), { filter: uploadChunkSubject(this.space, digest, uploadId, "*") });
+      // The last group first, so what a cut-off removal leaves is still an upload with a block 0, which `list` finds.
+      // Fewer blocks than a group has are on their way at once, so past the last group that has its first chunk,
+      // only the next one can hold any.
+      const jsm = await this.sweeperManager(), stream = objectStoreStream(artifactBucket(this.space));
+      const firsts = uploadChunkFilter(this.space, digest, uploadId, "*").slice(0, -1) + "0";
+      const groups = Object.keys((await jsm.streams.info(stream, { subjects_filter: firsts })).state.subjects ?? {}).map((s) => Number(s.split(".").at(-2)));
+      for (let group = Math.max(-1, ...groups) + 1; group >= 0; group--) {
+        guard("the upload purge");
+        await jsm.streams.purge(stream, { filter: uploadChunkFilter(this.space, digest, uploadId, group) });
+      }
     },
   };
 

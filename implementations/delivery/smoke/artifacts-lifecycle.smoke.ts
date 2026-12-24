@@ -41,7 +41,7 @@ import {
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { ArtifactIndex, type AttachmentRow, type Caller } from "../src/artifact-index.js";
-import { ARTIFACT_STORE_CHUNK_BYTES, ArtifactObjects, chunkFilter, chunkSubject, metaSubject, storedChunkCount, uploadChunkSubject } from "../src/stores/jetstream-store.js";
+import { ARTIFACT_STORE_CHUNK_BYTES, ArtifactObjects, chunkFilter, chunkSubject, metaSubject, storedChunkCount, UPLOAD_GROUP_CHUNKS, uploadChunkFilter, uploadChunkSubject } from "../src/stores/jetstream-store.js";
 import { attachmentIndexKey, attachmentKey, principalDigestKey } from "../src/artifact-keys.js";
 import { type IndexRows } from "../src/artifact-index-rows.js";
 import { STREAM_WINDOW_BYTES } from "../src/artifact-staging.js";
@@ -53,7 +53,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 47;
+const EXPECTED_CELLS = 48;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -531,7 +531,7 @@ try {
         await large.putChunk(s)(ctx(c, { uploadId, seq, data: Buffer.from(bytes.subarray(off, off + 90_000)).toString("base64") }));
     };
     const commitLarge = (c: Caller, uploadId: string) => large.putCommit(s)(ctx(c, { uploadId }));
-    const stored = (d: string, uploadId: string) => subjects(uploadChunkSubject(space, d, uploadId, "*"));
+    const stored = (d: string, uploadId: string) => subjects(uploadChunkFilter(space, d, uploadId, "*"));
     const bytes = bytesOf(300_000, 61), d = sha(bytes), count = storedChunkCount(bytes.byteLength);
 
     const first = await beginLarge(alice, bytes.byteLength, d);
@@ -724,6 +724,23 @@ try {
     infos.info = info;
     check("on a store with several replicas a record that may be out of date removes no blocks, while those of an upload without any record still go",
       olderGone && underLate.newer === 3 && underLate.dropped === 0 && (await objects.stat(twiceDigest))?.size === twice.byteLength, { olderGone, underLate });
+
+    // The broker takes no write to the store while a purge runs, so a removal takes one group of chunks at a time.
+    const wideDigest = sha(bytesOf(10, 75)), wide = randomUUID().replaceAll("-", ""), chunks = 2 * UPLOAD_GROUP_CHUNKS + 2;
+    const writeChunk = (i: number) => objects.uploads.putBlock(wideDigest, wide, i, new Uint8Array(1), () => {});
+    await writeChunk(0);
+    // The first chunk of the last group never landed, as when its write failed while the next one was on its way.
+    for (let from = 1; from < chunks; from += 500)
+      await Promise.all(Array.from({ length: Math.min(500, chunks - from) }, (_, k) => from + k).filter((i) => i !== 2 * UPLOAD_GROUP_CHUNKS).map(writeChunk));
+    let purges = 0;
+    const inGroups = () => Promise.all([0, 1, 2].map((group) => subjects(uploadChunkFilter(space, wideDigest, wide, group))));
+    const whole = await inGroups();
+    const cutOff = await refusal(objects.uploads.remove(wideDigest, wide, () => { if (++purges === 3) throw new Error("the daemon stopped"); }));
+    const afterCut = await inGroups(), found = (await objects.uploads.list()).some((u) => u.uploadId === wide);
+    await sweepLarge();
+    const none = await inGroups();
+    check("a removal takes one group of an upload's chunks at a time, the first group last, so the sweep finds and finishes one that was cut off",
+      whole.join() === [UPLOAD_GROUP_CHUNKS, UPLOAD_GROUP_CHUNKS, 1].join() && /the daemon stopped/.test(cutOff) && afterCut.join() === [UPLOAD_GROUP_CHUNKS, 0, 0].join() && found && none.join() === "0,0,0", { whole, cutOff, afterCut, found, none });
 
     const many: string[] = [];
     for (let i = 0; i < ARTIFACT_MAX_STAGED_UPLOADS; i++) many.push(await beginLarge(bob, 2 ** 40, sha(bytesOf(10, 70 + i))));
