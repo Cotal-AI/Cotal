@@ -9,6 +9,9 @@ import { decide, person, pin, revision, type Fixture } from "./_channel-tag-deci
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { pathAuthority } from "./channel-tag-decision-staging.js";
 import { rule } from "./channel-tag-decision-effects.js";
+import { logDigest, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
+import type { RequestLogCut } from "../src/channel-tag-log-proof.js";
+import type { TagAuditRecord } from "../src/channel-tag-audit-archive.js";
 
 const operationAt = (at: number, index: number) => {
   const stamp = at.toString(16).padStart(12, "0");
@@ -16,6 +19,26 @@ const operationAt = (at: number, index: number) => {
 };
 
 const auditMessages = async (f: Fixture) => (await f.manager.streams.info(f.auditStream)).state.messages;
+
+async function archiveRecords(f: Fixture) {
+  const info = await f.manager.streams.info(f.auditStream), records: TagAuditRecord[] = [];
+  for (let position = 1; position <= info.state.last_seq; position++) {
+    const message = await f.manager.streams.getMessage(f.auditStream, { seq: position });
+    assert(message);
+    records.push(message.json<TagAuditRecord>());
+  }
+  return records;
+}
+
+function captureCuts(f: Fixture) {
+  const cuts: Array<{ cut: RequestLogCut; answer: unknown }> = [], accept = f.placementAuthority.accept.bind(f.placementAuthority);
+  f.placementAuthority.accept = async (cut, append) => {
+    const answer = await accept(cut, append);
+    cuts.push({ cut, answer });
+    return answer;
+  };
+  return cuts;
+}
 
 async function submit(f: Fixture, id: string, expectedRevision = revision, tag = "team:eng") {
   return enterChannelTagWrite(f.authority, { requester: person, transportId: id,
@@ -42,7 +65,8 @@ async function repeatedRemoval(broker: HostedAuthFixture, account: HostedAuthAcc
     rules: [rule("01", { tags: [...tags, "missing"] })] };
   const { f } = await effectFixture(broker, account, scenario, { capacity: 3, maxRetainedMessages: 18 });
   try {
-    const attempts: string[] = [];
+    const attempts: string[] = [], saved = new Map<string, { audit: unknown; position: number; id: string; digest: string }>();
+    const cuts = captureCuts(f), checkpoints: Array<{ before: Awaited<ReturnType<Fixture["read"]>>; body: RequestCheckpoint }> = [];
     let removals = 0, priorLast = 0;
     for (let index = 1; index <= 10; index++) {
       const before = await f.read(), now = before.head.now;
@@ -53,7 +77,20 @@ async function repeatedRemoval(broker: HostedAuthFixture, account: HostedAuthAcc
       assert.equal(original.kind, "registered");
       attempts.push(original.attempt);
       assert.equal((await decide(f, original, await pin(f))).kind, "stored");
+      const afterSave = await f.read(), terminal = afterSave.head.registrations[original.key]?.terminal;
+      assert(terminal?.kind === "stored");
+      const savePosition = terminal.predecessor + 1, saveMessage = await f.manager.streams.getMessage(f.stream, { seq: savePosition });
+      assert(saveMessage?.header);
+      const saveId = saveMessage.header.get("Nats-Msg-Id")?.split(":").at(-1);
+      assert(saveId);
+      saved.set(original.attempt, { audit: terminal.audit, position: savePosition,
+        id: saveId, digest: logDigest(saveMessage.data) });
       if (index % 3 === 0 && index < 10) await expire(f, now + 200);
+      if ([4, 7, 10].includes(index)) {
+        const checkpoint = await f.manager.streams.getMessage(f.stream, { seq: before.position + 1 });
+        assert(checkpoint);
+        checkpoints.push({ before, body: checkpoint.json<RequestCheckpoint>() });
+      }
       const audit = (await f.read()).head.audit;
       assert(audit);
       const last = audit.last;
@@ -64,6 +101,29 @@ async function repeatedRemoval(broker: HostedAuthFixture, account: HostedAuthAcc
     assert.deepEqual([...found].sort(), [...attempts].sort(), "every finished registration is archived or remains in the head exactly once");
     assert.equal(new Set(found).size, found.length);
     assert(removals >= 3, "at least three accepted removals advanced the archive");
+    const records = await archiveRecords(f);
+    assert.deepEqual(records.map(record => record.audit.seq), Array.from({ length: 9 }, (_, index) => index + 1));
+    for (const record of records) {
+      const expected = saved.get(record.save.attempt);
+      assert(expected);
+      assert.deepEqual(record.audit, expected.audit);
+      assert.deepEqual(record.save, { attempt: record.save.attempt, position: expected.position, id: expected.id, digest: expected.digest });
+      assert.equal(await f.manager.streams.getMessage(f.stream, { seq: expected.position }), null);
+    }
+    for (const { before, body } of checkpoints) {
+      assert(body.head.audit && before.head.audit && body.head.now !== null);
+      const last = body.head.audit.last, archived = records[last - 1];
+      assert(archived);
+      const digest = logDigest(JSON.stringify(archived));
+      assert.deepEqual(body.before, { position: before.position, id: body.before.id, digest: body.before.digest,
+        revision: body.before.revision, floor: before.head.floor });
+      assert.deepEqual(body.rows, []);
+      assert.deepEqual(body.head, { ...before.head, floor: body.head.now - 99, registrations: {},
+        audit: { created: before.head.audit.created, last, digest } });
+    }
+    assert.deepEqual(cuts.filter(({ cut }) => cut.kind === "checkpoint").map(({ cut }) => cut), checkpoints.map(({ body }) => ({
+      kind: "checkpoint", epoch: 1, at: body.head.now, floor: body.head.floor, audit: body.head.audit,
+    })));
   } finally { await f.close(); }
 
   const { f: control } = await effectFixture(broker, account, scenario, { capacity: 32, maxRetainedMessages: 64 });
@@ -77,6 +137,7 @@ async function repeatedRemoval(broker: HostedAuthFixture, account: HostedAuthAcc
       if (index % 3 === 0 && index < 10) await expire(control, before.head.now + 200);
     }
     assert.equal(await auditMessages(control), 0, "roomy capacity performs no removal");
+    assert.equal((await control.read()).head.auditSeq, 10);
   } finally { await control.close(); }
 }
 
