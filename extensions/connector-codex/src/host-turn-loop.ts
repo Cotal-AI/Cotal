@@ -97,7 +97,7 @@ export class CodexTurnLoop {
   private async dispatchQueuedCommand(): Promise<void> {
     this.driving = true;
     this.surfaced = [];
-    this.awaitingTurnEnd = true;
+    this.awaitingTurnEnd = this.agent.nextCommandStartsTurn;
     let outcome;
     try {
       outcome = await this.agent.dispatchNextCommand();
@@ -109,6 +109,7 @@ export class CodexTurnLoop {
       return;
     }
     this.awaitingTurnEnd = false;
+    if (outcome === "completed") this.lastTurnWasCommand = true;
     void this.drive();
   }
 
@@ -234,11 +235,6 @@ export class CodexTurnLoop {
         if (!this.surface.driver.busy) await this.reportPaused();
       })();
     });
-  }
-
-  /** Release the command latch when a native command changed state without starting a turn. */
-  completeCommand(): void {
-    this.completeTurn("completed", true);
   }
 
   noteMentionWake(item: InboxItem): void {

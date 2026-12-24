@@ -181,20 +181,23 @@ the turn it starts ends without the marker, the command reads `unknown`.
 The host also lists `model`. Give it a model ID and an optional reasoning effort, separated by a
 space. It reads `model/list`, checks both values, and sends `thread/settings/update` for this thread.
 The command waits in the command queue while a turn runs, then applies from the next turn. A model
-policy locks it. An unlisted model or effort is refused before Codex is asked. The agent card records
-the selection the same way `set-model` does, so a restart reapplies it.
+policy locks it. Codex is asked for `model/list` first. An unlisted model or effort is refused before
+the settings write. The driver keeps the selection for an app-server restart. The agent card records
+it with the `ai.cotal.model-set` marker that a Manager relaunch reads. Model and permission commands
+share the settings lane with `options`, `set-option` and `set-model`, so their reads and writes run in
+arrival order. A native settings write waits at most 10 seconds for Codex.
 
 The app-server has no method that lists or runs Codex's other slash commands or custom prompts, so
 any other `command` name is refused as `not-found`. The `model` entry is a bounded native adapter,
 not text sent to Codex's composer.
 
-The host lists `permissions` when the running seat has a thread. Give it an approval policy and a
-sandbox, such as `on-request read-only`. The connector checks both values against the launch's
-`fixedOptions`, then sends one `thread/settings/update` for this thread. Codex reports the updated
-settings to every attached client, and the next turn uses them. The command waits in the command
-queue while a turn runs. A value the launch did not allow is refused before Codex is asked. The
-command does not open the TUI's permissions panel. After an app-server restart, the host reapplies
-both settings before the resumed thread runs another turn.
+The host lists `permissions` when the launch allows at least one permission setting to change. Give
+it one setting and value, such as `approval-policy on-request` or `sandbox read-only`. The connector
+checks the value against the launch's `fixedOptions`, then sends `thread/settings/update` for this
+thread. Codex reports the updated setting to every attached client, and the next turn uses it. The
+command waits in the command queue while a turn runs. A value the launch did not allow is refused
+before the write. The command does not open the TUI's permissions panel. After an app-server
+restart, the host reapplies the setting before the resumed thread runs another turn.
 
 ## Model reporting
 

@@ -42,8 +42,8 @@
  * attached TUI shows on the next read. After a crash the host sends the owner's mode to the new
  * thread before any `turn/start`.
  *
- * The `permissions` command (fake only) takes an approval policy and sandbox the launch allows,
- * sends both in one `thread/settings/update`, reads the reported settings, and applies them to the
+ * The `permissions` command (fake only) takes an approval policy or sandbox the launch allows,
+ * sends one in `thread/settings/update`, reads the reported settings, and applies it to the
  * next turn. It queues while busy, survives an app-server restart and refuses stale runtimes,
  * unlisted values and policy-locked values before a native write.
  *
@@ -316,7 +316,7 @@ try {
     && names.filter((n) => n === "smoke-echo").length === 1 && !names.includes("smoke-off") && names.includes("imagegen")
     && catalog.commands![0]?.target === "command" && catalog.commands![0]?.name === "compact"
     && same(modelCommand, { name: "model", target: "command", description: "Switch this Codex thread to a listed model and optional reasoning effort.", inputHint: "<model> [effort]" })
-    && same(permissionsCommand, { name: "permissions", target: "command", description: "Set this Codex thread's approval policy and sandbox within its launch limits.", inputHint: "<approval-policy> <sandbox>" })
+    && same(permissionsCommand, { name: "permissions", target: "command", description: "Set one Codex permission within its launch limits.", inputHint: "<approval-policy|sandbox> <value>" })
     && catalog.commands!.slice(3).every((e) => e.target === "skill"), catalog ?? verdict(listed));
   check("the reply carries no skill path", !JSON.stringify(catalog ?? {}).includes("SKILL.md"), catalog);
   check("listing ran nothing", turnCount() === 0, turnCount());
@@ -446,6 +446,9 @@ try {
     check("the model command read both model/list pages and sent thread/settings/update for this thread",
       same(commandLists, [{ includeHidden: true }, { includeHidden: true, cursor: "page-2" }])
       && same(updates().slice(commandStart), [{ threadId: "t_skills", model: "fake-next", effort: "low" }]), [commandLists, updates().slice(commandStart)]);
+    check("the model command completed without a harness turn and left the seat idle",
+      fakeTurns().every((turn) => !JSON.stringify(turn.input).includes("fake-next low"))
+      && webEp.getRoster().find((p) => p.card.id === `${A}.cody`)?.status === "idle");
     const switchedCard = webEp.getRoster().find((p) => p.card.id === `${A}.cody`)?.card.meta;
     check("the model command records its selection on the agent card",
       switchedCard?.model === "fake-next" && switchedCard.variant === "low"
@@ -463,7 +466,7 @@ try {
     const noEffort = await run({ target: "command", name: "model", args: "fake-next medium" });
     const badShape = await run({ target: "command", name: "model", args: "" });
     check("the model command refuses an unlisted model, an unlisted effort and missing input before a native write",
-      noModel.label === "refused/not-found" && noEffort.label === "refused/failed-precondition"
+      noModel.label === "refused/failed-precondition" && noEffort.label === "refused/failed-precondition"
       && badShape.label === "refused/failed-precondition" && updates().length === beforeBadCommand,
       [noModel, noEffort, badShape, updates().slice(beforeBadCommand)]);
 
@@ -603,17 +606,19 @@ try {
     const reborn2 = await optionsNow();
     check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
 
-    // permissions command: both bounded settings in one thread/settings/update, queued while busy.
+    // permissions command: one bounded setting per native write, queued while busy.
     const permissionsBefore = updates().length;
-    const permissions = await run({ target: "command", name: "permissions", args: "on-request read-only" });
-    check("the permissions command sends one per-thread native update and reads started",
-      permissions.label === "started" && same(updates().slice(permissionsBefore), [{ threadId: "t_skills", approvalPolicy: "on-request", sandboxPolicy: { type: "readOnly" } }]),
-      [permissions, updates().slice(permissionsBefore)]);
+    const approvalCommand = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    const sandboxCommand = await run({ target: "command", name: "permissions", args: "sandbox read-only" });
+    check("the permissions commands each send one per-thread native update and read started",
+      approvalCommand.label === "started" && sandboxCommand.label === "started"
+      && same(updates().slice(permissionsBefore), [{ threadId: "t_skills", approvalPolicy: "on-request" }, { threadId: "t_skills", sandboxPolicy: { type: "readOnly" } }]),
+      [approvalCommand, sandboxCommand, updates().slice(permissionsBefore)]);
     const permissionsOptions = await optionsNow();
     check("Codex's settings event proves the permissions command changed approvals and sandbox",
       opt(permissionsOptions, "approval-policy")?.value === "on-request" && opt(permissionsOptions, "sandbox")?.value === "read-only", permissionsOptions);
     const permissionsStaleAt = updates().length;
-    const stalePermissions = await settled(webEp.callPrincipal({ endpoint: AGENT_ENDPOINT, principal: { ...cody!, runtimeId: `${cody!.runtimeId}-stale` }, command: "command", authority: "owner", args: { target: "command", name: "permissions", args: "never workspace-write" }, deadlineMs: 1000 }));
+    const stalePermissions = await settled(webEp.callPrincipal({ endpoint: AGENT_ENDPOINT, principal: { ...cody!, runtimeId: `${cody!.runtimeId}-stale` }, command: "command", authority: "owner", args: { target: "command", name: "permissions", args: "approval-policy never" }, deadlineMs: 1000 }));
     check("a permissions command sent to a stale runtime is unavailable and sends no native update",
       verdict(stalePermissions) === "unavailable/not-executed" && updates().length === permissionsStaleAt,
       [verdict(stalePermissions), updates().slice(permissionsStaleAt)]);
@@ -643,14 +648,14 @@ try {
 
     await webEp.unicast(`${A}.cody`, "HOLD-OPEN permissions command");
     await until(() => fakeTurns().some((t) => JSON.stringify(t.input).includes("HOLD-OPEN permissions command")));
-    const queuedPermissions = await queue({ target: "command", name: "permissions", args: "never workspace-write" });
+    const queuedPermissions = await queue({ target: "command", name: "permissions", args: "approval-policy never" });
     await sleep(300);
     check("a permissions command sent while a turn runs stays queued and sends no native update",
       await readState(queuedPermissions.id) === "queued" && updates().length === badPermissionsAt,
       [await readState(queuedPermissions.id), updates().slice(badPermissionsAt)]);
     await call("interrupt");
     check("after the turn ends, the queued permissions command sends its native update and reads started",
-      await settle(queuedPermissions.id) === "started" && same(updates().at(-1), { threadId: "t_skills", approvalPolicy: "never", sandboxPolicy: { type: "workspaceWrite" } }),
+      await settle(queuedPermissions.id) === "started" && same(updates().at(-1), { threadId: "t_skills", approvalPolicy: "never" }),
       updates().at(-1));
     // A write Codex never answers (unknown, unsettled) is the option lane's, covered with a fake
     // dispatcher in smoke:option-lane.

@@ -2,4 +2,4 @@
 "@cotal-ai/connector-codex": patch
 ---
 
-Remote composers can change a Codex thread with its `permissions` command. The connector checks the approval policy and sandbox against the launch limits before updating the loaded thread through the app-server.
+Remote composers can change one Codex permission with its `permissions` command. The connector checks the approval policy or sandbox against the launch limits before updating the loaded thread through the app-server.

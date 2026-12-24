@@ -96,7 +96,9 @@ export interface CommandDispatcher {
    *  only the owner reads, and never on the event channel (SPEC 13.22). Throw
    *  {@link CommandRefused} when the harness refused it and nothing started; any other throw leaves
    *  the outcome unknown. */
-  dispatch(command: AgentCommand): Promise<void | { readonly output?: string }>;
+  dispatch(command: AgentCommand): Promise<void | { readonly output?: string; readonly turn?: false }>;
+  /** Whether this command starts a harness turn. Omit when every accepted command does. */
+  startsTurn?(command: AgentCommand): boolean;
   /** The connector publishes an owner's turn as a user message on the seat's event channel, as
    *  Claude Code does. The agent's read-back store marks such turns `published` (SPEC 13.22). */
   readonly publishesTurns?: boolean;
@@ -169,7 +171,7 @@ export class CommandRefused extends Error {
 
 /** What {@link CommandQueue.dispatchNext} did: nothing was queued, the harness accepted the command,
  *  it did not, or another call's take was in flight, so this call took nothing. */
-export type CommandDispatch = "empty" | "dispatched" | "failed" | "busy";
+export type CommandDispatch = "empty" | "dispatched" | "completed" | "failed" | "busy";
 
 /** The connector's side of the queue. */
 export interface CommandQueue {
@@ -177,6 +179,8 @@ export interface CommandQueue {
   readonly queued: number;
   /** The next one is the owner's `turn-now` words, which go before any waiting message too. */
   readonly ownerFirst: boolean;
+  /** Whether the next queued entry is expected to start a harness turn. */
+  readonly nextStartsTurn: boolean;
   /** Take the oldest queued command and hand it to the dispatcher. At most one is taken at a time. A
    *  call made while another call's take is in flight takes nothing: it answers when that take settles,
    *  `empty` if nothing is queued then, else `busy`, and the connector checks the harness is free
@@ -225,7 +229,7 @@ async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | un
       if (out && typeof out.output === "string" && out.output !== "") answered(e, out.output);
     }
     end(e, { kind: "started" });
-    return "dispatched";
+    return out?.turn === false ? "completed" : "dispatched";
   } catch (err) {
     const message = String((err as Error)?.message ?? err);
     end(e, err instanceof CommandRefused
@@ -591,6 +595,10 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     },
     get ownerFirst() {
       return order.priority.length > 0;
+    },
+    get nextStartsTurn() {
+      const job = queued()[0]?.job;
+      return !job || "turn" in job || dispatcher?.startsTurn?.(job.command) !== false;
     },
     dispatchNext: gate,
     closed: () => closed,

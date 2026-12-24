@@ -686,6 +686,7 @@ export class MeshAgent extends EventEmitter {
   get ownerFirst(): boolean {
     return this.agentEndpoint?.commands.ownerFirst ?? false;
   }
+  get nextCommandStartsTurn(): boolean { return this.agentEndpoint?.commands.nextStartsTurn ?? true; }
 
   /** Hand the oldest waiting command to the connector's dispatcher. Call it only while no turn runs. */
   dispatchNextCommand(): Promise<CommandDispatch> {

@@ -675,8 +675,10 @@ export class AppServerDriver extends EventEmitter {
    *  reports it. `remember` keeps it to send again to a restarted thread, as the owner's choice. */
   async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[]): Promise<void> {
     if (!this.threadId) throw new Error("thread not started");
-    await this.request("thread/settings/update", { threadId: this.threadId, ...fields });
-    for (const choice of remember === undefined ? [] : Array.isArray(remember) ? remember : [remember]) this.chosenWidening.set(choice.id, choice.fields);
+    const choices = remember === undefined ? [] : Array.isArray(remember) ? remember : [remember], prior = choices.map(({ id }) => [id, this.chosenWidening.get(id)] as const);
+    for (const choice of choices) this.chosenWidening.set(choice.id, choice.fields);
+    try { await this.request("thread/settings/update", { threadId: this.threadId, ...fields }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false }); }
+    catch (e) { if (e instanceof AppServerRpcError) for (const [id, value] of prior) value === undefined ? this.chosenWidening.delete(id) : this.chosenWidening.set(id, value); throw e; }
   }
 
   /** A restarted app-server starts its thread on the launch's approval policy and sandbox, so the
@@ -967,17 +969,15 @@ export class AppServerDriver extends EventEmitter {
     return models;
   }
 
-  /** Run the thread on `selection` from its next turn. `thread/settings/update` leaves a running turn
-   *  as it is and tells every attached client, so the TUI's own turns follow. Model and effort both
-   *  go, because an omitted effort keeps the previous one. */
+  /** Run the thread on `selection` from its next turn. The TUI's turns follow it too. */
   async switchModel(selection: ModelSelection): Promise<void> {
     if (!this.threadId) throw new Error("thread not started");
     await this.applyModel(this.threadId, selection);
-    this.selection = selection;
   }
-
   private async applyModel(threadId: string, { model, effort }: ModelSelection): Promise<void> {
-    await this.request("thread/settings/update", { threadId, model, effort });
+    const prior = this.selection; this.selection = { model, effort };
+    try { await this.request("thread/settings/update", { threadId, model, effort }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false }); }
+    catch (e) { if (e instanceof AppServerRpcError) this.selection = prior; throw e; }
     this.startedModel = model;
     if (this.settings) this.settings = { ...this.settings, model, effort };
   }

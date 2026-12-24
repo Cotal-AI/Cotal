@@ -39,7 +39,7 @@ export const CODEX_MODEL: CommandEntry = {
 
 /** Change the loaded thread's approval policy and sandbox within its launch policy. */
 export const CODEX_PERMISSIONS: CommandEntry = {
-  target: "command", name: "permissions", description: "Set this Codex thread's approval policy and sandbox within its launch limits.", inputHint: "<approval-policy> <sandbox>",
+  target: "command", name: "permissions", description: "Set one Codex permission within its launch limits.", inputHint: "<approval-policy|sandbox> <value>",
 };
 
 function modelArgs(args: string): { model: string; effort?: string } {
@@ -49,25 +49,21 @@ function modelArgs(args: string): { model: string; effort?: string } {
   return { model: words[0]!, ...(words[1] ? { effort: words[1] } : {}) };
 }
 
-async function setPermissions(host: ThreadHost, policy: FixedPolicy, args: string): Promise<{ approval: string; sandbox: string }> {
-  const [approval, sandbox, extra] = args.trim().split(/\s+/).filter(Boolean);
-  if (!approval || !sandbox || extra || !(APPROVAL_VALUES as readonly string[]).includes(approval) || !(SANDBOX_VALUES as readonly string[]).includes(sandbox))
-    throw new CommandRefused("failed-precondition", `Codex's permissions command takes one approval policy (${APPROVAL_VALUES.join(", ")}) and one sandbox (${SANDBOX_VALUES.join(", ")})`);
-  for (const [id, value] of [["approval-policy", approval], ["sandbox", sandbox]] as const) {
-    const reason = writeRefusal(policy, id, value);
-    if (reason) throw new CommandRefused("failed-precondition", `Codex's ${id} cannot be set to ${value}: ${reason}`);
-  }
-  const approvalFields = settingsWrite("approval-policy", approval);
-  const sandboxFields = settingsWrite("sandbox", sandbox);
+async function setPermissions(host: ThreadHost, policy: FixedPolicy, args: string): Promise<string> {
+  const [id, value, extra] = args.trim().split(/\s+/).filter(Boolean);
+  const values = id === "approval-policy" ? APPROVAL_VALUES : id === "sandbox" ? SANDBOX_VALUES : undefined;
+  if (!values || !value || extra || !(values as readonly string[]).includes(value))
+    throw new CommandRefused("failed-precondition", "Codex's permissions command takes approval-policy <value> or sandbox <value>");
+  const reason = writeRefusal(policy, id, value);
+  if (reason) throw new CommandRefused("failed-precondition", `Codex's ${id} cannot be set to ${value}: ${reason}`);
+  const fields = settingsWrite(id, value);
   try {
-    await host.writeSettings({ ...approvalFields, ...sandboxFields }, [
-      { id: "approval-policy", fields: approvalFields }, { id: "sandbox", fields: sandboxFields },
-    ]);
+    await host.writeSettings(fields, { id, fields });
   } catch (e) {
     if (e instanceof AppServerRpcError) throw new CommandRefused("failed-precondition", `Codex refused the permissions: ${e.message}`);
     throw e;
   }
-  return { approval, sandbox };
+  return `${id} ${value}`;
 }
 
 /** The native host as `host`, with `tuiAttached` read from the seat. Each member reads the host at
@@ -106,12 +102,15 @@ async function started<T>(start: () => Promise<T>): Promise<T> {
  *  names why Compact is refused now, such as a Codex TUI attached to the thread, which can start a
  *  turn between the idle check and the request, and Codex's compaction would replace that turn.
  *  `tuiAttached` says whether a Codex TUI is attached to the thread, which shows its `[tui]` settings. */
-export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }, compactBlocked: () => string | undefined = () => undefined, tuiAttached: () => boolean = () => false, modelChanged: (model: string, variant?: string) => Promise<void> = async () => {}, commandEnded: () => void = () => {}): CommandDispatcher {
+export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }, compactBlocked: () => string | undefined = () => undefined, tuiAttached: () => boolean = () => false, modelChanged: (model: string, variant?: string) => Promise<void> = async () => {}): CommandDispatcher {
   const skills = async (): Promise<Map<string, CodexSkill>> => enabledSkills(await host().listSkills());
+  const options = codexOptionDispatcher(host, policy);
+  const nativeCommand = <T>(fn: () => Promise<T>): Promise<T> => options.exclusive(fn);
   return {
     targets: new Set(["skill", "command"]),
+    startsTurn: ({ target, name }) => target !== "command" || (name !== CODEX_MODEL.name && name !== CODEX_PERMISSIONS.name),
     async list(): Promise<CommandEntry[]> {
-      return [CODEX_COMPACT, CODEX_MODEL, CODEX_PERMISSIONS, ...codexSkillEntries(await host().listSkills())];
+      return [CODEX_COMPACT, ...(policy.policed === undefined ? [CODEX_MODEL] : []), ...(policy.policed === undefined && policy.fixed && Object.keys(policy.fixed).length ? [CODEX_PERMISSIONS] : []), ...codexSkillEntries(await host().listSkills())];
     },
     async dispatch({ target, name, args }) {
       if (target === "command") {
@@ -119,15 +118,19 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
           if (policy.policed !== undefined)
             throw new CommandRefused("failed-precondition", `this agent's launch policy modelPolicy.${policy.policed} locks its model`);
           const selection = modelArgs(args);
-          const switched = await switchModel(host(), selection.model, selection.effort);
+          let switched;
+          try {
+            switched = await nativeCommand(() => switchModel(host(), selection.model, selection.effort));
+          } catch (e) {
+            if (e instanceof CommandRefused && e.code === "not-found") throw new CommandRefused("failed-precondition", e.message);
+            throw e;
+          }
           await modelChanged(switched.model, switched.variant);
-          commandEnded();
-          return { output: `Codex now runs ${switched.model}${switched.variant ? ` at ${switched.variant} effort` : ""}.` };
+          return { turn: false, output: `Codex now runs ${switched.model}${switched.variant ? ` at ${switched.variant} effort` : ""}.` };
         }
         if (name === CODEX_PERMISSIONS.name) {
-          const set = await setPermissions(host(), policy, args);
-          commandEnded();
-          return { output: `Codex now uses ${set.approval} approvals in the ${set.sandbox} sandbox.` };
+          const set = await nativeCommand(() => setPermissions(host(), policy, args));
+          return { turn: false, output: `Codex now uses ${set}.` };
         }
         if (name !== CODEX_COMPACT.name) throw new CommandRefused("not-found", `Codex runs no command named "${name}" through its app-server`);
         if (args.trim()) throw new CommandRefused("failed-precondition", "Codex's compact takes no arguments");
@@ -166,7 +169,7 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
     setModel: (model, variant) => switchModel(host(), model, variant),
     listModelChoices: signal => listModelChoices(host(), signal),
     ...(steer ? { steer: codexSteer({ ...steer, driver: host }) } : {}),
-    options: codexOptionDispatcher(host, policy),
+    options,
     // The native host is the driver, seen with whether a Codex TUI is attached to its thread.
     native: codexNative(() => withTui(host(), tuiAttached())),
   };

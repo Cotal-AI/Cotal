@@ -139,6 +139,30 @@ try {
       await driver.stop();
     }
   }
+  {
+    const policy = { fixed: FIXED } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      (commands.options as ReturnType<typeof codexOptionDispatcher>).bindExclusive!(async (fn) => { await held; return fn(); });
+      const before = updates().length;
+      const pending = commands.dispatch({ target: "command", name: "permissions", args: "approval-policy on-request" });
+      let modelRan = false;
+      const modelPending = commands.dispatch({ target: "command", name: "model", args: "fake-model low" }).then(() => { modelRan = true; });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      check("native permissions and model commands wait for the shared option lane", updates().length === before && modelRan === false, updates().slice(before));
+      release();
+      await Promise.all([pending, modelPending]);
+      check("the shared option lane releases both native writes in arrival order",
+        isDeepStrictEqual(updates().slice(before), [
+          { threadId: "t_fixed", approvalPolicy: "on-request" },
+          { threadId: "t_fixed", model: "fake-model", effort: "low" },
+        ]), updates().slice(before));
+    } finally { await driver.stop(); }
+  }
 
   // A seat with no map, or under a model policy, keeps both settings locked.
   for (const [label, policy] of [["no map", { fixed: undefined }], ["a model policy", { fixed: FIXED, policed: "reviewer" }]] as const) {
@@ -151,18 +175,27 @@ try {
         both.every((o) => typeof o?.locked === "string") && writes.every((w) => w.startsWith("failed-precondition")) && updates().length === 0, { both, writes, updates: updates() });
       if (label === "a model policy") {
         const commands = codexCommands(() => driver, undefined, undefined, policy);
-        const modelRefusal = await commands.dispatch({ target: "command", name: "model", args: "fake-model low" })
-          .then(() => "", (e: unknown) => (e as Error).message);
-        const permissionsRefusal = await commands.dispatch({ target: "command", name: "permissions", args: "on-request workspace-write" })
-          .then(() => "", (e: unknown) => (e as Error).message);
-        check("a model policy refuses the model command before Codex is asked",
-          modelRefusal === "this agent's launch policy modelPolicy.reviewer locks its model" && updates().length === 0, { modelRefusal, updates: updates() });
-        check("a model policy refuses the permissions command before Codex is asked",
-          /modelPolicy\.reviewer/.test(permissionsRefusal) && updates().length === 0, { permissionsRefusal, updates: updates() });
+        const listed = await commands.list();
+        check("a model policy does not advertise model or permissions commands",
+          listed.every((entry) => entry.name !== "model" && entry.name !== "permissions"), listed);
       }
     } finally {
       await driver.stop();
     }
+  }
+  {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      const listed = await commands.list();
+      const before = updates().length;
+      const changed = await commands.dispatch({ target: "command", name: "permissions", args: "approval-policy on-request" });
+      check("permissions is advertised and changes the one setting fixedOptions names",
+        listed.some((entry) => entry.name === "permissions") && changed?.turn === false
+        && isDeepStrictEqual(updates().slice(before), [{ threadId: "t_fixed", approvalPolicy: "on-request" }]), { listed, updates: updates().slice(before) });
+    } finally { await driver.stop(); }
   }
 
   // The terminal, or any other client, widens: written back, and a turn outside the set interrupted.
