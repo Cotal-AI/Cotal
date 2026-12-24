@@ -769,14 +769,9 @@ try {
         writeFileSync(settingsHold, "hold");
         const command = await queueCommand(mesh, liveRow, "model", "fake-next low");
         const taken = await until(async () => await commandState(mesh, liveRow, command.id) === "taken" && existsSync(settingsApplied), 15_000);
-        let swapSettled = false;
-        const swap = sendControl(activeControl, { op: "upgrade-connector", targetVersion: V4, workerSha256: setV4.workerSha256 }, 25_000)
-          .then((reply) => { swapSettled = true; return reply; });
-        await wait(300);
-        const swapWaited = !swapSettled;
+        const swapReply = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V4, workerSha256: setV4.workerSha256 }, 25_000);
         const heldVersion = await sendControl(activeControl, { op: "version" });
         rmSync(settingsHold, { force: true });
-        const swapReply = await swap;
         let afterLatchVer: string | undefined;
         await until(async () => {
           const v = await sendControl(activeControl, { op: "version" });
@@ -789,11 +784,11 @@ try {
         const samePid5 = appServerInfo()?.pid === beforeProc.pid;
         check(
           "in-flight-native-command-latches-swap-until-settled",
-          taken && swapWaited && swapReply?.ok === true && heldVersion?.version === V3 &&
+          taken && swapReply?.ok === true && swapReply.latched === true && heldVersion?.version === V3 &&
             afterLatchVer === V4 &&
             afterCommandFinished &&
             samePid5,
-          `taken=${taken} swapWaited=${swapWaited} heldVer=${String(heldVersion?.version ?? "none")} swapOk=${swapReply?.ok === true} afterVer=${afterLatchVer ?? "none"} afterCommand=${afterCommandFinished} samePid=${samePid5}`,
+          `taken=${taken} latched=${swapReply?.latched === true} heldVer=${String(heldVersion?.version ?? "none")} swapOk=${swapReply?.ok === true} afterVer=${afterLatchVer ?? "none"} afterCommand=${afterCommandFinished} samePid=${samePid5}`,
         );
       }
     }
