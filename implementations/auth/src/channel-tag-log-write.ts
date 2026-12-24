@@ -134,8 +134,9 @@ function removalCheckpoint(history: RequestLogHistory, leaving: readonly Removab
   if (!before || !current || !audit) return undefined;
   const registrations = { ...current.registrations };
   for (const { key } of leaving) delete registrations[key];
-  const smaller = { ...current, floor: liveFloor(current), audit, registrations };
-  if (smaller.floor === undefined) return undefined;
+  const floor = liveFloor(current);
+  if (floor === undefined) return undefined;
+  const smaller = { ...current, floor, audit, registrations };
   return { v: 1, before: { position: before.seq, id: before.id, digest: before.digest, revision: before.revision, floor: before.floor },
     rows: [...history.rows].filter(([attempt]) => !leaving.some(row => row.row.attempt === attempt)).map(([attempt, row]) => ({ attempt, ...row })),
     head: smaller };
