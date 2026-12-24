@@ -969,7 +969,6 @@ export class AppServerDriver extends EventEmitter {
     if (!this.isCurrent(gen)) throw new Error("the Codex app-server changed");
     return models;
   }
-
   /** Run the thread on `selection` from its next turn. The TUI's turns follow it too. */
   async switchModel(selection: ModelSelection): Promise<void> {
     if (!this.threadId) throw new Error("thread not started");
@@ -983,7 +982,6 @@ export class AppServerDriver extends EventEmitter {
     this.startedModel = model;
     if (this.settings) this.settings = { ...this.settings, model, effort };
   }
-
   /** The thread's settings as Codex last reported them, or undefined before the thread started. */
   get threadSettings(): CodexThreadSettings | undefined {
     return this.settings;
