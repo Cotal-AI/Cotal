@@ -824,6 +824,11 @@ mod configured {
 
     /// Whether this process was started by `cotal update --self` with no app window of its own.
     pub fn headless() -> bool { std::env::args().any(|arg| arg == "--update") }
+    /// Why the app can't be replaced yet. Nobody can finish anything in a process with no window, so its reason names the command.
+    fn busy() -> &'static str {
+        if headless() { "Cotal was still starting, so nothing was changed. Run `cotal update --self` again." }
+        else { "An app operation is still running. Finish it, then choose Restart to update." }
+    }
     /// The one update every explicit caller runs: the Update button, `cotal update --self`, and a second press of either. The first
     /// caller owns the run record and does the work. A caller that finds a live record waits for that run and does nothing itself.
     /// `check_first` looks for a release before installing, as a caller with no window must. `quiet` keeps this caller's own window
@@ -926,7 +931,8 @@ mod configured {
         #[cfg(not(target_os = "windows"))]
         let reason_code = None;
         let result: Result<UpdateView, String> = async {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            // A process with no window waits only for its own start-up requests, which a slow computer needs longer for.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(if headless() { 60 } else { 5 });
             let counted_drained = || -> Result<bool, String> {
                 #[cfg(windows)]
                 if !explicit && !activity.automatic_reads_drained()? { return Ok(false); }
@@ -944,7 +950,7 @@ mod configured {
                         let names = activity.request_names()?;
                         record_drain_timeout(&app, &names)?;
                     }
-                    return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                    return waiting(&app, state, busy());
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
@@ -981,12 +987,12 @@ mod configured {
             #[cfg(windows)]
             {
                 if !activity.terminate_reads(explicit) {
-                    return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                    return waiting(&app, state, busy());
                 }
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 while !activity.reads_exited() {
                     if tokio::time::Instant::now() >= deadline {
-                        return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                        return waiting(&app, state, busy());
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
