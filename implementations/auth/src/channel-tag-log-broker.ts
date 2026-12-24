@@ -392,7 +392,8 @@ function checkpointPlan(bound: LogBinding, history: RequestLogHistory, head: Reg
   if (!previous || !history.snapshot || target.kind === "registration" && !requestRegFits(bound, head)) return undefined;
   const checkpoint = checkpointFor(history, leaving), event = { kind: "checkpoint" as const, epoch: bound.epoch };
   const id = `${bound.placement.incarnation}:${nonce}`, body = Buffer.from(encodeCheckpoint(checkpoint));
-  const header = headerFor(bound, id, event, previous, true), encodedHeader = header.toString(), point = pointFor(bound, checkpoint.head, id, body, encodedHeader, previous);
+  const header = headerFor(bound, id, event, previous, true), encodedHeader = header.toString();
+  const point = pointFor(bound, checkpoint.head, id, body, encodedHeader, previous);
   const encoded = { subject: bound.subject, seq: point.seq, data: body, header };
   let decoded: RequestLogHistory;
   try { decoded = startCheckpoint(bound, encoded, 1, body.byteLength + Buffer.byteLength(encodedHeader) + bound.overhead); }
