@@ -1,0 +1,113 @@
+name: Probe the published Linux packages
+on:
+  push:
+    branches: ['lane/probe-linux-packages']
+permissions:
+  contents: read
+env:
+  V: '0.224.7'
+  FINGERPRINT: '028A60DF7AFB8429B4BA2ABECC700FAC704510D4'
+  BASE: https://packages.cotal.ai
+jobs:
+  # The real package on a real systemd computer, updated by its own system updater from the published address.
+  installed-deb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Fetch the published deb
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/d"; cd "$RUNNER_TEMP/d"
+          gh release download "v$V" -R Cotal-AI/Cotal -p "Cotal_${V}_amd64.deb"
+          sha256sum -- *.deb; dpkg-deb -f -- *.deb Package Version
+      - name: The package names the published address and carries the key
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/d"; mkdir x; dpkg-deb -R "Cotal_${V}_amd64.deb" x
+          cat x/usr/lib/Cotal/cotal.sources
+          grep -qx "URIs: $BASE/apt" x/usr/lib/Cotal/cotal.sources
+          export GNUPGHOME="$RUNNER_TEMP/g"; mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --quiet --show-keys --with-colons --with-subkey-fingerprints x/usr/share/keyrings/cotal-archive.asc | grep -q "^fpr:*$FINGERPRINT:"
+          echo "PASS the package carries the signing subkey's public half"
+      - name: Install a copy that calls itself the version before
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/d"
+          old=$(awk -F. '{ print $1 "." $2 "." ($3 - 1) }' <<< "$V")
+          sed -i "s/^Version: .*/Version: $old/" x/DEBIAN/control
+          dpkg-deb --root-owner-group -b x "cotal-$old.deb" > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "./cotal-$old.deb"
+          [[ $(dpkg-query -W -f='${Version}' cotal) == "$old" ]]
+          systemctl is-enabled cotal-package-update.timer; systemctl list-timers cotal-package-update.timer --no-pager
+          systemctl is-active cotal-package-update.timer
+          # Stopped so that its own run cannot install the update before the steps below look at it.
+          sudo systemctl stop cotal-package-update.timer
+          echo "PASS installed as $old, updater timer on"
+      - name: Check, then update from the published address
+        run: |
+          set -euo pipefail
+          old=$(awk -F. '{ print $1 "." $2 "." ($3 - 1) }' <<< "$V")
+          one() { sudo systemctl start "cotal-package-update@$1.service" || true; sudo sh -c 'ls -t /var/lib/cotal-package-update/runs/*.json | head -n 1 | xargs cat'; }
+          one check | tee c.json
+          jq -e --arg v "$V" --arg o "$old" '.mode == "check" and .state == "ended" and .candidate == $v and .installedBefore == $o and .changed == "no"' c.json
+          echo "PASS the updater read the signed index and offers $V"
+          one install | tee i.json
+          jq -e --arg v "$V" '.mode == "install" and .state == "ended" and .installedAfter == $v and .changed == "yes"' i.json
+          [[ $(dpkg-query -W -f='${Version}' cotal) == "$V" ]]
+          echo "PASS updated from $old to $V"
+          one check | tee n.json
+          jq -e --arg v "$V" '.state == "ended" and .installedBefore == $v and .changed == "no"' n.json
+          /usr/bin/cotal --version
+          echo "PASS nothing newer after the update"
+      - if: always()
+        run: sudo journalctl -u 'cotal-package-update@*' --no-pager | tail -n 60
+  # Plain apt and dnf with only the public key and the address.
+  apt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:12', 'ubuntu:24.04', 'ubuntu:26.04']
+    steps:
+      - env:
+          PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/k.asc"
+          docker run --rm -e V -e BASE -v "$RUNNER_TEMP/k.asc:/k.asc:ro" ${{ matrix.image }} bash -euo pipefail -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq; apt-get install -y -qq ca-certificates > /dev/null
+            install -m 644 /k.asc /usr/share/keyrings/cotal.asc
+            printf "Types: deb\nURIs: %s/apt\nSuites: stable\nComponents: main\nSigned-By: /usr/share/keyrings/cotal.asc\n" "$BASE" > /etc/apt/sources.list.d/cotal.sources
+            apt-get update -o APT::Update::Error-Mode=any
+            [[ $(apt-cache policy cotal | awk "/Candidate:/ { print \$2 }") == "$V" ]]
+            cd /tmp; apt-get download cotal; dpkg-deb -f ./*.deb Version | grep -qx "$V"; echo "PASS apt verified and fetched $V"
+            rm -rf /var/lib/apt/lists/*; printf "Types: deb\nURIs: %s/apt\nSuites: stable\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg /usr/share/keyrings/ubuntu-archive-keyring.gpg\n" "$BASE" > /etc/apt/sources.list.d/cotal.sources
+            for f in debian ubuntu; do [[ -f /usr/share/keyrings/$f-archive-keyring.gpg ]] && k=/usr/share/keyrings/$f-archive-keyring.gpg; done
+            sed -i "s|^Signed-By:.*|Signed-By: $k|" /etc/apt/sources.list.d/cotal.sources
+            if apt-get update -o APT::Update::Error-Mode=any > /tmp/o 2>&1; then cat /tmp/o; echo "FAIL a wrong key was accepted"; exit 1; fi
+            grep -Eq "NO_PUBKEY|Missing key|not signed" /tmp/o; echo "PASS a wrong key is refused"'
+  dnf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['fedora:42', 'fedora:43']
+    steps:
+      - env:
+          PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/k.asc"
+          docker run --rm -e V -e BASE -v "$RUNNER_TEMP/k.asc:/k.asc:ro" ${{ matrix.image }} bash -euo pipefail -c '
+            install -m 644 /k.asc /etc/pki/rpm-gpg/cotal.asc
+            printf "[cotal-desktop]\nname=Cotal Desktop\nbaseurl=%s/rpm/\$basearch\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/cotal.asc\nincludepkgs=cotal\nskip_if_unavailable=0\n" "$BASE" > /etc/yum.repos.d/cotal.repo
+            dnf -y --setopt=install_weak_deps=False install cotal | tail -n 5
+            [[ $(rpm -q --qf "%{VERSION}" cotal) == "$V" ]]
+            rpm -q --qf "%{RSAHEADER:pgpsig}\n%{OPENPGP:pgpsig}\n" cotal || true
+            /usr/lib/Cotal/bin/cotal --version; echo "PASS dnf verified and installed $V"'
