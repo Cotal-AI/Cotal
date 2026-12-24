@@ -1372,6 +1372,7 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
   await firstHeadSize(broker, account);
   await firstHeadRoom(broker, account);
   await firstHeadControls(broker, account);
+  await controlDigit(broker, account, high);
 }
 
 async function firstHeadSize(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -1498,6 +1499,58 @@ async function firstHeadControls(broker: HostedAuthFixture, account: HostedAuthA
       } finally { if (made) await base.manager.streams.delete(use.stream); }
     }
   } finally { await base.close(); }
+}
+
+async function controlDigit(broker: HostedAuthFixture, account: HostedAuthAccount, high: number) {
+  const step = async (store: ChannelTagEntryStore) => {
+    const snapshot = await store.read();
+    assert(snapshot);
+    return store.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 });
+  };
+  for (const extra of [0, 1]) {
+    const base = await fixture(broker, account);
+    try {
+      const probe = await firstUse(base, `d${extra}`, { maxMessages: 64, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 });
+      const created = await probe.provision(), genesis = await base.manager.streams.getMessage(probe.stream, { seq: 1 });
+      assert(genesis);
+      const overhead = Buffer.byteLength(`$KV.cotal_tag_operations_${probe.options.space}.entry.v1`) + 34;
+      const exact = firstUseFormCharges(probe, 512 * 1024, genesis).k - overhead;
+      await base.manager.streams.delete(probe.stream);
+      const use = await firstUse(base, `e${extra}`, { maxMessages: 64, maxBytes: 48 * 1024 * 1024, maxMessageSize: exact + extra });
+      let made = false;
+      try {
+        const useCreated = await use.provision();
+        made = true;
+        assert(policyModule);
+        const second = await policyModule.openChannelTagPolicyStore({ ...use.options, ...base.inspector, created: useCreated });
+        for (let count = 0; count < 9; count++) assert.equal(await step(second), "landed");
+        const before = (await base.manager.streams.info(use.stream)).state;
+        const tenth = await step(second);
+        if (extra === 0) {
+          assert.equal(tenth, "unavailable", "present behaviour: a control entry at the exact limit stops at the next digit");
+          assert.equal((await second.read())?.head.fence, 9);
+          const after = (await base.manager.streams.info(use.stream)).state;
+          assert.deepEqual({ first: after.first_seq, last: after.last_seq, messages: after.messages },
+            { first: before.first_seq, last: before.last_seq, messages: before.messages });
+        } else {
+          assert.equal(tenth, "landed");
+          assert.equal((await second.read())?.head.fence, 10);
+        }
+      } finally { if (made) await base.manager.streams.delete(use.stream); }
+    } finally { await base.close(); }
+  }
+  for (const extra of [0, 1]) {
+    const f = await fixture(broker, account, { maxHeadBytes: high + extra, maxRetainedMessages: 64 });
+    try {
+      assert(f.pinnedStore);
+      await f.register(person, "9007199254740992", "team:eng", operation(220 + extra));
+      for (let count = 0; count < 9; count++) assert.equal(await step(f.pinnedStore), "landed");
+      const tenth = await step(f.pinnedStore);
+      if (extra === 0) assert.equal(tenth, "unavailable", "present behaviour: an open head at the exact limit stops at the next digit");
+      else assert.equal(tenth, "landed");
+      assert.equal((await f.pinnedStore.read())?.head.fence, extra ? 10 : 9);
+    } finally { await f.close(); }
+  }
 }
 
 export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
