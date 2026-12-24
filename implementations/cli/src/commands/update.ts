@@ -335,7 +335,7 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     // On macOS and Windows the app reads this same choice. A Linux package keeps its own.
     const shared = desktop && (rt.desktopApp?.platform ?? process.platform) !== "linux";
     const advice = shared ? "Cotal Desktop uses this choice for its own updates." : desktop
-      ? "This runtime belongs to the desktop app. Automatic npm updates have no effect here; update the desktop app with its signed platform installer."
+      ? "On Linux, Cotal Desktop doesn't use this choice. Turn automatic updates on or off in the app's Settings."
       : key === "auto" && settings.auto && ["linux", "darwin", "win32"].includes(process.platform) && !disabledByEnv
         ? await rt.automaticUpdateAdvice()
         : undefined;

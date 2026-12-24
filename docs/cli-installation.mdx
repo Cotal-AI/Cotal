@@ -256,9 +256,10 @@ notices tell you to restart the computer or run `cotal update`. A successful man
 that attempt's pause. A later boot permits the existing interrupted-update recovery before another
 automatic attempt. Boot identity uses the OS-loader sequence, not the wall clock.
 
-The desktop app's bundled runtime never runs npm updates. In a configured updater build,
-**Install updates automatically** uses the same saved preference as `cotal update --auto`.
-On macOS and Windows `cotal daemon status` then shows `set in Cotal Desktop` for automatic updates.
+The desktop app's bundled runtime never runs npm updates, and `cotal daemon status` shows
+`set in Cotal Desktop` for its automatic updates. In a configured updater build on macOS and Windows,
+**Install updates automatically** uses the same saved preference as `cotal update --auto`. A Linux
+package keeps its own setting, so there `cotal update --auto` points to the app's Settings.
 A macOS or Windows build without an updater key checks GitHub Releases at launch and while the app
 runs, even when the background service is stopped. **Download update** opens the installer for this
 computer. Settings keeps **Notify me about updates** and **Check now**. Configured macOS and Windows builds
@@ -271,7 +272,7 @@ that work back. If you opened Cotal from a Mac disk image, choose **Move to Appl
 On Windows, if running agents block an automatic update, Cotal tries again once the last agent has ended and all windows are hidden.
 The app relaunches after replacement. It shows **Restarting the background service**, then names
 the spaces that are starting. The update continues on its own. If a space fails to start, choose
-**Repair** to check what failed. Linux deb/rpm builds still use the [package installer](computers.mdx).
+**Repair** to check what failed. Linux packages from 0.224.7 update themselves through the package manager, as described below.
 There is no automatic rollback.
 The app does not change a separately installed command line.
 
