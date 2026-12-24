@@ -13,7 +13,7 @@ import {
   createSpaceAuth, mintCreds, newIdentity, mintLifecycleUid,
   epRequestGrantRows, epJournalGrantRow, epCallerReplyGrantRow, epGoalProgressGrantRow,
   epCallerGrantRows, epServeSubscribeRows, epServePublishRows, epServeGrantRows,
-  epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, operatorInstrumentCapabilities, instancePinnedInstrumentCapabilities, baselineCallerCapabilities, permissionsFor,
+  epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, operatorInstrumentCapabilities, instancePinnedInstrumentCapabilities, baselineCallerCapabilities, hasPinnedBaselineTurnPendingRoute, permissionsFor,
   SPAWN_CREATE_COMMANDS,
   MAX_CONTROL_LINE_BYTES, CONNECT_ENVELOPE_OVERHEAD_BYTES, MAX_MINTED_JWT_BYTES,
   ARTIFACTS_CAPABILITY, isDelegableCapability, spacePrefix,
@@ -98,6 +98,20 @@ c("issued journal row is the plain triple: the same subject a legacy caller subm
   epJournalGrantRow("demo", spawnCap, issued) === epJournalGrantRow("demo", spawnCap, caller));
 c("issued per-goal progress row is the plain triple: the subject the endpoint publishes progress on",
   epGoalProgressGrantRow("demo", "manager", issued) === epGoalProgressGrantRow("demo", "manager", caller));
+
+const OTHER_IID = "j".repeat(26);
+const turnPendingRows = (forCaller: EpCaller, instanceId?: string): string[] =>
+  baselineCallerCapabilities(instanceId).filter((cap) => cap.command === "turn-pending")
+    .flatMap((cap) => epRequestGrantRows("demo", cap, forCaller));
+for (const [rail, forCaller] of [["legacy", caller], ["issued", issued]] as const) {
+  const instance = turnPendingRows(forCaller, IID);
+  const classRoute = turnPendingRows(forCaller);
+  c(`${rail} instance form only pins this Manager instance`, hasPinnedBaselineTurnPendingRoute(instance, IID));
+  c(`${rail} class form only does not pin this Manager instance`, !hasPinnedBaselineTurnPendingRoute(classRoute, IID));
+  c(`${rail} instance and class forms together do not pin this Manager instance`, !hasPinnedBaselineTurnPendingRoute([...instance, ...classRoute], IID));
+  c(`${rail} with neither form does not pin this Manager instance`, !hasPinnedBaselineTurnPendingRoute([], IID));
+  c(`${rail} another instance form does not pin this Manager instance`, !hasPinnedBaselineTurnPendingRoute(turnPendingRows(forCaller, OTHER_IID), IID));
+}
 
 // ── the Appendix-B baseline set ──
 const baseline = epBaselineGrantRows("demo", caller);
