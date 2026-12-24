@@ -91,7 +91,8 @@ const installedVersion = JSON.parse(readFileSync(join(repoBin, "package.json"), 
 const builtIn = SEEDED_EXTENSIONS.web!.pkg;
 const workspace = pathToFileURL(join(repoBin, "node_modules/@cotal-ai/workspace/dist/index.js")).href;
 const identity = (entry: string) => `Object.defineProperty(globalThis, Symbol.for('cotal.execution.identity'), { value: Object.freeze(${JSON.stringify({ logicalEntry: entry, loadedEntry: entry })}) });`;
-const envFor = (dir: string) => ({ ...process.env, HOME: dir, USERPROFILE: dir, COTAL_HOME: join(dir, "state"), XDG_CONFIG_HOME: join(dir, "config"), COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" });
+const ambient = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
+const envFor = (dir: string) => ({ ...ambient, HOME: dir, USERPROFILE: dir, COTAL_HOME: join(dir, "state"), XDG_CONFIG_HOME: join(dir, "config"), COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" });
 
 function cli(dir: string, entry: string, env: NodeJS.ProcessEnv, ...words: string[]) {
   const result = spawnSync(process.execPath, [entry, ...words], { cwd: dir, env, encoding: "utf8", timeout: 90_000 });
