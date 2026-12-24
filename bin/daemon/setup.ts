@@ -15,7 +15,7 @@ import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
  * stay separate commands; this one does not absorb them.
  */
 import { lstatSync } from "node:fs";
-import { codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
+import { checkIdpUrl, codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
 import { listIdpAccounts, normalizeIdpUrl } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
@@ -447,11 +447,16 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
   }
 }
 
-/** Refuse a sign-in at `idp` when the space records another provider. */
+/** Refuse a sign-in at `idp` when the space records another provider. A remote space's bundle can record an
+ *  address that no sign-in accepts, and then only registering the space again helps. */
 function refuseOtherProvider(opts: SetupOptions, idp: string, provider: string): void {
-  if (normalizeIdpUrl(idp) === normalizeIdpUrl(provider)) return;
+  if (idp === provider) return;
+  const usable = checkIdpUrl(provider).ok;
+  if (usable && normalizeIdpUrl(idp) === normalizeIdpUrl(provider)) return;
   throw new CommandFailure("refused", "USAGE_INVALID", "--idp does not match the space's pinned sign-in provider; no sign-in was started and nothing was registered", {
-    remedy: `run ${codeSpan(daemonCommandCopy("setup", opts.daemonHome, [["--space", opts.space], ["--idp", provider], ...(opts.noManager ? ["--no-manager" as const] : [])]))}`,
+    remedy: usable
+      ? `run ${codeSpan(daemonCommandCopy("setup", opts.daemonHome, [["--space", opts.space], ["--idp", provider], ...(opts.noManager ? ["--no-manager" as const] : [])]))}`
+      : "the recorded provider is not an address a sign-in can use, so register the space again with a corrected bundle",
     native: { code: "IDP_MISMATCH" },
   });
 }

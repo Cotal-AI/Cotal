@@ -88,15 +88,18 @@ writeFileSync(unitPath, unitBytes, { mode: 0o600 });
 writeFileSync(join(daemonHome, "service-unit.json"), JSON.stringify({ v: 1, unit, unitPath, daemonHome,
   unitSha256: createHash("sha256").update(unitBytes).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
 // Only the service-only setup path needs a registered space. No broker is needed before sign-in.
-const previousHome = process.env.COTAL_HOME;
-process.env.COTAL_HOME = cotal;
-try {
-  recordMesh({ space: "signal-smoke", server: "nats://127.0.0.1:1", root, mode: "user", ts: new Date().toISOString(),
-    userAuth: { provider: "cotal", idp: { url, issuer: url, audience: url } } });
-} finally {
-  if (previousHome === undefined) delete process.env.COTAL_HOME;
-  else process.env.COTAL_HOME = previousHome;
-}
+const recordSpace = (space: string, provider: string): void => {
+  const previousHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = cotal;
+  try {
+    recordMesh({ space, server: "nats://127.0.0.1:1", root, mode: "user", ts: new Date().toISOString(),
+      userAuth: { provider: "cotal", idp: { url: provider, issuer: provider, audience: provider } } });
+  } finally {
+    if (previousHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = previousHome;
+  }
+};
+recordSpace("signal-smoke", url);
 const commands = [
   { name: "login", args: ["login", "--idp", url], prompt: "Approve sign-in" },
   { name: "setup discovery", args: ["setup", "--space", "discovery-smoke", "--idp", url], prompt: "Approve this machine" },
@@ -181,6 +184,20 @@ try {
     const before = codeRequests, units = readdirSync(unitDir).join();
     const result = await run(["setup", "--space", "signal-smoke", "--idp", url.replace("/api/auth", "/other/auth"), "--json"], freshHome).done;
     assert.equal(JSON.parse(result.out).error.cause?.code, "IDP_MISMATCH", result.out);
+    assert.equal(codeRequests, before);
+    assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
+  });
+  // `cotal register` takes the provider address of a remote space's bundle as it is written there.
+  await cell("setup --space with no service refuses a provider when the recorded one is not a usable address", async () => {
+    const before = codeRequests, units = readdirSync(unitDir).join();
+    for (const recorded of ["not a url", "http://192.0.2.1/api/auth"]) {
+      recordSpace("unusable-provider", recorded);
+      const result = await run(["setup", "--space", "unusable-provider", "--idp", url, "--json"], freshHome).done;
+      const { error } = JSON.parse(result.out);
+      assert.equal(error.code, "USAGE_INVALID", result.out);
+      assert.equal(error.cause?.code, "IDP_MISMATCH", result.out);
+      assert.match(error.remedy ?? "", /register the space again/, result.out);
+    }
     assert.equal(codeRequests, before);
     assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
   });
