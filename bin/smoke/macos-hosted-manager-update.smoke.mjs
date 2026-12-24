@@ -207,7 +207,7 @@ endpoint.on('message',(message,delivery)=>{
   void endpoint.unicast(message.from.id,process.pid+':'+text,{replyTo:message.id}).then(()=>delivery.ack());
 });
 await endpoint.start();
-writeFileSync(${JSON.stringify(join(root, 'seat-ready.json'))},JSON.stringify({pid:process.pid}),{mode:0o600});
+if(e.COTAL_NAME==='hosted_update_worker')writeFileSync(${JSON.stringify(join(root, 'seat-ready.json'))},JSON.stringify({pid:process.pid}),{mode:0o600});
 const work=setInterval(()=>{
   if(existsSync(${JSON.stringify(join(root, 'task-completed'))})){
     clearInterval(work);
