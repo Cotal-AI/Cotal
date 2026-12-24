@@ -1413,6 +1413,7 @@
     "smoke:daemon-unbound-cleanup": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-service-connect.smoke.ts --hosting-only --account-only --account-hosted --unbound-cleanup",
     "smoke:daemon-unbound-signout": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-service-connect.smoke.ts --hosting-only --account-only --account-hosted --unbound-signout=local-only-no-id && tsx bin/smoke/daemon-service-connect.smoke.ts --hosting-only --account-only --account-hosted --unbound-signout=local-no-id && tsx bin/smoke/daemon-service-connect.smoke.ts --hosting-only --account-only --account-hosted --unbound-signout=local-only-with-id && tsx bin/smoke/daemon-service-connect.smoke.ts --hosting-only --account-only --account-hosted --unbound-signout=local-with-id",
     "smoke:daemon-stop": "pnpm --dir bin build && tsx bin/smoke/daemon-stop.smoke.ts",
+    "smoke:daemon-status-hint": "pnpm --dir bin build && tsx bin/smoke/daemon-status-hint.smoke.ts",
     "smoke:daemon-service-manage": "pnpm --dir bin build && tsx bin/smoke/daemon-service-manage.smoke.ts",
     "smoke:held-display-reads": "pnpm --dir bin build && tsx bin/smoke/held-display-reads.smoke.ts",
     "smoke:held-reader-measure": "pnpm --filter cotal-ai... build && tsx bin/smoke/held-reader-measure.smoke.ts",
