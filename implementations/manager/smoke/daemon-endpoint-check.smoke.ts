@@ -10,18 +10,18 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import { DaemonEndpointCheck } from "../src/daemon-endpoint-check.js";
 
 const { check, finish, passed, failed } = createSuite();
-const EXPECTED_CELLS = 15;
+const EXPECTED_CELLS = 17;
 
 /** One endpoint, `files`, whose world the cell sets. `renewed` and `asked` count what the check did. */
 function world() {
   const w = {
-    registration: "one" as string | undefined, answer: "unbound" as DaemonEndpointAnswer, owns: true, admitted: true, notReady: false,
-    renewed: 0, asked: 0, inWork: 0, log: [] as string[],
+    registration: "one" as string | undefined, answer: "lease-lost" as DaemonEndpointAnswer, owns: true, admitted: true, notReady: false,
+    unreadable: 0, renewed: 0, asked: 0, inWork: 0, log: [] as string[],
     onOwns: (): void => {}, onRenew: async (): Promise<void> => { w.answer = "bound"; },
   };
   const c = new DaemonEndpointCheck({
     endpoints: ["files"],
-    registration: async () => w.registration,
+    registration: async () => { if (w.unreadable > 0) { w.unreadable--; throw new Error("the store can't be read"); } return w.registration; },
     ask: async () => { w.asked++; if (w.inWork) throw new Error("asked as Manager work"); return w.answer; },
     begin: () => { if (!w.admitted) return undefined; w.inWork++; return () => { w.inWork--; }; },
     owns: async () => { w.onOwns(); return w.owns; },
@@ -36,19 +36,18 @@ function world() {
 {
   const { w, rounds } = world();
   const first = await rounds(1), second = await rounds(1), later = await rounds(3);
-  check("the second unbound answer in a row renews the endpoint once, and a bound one is left alone", first === 0 && second === 1 && later === 1 && w.inWork === 0, { first, second, later });
+  check("the second lost answer in a row renews the endpoint once, and a bound one is left alone", first === 0 && second === 1 && later === 1 && w.inWork === 0, { first, second, later });
 }
-for (const between of ["bound", "unknown", "refused"] as const) {
+for (const between of ["bound", "other"] as const) {
   const { w, rounds } = world();
-  await rounds(1); w.answer = between; await rounds(1); w.answer = "unbound";
+  await rounds(1); w.answer = between; await rounds(1); w.answer = "lease-lost";
   const one = await rounds(1), two = await rounds(1);
-  check(`${between} between two unbound answers starts the count again`, one === 0 && two === 1, { one, two });
+  check(`the answer "${between}" between two lost ones starts the count again`, one === 0 && two === 1, { one, two });
 }
 {
   const { w, rounds } = world();
-  w.answer = "unknown"; const unknown = await rounds(4);
-  w.answer = "refused"; const refused = await rounds(4);
-  check("a daemon that gives no answer, or that refused its last bind, is never sent a renewal", unknown === 0 && refused === 0, { unknown, refused });
+  w.answer = "other";
+  check("a daemon that did not lose the endpoint to its lease is never sent a renewal", await rounds(6) === 0 && w.asked === 6, w);
 }
 {
   const { w, rounds } = world();
@@ -83,10 +82,24 @@ for (const [what, next] of [["changed", "two"], ["removed", undefined]] as const
   const once = await rounds(8), said = w.log.at(-1);
   w.registration = "registered again"; const again = await rounds(2);
   w.onRenew = async () => { w.answer = "bound"; };
-  await c.exclusive(() => c.renew("files")); await rounds(1); w.answer = "unbound";
+  await c.exclusive(() => c.renew("files")); await rounds(1); w.answer = "lease-lost";
   const afterPass = await rounds(2);
   check("a refused renewal is not repeated until the endpoint is registered again or a credential pass renewed it",
     once === 1 && /was not renewed \(no\); the next credential pass or registration tries again/.test(said ?? "") && again === 2 && afterPass === 4, { once, said, again, afterPass });
+}
+for (const [when, unread] of [["once", 1], ["for several checks", 4]] as const) {
+  const { w, rounds } = world();
+  w.onRenew = async () => { w.registration = "stored by the renewal"; w.unreadable = unread; throw new Error("no"); };
+  const once = await rounds(12);
+  w.registration = "registered again"; const again = await rounds(2);
+  check(`a refusal holds when the registration can't be read after it ${when}, until the endpoint is registered again`, once === 1 && again === 2, { once, again });
+}
+{
+  const { w, c, rounds } = world();
+  w.onRenew = async () => { throw new Error("no"); };
+  await rounds(2); w.notReady = true;
+  await c.exclusive(() => c.renew("files")).catch(() => {});
+  check("a credential pass that met a daemon that was not ready leaves an earlier refusal in place", await rounds(6) === 2, w);
 }
 {
   const { w, rounds } = world();

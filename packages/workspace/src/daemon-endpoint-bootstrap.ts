@@ -90,17 +90,16 @@ export function isDaemonNotReady(e: unknown): boolean {
   return isUnansweredDeliveryAdmin(e) || STILL_STARTING.test(text) || LEASE_IN_QUESTION.test(text);
 }
 
-/** Whether the daemon serves an endpoint. `refused` is unbound because it refused the last bind for a reason other
- *  than its own lease, and `unknown` is no answer about the endpoint, from a daemon that is away or that was not
- *  asked to serve it. */
-export type DaemonEndpointAnswer = "bound" | "unbound" | "refused" | "unknown";
+/** What the daemon says about one endpoint. `lease-lost` is the one unbound state that a renewal by the signer
+ *  holder ends: it served, or was about to, and stopped to check its lease. `other` is everything else: never bound,
+ *  which a registration under way looks like too, a refused bind, an unfamiliar cause, or no answer. */
+export type DaemonEndpointAnswer = "bound" | "lease-lost" | "other";
 
 /** Read the daemon's reply to `serveState` for one endpoint. */
 export function daemonEndpointAnswer(reply: ControlReply): DaemonEndpointAnswer {
   const data = reply.ok ? reply.data as { bound?: unknown; cause?: unknown } | undefined : undefined;
   if (data?.bound === true) return "bound";
-  if (data?.bound !== false || typeof data.cause !== "string") return "unknown";
-  return /: the last bind was refused: /.test(data.cause) && !LEASE_IN_QUESTION.test(data.cause) ? "refused" : "unbound";
+  return data?.bound === false && typeof data.cause === "string" && LEASE_IN_QUESTION.test(data.cause) ? "lease-lost" : "other";
 }
 
 /** What names this space's registration of `endpoint`: its instance and the serve credential stored for it.

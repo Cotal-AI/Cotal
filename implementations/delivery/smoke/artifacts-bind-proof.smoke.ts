@@ -30,7 +30,7 @@ import { attachmentIndexKey, attachmentKey, attachmentKeyDigest, channelAttachme
 /** A manager no cell reaches: an adoption refused before the bind starts never reads the gate. */
 const unreachedJsm = new Proxy({}, { get: () => { throw new Error("no broker in this cell"); } }) as JetStreamManager;
 
-const EXPECTED_CELLS = 23;
+const EXPECTED_CELLS = 24;
 const { check, finish, passed, failed } = createSuite();
 
 const space = "bindproof";
@@ -150,12 +150,16 @@ check("an adoption while the lease is not held binds nothing and says so", quies
 const refusing = new DaemonEndpointBinder({ space, servers: "nats://127.0.0.1:1", tls: false, endpoint: { endpoint: ARTIFACTS_ENDPOINT, cluster, defs: () => [] }, log: () => {} });
 const answerOf = (b: DaemonEndpointBinder) => daemonEndpointAnswer({ ok: true, data: b.serveState() });
 const unadopted = answerOf(refusing);
+const lost = new DaemonEndpointBinder({ space, servers: "nats://127.0.0.1:1", tls: false, endpoint: { endpoint: ARTIFACTS_ENDPOINT, cluster, defs: () => [] }, log: () => {} });
+await lost.quiesce("the daemon stopped serving its shard while it re-checks the lease"); // the text of delivery.ts
 let refusedAdopt: unknown;
 try { await refusing.adopt({ creds: credsWith0, requestCreds: credsWith0, instanceId, serveId: serve.id, adoptionOpId: "op", jsm: unreachedJsm }); } catch (e) { refusedAdopt = e; }
-check("an endpoint the lease ended reads unbound, one that refused its bind reads refused, and only a lease in question reads as a daemon that is not ready",
-  unadopted === "unbound" && answerOf(adoptWhileQuiesced) === "unbound" && answerOf(refusing) === "refused" && refusedAdopt !== undefined
-    && !isDaemonNotReady(refusedAdopt) && isDaemonNotReady(new Error(`the delivery daemon did not bind the credential just minted: ${quiescedAdopt}`)),
-  { unadopted, quiesced: answerOf(adoptWhileQuiesced), refusing: refusing.serveState(), refusedAdopt: String(refusedAdopt) });
+check("only an endpoint the lease ended reads as lost, also after an adoption in between; one never bound and one that refused its bind do not, nor does an empty cause",
+  answerOf(lost) === "lease-lost" && answerOf(adoptWhileQuiesced) === "lease-lost" && unadopted === "other" && answerOf(refusing) === "other"
+    && daemonEndpointAnswer({ ok: true, data: { bound: false, cause: "" } }) === "other" && daemonEndpointAnswer({ ok: true, data: { bound: false } }) === "other" && daemonEndpointAnswer({ ok: false, error: "no" }) === "other",
+  { lost: lost.serveState(), adoptedMeanwhile: adoptWhileQuiesced.serveState(), unadopted, refusing: refusing.serveState() });
+check("a failed adoption counts as a daemon that is not ready only when its lease was in question",
+  refusedAdopt !== undefined && !isDaemonNotReady(refusedAdopt) && isDaemonNotReady(new Error(`the delivery daemon did not bind the credential just minted: ${quiescedAdopt}`)), { refusedAdopt: String(refusedAdopt), quiescedAdopt });
 
 // ---- the key builders (S13) ----
 const digest = `sha256:${"a".repeat(64)}`;
