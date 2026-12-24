@@ -212,7 +212,10 @@ A late success clears the mark and shows the written value. A late refusal clear
 the earlier value. A write to the other permission setting can proceed. A write that was sent and got
 no answer of its own stays unsettled, and new writes to that setting are refused, until its own
 definitive answer arrives or a different runtime starts. Restarting only the app-server does not clear
-it. The re-sent setting after that restart is a different request and settles nothing.
+it. The re-sent setting after that restart is a different request and settles nothing. A write Codex
+still has not answered after 10 seconds reads `unknown` while its unsettled record remains. A write
+that provably was never sent because the Codex app-server is not running is refused and is not replayed
+after a restart.
 
 ## Model reporting
 

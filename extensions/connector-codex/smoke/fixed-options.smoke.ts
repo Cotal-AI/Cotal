@@ -364,10 +364,14 @@ try {
         await driver.start();
         const commands = codexCommands(() => driver, undefined, undefined, policy);
         detach = lane.attach(commands.options);
+        let priorResult: { ok: boolean } | { kind: string } | undefined;
+        const beforePrior = updates().length;
         if (prior) {
-          if (entry === "set-option") await lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
-          else await runCommand(createCommandLane(commands, () => {}), "approval-policy on-request");
+          if (entry === "set-option") priorResult = await lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
+          else priorResult = await runCommand(createCommandLane(commands, () => {}), "approval-policy on-request");
         }
+        const priorWrites = updates().slice(beforePrior);
+        const priorSucceeded = !prior || (priorResult !== undefined && ("ok" in priorResult ? priorResult.ok : priorResult.kind === "started"));
         await driver.stop();
         const beforeAttempt = updates().length;
         const attempted = prior ? "untrusted" : "on-request";
@@ -377,6 +381,7 @@ try {
         const noSend = updates().length === beforeAttempt;
         await driver.start();
         const replay = updates().slice(beforeAttempt);
+        await driver.listSkills();
         const read = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
         const approval = read.ok && read.data.supported ? read.data.options.find((option) => option.id === "approval-policy") : undefined;
         const freshValue = prior ? "untrusted" : "on-request";
@@ -391,11 +396,12 @@ try {
             && stopped.message === "the Codex app-server is not running";
         const freshAccepted = "ok" in fresh ? fresh.ok : fresh.kind === "started";
         check(`a ${entry} write while the driver is stopped directly keeps ${prior ? "the prior confirmed choice" : "no refused choice"}`,
-          noSend && refusedAsExpected
+          priorSucceeded && isDeepStrictEqual(priorWrites, prior ? [{ threadId: "t_fixed", approvalPolicy: "on-request" }] : [])
+          && noSend && refusedAsExpected
           && isDeepStrictEqual(replay, prior ? [{ threadId: "t_fixed", approvalPolicy: "on-request" }] : [])
           && approval?.unsettled === undefined && approval?.value === (prior ? "on-request" : "untrusted")
           && freshAccepted && updates().length === beforeFresh + 1,
-          [stopped, replay, read, fresh, updates().slice(beforeFresh)]);
+          [priorResult, priorWrites, stopped, replay, read, fresh, updates().slice(beforeFresh)]);
       } finally {
         detach?.();
         await driver.stop();
