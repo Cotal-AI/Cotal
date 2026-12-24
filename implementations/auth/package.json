@@ -53,7 +53,6 @@
     "smoke:service-serving": "tsx smoke/service-serving.smoke.ts",
     "smoke:service-endpoint-renewal": "tsx smoke/service-endpoint-renewal.smoke.ts",
     "smoke:public-surfaces": "tsx smoke/auth-public-closure.smoke.ts && tsx smoke/plane-claim-public.smoke.ts && tsx smoke/account-liveness-public.smoke.ts",
-    "smoke:channel-tag-audit-archive": "tsx smoke/channel-tag-audit-archive.smoke.ts",
     "smoke:managed-grant-transaction": "tsx smoke/managed-grant-transaction.smoke.ts",
     "smoke:system-signing-seed-custody": "tsx smoke/system-signing-seed-custody.smoke.ts"
   },
