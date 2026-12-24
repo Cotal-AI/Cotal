@@ -12,6 +12,8 @@ import { rule } from "./channel-tag-decision-effects.js";
 import { decodeCheckpoint, encodeCheckpoint, logDigest, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
 import type { RequestLogCut } from "../src/channel-tag-log-proof.js";
 import type { TagAuditRecord } from "../src/channel-tag-audit-archive.js";
+import { openRequestLog, readRequestLog } from "../src/channel-tag-log-broker.js";
+import { removableRows } from "../src/channel-tag-log-write.js";
 
 const operationAt = (at: number, index: number) => {
   const stamp = at.toString(16).padStart(12, "0");
@@ -238,6 +240,63 @@ async function provisionalCopies(broker: HostedAuthFixture, account: HostedAuthA
   } finally { await f.close(); }
 }
 
+async function lostCopy(broker: HostedAuthFixture, account: HostedAuthAccount, lands: boolean) {
+  const tag = lands ? "lost-landed" : "lost-absent", scenario = { ...neutralSave, rules: [rule("01", { tags: [tag, "missing"] })] };
+  const { f } = await effectFixture(broker, account, scenario, { capacity: 1 });
+  try {
+    const original = await submit(f, operationAt(1000, lands ? 90 : 91), "7", tag);
+    assert.equal(original.kind, "registered"); assert.equal((await decide(f, original, await pin(f))).kind, "stored");
+    await expire(f, 1200);
+    const request = f.writer.nc.request, prefix = `$KV.cotal_tag_audit_${account.space}.`;
+    let intercepted = false;
+    f.writer.nc.request = async function(subject, data, options) {
+      if (!intercepted && subject.startsWith(prefix)) {
+        intercepted = true;
+        if (lands) await request.call(this, subject, data, options);
+        throw new Error("copy acknowledgement lost");
+      }
+      return request.call(this, subject, data, options);
+    };
+    try {
+      const answer = await submit(f, operationAt(1200, lands ? 92 : 93), "8", "team:next");
+      assert.equal(answer.kind, "registered");
+    } finally { f.writer.nc.request = request; }
+    const records = await archiveRecords(f);
+    assert.equal(intercepted, true);
+    assert.deepEqual(records.map(record => record.save.attempt), [original.attempt]);
+    assert.equal((await f.read()).head.registrations[original.key], undefined);
+  } finally { await f.close(); }
+}
+
+async function eligibilityTable(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const tag = "eligibility", scenario = { ...neutralSave, rules: [rule("01", { tags: [tag, "missing"] })] };
+  const { f } = await effectFixture(broker, account, scenario, { capacity: 2 });
+  try {
+    const original = await submit(f, operationAt(1000, 94), "7", tag);
+    assert.equal(original.kind, "registered"); assert.equal((await decide(f, original, await pin(f))).kind, "stored");
+    await expire(f, 1200);
+    const bound = await openRequestLog({ ...f.openOptions, ...f.inspector }), history = await readRequestLog(bound);
+    assert(removableRows(history).some(row => row.row.attempt === original.attempt));
+    const allocation = history.rows.get(original.attempt), snapshot = history.snapshot;
+    assert(allocation && snapshot);
+    const row = snapshot.head.registrations[allocation.key];
+    assert(row?.terminal?.kind === "stored");
+    const work = row.terminal.work, mutations = [
+      { ...work, gains: [fact(person)] },
+      { ...work, losses: [fact(person)] },
+      { ...work, controls: [{ kind: "hold", profile: null, lineage: null, placement: "policy-reader", generation: "g1", rights: [] }] },
+      { ...work, native: [{ bad: true }] }, { ...work, charges: { ...work.charges, member: { bad: true } } },
+      { ...work, charges: { ...work.charges, outside: { bad: true } } },
+    ];
+    for (const changed of mutations) {
+      const changedRow = { ...row, terminal: { ...row.terminal, work: changed } } as typeof row;
+      const changedHistory = { ...history, snapshot: { ...snapshot, head: { ...snapshot.head,
+        registrations: { ...snapshot.head.registrations, [allocation.key]: changedRow } } } };
+      assert.equal(removableRows(changedHistory).some(candidate => candidate.row.attempt === original.attempt), false);
+    }
+  } finally { await f.close(); }
+}
+
 async function whoStays(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const gate = finalGate();
   const { f } = await effectFixture(broker, account, { ...neutralSave, extraEvidence: { gate6: gate } }, { capacity: 2 });
@@ -253,6 +312,9 @@ async function whoStays(broker: HostedAuthFixture, account: HostedAuthAccount) {
     assert.equal(await auditMessages(f), 0, "registrations without a result are removed without invented audit records");
   } finally { await f.close(); }
   await provisionalCopies(broker, account);
+  await lostCopy(broker, account, true);
+  await lostCopy(broker, account, false);
+  await eligibilityTable(broker, account);
 }
 
 async function gateFinality(broker: HostedAuthFixture, account: HostedAuthAccount) {
