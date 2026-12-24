@@ -567,8 +567,10 @@ export class MeshAgent extends EventEmitter {
   private connectFlight?: Promise<void>;
   private startupError?: EventStateConflictError;
   private agentEndpoint?: AgentEndpoint;
+  private agentEndpointOpened = false;
   private eventStartupChecked = false;
   private eventPlaneBlocked?: string;
+
   private async connectLoop(retryMs: number): Promise<void> {
     while (!this._stopping && !this._connected) {
       try {
@@ -627,20 +629,33 @@ export class MeshAgent extends EventEmitter {
     }
   }
 
+  /** Served on every mesh mode (SPEC 13.21). A credential without the serve rows, one minted before
+   *  they existed, is refused by the broker, and the log line names the remedy. */
   private async serveAgentEndpoint(): Promise<void> {
-    if (this.agentEndpoint) return;
+    if (this.agentEndpointOpened) return;
+    this.agentEndpointOpened = true;
     try {
       const served = await openAgentEndpoint(this.ep, {
-        warn: (msg) => this.log(msg), onNamed: () => this.naming?.end(),
+        warn: (msg) => this.log(msg),
+        onNamed: () => this.naming?.end(),
         showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
-        policed: this.config.modelPolicy, authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
-        mcpConsent: this.options.mcpConsent ?? "off", dispatcher: this.options.commands,
-        onQueued: () => { if (!this.quiesced) this.emit("command"); }, first: takeFirstCommand(),
+        policed: this.config.modelPolicy,
+        authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
+        mcpConsent: this.options.mcpConsent ?? "off",
+        dispatcher: this.options.commands,
+        onQueued: () => {
+          if (!this.quiesced) this.emit("command");
+        },
+        first: takeFirstCommand(),
       });
       if (this._stopping) return void served.close();
       this.agentEndpoint = served;
+      // A command that arrived before the broker confirmed the serve was announced to a connector
+      // that could not take it yet.
       if (served.commands.queued > 0 && !this.quiesced) this.emit("command");
-    } catch (e) { this.log(`the agent endpoint is not served: ${(e as Error).message}`); }
+    } catch (e) {
+      this.log(`the agent endpoint is not served: ${(e as Error).message}`);
+    }
   }
 
   /** The prompt desk of this process's `agent` endpoint, where a harness adapter opens the dialogs it
