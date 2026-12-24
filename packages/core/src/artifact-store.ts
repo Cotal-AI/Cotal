@@ -60,7 +60,8 @@ export interface ArtifactStoreSpace {
   /** Remove the bytes, except those of {@link uploads}. Idempotent. `guard` runs as for {@link removeRecord}. A cut between the two
    *  removals leaves bytes that {@link digests} still finds. */
   removeBytes(digest: string, guard: ArtifactStoreGuard): Promise<void>;
-  /** Every digest the store holds anything for, committed or not (a blocks-only cut included).
+  /** Every digest the store holds a commit record or bytes for, committed or not (a blocks-only cut
+   *  included). Blocks of {@link uploads} do not count: {@link ArtifactStoreUploads.list} names those.
    *  Names only, no bytes. */
   digests(): Promise<string[]>;
   /** Prove this store is reachable with the handles it was opened over, refusing by name. A store that
