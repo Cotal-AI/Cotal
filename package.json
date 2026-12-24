@@ -1529,6 +1529,7 @@
     "smoke:artifacts-endpoint": "tsx implementations/delivery/smoke/artifacts-endpoint.smoke.ts",
     "smoke:artifacts-caller": "tsx implementations/delivery/smoke/artifacts-caller.smoke.ts",
     "smoke:artifacts-signed-in": "tsx implementations/auth/smoke/artifacts-signed-in.smoke.ts",
+    "smoke:artifacts-grant-change": "tsx implementations/auth/smoke/artifacts-grant-change.smoke.ts",
     "smoke:artifacts-bind-proof": "tsx implementations/delivery/smoke/artifacts-bind-proof.smoke.ts",
     "smoke:broker-revocation": "tsx implementations/delivery/smoke/broker-revocation.smoke.ts",
     "smoke:broker-revocation-barrier": "tsx implementations/cli/smoke/broker-revocation-barrier.smoke.ts",
