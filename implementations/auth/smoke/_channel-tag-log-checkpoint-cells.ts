@@ -836,6 +836,32 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
       } finally { await f.close(); }
     }
   }
+  const f = await fixture(broker, account, { capacity: 8, maxRetainedMessages: 9 });
+  try {
+    assert(f.pinnedStore);
+    const original = await f.register(person, "7");
+    await appendControl(f.pinnedStore);
+    f.loseOwner();
+    const ticket = { key: original.key, attempt: original.attempt, basis: (await f.read()).position };
+    const store = f.pinnedStore;
+    assert(store);
+    await withholdAndDrain(f, "terminal", async () => { assert.equal(await recoverChannelTagEntries(store, ticket), "owed"); });
+    const state = (await f.manager.streams.info(f.stream)).state, nc = f.writer.nc, request = nc.request;
+    let publishes = 0;
+    nc.request = function(subject, data, options) {
+      if (subject === f.subject) publishes++;
+      return request.call(this, subject, data, options);
+    };
+    try {
+      const snapshot = await store.read();
+      assert(snapshot);
+      assert.equal(await store.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 }), "unavailable");
+      assert.deepEqual(await f.call(person, "submit", "dead-end", operation(110), "7"), reply("dead-end", "V"));
+      assert.equal(await recoverChannelTagEntries(store, ticket), "owed");
+    } finally { nc.request = request; }
+    assert.equal(publishes, 0);
+    assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, state.last_seq);
+  } finally { await f.close(); }
 }
 
 async function restoredCheckpoint() {
