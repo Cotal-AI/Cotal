@@ -346,7 +346,7 @@ async function queueCommand(mesh: Mesh, row: Presence, name: string, args: strin
   const principal = commandPrincipal(row);
   if (!principal) return { label: "unaddressable" };
   let queued: EndpointReply;
-  try { queued = await mesh.peer.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command", authority: "owner", args: { target: "command", name, args }, deadlineMs: 15_000 }); }
+  try { queued = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command", authority: "owner", args: { target: "command", name, args }, deadlineMs: 15_000 }); }
   catch (error) { return { label: `threw:${(error as Error).message}` }; }
   if (!queued.ok) return { label: `${queued.error.code}/${queued.error.outcome ?? "-"}` };
   const id = (queued.data as { id?: unknown }).id;
@@ -357,7 +357,7 @@ async function commandState(mesh: Mesh, row: Presence, id: string | undefined): 
   const principal = commandPrincipal(row);
   if (!principal || !id) return "unaddressable";
   try {
-    const read = await mesh.peer.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command-state", authority: "owner", args: { id }, deadlineMs: 15_000 });
+    const read = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command-state", authority: "owner", args: { id }, deadlineMs: 15_000 });
     return read.ok ? commandLabel((read.data as { state: CommandState }).state) : `${read.error.code}/${read.error.outcome ?? "-"}`;
   } catch (error) { return `threw:${(error as Error).message}`; }
 }
@@ -404,7 +404,7 @@ function controlSecretPath(space: string, name: string, lifecycleUid: string): s
   return agentLifecycleSecretFilePaths(root, space, name, lifecycleUid).control;
 }
 
-type Mesh = { space: string; servers: string; auth: SpaceAuth; peer: CotalEndpoint; close: () => Promise<void> };
+type Mesh = { space: string; servers: string; auth: SpaceAuth; peer: CotalEndpoint; caller: CotalEndpoint; close: () => Promise<void> };
 async function openMesh(): Promise<Mesh> {
   const space = `codex-live-${randomUUID().slice(0, 8)}`;
   const auth = await createSpaceAuth(space);
@@ -435,7 +435,15 @@ async function openMesh(): Promise<Mesh> {
     peer.on("error", () => {});
     await peer.start();
     closers.unshift(() => peer.stop());
-    return { space, servers: broker.servers, auth, peer, close };
+    const callerId = newIdentity(), callerUid = mintLifecycleUid();
+    const caller = new CotalEndpoint({
+      space, servers: broker.servers, creds: await mintCreds(auth, callerId, "agent-caller", { lifecycleUid: callerUid }), lifecycleUid: callerUid,
+      card: { id: callerId.id, name: "owner", kind: "endpoint" }, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+    });
+    caller.on("error", () => {});
+    await caller.start();
+    closers.unshift(() => caller.stop());
+    return { space, servers: broker.servers, auth, peer, caller, close };
   } catch (error) {
     await close();
     throw error;
@@ -769,7 +777,11 @@ try {
         rmSync(settingsApplied, { force: true });
         writeFileSync(settingsHold, "hold");
         const command = await queueCommand(mesh, liveRow, "model", "fake-next low");
-        const taken = await until(async () => await commandState(mesh, liveRow, command.id) === "taken" && existsSync(settingsApplied), 15_000);
+        let beforeSwapState = command.label;
+        const taken = await until(async () => {
+          beforeSwapState = await commandState(mesh, liveRow, command.id);
+          return beforeSwapState === "taken" && existsSync(settingsApplied);
+        }, 15_000);
         const swapReply = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V4, workerSha256: setV4.workerSha256 }, 25_000);
         const heldVersion = await sendControl(activeControl, { op: "version" });
         rmSync(settingsHold, { force: true });
@@ -789,7 +801,7 @@ try {
             afterLatchVer === V4 &&
             afterCommandFinished &&
             samePid5,
-          `taken=${taken} latched=${swapReply?.latched === true} heldVer=${String(heldVersion?.version ?? "none")} swapOk=${swapReply?.ok === true} afterVer=${afterLatchVer ?? "none"} afterCommand=${afterCommandFinished} samePid=${samePid5}`,
+          `queued=${command.label}/${command.id ? "id" : "no-id"} beforeSwap=${beforeSwapState} taken=${taken} latched=${swapReply?.latched === true} heldVer=${String(heldVersion?.version ?? "none")} swapOk=${swapReply?.ok === true} afterVer=${afterLatchVer ?? "none"} afterCommand=${afterCommand.label}/${afterCommandFinished} samePid=${samePid5}`,
         );
       }
     }

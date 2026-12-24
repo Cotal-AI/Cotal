@@ -725,8 +725,8 @@ try {
     host.stdout?.on("data", (c) => hostOut.push(String(c)));
     host.stderr?.on("data", (c) => hostOut.push(String(c)));
     cody = undefined;
-    const lockedServed = await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === lockedUid && p.status === "idle" && p.runtime !== undefined), 20_000);
-    const lockedPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === lockedUid && p.status === "idle");
+    const lockedServed = await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === lockedUid && p.status === "idle" && p.runtime !== undefined && p.prompts !== undefined), 20_000);
+    const lockedPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === lockedUid && p.status === "idle" && p.prompts !== undefined);
     if (lockedServed && lockedPresence?.runtime) cody = { owner: A, actor: "cody", uid: lockedUid, runtimeId: lockedPresence.runtime.id };
     const lockedList = cody ? await call("commands") : undefined;
     const lockedCommands = lockedList?.ok && lockedList.value.ok ? (lockedList.value.data as { commands?: CommandEntry[] }).commands : undefined;
