@@ -13,7 +13,7 @@ import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
 import { preferenceRetry } from "./preference-retry";
-import { forTerminal, setupDetailLine, unavailableLinkNotice, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, localOnlyLogoutNotice, conversationLogoutNotice, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, withExitsInARow, withRepairFlag, startOutcome, serviceSilence, serviceSilenceSurface, computerSummary, spaceConnectionRefused, closedApproval, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, accountPickerLabels, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState, type AccessTarget, type LogoutFile, type ReviewedLogout } from "./model";
+import { forTerminal, setupDetailLine, unavailableLinkNotice, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, localOnlyLogoutNotice, conversationLogoutNotice, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, withHostStartup, withRepairFlag, startOutcome, serviceSilence, serviceSilenceSurface, computerSummary, spaceConnectionRefused, closedApproval, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, accountPickerLabels, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState, type AccessTarget, type LogoutFile, type ReviewedLogout } from "./model";
 import { accessChanged, accessFailureCopy, accessMore, accessRestored, accessResultCopy, accessTargetCopy, accessTargets, bindLocalAccessRecovery, openAccessQuestion, renderLocalAccessRecovery, changedLogoutAccount, logoutOutcome, openLogoutQuestion, renderAccountConfirmation, logoutRequest, logoutReviewCopy, logoutReviewRequest, reviewedLogout, reviewFor } from "./logout-review";
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consentCopy, consents, failedDetail, moveNeeded, readPlan, readResult, reinstallNeeded, renderRepair, renderRepairResult, repairApplyRequest, repairPlanRequest, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairRowAction } from "./repair";
@@ -891,6 +891,10 @@ function renderAccountActions(): void {
   const spaceCount = disconnectSpaces(accountProvider()).length;
   text("settings-spaces", signedIn ? (spaceCount ? `Signed in · ${spaceCount} ${spaceCount === 1 ? "space" : "spaces"}` : "Signed in") : "");
   el("settings-spaces").hidden = !signedIn;
+  const account = settingsAccount(accountProvider());
+  const message = account?.mode === "account" ? account.message : undefined;
+  text("settings-account-message", message ?? "");
+  el("settings-account-message").hidden = !message;
   el<HTMLButtonElement>("settings-signout").disabled = blocked || !signedIn;
   el<HTMLButtonElement>("settings-disconnect").disabled = blocked || !spaceCount;
   el<HTMLButtonElement>("settings-repair").disabled = busy;
@@ -1962,7 +1966,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
     const managers = Array.isArray(status.managers) ? status.managers : [];
     const serviceIdentityRepair = new Map((Array.isArray(status.serviceIdentityRepair) ? status.serviceIdentityRepair : []).map(row => [row.space, row.unconfirmed ? "unconfirmed" as const : row.damaged ? "damaged" as const : "lost" as const]));
     const stale = new Map(managers.filter(manager => manager.startupFailure === "manager-cleanup-repair-required" || manager.lastRefusal === "Manager cleanup identity differs from its recorded instance").map(manager => [manager.space, manager]));
-    const spaces = computerAccount.spaces.map(row => withExitsInARow(row, managers)).map(row => {
+    const spaces = computerAccount.spaces.map(row => withHostStartup(row, managers)).map(row => {
       const manager = stale.get(row.space);
       if (manager?.hostingIntent === false && (row.observed === "removed on this computer" || (!row.desired && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")))
         return { ...row, removalNeedsRepair: true as const };
@@ -3122,6 +3126,7 @@ async function start(): Promise<void> {
       if (!busy && !appApplyRunning) {
         lastTickAt = Date.now();
         if (!watchActive) await refresh("background");
+        else if ([...computerRows.values()].some(row => row.unitUnconfirmedSince !== undefined && lastTickAt - row.unitUnconfirmedSince >= 120_000)) renderConnections();
         void checkAppUpdates(); void applyAppUpdate(false, true); void retryUnreadablePreference();
       }
     } finally {
