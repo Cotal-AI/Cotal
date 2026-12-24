@@ -1369,6 +1369,7 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
     assert.deepEqual([...second.rows], [...(await readRequestLog(await openRequestLog({ ...f.openOptions, ...f.writer }))).rows]);
   } finally { await f.close(); }
   await firstHeadSize(broker, account);
+  await firstHeadRoom(broker, account);
 }
 
 async function firstHeadSize(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -1398,6 +1399,31 @@ async function firstHeadSize(broker: HostedAuthFixture, account: HostedAuthAccou
         } finally { await base.manager.streams.delete(use.stream); }
       }
     }
+  } finally { await base.close(); }
+}
+
+async function firstHeadRoom(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const base = await fixture(broker, account), limits = { maxMessages: 12, maxBytes: 48 * 1024 * 1024, maxMessageSize: 8192 };
+  try {
+    const roomy = await firstUse(base, "r0", limits);
+    try {
+      await roomy.provision();
+      const message = await base.manager.streams.getMessage(roomy.stream, { seq: 1 });
+      assert(message);
+      const subject = `$KV.cotal_tag_operations_${roomy.options.space}.entry.v1`;
+      const room = storedCharge({ ...base, subject } as Fixture, message) + 3 * (8192 + Buffer.byteLength(subject) + 34);
+      for (const delta of [0, -1]) {
+        const use = await firstUse(base, delta ? "r1" : "r2", { ...limits, maxBytes: room + delta });
+        if (delta) {
+          await assert.rejects(use.provision);
+          assert.equal(use.authority.witness.snapshot().claimed, undefined);
+          await assert.rejects(() => base.manager.streams.info(use.stream), /stream not found/i);
+        } else {
+          try { assert(await use.provision()); }
+          finally { await base.manager.streams.delete(use.stream); }
+        }
+      }
+    } finally { await base.manager.streams.delete(roomy.stream); }
   } finally { await base.close(); }
 }
 
