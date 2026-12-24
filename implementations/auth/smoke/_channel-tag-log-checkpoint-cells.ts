@@ -1376,6 +1376,9 @@ async function firstHeadSize(broker: HostedAuthFixture, account: HostedAuthAccou
   const base = await fixture(broker, account);
   try {
     const probe = await firstUse(base, "s0", { maxMessages: 12, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 });
+    const created = await probe.provision();
+    const genesis = await base.manager.streams.getMessage(probe.stream, { seq: 1 });
+    assert(genesis);
     const id = `${probe.options.incarnation}:${"x".repeat(36)}`;
     const body = JSON.stringify({ v: 1, before: { position: 9007199254740991, id, digest: "x".repeat(64), revision: "9007199254740993",
       floor: probe.head.floor }, rows: [], head: probe.head });
@@ -1383,8 +1386,10 @@ async function firstHeadSize(broker: HostedAuthFixture, account: HostedAuthAccou
       `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, "Cotal-Tag-Transition: checkpoint:9007199254740991",
       "Nats-Rollup: sub", "", ""].join("\r\n");
     const exact = Buffer.byteLength(body) + 128 + Buffer.byteLength(header);
+    const forms = firstUseFormCharges(probe, exact, genesis);
+    assert(forms.h + forms.k + 2 * forms.m - 1 >= forms.g + 3 * forms.m);
     for (const delta of [-1, 0]) {
-      const limits = { maxMessages: 12, maxBytes: 48 * 1024 * 1024, maxMessageSize: exact + delta };
+      const limits = { maxMessages: 12, maxBytes: forms.h + forms.k + 2 * forms.m, maxMessageSize: exact + delta };
       const use = await firstUse(base, delta ? "s1" : "s2", limits);
       if (delta) {
         await assert.rejects(use.provision);
@@ -1399,6 +1404,8 @@ async function firstHeadSize(broker: HostedAuthFixture, account: HostedAuthAccou
         } finally { await base.manager.streams.delete(use.stream); }
       }
     }
+    void created;
+    await base.manager.streams.delete(probe.stream);
   } finally { await base.close(); }
 }
 
@@ -1411,7 +1418,8 @@ async function firstHeadRoom(broker: HostedAuthFixture, account: HostedAuthAccou
       const message = await base.manager.streams.getMessage(roomy.stream, { seq: 1 });
       assert(message);
       const subject = `$KV.cotal_tag_operations_${roomy.options.space}.entry.v1`;
-      const room = storedCharge({ ...base, subject } as Fixture, message) + 3 * (8192 + Buffer.byteLength(subject) + 34);
+      const forms = firstUseFormCharges(roomy, 8192, message), room = forms.g + 3 * forms.m;
+      assert(room - 1 >= forms.h + forms.k + 2 * forms.m);
       for (const delta of [0, -1]) {
         const use = await firstUse(base, delta ? "r1" : "r2", { ...limits, maxBytes: room + delta });
         if (delta) {
@@ -1425,6 +1433,26 @@ async function firstHeadRoom(broker: HostedAuthFixture, account: HostedAuthAccou
       }
     } finally { await base.manager.streams.delete(roomy.stream); }
   } finally { await base.close(); }
+}
+
+function firstUseFormCharges(use: Awaited<ReturnType<typeof firstUse>>, maxMessageSize: number,
+  genesis: { data: Uint8Array; header?: { toString(): string } },
+) {
+  const largest = 9007199254740991, x = (length: number) => "x".repeat(length);
+  const subject = `$KV.cotal_tag_operations_${use.options.space}.entry.v1`, overhead = Buffer.byteLength(subject) + 34;
+  const id = `${use.options.incarnation}:${x(36)}`, marker = `prepare-save:${largest}:${x(36)}:${x(36)}:${x(64)}`;
+  const nextHeader = ["NATS/1.0", `Nats-Expected-Stream: ${use.stream}`, `Nats-Expected-Last-Subject-Sequence: ${largest}`,
+    `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, `Cotal-Tag-Transition: ${marker}`, "", ""].join("\r\n");
+  const before = { position: largest, id, digest: x(64), revision: "9007199254740993", floor: use.head.floor };
+  const checkpoint = JSON.stringify({ v: 1, before, rows: [], head: use.head });
+  const checkpointHeader = ["NATS/1.0", `Nats-Expected-Stream: ${use.stream}`, `Nats-Expected-Last-Subject-Sequence: ${largest}`,
+    `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, `Cotal-Tag-Transition: checkpoint:${largest}`,
+    "Nats-Rollup: sub", "", ""].join("\r\n");
+  const growth = 128;
+  return { g: genesis.data.byteLength + Buffer.byteLength(genesis.header?.toString() ?? "") + overhead,
+    h: Buffer.byteLength(JSON.stringify(use.head)) + growth + Buffer.byteLength(nextHeader) + overhead,
+    k: Buffer.byteLength(checkpoint) + growth + Buffer.byteLength(checkpointHeader) + overhead,
+    m: maxMessageSize + overhead };
 }
 
 export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
