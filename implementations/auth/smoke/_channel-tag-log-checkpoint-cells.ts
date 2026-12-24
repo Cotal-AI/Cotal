@@ -369,16 +369,17 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.equal(await pinnedChannelTagAuthority(basis)?.inspectSaveAttempt?.(ticket), "excluded", "the compacted proof keeps the exclusion");
   } finally { await excluded.f.close(); }
 
-  for (const compact of [false, true]) {
+  for (const [compact, marked] of [[false, false], [false, true], [true, false], [true, true]] as const) {
     const recovered = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: compact ? 12 : 64 });
     try {
       const { f: stopped } = recovered;
       assert(stopped.pinnedStore);
       const original = await stopped.register(person, "7"), basis = await pin(stopped);
       assert(basis);
+      if (marked) await withholdAndDrain(stopped, "save", async () => { assert.equal((await decide(stopped, original, basis)).kind, "unresolved"); });
       stopped.loseOwner();
-      assert.equal((await decide(stopped, original, basis)).kind, "unresolved");
-      const time = stopped.placementAuthority.read(), ticket = stopped.abandoned[0];
+      if (!marked) assert.equal((await decide(stopped, original, basis)).kind, "unresolved");
+      const time = stopped.placementAuthority.read(), ticket = stopped.abandoned.at(-1);
       assert(time && ticket);
       stopped.placementAuthority.witness.certifyDrained((await stopped.read()).position + 1, time.epoch);
       assert.equal(await recoverChannelTagEntries(stopped.pinnedStore, ticket), "owed");
@@ -387,7 +388,7 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
       assert(snapshot);
       assert.equal(snapshot.head.registrations[original.key]?.terminal?.kind, "stop");
       assert.equal(stopped.pinnedStore.ownsTerminal?.(snapshot, original.attempt), false);
-      assert.equal(await pinnedChannelTagAuthority(basis)?.inspectSaveAttempt?.(ticket), "excluded");
+      assert.equal(await pinnedChannelTagAuthority(basis)?.inspectSaveAttempt?.(ticket), marked ? "excluded" : "unresolved");
       if (compact) {
         const first = await firstRetained(stopped);
         const allocation = (await secondHistory(stopped)).rows.get(original.attempt);
@@ -877,7 +878,7 @@ async function checkpointDecoderTable(broker: HostedAuthFixture, account: Hosted
     const first = await f.register(person, "7", "team:eng", operation(141));
     const second = await f.register(person, "7", "team:eng", operation(142));
     for (const creator of [first, second]) {
-      await withholdAndDrain(f, "save", async () => { await decide(f, creator, await pin(f)); });
+      await withholdAndDrain(f, "terminal", async () => { await decide(f, creator, await pin(f)); });
     }
     await forceCheckpoint(f);
     const entry = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
@@ -1276,12 +1277,18 @@ async function checkpointNeverSent(broker: HostedAuthFixture, account: HostedAut
       }
       return request.call(this, subject, data, options);
     };
-    try { assert.deepEqual(await submitAs(f, "never-sent", operation(151), "9007199254740993"), reply("never-sent", "U")); }
+    try { assert.deepEqual(await submitAs(f, "never-sent", operation(151), "9007199254740993"), { kind: "silent" }); }
     finally { nc.request = request; }
     assert.equal(withheld, 1);
     const after = (await f.manager.streams.info(f.stream)).state;
     assert.deepEqual({ first: after.first_seq, last: after.last_seq, messages: after.messages },
       { first: before.first_seq, last: before.last_seq, messages: before.messages });
+    const time = f.placementAuthority.read();
+    assert(time);
+    f.placementAuthority.witness.certifyDrained(before.last_seq + 1, time.epoch);
+    assert.equal(await appendControl(f.pinnedStore), before.last_seq + 2);
+    assert.equal((await firstRetained(f)).kind, "checkpoint");
+    assert.equal((await secondHistory(f)).snapshot?.head.fence, 7);
   } finally { await f.close(); }
 }
 
