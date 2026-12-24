@@ -9,14 +9,17 @@
  *  N1 the plist: label derivation, escaped arguments with no shell, KeepAlive and RunAtLoad, a
  *     pinned PATH, and refusals for control characters and relative paths;
  *  N2 the LaunchAgent lifecycle: plan reads `print gui/<uid>/<label>` and treats only 113 as
- *     absent, a loaded label or a foreign plist refuses CONFLICT with the file unchanged, publish
+ *     absent, a loaded label or a plist that is not Cotal's refuses CONFLICT with the file unchanged,
+ *     a service of Cotal's own with no record is taken over (its record comes back when it is this
+ *     install's own, its job is booted out and replaced when it is another copy's), publish
  *     creates a 0600 plist with the planned digest, register runs `enable` then `bootstrap`, a
  *     changed plist refuses removal, and remove boots out only a loaded label;
  *  N3 the task definition: UTF-16 with a byte order mark, the user's SID on the trigger and the
  *     principal, interactive token at least privilege, and arguments that a Microsoft C runtime
  *     split returns unchanged; `%` and `"` refuse;
  *  N4 the scheduled-task lifecycle: the SID comes from whoami, the task read gets the name only
- *     through its environment, an existing task or definition refuses CONFLICT, register runs
+ *     through its environment, an existing task or definition that is not Cotal's refuses CONFLICT,
+ *     one of Cotal's own with no record is taken over even when its program is gone, register runs
  *     `/Create /XML` then `/Run`, a task whose command changed refuses removal, and remove disables,
  *     ends only a running task, and deletes it;
  *  N5 the receipt dispatch on this OS: a receipt from before mechanisms reads as systemd, and a
@@ -61,6 +64,7 @@ import { serviceApplicationPath } from "../daemon/desktop-path.js";
 import { upgradedSystemdOomPolicy } from "../daemon/install-linux-repair.js";
 import { nativeRun } from "../daemon/install-native-run.js";
 import { finishNativeInstall, installNativeSource } from "../daemon/install-native-intent.js";
+import { takeOverLeftover } from "../daemon/install-leftover.js";
 import { finishSourceEdit, publishSourceEdit, sourceEditFile } from "../daemon/install-source-edit.js";
 import { readReceipt, unitReceiptFile, writeReceipt } from "../daemon/install-receipt.js";
 import { nativeDaemonLogBytes } from "../daemon/native-log.js";
@@ -307,7 +311,18 @@ try {
     check("plan logs into the daemon's state", plan.bytes.toString().includes(`<key>StandardErrorPath</key><string>${join(state, "daemon.log")}</string>`));
     check("LaunchAgent plist appends per-user connector installer folders after caller PATH", plan.bytes.toString().includes(`<key>PATH</key><string>/usr/bin:/bin:${join(home, ".local/bin")}:${join(home, ".opencode/bin")}:${join(home, ".pi/agent/bin")}</string>`), plan.bytes.toString());
     printStatus = 0;
-    check("a loaded label refuses CONFLICT", code(() => service.plan(paths, undefined, argv, () => "/bin")) === "CONFLICT");
+    check("a loaded job of Cotal's own with no record and no plist is one to take over", service.plan(paths, undefined, argv, () => "/bin").leftover === "other");
+    const cotalJob = observedJob;
+    for (const foreign of [
+      { state: "loaded" as const, job: { label, program: "/foreign", programArguments: ["/foreign", "daemon", "serve"] } },
+      { state: "loaded" as const, job: { label: "ai.cotal.other", program: node, programArguments: loadedArgv } },
+      { state: "loaded" as const, job: { label, program: node } },
+      { state: "unavailable" as const, reason: "fixture" },
+    ]) {
+      observedJob = foreign;
+      check("a loaded label that is not proven to run Cotal's service refuses CONFLICT", code(() => service.plan(paths, undefined, argv, () => "/bin")) === "CONFLICT", foreign);
+    }
+    observedJob = cotalJob;
     printStatus = 125;
     check("a domain that does not answer refuses TARGET_UNAVAILABLE", code(() => service.plan(paths, undefined, argv, () => "/bin")) === "TARGET_UNAVAILABLE");
     printStatus = 113;
@@ -327,6 +342,38 @@ try {
     check("register runs enable then bootstrap", r.calls.map((c) => c.args.join(" ")).join(" | ") === `enable ${target} | bootstrap gui/${uid} ${plist}`, r.calls);
 
     const receipt: UnitReceipt = { v: 1, mechanism: "launchd-agent", unit: label, unitPath: plist, unitSha256: plan.sha256, installedAt: "t" };
+    {
+      const again = (args = argv) => (left: typeof service) => left.plan(paths, undefined, args, () => serviceApplicationPath("/usr/bin:/bin", "darwin", home));
+      check("this install's own plist with no record gets its record back", again()(service).leftover === "same");
+      let up = true, enabled = true;
+      const lost = recorder((c) => {
+        if (c.args[0] === "bootout") up = false;
+        if (c.args[0] === "bootstrap") up = true;
+        if (c.args[0] === "enable") enabled = true;
+        return c.args[0] === "print" ? { status: up ? 0 : 113 } : c.args[0] === "print-disabled" ? { stdout: `disabled services = {\n\t"${label}" => ${enabled ? "enabled" : "disabled"}\n}\n` } : {};
+      });
+      const left = launchAgentService(lost.run, () => cotalJob);
+      const steps = () => lost.calls.map((c) => c.args[0]).filter((name) => !name!.startsWith("print")).join(" ");
+      check("so does the running job of that plist, which is not ended", again()(left).leftover === "same" && await takeOverLeftover(paths, left, again()(left), receipt) === true
+        && readReceipt(paths)?.unitSha256 === plan.sha256 && steps() === "kickstart", lost.calls);
+      rmSync(unitReceiptFile(paths));
+      up = false; enabled = false; lost.calls.length = 0;
+      check("a job that was turned off is turned on and loaded", await takeOverLeftover(paths, left, again()(left), receipt) === true && steps().startsWith("enable bootstrap") && up && enabled, lost.calls);
+      rmSync(unitReceiptFile(paths));
+      const newer = ["/opt/cotal/2/bin/node", "/opt/cotal/2/lib/cotal.js", "daemon", "serve"];
+      lost.calls.length = 0;
+      const other = again(newer)(left);
+      check("another copy's plist is one to replace", other.leftover === "other" && steps() === "" && existsSync(plist), other);
+      check("replacing it boots its job out and removes its plist before the new one is written", await takeOverLeftover(paths, left, other, receipt) === false && steps() === "bootout" && !up && !existsSync(plist) && !readReceipt(paths), lost.calls);
+      left.publish(other);
+      check("the new plist is then created", sha(readFileSync(plist)) === other.sha256);
+      rmSync(plist);
+      up = true; lost.calls.length = 0;
+      const foreignNow = launchAgentService(lost.run, () => ({ state: "loaded", job: { label, program: "/foreign", programArguments: ["/foreign"] } }));
+      check("a job that stopped being Cotal's is not booted out", code(() => foreignNow.removeLeftover(other)) === "CONFLICT" && steps() === "", lost.calls);
+      writeFileSync(plist, plan.bytes, { mode: 0o600 });
+      printStatus = 113;
+    }
     const interrupted = new Error("interrupted after publishing");
     rmSync(plist);
     const partial = { ...service, publish(next: typeof plan) { service.publish(next); throw interrupted; } };
@@ -948,19 +995,70 @@ try {
     check("plan names the task and its definition file", plan.unit === name && plan.unitPath === join(state, "service-task.xml") && plan.mechanism === "scheduled-task");
     check("plan states restart and start from the bytes", plan.restart === "every PT1M unless running (IgnoreNew)" && plan.wantedBy === `logon of ${sid}`, plan);
     task = { present: true, ...security, state: "Ready", actions: 1, execute: "x", arguments: "" };
-    check("an existing task refuses CONFLICT", code(() => service.plan(paths, undefined, posixArgv, () => "")) === "CONFLICT");
+    check("an existing task that is not Cotal's refuses CONFLICT", code(() => service.plan(paths, undefined, posixArgv, () => "")) === "CONFLICT");
+    // As found on a real computer: the task is still registered, and the folder it points into was deleted.
+    const gone = { present: true, ...security, state: "Ready", actions: 1, execute: "C:\\Users\\a b\\AppData\\Local\\Cotal\\cotal-desktop.exe", arguments: "--daemon" };
+    const npmCopy = { ...gone, execute: "C:\\Program Files\\nodejs\\node.exe", arguments: '--max-semi-space-size=1 "C:\\Program Files\\npm\\cotal-ai\\dist\\daemon-native.js" daemon serve' };
+    for (const [found, left] of [["the app's", gone], ["a command-line copy's", npmCopy], ["a separate daemon home's", { ...npmCopy, arguments: `${npmCopy.arguments} --daemon-home "C:\\a b"` }]] as const) {
+      task = left;
+      check(`${found} task with no record is one to take over`, service.plan(paths, undefined, posixArgv, () => "").leftover === "other", left);
+    }
+    for (const changed of [{ userId: "S-1-5-18" }, { logonType: 5 }, { runLevel: 1 }, { actions: 2 }, { arguments: "--uninstall" }, { arguments: "--daemonize" }, { execute: "C:\\other.exe" }]) {
+      task = { ...gone, ...changed };
+      check("a task of this name that does not run Cotal's service as this user refuses CONFLICT", code(() => service.plan(paths, undefined, posixArgv, () => "")) === "CONFLICT", changed);
+    }
+    writeFileSync(plan.unitPath, "foreign", { mode: 0o600 });
+    task = gone;
+    check("a definition that is not Cotal's refuses CONFLICT and is left unchanged", code(() => service.plan(paths, undefined, posixArgv, () => "")) === "CONFLICT" && readFileSync(plan.unitPath, "utf8") === "foreign");
+    rmSync(plan.unitPath);
     task = { present: false };
 
     r.calls.length = 0;
     service.publish(plan);
     // Windows protects the file by ACL, not by mode bits, so only POSIX reads 0600 back.
     check("publish creates the definition with the planned digest", sha(readFileSync(plan.unitPath)) === plan.sha256 && (process.platform === "win32" || (lstatSync(plan.unitPath).mode & 0o777) === 0o600));
-    check("an existing definition refuses the next plan", code(() => service.plan(paths, undefined, posixArgv, () => "")) === "CONFLICT");
+    check("this install's own definition with no record gets its record back", service.plan(paths, undefined, posixArgv, () => "").leftover === "same");
+    check("another copy's definition is one to replace", service.plan(paths, undefined, ["/opt/2/node", "/opt/2/cotal.js", "daemon", "serve"], () => "").leftover === "other");
     service.register(plan);
     const schtasks = (calls: Call[]) => calls.filter((c) => c.file.endsWith("schtasks.exe")).map((c) => c.args.join(" ")).join(" | ");
     check("register runs /Create /XML then /Run", schtasks(r.calls) === `/Create /TN ${name} /XML ${plan.unitPath} | /Run /TN ${name}`, r.calls);
 
     const receipt: UnitReceipt = { v: 1, mechanism: "scheduled-task", unit: name, unitPath: plan.unitPath, unitSha256: plan.sha256, installedAt: "t" };
+    {
+      const text = plan.bytes.subarray(2).toString("utf16le");
+      const own = { ...gone, execute: /<Command>([^<]*)</.exec(text)![1], arguments: /<Arguments>([^<]*)</.exec(text)![1] };
+      let now: Record<string, unknown> = { ...gone, state: "Running", instances: 1 };
+      const live = recorder((c) => {
+        if (c.file.endsWith("whoami.exe")) return { stdout: `"host\\user","${sid}"\r\n` };
+        if (c.file.endsWith("powershell.exe")) return { stdout: JSON.stringify(now) };
+        if (c.args[0] === "/Delete") now = { present: false };
+        if (c.args[0] === "/Create") now = { ...own };
+        if (c.args[0] === "/Run") now = { ...now, state: "Running", instances: 1 };
+        if (c.args[0] === "/Change") now = { ...now, enabled: c.args.includes("/ENABLE") };
+        return {};
+      });
+      const left = scheduledTaskService(live.run);
+      const ran = () => schtasks(live.calls).replaceAll(` /TN ${name}`, "");
+      const planned = () => left.plan(paths, undefined, posixArgv, () => "");
+      const other = planned();
+      check("a task that runs something else than this install's definition is one to replace", other.leftover === "other" && ran() === "", other);
+      check("replacing it disables, ends and deletes it, and removes its definition", await takeOverLeftover(paths, left, other, receipt) === false
+        && ran() === "/Change /DISABLE | /End | /Delete /F" && !existsSync(plan.unitPath) && !readReceipt(paths), live.calls);
+      check("then nothing is left", planned().leftover === undefined);
+      left.publish(plan);
+      live.calls.length = 0;
+      check("this install's own definition gets its record back and is registered and started", await takeOverLeftover(paths, left, planned(), receipt) === true
+        && ran() === `/Create /XML ${plan.unitPath} | /Run` && readReceipt(paths)?.unitSha256 === plan.sha256, live.calls);
+      rmSync(unitReceiptFile(paths));
+      live.calls.length = 0;
+      check("its running task is not ended", planned().leftover === "same" && await takeOverLeftover(paths, left, planned(), receipt) === true && ran() === "", live.calls);
+      rmSync(unitReceiptFile(paths));
+      now = { ...own, state: "Disabled", enabled: false }; live.calls.length = 0;
+      check("one that was turned off is turned on and started", await takeOverLeftover(paths, left, planned(), receipt) === true && ran() === "/Change /ENABLE | /Run", live.calls);
+      rmSync(unitReceiptFile(paths));
+      now = { ...gone, execute: "C:\\other.exe" }; live.calls.length = 0;
+      check("a task that stopped being Cotal's is not deleted", code(() => left.removeLeftover(other)) === "CONFLICT" && ran() === "" && existsSync(plan.unitPath), live.calls);
+    }
     rmSync(plan.unitPath);
     const partial = { ...service, publish(next: typeof plan) { service.publish(next); throw new Error("interrupted after task publication"); } };
     check("task install interruption leaves a source with no receipt", code(() => installNativeSource(paths, partial, plan, receipt)) === "throw:interrupted after task publication" && !readReceipt(paths));

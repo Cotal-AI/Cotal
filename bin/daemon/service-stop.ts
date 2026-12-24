@@ -128,7 +128,7 @@ export function serviceToStop(paths: DaemonPaths, daemonHome: string | undefined
 }
 
 /** Whether no service of this home is running. A service holds the lifetime lock for as long as it lives, whatever its socket says. */
-async function serviceEnded(paths: DaemonPaths, waitMs: number): Promise<boolean> {
+export async function serviceEnded(paths: DaemonPaths, waitMs: number): Promise<boolean> {
   const deadline = Date.now() + waitMs;
   for (;;) {
     try { excludeLifetime(paths.lock).release(); return true; }

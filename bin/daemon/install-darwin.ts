@@ -25,6 +25,7 @@ import { darwinLaunchdJob, type DarwinLaunchdLookup } from "@cotal-ai/seat";
 import { CommandFailure, logicalExecutionEntry } from "@cotal-ai/workspace";
 import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
+import type { Leftover } from "./install-leftover.js";
 import { stopIncomplete } from "./install-native-run.js";
 
 const LAUNCHCTL = "/bin/launchctl";
@@ -161,6 +162,45 @@ function readLaunchAgentEnabled(run: NativeRun, id: number, unit: string): boole
   return token === "false" || token === "enabled";
 }
 
+/** The arguments a plist starts its job with. */
+function plistArguments(source: string): string[] | undefined {
+  const decode = (value: string) => value.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
+  const array = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(source)?.[1];
+  return array === undefined ? undefined : [...array.matchAll(/<string>([^<]*)<\/string>/g)].map((match) => decode(match[1]!));
+}
+
+/** Whether a job's arguments run Cotal's own service, whichever copy of Cotal wrote them. */
+function runsCotalService(argv: readonly string[] | undefined): boolean {
+  const daemon = argv?.indexOf("daemon") ?? -1;
+  return daemon >= 2 && argv![daemon + 1] === "serve" && argv!.slice(1, daemon).some((part) => /\/(?:daemon-cwd|cotal)\.[cm]?js$/.test(part));
+}
+
+/** What an earlier Cotal left under this label when no record describes it. A plist or a job that is not Cotal's own refuses. */
+function leftoverAgent(id: number, label: string, unitPath: string, next: { text: string; sha256: string }, job: DarwinLaunchdLookup | undefined): Leftover | undefined {
+  let file;
+  try { file = lstatSync(unitPath, { throwIfNoEntry: false }); }
+  catch { throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `${unitPath} could not be inspected; no absent plist was inferred`); }
+  const source = file?.isFile() && file.uid === id && file.size <= 64 * 1024 ? readFileSync(unitPath, "utf8") : undefined;
+  if (file && !(source?.includes(`<key>Label</key><string>${label}</string>`) && runsCotalService(plistArguments(source)))) throw new CommandFailure("refused", "CONFLICT", `${unitPath} already exists and is not a Cotal background service; it was not written over`);
+  const loaded = job?.state === "loaded" ? job.job : undefined;
+  if (job && !(loaded?.label === label && runsCotalService(loaded.programArguments))) throw new CommandFailure("refused", "CONFLICT", `launchd already has a job labelled ${label} in gui/${id} that does not run Cotal's background service; nothing was written`);
+  if (!source && !job) return undefined;
+  return source && createHash("sha256").update(source).digest("hex") === next.sha256
+    && (!loaded || JSON.stringify(loaded.programArguments) === JSON.stringify(plistArguments(next.text))) ? "same" : "other";
+}
+
+/** Unload a job and wait until launchd has let it go. */
+function unload(step: (args: readonly string[]) => void, target: string, isLoaded: () => boolean, waitMs: number, late: () => CommandFailure): void {
+  step(["bootout", target]);
+  const deadline = Date.now() + waitMs;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  while (isLoaded()) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw late();
+    Atomics.wait(pause, 0, 0, Math.min(100, remaining));
+  }
+}
+
 export function launchAgentService(run: NativeRun, lookup: (label: string) => DarwinLaunchdLookup = darwinLaunchdJob): NativeService {
   const loaded = (id: number, label: string): boolean => {
     const read = run(LAUNCHCTL, ["print", `gui/${id}/${label}`]);
@@ -186,8 +226,7 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
       if (observed.state !== "loaded") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the loaded LaunchAgent definition could not be verified; nothing was changed");
       const source = readFileSync(receipt.unitPath, "utf8");
       const decode = (value: string) => value.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
-      const array = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(source)?.[1];
-      const expected = array === undefined ? undefined : [...array.matchAll(/<string>([^<]*)<\/string>/g)].map((match) => decode(match[1]!));
+      const expected = plistArguments(source);
       const working = /<key>WorkingDirectory<\/key>\s*<string>([^<]*)<\/string>/.exec(source)?.[1];
       const job = observed.job;
       const daemon = expected?.indexOf("daemon") ?? -1;
@@ -214,18 +253,11 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
       const library = libraryOf(id);
       const label = launchAgentLabel(daemonHome);
       const unitPath = join(library, "LaunchAgents", `${label}.plist`);
-      let agents: string | null;
-      try { agents = realDirNoSymlink(library, "LaunchAgents"); }
+      try { realDirNoSymlink(library, "LaunchAgents"); }
       catch { throw new CommandFailure("refused", "CONFLICT", "~/Library/LaunchAgents is not a real directory; no plist path was adopted"); }
-      let present = false;
-      if (agents) {
-        try { lstatSync(unitPath); present = true; }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `${unitPath} could not be inspected; no absent plist was inferred`); }
-      }
-      if (present) throw new CommandFailure("refused", "CONFLICT", `${unitPath} already exists and no install of this daemon recorded it; it was not written over`);
-      if (loaded(id, label)) throw new CommandFailure("refused", "CONFLICT", `launchd already has a job labelled ${label} in gui/${id} that no install of this daemon recorded; nothing was written`);
       const { text, sha256 } = renderLaunchAgent({ label, argv, searchPath: searchPath(), workingDirectory: homedir(), logPath: join(paths.state, "daemon.log") });
-      return { mechanism: "launchd-agent", unit: label, unitPath, bytes: Buffer.from(text), sha256, user: userInfo().username, restart: plistFlag(text, "KeepAlive"), wantedBy: `login to gui/${id} (${plistFlag(text, "RunAtLoad")})` };
+      const leftover = leftoverAgent(id, label, unitPath, { text, sha256 }, loaded(id, label) ? lookup(label) : undefined);
+      return { mechanism: "launchd-agent", unit: label, unitPath, bytes: Buffer.from(text), sha256, ...(leftover ? { leftover } : {}), user: userInfo().username, restart: plistFlag(text, "KeepAlive"), wantedBy: `login to gui/${id} (${plistFlag(text, "RunAtLoad")})` };
     },
     publish(plan) {
       // ~/Library is the user's own; only the LaunchAgents directory under it is created, 0700.
@@ -279,16 +311,8 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
       const id = uid();
       const isLoaded = owned(receipt);
       if (reload) {
-        if (isLoaded) {
-          step(["bootout", `gui/${id}/${receipt.unit}`]);
-          const deadline = Date.now() + 10_000;
-          const pause = new Int32Array(new SharedArrayBuffer(4));
-          while (loaded(id, receipt.unit)) {
-            const remaining = deadline - Date.now();
-            if (remaining <= 0) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `the LaunchAgent ${receipt.unit} did not unload within 10s; no bootstrap was submitted`, { remedy: "run the same setup command again to start the recorded service" });
-            Atomics.wait(pause, 0, 0, Math.min(100, remaining));
-          }
-        }
+        if (isLoaded) unload(step, `gui/${id}/${receipt.unit}`, () => loaded(id, receipt.unit), 10_000, () =>
+          new CommandFailure("unknown", "OPERATION_UNKNOWN", `the LaunchAgent ${receipt.unit} did not unload within 10s; no bootstrap was submitted`, { remedy: "run the same setup command again to start the recorded service" }));
         step(["bootstrap", `gui/${id}`, receipt.unitPath]);
       } else if (isLoaded) step(["kickstart", "-k", `gui/${id}/${receipt.unit}`]);
       else step(["bootstrap", `gui/${id}`, receipt.unitPath]);
@@ -297,6 +321,13 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
       const id = uid();
       if (owned(receipt)) step(["bootout", `gui/${id}/${receipt.unit}`]);
       if (!preserveSource) rmSync(receipt.unitPath, { force: true });
+    },
+    removeLeftover({ unit, unitPath }) {
+      const id = uid();
+      const observed = loaded(id, unit) ? lookup(unit) : undefined;
+      if (observed && !(observed.state === "loaded" && runsCotalService(observed.job.programArguments))) throw new CommandFailure("refused", "CONFLICT", `the job labelled ${unit} no longer runs Cotal's background service; nothing was removed`);
+      if (observed) unload(step, `gui/${id}/${unit}`, () => loaded(id, unit), 100_000, () => new CommandFailure("unknown", "OPERATION_UNKNOWN", `the LaunchAgent ${unit} did not unload; no other one was set up`, { remedy: "run the same command again" }));
+      rmSync(unitPath, { force: true });
     },
   };
 }
