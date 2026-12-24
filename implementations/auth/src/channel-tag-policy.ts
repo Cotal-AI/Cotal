@@ -138,10 +138,10 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
       const row = snapshot?.head.registrations[key], allocation = rows.get(attempt);
       const marker = allocation?.marker;
       if (row?.attempt !== attempt || allocation?.key !== key || marker?.kind !== "prepare-save") return "unresolved";
-      const successor = points[marker.position];
-      if (!successor) return "unresolved";
-      if (successor.id !== `${identity.incarnation}:${marker.terminalId}`) return "excluded";
-      return row.terminal?.kind === "stored" ? "stored" : "unresolved";
+      const terminal = row.terminal;
+      if (!allocation.recovery && terminal?.kind === "stored" && terminal.predecessor === marker.position) return "stored";
+      const successor = points.find(point => point.seq >= marker.position + 1);
+      return successor ? "excluded" : "unresolved";
     };
   }
   stores.set(store, binding);

@@ -52,6 +52,7 @@ export { listJcodeModels } from "./model-catalog.js";
 export const jcodeConnector: Connector = {
   kind: "connector",
   name: "jcode",
+  staticManagerInstanceRoutes: true,
   requires: ["jcode"],
   install: {
     title: "Jcode",
@@ -144,6 +145,7 @@ export const jcodeConnector: Connector = {
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
+    if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
     // A once seat records every native launch under its uid, so its tree can be proved gone after
     // its host exits.
     if (opts.once) {

@@ -141,6 +141,53 @@ for (const action of ["restart-service", "remove-service"]) test(`A same-version
   assert.ok(!node("service-manage-action").hidden);
 });
 
+// A reply that arrives after Cancel can take Restart and Remove away while one of them has focus.
+const goneReplies = {
+  "a service that is absent": { reply: { availability: "absent" }, action: "Set up again" },
+  "a service that could not be read": { reply: { ...portrait(older), availability: "unknown", agents: null }, action: "Repair" },
+  "another copy's service": { reply: portrait(older, "reader", false), action: "Repair" },
+};
+for (const button of ["restart-service", "remove-service"]) {
+  for (const [name, { reply, action }] of Object.entries(goneReplies)) test(`${button} has focus when a reply about ${name} hides it: the service line takes the focus`, async t => {
+    const { doc, state, node, press, reads, push } = await settings(t);
+    await press("view-settings"); await press(button); await press("service-manage-cancel");
+    assert.equal(doc.activeElement, node(button), "Cancel returns to the button that asked");
+    state.agents = inventory("reader");
+    state.servicePortrait = reply;
+    await push();
+    assert.equal(reads(), 2, "the reply was read after Cancel");
+    assert.ok(node(button).hidden, "the reply hides the button");
+    assert.equal(doc.activeElement, node("service-portrait"));
+    assert.ok(!node("service-manage-action").hidden);
+    assert.equal(node("service-manage-action").textContent, action);
+    assert.ok(node("service-manage-confirmation").hidden, "no question opens");
+  });
+
+  test(`${button} keeps the focus when a reply leaves it in place`, async t => {
+    const { doc, state, node, press, reads, push } = await settings(t);
+    await press("view-settings"); await press(button); await press("service-manage-cancel");
+    state.agents = inventory("reader");
+    state.servicePortrait = portrait(older, "reader");
+    await push();
+    assert.equal(reads(), 2);
+    assert.match(node("service-agent-names").textContent ?? "", /reader/);
+    assert.equal(doc.activeElement, node(button));
+  });
+
+  test(`A reply that hides ${button} leaves the focus where the person moved it`, async t => {
+    const { doc, state, node, press, reads, push } = await settings(t);
+    await press("view-settings"); await press(button); await press("service-manage-cancel");
+    node("settings-repair").focus();
+    assert.equal(doc.activeElement, node("settings-repair"));
+    state.agents = inventory("reader");
+    state.servicePortrait = { availability: "absent" };
+    await push();
+    assert.equal(reads(), 2);
+    assert.ok(node(button).hidden);
+    assert.equal(doc.activeElement, node("settings-repair"));
+  });
+}
+
 test("An agent-only change keeps the original question on the same service", async t => {
   const { state, node, press, reads, push } = await settings(t);
   await press("view-settings"); await press("restart-service");

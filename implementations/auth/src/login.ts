@@ -152,12 +152,12 @@ async function oauthError(res: Response, cancel?: AbortSignal): Promise<OAuthErr
 /** Local IdP configuration that must be corrected before making a request. */
 export class IdpConfigurationError extends Error {}
 
-/** Per-request timeout budget (ms). Default 30s; `COTAL_IDP_TIMEOUT_MS` overrides for a slow IdP
- *  (or a test). Requires whole milliseconds from 1 to 2147483647, the non-overflowing Node timer
- *  range. A malformed override fails loud rather than silently reverting to the default. */
-export function idpTimeoutMs(): number {
+/** Per-request timeout budget (ms). Default 30s, or the caller's `fallback`; `COTAL_IDP_TIMEOUT_MS`
+ *  overrides both for a slow IdP (or a test). Requires whole milliseconds from 1 to 2147483647, the
+ *  non-overflowing Node timer range. A malformed override fails loud rather than silently reverting to the default. */
+export function idpTimeoutMs(fallback = 30_000): number {
   const raw = process.env.COTAL_IDP_TIMEOUT_MS;
-  if (raw === undefined) return 30_000;
+  if (raw === undefined) return fallback;
   const n = Number(raw);
   // AbortSignal.timeout rejects fractions; its underlying timer clamps larger delays to 1ms.
   if (!Number.isInteger(n) || n < 1 || n > 2_147_483_647)
@@ -487,10 +487,11 @@ function jwtCacheUntil(jwt: string, now: number): number {
  *  means the session was revoked or expired at the IdP: the error says exactly how to recover.
  *  The JWT is held in memory within the bounds above and never written anywhere; a failure is
  *  never held, so a rate-limited or unreachable IdP is retried on the next call. Concurrent
- *  callers without a cancel signal share one proof fetch; a cancellable call makes its own fetch,
- *  so one caller's abort rejects nobody else. `fresh` skips both the held JWT and a fetch another
+ *  callers without a cancel signal share one proof fetch and the budget its first caller gave it, so
+ *  a caller that joins gets what is left of that budget, longer or shorter than its own `timeoutMs`.
+ *  A cancellable call makes its own fetch, so one caller's abort rejects nobody else. `fresh` skips both the held JWT and a fetch another
  *  caller already started, for a check that must see a revocation at once. */
-async function fetchIdpJwtResponse(idpUrl: string, sessionToken: string, cancel?: AbortSignal, fresh = false): Promise<IdpJwtResult> {
+async function fetchIdpJwtResponse(idpUrl: string, sessionToken: string, cancel?: AbortSignal, fresh = false, timeoutMs = idpTimeoutMs()): Promise<IdpJwtResult> {
   const base = normalizeIdpUrl(idpUrl);
   const key = `${base}\0${sessionToken}`;
   const now = Date.now();
@@ -501,7 +502,7 @@ async function fetchIdpJwtResponse(idpUrl: string, sessionToken: string, cancel?
     } else if (hit.until > now) return hit.result;
     else jwtCache.delete(key);
   }
-  const inflight = fetchIdpJwtUncached(base, sessionToken, cancel).then(
+  const inflight = fetchIdpJwtUncached(base, sessionToken, timeoutMs, cancel).then(
     (result) => {
       for (const [k, e] of jwtCache) if ("until" in e && e.until <= Date.now()) jwtCache.delete(k);
       const until = jwtCacheUntil(result.jwt, Date.now());
@@ -521,8 +522,8 @@ async function fetchIdpJwtResponse(idpUrl: string, sessionToken: string, cancel?
 
 /** Retry only an explicitly rate-limited proof read, never the operation that consumes its JWT.
  * Both attempts, their bodies and the server's wait share the original IdP timeout. */
-async function fetchIdpJwtUncached(base: string, sessionToken: string, cancel?: AbortSignal): Promise<IdpJwtResult> {
-  const deadline = Date.now() + idpTimeoutMs();
+async function fetchIdpJwtUncached(base: string, sessionToken: string, timeoutMs: number, cancel?: AbortSignal): Promise<IdpJwtResult> {
+  const deadline = Date.now() + timeoutMs;
   for (let attempt = 0; ; attempt++) {
     const remaining = deadline - Date.now();
     throwIfCancelled(cancel);
@@ -560,8 +561,8 @@ async function fetchIdpJwtUncached(base: string, sessionToken: string, cancel?: 
   }
 }
 
-export async function fetchIdpJwt(idpUrl: string, sessionToken: string, signal?: AbortSignal, fresh = false): Promise<string> {
-  return (await fetchIdpJwtResponse(idpUrl, sessionToken, signal, fresh)).jwt;
+export async function fetchIdpJwt(idpUrl: string, sessionToken: string, signal?: AbortSignal, fresh = false, timeoutMs = idpTimeoutMs()): Promise<string> {
+  return (await fetchIdpJwtResponse(idpUrl, sessionToken, signal, fresh, timeoutMs)).jwt;
 }
 
 /** Optional expected identity claims checked before a staged login can be committed.

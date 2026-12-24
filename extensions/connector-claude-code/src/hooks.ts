@@ -926,10 +926,13 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
 
 /** One `claude/channel` push. A rejection is surfaced to the caller. */
 type ChannelNotify = (params: { content: string; meta: Record<string, string> | { kind: string } }) => Promise<void>;
+type CommandWake = (text: string) => Promise<void>;
 
 export interface WakePolicy {
   /** Flip once the MCP handshake confirms the client speaks `claude/channel`. */
   setChannelActive(active: boolean): void;
+  /** Re-evaluate the single wake route after command-reader attachment changes. */
+  commandReaderChanged(): void;
   /** These items rode a hook frame, which spends the nudge that announced them. If that frame's
    *  reply never reached the runtime, their next redelivery is news to the session again. */
   surfaced(items: readonly InboxItem[]): void;
@@ -958,7 +961,12 @@ const NUDGE_RETRY_MAX_MS = 30_000;
  * {@link MeshAgent.pendingWake}, so it stops as soon as the batch is delivered and committed, and
  * it never wakes for held ambient the agent's attention mode says to hold.
  */
-export function createWakePolicy(agent: MeshAgent, notify: ChannelNotify, log: (msg: string) => void = () => {}): WakePolicy {
+export function createWakePolicy(
+  agent: MeshAgent,
+  notify: ChannelNotify,
+  log: (msg: string) => void = () => {},
+  commandWake?: () => CommandWake | undefined,
+): WakePolicy {
   let channelActive = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retryMs = NUDGE_RETRY_INITIAL_MS;
@@ -975,6 +983,8 @@ export function createWakePolicy(agent: MeshAgent, notify: ChannelNotify, log: (
    *  reply, and recording it then would bury the redelivery that recovers that loss. Keyed by the
    *  item, so a message re-buffered after it left the inbox is announced afresh. */
   const announced = new WeakMap<InboxItem, readonly InboxItem[]>();
+  let commandWakeOpen = false;
+  let commandWakeRetry = false;
   /** Wake-eligible work, run turns included, that no live notice covers: what a retry still owes. */
   const owed = (): number => agent.pendingWake((item) => announced.has(item));
 
@@ -985,7 +995,7 @@ export function createWakePolicy(agent: MeshAgent, notify: ChannelNotify, log: (
   };
 
   const scheduleRetry = (): void => {
-    if (retryTimer || !channelActive) return;
+    if (retryTimer || (!channelActive && !commandWake?.())) return;
     // A focus-mode @mention is ack-dropped at ingest, not buffered, so `pendingWake()` is 0 for it and
     // JetStream will never redeliver it either: the push we just failed to make WAS its only notice.
     // Gating the retry on the inbox alone therefore drops precisely the wake with no other recovery.
@@ -1007,8 +1017,33 @@ export function createWakePolicy(agent: MeshAgent, notify: ChannelNotify, log: (
     retryTimer.unref?.(); // a pending retry must never hold the process open
   };
 
+  const wakeByCommand = (covered: readonly InboxItem[], tasks: number, pullHint?: string, isMentionWake = false): void => {
+    const submit = commandWake?.();
+    if (!submit || commandWakeOpen) return;
+    commandWakeOpen = true;
+    const notice = pullHint ? `Cotal: ${pullHint}` : tasks > 0
+      ? "Cotal work is waiting. The connector will deliver it through the next prompt hook."
+      : "Cotal messages are waiting. The connector will deliver them through the next prompt hook.";
+    void submit(notice).then(
+      () => {
+        if (isMentionWake) pendingMentionWake = undefined;
+        clearRetry(true);
+      },
+      (error: Error) => {
+        for (const item of covered) announced.delete(item);
+        log(`command wake failed: ${error.message}`);
+        commandWakeRetry = true;
+      },
+    ).finally(() => {
+      commandWakeOpen = false;
+      if (commandWakeRetry) {
+        commandWakeRetry = false;
+        nudge();
+      }
+    });
+  };
+
   const nudge = (item?: InboxItem, pullHint?: string, isMentionWake = false, batch?: readonly InboxItem[]): void => {
-    if (!channelActive) return;
     // A batch notice announces every automatic item it counts, role requests held for their take
     // included: `owed` counts those as well, and the notice shows no body.
     const covered = item ? [item] : batch ?? agent.inboxPending("automatic");
@@ -1017,6 +1052,16 @@ export function createWakePolicy(agent: MeshAgent, notify: ChannelNotify, log: (
     const tasks = item ? 0 : agent.peekPendingTurns()?.goalIds.length ?? 0;
     if (!item && n === 0 && tasks === 0) return;
     for (const it of covered) announced.set(it, covered);
+    if (commandWake?.()) {
+      // One accepted prompt hook drains every message that arrived while its command was in flight.
+      if (commandWakeOpen) return;
+      wakeByCommand(covered, tasks, pullHint, isMentionWake);
+      return;
+    }
+    if (!channelActive) {
+      for (const it of covered) announced.delete(it);
+      return;
+    }
     const content = pullHint
       ? `📨 ${pullHint}`
       : item
@@ -1074,6 +1119,9 @@ export function createWakePolicy(agent: MeshAgent, notify: ChannelNotify, log: (
         if (pendingMentionWake) nudge(pendingMentionWake.item, pendingMentionWake.hint, true);
         else if (agent.pendingWake() > 0) nudge();
       }
+    },
+    commandReaderChanged(): void {
+      if (commandWake?.() && agent.pendingWake() > 0) nudge();
     },
     surfaced(items: readonly InboxItem[]): void {
       for (const item of items) announced.delete(item);

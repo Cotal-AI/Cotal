@@ -53,6 +53,11 @@ const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 for (const k of Object.keys(cleanEnv)) if (k.startsWith("COTAL_")) delete cleanEnv[k];
 cleanEnv.PATH = "/nonexistent-dir-for-codex-dist-smoke"; // guarantee `codex` is NOT resolvable
 
+// The host makes `.cotal/codex/<seat>` under its data root before the preflight, so the root is a
+// folder of this suite's own. With the shared temp root as the data root, that `.cotal` outlives
+// the suite, and a later suite whose scratch folder sits in the same temp root finds it as an
+// ancestor root.
+const hostHome = mkdtempSync(join(tmpdir(), "cotal-codex-dist-host-"));
 const child = spawn(process.execPath, [HOST_JS], {
   env: {
     ...cleanEnv,
@@ -60,7 +65,7 @@ const child = spawn(process.execPath, [HOST_JS], {
     COTAL_NAME: "distpeer",
     COTAL_SERVERS: "nats://127.0.0.1:1", // unreachable — the mesh connect is background/best-effort
     COTAL_SUBSCRIBE: "team",
-    COTAL_CODEX_HOME: "/tmp",
+    COTAL_CODEX_HOME: hostHome,
   },
   stdio: ["ignore", "ignore", "pipe"],
 });
@@ -71,6 +76,7 @@ const exitCode = await Promise.race([
   new Promise<number | null>((r) => child.on("exit", (code) => r(code))),
   sleep(15_000).then(() => "timeout" as const),
 ]);
+rmSync(hostHome, { recursive: true, force: true });
 
 check("bundle LOADS under plain Node (no ESM require crash)", !/Dynamic require|MODULE_NOT_FOUND|ERR_REQUIRE_ESM/.test(err), err.slice(-300));
 check("bundle reaches our code and fails on ITS terms (codex not on PATH)", /codex.*on PATH|needs .*codex/i.test(err), err.slice(-300));

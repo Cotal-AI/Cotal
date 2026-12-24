@@ -1,5 +1,6 @@
 /**
- * HELD OUT of the gate: no package script and no ci-suites.d fragment names this file.
+ * Runs in the `linux-daemon` job of `.github/workflows/desktop.yml`, twice on one disposable machine: first with no state folder, then
+ * with a test-owned one. No package script and no ci-suites.d fragment names this file, because only that machine can be both hosts.
  *
  * On a Linux install that came from the desktop package with its system updater, `cotal update --self` and `cotal update --check`
  * go to that system updater and report the run it left. The update starts the unit the machine's automatic-install setting picks
@@ -20,8 +21,10 @@
  *    that empty folder for this account in a disposable container (an empty ephemeral mount); the CLI never runs as root. If
  *    anything is already there, those cells read NOT REACHED and nothing is touched. The suite removes only the exact files it wrote,
  *    by name, and the `runs/` folder it created. The administrator's approval is not modelled: the stand-in's start never prompts.
- * A cell its host cannot reach reads NOT REACHED with the reason, and the suite exits 1 then. Every printed line is a fixed label or
- * a count: nothing the CLI printed, no path.
+ * A cell its host cannot reach reads NOT REACHED with the reason, and the suite exits 1 then, unless the host was declared:
+ * COTAL_SMOKE_TEST_OWNED_STATE=0 declares the first host and =1 the second. On a declared host exactly the cells that host cannot reach
+ * may read NOT REACHED, and all of them must; any other set fails. Every printed line is a fixed label or a count: nothing the CLI
+ * printed, no path.
  *
  * Cells, on any host:
  *  K0  control: an npm layout never starts the unit;
@@ -76,7 +79,7 @@
  * Needs the CLI built (`bin/dist`). Run: tsx bin/smoke/update-linux-package.smoke.ts
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, lstatSync, statSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, statSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
@@ -90,7 +93,7 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 39;
+const EXPECTED_CELLS = 58;
 const PACKAGE_MANAGERS = ["dpkg", "apt", "apt-get", "rpm", "dnf"];
 const PLACEHOLDER = "its result was not read";
 const INSTALLING = "A Cotal update is installing.";
@@ -115,10 +118,11 @@ const START_ADMIN = "--system start cotal-package-update@admin-install.service";
 const READ_INSTALL_DEFINITION = "--system --no-pager show --property=ExecStart --value cotal-package-update@install.service";
 const READ_INSTALL_STATE = "--system --no-pager show --property=ActiveState --property=InvocationID cotal-package-update@install.service";
 const RECORDS = ["update-attempt.json", "update-recovery.json", "update-recovery-observed.json"];
-let passed = 0, failed = 0, unreached = 0;
+let passed = 0, failed = 0;
+const unreached: string[] = [];
 const allRuns: Run[] = [];
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
-const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
+const notReached = (name: string, why: string): void => { unreached.push(name); console.log(`  NOT REACHED ${name}: ${why}`); };
 
 const root = mkdtempSync(join(tmpdir(), "update-linux-package-"));
 
@@ -169,7 +173,7 @@ for (const name of PACKAGE_MANAGERS) {
 writeFileSync(join(tools, "npm"), `#!/bin/sh\nprintf 'npm\\n' >> "$STAND_IN_NPM_LOG"\nexit 1\n`);
 chmodSync(join(tools, "npm"), 0o755);
 
-interface Run { readonly status: number | null; readonly calls: readonly string[]; readonly atStart: readonly string[] | undefined; readonly recordsAfter: number; readonly packageCalls: number; readonly npmCalls: number; readonly output: string }
+interface Run { readonly status: number | null; readonly calls: readonly string[]; readonly atStart: readonly string[] | undefined; readonly recordsAfter: number; readonly packageCalls: number; readonly npmCalls: number; readonly output: string; readonly stdout: string; readonly pauseCalls: number; readonly pausePid?: number; readonly pauseElapsed?: number }
 let runs = 0;
 type Show = "valid" | "other" | "empty" | "fails";
 /** What the stand-in prints for a show of the unit's ExecStart. The row is systemctl's property form as remembered, NOT as read from a manual (the D-Bus page types the property `a(sasbttttuii)` and does not print the text form), and it is the one place these cells hold a guess about real output: the worker's path is in it as its own word, and the cells that use it say so. The hosted run, which has the real systemctl, reads the real text and decides whether the entry's reading of it holds. */
@@ -185,12 +189,14 @@ interface Extra {
   readonly active?: boolean; readonly unitState?: string; readonly invocation?: string; readonly stateExit?: number; readonly stateStuck?: boolean; readonly startSignal?: string;
   readonly activeInstance?: "install" | "check";
   readonly runFile?: { readonly name: string; readonly text: string };
+  readonly pause?: string;
 }
 function run(entry: string, args: readonly string[], startExit: number, npm = false, show: Show = "valid", extra: Extra = {}): Run {
   const dir = join(root, `run${++runs}`);
   const home = join(dir, "home"), config = join(dir, "config"), cotal = join(dir, "cotal"), runtime = join(dir, "runtime");
   for (const path of [home, config, cotal, runtime]) mkdirSync(path, { recursive: true, mode: 0o700 });
   const log = join(dir, "calls.log"), atStartFile = join(dir, "home-at-start.log"), packageLog = join(dir, "package-calls.log"), npmLog = join(dir, "npm-calls.log");
+  const pauseLog = join(dir, "pause-calls.log");
   writeFileSync(log, "");
   writeFileSync(packageLog, "");
   writeFileSync(npmLog, "");
@@ -202,18 +208,23 @@ function run(entry: string, args: readonly string[], startExit: number, npm = fa
     PATH: `${tools}:${process.env.PATH ?? ""}`, STAND_IN_LOG: log, STAND_IN_HOME_AT_START: atStartFile, STAND_IN_START_EXIT: String(startExit),
     STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_UNIT_STATE: extra.unitState ?? "", STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0", STAND_IN_START_SIGNAL: extra.startSignal ?? "",
     STAND_IN_NPM_LOG: npmLog, STAND_IN_INVOCATION: extra.invocation ?? "", STAND_IN_STATE_EXIT: String(extra.stateExit ?? 0), STAND_IN_ACTIVE_INSTANCE: extra.activeInstance ?? "",
+    STAND_IN_PAUSE: extra.pause ?? "clear", STAND_IN_PAUSE_LOG: pauseLog,
     STAND_IN_RUN_SOURCE: runSource, STAND_IN_RUN_TARGET: extra.runFile ? own(join(RUNS_DIRECTORY, extra.runFile.name)) : "",
     ...(existsSync(worker) ? { STAND_IN_EXECSTART: execStart(show).text, STAND_IN_SHOW_EXIT: String(execStart(show).exit) } : { STAND_IN_EXECSTART: "", STAND_IN_SHOW_EXIT: "0" }),
     npm_config_registry: "http://127.0.0.1:1", npm_config_fetch_retries: "0", npm_config_fetch_timeout: "1000",
     ...(npm ? { npm_config_prefix: npmPrefix } : {}),
   };
   const result = spawnSync(process.execPath, [entry, ...args], { cwd: dir, env, encoding: "utf8", timeout: RUN_MS });
+  const finished = Date.now();
   const calls = readFileSync(log, "utf8").split("\n").filter(line => line !== "");
   const atStart = existsSync(atStartFile) ? readFileSync(atStartFile, "utf8").split("\n").filter(line => line !== "") : undefined;
   const recordsAfter = readdirSync(cotal).filter(name => RECORDS.includes(name)).length;
   const packageCalls = readFileSync(packageLog, "utf8").split("\n").filter(line => line !== "").length;
   const npmCalls = readFileSync(npmLog, "utf8").split("\n").filter(line => line !== "").length;
-  return { status: result.status, calls, atStart, recordsAfter, packageCalls, npmCalls, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
+  const probes = existsSync(pauseLog) ? readFileSync(pauseLog, "utf8").trim().split("\n") : [];
+  const [pausePid, pauseStarted] = probes[0]?.split(" ").map(Number) ?? [];
+  return { status: result.status, calls, atStart, recordsAfter, packageCalls, npmCalls, output: `${result.stdout ?? ""}${result.stderr ?? ""}`,
+    stdout: result.stdout ?? "", pauseCalls: probes.length, pausePid, pauseElapsed: pauseStarted === undefined ? undefined : finished - pauseStarted };
 }
 /** The calls that name the system updater's unit. The CLI's own reads of the user instance reach the same stand-in and are not the updater's. */
 const updaterCalls = (r: Run): readonly string[] => r.calls.filter(call => call.includes("cotal-package-update"));
@@ -268,6 +279,40 @@ const names = {
   r8: "no run calls a package manager",
   r9: "no run says the start half's placeholder",
 };
+const administratorUnit = "systemctl start cotal-package-update@admin-install.service";
+/** One pause cell each: what the worker answers, and what the command says and prints with it. */
+const PAUSE_ROWS = [
+  { name: "clear check", reply: "clear", installs: "clear", text: "available" },
+  { name: "running check", reply: "running", installs: "running", text: "available" },
+  { name: "paused check", reply: "paused", installs: "paused", text: "available", remedy: administratorUnit },
+  { name: "no answer", reply: "unreadable", installs: "unknown", text: "available" },
+  { name: "old worker", reply: "old", installs: "unknown", text: "available" },
+  { name: "extra output", reply: "extra", installs: "unknown", text: "available" },
+  { name: "already current", reply: "paused", installs: "paused", text: "current", remedy: "cotal update --self", off: true },
+  { name: "already current and clear", reply: "clear", installs: "clear", text: "current" },
+  { name: "already current and running", reply: "running", installs: "running", text: "current" },
+  { name: "already current and unreadable", reply: "unreadable", installs: "unknown", text: "current" },
+  { name: "failed check", reply: "paused", installs: "paused", text: "failed", remedy: administratorUnit },
+  { name: "failed check and clear", reply: "clear", installs: "clear", text: "failed" },
+  { name: "failed check and running", reply: "running", installs: "running", text: "failed" },
+  { name: "failed check and unreadable", reply: "unreadable", installs: "unknown", text: "failed" },
+  { name: "unresolved refusal", reply: "paused", installs: "paused", text: "refused", remedy: administratorUnit },
+  { name: "unresolved refusal and clear", reply: "clear", installs: "clear", text: "refused", remedy: administratorUnit },
+  { name: "unresolved refusal and running", reply: "running", installs: "running", text: "refused", remedy: administratorUnit },
+  { name: "unresolved refusal and unreadable", reply: "unreadable", installs: "unknown", text: "refused", remedy: administratorUnit },
+  { name: "slow worker", reply: "slow", installs: "unknown", text: "available", slow: true },
+] as const;
+const pauseCell = (row: { name: string }): string => `install pause: ${row.name}`;
+/** The cells that need no state folder, and the ones that run on either host. Every other cell needs the test-owned folder. */
+const WITHOUT_STATE = [names.u0, names.c0];
+const ON_ANY_HOST = [names.k0, names.k1, names.p5, names.c5, names.c6, names.s1, names.a1, names.a2, names.r8, names.r9];
+/** The cells the declared host cannot reach, or undefined when no host was declared. */
+function outOfReach(): readonly string[] | undefined {
+  const declared = process.env.COTAL_SMOKE_TEST_OWNED_STATE;
+  if (declared === "1") return WITHOUT_STATE;
+  if (declared === "0") return [...Object.values(names), ...PAUSE_ROWS.map(pauseCell)].filter(name => !WITHOUT_STATE.includes(name) && !ON_ANY_HOST.includes(name));
+  return undefined;
+}
 
 /** An install run file as the worker writes it, ended after a verified install. */
 const installRun = (id: string): string => JSON.stringify({
@@ -321,33 +366,101 @@ function setState(off: boolean, files: readonly { readonly name: string; readonl
 }
 const updaterRead = (r: Run): boolean => updaterCalls(r).length > 0;
 
+const pauseNotice = "Installs are paused because Cotal couldn’t confirm whether the last update finished.";
+const unreadPause = "Cotal couldn’t read whether installs are paused.";
+
+function pauseCases(stateOwned: boolean): void {
+  for (const [index, row] of PAUSE_ROWS.entries()) {
+    const name = pauseCell(row);
+    if (!stateOwned) { notReached(name, "needs a test-owned state folder"); continue; }
+    const id = (index + 100).toString(16).padStart(32, "0");
+    const current = row.text === "current", failed = row.text === "failed", refused = row.text === "refused";
+    const sent = current ? "You are up to date." : failed ? CHECK_INCOMPLETE : refused ? "refused: an earlier update’s result is unconfirmed" : "Cotal 0.207.0 is available.";
+    const check = checkRun(id, current ? "none" : "newer-available");
+    const text = failed ? ownEndRun(id, "check", "ended", "check", "stopped") : refused
+      ? JSON.stringify({ ...JSON.parse(check), mode: "install", outcome: "refused", code: "unresolved" }) : check;
+    const args = ["update", refused ? "--self" : "--check"];
+    const trial = (pause: string, json = false): Run => {
+      setState("off" in row && row.off);
+      writeFileSync(own(join(STATE_DIRECTORY, "last-install.json")), pointerOf("a".repeat(32)), { flag: "wx" });
+      writeFileSync(own(POINTER_FILE), pointerOf("b".repeat(32)), { flag: "wx" });
+      return run(bundleEntry, json ? [...args, "--json"] : args, 0, false, "valid", { pause, runFile: { name: `${id}.json`, text } });
+    };
+    const control = trial("clear");
+    const observed = trial(row.reply);
+    const envelope = trial("slow" in row ? "unreadable" : row.reply, true);
+    let result: { result?: { installs?: string }; error?: { remedy?: string } } = {};
+    try { result = JSON.parse(envelope.stdout) as typeof result; } catch { /* a missing envelope fails this cell */ }
+    const status = failed ? 5 : refused ? 2 : 0;
+    const remedy = "remedy" in row ? row.remedy : undefined;
+    const textOf = (r: Run) => r.output.replace(/\s+/g, " ");
+    const noNotice = (r: Run) => !r.output.includes(pauseNotice) && !r.output.includes(unreadPause);
+    const saysPause = !failed && !refused && row.installs === "paused";
+    const saysUnknown = !failed && !refused && row.installs === "unknown";
+    let stopped = true;
+    if ("slow" in row) {
+      stopped = !!observed.pausePid && (observed.pauseElapsed ?? 0) >= 19_500 && (observed.pauseElapsed ?? Infinity) < 30_000;
+      try { process.kill(observed.pausePid ?? process.pid, 0); stopped = false; }
+      catch (error) { stopped &&= (error as NodeJS.ErrnoException).code === "ESRCH"; }
+    }
+    cell(name, [control, observed, envelope].every(r => r.status === status && r.pauseCalls === 1 && stayedInPackage(r))
+      && textOf(control).includes(sent) && noNotice(control) && textOf(observed).includes(sent)
+      && observed.output.includes(pauseNotice) === saysPause && observed.output.includes(unreadPause) === saysUnknown
+      && (remedy === undefined || textOf(observed).includes(remedy)) && result.result?.installs === row.installs
+      && (failed || refused ? (remedy === undefined ? result.error?.remedy === undefined : result.error?.remedy?.includes(remedy) === true)
+        : result.error === undefined)
+      && (!refused || control.output === observed.output) && stopped);
+    allRuns.push(control, observed, envelope);
+  }
+}
+
 try {
   const npmRun = run(npmEntry, ["update", "--self"], 0, true);
+  const npmJson = run(npmEntry, ["update", "--self", "--json"], 0, true);
   line("npm_layout", npmRun);
-  if (npmRun.status === null) notReached(names.k0, "the run did not end"); else cell(names.k0, updaterCalls(npmRun).length === 0);
+  if (npmRun.status === null) notReached(names.k0, "the run did not end");
+  else cell(names.k0, updaterCalls(npmRun).length === 0 && updaterCalls(npmJson).length === 0
+    && npmJson.status === 2 && npmJson.stdout.includes("UNSUPPORTED"));
 
   const noWorker = run(bundleEntry, ["update", "--self"], 0);
   line("bundle_without_worker", noWorker);
   if (noWorker.status === null) notReached(names.k1, "the run did not end"); else cell(names.k1, updaterCalls(noWorker).length === 0 && noWorker.status !== 0);
-  allRuns.push(npmRun, noWorker);
+  allRuns.push(npmRun, npmJson, noWorker);
 
-  writeFileSync(worker, "#!/bin/bash\n", { mode: 0o755 });
+  writeFileSync(worker, `#!/bin/bash
+[[ "$*" == paused ]] || exit 2
+printf '%s %s\n' "$$" "$(date +%s%3N)" >> "$STAND_IN_PAUSE_LOG"
+case "$STAND_IN_PAUSE" in
+  clear|running|paused) printf '%s\n' "$STAND_IN_PAUSE" ;;
+  unreadable) exit 1 ;;
+  old) exit 2 ;;
+  extra) printf 'paused\nextra\n' ;;
+  slow) exec sleep 60 ;;
+esac
+`, { mode: 0o755 });
   const stateOwned = testOwnedState();
 
-  const unread = run(bundleEntry, ["update", "--self"], 0);
+  const withoutState = (): [Run, Run, boolean] => {
+    // The test-owned path is inside a disposable /var/lib. Move it aside for the missing-folder controls.
+    const saved = `${STATE_DIRECTORY}.smoke-held`;
+    const canMove = stateOwned && process.env.COTAL_SMOKE_PRIVATE_VAR_LIB === "1" && !existsSync(saved);
+    if (canMove) renameSync(STATE_DIRECTORY, saved);
+    try { return [run(bundleEntry, ["update", "--self"], 0), run(bundleEntry, ["update", "--check"], 0), !existsSync(STATE_DIRECTORY)]; }
+    finally { if (canMove) renameSync(saved, STATE_DIRECTORY); }
+  };
+  const [unread, check, absent] = withoutState();
   allRuns.push(unread);
   line("package_owned_setting_unread", unread);
   if (unread.status === null) notReached(names.u0, "the run did not end");
-  else if (existsSync(STATE_DIRECTORY)) notReached(names.u0, "this host has a system updater state folder, so the setting may read");
+  else if (!absent) notReached(names.u0, "this host has a system updater state folder, so the setting may read");
   else cell(names.u0, !updaterRead(unread) && unread.status === 2 && stayedInPackage(unread));
 
-  const check = run(bundleEntry, ["update", "--check"], 0);
   allRuns.push(check);
   line("package_owned_check", check);
   if (check.status === null) notReached(names.p5, "the run did not end");
   else cell(names.p5, starts(check) === 1 && startCalls(check)[0] === START_CHECK && unitReadFirst(check));
   if (check.status === null) notReached(names.c0, "the run did not end");
-  else if (existsSync(STATE_DIRECTORY)) notReached(names.c0, "this host has a system updater state folder, so a run may be read");
+  else if (!absent) notReached(names.c0, "this host has a system updater state folder, so a run may be read");
   else cell(names.c0, starts(check) === 1 && incompleteCheck(check) && stayedInPackage(check));
 
   const checkStarted = check.status !== null && starts(check) === 1;
@@ -502,6 +615,7 @@ try {
     if (stateRun.status === null) notReached(name, "the run did not end");
     else cell(name, holds(stateRun));
   }
+  pauseCases(stateOwned);
 
   if (needState(names.j1)) {
     setState(false);
@@ -595,8 +709,14 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-if (passed + failed + unreached !== EXPECTED_CELLS) { failed++; console.log(`  ✗ FAIL: the suite ran ${passed + failed + unreached} of its ${EXPECTED_CELLS} cells`); }
-if (unreached > 0) console.log(`NOT REACHED: ${unreached} cell(s) were not put to the code, so this run proves nothing for them`);
-console.log(`update-linux-package.smoke: ${passed} passed, ${failed} failed, ${unreached} not reached`);
+const ran = passed + failed + unreached.length;
+if (ran !== EXPECTED_CELLS) { failed++; console.log(`  ✗ FAIL: the suite ran ${ran} of its ${EXPECTED_CELLS} cells`); }
+if (unreached.length > 0) console.log(`NOT REACHED: ${unreached.length} cell(s) were not put to the code, so this run proves nothing for them`);
+const expected = outOfReach();
+if (expected) {
+  for (const name of unreached.filter(name => !expected.includes(name))) { failed++; console.log(`  ✗ FAIL: the declared host reaches this cell, but it was not reached: ${name}`); }
+  for (const name of expected.filter(name => !unreached.includes(name))) { failed++; console.log(`  ✗ FAIL: the declared host cannot reach this cell, but it ran: ${name}`); }
+}
+console.log(`update-linux-package.smoke: ${passed} passed, ${failed} failed, ${unreached.length} not reached`);
 emitSentinel({ passed, failed });
-process.exit(failed > 0 || unreached > 0 ? 1 : 0);
+process.exit(failed > 0 || (unreached.length > 0 && !expected) ? 1 : 0);

@@ -138,6 +138,7 @@ export function buildStructuredLaunch(opts: LaunchOpts, controller: string): Lau
       ...(opts.role ? { COTAL_ROLE: opts.role } : {}),
       ...(opts.id ? { COTAL_ID: opts.id } : {}),
       ...(opts.lifecycleUid ? { COTAL_LIFECYCLE_UID: opts.lifecycleUid } : {}),
+      ...(opts.managerInstanceId ? { COTAL_MANAGER_INSTANCE: opts.managerInstanceId } : {}),
       ...(opts.acceptedToken ? { COTAL_ACCEPTED_TOKEN: opts.acceptedToken } : {}),
       ...(opts.backfillFloor !== undefined ? { COTAL_BACKFILL_FLOOR: String(opts.backfillFloor) } : {}),
       ...(agentFile ? { COTAL_AGENT_FILE: agentFile } : {}),

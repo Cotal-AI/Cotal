@@ -184,7 +184,7 @@ export class MeshAgent extends EventEmitter {
       () => this.config,
       () => this.ep,
       () => this.launchEnv,
-      (...args) => this.invokeEndpoint(...args),
+      (...args) => this.invokeEndpointRaw(...args),
     );
     // Seed per-channel attention from the operator's file default (one-way: the runtime never writes
     // back — the persona file is a shared template). muted/quiet are validated disjoint at file load.
@@ -1139,14 +1139,14 @@ export class MeshAgent extends EventEmitter {
     return this.managerCalls.execBearerCmd(argv, signal, timeoutMs);
   }
 
-  /** Named seat reads use presence to select a manager, never the class queue. Presence confers
-   *  no authority: an instance route or manager-call exchange the caller cannot obtain remains
-   *  permission-denied. On a user-auth mesh a pending pause also selects the manager that relayed
-   *  it to this seat. Other invocations keep their existing credential path. */
   async invokeEndpoint(
-    endpoint: string,
-    command: string,
+    endpoint: string, command: string,
     args?: Record<string, unknown>,
+    opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
+  ): Promise<EpAttributedReply> { return this.managerCalls.invokeStaticRoute(endpoint, command, args, opts); }
+
+  private async invokeEndpointRaw(
+    endpoint: string, command: string, args?: Record<string, unknown>,
     opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
   ): Promise<EpAttributedReply> {
     let ownerInstance = opts.instanceId;
@@ -1166,7 +1166,8 @@ export class MeshAgent extends EventEmitter {
       const roster = await this.logicPort.read.readRoster();
       const live = roster.filter(p => p.status !== "offline" && p.status !== "asleep" &&
         (!this.config.userAuth || p.card.id.startsWith(`${this.config.userAuth.owner}.`)));
-      const peer = resolvePeerInRoster(live, args!.name as string);
+      const held = live.filter(p => opts.instanceId !== undefined && p.card.meta?.["ai.cotal.manager.instance"] === opts.instanceId);
+      const peer = resolvePeerInRoster(held, args!.name as string) ?? resolvePeerInRoster(live, args!.name as string);
       if (!peer) throw new EpEnvelopeError("not-found", `no agent ${JSON.stringify(args!.name)} is held in live presence`, undefined, "not-executed");
       const instance = peer.card.meta?.["ai.cotal.manager.instance"];
       if (typeof instance !== "string")
@@ -1518,13 +1519,13 @@ export class MeshAgent extends EventEmitter {
     requireConnected: (...args) => this.requireConnected(...args),
     yieldTurn: (...args) => this.yieldTurn(...args),
   });
-
   private inOrder(write: () => Promise<void>, forDeparture = false): Promise<void> { return this.presence.inOrder(write, forDeparture); }
   abandonPresenceWrites(): void { return this.presence.abandonPresenceWrites(); }
   async setStatus(status: PresenceStatus, activity?: string, failure?: string): Promise<void> { return this.presence.setStatus(status, activity, failure); }
   async resetStatus(status: PresenceStatus, activity?: string): Promise<void> { return this.presence.resetStatus(status, activity); }
   async setActivity(activity: string): Promise<void> { return this.presence.setActivity(activity); }
   async setCondition(condition: PresenceCondition | null): Promise<void> { return this.presence.setCondition(condition); }
+  async setCardMeta(changes: Readonly<Record<string, string | Readonly<Record<string, string>> | undefined>>): Promise<void> { return this.presence.setCardMeta(changes); }
   noteActivity(at?: number): void { return this.presence.noteActivity(at); }
   async setModel(model: string, variant?: string, provider?: string): Promise<void> { return this.presence.setModel(model, variant, provider); }
   async setCwd(cwd: string): Promise<void> { return this.presence.setCwd(cwd); }

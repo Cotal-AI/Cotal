@@ -92,6 +92,7 @@ export class ManagerUnit extends EventEmitter {
 
   get pid(): number { return this.id.pid; }
   get version(): string { return this.ticket.version; }
+  get occurrence(): { unit: string; pid: number; birth: string } { return { unit: this.where.unit, pid: this.id.pid, birth: this.id.birth }; }
   get stdout(): undefined { return undefined; }
   get stderr(): undefined { return undefined; }
 
@@ -260,7 +261,9 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
   const gate = supervisorGate(host, paths.state === home ? home : undefined, attested ? pins : undefined);
   const openedAt = new Map<import("node:net").Socket, ReturnType<typeof gate.opened>>();
   // Visible to the daemon through hello: a unit with no binding serves reads and refuses every state change.
-  if (attested) void gate.unpinned.then(reason => { if (reason) observations.set("manager-supervisor", { kind: "manager-supervisor", state: "unpinned", reason }); });
+  if (attested) void gate.unpinned.then(reason => {
+    observations.set("manager-supervisor", reason ? { kind: "manager-supervisor", state: "unpinned", reason } : { kind: "manager-supervisor", state: "pinned" });
+  });
   const answer = (socket: import("node:net").Socket, frame: object) => socket.end(`${JSON.stringify(frame)}\n`);
   const closeListener = await host.listen(where, (socket, readPeer) => {
     if (sockets.size >= 64) { socket.destroy(); return; }

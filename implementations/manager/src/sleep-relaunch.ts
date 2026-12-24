@@ -329,6 +329,7 @@ export async function renewSleepingStaticCredIfNeeded(
     launch: {
       source: record.agent.launch.source,
       runtime: record.agent.launch.runtime,
+      ...(record.agent.launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),
       cwd: record.agent.launch.cwd,
       allowSubscribe: record.agent.launch.allowSubscribe,
       allowPublish: record.agent.launch.allowPublish,
@@ -529,6 +530,7 @@ async function resolveWakeLaunchSpec(
     lifecycleUid: wakeEntry.identity.lifecycleUid,
     backfillFloor: wakeEntry.backfillFloor,
     acceptedToken: wakeEntry.identity.mode === "static" ? wakeEntry.identity.issued?.acceptedToken : undefined,
+    ...(wakeEntry.identity.mode === "static" && wakeEntry.launch.staticManagerInstanceRoutes === true ? { managerInstanceId: deps.state.managerInstanceId! } : {}),
     configPath: wakeEntry.launch.source.configPath,
     model: wakeEntry.launch.model,
     variant: wakeEntry.launch.variant,
@@ -668,6 +670,7 @@ async function spawnWokenProcess(
     control: spec.control,
     launch: {
       runtime: wakeEntry.launch.runtime,
+      ...(wakeEntry.launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),
       source: structuredClone(origSource),
       cwd: wakeEntry.launch.cwd,
       model: wakeEntry.launch.model,

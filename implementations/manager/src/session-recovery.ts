@@ -411,6 +411,7 @@ export class SessionRecovery {
         const opts: LaunchOpts = {
           ...named,
           ...(named.userAuth && { userAuth: attestLaunchOwner(named.userAuth, this.config.remoteAuthority) }),
+          ...(a.seed !== undefined && a.launch.staticManagerInstanceRoutes === true ? { managerInstanceId: this.managerInstanceId } : {}),
           ...(continueSession !== undefined && { continueSession }),
         };
         const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), a.role);

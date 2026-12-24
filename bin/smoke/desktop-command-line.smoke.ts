@@ -1,9 +1,9 @@
 /** The app moves the shell installer's `cotal` launcher onto its own command (one Cotal per computer). */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { createHash } from "node:crypto";
@@ -25,7 +25,7 @@ const writeLauncherScript = `${take("shquote")}${take("write_launcher")}write_la
 const adoptDefault = (dir: string, app: string, service: Parameters<typeof adoptLauncher>[2]) => adoptLauncher(join(dir, ".local", "bin", "cotal"), app, service);
 const lit = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const appWrapper = (app: string, kept: string) => `#!/bin/sh\n# Cotal app command\n# Runs the app's command while the app is installed, and the launcher it replaced otherwise.\nif [ -x ${lit(app)} ]; then exec ${lit(app)} "$@"; fi\nexec ${lit(kept)} "$@"\n`;
-const root = mkdtempSync(join(tmpdir(), "dcl-"));
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "dcl-")));
 let cases = 0;
 try {
   const app = join(root, "usr-lib-Cotal", "bin", "cotal");
@@ -131,7 +131,7 @@ try {
     assert.deepEqual(observeService({ state }), { busy: true }, "an edited unit is not believed");
     cases++;
   }
-  {
+  if (process.platform === "linux") {
     // The app's command must be a file that can run before any launcher is touched.
     const runtime = join(root, "pkg", "runtime");
     mkdirSync(runtime, { recursive: true });
@@ -181,24 +181,47 @@ try {
     } finally { execFileSync("chmod", ["700", locked]); }
     cases++;
   }
-  {
+  for (const previous of ["fresh", "old macOS wrapper"] as const) {
     // The wrapper runs the app's command while the app is there and the replaced launcher after it is
     // gone, each through exec, so the command's own exit code and output come through unchanged.
-    const installDir = join(root, "run-share", "cotal");
+    const installDir = join(root, previous, "run-share", "cotal");
     mkdirSync(join(installDir, "bin"), { recursive: true });
     writeFileSync(join(installDir, "bin", "cotal"), "#!/bin/sh\necho \"shell installation $*\"\nexit 7\n", { mode: 0o755 });
     mkdirSync(join(installDir, "nodebin"), { recursive: true });
     writeFileSync(join(installDir, "nodebin", "node"), "#!/bin/sh\n", { mode: 0o755 });
-    const runApp = join(root, "run-app", "bin", "cotal");
-    mkdirSync(join(root, "run-app", "bin"), { recursive: true });
+    const runApp = join(root, previous, "run-app", "bin", "cotal");
+    mkdirSync(join(root, previous, "run-app", "bin"), { recursive: true });
     writeFileSync(runApp, "#!/bin/sh\necho \"app $*\"\nexit 3\n", { mode: 0o755 });
-    const dir = home("run", installDir);
+    const dir = home(`run-${previous}`, installDir);
     const launcher = join(dir, ".local", "bin", "cotal");
+    if (previous === "old macOS wrapper") {
+      const kept = join(dir, ".local", "bin", ".cotal-before-app.4242.0123456789ab");
+      const old = `#!/bin/sh\n# Cotal app command\nexec ${lit(runApp)} "$@"\n`;
+      writeFileSync(kept, readFileSync(launcher), { mode: 0o755 });
+      writeFileSync(launcher, `${old}# local edit\n`);
+      assert.deepEqual(adoptDefault(dir, runApp, undefined), { state: "app" });
+      assert.equal(readFileSync(launcher, "utf8"), `${old}# local edit\n`);
+      writeFileSync(launcher, old);
+      const other = join(dir, ".local", "bin", ".cotal-before-app.4242.abcdef012345");
+      writeFileSync(other, readFileSync(kept), { mode: 0o755 });
+      assert.deepEqual(adoptDefault(dir, runApp, undefined), { state: "app" });
+      assert.equal(readFileSync(launcher, "utf8"), old);
+      rmSync(other);
+    }
     assert.equal(adoptDefault(dir, runApp, undefined).state, "moved");
+    // The shell installer, run again while the app is installed, knows this launcher as the app's own.
+    const installerKnows = () => spawnSync("/bin/sh", ["-c", `${take("shquote")}${take("desktop_launcher_text")}${take("desktop_fallback_text")}${take("is_desktop_launcher")}is_desktop_launcher "$APP"\n`],
+      { env: { PATH: process.env.PATH, BIN_DIR: dirname(launcher), OS: process.platform === "darwin" ? "darwin" : "linux", APP: runApp }, encoding: "utf8" });
+    const known = installerKnows();
+    assert.deepEqual([known.status, known.stderr], [0, ""], "the shell installer finds the app's own launcher");
+    const own = readFileSync(launcher);
+    writeFileSync(launcher, `${own}# local edit\n`);
+    assert.equal(installerKnows().status, 1, "an edited launcher is not the app's own");
+    writeFileSync(launcher, own);
     const run = () => spawnSync(launcher, ["--version"], { encoding: "utf8" });
     const present = run();
     assert.deepEqual([present.status, present.stdout], [3, "app --version\n"], "with the app present its command runs, with its own exit code");
-    rmSync(join(root, "run-app"), { recursive: true });
+    rmSync(join(root, previous, "run-app"), { recursive: true });
     const gone = run();
     assert.deepEqual([gone.status, gone.stdout], [7, "shell installation --version\n"], "with the app gone the shell installation runs again, with its own exit code");
     cases++;
@@ -259,5 +282,5 @@ try {
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
-assert.equal(cases, 15);
+assert.equal(cases, process.platform === "linux" ? 16 : 15);
 console.log(`desktop-command-line smoke: ${cases} cases passed`);

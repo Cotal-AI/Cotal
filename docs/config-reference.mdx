@@ -322,7 +322,7 @@ other non-empty value when it starts, naming the variable. A blank value uses th
 | `COTAL_COMPLETE_DEBUG` | `completion` | Print completion-resolution errors and warnings to stderr (`1`). The shell stubs discard stderr, so run `cotal __complete <words>` by hand to see them. Empty, `0`, `false` and `off`, in any case, leave it off | off |
 | `COTAL_DEBUG` | any `cotal` command | Print the stack trace under a command's error, followed by the stack of each error that caused it (`1`). Empty, `0`, `false` and `off`, in any case, leave it off | off |
 | `COTAL_CODEX_BIN` / `COTAL_OPENCODE_BIN` / `COTAL_ORCA_BIN` | Codex and OpenCode connectors, Orca runtime | Pin the `codex`, `opencode` or Orca CLI binary | found on `PATH` |
-| `COTAL_IDP_TIMEOUT_MS` | `cotal login`, `cotal daemon serve`, IdP requests | Per-request IdP timeout in whole milliseconds from `1` to `2147483647`, for a slow IdP; a malformed value fails loud, including before daemon startup | `30000` |
+| `COTAL_IDP_TIMEOUT_MS` | `cotal login`, `cotal daemon serve`, IdP requests | Per-request IdP timeout in whole milliseconds from `1` to `2147483647`, for a slow IdP; a malformed value fails loud, including before daemon startup | `30000`, and `50000` for the sign-in proof of a Manager's start |
 | `COTAL_ENROLLMENT_FILE` | foreground `spawn` | Private `0600` file containing one remote enrollment URL; preferred over the environment form | none |
 | `COTAL_MANAGED_HANDOFF_FILE` | foreground `spawn` | Private `0600` file holding one managed lifecycle handoff from a delegating runtime; `spawn` takes and deletes it before anything else runs, and every other command drops the variable and leaves the file. Requires `COTAL_MANAGER_INSTANCE` (`COTAL_MANAGED_HANDOFF_FILE requires COTAL_MANAGER_INSTANCE`); `DelegatedSeatLaunch.managerInstanceId` is required, so managers and the CLI must be upgraded together | none |
 | `COTAL_ENROLLMENT_URL` | foreground `spawn` | One remote enrollment URL when a secret file cannot be mounted; conflicts with `COTAL_ENROLLMENT_FILE` | none |
@@ -355,8 +355,9 @@ The connector or launcher sets these variables for the spawned child. Sessions r
 
 On an open mesh, nameless `cotal_despawn` addresses `COTAL_MANAGER_INSTANCE` so both resolve and
 stop reach the launching manager. It still uses self authorization and accepts no instance override.
-An unbound open session keeps the class route. Static credentials keep their class-only baseline
-grants, so this direct routing does not apply to static-auth sessions. User-auth calls keep the
+An unbound open session keeps the class route. A newly issued managed static credential pins its
+six baseline self commands and manager describe to this instance. An older class-only credential
+keeps its existing route across renewal and does not infer authority from the variable. User-auth calls keep the
 issuer-authorized selection described above.
 
 A spawned agent receives these environment names:

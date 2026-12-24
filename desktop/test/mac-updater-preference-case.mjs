@@ -19,7 +19,8 @@ const HELPER_WAIT_MS = 60_000;
 const DAEMON_CONTROL_MS = 35_000;
 const stateFile = join(homedir(), 'Library/Application Support/ai.cotal.desktop/desktop-update.json');
 const stamp = ms => new Date(ms).toISOString();
-const INVALID = Buffer.from('{"v":1,"auto":tru');
+// Settings of a later format: a read of them fails. Damaged text no longer does; it answers that the choice is unknown.
+const INVALID = Buffer.from('{"v":2,"auto":true,"notify":true}');
 
 class DefectFailure extends Error {
   constructor(hop, detail) {

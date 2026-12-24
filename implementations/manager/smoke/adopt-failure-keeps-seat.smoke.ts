@@ -7,7 +7,7 @@
  *  - C2 gone-custodian-reaped: custodian proved gone -> reaped as today, custody record removed, lifecycle retired.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { RuntimeReference } from "@cotal-ai/core";
@@ -48,6 +48,10 @@ function seatEntry(root: string, name: string, uid: string) {
   const token = join(credsDir, `${name}-${uid}.token`);
   const sentinel = join(credsDir, `${name}-${uid}.sentinel`);
   const health = join(credsDir, `${name}-${uid}.health`);
+  for (const file of [persona, token, sentinel]) {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, "adopt-guard", { mode: 0o600 });
+  }
   return {
     space: "demo",
     name,
@@ -128,11 +132,12 @@ try {
     writeReleasedSeatReference(wsRoot1, "demo", "liveSeat", { version: "cotal-released-seat/v1", lifecycleUid: UID_LIVE, kind: "pty", id: ref.id });
 
     const agents = new Map<string, ManagedAgent>();
+    let adoptCalls = 0;
     let reapCalls = 0;
     let watchCalls = 0;
     const runtime = {
       kind: "pty" as const,
-      adopt: () => { throw new Error("custodian claim refused transiently"); },
+      adopt: () => { adoptCalls++; throw new Error("custodian claim refused transiently"); },
       reap: (target: RuntimeReference) => {
         reapCalls++;
         return rt.reap(target);
@@ -143,6 +148,7 @@ try {
     const deps = {
       agents: () => agents,
       runtimeFor: () => runtime,
+      fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
       validateRetainedAuthority: async () => ({}),
       watchExit: () => { watchCalls++; },
     } as unknown as PreservationDeps;
@@ -157,6 +163,7 @@ try {
     const refKept = readReleasedSeatReference(wsRoot1, "demo", "liveSeat") !== undefined;
     const ok =
       healthyBefore &&
+      adoptCalls === 1 &&
       reapCalls === 0 &&
       custodianLive &&
       childLive &&
@@ -167,6 +174,7 @@ try {
       watchCalls === 0;
     grade(LINES[0], ok, {
       healthyBefore,
+      adoptCalls,
       reapCalls,
       custodianLive,
       childLive,
@@ -221,6 +229,7 @@ try {
     const deps = {
       agents: () => agents,
       runtimeFor: () => runtime,
+      fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
       validateRetainedAuthority: async () => ({}),
       watchExit: () => { watchCalls++; },
     } as unknown as PreservationDeps;

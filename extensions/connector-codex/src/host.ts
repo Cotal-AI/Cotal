@@ -21,6 +21,7 @@ import { AppServerDriver } from "./app-server.js";
 import { findRollout } from "./agui-rollout.js";
 import { forkApprovedCodexBundle, takeApprovedCodexFork } from "./approved-fork.js";
 import { ASKING_THREAD, configOverrides, mcpOverrides, reasoningTurn } from "./codex-config.js";
+import { codexProgram } from "./codex-program.js";
 import { guardWidening, startRefusal } from "./fixed-options.js";
 import { startCodexControlServer } from "./host-control-server.js";
 import type { CodexSupervisorSurface, CodexWorkerHandle } from "./host-surface.js";
@@ -157,7 +158,7 @@ export async function runCodexHost(): Promise<void> {
   const exactTarget = codexSessionTarget(process.env);
   const forkBundle = takeApprovedCodexFork();
   if (forkBundle && exactTarget) throw new Error("codex connector: an approved fork starts a new session, not a continued one");
-  const codexBin = process.env.COTAL_CODEX_BIN?.trim() || process.env.COTAL_CODEX_RESOLVED_BIN?.trim() || undefined;
+  const codexBin = codexProgram(process.env.COTAL_CODEX_BIN?.trim() || process.env.COTAL_CODEX_RESOLVED_BIN?.trim() || "codex", process.env);
   const baseOverrides = configOverrides(config.model, config.variant, config.askPermissions === true, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined);
   const launchPrompt = process.env.COTAL_CODEX_PROMPT?.trim();
   const tuiEnabled = envFlag(process.env, "COTAL_CODEX_TUI") ?? process.stdout.isTTY === true;
@@ -341,17 +342,16 @@ export async function runCodexHost(): Promise<void> {
   process.on("SIGTERM", () => void shutdown());
   process.on("SIGHUP", () => void shutdown());
 
-  const bin = codexBin || "codex";
-  if (!bin.includes(sep) && !onPath(bin)) {
+  if (!codexBin.includes(sep) && !onPath(codexBin)) {
     controlServer?.close();
     await mcp.close();
     loadedWorker.cleanup();
-    throw new Error(`the codex connector needs \`${bin}\` on PATH — install the Codex CLI and authenticate it`);
+    throw new Error(`the codex connector needs \`${codexBin}\` on PATH — install the Codex CLI and authenticate it`);
   }
 
   let gen = -1;
   try {
-    if (forkBundle) forkedThread = await forkApprovedCodexBundle({ codexHome, bundle: forkBundle, bin, cwd: process.cwd(), configOverrides: baseOverrides });
+    if (forkBundle) forkedThread = await forkApprovedCodexBundle({ codexHome, bundle: forkBundle, bin: codexBin, cwd: process.cwd(), configOverrides: baseOverrides });
     const launch = driver.start(exactTarget?.threadId ?? forkedThread);
     gen = driver.gen;
     const threadId = await launch;

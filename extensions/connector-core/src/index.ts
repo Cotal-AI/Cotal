@@ -1,6 +1,7 @@
 /** @module index */
 export * from "./config.js";
 export { setupCommandEnv } from "./setup-command-env.js";
+export { npmProgram } from "./npm-program.js";
 export { controlFromEnv, hasIdentity } from "./session-env.js";
 export * from "./agent.js";
 export type { EventPlanePort } from "./agent-owner-events.js";

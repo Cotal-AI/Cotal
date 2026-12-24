@@ -53,13 +53,14 @@ function stubFeed(outcome: () => ModAnswer = () => ({ id: ANSWER_ID, op: "prompt
   const feed: CommandFeed = {
     unsupported: () => undefined,
     awaiting: () => false,
+    readerStatus: () => ({ attached: true, awaiting: false }),
     request: async (ask) => {
       asked.push(ask);
       return outcome();
     },
     watch: () => () => {},
     stream: () => {},
-    streamCompactions: () => () => {},
+    streamBound: () => () => {},
     close: () => {},
   };
   return { feed, asked, prompts: (): string[] => asked.flatMap((ask) => (ask.op === "prompt" ? [ask.text] : [])) };

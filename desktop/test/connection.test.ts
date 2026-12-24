@@ -78,6 +78,7 @@ test("launch readiness, connector recovery and polling follow the selected space
         case "agent-apps": result = { management: "service", apps: [] }; break;
         // Repair reads a plan; nothing here needs fixing once the agent host answers.
         case "repair-plan": result = { digest: "0".repeat(64), steps: [] }; break;
+        case "service-disconnect-review": result = { kind: "service-disconnect-review", space: req.space, agents: [] }; break;
         default: throw new Error(`Unexpected request ${req.op}`);
       }
       if (req.op === holdOperation) {
@@ -115,7 +116,7 @@ test("launch readiness, connector recovery and polling follow the selected space
     assert.equal(doc.activeElement, question.querySelector('[data-part="cancel"]'));
     assert.equal(calls.slice(before).filter(call => call.op === "service-disconnect").length, 0);
     question.querySelector<HTMLButtonElement>('[data-part="remove"]')!.click(); await settle();
-    assert.deepEqual(calls.slice(before).filter(call => call.op === "service-disconnect").map(call => ({ ...call })), [{ op: "service-disconnect", space: "first" }]);
+    assert.deepEqual(structuredClone(calls.slice(before).filter(call => call.op === "service-disconnect")), [{ op: "service-disconnect", space: "first", reviewed: { agents: [] } }]);
     assert.equal(row!.isConnected, false);
     assert.equal(doc.querySelector('#connected-spaces [data-space="first"]'), null);
   };

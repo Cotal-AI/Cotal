@@ -359,6 +359,7 @@ export class SeatCustody {
       ...(adoptedControl ? { control: adoptedControl.control } : {}),
       launch: {
         runtime: entry.launch.runtime,
+        ...(entry.launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),
         source: entry.launch.source,
         cwd: entry.launch.cwd,
         model: entry.launch.model,

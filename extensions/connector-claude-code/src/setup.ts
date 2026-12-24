@@ -19,7 +19,7 @@ import {
   type McpServerSpec,
   type SignedInSpace,
 } from "@cotal-ai/core";
-import { ConnectorRefreshDeferredError, ENV_REFERENCE, isConfigProtected, isDirectoryProtected, setupCommandEnv } from "@cotal-ai/connector-core";
+import { ConnectorRefreshDeferredError, ENV_REFERENCE, isConfigProtected, isDirectoryProtected, npmProgram, setupCommandEnv } from "@cotal-ai/connector-core";
 import { CLI_RECORD } from "./cli-record.js";
 import { desktopConfigPath, desktopEntryCurrent, desktopNameClash, readDesktopEntry, writeDesktopEntry, type DesktopEntry } from "./desktop-config.js";
 import { claudeUserMcpPath, claudeUserMcpServers } from "./user-mcp.js";
@@ -208,8 +208,9 @@ function findClaudeCommand(): string | undefined {
   // is outside the service's inherited PATH. Never fall back if that selected copy fails.
   const pinned: string | undefined = workerData?.machineWakeClaude;
   if (pinned !== undefined && !isAbsolute(pinned)) throw new Error("The machine Manager did not provide an absolute Claude Code executable path.");
-  const terminal = spawnSync(pinned ?? "claude", ["--version"], { env: claudeRunEnv(), stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true });
-  if (terminal.status === 0) return pinned ?? "claude";
+  const program = npmProgram(pinned ?? "claude", claudeRunEnv());
+  const terminal = spawnSync(program, ["--version"], { env: claudeRunEnv(), stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true });
+  if (terminal.status === 0) return program;
   if (pinned !== undefined || (terminal.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT")
     throw new Error("The installed Claude Code command could not run. Repair it before running `cotal setup`.");
   const config = desktopConfigPath();

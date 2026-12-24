@@ -17,6 +17,7 @@ export class ConnectorRepairRefusal extends Error {
 }
 
 export interface ConnectorWriter {
+  busy(): boolean;
   /** Reconcile before launching the agent host of `space`. */
   reconcile(space: string): Promise<void>;
   /** Local repair. If supplied, check `needed` while taking the writer slot. */
@@ -40,6 +41,7 @@ export function connectorWriter(run: { readonly reconcile: () => Promise<void>; 
     return next;
   };
   return {
+    busy: () => task !== undefined,
     async reconcile(space) {
       while (account && !account.spaces.has(space)) await account.done.catch(() => undefined);
       return task ?? hold(run.reconcile);

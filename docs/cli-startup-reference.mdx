@@ -933,6 +933,11 @@ stream with no age limit and no count limit. It never changes an existing space'
 [`history limit`](cli-messaging-reference.mdx#history) sets. One of these streams that differs from the
 canonical settings in anything but its limit refuses the start.
 
+The three buckets of the [artifact](artifacts.mdx) index have a setting that lets the markers of deleted rows
+expire. A space from before it gets it when `cotal up` starts its broker, and on a running mesh without a
+service stack, where `up` names each bucket it changed. A resume of a preserved stop leaves the buckets as
+they are, and so does an `up` on a running service stack. The markers then stay, and files work as before.
+
 On an existing mesh, `cotal up` reconciles the presence and lease bucket TTLs. It writes a reserved
 canary and waits for the bucket to expire it before reporting success. If the broker accepts the
 stream update but the backing store does not persist or enforce it, `up` exits nonzero with a TTL

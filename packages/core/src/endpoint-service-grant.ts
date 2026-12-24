@@ -17,7 +17,7 @@ import { createPublicKey, verify as verifySignature } from "node:crypto";
 import { canonicalJson, contractDigest } from "./canonical.js";
 import { isCanonicalEd25519PublicCoordinate, type ServiceAuthorityInfo, type ServiceIssuerKey, type ServiceRegistration, type ServiceRegistrationWitness } from "./remote-service-authority.js";
 import type { EVICT_PRINCIPALS_MAX } from "./evict.js"; // type-only: only a {@link} names it, so no runtime edge into the cycle
-import type { EndpointRepairCursor, GateStateOp } from "./lifecycle-state.js";
+import { assertSourceChain, type EndpointRepairCursor, type GateStateOp } from "./lifecycle-state.js";
 import type { ServiceEndpointCredential } from "./auth-provider.js";
 import { type ServiceSpec, parseServiceSpec, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
 
@@ -830,6 +830,7 @@ export async function finalizeServeIssuance(gate: EpIssuanceGate, serve: EpServe
   if (!Array.isArray(credential.sourceChain) || credential.sourceChain.length === 0
     || !credential.sourceChain.every((p) => typeof p === "string" && SOURCE_CHAIN_ELEMENT.test(p)))
     throw new EpEnvelopeError("internal", "the serve credential sourceChain must be a non-empty §13.1 issuance lineage (root | handle.<issuer>.<id> | session.<id>), never principal components");
+  assertSourceChain(credential.sourceChain, "the serve credential sourceChain");
   if (credential.exp !== undefined && (!Number.isSafeInteger(credential.exp) || credential.exp < 0))
     throw new EpEnvelopeError("internal", `the serve credential exp ${JSON.stringify(credential.exp)} is not an unsigned unix timestamp`);
   credential = { ...credential, sourceChain: [...credential.sourceChain],

@@ -981,6 +981,26 @@ export function downgradeConnectorSource(): string | undefined {
 const retentionLockFile = (name: string) => /^reconcile\.(?:lock(?:\..*)?|child\.json)$/.test(name);
 const includeRetainedEntry = (path: string) => !retentionLockFile(basename(path));
 
+/** A seed-store link could redirect a maintenance write into the copy we are preserving. */
+function includeIndependentSeedEntry(path: string): boolean {
+  if (!includeRetainedEntry(path)) return false;
+  if (lstatSync(path).isSymbolicLink()) throw new Error("The connector seed store contains a link and cannot be repaired automatically.");
+  return true;
+}
+
+/** Check the selected source under the writer lock before cloning it for inventory repair. */
+function assertInventoryRepairSource(id: NonNullable<ReturnType<typeof identity>>, from: string): void {
+  if (currentConfig(id) !== from) throw new Error("The selected connector copy changed before inventory repair.");
+  if (lstatSync(join(from, ".extensions-promotion.json"), { throwIfNoEntry: false }))
+    throw new Error("An unfinished connector promotion must be recovered before repairing the extensions inventory.");
+  assertExtensionPrefixIdle(from);
+  const extensions = join(from, "extensions");
+  if (!lstatSync(extensions, { throwIfNoEntry: false })?.isDirectory()) throw new Error("The extensions folder is not a separate directory.");
+  for (const name of ["package.json", "package-lock.json", "node_modules", "node_modules/@cotal-ai"])
+    if (lstatSync(join(extensions, name), { throwIfNoEntry: false })?.isSymbolicLink())
+      throw new Error(`The extensions prefix contains a linked ${name} and cannot be repaired automatically.`);
+}
+
 export function copyConnectorTree(source: string, destination: string, mode = 0, include?: (path: string) => boolean): void {
   if (process.platform !== "win32") {
     cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, ...(include ? { filter: include } : {}) });
@@ -1080,16 +1100,17 @@ let openWrite: { readonly set: string; readonly root: string; readonly from: str
  * Returns false where there is no copy to switch (a checkout, the app's runtime on Windows, a POSIX update snapshot in
  * progress, or a process that already writes), and the caller writes the selected copy as before.
  */
-export function beginConnectorWrite(downgrade = false): boolean {
+export function beginConnectorWrite(downgrade = false, requireSeparateCopy = false): boolean {
   assertConnectorWriteGeneration();
   const id = identity();
   if (!id || openWrite) return false;
   if (inheritedWrite(id)) return false;
   const release = claimUpdateClosureAccess();
   try {
-    if (process.platform !== "win32" && updateSnapshot(id)) return false;
-    const from = downgrade ? downgradeConnectorSource() : currentConfig(id) ?? (process.platform === "win32" && previousConfig(id) ? selectConnectorConfig(id) : undefined);
+    if ((requireSeparateCopy || process.platform !== "win32") && updateSnapshot(id)) return false;
+    const from = downgrade ? downgradeConnectorSource() : currentConfig(id) ?? (!requireSeparateCopy && process.platform === "win32" && previousConfig(id) ? selectConnectorConfig(id) : undefined);
     if (from === undefined) return false;
+    if (requireSeparateCopy && (!sameConfigPath(dirname(from), id.path) || !sameConfigPath(from, connectorConfigDir()))) return false;
     if (downgrade) mkdirSync(id.path, { recursive: true, mode: 0o700 });
     ownedAncestors(id.path);
     ownedDirectory(from);
@@ -1099,6 +1120,7 @@ export function beginConnectorWrite(downgrade = false): boolean {
       let holder: string | undefined;
       let root: string | undefined;
       try {
+        if (requireSeparateCopy) assertInventoryRepairSource(id, from);
         root = join(id.path, `cotal-${randomBytes(8).toString("hex")}`);
         // Created under the pin lock: a cleanup holding it either saw this write's lock or sees no such copy yet.
         withSetPin(id, () => { mkdirSync(root!, { mode: 0o700 }); recordWritten(root!); });
@@ -1109,7 +1131,8 @@ export function beginConnectorWrite(downgrade = false): boolean {
           if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`cannot copy non-directory connector state: ${source}`);
           if (process.platform === "win32") ownedDirectory(source);
           // Clone where the file system can, copy bytes elsewhere. Never hard links: npm rewrites files in place.
-          copyConnectorTree(source, join(root, name), constants.COPYFILE_FICLONE, includeRetainedEntry);
+          const include = requireSeparateCopy && name === "seed" ? includeIndependentSeedEntry : includeRetainedEntry;
+          copyConnectorTree(source, join(root, name), constants.COPYFILE_FICLONE, include);
         }
         if (realpathSync(root) !== join(realpathSync(id.path), basename(root))) throw new Error("connector working copy resolved through a link");
         rebaseCopiedManifest(join(root, "extensions", "extensions.json"), from, root);
@@ -1226,8 +1249,9 @@ function endWrite(): void {
 }
 
 /** Run one connector write: on a working copy published at the end, or abandoned if it throws. */
-export async function withConnectorWrite<T>(write: () => Promise<T>, downgrade = false): Promise<T> {
-  const own = beginConnectorWrite(downgrade);
+export async function withConnectorWrite<T>(write: () => Promise<T>, downgrade = false, requireSeparateCopy = false): Promise<T> {
+  const own = beginConnectorWrite(downgrade, requireSeparateCopy);
+  if (requireSeparateCopy && !own) throw new Error("Cotal can't repair the extensions inventory automatically without a separate connector copy. Run `cotal ext seed --repair` to repair it manually.");
   if (downgrade && !own) throw new Error("the installed connector downgrade source changed; retry reconciliation");
   try {
     const result = await write();

@@ -1,4 +1,4 @@
-import { EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
+import { copyPersonaEndpoints, EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CotalEndpoint, RuntimeReference } from "@cotal-ai/core";
 import { bootToken, identityVerdict, readRecord, recordPath, socketPath } from "@cotal-ai/seat";
 import { agentLifecycleSecretFilePaths, LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
@@ -510,11 +510,15 @@ export class Preservation {
       throw new Error(`runtime "${handle.kind}" reported exit completion but status is still running`);
   }
 
-  inventoryReferenceError(entry: ManagerResumeAgent): string | undefined {
-    if (entry.launch.source.kind === "manifest" && !entry.launch.source.runId)
-      return "resolved manifest launch has no retained runId";
+  inventoryRelaunchError(entry: ManagerResumeAgent): string | undefined {
     if (entry.launch.unresolvedLaunchOptionKeys?.length)
       return `imperative launch options have no non-secret durable source (${entry.launch.unresolvedLaunchOptionKeys.join(", ")})`;
+    return undefined;
+  }
+
+  inventoryIntegrityError(entry: ManagerResumeAgent): string | undefined {
+    if (entry.launch.source.kind === "manifest" && !entry.launch.source.runId)
+      return "resolved manifest launch has no retained runId";
     if (!entry.dependencies.some((path) => resolve(path) === resolve(entry.launch.source.configPath)))
       return `launch config is not declared as a retained dependency: ${entry.launch.source.configPath}`;
     if (entry.launch.source.kind === "inline" && resolve(entry.launch.source.configPath) !== resolve(inlineSnapshotPath(this.config.workspaceRoot, entry.identity.lifecycleUid)))
@@ -564,6 +568,10 @@ export class Preservation {
       return `retained reference cannot be hashed: ${rejectionText(e)}`;
     }
     return undefined;
+  }
+
+  inventoryReferenceError(entry: ManagerResumeAgent): string | undefined {
+    return this.inventoryRelaunchError(entry) ?? this.inventoryIntegrityError(entry);
   }
 
   fileDigestOrEmpty(path: string): string {
@@ -841,14 +849,20 @@ export class Preservation {
     const reference: RuntimeReference = { kind: pointerRef.kind, id: pointerRef.id };
     if (record.version === "cotal-seat-record/v2")
       checkV2SeatRecordLaunch(seatPath, record, identity.lifecycleUid);
+    const integrityError = this.inventoryIntegrityError(record.agent);
+    if (integrityError) {
+      if (!quiet) console.error(`! ${name}: the released seat's record was not adopted: ${integrityError}`);
+      return "retry";
+    }
     // Only a closed typed refusal says the lifecycle can never come back; then the seat is claimed and
     // retired as a despawn retires it. Any other failure, a read error or timeout included, leaves it held.
     let refused: RetainedAgentRefusalError | undefined;
     try {
-      await this.validateRetainedAuthority(record.agent);
+      // The process already exists. Keep every identity, integrity, authority and ACL check, but do
+      // not require its launch form to be replayable until a path actually starts a new process.
+      await this.validateRetainedAuthority(record.agent, "adopt-running");
     } catch (e) {
       if (!(e instanceof RetainedAgentRefusalError)) {
-        if (!quiet) console.error(`! ${name}: the released seat's record was not adopted: ${rejectionText(e)}`);
         return "retry";
       }
       refused = e;
@@ -918,19 +932,23 @@ export class Preservation {
       launch: {
         source: launch.source,
         runtime: launch.runtime,
+        ...(launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),
         cwd: launch.cwd,
         model: launch.model,
         variant: launch.variant,
         modes: launch.modes,
+        prompt: launch.prompt,
         subscribe: launch.subscribe,
         allowSubscribe: launch.allowSubscribe,
         allowPublish: launch.allowPublish,
         capabilities: launch.capabilities,
+        ...(launch.endpoints?.length ? { endpoints: copyPersonaEndpoints(launch.endpoints) } : {}),
         events: launch.events,
-        eventPayloads: launch.eventPayloads,
+        eventPayloads: this.config.eventPayloadsWithheld ? false : launch.eventPayloads,
         ...optInLaunchFields(launch),
         shareTools: launch.shareTools,
         forkSource: launch.forkSource,
+        ...(launch.resumed ? { resumed: launch.resumed } : {}),
         sessionId: launch.sessionId,
         unresolvedLaunchOptionKeys: launch.unresolvedLaunchOptionKeys,
       },

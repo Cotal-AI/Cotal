@@ -28,7 +28,7 @@ import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { runDesktopBridge, sanitizeDesktopLogoutError, sanitizeDesktopLogoutResult } from "../daemon/desktop.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { personStopped, unitReceiptFile } from "../daemon/install.js";
-import { fixSingleOwnedEntryMode, repairLogoutLocalPermissions } from "../daemon/logout-computer.js";
+import { fixSingleOwnedEntryMode } from "../daemon/logout-computer.js";
 import { serveDaemon } from "../daemon/server.js";
 
 if (process.platform !== "linux") skipSuite(`daemon-logout-guards smoke: Linux only; skipped on ${process.platform}`);
@@ -306,7 +306,7 @@ try {
     && signOutRequests === beforeG8Reqs && loadIdpSession(home, idpUrl) !== undefined,
     g8);
 
-  const callBridge = async (req: Record<string, unknown>) => {
+  const bridgeRequest = async (req: Record<string, unknown>) => {
     const out = new PassThrough();
     let raw = "";
     out.setEncoding("utf8");
@@ -320,6 +320,14 @@ try {
     });
     return JSON.parse(raw.trim().split("\n").pop() ?? "{}") as Record<string, any>;
   };
+  const callBridge = async (req: Record<string, unknown>) => {
+    if (req.stopAgents !== true || req.fixPermissions === true) return bridgeRequest(req);
+    const read = await bridgeRequest({ op: "logout-review", idp: req.idp, localOnly: req.localOnly });
+    if (!read.ok) return read;
+    const { idp, mode, account, spaces } = read.result as import("../daemon/protocol.js").LogoutReview;
+    const reviewed = { idp, mode, account, spaces: spaces.map(({ space, agents }) => ({ space, agents: agents?.map(agent => agent.id) ?? null })) };
+    return bridgeRequest({ ...req, reviewed });
+  };
   const bridgeReplyClean = (frame: Record<string, any>) => {
     const errText = `${frame.error?.message ?? ""}\n${frame.error?.remedy ?? ""}\n${JSON.stringify(frame.error?.detail ?? {})}`;
     return !/[`]|cotal\s|chmod\s|mv\s/.test(errText) && !errText.includes(home) && !errText.includes(root);
@@ -331,15 +339,15 @@ try {
     const liveRefusedPerm = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
     const beforeLiveFix = signOutRequests;
     const liveFixedPerm = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
-    check("G8b running daemon Desktop bridge permissions refusal + fixPermissions sign-out has no command or path",
+    check("G8b running daemon Desktop bridge refuses permission repair without a command or path",
       liveRefusedPerm.ok === false
       && liveRefusedPerm.error?.detail?.file === "account-spaces"
       && liveRefusedPerm.error?.detail?.fix === "permissions"
       && bridgeReplyClean(liveRefusedPerm)
-      && liveFixedPerm.ok === true
-      && liveFixedPerm.result?.localLoginCleared === true
-      && signOutRequests === beforeLiveFix + 1
-      && loadIdpSession(home, idpUrl) === undefined,
+      && liveFixedPerm.ok === false && liveFixedPerm.error?.code === "REVIEW_REQUIRED"
+      && (lstatSync(accountSpacesFile).mode & 0o777) === 0o000
+      && signOutRequests === beforeLiveFix
+      && loadIdpSession(home, idpUrl) !== undefined,
       { liveRefusedPerm, liveFixedPerm });
   } finally {
     try { chmodSync(accountSpacesFile, 0o600); } catch {}
@@ -550,17 +558,7 @@ try {
   // G5c (B3): installed service stopped by the person -> Desktop bridge logout disconnects & signs out while keeping marker intact.
   seedMeshAndSession(true);
   const beforeG5cReqs = signOutRequests;
-  const bridgeOut = new PassThrough();
-  let bridgeRaw = "";
-  bridgeOut.setEncoding("utf8");
-  bridgeOut.on("data", chunk => { bridgeRaw += chunk; });
-  await runDesktopBridge({
-    version: "0.186.0",
-    resolveTarget: () => ({ paths }),
-    input: Readable.from([`${JSON.stringify({ op: "logout", idp: idpUrl, stopAgents: true })}\n`]),
-    output: bridgeOut,
-  });
-  const bridgeFrame = JSON.parse(bridgeRaw.trim().split("\n").pop() ?? "{}") as Record<string, any>;
+  const bridgeFrame = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
   check("G5c stopped-by-person service signs out via Desktop bridge and keeps service stopped and marker intact",
     bridgeFrame.ok === true && bridgeFrame.result?.localLoginCleared === true
     && signOutRequests === beforeG5cReqs + 1
@@ -619,7 +617,7 @@ try {
     rmSync(`${daemonRoot}.bak.1`, { recursive: true, force: true });
   }
 
-  // G10: Desktop bridge permissions case across all 4 files -> structured {file, fix:"permissions"}, zero command/path/id, and fixPermissions restores mode + signs out without starting service.
+  // G10: Permission failures name the file category, and sign-out never repairs it.
   seedMeshAndSession(true);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
   writeFileSync(unitReceiptFile(paths), `${JSON.stringify({ v: 1, unit, unitPath, unitSha256: createHash("sha256").update(unitBytes).digest("hex"), installedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
@@ -635,12 +633,12 @@ try {
       refusedPerm);
     const beforeFixReqs = signOutRequests;
     const fixedPerm = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
-    check("G10b Desktop bridge fixPermissions restores user read/write bit on account-spaces and signs out without starting the service",
-      fixedPerm.ok === true
-      && fixedPerm.result?.localLoginCleared === true
-      && signOutRequests === beforeFixReqs + 1
+    check("G10b Desktop bridge refuses fixPermissions without changing the mode, sign-in or stopped service",
+      fixedPerm.ok === false && fixedPerm.error?.code === "REVIEW_REQUIRED"
+      && (lstatSync(accountSpacesFile).mode & 0o777) === 0o000
+      && signOutRequests === beforeFixReqs
       && personStopped(paths) === true
-      && loadIdpSession(home, idpUrl) === undefined,
+      && loadIdpSession(home, idpUrl) !== undefined,
       fixedPerm);
   } finally {
     try { chmodSync(accountSpacesFile, 0o600); } catch {}
@@ -658,15 +656,13 @@ try {
       const refused = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
       const beforeFix = signOutRequests;
       const fixed = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
-      check(`G10-${permLabel} Desktop bridge permissions detail + fixPermissions sign-out for ${permLabel}`,
+      check(`G10-${permLabel} Desktop bridge review reports permissions and refuses fixPermissions for ${permLabel}`,
         refused.ok === false
         && refused.error?.detail?.file === expectedFile
         && refused.error?.detail?.fix === "permissions"
         && bridgeReplyClean(refused)
-        && fixed.ok === true
-        && fixed.result?.localLoginCleared === true
-        && signOutRequests === beforeFix + 1
-        && loadIdpSession(home, idpUrl) === undefined,
+        && fixed.ok === false && fixed.error?.code === "REVIEW_REQUIRED"
+        && signOutRequests === beforeFix,
         { refused, fixed });
     } finally {
       restorePerm();
@@ -685,8 +681,7 @@ try {
     const outsideMode = lstatSync(targetUnreadable).mode & 0o777;
     check("G10c Desktop bridge symlink outside home refuses fixPermissions without touching target mode or login",
       failedFix.ok === false
-      && failedFix.error?.detail?.file === "account-spaces"
-      && failedFix.error?.detail?.fixFailed === true
+      && failedFix.error?.code === "REVIEW_REQUIRED"
       && outsideMode === 0o000
       && bridgeReplyClean(failedFix)
       && loadIdpSession(home, idpUrl) !== undefined,
@@ -697,14 +692,14 @@ try {
     rmSync(targetUnreadable, { force: true });
   }
 
-  // G10d: When the local state changed before fixPermissions was pressed (either now readable, or now damaged), nothing is changed and the new state is shown without signing out.
+  // G10d: Permission repair is refused regardless of how the local state changed.
   seedMeshAndSession(true);
   try {
     const beforeReadableStateReqs = signOutRequests;
     const stateNowReadable = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
     check("G10d-readable state changed to readable before fixPermissions changes nothing and does not sign out",
       stateNowReadable.ok === false
-      && stateNowReadable.error?.detail?.stateChanged === true
+      && stateNowReadable.error?.code === "REVIEW_REQUIRED"
       && !("file" in (stateNowReadable.error?.detail ?? {}))
       && signOutRequests === beforeReadableStateReqs
       && bridgeReplyClean(stateNowReadable)
@@ -713,10 +708,9 @@ try {
 
     writeFileSync(accountSpacesFile, "{became-damaged", { mode: 0o600 });
     const stateNowDamaged = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
-    check("G10d-damaged state changed to damaged before fixPermissions changes nothing and returns the new damaged state",
+    check("G10d-damaged refuses fixPermissions before reading or changing the damaged state",
       stateNowDamaged.ok === false
-      && stateNowDamaged.error?.detail?.file === "account-spaces"
-      && stateNowDamaged.error?.detail?.fix === "damaged"
+      && stateNowDamaged.error?.code === "REVIEW_REQUIRED"
       && signOutRequests === beforeReadableStateReqs
       && readFileSync(accountSpacesFile, "utf8") === "{became-damaged"
       && bridgeReplyClean(stateNowDamaged)
@@ -867,7 +861,6 @@ try {
     const beforeSt = lstatSync(winAcctSpaces);
     const winFixed = fixSingleOwnedEntryMode(home, winAcctSpaces, 0o400, false, "win32");
     const otherFixed = fixSingleOwnedEntryMode(home, winAcctSpaces, 0o400, false, "freebsd");
-    const winRepair = repairLogoutLocalPermissions(home, idpUrl, "win32");
     const afterSt = lstatSync(winAcctSpaces);
     const winSanitized = ([
       ["account-spaces", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out."],
@@ -887,9 +880,6 @@ try {
     check("G10-win32 on win32 (and non-linux/darwin) the permission fixer changes nothing and bridge marks canFixPermissions: false with exact unreadable sentence",
       winFixed === false
       && otherFixed === false
-      && winRepair.ok === false
-      && winRepair.error.detail?.file === "account-spaces"
-      && winRepair.error.detail?.fixFailed === true
       && (afterSt.mode & 0o777) === 0
       && afterSt.dev === beforeSt.dev
       && afterSt.ino === beforeSt.ino
@@ -899,7 +889,7 @@ try {
         && (out.detail as { file?: unknown; fix?: unknown; canFixPermissions?: unknown })?.file === file
         && (out.detail as { fix?: unknown })?.fix === "permissions"
         && (out.detail as { canFixPermissions?: unknown })?.canFixPermissions === false),
-      { winFixed, otherFixed, winRepair, afterMode: afterSt.mode & 0o777, winSanitized });
+      { winFixed, otherFixed, afterMode: afterSt.mode & 0o777, winSanitized });
   } finally {
     try { chmodSync(winAcctSpaces, 0o600); } catch {}
     rmSync(winAcctSpaces, { force: true });
@@ -1058,7 +1048,7 @@ try {
     rmSync(brokenMesh, { force: true });
   }
 
-  // G17 (N3): own space's damaged or unreadable manager-cleanup.json over the Desktop bridge returns {file:'daemon', fix:'damaged'|'permissions'}, fixPermissions repairs mode and signs out, and localOnly signs out without moving files.
+  // G17: A damaged or unreadable Manager record is reported without repairing it.
   seedMeshAndSession(true);
   const g17Cleanup = join(daemonSpaceDir, "manager-cleanup.json");
   writeFileSync(g17Cleanup, "{damaged-cleanup", { mode: 0o600 });
@@ -1096,16 +1086,16 @@ try {
     const g17PermRefused = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
     const beforeG17Fix = signOutRequests;
     const g17Fixed = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
-    check("G17b Desktop bridge own unreadable manager-cleanup.json returns {file:'daemon', fix:'permissions'} and fixPermissions restores mode and signs out",
+    check("G17b Desktop bridge reports unreadable manager-cleanup.json and refuses permission repair",
       g17PermRefused.ok === false
       && g17PermRefused.error?.detail?.file === "daemon"
       && g17PermRefused.error?.detail?.fix === "permissions"
       && g17PermRefused.error?.message === "Cotal can't read Cotal's background service folder on this computer, so it couldn't sign out."
       && bridgeReplyClean(g17PermRefused)
-      && g17Fixed.ok === true
-      && g17Fixed.result?.localLoginCleared === true
-      && signOutRequests === beforeG17Fix + 1
-      && loadIdpSession(home, idpUrl) === undefined,
+      && g17Fixed.ok === false && g17Fixed.error?.code === "REVIEW_REQUIRED"
+      && (lstatSync(g17Cleanup).mode & 0o777) === 0o000
+      && signOutRequests === beforeG17Fix
+      && loadIdpSession(home, idpUrl) !== undefined,
       { g17PermRefused, g17Fixed });
   } finally {
     try { chmodSync(g17Cleanup, 0o600); } catch {}

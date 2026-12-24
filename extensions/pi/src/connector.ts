@@ -129,6 +129,7 @@ export async function listPiModels(opts: ModelCatalogOpts = {}): Promise<ModelCa
 export const piConnector: Connector = {
   kind: "connector",
   name: "pi",
+  staticManagerInstanceRoutes: true,
   requires: ["pi"],
   setup: { kind: "connector-setup", name: "pi" },
   // pi runs on Node; its installer installs Node itself only after asking in a terminal.
@@ -202,6 +203,7 @@ export const piConnector: Connector = {
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
+    if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
     // A managed seat has nobody at its terminal to answer Pi's project-trust prompt. The extension
     // uses this marker to preserve Pi's saved decision, or choose untrusted for this run only when
     // Pi has none. A foreground launch omits cwd and keeps Pi's native interactive choice.

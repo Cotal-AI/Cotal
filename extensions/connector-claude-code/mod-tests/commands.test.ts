@@ -2,7 +2,7 @@
 // `pnpm smoke:claude-command-mod` runs them and checks the count.
 import { describe, expect, mock, test, type Engine } from 'claude-code/testing'
 import type { On, SessionCompactResult, SessionMessage } from 'claude-code'
-import { rejected, STEER_AT_END, STEER_NOTE, STEER_SECTION } from '../hooks/commands.js'
+import { rejected, STEER_AT_END, STEER_NOTE, STEER_SECTION, wakePrompt } from '../hooks/commands.js'
 
 type Source = 'builtin' | 'user' | 'plugin' | 'mcp'
 type Entry = { name: string; description: string; source: Source }
@@ -704,6 +704,16 @@ describe('prompt', () => {
     const { ask } = seat(on, { drop: 'a Stop stands' })
     await start($)
     expect(await ask({ op: 'prompt', text: 'hello' })).toEqual({ id: 'r1', op: 'prompt', outcome: 'refused', reason: 'a Stop stands' })
+  })
+})
+
+describe('wake', () => {
+  test('submits connector-authored text without owner attribution', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    expect(wakePrompt('Cotal messages are waiting.')).toEqual({ text: 'Cotal messages are waiting.', asUser: false })
+    expect(await ask({ op: 'wake', text: 'Cotal messages are waiting.' })).toEqual({ id: 'r1', op: 'wake', outcome: 'submitted' })
+    expect(record.prompts).toEqual([{ text: 'Cotal messages are waiting.', origin: { kind: 'plugin', name: 'cotal' } }])
   })
 })
 

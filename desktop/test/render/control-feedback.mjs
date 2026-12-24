@@ -43,6 +43,8 @@ function availableControls(selectors) {
 
 function observePress(control) {
   const calls = [];
+  // A question's button goes away with its question. The button with the same words in the same row then shows the progress.
+  const space = control.closest("[data-space]")?.dataset.space;
   const visible = element => element.isConnected && element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden";
   const activePane = () => document.querySelector('main [role="tabpanel"]:not([hidden])');
   const snapshot = () => JSON.stringify([
@@ -75,7 +77,8 @@ function observePress(control) {
     firstFrame = new Promise(resolve => requestAnimationFrame(() => {
       const pane = activePane();
       const status = Array.from(pane?.querySelectorAll('[role="status"][data-action-progress]') ?? []).filter(element => visible(element) && element.textContent.trim());
-      const current = visible(control) ? control : [...document.querySelectorAll("[data-progress-control]")].find(element => visible(element) && element.getAttribute("aria-label") === control.getAttribute("aria-label") && element.textContent.trim() === label);
+      const current = visible(control) ? control : [...document.querySelectorAll("[data-progress-control]")].find(element => visible(element) && element.textContent.trim() === label
+        && (space === undefined ? element.getAttribute("aria-label") === control.getAttribute("aria-label") : element.closest("[data-space]")?.dataset.space === space));
       const indicator = current?.matches("select") ? status[0] : current ?? status[0];
       const switchMark = indicator?.matches('.switch input') ? indicator.nextElementSibling : null;
       const spinner = indicator && (getComputedStyle(indicator, "::after").animationName === "spin" || (switchMark && getComputedStyle(switchMark, "::before").animationName === "spin") || [...indicator.querySelectorAll(".icon-spinner")].some(visible));

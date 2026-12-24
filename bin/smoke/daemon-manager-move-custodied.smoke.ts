@@ -49,6 +49,9 @@
  *  - C7b lifecycle-and-instance-mismatch-refused: lifecycle-mismatched .runtime-ref and cross-instance v1 seat record are refused while exact pointer+record match adopts.
  *  - C7c duplicate-custody-dirs-adopt-pointer-and-hold-stale: pointer's dir is adopted, stale same-name custody dir is reported in the held census and untouched with zero signals, and an unreadable seat record with a valid pointer is visibly held and retried.
  *  - C8 post-boot-retry-and-permanent-refusal: transient adopt failure retries on bounded backoff until adopted; typed permanent refusal stops immediately without retrying.
+ *  - C8b imperative-options-adopt-running-seat: a running released seat with unresolved launch-option keys is adopted after real retained authority validation; its keys remain and a later relaunch still refuses.
+ *  - C8c pending-adoption-warning-is-sanitized: the daemon observes a released seat missing from the successor and prints its name with the fixed adoption-pending reason.
+ *  - C8d/C8e older-writer integrity: a missing or changed retained config holds a live seat, while an otherwise identical control adopts.
  *  - C9 transition-load-and-auth-non-rotating-idp: transition source (0.206.0, no release-custody) runs load-and-auth preflight (claims nothing), keeps idp-sessions.json byte-identical, stops cooperatively with zero SIGKILL, and adopts from custodyRoot().
  *  - T1 transition-0206-active-workflow-no-gate-no-stopping-then-moves-when-idle: transition source (0.206.0) with held seat and active workflow sends zero arm-workflow-gate/hold-service/release-custody/stop, never sets stopping or moving, logs at most one factual line per Manager, and moves via cooperative stop once inspect reports no workflow.
  *  - T2 transition-0206-effect-in-flight-no-arm-gate-no-stopping: transition source (0.206.0) with held seat and workflow effect in flight sends zero arm-workflow-gate, never sets stopping, logs at most one factual line, and keeps old Manager running.
@@ -62,9 +65,11 @@ import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { AgentHandle, RuntimeReference } from "@cotal-ai/core";
+import { createSpaceAuth, type AgentHandle, type RuntimeReference } from "@cotal-ai/core";
 import { bootToken, processStartToken, recordPath, socketPath } from "@cotal-ai/seat";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import "@cotal-ai/connector-claude-code";
 import { createIdleMover, moveNote, type MoverDeps } from "../daemon/manager-move.js";
 import { GenerationRefusalError, hostedManagerChildren, parseGenerationRefusalReason } from "../daemon/manager-children.js";
 import { decodeExternalFrame, guardedFrame } from "../daemon/manager-supervisor.js";
@@ -73,8 +78,9 @@ import type { Live } from "../daemon/manager.js";
 import { parentGenerationHandler } from "../../implementations/manager/src/parent-generation.js";
 import { DEFAULT_WORKFLOW_GATE_MS } from "../../implementations/manager/src/run-hosting-gate.js";
 import { Preservation, type PreservationDeps } from "../../implementations/manager/src/preservation.js";
+import { PreservedResume } from "../../implementations/manager/src/preserved-resume.js";
 import { RetainedAgentRefusalError } from "../../implementations/manager/src/remote-authority.js";
-import { HeldSeatRecordError, heldSeatDiagnosticReported, seatRecordPath, writeReleasedSeatReference, writeSeatRecord } from "../../implementations/manager/src/resume.js";
+import { HeldSeatRecordError, heldSeatDiagnosticReported, readSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord } from "../../implementations/manager/src/resume.js";
 import { RunScopeAuthority, RunScopeDenied } from "../../implementations/runtime/src/run-scope-authority.js";
 import type { ManagerConfig } from "../../implementations/manager/src/manager-config.js";
 import type { ManagerStartState } from "../../implementations/manager/src/manager-start-state.js";
@@ -127,6 +133,10 @@ const LINES = [
   "C7b lifecycle-and-instance-mismatch-refused",
   "C7c duplicate-custody-dirs-adopt-pointer-and-hold-stale",
   "C8 post-boot-retry-and-permanent-refusal",
+  "C8b imperative-options-adopt-running-seat",
+  "C8c pending-adoption-warning-is-sanitized",
+  "C8d older-writer-missing-config-held",
+  "C8e older-writer-changed-config-held",
   "C9 transition-load-and-auth-non-rotating-idp",
   "T1 transition-0206-active-workflow-no-gate-no-stopping-then-moves-when-idle",
   "T2 transition-0206-effect-in-flight-no-arm-gate-no-stopping",
@@ -162,6 +172,8 @@ const UID_SLEEP = "cccccccccccccccccccccccccc";
 const SEAT_ID_A = "11111111111111111111111111111111";
 const SEAT_ID_B = "22222222222222222222222222222222";
 const DIGEST = createHash("sha256").update("stand-in").digest("hex");
+const ADOPTION_DIGEST = createHash("sha256").update("adoption-stand-in").digest("hex");
+const ADOPTION_OWNER = `u_${"a".repeat(26)}`;
 
 function sha256File(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -178,6 +190,10 @@ function seatEntry(root: string, name: string, uid: string) {
   const token = join(credsDir, `${name}-${uid}.token`);
   const sentinel = join(credsDir, `${name}-${uid}.sentinel`);
   const health = join(credsDir, `${name}-${uid}.health`);
+  for (const file of [persona, token, sentinel]) {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, "stand-in", { mode: 0o600 });
+  }
   return {
     space: "demo",
     name,
@@ -203,6 +219,84 @@ function seatEntry(root: string, name: string, uid: string) {
     spawner: "owner1.cli",
     startedAt: "2026-12-14T00:00:00.000Z",
   };
+}
+
+async function olderWriterIntegrityPair(mutation: "missing" | "changed") {
+  const run = async (mutate: boolean) => {
+    const root = mkdtempSync(join(tmpdir(), `cotal-older-writer-${mutation}-`));
+    const name = `seat_${mutation}`;
+    const writerAgents = new Map<string, ManagedAgent>();
+    const successorAgents = new Map<string, ManagedAgent>();
+    let authorityChecks = 0;
+    let adoptCalls = 0;
+    let successor: Preservation | undefined;
+    try {
+      const baseEntry = seatEntry(root, name, UID_A);
+      const handle: AgentHandle = {
+        name, kind: "pty", reference: { kind: "pty", id: SEAT_ID_A },
+        status: () => "running", stop: () => {}, interrupt: () => {}, release: () => {},
+        attach: () => { throw new Error("stand-in"); },
+      };
+      (handle as AgentHandle & { releaseConfirmed: () => Promise<{ state: "held"; gen: number }> }).releaseConfirmed = async () => ({ state: "held", gen: 1 });
+      const sourceAgent: ManagedAgent = {
+        name, role: "worker", agent: "pi", id: `${ADOPTION_OWNER}.${name}`, lifecycleUid: UID_A,
+        userOwner: ADOPTION_OWNER, spawner: `${ADOPTION_OWNER}.cli`, startedAt: 1_000_000, handle,
+        secretPaths: {
+          actorToken: baseEntry.identity.actorToken.path,
+          sentinelCreds: baseEntry.identity.sentinelCredential.path,
+          health: baseEntry.identity.health.path,
+        },
+        launch: { runtime: "pty", source: baseEntry.launch.source, cwd: root, allowSubscribe: ["general"], events: false, unresolvedLaunchOptionKeys: ["permission-mode"] },
+      };
+      writerAgents.set(name, sourceAgent);
+      const runtime = {
+        kind: "pty" as const,
+        adopt: async (): Promise<AgentHandle> => { adoptCalls++; return handle; },
+      };
+      const config = { workspaceRoot: root, space: "demo", execution: "local", preserveStopTimeoutMs: 5_000 } as unknown as ManagerConfig;
+      const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
+      let entryBuilder!: PreservedResume;
+      const writer = new Preservation(config, {
+        agents: () => writerAgents,
+        runtimeFor: () => runtime,
+        fileDigest: sha256File,
+        resumeEntryOf: (agent: ManagedAgent) => entryBuilder.resumeEntryOf(agent),
+      } as unknown as PreservationDeps, state, { seatStop: {} as never });
+      entryBuilder = new PreservedResume(config, { forkProvenance: () => undefined } as never, { preservation: writer } as never, state);
+      const released = await writer.releaseCustodiedSeats();
+      const entry = readSeatRecord(root, "demo", name)!.agent;
+      if (mutate) {
+        if (mutation === "missing") rmSync(entry.launch.source.configPath);
+        else writeFileSync(entry.launch.source.configPath, "changed", { mode: 0o600 });
+      }
+      successor = new Preservation(config, {
+        agents: () => successorAgents,
+        runtimeFor: () => runtime,
+        fileDigest: sha256File,
+        validateRetainedAuthority: async () => { authorityChecks++; return {}; },
+        watchExit: () => {},
+      } as unknown as PreservationDeps, state, { seatStop: {} as never });
+      const originalError = console.error;
+      try {
+        console.error = () => {};
+        await successor.adoptReleasedSeats();
+      } finally {
+        console.error = originalError;
+      }
+      return {
+        released: released.counts.held === 1,
+        adopted: successorAgents.has(name),
+        authorityChecks,
+        adoptCalls,
+        recordKept: existsSync(seatRecordPath(root, "demo", name)),
+        referenceKept: existsSync(join(root, ".cotal", "seat-records", "demo", `${name}.runtime-ref`)),
+      };
+    } finally {
+      successor?.stopReleasedAdoptionRetry();
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+  return { case: await run(true), control: await run(false) };
 }
 
 function makeImpact(
@@ -258,6 +352,7 @@ function createMoverFixture(opts: {
   reservedLaunches?: number;
   sleeperState?: "asleep" | "waking";
   delayedAdoptProbe?: boolean;
+  neverAdoptProbe?: boolean;
   preflightLoadAuthFails?: boolean;
   transitionSourceNoReleaseOp?: boolean;
   newLaunchFails?: boolean;
@@ -375,7 +470,8 @@ function createMoverFixture(opts: {
     probe: async () => {
       if (currentVersion === "0.207.0" || oldRuntimeRecoveryLaunches > 0) {
         postLaunchProbes++;
-        const visible = opts.delayedAdoptProbe && postLaunchProbes === 1 ? opts.seats.slice(0, 1) : opts.seats;
+        if (opts.neverAdoptProbe) closed = true;
+        const visible = opts.neverAdoptProbe ? [] : opts.delayedAdoptProbe && postLaunchProbes === 1 ? opts.seats.slice(0, 1) : opts.seats;
         return {
           ok: true,
           data: {
@@ -621,6 +717,24 @@ try {
     }
   }
 
+  // C8c: the daemon observes a successor that did not adopt a released seat and emits one named,
+  // bounded warning without an underlying runtime or authority error.
+  {
+    const f = createMoverFixture({
+      seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+      neverAdoptProbe: true,
+    });
+    try {
+      await f.tick(0);
+      await f.ticks(65);
+      const expected = "machine daemon: hosted Manager for demo has not adopted released seat(s) seatA yet (reason adoption-pending); it keeps retrying in the background";
+      const named = f.logged.filter((line) => line === expected).length === 1;
+      grade("C8c pending-adoption-warning-is-sanitized", named && f.postLaunchProbes() > 0, { named, postProbes: f.postLaunchProbes() });
+    } finally {
+      f.done();
+    }
+  }
+
   // C2: failing load-and-authenticate preflight run (claims nothing) before release-custody sends zero hold/release/stop.
   {
     const f = createMoverFixture({
@@ -791,6 +905,7 @@ try {
     const deps = {
       agents: () => agents,
       runtimeFor: () => runtime,
+      fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
       validateRetainedAuthority: async () => ({}),
       watchExit: () => {},
@@ -921,6 +1036,7 @@ try {
     const deps = {
       agents: () => agents,
       runtimeFor: () => runtime,
+      fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
       validateRetainedAuthority: async () => ({}),
       watchExit: () => {},
@@ -1033,6 +1149,7 @@ try {
     const deps = {
       agents: () => agents,
       runtimeFor: () => runtime,
+      fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
       validateRetainedAuthority: async () => ({}),
       watchExit: () => {},
@@ -2640,6 +2757,7 @@ try {
     const deps = {
       agents: () => agents,
       runtimeFor: () => runtime,
+      fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
       validateRetainedAuthority: async () => ({}),
       watchExit: () => {},
@@ -2809,6 +2927,7 @@ try {
       const deps = {
         agents: () => agents,
         runtimeFor: () => runtime,
+        fileDigest: sha256File,
         validateRetainedAuthority: async () => ({}),
         watchExit: () => {},
       } as unknown as PreservationDeps;
@@ -2885,6 +3004,7 @@ try {
       const deps = {
         agents: () => agents,
         runtimeFor: () => runtime,
+        fileDigest: sha256File,
         validateRetainedAuthority: async () => ({}),
         watchExit: () => {},
       } as unknown as PreservationDeps;
@@ -2969,6 +3089,7 @@ try {
       const deps = {
         agents: () => agents,
         runtimeFor: () => runtime,
+        fileDigest: sha256File,
         validateRetainedAuthority: async () => ({}),
         watchExit: () => {},
       } as unknown as PreservationDeps;
@@ -3045,6 +3166,7 @@ try {
       const deps = {
         agents: () => agents,
         runtimeFor: () => runtime,
+        fileDigest: sha256File,
         recordContinuityAtStop: () => {},
         dropSeatRecord: (a: { name: string }) => {
           rmSync(join(root, ".cotal", "seat-records", "demo", `${a.name}.json`), { force: true });
@@ -3106,6 +3228,160 @@ try {
     }
   }
 
+  // C8b: an imperative launch option survives release as a key, but does not block adoption of the
+  // already-running seat. The retained key remains on the adopted row so every later relaunch refuses.
+  {
+    const root = mkdtempSync(join(tmpdir(), "cotal-adopt-options-observation-"));
+    const oldAgents = new Map<string, ManagedAgent>();
+    const successorAgents = new Map<string, ManagedAgent>();
+    let adoptCalls = 0;
+    let processRunning = true;
+    let successor: Preservation | undefined;
+    const name = "seatOptions";
+    const secretFiles = agentLifecycleSecretFilePaths(root, "demo", name, UID_A);
+    const entry = {
+      ...seatEntry(root, name, UID_A),
+      launch: {
+        ...seatEntry(root, name, UID_A).launch,
+        connector: "claude",
+        unresolvedLaunchOptionKeys: ["permission-mode"],
+      },
+      identity: {
+        ...seatEntry(root, name, UID_A).identity,
+        owner: ADOPTION_OWNER,
+        actorToken: { kind: "file" as const, path: secretFiles.actorToken, sha256: ADOPTION_DIGEST },
+        sentinelCredential: { kind: "file" as const, path: secretFiles.sentinelCreds, sha256: ADOPTION_DIGEST },
+        health: { kind: "file" as const, path: secretFiles.health },
+      },
+    };
+    entry.launch.source.configSha256 = ADOPTION_DIGEST;
+    const material = "adoption-stand-in";
+    for (const file of [entry.launch.source.configPath, entry.identity.actorToken.path, entry.identity.sentinelCredential.path]) {
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, material, { mode: 0o600 });
+    }
+    let authorityChecks = 0;
+    const handle: AgentHandle = {
+      name,
+      kind: "pty",
+      reference: { kind: "pty", id: SEAT_ID_A },
+      status: () => processRunning ? "running" : "exited",
+      stop: () => { processRunning = false; },
+      interrupt: () => {},
+      release: () => {},
+      attach: () => { throw new Error("stand-in"); },
+    };
+    (handle as AgentHandle & { releaseConfirmed: () => Promise<{ state: "held"; gen: number }> }).releaseConfirmed = async () => ({ state: "held", gen: 1 });
+    oldAgents.set(name, {
+      name,
+      role: "worker",
+      agent: "claude",
+      id: `${ADOPTION_OWNER}.${name}`,
+      lifecycleUid: UID_A,
+      userOwner: ADOPTION_OWNER,
+      spawner: "owner1.cli",
+      startedAt: Date.now(),
+      handle,
+      launch: {
+        runtime: "pty",
+        source: entry.launch.source,
+        cwd: root,
+        allowSubscribe: ["general"],
+        allowPublish: [],
+        capabilities: [],
+        events: false,
+        unresolvedLaunchOptionKeys: ["permission-mode"],
+      },
+    });
+    const config = { workspaceRoot: root, space: "demo", execution: "local", preserveStopTimeoutMs: 5_000 } as unknown as ManagerConfig;
+    const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
+    const runtime = {
+      kind: "pty" as const,
+      adopt: async (): Promise<AgentHandle> => { adoptCalls++; return handle; },
+    };
+    const old = new Preservation(config, {
+      agents: () => oldAgents,
+      runtimeFor: () => runtime,
+      resumeEntryOf: () => entry,
+    } as unknown as PreservationDeps, state, { seatStop: {} as never });
+    const errors: string[] = [];
+    const originalError = console.error;
+    try {
+      const released = await old.releaseCustodiedSeats();
+      const store = workspaceSecretStore(root);
+      const auth = await createSpaceAuth("demo");
+      const authModule = await import("@cotal-ai/auth");
+      const callout = await authModule.ensureCalloutAuth(store, { space: "demo", operatorSeed: auth.operator.seed, accountPub: auth.account.pub });
+      await authModule.ensureIssuer(store, "demo");
+      const minted = authModule.newActorToken();
+      authModule.grantManagedActor(userAuthStateDir(root, "demo"), {
+        owner: ADOPTION_OWNER, actor: name, lifecycleUid: UID_A, tokenHash: minted.tokenHash,
+        scope: [], allowSubscribe: ["general"], allowPublish: [], role: "worker",
+        custody: { kind: "local-manager", instanceId: "i".repeat(26) },
+      });
+      await store.put(agentSecretKeyForFile(entry.identity.actorToken.path, "demo"), minted.actorToken);
+      await store.put(agentSecretKeyForFile(entry.identity.sentinelCredential.path, "demo"), callout.sentinelCreds);
+      entry.identity.actorToken.sha256 = createHash("sha256").update(minted.actorToken).digest("hex");
+      entry.identity.sentinelCredential.sha256 = createHash("sha256").update(callout.sentinelCreds).digest("hex");
+      writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId: "inst", crashes: [], agent: entry });
+      let realAuthority!: import("../../implementations/manager/src/preserved-resume.js").PreservedResume;
+      const deps = {
+        agents: () => successorAgents,
+        runtimeFor: () => runtime,
+        fileDigest: (file: string) => sha256File(file),
+        validateRetainedAuthority: async (retained: typeof entry, purpose?: "relaunch" | "adopt-running") => {
+          authorityChecks++;
+          return realAuthority.validateRetainedAuthority(retained, purpose);
+        },
+        watchExit: () => {},
+      } as unknown as PreservationDeps;
+      successor = new Preservation({ ...config, secrets: store } as never, deps, state, { seatStop: {} as never });
+      realAuthority = new (await import("../../implementations/manager/src/preserved-resume.js")).PreservedResume(
+        { ...config, secrets: store } as never,
+        { inventoryReferenceError: (retained: typeof entry) => successor!.inventoryReferenceError(retained), readerRemedy: () => "grant the reader separately" } as never,
+        { preservation: successor } as never,
+        { ...state, auth });
+      console.error = (...args) => { errors.push(args.map(String).join(" ")); };
+      await successor.adoptReleasedSeats();
+      console.error = originalError;
+      const adopted = successorAgents.get(name);
+      const retainedKey = adopted?.launch.unresolvedLaunchOptionKeys?.[0] === "permission-mode";
+      const relaunchRefused = /imperative launch options have no non-secret durable source/.test(successor.inventoryReferenceError(entry) ?? "");
+      grade("C8b imperative-options-adopt-running-seat",
+        released.counts.held === 1 && successorAgents.size === 1 && adoptCalls === 1 && processRunning && retainedKey && relaunchRefused && authorityChecks === 1 && !errors.some((line) => line.includes("not adopted")),
+        { held: released.counts.held, successorAgents: successorAgents.size, adoptCalls, processRunning, retainedKey, relaunchRefused, authorityChecks, notAdoptedErrors: errors.filter((line) => line.includes("not adopted")).length });
+    } finally {
+      console.error = originalError;
+      successor?.stopReleasedAdoptionRetry();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // C8d/C8e: a released writer stores the source path, not a private copy of its bytes. If that
+  // file disappears or changes before the successor starts, integrity holds the seat untouched;
+  // the otherwise identical control is adopted.
+  {
+    const pair = await olderWriterIntegrityPair("missing");
+    const ok = pair.case.released && !pair.case.adopted && pair.case.authorityChecks === 0 && pair.case.adoptCalls === 0
+      && pair.case.recordKept && pair.case.referenceKept && pair.control.adopted && pair.control.authorityChecks === 1 && pair.control.adoptCalls === 1;
+    grade("C8d older-writer-missing-config-held", ok, {
+      held: pair.case.recordKept && pair.case.referenceKept,
+      authorityChecks: pair.case.authorityChecks,
+      adoptCalls: pair.case.adoptCalls,
+      controlAdopted: pair.control.adopted,
+    });
+  }
+  {
+    const pair = await olderWriterIntegrityPair("changed");
+    const ok = pair.case.released && !pair.case.adopted && pair.case.authorityChecks === 0 && pair.case.adoptCalls === 0
+      && pair.case.recordKept && pair.case.referenceKept && pair.control.adopted && pair.control.authorityChecks === 1 && pair.control.adoptCalls === 1;
+    grade("C8e older-writer-changed-config-held", ok, {
+      held: pair.case.recordKept && pair.case.referenceKept,
+      authorityChecks: pair.case.authorityChecks,
+      adoptCalls: pair.case.adoptCalls,
+      controlAdopted: pair.control.adopted,
+    });
+  }
   // C9: transition source (0.206.0, no release-custody) runs load-and-auth probe, keeps idp-sessions.json byte-identical, stops cooperatively with zero SIGKILL.
   {
     const f = createMoverFixture({

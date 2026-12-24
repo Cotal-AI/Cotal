@@ -128,6 +128,20 @@ test('the owning setup alone reaches the app with its real code 23', () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('the Windows code 23 setup message opens the app rather than naming a terminal command', () => {
+  const { root, directory } = folder();
+  try {
+    const source = helper.match(/^\s*(outcome\(23, `[^`]+`, 'started-unconfirmed'\);)$/m)?.[1];
+    assert.ok(source, 'the real code 23 outcome');
+    runInNewContext(source, { version: target, outcome: (code: number, message: string, name: string) => winner(directory, code, message, name) });
+    const [record, message] = commonFiles(directory);
+    assert.equal(message, `Cotal ${target} is installed. Its background service is still starting. Open Cotal to see when it is ready.\r\n`);
+    assert.doesNotMatch(message!, /daemon status|terminal/);
+    assert.equal(JSON.parse(record!).outcome, 'started-unconfirmed');
+    assert.deepEqual(appReads(directory, target), { phase: 'installed', code: 23 });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('the owning setup alone reaches the app with its real code 25', () => {
   const { root, directory } = folder();
   try {

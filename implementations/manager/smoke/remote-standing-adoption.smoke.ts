@@ -6,7 +6,8 @@
  * untouched and record explicit cleanup debt; the repaired candidate is preflighted and adopted,
  * and every connection is back on the broker under the renewed JWT with the same nkey.
  * Authority delay, two sequential delayed broker handshakes, and post-adoption reconnect delay
- * exercise the shared ten-second budget. Late authority results and PONGs cannot adopt.
+ * exercise the shared thirty-second budget. Late authority results and PONGs cannot adopt, and a
+ * started Manager that stops waits ten seconds at most for a renewal in flight.
  *
  * Limit: the five connections are dialed by this smoke through the manager's own dialer and read
  * the manager's own credential holders, with ignoreAuthErrorAbort so an expired connection keeps
@@ -27,6 +28,7 @@ import {
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { REMOTE_STANDING_BUDGET_MS, REMOTE_STANDING_STOP_WAIT_MS } from "../src/credential-renewal.js";
 import { Manager } from "../src/manager.js";
 
 let pass = 0;
@@ -36,6 +38,9 @@ async function cell(name: string, fn: () => Promise<void> | void) {
   catch (e) { fail++; console.log(`  ✗ FAIL: ${name}`, e); }
 }
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** One held handshake fits in the budget, two do not. */
+const HELD_PONG_MS = REMOTE_STANDING_BUDGET_MS * 0.6;
+const spentBudget = (ms: number) => ms >= REMOTE_STANDING_BUDGET_MS - 500 && ms < REMOTE_STANDING_BUDGET_MS + 2_000;
 
 const space = `adopt${mintLifecycleUid().slice(0, 8).toLowerCase()}`;
 const auth = await createSpaceAuth(space);
@@ -101,7 +106,7 @@ const proxy = createServer((inbound) => {
   outbound.on("data", (chunk) => {
     if (hold && !held && chunk.includes("PONG\r\n")) {
       held = true;
-      setTimeout(() => { if (!inbound.destroyed) inbound.write(chunk); }, 6_000);
+      setTimeout(() => { if (!inbound.destroyed) inbound.write(chunk); }, HELD_PONG_MS);
     } else if (!inbound.destroyed) inbound.write(chunk);
   });
 });
@@ -228,6 +233,7 @@ try {
     assert.deepEqual(holders(), initial);
   });
   await cell("a stalled authority has one aggregate budget and records all possibly issued subjects", async () => {
+    assert.equal(REMOTE_STANDING_BUDGET_MS, 30_000);
     mode = "late";
     const started = performance.now();
     const scheduled = m.renewRemoteStandingBundle();
@@ -235,7 +241,7 @@ try {
     const forced = m.renewRemoteStandingBundle(true);
     await Promise.all([scheduled, forced]);
     const elapsed = performance.now() - started;
-    assert.ok(elapsed >= 9_500 && elapsed < 12_000, `renewal took ${elapsed}ms`);
+    assert.ok(spentBudget(elapsed), `renewal took ${elapsed}ms`);
     assert.deepEqual(holders(), initial);
     assert.match(m.credentialRenewal.remoteRenewalDebt!.reason, /aggregate budget.*issuance outcome is unknown/);
     assert.deepEqual(new Set(m.credentialRenewal.remoteRenewalDebt!.unadoptedSubjects), new Set(names.map((n) => held[n].id)));
@@ -266,11 +272,11 @@ try {
     const started = performance.now();
     await assert.rejects(m.renewRemoteStandingBundle(true), /aggregate budget|TIMEOUT/i);
     const elapsed = performance.now() - started;
-    assert.equal(heldDials.length, 2, "both six-second handshakes must be reached");
-    assert.ok(elapsed >= 9_500 && elapsed < 12_000, `preflight took ${elapsed}ms`);
+    assert.equal(heldDials.length, 2, "both held handshakes must be reached");
+    assert.ok(spentBudget(elapsed), `preflight took ${elapsed}ms`);
     assert.deepEqual(holders(), previous);
     assert.deepEqual(await flushAll(), [true, true, true, true, true]);
-    await wait(2_500);
+    await wait(2 * HELD_PONG_MS - REMOTE_STANDING_BUDGET_MS + 500);
     assert.deepEqual(holders(), previous, "a late PONG cannot adopt the abandoned family");
     mode = "good";
   });
@@ -305,7 +311,7 @@ try {
     try {
       const started = performance.now();
       await m.renewRemoteStandingBundle(true);
-      assert.ok(performance.now() - started < 12_000, "adopted reconnect exceeded the shared budget");
+      assert.ok(spentBudget(performance.now() - started), "adopted reconnect waits out the shared budget and no longer");
       assert.deepEqual(holders(), renewed.value);
       assert.equal(m.credentialRenewal.remoteRenewalDebt, undefined);
     } finally {
@@ -316,6 +322,28 @@ try {
   await cell("the renewed connections stay served well past the initial expiry", async () => {
     await wait(TTL * 1000 / 2);
     assert.deepEqual(await flushAll(), [true, true, true, true, true]);
+  });
+  await cell("a started Manager that stops waits ten seconds at most for a stalled renewal, which then adopts nothing", async () => {
+    mode = "late";
+    const previous = holders(), before = calls;
+    let settled = false;
+    const renewal = m.renewRemoteStandingBundle(true).catch(() => {}).finally(() => { settled = true; });
+    for (let i = 0; i < 100 && calls === before; i++) await wait(20);
+    assert.equal(calls, before + 1, "the renewal reached the authority");
+    let drained: number | undefined;
+    const drain = manager as unknown as { awaitLifecycleDrain(): Promise<void> };
+    // The step right after the join. Ending the stop there keeps this fixture's connections, which no Manager start opened.
+    drain.awaitLifecycleDrain = async () => { drained = performance.now(); throw new Error("fixture ends the stop here"); };
+    const started = performance.now();
+    await assert.rejects(manager.stop({ local: true }), /fixture ends the stop here/);
+    assert.ok(drained !== undefined, "the stop passed the join");
+    const waited = drained - started;
+    assert.ok(waited >= REMOTE_STANDING_STOP_WAIT_MS - 500 && waited < REMOTE_STANDING_STOP_WAIT_MS + 2_000, `the stop waited ${waited}ms`);
+    assert.equal(settled, false, "the renewal was still in flight");
+    finishLate!();
+    await renewal;
+    assert.deepEqual(holders(), previous);
+    assert.match(m.credentialRenewal.remoteRenewalDebt!.reason, /manager stopped while a remote standing dial was in flight|serve epoch or connection/);
   });
 } finally {
   await Promise.all(conns.map((nc) => nc.close().catch(() => {})));

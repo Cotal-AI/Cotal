@@ -359,6 +359,7 @@ test('documented hosted Manager command and container cleanup are extracted with
   assert(source.includes('const deadline = Date.now() + 60000;'));
   assert(source.includes('JSON.stringify(observed)'));
   assert(source.includes("['daemon', 'service-disconnect', '--space', report.managerHost.space, '--json']"));
+  assert(source.includes("['daemon', 'service-disconnect', '--space', report.managerHost.space, '--stop-agents', '--json']"));
   assert.match(baseline.foreignStackCleanupCommand, /cotal down --with-agents --yes$/);
   assert(source.includes('const stackEnded = foreignStackEnded('));
   assert(source.includes("const endObservation = ok(await call('observe container immediately after stock down'"));

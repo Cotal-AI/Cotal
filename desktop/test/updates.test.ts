@@ -11,6 +11,17 @@ test("account labels recognize both Cloud auth URLs without branding custom prov
 });
 
 const status: UpdateStatus = { channel: "desktop", current: "0.160.5", latest: "0.161.0", automatic: true, notify: true, lastCheck: "2026-11-11T22:00:00Z", lastResult: "available" };
+
+for (const [result, current, summary] of [
+  ["version 0.161.0 failed twice; waiting for a newer version or manual update", "0.160.5", "Cotal couldn't install version 0.161.0 automatically and won't try this version again. Open the release page to install it yourself."],
+  ["automatic updates paused: installed 0.161.0; reconcile failed: diagnostic", "0.161.0", "Cotal 0.161.0 is installed, but setup didn't finish. Choose Repair to check the background service."],
+  ["Windows automatic update refused: updater exited with 1; inspect update-attempt.log; retrying automatically", "0.160.5", "Cotal couldn't install version 0.161.0 automatically. It will try again."],
+  // The person installed it another way since.
+  ["version 0.161.0 failed twice; waiting for a newer version or manual update", "0.161.0", "You are up to date."],
+  ["registry latest unavailable", "0.161.0", "The update check failed. Try again."],
+]) test(`daemon update summary on ${current}: ${result.split(";")[0]}`, () => {
+  assert.equal(updateSummary({ ...status, channel: "npm", current, lastResult: result }, current), summary);
+});
 test("desktop notice tracks app version and Later hides only that release", () => {
   assert.equal(updateNotice(status, "0.160.5"), "0.161.0");
   assert.equal(updateNotice(status, "0.160.5", "0.161.0"), undefined);

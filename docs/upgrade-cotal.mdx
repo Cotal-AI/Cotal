@@ -49,7 +49,7 @@ On macOS and Windows, `cotal update --self` in the app's bundled CLI runs the sa
 
 On Windows the setup program replaces the app, and `cotal update --self` cannot wait inside the folder being replaced. It reports that the installer took over and exits. Run `cotal update --self` again to see the result that setup recorded.
 
-The Linux `.deb` and `.rpm` packages have no updater. In the bundled CLI, `cotal update --self` refuses and changes nothing. Install the newer package with `apt` or `dnf`. The running background service then moves itself to the installed version, which takes a few seconds. A `cotal update` run during that window waits for the service to finish and says so, so you can run it as soon as the package is in place. See the [update reference](cli-installation.mdx#update) for the wait and its bound.
+From 0.224.7, the Linux `.deb` and `.rpm` packages update themselves on systems with APT or DNF5. Installing one turns on a daily update from Cotal's signed package repository, and `cotal update --self` in the bundled CLI runs the same update at once. In an earlier package, `cotal update --self` refuses and changes nothing, so install the newest package once with `apt` or `dnf`. After either kind of update, the running background service moves itself to the installed version, which takes a few seconds. A `cotal update` run during that window waits for the service to finish and says so, so you can run it as soon as the package is in place. See the [update reference](cli-installation.mdx#update) for the wait and its bound.
 
 On any platform you can instead run the signed platform installer for Cotal Desktop.
 

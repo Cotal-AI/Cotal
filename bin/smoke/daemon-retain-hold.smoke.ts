@@ -7,7 +7,8 @@ import { join } from "node:path";
 import * as admission from "../daemon/manager-admission.js";
 import { GenerationRefusalError, parseGenerationRefusalReason } from "../daemon/manager-children.js";
 import { generationRetries } from "../daemon/generation-retry.js";
-import type { ManagerChild } from "../daemon/manager-unit.js";
+import type { ManagerChild, ManagerUnit } from "../daemon/manager-unit.js";
+import { abortMoveHold, settleAdoptedExit } from "../daemon/manager-adoption.js";
 import { decodeExternalFrame } from "../daemon/manager-supervisor.js";
 import { createHostedManagers, type Live } from "../daemon/manager.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
@@ -31,6 +32,34 @@ type SeatHold = (live: Map<string, Live>, attempts: Map<Child, string>, call: Ca
 const lookup = admission as unknown as Record<string, unknown>;
 const holdRetainedSeats = lookup.holdRetainedSeats as SeatHold | undefined;
 const releaseRetainedSeats = lookup.releaseRetainedSeats as SeatHold | undefined;
+
+for (const exits of [false, true]) {
+  const child = { connected: true } as ManagerUnit;
+  const l = { child, view: { space: "kept", state: "starting", restarts: 0 }, stopping: false, failures: 0 } satisfies Live;
+  const attempts = new Map<ManagerChild, string>();
+  const aborts: string[] = [];
+  let seatHeld = true;
+  const call = async (_child: ManagerChild, attempt: string) => {
+    aborts.push(attempt);
+    if (aborts.length === 1) throw new Error("no reply to the first abort");
+    seatHeld = false;
+    return undefined;
+  };
+  const retries = generationRetries(attempts, call, operation => operation(), () => "kept", String, () => {});
+  try {
+    await abortMoveHold(l, child, attempts, retries, call, () => {});
+    const attempt = attempts.get(child);
+    const local = attempt !== undefined && !retries.serviceWide() && (l as Live).seatHoldUnconfirmed === true;
+    if (exits) {
+      const settled = settleAdoptedExit(child, attempts, retries);
+      check("an adopted Manager exit clears its local attempt and seat warning", local && settled && attempts.size === 0 && !(l as Live).seatHoldUnconfirmed && !retries.serviceWide());
+    } else {
+      for (let i = 0; i < 80 && attempts.has(child); i++) await new Promise(resolve => setTimeout(resolve, 50));
+      check("an adopted Manager is asked again and accepts seats after confirming its abort",
+        local && aborts.length === 2 && aborts.every(id => id === attempt) && !seatHeld && !attempts.has(child) && !(l as Live).seatHoldUnconfirmed);
+    }
+  } finally { retries.close(); }
+}
 
 function hosted(...spaces: string[]) {
   const live = new Map<string, Live>();
@@ -284,12 +313,12 @@ function managerStandIn() {
   check("d3: a hold-service with an unknown reason word is still accepted, without the word", unknown !== undefined && !("reason" in unknown) && unknown.op === "hold-service", { unknown });
 }
 
-const UNFINISHED = "A Cotal update didn't finish. Run the Cotal installer again; new agents can start once it finishes.";
+const UNFINISHED = "Cotal is being updated or moved on this computer. New agents can start once that finishes. If it stopped partway, run the Cotal installer or Repair again.";
 {
   const m = managerStandIn();
   await m.call("r1", "hold-service", "update");
   const during = await m.startSeat();
-  check("r1: a Manager held for an update refuses a new seat saying the update didn't finish and how to end it",
+  check("r1: a Manager held for an update or a move refuses a new seat saying so and how to end it",
     during.ok === false && String(during.error) === UNFINISHED, { during });
 }
 

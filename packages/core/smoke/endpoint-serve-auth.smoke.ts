@@ -743,6 +743,11 @@ try {
     c("sourceChain ['root'] is accepted (root serve mint)", await accepts(["root"]));
     c("sourceChain ['handle.<issuer>.<id>'] with UPPERCASE record-grammar ids is accepted", await accepts(["handle.Issuer_1.Id-2"]));
     c("sourceChain ['session.<sessionId>'] with a 64-char id is accepted", await accepts(["session." + "S".repeat(64)]));
+    // Each member below is well formed, so only the shape of the whole chain can refuse it. The accepted
+    // chain of two handles is the control: more than one member is not a fault by itself.
+    c("sourceChain with two different handles is accepted (a full handle chain)", await accepts(["handle.k1.parent", "handle.k1.leaf"]));
+    for (const chain of [["root", "root"], ["root", "handle.k1.leaf"], ["root", "session.s1"], ["handle.k1.leaf", "session.s1"], ["session.s1", "session.s2"], ["handle.k1.leaf", "handle.k1.leaf"]])
+      await rejects(`sourceChain ${JSON.stringify(chain)} refuses (none of the three §13.1 lineages)`, () => finalizeWith(freshGate(), chain), "failed-precondition");
   }
 
   const callerId = newIdentity();

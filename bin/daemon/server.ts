@@ -31,6 +31,7 @@ import { tryServiceAdmission } from "./agent-app-admission.js";
 import { createAckLedger, type AckConnection } from "./ack-ledger.js";
 import { createDaemonWorker, managerResultError } from "./worker.js";
 import { createRetainStop } from "./retain-stop.js";
+import { holdRetainStopDomains, retainedStopActivity } from "./retain-admission.js";
 import { DAEMON_OWNER_PROTOCOLS } from "./worker-protocol.js";
 
 /** Requests one connection may send. A sign-in needs two (start, cancel); status polling a few. */
@@ -95,8 +96,9 @@ export interface ServeOptions {
   /** Native startup admission, checked under the lifetime lock before publishing an endpoint. */
   readonly admit?: () => void;
   readonly independentManagerUnits?: boolean;
-  /** Test hook: the platform `daemon-retain-stop` answers for. Defaults to this process's; only Windows runs the op. */
+  /** Test hook: the platform `daemon-retain-stop` answers for. Defaults to this process's. */
   readonly retainPlatform?: string;
+  readonly holdRetainStopUpdate?: () => () => void;
   readonly runtimeNotice?: string;
   readonly worker?: (opts: ServeOptions, home: string, services: ServiceConnections, notify: () => void) => Promise<DaemonRequestWorker>;
 }
@@ -105,7 +107,7 @@ export type DaemonRequestWorker = Pick<Awaited<ReturnType<typeof createDaemonWor
   "status" | "snapshotStatus" | "handle" | "cancelLogin" | "holdServiceAdmission" |
   "generationSeats" | "prepareHostedHandoff" | "abortHostedHandoff" | "generationPending" |
   "prepareGenerationRestart" | "abortGenerationRestart" | "start" | "close" | "settled">
-  & Partial<Pick<Awaited<ReturnType<typeof createDaemonWorker>>, "verifyHeldHandoff" | "holdHandoffSeats" | "releaseHandoffSeats">>;
+  & Partial<Pick<Awaited<ReturnType<typeof createDaemonWorker>>, "verifyHeldHandoff" | "holdHandoffSeats" | "releaseHandoffSeats" | "holdRetainStopChanges">>;
 
 /** A published endpoint: closing it stops new connections and removes only what it published. */
 interface Endpoint {
@@ -286,9 +288,19 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   // The one live hold. Its token reaches only the connection that placed it and ends with that connection.
   let liveHold: LiveHold | undefined;
   const { verifyHeldHandoff: verifyHeld, holdHandoffSeats: holdSeats, releaseHandoffSeats: releaseSeats } = worker;
+  let retainedClose = false;
+  let retainedStopCommitted = false;
+  let retainGate = false;
+  const holdRetainStopChanges = () => holdRetainStopDomains({
+    busy: () => !!(liveHold || closed || explicitShutdown),
+    holdService: services.holdRetainStop!, holdUpdate: opts.holdRetainStopUpdate, holdWorker: worker.holdRetainStopChanges!,
+    gate: held => { retainGate = held; },
+  });
   const retainStop = createRetainStop({ prepare: () => worker.prepareHostedHandoff(), verify: verifyHeld && (() => verifyHeld()),
     holdSeats: holdSeats && (() => holdSeats()), releaseSeats: releaseSeats && (() => releaseSeats()), platform: opts.retainPlatform ?? process.platform,
-    abort: () => worker.abortHostedHandoff(), close: () => close(true), status, refused: () => { counters.requestsRefused++; }, log });
+    holdChanges: services.holdRetainStop && worker.holdRetainStopChanges ? holdRetainStopChanges : undefined,
+    abort: () => worker.abortHostedHandoff(), committing: () => { retainedStopCommitted = true; },
+    close: () => { retainedClose = true; return close(true); }, status, refused: () => { counters.requestsRefused++; }, log });
   const serveConnection = (sock: Socket, restartOwner: (connection?: string) => string, peerLifetime?: DaemonPeerLifetime, peer?: string | number): void => {
     counters.accepted++;
     let buf = "";
@@ -368,6 +380,11 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         return;
       }
       const req = parsed.request;
+      if (retainGate && retainedStopActivity(req)) {
+        counters.requestsRefused++;
+        void write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "HANDOFF_BUSY", message: "The background service is preparing a handover. Try again when it finishes." } });
+        return;
+      }
       if (req.op === "restore-lifetime") {
         replyTask(Promise.resolve().then(() => !closed && restoreLifetime?.() === true).catch(() => false).then(restored => write(restored
           ? { v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result: status() }
@@ -546,12 +563,13 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const stopDiskFullRecheck = diskFull.startRecheck();
 
   const close = (retainManagers = false): Promise<void> => {
-    if (!retainManagers) explicitShutdown = true;
+    if (retainManagers) retainStop.closing();
+    if (!retainManagers && !retainedClose && !retainedStopCommitted) explicitShutdown = true;
     closed ??= (async () => {
       stopDiskFullRecheck();
       acks.close();
       const servicesClosed = services.close();
-      await worker.close(() => !explicitShutdown);
+      await worker.close(() => !explicitShutdown, retainedStopCommitted);
       // Every service connection, its endpoint and its renewal source close before the socket does.
       await servicesClosed;
       await worker.settled().catch(error => { if (!opts.worker) throw error; });

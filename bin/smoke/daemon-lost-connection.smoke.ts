@@ -42,6 +42,7 @@ import { unitReceiptFile } from "../daemon/install.js";
 import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
 import { emitSentinel } from "./sentinel.mjs";
 import { lostConnection } from "../daemon/lost-connection.js";
+import { DESKTOP_FEED } from "../daemon/desktop-latest.js";
 import type { HostedManager } from "../daemon/protocol.js";
 
 if (process.platform !== "linux") skipSuite(`daemon-lost-connection smoke: Linux only; skipped on ${process.platform}`);
@@ -63,6 +64,7 @@ type Jose = {
 const { SignJWT, exportJWK, generateKeyPair } = await import(pathToFileURL(authRequire.resolve("jose")).href) as Jose;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const feedHost = new URL(DESKTOP_FEED).hostname;
 const daemonLog: string[] = [];
 // The daemon's loss and recovery lines, kept whole: its log file is bounded, so how often it writes them matters.
 const connectionLines: { at: number; line: string }[] = [];
@@ -91,9 +93,30 @@ function readCliStatus(entry: string, cwd: string, env: NodeJS.ProcessEnv, ...ar
   const ip = await lostConnection("nats://127.0.0.1:4222", counted(failure("ENOTFOUND")));
   const ip6 = await lostConnection("nats://[::1]:4222", counted(failure("ENOTFOUND")));
   check("U1 a broker at an address needs no lookup: the space is not answering", calls === 0 && ip.state === "unreachable" && ip.reason === "127.0.0.1 is not answering" && ip6.state === "unreachable" && ip6.reason === "::1 is not answering", { calls, ip, ip6 });
-  const notFound = await lostConnection("wss://cloud.example.test/nats", counted(failure("ENOTFOUND")));
-  const again = await lostConnection("nats://dns-again.example.test:4222", counted(failure("EAI_AGAIN")));
-  check("U2 a failed lookup means no internet connection, naming the host and the code", notFound.state === "offline" && notFound.reason === "this computer cannot look up cloud.example.test (ENOTFOUND)" && again.state === "offline" && again.reason.endsWith("(EAI_AGAIN)"), { notFound, again });
+  const broker = "cloud.example.test";
+  const resolves = async () => ({ address: "192.0.2.1", family: 4 });
+  const dnsCase = (host: string, brokerAnswer: () => Promise<unknown>, feedAnswer: () => Promise<unknown>) => {
+    const calls: string[] = [];
+    const answer = lostConnection(`wss://${host}/nats`, name => {
+      calls.push(name);
+      assert.ok(name === host || name === feedHost, name);
+      return name === host ? brokerAnswer() : feedAnswer();
+    });
+    return { answer, calls };
+  };
+  const works = dnsCase(broker, failure("ENOTFOUND"), resolves);
+  const notFound = await works.answer;
+  const reason = `this computer cannot look up ${broker} (ENOTFOUND)`;
+  check("U2 a failed broker lookup and a working feed lookup mean the space is unreachable", notFound.state === "unreachable" && notFound.reason === reason
+    && works.calls.join() === [broker, feedHost].join(), { notFound, calls: works.calls });
+  const fails = dnsCase(broker, failure("ENOTFOUND"), failure("EAI_AGAIN"));
+  const both = await fails.answer;
+  check("U2 both lookups fail: offline with the broker reason", both.state === "offline" && both.reason === reason
+    && fails.calls.join() === [broker, feedHost].join(), { both, calls: fails.calls });
+  const same = dnsCase(feedHost, failure("ENOTFOUND"), resolves);
+  const shared = await same.answer;
+  check("U2 a broker with the feed hostname is looked up only once", shared.state === "offline" && shared.reason === `this computer cannot look up ${feedHost} (ENOTFOUND)`
+    && same.calls.join() === feedHost, { shared, calls: same.calls });
   const found = await lostConnection("tls://up.example.test:4222", counted(() => Promise.resolve({ address: "192.0.2.1", family: 4 })));
   check("U3 a working lookup means the space is not answering", found.state === "unreachable" && found.reason === "up.example.test is not answering", found);
   calls = 0;
@@ -105,9 +128,15 @@ function readCliStatus(entry: string, cwd: string, env: NodeJS.ProcessEnv, ...ar
   calls = 0;
   const byHost = (answers: Record<string, () => Promise<unknown>>) => (host: string) => { calls++; return answers[host]!(); };
   const listUp = await lostConnection("nats://down.example.test:4222, nats://up2.example.test:4222", byHost({ "down.example.test": failure("ENOTFOUND"), "up2.example.test": () => Promise.resolve({ address: "192.0.2.2", family: 4 }) }));
-  const listDown = await lostConnection("nats://a.example.test:4222,nats://b.example.test:4222", byHost({ "a.example.test": failure("ENOTFOUND"), "b.example.test": failure("EAI_AGAIN") }));
+  const listDown = await lostConnection("nats://a.example.test:4222,nats://b.example.test:4222", byHost({ "a.example.test": failure("ENOTFOUND"), "b.example.test": failure("EAI_AGAIN"), [feedHost]: failure("ENOTFOUND") }));
   const listAddress = await lostConnection("nats://c.example.test:4222,nats://192.0.2.7:4222", byHost({}));
-  check("U5 a server list: one host that looks up means not answering, every lookup failing means no internet, an address needs no lookup", listUp.state === "unreachable" && listUp.reason === "up2.example.test is not answering" && listDown.state === "offline" && listDown.reason === "this computer cannot look up a.example.test (ENOTFOUND)" && listAddress.state === "unreachable" && listAddress.reason === "192.0.2.7 is not answering" && calls === 4, { listUp, listDown, listAddress, calls });
+  check("U5 a server list checks the feed only when all broker names fail, and an address needs no lookup", listUp.state === "unreachable" && listUp.reason === "up2.example.test is not answering" && listDown.state === "offline" && listDown.reason === "this computer cannot look up a.example.test (ENOTFOUND)" && listAddress.state === "unreachable" && listAddress.reason === "192.0.2.7 is not answering" && calls === 5, { listUp, listDown, listAddress, calls });
+  const start = performance.now();
+  const hung = dnsCase(broker, async () => { await sleep(1000); return failure("ENOTFOUND")(); }, () => new Promise(() => {}));
+  const timedOut = await hung.answer;
+  const elapsed = performance.now() - start;
+  check("U6 a stalled feed lookup only gets the time left in the broker's budget", timedOut.state === "offline" && timedOut.reason === reason
+    && elapsed < 3600 && hung.calls.join() === [broker, feedHost].join(), { timedOut, calls: hung.calls, elapsed });
 }
 
 class MemoryStore implements SecretStore {
@@ -373,6 +402,7 @@ if (control) {
   let n = 0;
   const failure = (code) => Object.assign(new Error("lookup failed: " + code), { code });
   dns.lookup = (host, ...rest) => {
+    if (host === ${JSON.stringify(feedHost)}) return Promise.reject(failure("ENOTFOUND"));
     let mode = "";
     try { mode = readFileSync(control, "utf8").trim(); } catch {}
     if (mode !== "flap" || rest.length > 0) return real(host, ...rest);
@@ -409,6 +439,7 @@ if (control) {
     TMPDIR: root,
     COTAL_SKIP_CONNECTOR_SEED: "1",
     COTAL_ALLOW_CHECKOUT_SEED: "1",
+    COTAL_NO_UPDATE_CHECK: "1",
     DO_NOT_TRACK: "1",
     COTAL_TELEMETRY: "off",
     NO_COLOR: "1",
@@ -671,5 +702,5 @@ if (control) {
 if (fail > 0) console.log(`\n--- last daemon output ---\n${daemonLog.slice(-60).join("\n")}`);
 console.log(`\n=== daemon-lost-connection smoke: ${pass} passed, ${fail} failed ===`);
 emitSentinel({ passed: pass, failed: fail });
-if (fail > 0 || pass !== 26) process.exit(1);
+if (fail > 0 || pass !== 29) process.exit(1);
 process.exit(0);

@@ -13,7 +13,7 @@
  */
 import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
-import type { AgentConfig, CommandDispatch, MeshAgent } from "@cotal-ai/connector-core";
+import type { AgentConfig, CommandDispatch, InboxItem, MeshAgent } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 // The built lane, so its `CommandRefused` is the class the seat throws.
 import { createCommandLane, servedCommands, type CommandLane } from "../../connector-core/dist/agent-commands.js";
@@ -75,6 +75,27 @@ function rig() {
   return { claude, seat, lane };
 }
 
+function inboxRig() {
+  const claude = new FakeClaude();
+  const bus = new EventEmitter();
+  const item = { id: "dm-1", recvKey: "dm-1", ts: Date.now(), fromId: "peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text: "structured wake" } as InboxItem;
+  let pending = true;
+  const held: string[][] = [];
+  const agent = Object.assign(bus, {
+    config: { reasoningEvents: false } as AgentConfig,
+    queuedCommands: 0,
+    inboxWake: () => pending,
+    takeChosen: async (_scope: string, choose: (items: InboxItem[]) => readonly InboxItem[]) => pending ? [...choose([item])] : [],
+    holdInFlight: (keys: string[]) => { held.push(keys); pending = false; return true; },
+    releaseInFlight: () => {}, drainInboxDeliveries: () => {}, reportSentRun: () => {}, setStatus: async () => {},
+  }) as unknown as MeshAgent;
+  const prompts = { request() {}, cancel() {}, observed() {}, finish() {} } as unknown as StructuredPrompts;
+  const seat = new StructuredSeat(agent, claude.transport, prompts, THREAD, undefined, () => { throw new Error("fatal"); }, () => {}, () => {});
+  claude.seat = seat;
+  seat.open({ commands: [], models: [] });
+  return { claude, held };
+}
+
 const handler = (lane: CommandLane, command: string) => lane.handlers.find((h) => h.command === command)!.handler;
 const ctx = (args: Record<string, unknown>) => ({
   endpoint: "agent", request: { id: `env${++env}`, args, deadlineMs: 20_000 }, principal: { owner: "u_a", actor: "agent" },
@@ -89,6 +110,18 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
 {
   const { seat } = rig();
   check("presence shows turnNow for the structured seat", servedCommands(seat).turnNow === true, servedCommands(seat));
+}
+
+// ── structured idle wake ──
+{
+  const { claude, held } = inboxRig();
+  await flush();
+  check("a headless structured seat starts its own turn from an incoming message without Channel or command-reader proof",
+    claude.users()[0]?.includes("structured wake") === true && held[0]?.join() === "dm-1", { users: claude.users(), held });
+  claude.replay();
+  await flush();
+  claude.result();
+  await flush();
 }
 
 // ── a running turn is stopped, and the words start next, ahead of an older queued turn ──

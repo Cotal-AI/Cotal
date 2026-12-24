@@ -514,7 +514,7 @@ try {
       runPreview.stdout.slice(0, 600));
     // A service the user added still uses the streams, and `down` refuses beside it, so the refusal
     // names that service's own stop and then the delete again.
-    writeFileSync(join(root, "idle.json"), JSON.stringify({ schemaVersion: 1, space, launch: { type: "process", executable: process.execPath, args: ["-e", "setTimeout(() => {}, 600000)"], cwd: root }, readiness: { type: "process", timeoutMs: 10000 } }));
+    writeFileSync(join(root, "idle.json"), JSON.stringify({ schemaVersion: 1, space, launch: { type: "process", executable: "/bin/sleep", args: ["600"], cwd: root }, readiness: { type: "process", timeoutMs: 10000 } }));
     const added = cli(root, "service", "add", "idle", "--file", "idle.json", "--space", space, "--json");
     const idleStart = cli(root, "service", "start", "idle", "--space", space, "--json");
     const idle = idleStart.env?.result?.instanceId;

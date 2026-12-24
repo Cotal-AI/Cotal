@@ -128,7 +128,7 @@ async function runInstalledSeed(flags: readonly string[], failure: string): Prom
 
 /** Poll cheap package metadata. Expensive validation and activation attempts back off on failure.
  *  `activate` may be a function, read at each poll, so ownership verified after the watch began counts. */
-export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string, meta?: DaemonGenerationMeta) => void = () => {}, activate: boolean | (() => boolean) = true, workflowWait?: () => Promise<string | undefined>): () => void {
+export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string, meta?: DaemonGenerationMeta) => void = () => {}, activate: boolean | (() => boolean) = true, workflowWait?: () => Promise<string | undefined>, paused = () => false): () => void {
   const mayActivate = typeof activate === "function" ? activate : () => activate;
   const file = packageFile();
   const entry = join(dirname(file), "dist", "cotal.js");
@@ -156,7 +156,7 @@ export function watchDaemonGeneration(version: string, changed: (version: string
   };
   const deferral = (next: string) => (process.platform === "win32" ? windowsActivationDeferral(next) : undefined) ?? deferredUpdateActivation(entry, next);
   const timer = setInterval(() => {
-    if (busy || closed) return;
+    if (busy || closed || paused()) return;
     try { if (updateActivationBlocked()) return; } catch { return; }
     let next: string;
     try {
@@ -208,6 +208,7 @@ export function watchDaemonGeneration(version: string, changed: (version: string
     child.once("close", (code) => {
       clearTimeout(timeout);
       if (settled || closed) return;
+      if (paused()) { busy = false; return; }
       if (timedOut) {
         // A healthy cold launch can outlive the initial probe. Only a measured
         // timeout earns this generation more time, not an invalid version or exit.

@@ -117,12 +117,14 @@ SPEC
     rpmbuild --define "_topdir $root/rpmbuild" --define "fixture_version $version" -bb "$root/cotal.spec"
   done
   local package="$root/rpmbuild/RPMS/$arch/cotal-1.0.1-1.$arch.rpm"
+  # Where the build puts the signed package, under <repository>/rpm/<arch>.
+  local signed="packages/v1.0.1/cotal-1.0.1-1.$arch.signed.rpm"
   bash "$builder" "$root/good" "$package"
   GNUPGHOME="$root/wrong" COTAL_LINUX_REPO_SIGNING_FINGERPRINT=$wrong bash "$builder" "$root/bad" "$package"
   mkdir "$root/repos" "$root/rpmdb"
   rpmkeys --dbpath "$root/rpmdb" --import "$root/cotal.asc"
-  rpmkeys --dbpath "$root/rpmdb" --define '_pkgverify_level signature' --checksig "$root/good/rpm/$arch/${package##*/}"
-  if rpmkeys --dbpath "$root/rpmdb" --define '_pkgverify_level signature' --checksig "$root/bad/rpm/$arch/${package##*/}"; then exit 1; fi
+  rpmkeys --dbpath "$root/rpmdb" --define '_pkgverify_level signature' --checksig "$root/good/rpm/$arch/$signed"
+  if rpmkeys --dbpath "$root/rpmdb" --define '_pkgverify_level signature' --checksig "$root/bad/rpm/$arch/$signed"; then exit 1; fi
   unsigned_rpm_refused "$package"
   local installroot="$root/installroot"
   mkdir -p "$installroot"
@@ -144,7 +146,7 @@ SPEC
 # rpm_digests from rpm-digests.sh reads this rpm's header digest and payload digest, each checked against rpm's own answer
 # for that tag. Another package of the same name differs, the same package signed by another key matches, and a file that
 # is not a package is refused with the caller's sentence. build and refresh both source rpm-digests.sh and read no digests
-# of their own. The refresh's refusal of an unequal pair is not run here: it needs a bucket.
+# of their own. check-linux-repository-site.sh runs the refresh's refusal of an unequal pair.
 shared_rpm_digests() {
   local package=$1 arch=$2 name=${1##*/} scripts=${builder%/*} other ours theirs signed_elsewhere line header payload tag answer
   digests() { ( fail() { printf '%s\n' "$*" >&2; exit 1; }; RPM_DIGESTS_REFUSAL='Nothing was checked.'; source "$scripts/rpm-digests.sh"; rpm_digests "$1" ); }
@@ -154,7 +156,7 @@ shared_rpm_digests() {
   [[ -f $other ]] || { printf 'FAIL: control: no other package named %s\n' "$name" >&2; exit 1; }
   ours=$(digests "$package")
   theirs=$(digests "$other")
-  signed_elsewhere=$(digests "$root/bad/rpm/$arch/$name")
+  signed_elsewhere=$(digests "$root/bad/rpm/$arch/$signed")
   [[ $ours =~ ^[0-9a-f]{64}\ [0-9a-f]{64}$ ]] || { printf 'FAIL: control: rpm_digests read no pair: "%s"\n' "$ours" >&2; exit 1; }
   # rpm's own answers, one tag at a time. The payload's is the first of the two names that answers with a digest on this rpm,
   # decided by rpm's answer rather than by the tag list rpm_digests reads.
@@ -184,10 +186,10 @@ shared_rpm_digests() {
   printf '%s\n' "PASS: rpm_digests reads this rpm's header and payload digests, and build and refresh both source it and read none of their own"
 }
 
-# A rebuild keeps the package an interrupted publication left in the bucket when it is the same package signed by the
+# A rebuild keeps the package an interrupted publication left on the release when it is the same package signed by the
 # pinned key, and lists those bytes in its metadata; any other published package stops the build.
 published_rpm_kept() {
-  local package=$1 arch=$2 name=${1##*/} first=$root/good/rpm/$2/${1##*/} kept
+  local package=$1 arch=$2 name=${signed##*/} first=$root/good/rpm/$2/$signed kept
   shift 2
   mkdir "$root/none" "$root/published" "$root/other" "$root/unsigned"
   kept_build() { COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS=$1 COTAL_LINUX_REPOSITORY_PINNED_KEY=$root/cotal.asc bash "$builder" "$2" "$package"; }
@@ -203,11 +205,11 @@ published_rpm_kept() {
   digest_pair "$package" > /dev/null
   sleep 1
   kept_build "$root/none" "$root/fresh" > /dev/null
-  cmp -s "$first" "$root/fresh/rpm/$arch/$name" \
+  cmp -s "$first" "$root/fresh/rpm/$arch/$signed" \
     && { printf '%s\n' 'FAIL: control: a rebuild with no published package reproduced the first build byte for byte' >&2; exit 1; }
   cp "$first" "$root/published/$name"
   kept_build "$root/published" "$root/kept" | grep -Fx "Kept the published $name."
-  kept=$root/kept/rpm/$arch/$name
+  kept=$root/kept/rpm/$arch/$signed
   cmp "$first" "$kept"
   # DNF checks each package against the digest the signed metadata lists, so this install fails unless it lists these bytes.
   rpm --root "$installroot" -i "$root/rpmbuild/RPMS/$arch/cotal-1.0.0-1.$arch.rpm"
@@ -225,7 +227,7 @@ published_rpm_kept() {
   fi
   grep -Fx "The published $name is another package than this one. Nothing was built." "$root/other.log"
   [[ ! -e $root/other-build ]]
-  cp "$root/bad/rpm/$arch/$name" "$root/unsigned/$name"
+  cp "$root/bad/rpm/$arch/$signed" "$root/unsigned/$name"
   local signed_elsewhere fresh
   signed_elsewhere=$(digest_pair "$root/unsigned/$name")
   fresh=$(digest_pair "$package")
@@ -250,7 +252,7 @@ two_key_pin_refused() {
     || { printf '%s\n' 'FAIL: control: the two-key pin does not hold two public keys' >&2; exit 1; }
   mkdir "$root/two-rpmdb" "$root/two-candidate" "$root/two-empty"
   rpmkeys --dbpath "$root/two-rpmdb" --import "$two"
-  cp "$root/bad/rpm/$arch/$name" "$root/two-candidate/$name"
+  cp "$root/bad/rpm/$arch/$signed" "$root/two-candidate/$name"
   rpmkeys --dbpath "$root/two-rpmdb" --define '_pkgverify_level signature' --checksig "$root/two-candidate/$name" > /dev/null \
     || { printf '%s\n' 'FAIL: control: an rpmdb holding the two-key pin refuses the second signer' >&2; exit 1; }
   local candidate fresh
@@ -269,7 +271,7 @@ two_key_pin_refused() {
   printf '%s\n' 'PASS: a pinned key file with a second key is refused before any package, which that key would otherwise let in'
 }
 
-# Reconciling with the bucket needs the fetched packages; a path that is not a directory is refused, not read as empty.
+# Reconciling with the release needs the fetched packages; a path that is not a directory is refused, not read as empty.
 # Unreadable directories are refused too, but have no case here: these checks run as root, which reads a mode-000 directory.
 published_path_refused() {
   local package=$1 path
@@ -289,8 +291,8 @@ published_path_refused() {
   printf '%s\n' 'PASS: a published path that is missing or a file is refused, and an empty directory builds'
 }
 
-# Upload order cannot close one window: a reader that fetches the next repomd.xml before its signature lands sees the
-# previous signature beside it. DNF must refuse that pair, and read the repository again once the signature lands.
+# A deployment replaces every file in one step, but a reader makes two requests: its repomd.xml can be from one deployment and
+# the signature from the other. DNF must refuse that pair, and read the repository again once the two belong together.
 mismatched_pair_refused() {
   local package=$1 arch=$2 window=$root/window/rpm/$2/repodata
   shift 2
@@ -454,7 +456,7 @@ accepts() {
   else
     local key
     for key in "$@"; do rpmkeys --dbpath "$reader/rpmdb" --import "$key"; done
-    rpmkeys --dbpath "$reader/rpmdb" --define '_pkgverify_level signature' --checksig "$repository"/rpm/*/cotal-1.0.1-1.*.rpm \
+    rpmkeys --dbpath "$reader/rpmdb" --define '_pkgverify_level signature' --checksig "$repository"/rpm/*/packages/v1.0.1/cotal-1.0.1-1.*.signed.rpm \
       && gpg --homedir "$reader" --batch --verify "$repository"/rpm/*/repodata/repomd.xml.asc "$repository"/rpm/*/repodata/repomd.xml
   fi
 }

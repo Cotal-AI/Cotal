@@ -1307,6 +1307,23 @@ desktop_launcher_text() {
   printf '#!/bin/sh\n# Cotal app command\nexec %s "$@"\n' "$(shquote "$1")"
 }
 
+desktop_fallback_text() {
+  # Match the launcher the app writes over an earlier one: the app's command, or the kept launcher $2 once the app is gone.
+  printf '#!/bin/sh\n# Cotal app command\n# Runs the app'\''s command while the app is installed, and the launcher it replaced otherwise.\n'
+  printf 'if [ -x %s ]; then exec %s "$@"; fi\nexec %s "$@"\n' "$(shquote "$1")" "$(shquote "$1")" "$(shquote "$2")"
+}
+
+is_desktop_launcher() {
+  [ -f "$BIN_DIR/cotal" ] && [ ! -L "$BIN_DIR/cotal" ] && [ -x "$BIN_DIR/cotal" ] || return 1
+  if [ "$OS" = darwin ] && desktop_launcher_text "$1" | cmp -s - "$BIN_DIR/cotal"; then return 0; fi
+  # The app writes the folder's physical path.
+  _bin=$(cd -P "$BIN_DIR" 2>/dev/null && pwd -P) || return 1
+  for _kept in "$_bin"/.cotal-before-app.*; do
+    if [ -e "$_kept" ] && desktop_fallback_text "$1" "$_kept" | cmp -s - "$BIN_DIR/cotal"; then return 0; fi
+  done
+  return 1
+}
+
 write_desktop_launcher() (
   mkdir -p "$BIN_DIR" || exit 1
   if [ "$OS" = linux ]; then
@@ -1336,8 +1353,7 @@ use_desktop_command() {
   # The app already moved this launcher onto its own command: that is the app's cotal, not a second one.
   if [ -L "$BIN_DIR/cotal" ] && _own=$(resolved_target "$BIN_DIR/cotal") && [ -n "$_app_entry" ] && [ "$_own" = "$_app_entry" ]; then
     :
-  elif [ "$OS" = darwin ] && [ -f "$BIN_DIR/cotal" ] && [ ! -L "$BIN_DIR/cotal" ] && [ -x "$BIN_DIR/cotal" ] &&
-    desktop_launcher_text "$_app" | cmp -s - "$BIN_DIR/cotal"; then
+  elif is_desktop_launcher "$_app"; then
     :
   elif [ -e "$BIN_DIR/cotal" ] || [ -L "$BIN_DIR/cotal" ]; then
     die "This computer has two Cotal installations: the Cotal app and $(tildify "$BIN_DIR/cotal")." \

@@ -24,8 +24,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, connect as tcpConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect } from "@nats-io/transport-node";
-import { jetstreamManager, type ConsumerAPI, type ConsumerMessages, type PushConsumer } from "@nats-io/jetstream";
+import { connect, headers, PermissionViolationError } from "@nats-io/transport-node";
+import { jetstream, jetstreamManager, type ConsumerAPI, type ConsumerMessages, type PushConsumer } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import type { Bucket } from "@nats-io/kv/internal";
 import { IncompleteKvScan, isReachable, lastKvEntries, liveKvEntries, liveKvValues, walkKvEntries } from "../src/index.js";
@@ -105,6 +105,53 @@ try {
   const backing = await (await jetstreamManager(nc)).streams.info("KV_shape_small");
   check("scan keeps its backing KV stream file-backed", backing.config.storage === "file", backing.config.storage);
   check("temporary scan consumer uses native memory-backed state", scanMemory === true, { mem_storage: scanMemory ?? false });
+
+  // ── 1b. AN ENTRY THAT EXPIRES DURING THE PASS ──────────────────────────────────────────────────
+  // The broker counts what is stored when the consumer is made. An entry with a lifetime of its own can be gone before
+  // it is delivered, and then no message ever says that nothing is left behind it.
+  {
+    const jsm = await jetstreamManager(nc), js = jetstream(nc);
+    const block = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+    const expiring = async (name: string, rows: number) => {
+      const kv = await kvm.create(name, { history: 1 });
+      await jsm.streams.update(`KV_${name}`, { ...(await jsm.streams.info(`KV_${name}`)).config, allow_msg_ttl: true });
+      for (let i = 0; i < rows; i++) await kv.put(`row${i}`, enc(String(i)));
+      const h = headers();
+      h.set("KV-Operation", "DEL");
+      h.set("Nats-TTL", "1s");
+      await js.publish(`$KV.${name}.gone`, new Uint8Array(0), { headers: h });
+      return kv;
+    };
+    const scanned = async (kv: KV) => {
+      const started = Date.now();
+      const keys = await Promise.race([
+        liveKvEntries(kv, { onConsumer: () => block(2500) }).then((es) => es.map((e) => e.key).sort().join(), (e: Error) => `threw ${e.message}`),
+        wait(20_000).then(() => "still waiting"),
+      ]);
+      return { keys, ms: Date.now() - started };
+    };
+    const alone = await scanned(await expiring("expires_alone", 0)), last = await scanned(await expiring("expires_last", 2));
+    check("a pass whose only entry expires before it is delivered ends, and finds nothing", alone.keys === "", alone);
+    check("a pass whose last entry expires before it is delivered ends with every other entry", last.keys === "row0,row1", last);
+    // The broker is asked whether anything is left, and the first question fails, or it refuses every one.
+    const asking = (kv: KV, answer: (asked: number) => Error | undefined) => {
+      let asked = 0;
+      const victim = withPushConsumer(kv, (oc) => {
+        const info = oc.info.bind(oc);
+        oc.info = async (cached?: boolean) => {
+          const failure = cached ? undefined : answer(++asked);
+          if (failure) throw failure;
+          return info(cached);
+        };
+        return oc;
+      });
+      return { victim, asked: () => asked };
+    };
+    const once = asking(await expiring("expires_asked_twice", 0), (n) => n === 1 ? new Error("the request timed out") : undefined), recovered = await scanned(once.victim);
+    check("when the question whether anything is left fails, it is asked again, and the pass ends", recovered.keys === "" && once.asked() === 2, { ...recovered, asked: once.asked() });
+    const never = asking(await expiring("expires_refused", 0), () => new PermissionViolationError("denied", "publish", "$JS.API.CONSUMER.INFO")), refused = await scanned(never.victim);
+    check("when the broker refuses the question, the pass ends as incomplete, and never as a whole one", /^threw .*without reaching the end of the bucket/.test(refused.keys) && never.asked() === 1, { ...refused, asked: never.asked() });
+  }
 
   // ── 2. COLLAPSE WITH TOMBSTONES ────────────────────────────────────────────────────────────────
   const tomb = await kvm.create("tombstones", { history: 1 });

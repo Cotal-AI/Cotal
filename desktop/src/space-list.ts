@@ -1,4 +1,4 @@
-import { approvalFailure, closedApproval, launchReady, sameProvider, spacePresentation, type AccountSpace, type ComputerAccount, type ComputerSpace, type SurfaceState } from "./model";
+import { approvalFailure, closedApproval, closedApprovalView, launchReady, sameProvider, spacePresentation, type AccountSpace, type ComputerAccount, type ComputerSpace, type SurfaceState } from "./model";
 import { ROW_COPY, SURFACE_COPY, surfaceOf } from "./surface-copy";
 
 type SpaceGroup = "using" | "review" | "removed";
@@ -85,8 +85,7 @@ export function spaceItem(row: ComputerSpace | undefined, state: string, manager
   const uncertain = row.machineService === "local-state-error" || row.observed === "local-state-error";
   const review = removed || row.removalNeedsRepair || row.removal || uncertain;
   if (!review && approval !== undefined && !row.withdrawalNeeded && !row.hostingNeedsRepair && !row.serviceIdentityNeedsRepair && closedApproval(row)) {
-    const fix = approvalFailure(approval);
-    return { group: "using", word: "Needs you", text: fix.text, fix };
+    return { group: "using", ...closedApprovalView(row, state === "launch-ready", approvalFailure(approval)) };
   }
   const view = spacePresentation(row, state === "launch-ready");
   if (!review) return { group: "using", ...view };

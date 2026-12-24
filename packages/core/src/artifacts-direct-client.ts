@@ -3,8 +3,6 @@
  * one key or one range: it is used once, never logged, and never put in an error. Every failure here
  * carries the HTTP status at most.
  */
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
 import { pipeline } from "node:stream/promises";
 import { piecesOf, type ArtifactSource } from "./artifact-source.js";
 import { ARTIFACT_RANGE_MAX, type ArtifactsLink } from "./artifacts-contract.js";
@@ -25,8 +23,10 @@ export async function putToLink(link: ArtifactsLink, source: ArtifactSource): Pr
     try { yield* piecesOf(source); } catch (error) { unread = { error }; throw error; }
   };
   // `fetch` sends a stream without its length, which a store refuses, so this is a plain request. It follows
-  // no redirect.
-  const req = (new URL(link.url).protocol === "https:" ? httpsRequest : httpRequest)(link.url, {
+  // no redirect. `node:http` is loaded here because an import of it makes Node load its whole `fetch`
+  // client, 1.7 MB of heap, into every process that imports this package.
+  const { request } = new URL(link.url).protocol === "https:" ? await import("node:https") : await import("node:http");
+  const req = request(link.url, {
     method: "PUT", headers: { ...link.headers, "content-length": String(source.size) }, timeout: LINK_TIMEOUT_MS,
   });
   const answer = new Promise<number | undefined>((resolve) => {

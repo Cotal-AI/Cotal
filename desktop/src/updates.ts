@@ -6,6 +6,8 @@ export interface UpdateStatus {
   latest?: string;
   lastCheck?: string;
   lastResult: string;
+  checkFailed?: true;
+  installResult?: { kind: "retry" | "stopped" | "setup-incomplete"; version: string };
   automatic: boolean;
   notify?: boolean;
 }
@@ -85,7 +87,24 @@ export function releaseUpdateRow(release: ReleaseCheck, current: string, offered
 
 export function updateSummary(status: UpdateStatus | undefined, current: string): string {
   if (!status) return "Update information is unavailable.";
+  const install = daemonInstallResult(status);
+  if (install?.kind === "setup-incomplete") return `Cotal ${install.version} is installed, but setup didn't finish. Choose Repair to check the background service.`;
+  if (install?.kind === "stopped") return `Cotal couldn't install version ${install.version} automatically and won't try this version again. Open the release page to install it yourself.`;
+  if (install?.kind === "retry") return `Cotal couldn't install version ${install.version} automatically. It will try again.`;
   if (newerVersion(status.latest, current)) return `Version ${status.latest} is available.`;
-  if (status.lastResult.includes("failed")) return "The update check failed. Try again.";
+  // An older service only has the text a failed npm read leaves behind.
+  if (status.checkFailed || ["registry latest unavailable", "registry check unavailable", "check failed"].includes(status.lastResult)) return "The update check failed. Try again.";
   return status.lastCheck ? "You are up to date." : "Updates have not been checked yet.";
+}
+
+export function daemonInstallResult(status: UpdateStatus | undefined): UpdateStatus["installResult"] {
+  const install = status?.installResult;
+  if (install && versionPattern.test(install.version) && ["retry", "stopped", "setup-incomplete"].includes(install.kind)) return install;
+  const version = status?.lastResult.match(/^version (\d+\.\d+\.\d+) failed twice; waiting for a newer version or manual update$/)?.[1];
+  if (version && newerVersion(version, status!.current) && (!status!.latest || status!.latest === version)) return { kind: "stopped", version };
+  const installed = status?.lastResult.match(/^automatic updates paused: installed (\d+\.\d+\.\d+); reconcile failed:/)?.[1];
+  if (installed && installed === status?.current) return { kind: "setup-incomplete", version: installed };
+  if (status?.lastResult.startsWith("Windows automatic update refused:") && status.lastResult.endsWith("; retrying automatically") && status.latest && newerVersion(status.latest, status.current)) {
+    return { kind: "retry", version: status.latest };
+  }
 }

@@ -266,7 +266,7 @@ async function typedReplay(broker: HostedAuthFixture, account: HostedAuthAccount
 
 async function collisionAndReserve(broker: HostedAuthFixture, account: HostedAuthAccount, sameKey: boolean, bytes: boolean) {
   const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192,
-    ...(bytes ? { maxRetainedBytes: 49000 } : { maxRetainedMessages: 7 }) });
+    ...(bytes ? { maxRetainedBytes: 66000 } : { maxRetainedMessages: 9 }) });
   try {
     assert(policyModule && f.pinnedStore);
     const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
@@ -357,7 +357,7 @@ async function collisionAndRevision(broker: HostedAuthFixture, account: HostedAu
 }
 
 async function recoveryAck(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  for (const limit of [{ maxRetainedMessages: 7 }, { maxRetainedBytes: 49000 }]) {
+  for (const limit of [{ maxRetainedMessages: 9 }, { maxRetainedBytes: 66000 }]) {
     const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
     try {
       const original = await f.register();

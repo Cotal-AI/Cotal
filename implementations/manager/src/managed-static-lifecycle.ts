@@ -1,6 +1,6 @@
 import { drainAndClose } from "@cotal-ai/core";
 import { rmSync } from "node:fs";
-import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialerFor, DeprovisionError, addDeprovisionAccounting, type DeprovisionResourceAccounting, mintCreds, type IssuedStore, mintLifecycleUid, managedRetirementOpId, newIdentity, principalKey, provisionAgent, grantOverreach, withIssuerSession, issuedPermitsPattern, epPrincipalServeGrantRows } from "@cotal-ai/core";
+import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialerFor, DeprovisionError, addDeprovisionAccounting, type DeprovisionResourceAccounting, mintCreds, type IssuedStore, mintLifecycleUid, managedRetirementOpId, newIdentity, principalKey, provisionAgent, grantOverreach, withIssuerSession, issuedPermitsPattern, epPrincipalServeGrantRows, epRequestGrantRows } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, heldSeatRecordRemedies, materializeSecretToFile } from "@cotal-ai/workspace";
 import type { RuntimeReference } from "@cotal-ai/core";
 import { makeManagerEndpointEvictionEvidence } from "./endpoint-evict.js";
@@ -536,6 +536,22 @@ export class ManagedStaticLifecycle {
     // A seat issued before static seats served their `agent` endpoint holds no serve row, and its
     // renewal adds none (SPEC 13.15).
     const principalServe = issuedPermitsPattern(evidence.permissions.subscribe, epPrincipalServeGrantRows(space, caller).sub[0]!);
+    const selfRoute = epRequestGrantRows(space, {
+      endpoint: "manager", command: "turn-pending", target: { mode: "self" },
+      instanceId: this.managerInstanceId, instanceOnly: true,
+    }, caller)[0]!;
+    const classSelfRoute = epRequestGrantRows(space, {
+      endpoint: "manager", command: "turn-pending", target: { mode: "self" },
+    }, caller)[0]!;
+    // The Manager-controlled launch record is the affirmative proof for a new-capable seat. For
+    // retained records from before that field existed, preserve a prior pinned ceiling if one was
+    // already issued; unknown plus class-only stays class-only.
+    const managerInstanceId = a.launch.staticManagerInstanceRoutes === true ||
+      (a.launch.staticManagerInstanceRoutes === undefined &&
+        issuedPermitsPattern(evidence.permissions.publish, selfRoute) &&
+        !issuedPermitsPattern(evidence.permissions.publish, classSelfRoute))
+      ? this.managerInstanceId
+      : undefined;
     const creds = await this.deps.withIssuer((i) =>
       mintCreds(this.auth!, { id: a.id, seed: a.seed! }, "agent", {
         eventPayloads: this.config.eventPayloadsWithheld ? false : a.launch.eventPayloads,
@@ -544,6 +560,7 @@ export class ManagedStaticLifecycle {
         role: a.role,
         capabilities: a.launch.capabilities,
         ...(endpoints.length ? { endpointCapabilities: endpoints } : {}),
+        ...(managerInstanceId ? { managerInstanceId } : {}),
         lifecycleUid: a.lifecycleUid,
         principalServe,
         expiresAt: exp,

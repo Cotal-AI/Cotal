@@ -1732,6 +1732,9 @@ export async function matrixCell(options) {
     if (daemonHostedManager && !uncertain && report.managerHost?.instanceId) {
       try {
         report.managerHost.stop = await daemon('stop owned daemon-hosted Manager', ['daemon', 'service-disconnect', '--space', report.managerHost.space, '--json']);
+        // A release that names the agents first refuses without --stop-agents. An older one doesn't know that option.
+        if (report.managerHost.stop.stdout.includes('"REVIEW_REQUIRED"'))
+          report.managerHost.stop = await daemon('stop owned daemon-hosted Manager and its agents', ['daemon', 'service-disconnect', '--space', report.managerHost.space, '--stop-agents', '--json']);
         check('owned daemon-hosted Manager stop succeeds', report.managerHost.stop.exit === 0, report.managerHost.stop);
         ok(report.managerHost.stop, 'hosted agent cleanup');
         report.managerHost.diagnosticsAfterStop = archiveHostedDiagnostics({ fixture: join(root, 'native-fixture'), cotalHome, space: report.managerHost.space, output, id, stage: 'after-stop' });

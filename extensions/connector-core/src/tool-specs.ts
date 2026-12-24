@@ -8,7 +8,7 @@
  * truth, so the cotal_* surface can't drift across adapters.
  */
 import { z } from "zod";
-import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, channelInAllow, patternInAllow, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, sleepingDmNotice, isAnycastSeq, type AnycastStatus, type PresenceStatus } from "@cotal-ai/core";
+import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, channelInAllow, patternInAllow, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, sleepingDmNotice, isAnycastSeq, isBaselineSelfLifecycleCommand, type AnycastStatus, type PresenceStatus } from "@cotal-ai/core";
 import type { MeshAgent, InboxItem } from "./agent.js";
 // The neutralization and the per-item rendering live in `framing.ts`, one convention shared with
 // the auto-injected block, and are used here rather than restated. See that file for the rule.
@@ -203,7 +203,7 @@ const endpointInstanceArg = z
     catch { return false; }
   }, "instance must be a lifecycle token ([a-z0-9]{26,32})")
   .optional()
-  .describe("Optional instance id: call this one instance of the endpoint on its own rail, never another. Pass it when you were handed a command on one instance; cotal_orientation shows which. Omitted, the endpoint picks an instance.");
+  .describe("Optional instance id: call this one instance of the endpoint on its own rail, never another. Pass it when you were handed a command on one instance; cotal_orientation shows which. Omitted, a launcher-pinned Manager call uses its launcher and other calls let the endpoint pick.");
 
 /** One-line meaning of each attention mode, echoed back on set/read so the agent always sees the
  *  effect of a mode it may have set turns ago (self-visibility is the escape hatch for `focus`). */
@@ -424,7 +424,8 @@ const ENDPOINT_TOOL_SPECS: CotalToolSpecDecl[] = [
     },
     async run(agent, config, { endpoint, instance, refresh }: { endpoint: string; instance?: string; refresh?: boolean }) {
       try {
-        const instanceId = instance ?? (endpoint === "manager" && !isAuthed(config) ? config.managerInstanceId : undefined);
+        const staticManager = endpoint === "manager" && config.staticManagerInstancePinned === true;
+        const instanceId = instance ?? (staticManager || endpoint === "manager" && !isAuthed(config) ? config.managerInstanceId : undefined);
         const svc = await logicPortOf(agent).call.describeService(endpoint, { refresh, ...(instanceId !== undefined ? { instanceId } : {}) });
         const commands = [...svc.commands.values()]
           .sort((a, b) => a.command.localeCompare(b.command))
@@ -459,7 +460,8 @@ const ENDPOINT_TOOL_SPECS: CotalToolSpecDecl[] = [
     },
     async run(agent, config, { endpoint, instance, command, args, self, timeoutMs }: { endpoint: string; instance?: string; command: string; args?: Record<string, unknown>; self?: boolean; timeoutMs?: number }) {
       try {
-        const instanceId = instance ?? (endpoint === "manager" && self && !isAuthed(config) ? config.managerInstanceId : undefined);
+        const staticSelf = endpoint === "manager" && self && isBaselineSelfLifecycleCommand(command) && config.staticManagerInstancePinned === true;
+        const instanceId = instance ?? (staticSelf || endpoint === "manager" && self && !isAuthed(config) ? config.managerInstanceId : undefined);
         const r = await agent.invokeEndpoint(endpoint, command, args, { deadlineMs: timeoutMs ?? 30_000, ...(self ? { target: { mode: "self" as const } } : {}), ...(instanceId !== undefined ? { instanceId } : {}) });
         if (r.reply.ok !== true) {
           const e = r.reply.error;

@@ -446,6 +446,8 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       // Every provider call shares this one context: a call that resolved the root again could land on
       // a different `.cotal/` than the one the identity above was loaded from.
       const providerCall = { store: workspaceSecretStore(root), dir: userAuthStateDir(root, space) };
+      // For the requests up to activation only. Renewals and everything the running Manager asks use providerCall.
+      const startCall = { ...providerCall, starting: true };
       if (!provider.managerServiceAuthority)
         throw new Error(`the registered auth provider "${provider.name}" does not implement the typed manager-service authority protocol`);
       if (!provider.maintainRemoteManager)
@@ -463,14 +465,14 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       if (typeof agentBearerExchangeUrl !== "string" || !agentBearerExchangeUrl)
         throw new Error(`registered space "${space}" has no pinned public exchange URL for retained managed agents`);
       console.error(`manager startup: requesting remote authority for ${state.instanceId}`);
-      let material = await provider.managerServiceAuthority({ ...providerCall, request });
+      let material = await provider.managerServiceAuthority({ ...startCall, request });
       const actors = remoteManagerActors(state.instanceId);
       if (material.owner.length === 0 || material.instanceId !== state.instanceId || material.lifecycleUid !== state.lifecycleUid ||
           JSON.stringify(material.actors) !== JSON.stringify(actors))
         throw new Error("the host returned manager-service material for different lifecycle coordinates");
       const maintain = async (operation: RemoteManagerMaintenanceRequest["operation"], targetInstanceId: string, principals?: string[]) => {
         const maintenanceRequest = remoteManagerMaintenanceRequest(state, "cli", operation, targetInstanceId, principals);
-        const response = await provider.maintainRemoteManager!({ ...providerCall, request: maintenanceRequest });
+        const response = await provider.maintainRemoteManager!({ ...startCall, request: maintenanceRequest });
         return remoteManagerMaintenanceResult(response, maintenanceRequest, material.owner);
       };
       // The session signing key exists before registration, so the first status a verifier can
@@ -487,7 +489,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         prepareCreds: materialCredential(material, "executor", state.identities.executor),
         refreshPrepareCreds: async () => {
           const refreshed = await provider.managerServiceAuthority!({
-            ...providerCall, request: remoteManagerAuthorityRequest(state, "cli", "prepare"),
+            ...startCall, request: remoteManagerAuthorityRequest(state, "cli", "prepare"),
           });
           if (refreshed.owner !== material.owner || refreshed.instanceId !== state.instanceId ||
               refreshed.lifecycleUid !== state.lifecycleUid || JSON.stringify(refreshed.actors) !== JSON.stringify(actors))
@@ -510,7 +512,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       const registrationProof = remoteManagerRegistrationProof(material.owner, state, contractArtifacts);
       console.error(`manager startup: activating registered instance ${state.instanceId}`);
       const activate = await provider.managerServiceAuthority({
-        ...providerCall,
+        ...startCall,
         request: remoteManagerAuthorityRequest(state, "cli", "activate", { registrationProof, contractArtifacts }),
       });
       const retainedRegistrationProof = currentRegistrationProof(activate);

@@ -55,7 +55,7 @@ env:
 jobs:
   unit:
     if: ${{ github.event_name != 'workflow_dispatch' }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -259,7 +259,7 @@ jobs:
 
   live:
     if: ${{ github.event_name != 'workflow_dispatch' }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -315,7 +315,7 @@ jobs:
         run: |
           set -euo pipefail
           claude_dir="$(mktemp -d "$RUNNER_TEMP/claude-code.XXXXXX")"
-          npm install --prefix "$claude_dir" --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-code@2.1.326
+          npm install --prefix "$claude_dir" --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-code@2.1.330
           (cd "$claude_dir" && node node_modules/@anthropic-ai/claude-code/install.cjs)
           PATH="$claude_dir/node_modules/.bin:$PATH" pnpm smoke:claude-presence:live
       # Own step so a later failure cannot hide whether this suite ran. First CI execution
@@ -378,7 +378,7 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' }}
     needs: workspace-native
     name: platforms (${{ matrix.os }})
-    timeout-minutes: 25
+    timeout-minutes: 45
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

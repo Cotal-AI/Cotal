@@ -187,6 +187,79 @@ try {
   const closure = singleDocumentClosure(doc);
   const store = await contractStoreContext(storeNc, space);
   for (const value of [...table.artifactValues(), doc, closure.manifest]) await publishContractArtifact(store, contractArtifactCanonicalBytes(value));
+
+  const affinityEndpoint = "affinity-probe";
+  const affinityInstance = "p".repeat(26);
+  const affinityTable = serviceContractTable([{ name: "turn-pending", input: { type: "object" }, output: { type: "object" } }]);
+  const affinityPair = affinityTable.contracts["turn-pending"]!;
+  const affinityDoc = { urn: "ai.cotal.affinity-probe", revision: 1, attributes: [], events: [], commands: [{
+    name: "turn-pending", class: "ephemeral", targeted: true, modes: ["self"], capability: "manager.call",
+    inputDigest: affinityPair.input.closureDigest, outputDigest: affinityPair.output.closureDigest,
+  }] };
+  const affinityClosure = singleDocumentClosure(affinityDoc);
+  for (const value of [affinityDoc, affinityClosure.manifest])
+    await publishContractArtifact(store, contractArtifactCanonicalBytes(value));
+  const affinityHostId = newIdentity();
+  const affinityHostJwt = await encodeUser("affinity-fixture", fromPublic(affinityHostId.id), fromPublic(auth.account.pub), {
+    pub: { allow: [`cotal.${space}.ep.reply.${affinityEndpoint}.${affinityInstance}.1.>`] },
+    sub: { allow: [epInstanceServeFilter(space, affinityEndpoint, affinityInstance), `_INBOX_${affinityHostId.id}.>`] },
+  }, { signer: fromSeed(new TextEncoder().encode(auth.account.signingSeed)) });
+  const affinityHostCreds = new TextDecoder().decode(fmtCreds(affinityHostJwt, fromSeed(new TextEncoder().encode(affinityHostId.seed))));
+  const affinityHost = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: affinityHostCreds, tls: false }) });
+  connections.push(affinityHost);
+  affinityHost.subscribe(epInstanceServeFilter(space, affinityEndpoint, affinityInstance), { callback: (_err, msg) => {
+    const parsed = parseEpSubject(msg.subject);
+    if (parsed?.plane !== "request") return;
+    const request = msg.json<{ id: string }>();
+    const data = parsed.command === "describe"
+      ? { public: true, descriptor: { endpoint: affinityEndpoint, owner: DEV_OWNER, clusters: [{ digest: affinityClosure.closureDigest, commands: ["turn-pending"] }] } }
+      : { turns: [], notices: true };
+    affinityHost.publish(deriveReplySubject(space, parsed, { instanceId: affinityInstance, epoch: 1 }),
+      new TextEncoder().encode(JSON.stringify({ v: 1, id: request.id, ok: true, data })));
+  } });
+  await affinityHost.flush();
+  const affinityCallerId = newIdentity();
+  const affinityCallerUid = mintLifecycleUid();
+  let affinityCallerNc!: NatsConnection;
+  const affinityPublications: Array<{ command: string; route: string; instanceId?: string }> = [];
+  const affinityCaller = new CotalEndpoint({
+    space,
+    servers: SERVERS,
+    creds: await mintCreds(auth, affinityCallerId, "agent", {
+      lifecycleUid: affinityCallerUid,
+      endpointCapabilities: [
+        { endpoint: affinityEndpoint, command: "describe", instanceId: affinityInstance, instanceOnly: true },
+        { endpoint: affinityEndpoint, command: "turn-pending", instanceId: affinityInstance, instanceOnly: true, target: { mode: "self" } },
+      ],
+    }),
+    lifecycleUid: affinityCallerUid,
+    card: { name: "affinity-caller", kind: "endpoint" },
+    consume: false,
+    registerPresence: false,
+    watchPresence: false,
+    watchChannels: false,
+    onConnection(next) { affinityCallerNc = next; },
+  });
+  endpoints.push(affinityCaller);
+  affinityCaller.on("error", () => {});
+  await affinityCaller.start();
+  const affinityPublish = affinityCallerNc.publish.bind(affinityCallerNc);
+  affinityCallerNc.publish = ((subject, data, opts) => {
+    const parsed = parseEpSubject(subject);
+    if (parsed?.plane === "request" && parsed.endpoint === affinityEndpoint)
+      affinityPublications.push({ command: parsed.command, route: parsed.route, instanceId: parsed.instanceId });
+    return affinityPublish(subject, data, opts);
+  }) as NatsConnection["publish"];
+  const affinityReply = await affinityCaller.invokeService(affinityEndpoint, "turn-pending", {}, {
+    instanceId: affinityInstance, target: { mode: "self" }, deadlineMs: 4000,
+  });
+  check("an instance-pinned self call publishes describe on its exact instance rail",
+    affinityPublications[0]?.command === "describe" && affinityPublications[0].route === "inst" && affinityPublications[0].instanceId === affinityInstance,
+    affinityPublications);
+  check("an instance-pinned self call publishes its command on the same exact instance rail",
+    affinityReply.reply.ok === true && affinityPublications[1]?.command === "turn-pending" && affinityPublications[1].route === "inst" && affinityPublications[1].instanceId === affinityInstance,
+    { affinityReply, affinityPublications });
+
   const hostId = newIdentity();
   const enc = new TextEncoder();
   const hostJwt = await encodeUser("follow-fixture", fromPublic(hostId.id), fromPublic(auth.account.pub), {
