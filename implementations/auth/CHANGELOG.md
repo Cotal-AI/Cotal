@@ -1,5 +1,16 @@
 # @cotal-ai/auth
 
+## 0.225.0
+
+### Patch Changes
+
+- 2941376: Ending a platform supervisor's assignment while its material is being issued no longer leaves an active generation behind. The issuance is refused, or the end retires what it recorded.
+- 257c06e: The internal log for channel tag changes can now save its current state and clear the older entries. This log is not in use yet.
+- Updated dependencies [cb082b4]
+  - @cotal-ai/workspace@0.225.0
+  - @cotal-ai/core@0.225.0
+  - @cotal-ai/lang@0.225.0
+
 ## 0.224.7
 
 ### Patch Changes

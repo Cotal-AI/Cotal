@@ -1,5 +1,53 @@
 # cotal-ai
 
+## 0.225.0
+
+### Minor Changes
+
+- b33a1d5: On a Mac, running agents keep running when Repair makes this copy of Cotal run the background service. If a space’s agent host can’t keep its agents through the move, Repair still says which agents stop and asks first.
+- 0b42d2a: On Linux, running agents keep running when Repair makes this copy of Cotal run the background service. If a space’s agent host was started by an older version that cannot keep its agents running through the move, or the service has its own systemd override, Repair still says which agents stop and asks first.
+
+### Patch Changes
+
+- f728bdb: Closing the app during an agent app sign-in now ends that sign-in, so other agent app changes no longer wait for it. This starts once the whole background service runs this version. A sign-in that began on an older one still runs until it ends or its time is up.
+- 5d7d6be: When Open dashboard can't open the dashboard, Home now says why.
+- 67180fe: Settings says when an automatic update couldn't install or finish setup and shows what to do next.
+- 4b2969c: Disconnecting this computer from one account no longer lists or stops spaces of another account.
+- 2941376: Ending a platform supervisor's assignment while its material is being issued no longer leaves an active generation behind. The issuance is refused, or the end retires what it recorded.
+- 2159c65: When Cotal can't confirm that a space's agent host started, the app explains a prolonged wait and lets you know Cotal is still trying.
+- ebc614b: If Cotal can't read this computer's record for one account, changes from other accounts still reach this computer.
+- a9c2f7b: After you remove the desktop app on macOS or Windows, the `cotal` command it had taken over runs the npm or shell installation again, if that installation is still there. Running the shell installer again while the app is installed no longer reports two installations.
+- 5a074dc: Desktop app on macOS and Windows: when the saved update settings are damaged, Settings now says that Cotal isn't installing updates by itself and shows a "Turn on automatic updates" button. Before, it only offered "Check again", which didn't help.
+- 78ebed1: On a Mac, `cotal daemon status` now points to `cotal daemon setup` when no background service is set up, and to `cotal daemon start` when it is set up but not running.
+- 2159c65: Desktop app on Linux: when the computer's private folder for your account is missing, Cotal now tells you to sign out of the computer and sign in again. Before, it offered a Repair that couldn't work and named a shell setting.
+- 1c5d712: On Windows, Cotal says the desktop app runs the background service when it does, instead of naming a command-line install. Repair from another copy can read the app's version while that service is stopped.
+- 937f050: On Windows, the next update now removes the backup copy that an interrupted update left behind. Before, these copies stayed on disk.
+- cb082b4: Automatic updates can repair a damaged extensions list when Cotal can leave the connector files used by running agents untouched. Cotal keeps the damaged list and tells you to add any lost third-party extensions again.
+- f7d8123: On Linux, Cotal can again replace a background service whose program files are gone after the user's service manager was reloaded. Before, `cotal daemon status`, `cotal daemon install` and `cotal update --self` refused with “the loaded systemd unit does not prove the recorded source and command”.
+- fee4f08: Before moving the background service to this app, Repair lists the agents it will stop even if the old service is down. It warns you if it can't read the list.
+- a3c8c21: An agent that can't start while Cotal is being updated or moved on the computer now says so, and names the installer or Repair as the next step if that stopped partway. Before, it always told you to run the installer again.
+- 5d7d6be: Settings shows the app's version while setup is incomplete.
+- 2159c65: Settings now shows what the background service says about your account, for example that Cotal Cloud doesn't answer this computer.
+- 2159c65: Desktop app on Linux: a slow default terminal no longer delays the app each time it reads its status. Cotal still checks which terminal it can open, but in the background.
+- f0423ae: An automatic update that stops now says what stopped it. It used to say it was waiting for agents to stop, even when no agent was running.
+- 5d7d6be: On Windows, setup no longer sends you to a terminal when the background service is slow to start.
+- 67180fe: Windows Settings offers Install again after an interrupted update and keeps installer diagnostics under Details.
+- Updated dependencies [2941376]
+- Updated dependencies [257c06e]
+- Updated dependencies [cb082b4]
+- Updated dependencies [f0423ae]
+  - @cotal-ai/auth@0.225.0
+  - @cotal-ai/cli@0.225.0
+  - @cotal-ai/workspace@0.225.0
+  - @cotal-ai/connector-core@0.225.0
+  - @cotal-ai/manager@0.225.0
+  - @cotal-ai/delivery@0.225.0
+  - @cotal-ai/runtime@0.225.0
+  - @cotal-ai/registry@0.225.0
+  - @cotal-ai/core@0.225.0
+  - @cotal-ai/owner-session@0.225.0
+  - @cotal-ai/seat@0.225.0
+
 ## 0.224.7
 
 ### Patch Changes
