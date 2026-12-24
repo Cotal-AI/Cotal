@@ -180,18 +180,91 @@ try {
   const storeCreds = new TextDecoder().decode(fmtCreds(storeJwt, fromSeed(new TextEncoder().encode(storeId.seed))));
   const storeNc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: storeCreds, tls: false }) });
   connections.push(storeNc);
-  const table = serviceContractTable(["define-persona", "goal-result", "turn-pending"].map(name => ({ name, input: { type: "object" }, output: { type: "object" } })));
+  const table = serviceContractTable(["define-persona", "goal-result"].map(name => ({ name, input: { type: "object" }, output: { type: "object" } })));
   const doc = { urn: "ai.cotal.manager", revision: 1, attributes: [], events: [], commands: Object.entries(table.contracts).map(([name, pair]) => ({
-    name, class: "ephemeral", targeted: name === "turn-pending", ...(name === "turn-pending" ? { modes: ["self"] } : {}), capability: "manager.call", inputDigest: pair.input.closureDigest, outputDigest: pair.output.closureDigest,
+    name, class: "ephemeral", targeted: false, capability: "manager.call", inputDigest: pair.input.closureDigest, outputDigest: pair.output.closureDigest,
   })) };
   const closure = singleDocumentClosure(doc);
   const store = await contractStoreContext(storeNc, space);
   for (const value of [...table.artifactValues(), doc, closure.manifest]) await publishContractArtifact(store, contractArtifactCanonicalBytes(value));
+
+  const affinityEndpoint = "affinity-probe";
+  const affinityInstance = "p".repeat(26);
+  const affinityTable = serviceContractTable([{ name: "turn-pending", input: { type: "object" }, output: { type: "object" } }]);
+  const affinityPair = affinityTable.contracts["turn-pending"]!;
+  const affinityDoc = { urn: "ai.cotal.affinity-probe", revision: 1, attributes: [], events: [], commands: [{
+    name: "turn-pending", class: "ephemeral", targeted: true, modes: ["self"], capability: "manager.call",
+    inputDigest: affinityPair.input.closureDigest, outputDigest: affinityPair.output.closureDigest,
+  }] };
+  const affinityClosure = singleDocumentClosure(affinityDoc);
+  for (const value of [...affinityTable.artifactValues(), affinityDoc, affinityClosure.manifest])
+    await publishContractArtifact(store, contractArtifactCanonicalBytes(value));
+  const affinityHostId = newIdentity();
+  const affinityHostJwt = await encodeUser("affinity-fixture", fromPublic(affinityHostId.id), fromPublic(auth.account.pub), {
+    pub: { allow: [`cotal.${space}.ep.reply.${affinityEndpoint}.${affinityInstance}.1.>`] },
+    sub: { allow: [epInstanceServeFilter(space, affinityEndpoint, affinityInstance), `_INBOX_${affinityHostId.id}.>`] },
+  }, { signer: fromSeed(new TextEncoder().encode(auth.account.signingSeed)) });
+  const affinityHostCreds = new TextDecoder().decode(fmtCreds(affinityHostJwt, fromSeed(new TextEncoder().encode(affinityHostId.seed))));
+  const affinityHost = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: affinityHostCreds, tls: false }) });
+  connections.push(affinityHost);
+  affinityHost.subscribe(epInstanceServeFilter(space, affinityEndpoint, affinityInstance), { callback: (_err, msg) => {
+    const parsed = parseEpSubject(msg.subject);
+    if (parsed?.plane !== "request") return;
+    const request = msg.json<{ id: string }>();
+    const data = parsed.command === "describe"
+      ? { public: true, descriptor: { endpoint: affinityEndpoint, owner: DEV_OWNER, clusters: [{ digest: affinityClosure.closureDigest, commands: ["turn-pending"] }] } }
+      : { turns: [], notices: true };
+    affinityHost.publish(deriveReplySubject(space, parsed, { instanceId: affinityInstance, epoch: 1 }),
+      new TextEncoder().encode(JSON.stringify({ v: 1, id: request.id, ok: true, data })));
+  } });
+  await affinityHost.flush();
+  const affinityCallerId = newIdentity();
+  const affinityCallerUid = mintLifecycleUid();
+  let affinityCallerNc!: NatsConnection;
+  const affinityPublications: Array<{ command: string; route: string; instanceId?: string }> = [];
+  const affinityCaller = new CotalEndpoint({
+    space,
+    servers: SERVERS,
+    creds: await mintCreds(auth, affinityCallerId, "agent", {
+      lifecycleUid: affinityCallerUid,
+      endpointCapabilities: [
+        { endpoint: affinityEndpoint, command: "describe", instanceId: affinityInstance, instanceOnly: true },
+        { endpoint: affinityEndpoint, command: "turn-pending", instanceId: affinityInstance, instanceOnly: true, target: { mode: "self" } },
+      ],
+    }),
+    lifecycleUid: affinityCallerUid,
+    card: { name: "affinity-caller", kind: "endpoint" },
+    consume: false,
+    registerPresence: false,
+    watchPresence: false,
+    watchChannels: false,
+    onConnection(next) { affinityCallerNc = next; },
+  });
+  endpoints.push(affinityCaller);
+  affinityCaller.on("error", () => {});
+  await affinityCaller.start();
+  const affinityPublish = affinityCallerNc.publish.bind(affinityCallerNc);
+  affinityCallerNc.publish = ((subject, data, opts) => {
+    const parsed = parseEpSubject(subject);
+    if (parsed?.plane === "request" && parsed.endpoint === affinityEndpoint)
+      affinityPublications.push({ command: parsed.command, route: parsed.route, instanceId: parsed.instanceId });
+    return affinityPublish(subject, data, opts);
+  }) as NatsConnection["publish"];
+  const affinityReply = await affinityCaller.invokeService(affinityEndpoint, "turn-pending", {}, {
+    instanceId: affinityInstance, target: { mode: "self" }, deadlineMs: 4000,
+  });
+  check("an instance-pinned self call publishes describe on its exact instance rail",
+    affinityPublications[0]?.command === "describe" && affinityPublications[0].route === "inst" && affinityPublications[0].instanceId === affinityInstance,
+    affinityPublications);
+  check("an instance-pinned self call publishes its command on the same exact instance rail",
+    affinityReply.reply.ok === true && affinityPublications[1]?.command === "turn-pending" && affinityPublications[1].route === "inst" && affinityPublications[1].instanceId === affinityInstance,
+    { affinityReply, affinityPublications });
+
   const hostId = newIdentity();
   const enc = new TextEncoder();
   const hostJwt = await encodeUser("follow-fixture", fromPublic(hostId.id), fromPublic(auth.account.pub), {
     pub: { allow: [`cotal.${space}.ep.reply.manager.${IID}.1.>`, `cotal.${space}.epe.manager.${IID}.1.>`] },
-    sub: { allow: [`${epServeFilter(space, "one", "manager")} ${epClassQueueGroup("manager")}`, epInstanceServeFilter(space, "manager", IID), `_INBOX_${hostId.id}.>`] },
+    sub: { allow: [`${epServeFilter(space, "one", "manager")} ${epClassQueueGroup("manager")}`, `_INBOX_${hostId.id}.>`] },
   }, { signer: fromSeed(enc.encode(auth.account.signingSeed)) });
   const hostCreds = new TextDecoder().decode(fmtCreds(hostJwt, fromSeed(enc.encode(hostId.seed))));
   const host = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: hostCreds, tls: false }) });
@@ -204,7 +277,7 @@ try {
     goalProgressTopic({ endpoint: "manager", caller: terminalCaller, goalId })), enc.encode(JSON.stringify({
       goalId, phase: "terminal", state: "succeeded", data: { goalId },
     })));
-  const answerRequest = (_err: unknown, msg: { subject: string; json<T>(): T }) => {
+  host.subscribe(epServeFilter(space, "one", "manager"), { queue: epClassQueueGroup("manager"), callback: (_err, msg) => {
     const parsed = parseEpSubject(msg.subject);
     if (!parsed || parsed.plane !== "request") return;
     const request = msg.json<{ id: string; args?: { name?: string; goalId?: string } }>();
@@ -220,26 +293,15 @@ try {
       else terminal(goalId);
     }
     host.publish(deriveReplySubject(space, parsed, { instanceId: IID, epoch: 1 }), enc.encode(JSON.stringify({ v: 1, id: request.id, ok: true, data })));
-  };
-  host.subscribe(epServeFilter(space, "one", "manager"), { queue: epClassQueueGroup("manager"), callback: answerRequest });
-  host.subscribe(epInstanceServeFilter(space, "manager", IID), { callback: answerRequest });
+  } });
   await host.flush();
   let callerNc!: NatsConnection;
-  const resolvedOrder: string[] = [];
   let releaseFlush!: () => void, enteredFlush!: () => void;
   const flushHeld = new Promise<void>(resolve => { releaseFlush = resolve; });
   const flushEntered = new Promise<void>(resolve => { enteredFlush = resolve; });
   let holdProgress = false;
   const ep = new CotalEndpoint({ space, servers: SERVERS,
-    creds: await mintCreds(auth, id, "agent", {
-      lifecycleUid: uid,
-      capabilities: ["spawn"],
-      endpointCapabilities: [
-        { endpoint: "manager", command: "describe", instanceId: IID, instanceOnly: true },
-        { endpoint: "manager", command: "define-persona", instanceId: IID, instanceOnly: true },
-        { endpoint: "manager", command: "turn-pending", instanceId: IID, instanceOnly: true, target: { mode: "self" } },
-      ],
-    }), lifecycleUid: uid,
+    creds: await mintCreds(auth, id, "agent", { lifecycleUid: uid, capabilities: ["spawn"] }), lifecycleUid: uid,
     card: { name: "follow-caller", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
     onConnection(next) {
       callerNc = next;
@@ -258,16 +320,6 @@ try {
   endpoints.push(ep);
   ep.on("error", () => {});
   await ep.start();
-  const originalPublish = callerNc.publish.bind(callerNc);
-  callerNc.publish = ((subject, data, opts) => {
-    const parsed = parseEpSubject(subject);
-    if (parsed?.plane === "request" && parsed.endpoint === "manager" && (parsed.command === "describe" || parsed.command === "turn-pending")) resolvedOrder.push(parsed.command);
-    return originalPublish(subject, data, opts);
-  }) as NatsConnection["publish"];
-  const pinnedResolved = await ep.invokeService("manager", "turn-pending", {}, { instanceId: IID, target: { mode: "self" }, deadlineMs: 4000 });
-  check("an instance-pinned self call publishes describe before its command",
-    pinnedResolved.reply.ok === true && resolvedOrder.join() === "describe,turn-pending", { resolvedOrder, pinnedResolved });
-  mutations = 0;
   await ep.describeService("manager");
   let rebuilds = 0;
   ep.on("connection", ({ connected }: { connected: boolean }) => { if (connected) rebuilds++; });
