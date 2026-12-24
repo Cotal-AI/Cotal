@@ -97,7 +97,7 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
         const [key, row] = changes[0]!;
         if (!Object.hasOwn(snapshot.head.registrations, key)) {
           const room = registrationRoom(bound, history, head, row), authority = decisionEvidence.gate6;
-          return room === "full" ? authority ? removeForRegistration(bound, history, head, row, authority) : "unavailable"
+          return room === "full" ? authority ? removeForRegistration(bound, history, key, row, authority) : "unavailable"
             : appendRequestLog(bound, history, head, { kind: "registration", epoch: bound.epoch, ref: row.attempt }, undefined, row);
         }
         if (row.terminal && row.terminal.kind !== "stored") {

@@ -6,7 +6,8 @@ import { DiscardPolicy, JetStreamApiCodes, JetStreamApiError, PersistMode, Reten
 import type { NatsConnection } from "@nats-io/transport-node";
 import { tagAppendHeaders, isTagAttemptId } from "./tag-store-broker.js";
 import { tagRecordFits } from "./tag-store-head.js";
-import { channelTagHeadKey, decodeRegistrationHead, liveFloor, type ChannelTagAppendResult, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
+import { channelTagHeadKey, decodeRegistrationHead, liveFloor, type ChannelTagAppendResult, type Registration, type RegistrationAudit, type RegistrationHead,
+  type RegistrationSnapshot } from "./channel-tag-store.js";
 import { applyLogEvent, checkpointSlots, commonControlSlots, decodeCheckpoint, decodeLogEvent, encodeCheckpoint, encodeLogEvent, logDigest,
   promisedSlots, rawTagPolicy, transitionHeader, type RequestAllocation, type RequestCheckpoint, type RequestLogEvent } from "./channel-tag-log-records.js";
 import { channelTagTerminalGrowth, tagPolicyRevision } from "./channel-tag-terminal.js";
@@ -213,19 +214,18 @@ function checkpointRows(history: RequestLogHistory): RequestCheckpoint["rows"] {
   return [...history.rows].map(([attempt, row]) => ({ attempt, ...row }));
 }
 
-export type CheckpointLeaving = Readonly<{ attempts: ReadonlySet<string>; audit: NonNullable<RegistrationHead["audit"]> }>;
+/** The registrations that a checkpoint leaves out, and the end of the archive that holds their results. */
+type CheckpointLeaving = Readonly<{ attempts: ReadonlySet<string>; audit: RegistrationAudit }>;
 function checkpointFor(history: RequestLogHistory, leaving?: CheckpointLeaving): RequestCheckpoint {
-  const before = history.points.at(-1);
-  if (!before || !history.snapshot) throw new Error("ChannelTagTransitionUnproved: checkpoint needs a complete history");
-  if (leaving) {
-    const registrations = { ...history.snapshot.head.registrations }, rows = new Map(history.rows), floor = liveFloor(history.snapshot.head);
-    if (floor === undefined) throw new Error("ChannelTagTransitionUnproved: checkpoint needs a live floor");
-    for (const [key, row] of Object.entries(registrations)) if (leaving.attempts.has(row.attempt)) { delete registrations[key]; rows.delete(row.attempt); }
-    return { v: 1, before: { position: before.seq, id: before.id, digest: before.digest, revision: before.revision, floor: before.floor },
-      rows: checkpointRows({ ...history, rows }), head: { ...history.snapshot.head, floor, audit: leaving.audit, registrations } };
-  }
-  return { v: 1, before: { position: before.seq, id: before.id, digest: before.digest, revision: before.revision, floor: before.floor },
-    rows: checkpointRows(history), head: history.snapshot.head };
+  const point = history.points.at(-1), head = history.snapshot?.head;
+  if (!point || !head) throw new Error("ChannelTagTransitionUnproved: checkpoint needs a complete history");
+  const before = { position: point.seq, id: point.id, digest: point.digest, revision: point.revision, floor: point.floor }, rows = checkpointRows(history);
+  if (!leaving) return { v: 1, before, rows, head };
+  const floor = liveFloor(head);
+  if (floor === undefined) throw new Error("ChannelTagTransitionUnproved: checkpoint needs a live floor");
+  const stays = ({ attempt }: { attempt: string }) => !leaving.attempts.has(attempt);
+  const registrations = Object.fromEntries(Object.entries(head.registrations).filter(([, row]) => stays(row)));
+  return { v: 1, before, rows: rows.filter(stays), head: { ...head, floor, audit: leaving.audit, registrations } };
 }
 
 function pointBefore(bound: LogBinding, checkpoint: RequestCheckpoint): RequestLogPoint {

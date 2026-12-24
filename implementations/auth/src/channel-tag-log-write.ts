@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { appendRequestLog, ChannelTagStoreUnavailable, checkpointFits, checkpointRequestLog, readRequestLog, terminalFits, type LogBinding, type RequestLogHistory } from "./channel-tag-log-broker.js";
+import { appendRequestLog, ChannelTagStoreUnavailable, checkpointFits, checkpointRequestLog, readRequestLog, terminalFits,
+  type LogBinding, type RequestLogHistory } from "./channel-tag-log-broker.js";
 import { logDigest, rawTagPolicy, validateLogTerminal } from "./channel-tag-log-records.js";
 import { operationStamp } from "./channel-tag-input.js";
-import { liveFloor, recoveryRows, type ChannelTagAppendResult, type Recovery, type Registration, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
-import { auditRecord, encodeAuditRecord, putAuditRecord, readAuditArchive, type TagAuditRecord } from "./channel-tag-audit-archive.js";
+import { liveFloor, recoveryRows, type ChannelTagAppendResult, type Recovery, type Registration, type RegistrationAudit, type RegistrationHead,
+  type RegistrationSnapshot } from "./channel-tag-store.js";
+import { auditRecord, auditRecordDigest, encodeAuditRecord, putAuditRecord, readAuditArchive, type AuditSave } from "./channel-tag-audit-archive.js";
 import { publicTagSaveAudit } from "./channel-tag-save-records.js";
 import type { TagGate6Authority, TagPrerequisiteGenerations } from "./channel-tag-staging.js";
-import { tagPolicyRevision, verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
+import { tagPolicyRevision, verifiedTagTerminal, type ChannelTagTerminal, type StoredTagTerminal } from "./channel-tag-terminal.js";
 
 const ownMarkers = new WeakMap<LogBinding, { attempt: string; markerId: string }>();
 
@@ -93,92 +95,76 @@ async function recoverRow(bound: LogBinding, history: RequestLogHistory, key: st
   return state.cleanup ? history : undefined;
 }
 
-export type Removable = Readonly<{ key: string; row: Registration; record?: TagAuditRecord }>;
-function emptyStoredWork(row: Registration) {
-  if (row.terminal?.kind !== "stored") return false;
-  const { work } = row.terminal;
-  return !work.gains.length && !work.losses.length && !work.controls.length && !work.native.length
-    && work.charges.member === null && work.charges.outside === null;
-}
+/** A registration that may leave. Only a stored result has a save, and only that one is copied. */
+export type Removable = Readonly<{ key: string; row: Registration; save?: AuditSave }>;
+
+const emptyWork = ({ work }: StoredTagTerminal) => !work.gains.length && !work.losses.length && !work.controls.length && !work.native.length
+  && work.charges.member === null && work.charges.outside === null;
 
 export function removableRows(history: RequestLogHistory): Removable[] {
-  const snapshot = history.snapshot, floor = snapshot && liveFloor(snapshot.head);
-  if (!snapshot || floor === undefined) return [];
-  return [...history.rows].flatMap(([attempt, allocation]) => {
-    const row = snapshot.head.registrations[allocation.key], marker = allocation.recovery ?? allocation.marker;
-    const terminal = row && verifiedTagTerminal(row, snapshot), stamp = row && operationStamp(row.operationId);
-    if (!row || row.attempt !== attempt || stamp === undefined || stamp >= floor || terminal === "unknown"
-      || terminal?.kind === "stored" && (!marker || !emptyStoredWork(row) || !publicTagSaveAudit(row))
-      || terminal && terminal.kind !== "stop" && terminal.kind !== "unchanged" && terminal.kind !== "stored") return [];
-    const record = terminal?.kind === "stored" && marker ? auditRecord("0".repeat(64), row, marker.position + 1,
-      marker.terminalId, marker.digest) : undefined;
-    return [{ key: allocation.key, row, ...(record ? { record } : {}) }];
-  });
+  const { snapshot } = history, floor = snapshot && liveFloor(snapshot.head), removable: Removable[] = [];
+  if (!snapshot || floor === undefined) return removable;
+  for (const [attempt, { key, marker }] of history.rows) {
+    const row = snapshot.head.registrations[key], stamp = row && operationStamp(row.operationId);
+    if (row?.attempt !== attempt || stamp === undefined || stamp >= floor) continue;
+    const terminal = verifiedTagTerminal(row, snapshot);
+    if (terminal === "unknown") continue;
+    if (terminal?.kind !== "stored") removable.push({ key, row });
+    else if (marker && emptyWork(terminal) && publicTagSaveAudit(row)) {
+      removable.push({ key, row, save: { attempt, position: marker.position + 1, id: marker.terminalId, digest: marker.digest } });
+    }
+  }
+  return removable;
 }
 
-function recordFor(previous: string, removable: Removable) {
-  const marker = removable.record?.save;
-  return marker ? auditRecord(previous, removable.row, marker.position, marker.id, marker.digest) : undefined;
-}
+const auditNumber = ({ row }: Removable) => row.terminal?.kind === "stored" ? row.terminal.audit.seq : 0;
 
-export async function removeForRegistration(bound: LogBinding, history: RequestLogHistory, requested: RegistrationSnapshot["head"],
-  registration: Registration, gate: TagGate6Authority,
+/** Make room for one registration: copy the results that may leave into the archive, then land a checkpoint without their registrations. */
+export async function removeForRegistration(bound: LogBinding, history: RequestLogHistory, key: string, registration: Registration,
+  gate: TagGate6Authority,
 ): Promise<ChannelTagAppendResult> {
-  const current = history.snapshot?.head, currentAudit = current?.audit;
-  if (!current || !currentAudit) return "unavailable";
-  let leaving = removableRows(history);
-  const planFor = (rows: readonly Removable[], audit: NonNullable<RegistrationHead["audit"]>) => {
-    const floor = liveFloor(current);
-    if (floor === undefined) return undefined;
-    const attempts = new Set(rows.map(row => row.row.attempt));
-    const registrations = { ...current.registrations };
-    const added = Object.entries(requested.registrations).find(([key]) => !Object.hasOwn(current.registrations, key));
-    if (!added) return undefined;
-    const head = { ...current, floor, audit, registrations };
-    for (const row of rows) delete head.registrations[row.key];
-    return { target: { ...head, registrations: { ...head.registrations, [added[0]]: registration } },
-      leaving: { attempts, audit } };
+  const head = history.snapshot?.head, audit = head?.audit, floor = head && liveFloor(head);
+  if (!head || !audit || floor === undefined) return "unavailable";
+  const event = { kind: "registration", epoch: bound.epoch, ref: registration.attempt } as const;
+  const without = (rows: readonly Removable[], end: RegistrationAudit) => {
+    const attempts = new Set(rows.map(({ row }) => row.attempt));
+    const stays = Object.fromEntries(Object.entries(head.registrations).filter(([, row]) => !attempts.has(row.attempt)));
+    return { target: { ...head, floor, audit: end, registrations: { ...stays, [key]: registration } }, leaving: { attempts, audit: end } };
   };
-  const paperAudit = { ...currentAudit, last: currentAudit.last + leaving.filter(row => row.record).length, digest: "0".repeat(64) };
-  const paper = planFor(leaving, paperAudit);
-  if (!leaving.length || !paper || !checkpointFits(bound, history, paper.target,
-    { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, paper.leaving)) return "unavailable";
-  const archive = await readAuditArchive(bound.manager, bound.placement.account, bound.placement.space, bound.placement.incarnation,
-    currentAudit, bound.limits.maxMessageSize);
-  if (!archive) return "unavailable";
-  const byAttempt = new Map(leaving.map(row => [row.row.attempt, row]));
-  const provisional = archive.records.slice(currentAudit.last);
-  for (const record of provisional) {
-    const row = byAttempt.get(record.save.attempt), expected = row && recordFor(record.previous, row);
-    if (!expected || encodeAuditRecord(expected) !== encodeAuditRecord(record)) return "unavailable";
+  // On paper the digest is 64 zeros: the real one comes with the last copy and has the same length.
+  const helps = (rows: readonly Removable[]) => {
+    const { target, leaving } = without(rows, { ...audit, last: audit.last + rows.filter(({ save }) => save).length, digest: "0".repeat(64) });
+    return rows.length > 0 && checkpointFits(bound, history, target, event, leaving);
+  };
+  const removable = removableRows(history);
+  if (!helps(removable)) return "unavailable";
+  const { account, space, incarnation } = bound.placement;
+  const records = await readAuditArchive(bound.manager, account, space, incarnation, audit, bound.limits.maxMessageSize);
+  if (!records) return "unavailable";
+  // Copies of an earlier try follow the head's last record. Each has to be the exact record of a registration that may leave now.
+  const earlier: Removable[] = [];
+  for (const record of records.slice(audit.last)) {
+    const candidate = removable.find(({ row }) => row.attempt === record.save.attempt);
+    const expected = candidate && auditRecord(record.previous, candidate.row, candidate.save);
+    if (!candidate || !expected || encodeAuditRecord(expected) !== encodeAuditRecord(record)) return "unavailable";
+    earlier.push(candidate);
   }
   // From here a refusal may leave closed attempts and provisional copies, but no registration leaves until the checkpoint lands.
   const closed: Removable[] = [];
-  for (const row of leaving) { try { if (await gate.close(current.space, row.key, row.row.attempt) === true) closed.push(row); } catch { /* retry later */ } }
-  if (provisional.some(record => !closed.some(row => row.row.attempt === record.save.attempt))) return "unavailable";
-  leaving = closed;
-  const closedAudit = { ...currentAudit, last: currentAudit.last + leaving.filter(row => row.record).length, digest: "0".repeat(64) };
-  const closedPlan = planFor(leaving, closedAudit);
-  if (!leaving.length || !closedPlan || !checkpointFits(bound, history, closedPlan.target,
-    { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, closedPlan.leaving)) return "unavailable";
-  const copied = new Set(provisional.map(record => record.save.attempt));
-  const taken = provisional.map(record => byAttempt.get(record.save.attempt));
-  if (taken.some(row => row === undefined)) return "unavailable";
-  const rest = leaving.filter(row => row.record && !copied.has(row.row.attempt)).sort((left, right) => {
-    const leftRecord = left.record, rightRecord = right.record;
-    return leftRecord && rightRecord ? leftRecord.audit.seq - rightRecord.audit.seq : 0;
-  });
-  const ordered = [...taken.filter((row): row is Removable => row !== undefined), ...rest];
-  const audit = { ...currentAudit };
-  let digest = currentAudit.digest, position = currentAudit.last;
-  for (const row of ordered) {
-    const record = recordFor(digest, row); if (!record) return "unavailable"; position++;
-    if (!await putAuditRecord(bound.manager, current.space, bound.placement.incarnation, position, record)) return "unavailable";
-    digest = logDigest(encodeAuditRecord(record));
+  for (const candidate of removable) {
+    try {
+      if (await gate.close(space, candidate.key, candidate.row.attempt) === true) closed.push(candidate);
+    } catch { /* it stays, and a later removal asks again */ }
   }
-  audit.last = position; audit.digest = digest;
-  const finalPlan = planFor(leaving, audit);
-  if (!finalPlan) return "unavailable";
-  return checkpointRequestLog(bound, history, finalPlan.target,
-    { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, finalPlan.leaving);
+  if (!earlier.every(candidate => closed.includes(candidate)) || !helps(closed)) return "unavailable";
+  const rest = closed.filter(candidate => candidate.save && !earlier.includes(candidate)).sort((left, right) => auditNumber(left) - auditNumber(right));
+  let { last, digest } = audit;
+  for (const candidate of [...earlier, ...rest]) {
+    const record = auditRecord(digest, candidate.row, candidate.save);
+    if (!record || !await putAuditRecord(bound.manager, space, incarnation, last + 1, record)) return "unavailable";
+    last++;
+    digest = auditRecordDigest(record);
+  }
+  const { target, leaving } = without(closed, { ...audit, last, digest });
+  return checkpointRequestLog(bound, history, target, event, leaving);
 }
