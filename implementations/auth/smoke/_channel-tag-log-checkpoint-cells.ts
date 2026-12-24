@@ -1463,8 +1463,11 @@ async function firstHeadControls(broker: HostedAuthFixture, account: HostedAuthA
     const probe = await firstUse(base, "c0", { maxMessages: 12, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 });
     const created = await probe.provision(), genesis = await base.manager.streams.getMessage(probe.stream, { seq: 1 });
     assert(genesis);
-    const preliminary = firstUseFormCharges(probe, 512 * 1024, genesis), exact = preliminary.k - (512 * 1024 + Buffer.byteLength(`$KV.cotal_tag_operations_${probe.options.space}.entry.v1`) + 34);
+    const overhead = Buffer.byteLength(`$KV.cotal_tag_operations_${probe.options.space}.entry.v1`) + 34;
+    const preliminary = firstUseFormCharges(probe, 512 * 1024, genesis), exact = preliminary.k - overhead;
+    assert(exact > 0);
     const forms = firstUseFormCharges(probe, exact, genesis), bytes = forms.h + forms.k + 2 * forms.m;
+    assert.equal(forms.m, forms.k);
     assert(bytes - 1 >= forms.g + 3 * forms.m, "the first message still has its room one byte below");
     await base.manager.streams.delete(probe.stream);
     void created;
