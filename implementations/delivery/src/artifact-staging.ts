@@ -32,10 +32,8 @@ export interface StagedUpload {
   /** The store's block size when the upload began, already checked when the store was resolved. The
    *  upload is framed by this value to the end, whatever happens to the daemon's store set meanwhile. */
   blockBytes: number;
-  /** Present on a streamed upload: the hash of the bytes so far, how many full blocks were handed out to be
-   *  written, the write of block 0, all writes, which reject when one failed, and the bytes of those that have
-   *  not settled. `blocks` stays empty. */
-  streamed?: { hash: Hash; written: number; first: Promise<void>; writes: Promise<void>; unsettled: number };
+  /** Present on a streamed upload. `blocks` then stays empty. */
+  streamed?: StreamedState;
   /** Full storage blocks, then the tail block filled to `tailFill`. */
   blocks: Buffer[];
   tail: Buffer | undefined;
@@ -47,9 +45,27 @@ export interface StagedUpload {
 
 const sameCaller = (a: Caller, b: Caller): boolean => a.owner === b.owner && a.actor === b.actor && a.uid === b.uid;
 
+/** What this daemon keeps of an upload whose blocks go to the store as they fill. */
+export interface StreamedState {
+  /** Over the bytes so far. */
+  hash: Hash;
+  /** How many full blocks were handed out to be written. */
+  written: number;
+  /** The write of block 0, while it is on its way. */
+  first?: Promise<void>;
+  /** The bytes of the writes that have not settled. */
+  unsettled: number;
+  /** The bytes of the chunks that wait for block 0 before they are taken. */
+  waiting: number;
+  /** The first write that failed. */
+  failure?: { error: unknown };
+  /** Called when the last write on its way settles. */
+  idle?: () => void;
+}
 /** One full block of a streamed upload, for the store. */
 export interface StreamedBlock { index: number; bytes: Buffer }
-/** The most bytes of one streamed upload that may wait for the store's answer. A client that sends its next chunk
+/** The most bytes of one streamed upload that may wait for the store's answer: blocks on their way, and chunks that
+ *  wait for block 0. It does not bound the requests no handler has begun with. A client that sends its next chunk
  *  after the answer to the one before has at most one chunk there. */
 export const STREAM_WINDOW_BYTES = 16 * 1024 * 1024;
 /** The longest a timer can wait. */
@@ -105,7 +121,7 @@ export class StagingLedger {
 
   begin(uploadId: string, upload: Omit<StagedUpload, "id" | "streamed" | "blocks" | "tail" | "tailFill" | "received" | "nextSeq" | "timer">, streamed: boolean): void {
     this.open.set(uploadId, {
-      ...upload, id: uploadId, ...(streamed ? { streamed: { hash: createHash("sha256"), written: 0, first: Promise.resolve(), writes: Promise.resolve(), unsettled: 0 } } : {}),
+      ...upload, id: uploadId, ...(streamed ? { streamed: { hash: createHash("sha256"), written: 0, unsettled: 0, waiting: 0 } } : {}),
       blocks: [], tail: undefined, tailFill: 0, received: 0, nextSeq: 0, timer: this.lapse(uploadId, streamed ? upload.size : 0),
     });
   }
@@ -134,10 +150,10 @@ export class StagingLedger {
 
   /** Why `bytes` cannot be appended at `seq`, or `undefined` when it can. Nothing is changed. */
   appendRefusal(s: StagedUpload, seq: number, bytes: Uint8Array, maxChunk: number): AppendRefusal | undefined {
+    if (s.streamed !== undefined && tooFast(s.streamed, bytes.byteLength)) return "too-fast";
     if (seq !== s.nextSeq) return "out-of-order";
     if (bytes.byteLength === 0) return "empty";
     if (bytes.byteLength > maxChunk || s.received + bytes.byteLength > s.size) return "too-large";
-    if (s.streamed !== undefined && s.streamed.unsettled + bytes.byteLength > STREAM_WINDOW_BYTES) return "too-fast";
     return undefined;
   }
 
@@ -164,26 +180,52 @@ export class StagingLedger {
     return full;
   }
 
-  /** Hand full blocks of a streamed upload to `put`, and settle with them. The sweep finds an upload by its block
-   *  0, so no other block is sent before that one landed, and none at all when it did not. */
+  /** What a chunk of `bytes` waits for before it is taken: block 0 of its upload, while that is on its way. So a
+   *  chunk that was not taken yet can be refused without ending the upload. Undefined when there is nothing to
+   *  wait for, or when {@link appendRefusal} refuses the chunk as too fast. */
+  afterFirst(s: StagedUpload, bytes: number): Promise<void> | undefined {
+    const { streamed } = s;
+    if (streamed?.first === undefined || tooFast(streamed, bytes)) return undefined;
+    streamed.waiting += bytes;
+    const taken = (): void => { streamed.waiting -= bytes; };
+    return streamed.first.then(taken, taken);
+  }
+
+  /** Hand full blocks of a streamed upload to `put`. Settles once each of them has: rejects when one failed. The
+   *  sweep finds an upload by its block 0, so no other block is sent before that one landed, and none at all when
+   *  it did not. */
   async write(s: StagedUpload, blocks: StreamedBlock[], put: (block: StreamedBlock) => Promise<void>): Promise<void> {
     const { streamed } = s;
     if (streamed === undefined) throw new Error(`upload ${s.id} is held in memory; it has no block to write`);
-    const writes = blocks.map((block) => {
-      this.writing.add(s);
+    const one = async (block: StreamedBlock): Promise<void> => {
       streamed.unsettled += block.bytes.byteLength;
-      const write = (block.index === 0 ? put(block) : streamed.first.then(() => put(block))).finally(() => {
+      this.writing.add(s);
+      try {
+        if (block.index > 0 && streamed.first !== undefined) await streamed.first;
+        if (streamed.failure !== undefined) throw streamed.failure.error;
+        await put(block);
+      } catch (error) {
+        streamed.failure ??= { error };
+        throw error;
+      } finally {
+        if (block.index === 0) streamed.first = undefined;
         streamed.unsettled -= block.bytes.byteLength;
-        if (streamed.unsettled === 0) this.writing.delete(s);
-      });
+        if (streamed.unsettled === 0) { this.writing.delete(s); streamed.idle?.(); }
+      }
+    };
+    const writes = blocks.map((block) => {
+      const write = one(block);
       if (block.index === 0) streamed.first = write;
       return write;
     });
-    const all = Promise.all(writes).then(() => undefined);
-    streamed.writes = streamed.writes.then(() => all);
-    // A commit that waits for these writes reports the failure. Without one, only this call does.
-    streamed.writes.catch(() => undefined);
-    return all;
+    const failed = (await Promise.allSettled(writes)).find((w) => w.status === "rejected");
+    if (failed !== undefined) throw failed.reason;
+  }
+
+  /** Wait until no write of a streamed upload is on its way, and say whether every one landed. */
+  async landed(streamed: StreamedState): Promise<boolean> {
+    if (streamed.unsettled > 0) await new Promise<void>((resolve) => { streamed.idle = resolve; });
+    return streamed.failure === undefined;
   }
 
   /** Take the open upload `uploadId` for commit: it stops being addressable, and stays charged until
@@ -216,6 +258,8 @@ export class StagingLedger {
     for (const id of [...this.open.keys()]) this.drop(id);
   }
 }
+
+const tooFast = (streamed: StreamedState, bytes: number): boolean => streamed.unsettled + streamed.waiting + bytes > STREAM_WINDOW_BYTES;
 
 function release(s: StagedUpload): void {
   s.blocks = [];

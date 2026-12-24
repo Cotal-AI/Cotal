@@ -331,7 +331,9 @@ marker needs neither: the daemon puts the marker back, as described in [The inde
   loses access. The store also sees each uploader's and reader's network address.
 - The default store sets no limit on one file. The daemon holds an upload of up to 256 MiB in memory until
   its commit, and writes a larger one to the store as it arrives. The files take their size on the
-  broker's disk, which also holds the messages. Set a [storage limit](#storage-limits) to keep room for them.
+  broker's disk, which also holds the messages. A [storage limit](#storage-limits) holds down what people
+  upload, but it reserves no disk space: it counts the sizes of files, and neither the messages nor what an
+  ended upload left behind until the daemon removes it.
 - On a direct store, an upload is one request, and the store says how large one can be. A direct store that
   says nothing takes 256 MiB.
 - A reference posted on a second channel for bytes already attached on another channel, and never

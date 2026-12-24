@@ -114,21 +114,28 @@ export class ArtifactObjects implements ArtifactStoreSpace {
 
   /** The commit record, or `undefined` when the digest has no live meta. A last-by-subject direct get. */
   async stat(digest: string): Promise<ArtifactStoreRecord | undefined> {
-    const stored = await this.record(digest);
-    if (stored?.upload === undefined) this.keptUploads.delete(digest);
-    else this.keptUploads.set(digest, stored.upload);
-    return stored?.record;
+    const stored = await this.stored(digest);
+    const found = typeof stored === "string" ? undefined : stored;
+    if (found?.upload === undefined) this.keptUploads.delete(digest);
+    else this.keptUploads.set(digest, found.upload);
+    return found?.record;
   }
 
-  private async record(digest: string): Promise<{ record: ArtifactStoreRecord; upload?: string } | undefined> {
+  private async stored(digest: string): Promise<{ record: ArtifactStoreRecord; upload?: string } | "absent" | "unreadable"> {
     const m = await (await this.manager()).direct.getMessage(objectStoreStream(artifactBucket(this.space)), { last_by_subj: metaSubject(this.space, digest) });
-    if (m === null) return undefined;
+    if (m === null) return "absent";
     let o: Partial<Omit<ArtifactStoreRecord, "blocks">> & { chunks?: number; deleted?: boolean; upload?: unknown };
-    try { o = JSON.parse(m.string()); } catch { return undefined; }
-    if (o.deleted === true || o.digest !== digest || !Number.isSafeInteger(o.size) || !Number.isSafeInteger(o.chunks)
-      || typeof o.name !== "string" || typeof o.mediaType !== "string") return undefined;
-    if (o.upload !== undefined && (typeof o.upload !== "string" || !UPLOAD_ID.test(o.upload))) return undefined;
+    try { o = JSON.parse(m.string()); } catch { return "unreadable"; }
+    if (typeof o !== "object" || o === null || o.deleted === true || o.digest !== digest || !Number.isSafeInteger(o.size) || !Number.isSafeInteger(o.chunks)
+      || typeof o.name !== "string" || typeof o.mediaType !== "string") return "unreadable";
+    if (o.upload !== undefined && (typeof o.upload !== "string" || !UPLOAD_ID.test(o.upload))) return "unreadable";
     return { record: { digest, size: o.size!, blocks: o.chunks!, name: o.name, mediaType: o.mediaType }, upload: o.upload };
+  }
+
+  /** Whether the stream's leader has nothing on `subject`. A direct get can be answered by a replica that is behind. */
+  private async nothingOn(subject: string): Promise<boolean> {
+    const info = await (await this.sweeperManager()).streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: subject });
+    return Object.keys(info.state.subjects ?? {}).length === 0;
   }
 
   /** Chunk `index` of `digest`, or `undefined` when it is gone. A last-by-subject direct get. */
@@ -248,7 +255,11 @@ export class ArtifactObjects implements ArtifactStoreSpace {
       const { digest, name, mediaType, size, blocks } = record;
       return this.writeRecord(record, { digest, name, mediaType, size, chunks: blocks, upload: uploadId }, guard);
     },
-    kept: async (digest) => (await this.record(digest))?.upload,
+    record: async (digest) => {
+      const stored = await this.stored(digest);
+      if (stored === "absent") return await this.nothingOn(metaSubject(this.space, digest)) ? "absent" : "unreadable";
+      return stored === "unreadable" ? stored : { uploadId: stored.upload };
+    },
     list: async () => {
       // The caller sends no other block before block 0 landed (`StagingLedger.write`), so an upload that has any has it.
       const prefix = `$O.${artifactBucket(this.space)}.C.`;

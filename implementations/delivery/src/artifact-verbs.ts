@@ -77,11 +77,12 @@ export class DigestLocks {
 
 /** One request's view of the serve fence: checks before each write, and says `unknown` once any write
  *  of the request has started (E18). */
-function writeFence(scope: ServeScope): { guard: WriteGuard; reply: (what: string) => void } {
+function writeFence(scope: ServeScope): { guard: WriteGuard; reply: (what: string) => void; wrote: () => boolean } {
   let wrote = false;
   return {
     guard: (what) => { scope.fence.check(scope.generation, what, wrote ? "unknown" : "not-executed"); wrote = true; },
     reply: (what) => scope.fence.check(scope.generation, what, wrote ? "unknown" : "not-executed"),
+    wrote: () => wrote,
   };
 }
 
@@ -190,11 +191,22 @@ export class ArtifactVerbs {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "put-chunk");
     const args = sctx.request.args as unknown as ArtifactsPutChunkInput;
     if (this.deps.direct?.() !== undefined) throw notExecuted("failed-precondition", DIRECT.noChunks);
-    const s = this.staging.own(args.uploadId, caller);
-    if (s === undefined) throw notExecuted("not-found", `put-chunk: no upload ${args.uploadId} is staged for you; begin a new one`);
-    // Fenced before anything touches the upload: a stale handler neither appends to it nor ends it (E18).
-    scope.fence.check(scope.generation, "staging the chunk");
+    const own = (): StagedUpload => {
+      const found = this.staging.own(args.uploadId, caller);
+      if (found === undefined) throw notExecuted("not-found", `put-chunk: no upload ${args.uploadId} is staged for you; begin a new one`);
+      return found;
+    };
     const bytes = Buffer.from(args.data, "base64");
+    const first = this.staging.afterFirst(own(), bytes.byteLength);
+    if (first !== undefined) await first;
+    const s = own();
+    // Fenced before anything touches the upload: a stale handler neither appends to it nor ends it (E18).
+    const fence = writeFence(scope);
+    fence.reply("staging the chunk");
+    if (s.streamed?.failure !== undefined) {
+      this.staging.drop(args.uploadId);
+      throw notExecuted("unavailable", "put-chunk: the store did not take a chunk sent before this one; the upload is dead, begin a new one");
+    }
     // A failed chunk ends the upload and says so: there is no resume (plan section 8).
     const refused = this.staging.appendRefusal(s, args.seq, bytes, ARTIFACT_CHUNK_MAX);
     if (refused !== undefined) {
@@ -209,23 +221,22 @@ export class ArtifactVerbs {
     }
     const full = this.staging.append(s, bytes), received = s.received;
     if (s.streamed !== undefined && full.length > 0) {
-      try { await this.writeBlocks(s, full, scope); }
+      try { await this.staging.write(s, full, (block) => this.writeBlock(s, block, fence.guard)); }
       catch (e) {
         this.staging.drop(args.uploadId);
+        // The blocks of this chunk are the request's writes: once one was sent, it may have landed.
         throw new EpEnvelopeError("unavailable", `put-chunk: the store did not take the bytes (${(e as Error).message}); the upload is dead, begin a new one`,
-          undefined, e instanceof EpEnvelopeError ? e.outcome : "unknown");
+          undefined, fence.wrote() ? "unknown" : "not-executed");
       }
     }
     return { received };
   };
 
-  /** Write blocks of a streamed upload to the store. They commit nothing, so a fence refusal is `not-executed`. */
-  private writeBlocks(s: StagedUpload, blocks: StreamedBlock[], scope: ServeScope): Promise<void> {
-    return this.staging.write(s, blocks, async (b) => {
-      const { uploads } = this.stores("put-chunk").objects;
-      if (uploads === undefined) throw notExecuted("unavailable", "the space's store changed during the upload");
-      await uploads.putBlock(s.digest, s.id, b.index, b.bytes, (what) => scope.fence.check(scope.generation, what));
-    });
+  /** Write one block of a streamed upload to the store. */
+  private async writeBlock(s: StagedUpload, block: StreamedBlock, guard: WriteGuard): Promise<void> {
+    const { uploads } = this.stores("put-chunk").objects;
+    if (uploads === undefined) throw notExecuted("unavailable", "the space's store changed during the upload");
+    await uploads.putBlock(s.digest, s.id, block.index, block.bytes, guard);
   }
 
   /** The digest of a complete upload. Every block of a streamed one is in the store after this. */
@@ -235,7 +246,7 @@ export class ArtifactVerbs {
       for (const b of stagedBlocks(s)) hash.update(b);
       return `sha256:${hash.digest("hex")}`;
     }
-    await s.streamed.writes;
+    if (!await this.staging.landed(s.streamed)) throw notExecuted("failed-precondition", "put-commit: the store did not take every block of the upload; nothing was committed");
     return `sha256:${s.streamed.hash.copy().digest("hex")}`;
   }
 

@@ -82,14 +82,16 @@ export interface ArtifactStoreSpace {
 /** Uploads a store takes before their bytes are proven. A block belongs to one upload of one declared digest,
  *  and nothing reads it until {@link ArtifactStoreUploads.keep} made that upload the digest's bytes. */
 export interface ArtifactStoreUploads {
-  /** Write block `index` of `uploadId`. Create-only: the same block again succeeds, other bytes refuse. The daemon
-   *  sends no other block of an upload before its block 0 landed, so {@link list} may look for that one alone. */
+  /** Write block `index` of `uploadId`. Create-only: the same block again succeeds, other bytes refuse. `guard`
+   *  runs before the call first waits for anything. The daemon sends no other block of an upload before its
+   *  block 0 landed, so {@link list} may look for that one alone. */
   putBlock(digest: string, uploadId: string, index: number, bytes: Uint8Array, guard: ArtifactStoreGuard): Promise<void>;
   /** Write the commit record that makes the blocks of `uploadId` the bytes of `record.digest`. The caller has
    *  hashed them to it. A record already there is kept, and then the blocks of `uploadId` stay unread. */
   keep(record: ArtifactStoreRecord, uploadId: string, guard: ArtifactStoreGuard): Promise<ArtifactStoreRecord>;
-  /** The upload whose blocks are the bytes of `digest`, or undefined when no record names one. */
-  kept(digest: string): Promise<string | undefined>;
+  /** What the commit record of `digest` says: the upload whose blocks are its bytes, or none when they are stored
+   *  otherwise. `absent` only when nothing is stored in the record's place, `unreadable` for anything else. */
+  record(digest: string): Promise<{ uploadId?: string } | "absent" | "unreadable">;
   /** Every upload the store holds blocks for, kept or not. Names only, no bytes. */
   list(): Promise<{ digest: string; uploadId: string }[]>;
   /** Remove the blocks of `uploadId`. Idempotent. */

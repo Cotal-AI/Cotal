@@ -23,7 +23,7 @@
  *
  *  5. An upload the store took block by block (`ArtifactStoreSpace.uploads`) that this daemon does not hold, and
  *     that is not the one its digest's commit record names, loses its blocks. Without a commit record a stored
- *     reservation keeps them, because a commit may be between the two.
+ *     reservation keeps them, because a commit may be between the two. A record that can't be read keeps them too.
  *
  * A refused value (`artifact-index-rows.ts`) on an attachment or a reservation keeps bytes, because the
  * row it stands in for may have held them. The sweep deletes only rows of the service's own, so it keeps
@@ -187,9 +187,9 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   for (const { digest, uploadId } of await uploads.list()) {
     await deps.locks.run(digest, async () => {
       if (holdsUpload(uploadId)) return;
-      const kept = await uploads.kept(digest);
-      if (kept === uploadId) return;
-      if (kept === undefined && (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some(isStored)) return;
+      const record = await uploads.record(digest);
+      if (record === "unreadable" || (record !== "absent" && record.uploadId === uploadId)) return;
+      if (record === "absent" && (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some(isStored)) return;
       await uploads.remove(digest, uploadId, deps.fence);
       report.uploadsRemoved++;
     });
