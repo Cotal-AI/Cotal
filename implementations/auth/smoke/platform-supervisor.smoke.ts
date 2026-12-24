@@ -291,7 +291,7 @@ try {
       await service!.endPlatformSupervisorAssignment!(racer);
       const inside = !settled;
       const outcome = await issuing;
-      if (outcome !== "issued" && outcome !== `platform supervisor assignment for owner ${racer} has ended`
+      if (outcome !== "issued" && outcome !== `platform supervisor assignment for owner ${racer} has ended; its lifecycle has ended and material issued under it authorizes nothing`
         // The end took the gate before the prepare created or read it.
         && !outcome.includes(`found the manager gate for instance ${identity.instanceId} retired`) && !outcome.includes(`the row ${epgateKey("manager", identity.instanceId)} exists with FOREIGN content`)
         // The end's first walk aborted a generation the prepare had staged and not released.
