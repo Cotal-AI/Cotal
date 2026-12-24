@@ -821,6 +821,8 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
         const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector,
           withExclusiveSelection: run => run(() => owner) });
         const live = { ...f, authority: { ...f.authority, owner, store: other } };
+        const allocation = (await secondHistory(f)).rows.get(original.attempt);
+        assert(allocation);
         if (overtaken) {
           await appendControl(other);
           const before = await f.read();
@@ -829,12 +831,17 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
           assert((await f.read()).position > before.position + 1, "the overtaken marker needs a checkpoint before registration");
           assert.equal((await firstRetained(f)).kind, "checkpoint");
         } else {
-          const before = await f.read();
-          assert.deepEqual(await submitAs(live, `${kind}-blocked`, operationId.replace(/1$/, "2"), expected), reply(`${kind}-blocked`, "V"));
-          assert.deepEqual(await f.read(), before);
+          const marker = allocation.recovery ?? allocation.marker;
+          assert(marker);
+          const result = await submitAs(live, `${kind}-drained`, operationId.replace(/1$/, "2"), expected);
+          assert.equal(result.kind, "registered");
+          const first = await firstRetained(f), after = await secondHistory(f);
+          assert.deepEqual(after.rows.get(original.attempt), allocation);
+          assert.deepEqual(first, { position: marker.position + 1, kind: "checkpoint" });
         }
       } finally { await f.close(); }
     }
+    await runningOpenMarker(broker, account, kind);
   }
   const f = await fixture(broker, account, { capacity: 8, maxRetainedMessages: 9 });
   try {
@@ -846,21 +853,93 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
     const store = f.pinnedStore;
     assert(store);
     await withholdAndDrain(f, "terminal", async () => { assert.equal(await recoverChannelTagEntries(store, ticket), "owed"); });
+    const marker = (await secondHistory(f)).rows.get(original.attempt)?.recovery;
+    assert(marker);
     const state = (await f.manager.streams.info(f.stream)).state, nc = f.writer.nc, request = nc.request;
-    let publishes = 0;
+    let checkpoints = 0;
     nc.request = function(subject, data, options) {
-      if (subject === f.subject) publishes++;
+      if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:")) checkpoints++;
       return request.call(this, subject, data, options);
     };
     try {
       const snapshot = await store.read();
       assert(snapshot);
+      const owner = "fixture-successor";
+      assert(policyModule);
+      const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector,
+        withExclusiveSelection: run => run(() => owner) });
+      const live = { ...f, authority: { ...f.authority, owner, store: other } };
+      assert.deepEqual(await submitAs(live, "dead-end", operation(110), "7"), reply("dead-end", "V"));
+      const witness = f.placementAuthority.witness;
+      f.placementAuthority.beforeAccept = async cut => {
+        if (cut.kind !== "checkpoint") return;
+        f.placementAuthority.beforeAccept = undefined;
+        witness.restore({ ...witness.snapshot(), drained: [] });
+      };
       assert.equal(await store.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 }), "unavailable");
-      assert.deepEqual(await f.call(person, "submit", "dead-end", operation(110), "7"), reply("dead-end", "V"));
+      assert.equal(checkpoints, 0);
+      const time = f.placementAuthority.read();
+      assert(time);
+      witness.certifyDrained(marker.position + 1, time.epoch);
+      const moved = await store.read();
+      assert(moved);
+      assert.equal(await store.append(moved, { ...moved.head, fence: moved.head.fence + 1 }), "moved");
+      const retry = await store.read();
+      assert(retry);
+      assert.equal(await store.append(retry, { ...retry.head, fence: retry.head.fence + 1 }), "landed");
       assert.equal(await recoverChannelTagEntries(store, ticket), "owed");
     } finally { nc.request = request; }
-    assert.equal(publishes, 0);
-    assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, state.last_seq);
+    assert.equal(checkpoints, 1);
+    assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, state.last_seq + 2);
+    const row = (await secondHistory(f)).rows.get(original.attempt);
+    assert(row);
+    assert.equal(row.recovery?.position, marker.position);
+    assert.equal(row.slots, 3);
+  } finally { await f.close(); }
+}
+
+async function runningOpenMarker(broker: HostedAuthFixture, account: HostedAuthAccount,
+  kind: "prepare" | "prepare-save" | "recovery",
+) {
+  const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 12 });
+  try {
+    assert(policyModule && f.pinnedStore);
+    const expected = kind === "prepare" ? "9007199254740992" : "7";
+    const original = await f.register(person, expected), basis = await pin(f), owner = "fixture-running-successor";
+    if (kind === "recovery") {
+      f.loseOwner();
+      assert.equal((await decide(f, original, basis)).kind, "unresolved");
+    }
+    const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector,
+      withExclusiveSelection: run => run(() => owner) });
+    const live = { ...f, authority: { ...f.authority, owner, store: other } };
+    const resultCut = kind === "prepare" ? "terminal" : kind === "prepare-save" ? "save" : "abort";
+    let checkpoints = 0;
+    const nc = f.writer.nc, request = nc.request;
+    nc.request = function(subject, data, options) {
+      if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:")) checkpoints++;
+      return request.call(this, subject, data, options);
+    };
+    f.placementAuthority.beforeAccept = async cut => {
+      if (cut.kind !== resultCut) return;
+      f.placementAuthority.beforeAccept = undefined;
+      assert.deepEqual(await submitAs(live, `${kind}-running`, operation(120), expected), reply(`${kind}-running`, "V"));
+      assert.equal(checkpoints, 0);
+    };
+    try {
+      if (kind === "recovery") {
+        const ticket = f.abandoned.at(-1);
+        assert(ticket);
+        await recoverChannelTagEntries(f.pinnedStore, ticket);
+      } else {
+        const result = await decide(f, original, basis);
+        assert(["stored", "stopped"].includes(result.kind));
+      }
+    } finally { nc.request = request; f.placementAuthority.beforeAccept = undefined; }
+    const rows = await secondHistory(f), allocation = rows.rows.get(original.attempt), last = rows.points.at(-1);
+    const marker = allocation?.recovery ?? allocation?.marker;
+    assert(marker && last);
+    assert.equal(last.seq, marker.position + 1);
   } finally { await f.close(); }
 }
 
@@ -1043,7 +1122,7 @@ export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAc
       await refusedCheckpointForms(broker, account);
       await refusedInfoTotals(broker, account);
     }],
-    ["an open Save marker prevents checkpointing for another registration", () => openMarkerBlocksCheckpoint(broker, account)],
+    ["an open marker keeps its next position while its result can still arrive", () => openMarkerBlocksCheckpoint(broker, account)],
   ] as const;
 }
 

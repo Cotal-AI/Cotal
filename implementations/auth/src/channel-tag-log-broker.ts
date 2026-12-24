@@ -353,7 +353,7 @@ function targetFitsCheckpoint(bound: LogBinding, history: RequestLogHistory, hea
 export async function checkpointRequestLog(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead,
   target: RequestLogEvent, nonce = randomUUID(),
 ): Promise<ChannelTagAppendResult> {
-  if (target.kind !== "registration" && target.kind !== "control" || newestOpenMarker(history)) return "unavailable";
+  if (target.kind !== "registration" && target.kind !== "control") return "unavailable";
   const previous = history.points.at(-1);
   if (!previous || !history.snapshot) return "unavailable";
   const checkpoint = checkpointFor(history), event = { kind: "checkpoint" as const, epoch: bound.epoch };
@@ -370,6 +370,8 @@ export async function checkpointRequestLog(bound: LogBinding, history: RequestLo
   logTime(bound);
   const result = await bound.proofs.authority.accept({ kind: "checkpoint", epoch: bound.epoch, at: checkpoint.head.now,
     floor: liveFloor(checkpoint.head) ?? checkpoint.head.floor }, async (): Promise<ChannelTagAppendResult> => {
+    // A newest open marker needs the next position, so a checkpoint takes it only when that result is proved not to come.
+    if (newestOpenMarker(history) && !bound.proofs.witness.excludes(point.seq, bound.epoch)) return "unavailable";
     if (!bound.proofs.witness.begin(previous, point)) return "unknown";
     try {
       const ack = await bound.manager.jetstream().publish(bound.subject, body, { headers: header, retries: 1 });
@@ -385,7 +387,7 @@ export async function checkpointRequestLog(bound: LogBinding, history: RequestLo
     }
   });
   if (result === "authority") return "unavailable";
-  if (result === "moved") return result;
+  if (result === "moved" || result === "unavailable") return result;
   try {
     const fresh = await readRequestLog(bound);
     return fresh.points.some(candidate => candidate.seq > previous.seq) ? "moved" : "unknown";
