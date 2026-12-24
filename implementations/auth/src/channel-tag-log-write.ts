@@ -87,10 +87,17 @@ export async function removeForRegistration(bound: LogBinding, history: RequestL
   const current = history.snapshot?.head, currentAudit = current?.audit;
   if (!current || !currentAudit) return "unavailable";
   let leaving = removableRows(history);
+  const targetAfter = (rows: readonly Removable[]) => {
+    const registrations = { ...requested.registrations };
+    for (const row of rows) delete registrations[row.key];
+    const floor = liveFloor(current);
+    return floor === undefined ? undefined : { ...requested, floor, registrations };
+  };
   const paperAudit = { ...currentAudit, last: currentAudit.last + leaving.filter(row => row.record).length, digest: "0".repeat(64) };
   const paper = { attempts: new Set(leaving.map(row => row.row.attempt)), audit: paperAudit };
-  if (!leaving.length
-    || !checkpointFits(bound, history, requested, { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, paper)) return "unavailable";
+  const paperTarget = targetAfter(leaving);
+  if (!leaving.length || !paperTarget
+    || !checkpointFits(bound, history, paperTarget, { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, paper)) return "unavailable";
   const archive = await readAuditArchive(bound.manager, bound.placement.account, bound.placement.space, bound.placement.incarnation,
     currentAudit, bound.limits.maxMessageSize);
   if (!archive) return "unavailable";
@@ -117,9 +124,10 @@ export async function removeForRegistration(bound: LogBinding, history: RequestL
   }
   audit.last = position; audit.digest = digest;
   const leavingPlan = { attempts, audit };
-  if (!leaving.length || !checkpointFits(bound, history, requested,
+  const target = targetAfter(leaving);
+  if (!leaving.length || !target || !checkpointFits(bound, history, target,
     { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, leavingPlan)) return "unavailable";
-  return checkpointRequestLog(bound, history, requested, { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, leavingPlan);
+  return checkpointRequestLog(bound, history, target, { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, leavingPlan);
 }
 
 async function recoverRow(bound: LogBinding, history: RequestLogHistory, key: string, row: Registration,

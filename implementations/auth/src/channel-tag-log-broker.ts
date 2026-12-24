@@ -398,9 +398,13 @@ function checkpointPlan(bound: LogBinding, history: RequestLogHistory, head: Reg
   try { decoded = startCheckpoint(bound, encoded, 1, body.byteLength + Buffer.byteLength(encodedHeader) + bound.overhead); }
   catch { return undefined; }
   const rows = new Map(checkpoint.rows.map(({ attempt, ...allocation }) => [attempt, allocation]));
+  const capacityHead = target.kind === "registration" && checkpoint.head.capacity !== null
+    && Object.keys(head.registrations).length > checkpoint.head.capacity
+    ? { ...checkpoint.head, capacity: Object.keys(head.registrations).length } : checkpoint.head;
+  const capacityTarget = capacityHead === checkpoint.head ? head : { ...head, capacity: capacityHead.capacity };
   if (!isDeepStrictEqual(decoded.rows, rows) || !isDeepStrictEqual(decoded.snapshot?.head, checkpoint.head)
     || !fits(bound, { ...history, rows }, body, encodedHeader, event)
-    || !targetFitsCheckpoint(bound, history, head, target, checkpoint, point, body, encodedHeader)) return undefined;
+    || !targetFitsCheckpoint(bound, history, capacityTarget, target, { ...checkpoint, head: capacityHead }, point, body, encodedHeader)) return undefined;
   return { checkpoint, event, id, body, header, point };
 }
 
