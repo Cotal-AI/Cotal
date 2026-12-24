@@ -626,20 +626,8 @@ try {
     check("a mode chosen at the TUI shows as pending plan on the next read, and moves options.seq",
       opt(tui, "collaboration-mode")?.pending === "plan" && (seqOf() ?? -1) > (seqBeforeTui ?? -1), [tui, seqBeforeTui, seqOf()]);
 
-    // The owner's mode survives an app-server restart: it is reapplied before any turn.
+    // Keep plan selected for the later restart, which also proves permissions survive it.
     await call("set-option", { id: "collaboration-mode", value: "plan" });
-    const mark2 = fakeEntries().length;
-    writeFileSync(`${fakeLog}.crash`, "");
-    await until(() => fakeEntries().slice(mark2).filter((e) => e.method === "thread/settings/update").length >= 2, 30_000);
-    const tail2 = fakeEntries().slice(mark2);
-    const restarted2 = tail2.findIndex((e) => e.method === "thread/resume" && e.params?.threadId === "t_skills");
-    const modeAgain = tail2.findIndex((e, i) => i > restarted2 && e.method === "thread/settings/update" && (e.params as { collaborationMode?: unknown })?.collaborationMode !== undefined);
-    const firstTurn2 = tail2.findIndex((e, i) => i > restarted2 && e.method === "turn/start");
-    check("after a restart, the host sends the plan mode to the resumed thread before any turn/start",
-      restarted2 >= 0 && modeAgain > restarted2 && (firstTurn2 < 0 || firstTurn2 > modeAgain), tail2.map((e) => e.method ?? e.ev));
-    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
-    const reborn2 = await optionsNow();
-    check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
 
     // permissions command: one bounded setting per native write, queued while busy.
     const permissionsBefore = updates().length;
@@ -678,19 +666,25 @@ try {
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
     const permissionsRestartAt = fakeEntries().length;
     writeFileSync(`${fakeLog}.crash`, "");
-    await until(() => fakeEntries().slice(permissionsRestartAt).filter((e) => e.method === "thread/settings/update").length >= 2, 30_000);
+    await until(() => fakeEntries().slice(permissionsRestartAt).filter((e) => e.method === "thread/settings/update").length >= 3, 30_000);
     const permissionsRestart = fakeEntries().slice(permissionsRestartAt);
     const permissionsResume = permissionsRestart.findIndex((e) => e.method === "thread/resume");
     const permissionsWrites = permissionsRestart
       .map((e, i) => ({ e, i }))
       .filter(({ e, i }) => i > permissionsResume && e.method === "thread/settings/update");
     const permissionsFirstTurn = permissionsRestart.findIndex((e, i) => i > permissionsResume && e.method === "turn/start");
+    const modeAgain = permissionsWrites.find(({ e }) => e.params?.collaborationMode !== undefined);
+    check("after a restart, the host sends the plan mode to the resumed thread before any turn/start",
+      permissionsResume >= 0 && modeAgain !== undefined && (permissionsFirstTurn < 0 || modeAgain.i < permissionsFirstTurn),
+      permissionsRestart.map((e) => ({ method: e.method, params: e.params })));
     check("after a restart, the host reapplies both permissions settings before any turn starts",
       permissionsResume >= 0 && permissionsWrites.some(({ e }) => e.params?.approvalPolicy === "on-request")
       && permissionsWrites.some(({ e }) => same(e.params?.sandboxPolicy, { type: "readOnly" }))
       && (permissionsFirstTurn < 0 || permissionsWrites.every(({ i }) => i < permissionsFirstTurn)),
       permissionsRestart.map((e) => ({ method: e.method, params: e.params })));
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
+    const reborn2 = await optionsNow();
+    check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
     const badPermissionsAt = updates().length;
     const badPermissions = await run({ target: "command", name: "permissions", args: "anything everywhere" });
     check("the permissions command refuses an unlisted profile before Codex is asked",
