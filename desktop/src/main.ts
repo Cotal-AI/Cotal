@@ -25,7 +25,7 @@ import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type S
 import { OPEN_ROW_LABEL, ROW_COPY, SURFACE_COPY, SURFACE_DOT, removeConfirmationCopy, surfaceOf, type SurfaceCause } from "./surface-copy";
 import { cancelRemoval, changedDisconnect, confirmRemoval, disconnectAgentsCopy, disconnectReviewFailure, keepRemovalConfirmation, readDisconnectReview, removalHasFocus, reviewedDisconnect, type DisconnectReview } from "./remove-confirmation";
 import type { ReviewedDisconnect } from "./model";
-import { bindServiceManagement, clearServiceReview, describeWarning, readServiceLines, renderServiceManagement, servicePowerShown, stopPreviewCopy, warnsOfHistory, type ServiceLine } from "./service-manage";
+import { bindServiceManagement, clearServiceReview, describeWarning, readServiceLines, renderServiceManagement, servicePowerShown, stoppedNotice, stopPreviewCopy, warnsOfHistory, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
 import { beginActionProgress, hasPressedControl, progressCopy, showActionProgress, trackActionControls, waitForAction } from "./action-progress";
@@ -680,8 +680,10 @@ function clearStopReview(): void {
   stopRefusal = undefined;
   el("service-confirm-agents").replaceChildren();
 }
+/** A service that does not answer can still be stopped. */
+function serviceStoppable(): boolean { return serviceStatus?.state === "ready" || servicePowerShown()?.stop === true; }
 function renderServiceControls(): void {
-  const canStop = serviceStatus?.state === "ready";
+  const canStop = serviceStoppable();
   const disabled = busy || loginActive || setupActive || appApplyRunning;
   const shown = servicePowerShown();
   const retry = stopRefusal?.action === "stop" ? stopRefusal : undefined;
@@ -2748,7 +2750,7 @@ function selectView(id: string, showAppsProgress = false): void {
   if (activeView === "view-settings" && appUpdaterConfigured()) void readUpdatePolicy(true).then(() => renderSettings());
 }
 async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<void> {
-  if (busy || loginActive || setupActive || appApplyRunning || servicePowerUnknown === "stop" || !lines && serviceStatus?.state !== "ready") return;
+  if (busy || loginActive || setupActive || appApplyRunning || servicePowerUnknown === "stop" || !lines && !serviceStoppable()) return;
   clearServiceReview();
   selectView("view-settings");
   const review = stopReviewGeneration;
@@ -2793,7 +2795,7 @@ async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<vo
       return;
     }
     if (review === stopReviewGeneration) selectView("view-connection");
-    clearDetails(); notice("");
+    clearDetails(); notice(stoppedNotice(result));
     serviceAvailability = "stopped";
     refreshAfterAction = !watchActive;
   });
