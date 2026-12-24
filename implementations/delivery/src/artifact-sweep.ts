@@ -21,7 +21,7 @@
  *     missing holds its digest too, from one scan of the channel rows before these passes. A store that
  *     takes bytes directly runs its own passes here instead (`artifact-direct-sweep.ts`), claim first.
  *
- *  5. An upload the store took block by block (`ArtifactStoreSpace.uploads`) that this daemon no longer holds, and
+ *  5. An upload the store took block by block (`ArtifactStoreSpace.uploads`) that this daemon does not hold, and
  *     that is not the one its digest's commit record names, loses its blocks. Without a commit record a stored
  *     reservation keeps them, because a commit may be between the two.
  *
