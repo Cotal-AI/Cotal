@@ -1,5 +1,15 @@
 # @cotal-ai/cli
 
+## 0.227.1
+
+### Patch Changes
+
+- c07a36d: On a Mac with no background service set up, `cotal update --self` in the desktop app finishes as soon as the new version is installed and exits 0. It no longer waits two minutes for a background service that isn't there and then reports the update as not confirmed.
+- @cotal-ai/core@0.227.1
+  - @cotal-ai/owner-session@0.227.1
+  - @cotal-ai/seat@0.227.1
+  - @cotal-ai/workspace@0.227.1
+
 ## 0.227.0
 
 ### Patch Changes

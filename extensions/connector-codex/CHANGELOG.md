@@ -1,5 +1,12 @@
 # @cotal-ai/connector-codex
 
+## 0.227.1
+
+### Patch Changes
+
+- 4921086: Remote composers can switch a Codex thread with its `model` command. The connector checks Codex's live model catalog and updates the loaded thread through the app-server instead of typing into its composer.
+- 4921086: Remote composers can change one Codex permission with its `permissions` command. The connector checks the approval policy or sandbox against the launch limits before updating the loaded thread through the app-server.
+
 ## 0.227.0
 
 ### Minor Changes
