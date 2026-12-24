@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { isDeepStrictEqual } from "node:util";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import type { DecisionCut } from "../src/channel-tag-gates.js";
 import { transitionHeader } from "../src/channel-tag-log-records.js";

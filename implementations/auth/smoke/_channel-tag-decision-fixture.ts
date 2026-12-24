@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { connect } from "@nats-io/transport-node";
 import { DiscardPolicy, RetentionPolicy, StorageType, jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
@@ -14,7 +14,6 @@ import { openChannelTagEntryStore, type AbandonedAppend, type ChannelTagAppendRe
 import { tagAppendHeaders } from "../src/tag-store-broker.js";
 import { transitionHeader } from "../src/channel-tag-log-records.js";
 import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
-import { initialAuditDigest, normalizeAuditCreated } from "../src/channel-tag-audit-archive.js";
 
 export const person = { kind: "person", id: "u_aaaaaaaaaaaaaaaaaaaaaaaaaa" } as const;
 export const agent = { kind: "agent", lifecycle: "a".repeat(26) } as const;
@@ -139,9 +138,10 @@ type Seed = { policy?: PolicySeed; capacity?: number; maxHeadBytes?: number; max
   evidence?: Partial<ChannelTagDecisionEvidence>; base?: Partial<Base>; privateSave?: true; duplicateWindow?: number; maxAuditBytes?: number };
 export const auditLimitFor = (seed?: Seed) => seed?.maxAuditBytes ?? 48 * 1024 * 1024;
 export async function fixtureAudit(manager: JetStreamManager, account: string, space: string, incarnation: string) {
-  const info = await manager.streams.info(`KV_cotal_tag_audit_${space}`), created = normalizeAuditCreated(info.created);
-  assert(created);
-  return { created, last: 0, digest: initialAuditDigest(account, space, incarnation, created) };
+  // Worked out here and not with the product's own functions, so that a cell can compare against it.
+  const info = await manager.streams.info(`KV_cotal_tag_audit_${space}`), [seconds, fraction = ""] = info.created.slice(0, -1).split(".");
+  const created = `${seconds}.${fraction.padEnd(9, "0")}Z`;
+  return { created, last: 0, digest: createHash("sha256").update(JSON.stringify([account, space, incarnation, created])).digest("hex") };
 }
 export function limitsFor(seed?: Seed) {
   return { maxMessages: seed?.maxRetainedMessages ?? 64, maxBytes: seed?.maxRetainedBytes ?? 48 * 1024 * 1024,
