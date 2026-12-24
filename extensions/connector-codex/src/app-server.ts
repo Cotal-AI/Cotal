@@ -40,6 +40,7 @@ import { closeSync, constants as fsConstants, openSync, rmSync, writeSync } from
 import { join } from "node:path";
 import WebSocket from "ws";
 import type { PresenceCondition, TurnImage } from "@cotal-ai/core";
+import type { OptionWriteLifecycle } from "@cotal-ai/connector-core";
 import { codexCondition } from "./agui-map.js";
 import {
   AppServerRpcError,
@@ -586,13 +587,24 @@ export class AppServerDriver extends EventEmitter {
     this.emit("settingsChanged");
   }
 
-  /** Write one thread permission and keep the owner's choice for a restarted app-server. */
-  async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[]): Promise<void> {
+  /** Write one thread permission, keep it for restart, and report a late reply to its lane record. */
+  async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[], lifecycle?: OptionWriteLifecycle): Promise<void> {
     if (!this.threadId) throw new Error("thread not started");
     const choices = remember === undefined ? [] : Array.isArray(remember) ? remember : [remember], prior = choices.map(({ id }) => [id, this.chosenWidening.get(id)] as const);
     for (const choice of choices) this.chosenWidening.set(choice.id, choice.fields);
-    try { await this.request("thread/settings/update", { threadId: this.threadId, ...fields }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => { if (error) restoreWidening(this.chosenWidening, choices, prior); } }); }
-    catch (e) { if (e instanceof AppServerRpcError) restoreWidening(this.chosenWidening, choices, prior); throw e; }
+    try {
+      await this.request("thread/settings/update", { threadId: this.threadId, ...fields }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => {
+        if (error) restoreWidening(this.chosenWidening, choices, prior);
+        lifecycle?.settled();
+      } });
+      lifecycle?.settled();
+    } catch (e) {
+      if (e instanceof AppServerRpcError) {
+        restoreWidening(this.chosenWidening, choices, prior);
+        lifecycle?.settled();
+      } else lifecycle?.unknown();
+      throw e;
+    }
   }
 
   /** Reapply the owner's permission choices before a restarted thread runs. */

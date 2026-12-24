@@ -14,7 +14,7 @@
  * seat's app-server reports about its MCP servers, plugins and skills, sessions, tasks, account and
  * hooks (see native.ts).
  */
-import { CommandRefused, type CommandDispatcher } from "@cotal-ai/connector-core";
+import { CommandRefused, OptionRefused, trackedWriteRefusal, type CommandDispatcher, type OptionWriteLifecycle } from "@cotal-ai/connector-core";
 import type { CommandEntry } from "@cotal-ai/core";
 import { AppServerRpcError, CompactRefused, type AppServerDriver, type CodexSkill } from "./app-server.js";
 import { listModelChoices } from "./model-choices.js";
@@ -49,7 +49,7 @@ function modelArgs(args: string): { model: string; effort?: string } {
   return { model: words[0]!, ...(words[1] ? { effort: words[1] } : {}) };
 }
 
-async function setPermissions(host: ThreadHost, policy: FixedPolicy, args: string): Promise<string> {
+function permissionArgs(policy: FixedPolicy, args: string): { setting: CodexWideningId; value: string } {
   const [id, value, extra] = args.trim().split(/\s+/).filter(Boolean);
   const setting: CodexWideningId | undefined = id === "approval-policy" || id === "sandbox" ? id : undefined;
   if (!setting || !value || extra)
@@ -59,9 +59,13 @@ async function setPermissions(host: ThreadHost, policy: FixedPolicy, args: strin
     throw new CommandRefused("failed-precondition", "Codex's permissions command takes approval-policy <value> or sandbox <value>");
   const reason = writeRefusal(policy, setting, value);
   if (reason) throw new CommandRefused("failed-precondition", `Codex's ${setting} cannot be set to ${value}: ${reason}`);
+  return { setting, value };
+}
+
+async function setPermissions(host: ThreadHost, setting: CodexWideningId, value: string, lifecycle: OptionWriteLifecycle): Promise<string> {
   const fields = settingsWrite(setting, value);
   try {
-    await host.writeSettings(fields, { id: setting, fields });
+    await host.writeSettings(fields, { id: setting, fields }, lifecycle);
   } catch (e) {
     if (e instanceof AppServerRpcError) throw new CommandRefused("failed-precondition", `Codex refused the permissions: ${e.message}`);
     throw e;
@@ -135,7 +139,15 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
           return { turn: false, output: `Codex now runs ${switched.model}${switched.variant ? ` at ${switched.variant} effort` : ""}.` };
         }
         if (name === CODEX_PERMISSIONS.name) {
-          const set = await nativeCommand(() => setPermissions(host(), policy, args));
+          const { setting, value } = permissionArgs(policy, args);
+          let set: string;
+          try {
+            set = await options.trackedWrite(setting, value, (lifecycle) => setPermissions(host(), setting, value, lifecycle));
+          } catch (error) {
+            if (error instanceof OptionRefused) throw new CommandRefused("failed-precondition", error.message);
+            if (trackedWriteRefusal(error)) throw new CommandRefused("failed-precondition", error.message);
+            throw error;
+          }
           return { turn: false, output: `Codex now uses ${set}.` };
         }
         if (name !== CODEX_COMPACT.name) throw new CommandRefused("not-found", `Codex runs no command named "${name}" through its app-server`);

@@ -257,6 +257,10 @@ try {
     const r = await call("command-state", { id });
     return r.ok && r.value.ok ? (r.value.data as { state: CommandState }).state : undefined;
   };
+  const commandMessage = async (id: string | undefined): Promise<string | undefined> => {
+    const state = await commandState(id);
+    return state && "message" in state ? state.message : undefined;
+  };
   const settle = async (id: string | undefined, ms = 10_000): Promise<string> => {
     let s = await readState(id);
     for (const end = Date.now() + ms; (s === "queued" || s === "taken") && Date.now() < end; s = await readState(id)) await sleep(25);
@@ -648,8 +652,39 @@ try {
     const latePermissionElapsed = Date.now() - latePermissionAt;
     check("a native permissions command gives up after 10 seconds instead of holding the command lane for 60",
       latePermission === "unknown/internal" && latePermissionElapsed >= 9_000 && latePermissionElapsed < 20_000, { latePermission, elapsed: latePermissionElapsed });
+    const permissionWriteCount = updates().length;
+    const blockedSetOption = await call("set-option", { id: "approval-policy", value: "on-request" });
+    const blockedSetOptionError = blockedSetOption.ok && !blockedSetOption.value.ok ? blockedSetOption.value.error : undefined;
+    const whileApprovalHeld = await run({ target: "command", name: "permissions", args: "sandbox workspace-write" });
+    check("an unanswered permissions write is unsettled, blocks set-option on the same setting with its detail, and leaves sandbox free",
+      opt(await optionsNow(), "approval-policy")?.unsettled === "never"
+      && blockedSetOptionError?.code === "failed-precondition" && blockedSetOptionError.outcome === "not-executed"
+      && same(blockedSetOptionError.details, [{ kind: "ai.cotal.agent.option-unsettled", id: "approval-policy", value: "never" }])
+      && whileApprovalHeld.label === "started"
+      && same(updates().slice(permissionWriteCount), [{ threadId: "t_skills", sandboxPolicy: { type: "workspaceWrite" } }]),
+      [blockedSetOptionError, whileApprovalHeld, updates().slice(permissionWriteCount)]);
     await sleep(1_000);
-    await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    const afterLateSuccess = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    check("a permissions write's own late success releases its setting", afterLateSuccess.label === "started", afterLateSuccess);
+
+    writeFileSync(`${fakeLog}.late-permission-error`, "");
+    const lateErrorWrites = updates().length;
+    const lateErrorQueued = await queue({ target: "command", name: "permissions", args: "approval-policy never" });
+    const lateErrorState = await settle(lateErrorQueued.id, 20_000);
+    const lateErrorAttemptWrites = updates().length;
+    const blockedByLateError = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    check("an unanswered permissions write blocks another permissions command with the command refusal shape and no second send",
+      lateErrorState === "unknown/internal" && blockedByLateError.label === "refused/failed-precondition"
+      && await commandMessage(blockedByLateError.id) === "an earlier write to this option is not settled yet"
+      && lateErrorAttemptWrites === lateErrorWrites + 1 && updates().length === lateErrorAttemptWrites
+      && updates().at(-1)?.approvalPolicy === "never",
+      [lateErrorState, blockedByLateError, await commandMessage(blockedByLateError.id), updates().slice(lateErrorWrites)]);
+    const lateErrorHeldOptions = await optionsNow();
+    check("the late-error permissions write stays unsettled until its own reply",
+      opt(lateErrorHeldOptions, "approval-policy")?.unsettled === "never", lateErrorHeldOptions);
+    await sleep(1_000);
+    const afterLateError = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    check("a permissions write's own late error releases its setting", afterLateError.label === "started", afterLateError);
     const permissionsOptions = await optionsNow();
     check("Codex's settings event proves the permissions command changed approvals and sandbox",
       opt(permissionsOptions, "approval-policy")?.value === "on-request" && opt(permissionsOptions, "sandbox")?.value === "read-only", permissionsOptions);

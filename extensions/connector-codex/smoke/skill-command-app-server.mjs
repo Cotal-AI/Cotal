@@ -100,6 +100,11 @@ function updateSettings(msg) {
   if (approvalPolicy !== undefined) thread.approval = approvalPolicy;
   if (sandboxPolicy?.type !== undefined) thread.sandbox = sandboxPolicy.type;
   if (LATE_PERMISSION && existsSync(LATE_PERMISSION)) { rmSync(LATE_PERMISSION, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
+  if (LATE_PERMISSION_ERROR && existsSync(LATE_PERMISSION_ERROR)) {
+    rmSync(LATE_PERMISSION_ERROR, { force: true });
+    const late = setTimeout(() => write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "late permission refusal" } }), 10_500);
+    late.unref(); return;
+  }
   if (LATE_MODEL && existsSync(LATE_MODEL)) { rmSync(LATE_MODEL, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
   const answer = () => { reply(msg.id, {}); notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() }); };
   if (HOLD_SETTINGS && existsSync(HOLD_SETTINGS)) {
@@ -113,6 +118,7 @@ const CRASH = logPath ? `${logPath}.crash` : undefined;
 const HOLD_SETTINGS = logPath ? `${logPath}.hold-settings` : undefined;
 const LATE_MODEL = logPath ? `${logPath}.late-model` : undefined;
 const LATE_PERMISSION = logPath ? `${logPath}.late-permission` : undefined;
+const LATE_PERMISSION_ERROR = logPath ? `${logPath}.late-permission-error` : undefined;
 if (CRASH) setInterval(() => {
   if (!existsSync(CRASH)) return;
   rmSync(CRASH, { force: true });

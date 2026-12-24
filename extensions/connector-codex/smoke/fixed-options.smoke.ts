@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { LAUNCH_MATERIAL_ENV, readLaunchMaterial, widenRefusal, type FixedOptions, type LaunchOpts } from "@cotal-ai/core";
-import { configFromEnv, OptionRefused } from "@cotal-ai/connector-core";
+import { CommandRefused, configFromEnv, OptionLane, OptionRefused } from "@cotal-ai/connector-core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { AppServerDriver } from "../src/app-server.js";
 import { codexConnector } from "../src/extension.js";
@@ -92,8 +92,8 @@ process.env.FAKE_CODEX_LOG = LOG;
 type Entry = { ev: string; method?: string; params?: Record<string, unknown>; turnId?: string };
 const journal = (): Entry[] => readFileSync(LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Entry);
 const updates = () => journal().filter((e) => e.ev === "recv" && e.method === "thread/settings/update").map((e) => e.params);
-const until = async (f: () => boolean, ms = 5000): Promise<boolean> => {
-  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) if (f()) return true;
+const until = async (f: () => boolean | Promise<boolean>, ms = 5000): Promise<boolean> => {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) if (await f()) return true;
   return f();
 };
 const ASKING = { approvalPolicy: "untrusted", sandbox: "read-only" };
@@ -171,6 +171,7 @@ try {
       let release!: () => void;
       const held = new Promise<void>((resolve) => { release = resolve; });
       (commands.options as ReturnType<typeof codexOptionDispatcher>).bindExclusive!(async (fn) => { await held; return fn(); });
+      (commands.options as ReturnType<typeof codexOptionDispatcher>).bindTrackedWrite!(async (_id, _value, fn) => { await held; return fn(); });
       const before = updates().length;
       const pending = commands.dispatch({ target: "command", name: "permissions", args: "approval-policy on-request" });
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -179,6 +180,108 @@ try {
       await pending;
       check("the shared option lane releases the native permissions write",
         isDeepStrictEqual(updates().slice(before), [{ threadId: "t_fixed", approvalPolicy: "on-request" }]), updates().slice(before));
+    } finally { await driver.stop(); }
+  }
+  {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"], sandbox: ["read-only", "workspace-write"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      const lane = new OptionLane({ runtime: { id: "fixed-options-observation", startedAt: 1 } });
+      const detach = lane.attach(commands.options);
+      let pending: Promise<unknown> | undefined;
+      try {
+        writeFileSync(`${LOG}.hold-settings`, "");
+        const before = updates().length;
+        pending = commands.dispatch({ target: "command", name: "permissions", args: "approval-policy on-request" });
+        await until(() => updates().length === before + 1);
+        let refusal: unknown;
+        try { await commands.dispatch({ target: "command", name: "permissions", args: "approval-policy untrusted" }); }
+        catch (error) { refusal = error; }
+        check("a reserved or active permissions write blocks another permissions write to the same setting",
+          refusal instanceof CommandRefused && refusal.code === "failed-precondition"
+          && refusal.message === "an earlier write to this option is not settled yet" && updates().length === before + 1,
+          [refusal, updates().slice(before)]);
+        rmSync(`${LOG}.hold-settings`, { force: true });
+        await pending;
+        await commands.dispatch({ target: "command", name: "permissions", args: "approval-policy untrusted" });
+        check("a definitive permissions answer releases the same setting",
+          updates().length === before + 2 && updates().at(-1)?.approvalPolicy === "untrusted", updates().slice(before));
+      } finally {
+        rmSync(`${LOG}.hold-settings`, { force: true });
+        await pending?.catch(() => {});
+        detach();
+      }
+    } finally { await driver.stop(); }
+  }
+  {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      const lane = new OptionLane({ runtime: { id: "fixed-options-unsettled", startedAt: 1 } });
+      const detach = lane.attach(commands.options);
+      let pending: Promise<unknown> | undefined;
+      try {
+        writeFileSync(`${LOG}.hold-settings`, "");
+        const before = updates().length;
+        pending = commands.dispatch({ target: "command", name: "permissions", args: "approval-policy on-request" });
+        void pending.catch(() => {});
+        await until(() => updates().length === before + 1);
+        const unsettled = await until(async () => {
+          const read = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
+          return read.ok && read.data.supported
+            && read.data.options.find((option) => option.id === "approval-policy")?.unsettled === "on-request";
+        }, 12_000);
+        const optionRefusal = await lane.setOption("approval-policy", "untrusted", { deadlineMs: 30_000, receivedAt: performance.now() });
+        check("an unsettled permissions write blocks set-option with the existing detail",
+          unsettled && !optionRefusal.ok && optionRefusal.code === "failed-precondition" && optionRefusal.outcome === "not-executed"
+          && isDeepStrictEqual(optionRefusal.detail, { kind: "ai.cotal.agent.option-unsettled", id: "approval-policy", value: "on-request" })
+          && updates().length === before + 1, [optionRefusal, updates().slice(before)]);
+      } finally {
+        rmSync(`${LOG}.hold-settings`, { force: true });
+        await pending?.catch(() => {});
+        detach();
+      }
+    } finally { await driver.stop(); }
+  }
+  {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"], sandbox: ["read-only", "workspace-write"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      const lane = new OptionLane({ runtime: { id: "fixed-options-set-option-first", startedAt: 1 } });
+      const detach = lane.attach(commands.options);
+      let pending: Promise<unknown> | undefined;
+      let sandbox: Promise<unknown> | undefined;
+      try {
+        writeFileSync(`${LOG}.hold-settings`, "");
+        const before = updates().length;
+        pending = lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
+        await until(() => updates().length === before + 1);
+        let refusal: unknown;
+        try { await commands.dispatch({ target: "command", name: "permissions", args: "approval-policy untrusted" }); }
+        catch (error) { refusal = error; }
+        check("an active set-option write blocks permissions on the same setting without a second send",
+          refusal instanceof CommandRefused && refusal.code === "failed-precondition"
+          && refusal.message === "an earlier write to this option is not settled yet"
+          && updates().length === before + 1, [refusal, updates().slice(before)]);
+        sandbox = commands.dispatch({ target: "command", name: "permissions", args: "sandbox read-only" });
+        void sandbox.catch(() => {});
+        rmSync(`${LOG}.hold-settings`, { force: true });
+        await pending;
+        await sandbox;
+        check("a set-option write on approvals leaves a permissions write to sandbox free",
+          updates().length === before + 2 && isDeepStrictEqual(updates().at(-1)?.sandboxPolicy, { type: "readOnly" }), updates().slice(before));
+      } finally {
+        rmSync(`${LOG}.hold-settings`, { force: true });
+        await pending?.catch(() => {});
+        await sandbox?.catch(() => {});
+        detach();
+      }
     } finally { await driver.stop(); }
   }
 

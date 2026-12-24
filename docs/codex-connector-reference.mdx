@@ -186,9 +186,12 @@ space. It reads `model/list`, checks both values, and sends `thread/settings/upd
 The command waits in the command queue while a turn runs, then applies from the next turn. A model
 policy locks it. Codex is asked for `model/list` first. An unlisted model or effort is refused before
 the settings write. The driver keeps the selection for an app-server restart. The agent card records
-it with the `ai.cotal.model-set` marker that a Manager relaunch reads. Model and permission commands
-share the settings lane with `options`, `set-option` and `set-model`, so their reads and writes run in
-arrival order. A native settings write waits at most 10 seconds for Codex.
+it with the `ai.cotal.model-set` marker that a Manager relaunch reads. A model or permission command
+waits in the command queue while a turn runs. An `options`, `set-option` or `set-model` request that
+arrives later can therefore reach Codex first. The settings line orders operations when they enter
+it, which for a queued command is when that command starts. An operation Codex has not answered in
+10 seconds leaves the line so the next one can proceed, and the first operation can still complete
+late.
 If the reply is lost, the command reads `unknown`; the driver keeps the requested state and reconciles
 a later error reply before applying that state to a restarted app-server.
 
@@ -203,7 +206,10 @@ the one the thread runs. Give it one setting and value, such as `approval-policy
 and the next turn uses it. The command waits in the command queue while a turn runs. A value the
 launch did not allow is refused before the write. The command does not open the TUI's permissions
 panel. After an app-server restart, the host reapplies the setting before the resumed thread runs
-another turn.
+another turn. An unanswered `permissions` or `set-option` write appears as `unsettled` on `options`.
+Another write to that setting is refused until the first write's own late answer arrives. A write to
+the other permission setting can proceed. A permission write Codex does not answer in 10 seconds
+reads `unknown` while its unsettled record remains.
 
 ## Model reporting
 

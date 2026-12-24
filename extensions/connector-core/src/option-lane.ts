@@ -104,6 +104,20 @@ export interface OptionDispatcher {
   unsupported?(): string | undefined;
   /** Bind connector-native setting operations to this runtime's FIFO settings lane. */
   bindExclusive?(run: <T>(fn: () => Promise<T>) => Promise<T>): void;
+  /** Bind a connector-native write to this runtime's FIFO and per-setting unsettled record. */
+  bindTrackedWrite?(run: <T>(id: string, value: OptionValue, fn: (lifecycle: OptionWriteLifecycle) => Promise<T>) => Promise<T>): void;
+}
+
+/** Signals from a native write whose app-server answer can arrive after its caller timed out. */
+export interface OptionWriteLifecycle {
+  unknown(): void;
+  settled(): void;
+}
+
+/** Whether a native tracked write met the same-setting unsettled guard. */
+export function trackedWriteRefusal(error: unknown): error is EpEnvelopeError {
+  return error instanceof EpEnvelopeError && error.code === "failed-precondition" && error.outcome === "not-executed"
+    && error.message === "an earlier write to this option is not settled yet";
 }
 
 export interface OptionUnsettledDetail {
@@ -286,6 +300,7 @@ export class OptionLane {
     this.attached++;
     this.dispatcher = dispatcher;
     dispatcher?.bindExclusive?.((fn) => this.runExclusive(fn));
+    dispatcher?.bindTrackedWrite?.((id, value, fn) => this.runTrackedWrite(id, value, fn));
     if (onSeq) this.seqListeners.add(onSeq);
     const d = this.dispatcher;
     if (!this.watching || this.watched !== d) {
@@ -367,6 +382,67 @@ export class OptionLane {
       });
       this.next();
     });
+  }
+
+  /** Run one connector-native write with the same per-setting record as `set-option`. */
+  runTrackedWrite<T>(id: string, value: OptionValue, fn: (lifecycle: OptionWriteLifecycle) => Promise<T>): Promise<T> {
+    const held = this.records.get(id);
+    if (held) return Promise.reject(new EpEnvelopeError("failed-precondition", "an earlier write to this option is not settled yet", undefined, "not-executed"));
+    if (this.records.size >= OPTION_RECORDS_MAX)
+      return Promise.reject(new EpEnvelopeError("resource-exhausted", `this agent holds ${OPTION_RECORDS_MAX} writes not yet settled`, undefined, "not-executed"));
+    const record: WriteRecord = { id, value, phase: "reserved" };
+    this.records.set(id, record);
+    return new Promise<T>((resolve, reject) => {
+      this.fifo.push({
+        kind: "model", budget: { deadlineMs: Number.MAX_SAFE_INTEGER, receivedAt: this.now() },
+        start: (release) => this.takeTracked(record, fn, release, resolve, reject),
+        refuse: () => {
+          if (this.records.get(id) === record) this.records.delete(id);
+          reject(new EpEnvelopeError("unavailable", "this agent is stopping", undefined, "not-executed"));
+        },
+      });
+      this.next();
+    });
+  }
+
+  /** Take a native write, keeping its record after the slot's bound until its own late settlement. */
+  private takeTracked<T>(record: WriteRecord, fn: (lifecycle: OptionWriteLifecycle) => Promise<T>, release: () => void, resolve: (value: T) => void, reject: (error: unknown) => void): void {
+    const now = this.refusalNow();
+    if (now) {
+      if (this.records.get(record.id) === record) this.records.delete(record.id);
+      release();
+      reject(new OptionRefused(now.message, now.code === "unavailable" ? "unavailable" : "failed-precondition"));
+      return;
+    }
+    record.phase = "active";
+    let left = false;
+    let ended = false;
+    const leave = () => { if (!left) { left = true; release(); } };
+    const unknown = () => {
+      if (this.records.get(record.id) === record && record.phase === "active") {
+        record.phase = "unsettled";
+        this.bump();
+      }
+      leave();
+    };
+    const settled = () => {
+      if (ended) return;
+      ended = true;
+      if (this.records.get(record.id) === record) {
+        this.records.delete(record.id);
+        this.bump();
+      }
+      leave();
+    };
+    const bound = setTimeout(unknown, OPTION_WRITE_MS);
+    bound.unref?.();
+    let call: Promise<T>;
+    try { call = fn({ unknown, settled }); }
+    catch (error) { call = Promise.reject(error); }
+    call.then(
+      (value) => { settled(); resolve(value); },
+      (error) => { if (record.phase === "active") settled(); reject(error); },
+    ).finally(() => clearTimeout(bound)).catch(() => {});
   }
 
   /** The lane's overlay on a connector read. */

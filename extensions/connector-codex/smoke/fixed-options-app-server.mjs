@@ -59,8 +59,13 @@ function onMessage(msg) {
       return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `Invalid request: unknown variant \`${p.approvalPolicy}\`` } });
     if (p.approvalPolicy !== undefined) thread.approval = p.approvalPolicy;
     if (p.sandboxPolicy?.type !== undefined) thread.sandbox = p.sandboxPolicy.type;
-    reply(msg.id, {});
-    report();
+    const answer = () => { reply(msg.id, {}); report(); };
+    if (logPath && existsSync(`${logPath}.hold-settings`)) {
+      const wait = setInterval(() => {
+        if (!existsSync(`${logPath}.hold-settings`)) { clearInterval(wait); answer(); }
+      }, 25);
+      wait.unref();
+    } else answer();
   } else if (msg.method === "skills/list") {
     reply(msg.id, { data: [{ cwd: msg.params?.cwds?.[0], skills: [], errors: [] }] });
   } else if (msg.method === "turn/start") {

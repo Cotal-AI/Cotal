@@ -13,7 +13,7 @@
  *   the values its launch allows (`fixedOptions`, see fixed-options.ts); with none allowed it is
  *   `locked`. Codex answers such a write and takes it from the next turn (measured on 0.170.0).
  */
-import { OptionRefused, type OptionDispatcher, type OptionRead, type SessionOption } from "@cotal-ai/connector-core";
+import { OptionRefused, type OptionDispatcher, type OptionRead, type OptionWriteLifecycle, type SessionOption } from "@cotal-ai/connector-core";
 import { AppServerRpcError, CODEX_COLLABORATION_MODES, type CodexCollaborationMode, type CodexThreadSettings } from "./app-server.js";
 import { currentValue, settingsWrite, writeRefusal, type CodexWideningId, type FixedPolicy } from "./fixed-options.js";
 
@@ -21,12 +21,13 @@ import { currentValue, settingsWrite, writeRefusal, type CodexWideningId, type F
 export interface SettingsHost {
   readonly threadSettings: CodexThreadSettings | undefined;
   setCollaborationMode(mode: CodexCollaborationMode): Promise<void>;
-  writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[]): Promise<void>;
+  writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[], lifecycle?: OptionWriteLifecycle): Promise<void>;
   on(event: "settingsChanged", listener: () => void): unknown;
 }
 
 export interface CodexOptionDispatcher extends OptionDispatcher {
   exclusive<T>(fn: () => Promise<T>): Promise<T>;
+  trackedWrite<T>(id: string, value: string, fn: (lifecycle: OptionWriteLifecycle) => Promise<T>): Promise<T>;
 }
 
 const LOCKED = "Changing this can widen what Codex may do without asking. Its launch did not allow another value.";
@@ -96,9 +97,15 @@ export function codexOptions(s: CodexThreadSettings, policy: FixedPolicy = { fix
  *  `policy` is what the seat's launch allows, read once from its launch material. */
 export function codexOptionDispatcher(host: () => SettingsHost, policy: FixedPolicy = { fixed: undefined }): CodexOptionDispatcher {
   let exclusive = <T>(fn: () => Promise<T>): Promise<T> => fn();
+  let trackedWrite: (<T>(id: string, value: string, fn: (lifecycle: OptionWriteLifecycle) => Promise<T>) => Promise<T>) | undefined;
   return {
     bindExclusive(run) { exclusive = run; },
+    bindTrackedWrite(run) { trackedWrite = run; },
     exclusive: (fn) => exclusive(fn),
+    trackedWrite: (id, value, fn) => {
+      if (!trackedWrite) return Promise.reject(new Error("the settings lane is not bound"));
+      return trackedWrite(id, value, fn);
+    },
     async options(): Promise<OptionRead> {
       const s = host().threadSettings;
       // Before the thread starts there is nothing to read; reads fail as `unavailable` rather than
