@@ -650,12 +650,12 @@ export class MeshAgent extends EventEmitter {
   async waitUntilAgentEndpoint(timeoutMs = 15_000): Promise<void> {
     if (this.agentEndpoint) return;
     if (this._stopping) throw new Error("the agent stopped before its endpoint became ready");
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error(`agent endpoint did not become ready within ${timeoutMs}ms`)), Math.max(1, timeoutMs));
       timer.unref?.();
     });
-    await Promise.race([this.ensureAgentEndpoint(), timeout]).finally(() => clearTimeout(timer));
+    await Promise.race([this.ensureAgentEndpoint(), timeout]).finally(() => { if (timer) clearTimeout(timer); });
   }
 
   /** The prompt desk of this process's `agent` endpoint, where a harness adapter opens the dialogs it
