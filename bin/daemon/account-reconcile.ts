@@ -5,7 +5,7 @@ import { mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount } from
 import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import type { ServiceConnections } from "./service.js";
 import { isDaemonSpaceName, type HostedManager } from "./protocol.js";
-import { checkIdpUrl, cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
+import { checkIdpUrl, cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, isMeshRegistryError, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { foldManagerAuthorityRoute, knownMachineAccounts, signedInMachineAccounts } from "@cotal-ai/auth";
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
@@ -62,16 +62,22 @@ function spaceProviders(home: string) {
   };
 }
 
+/** The account each space belongs to, for the space list and for a removal scoped to one account. */
+function spaceAccounts(home: string, saved: Saved) {
+  const { entries, unusable } = readMeshRegistry(), registered = new Map(entries.map(entry => [entry.space, entry]));
+  const providerFor = spaceProviders(home);
+  return { registered, provider: (space: string): string | null => {
+    const entry = registered.get(space);
+    // A file that can't be read may be this space's own registration, and may name another account than the saved record.
+    return !entry && unusable.length > 0 ? null : providerFor(saved.spaces[space], entry);
+  } };
+}
+
 function reconciledSpaceRows(home: string, saved: Saved, desired: Set<string>, connectedHere: (space: string) => boolean,
   spaceView: (space: string, desired: boolean) => AccountComputerStatus["spaces"][number]): AccountComputerStatus["spaces"] {
-  const entries = new Map(readMeshRegistry().entries.map(entry => [entry.space, entry]));
-  const spaces = new Set([...desired, ...Object.keys(saved.spaces), ...[...entries.keys()].filter(connectedHere)]);
-  const providerFor = spaceProviders(home);
-  return [...spaces].map(space => {
-    const entry = entries.get(space);
-    const provider = providerFor(saved.spaces[space], entry);
-    return { ...spaceView(space, desired.has(space)), provider };
-  });
+  const { registered, provider } = spaceAccounts(home, saved);
+  const spaces = new Set([...desired, ...Object.keys(saved.spaces), ...[...registered.keys()].filter(connectedHere)]);
+  return [...spaces].map(space => ({ ...spaceView(space, desired.has(space)), provider: provider(space) }));
 }
 
 function validRemovalAttempt(attempt: RemovalAttempt | undefined): boolean {
@@ -394,12 +400,19 @@ function currentManagerRefusal(saved: string | undefined, hosted: HostedManager 
   return hosted?.accessObservation ?? (hosted?.state === "starting" ? "Manager is not answering" : undefined);
 }
 
-function disconnectCustody(home: string, saved: Saved, space: string) {
-  const entry = findMesh(space), state = saved.spaces[space];
-  const provider = entry || state ? spaceProviders(home)(state, entry) : null;
+/** The account a removal of this space must name, and a digest of the records that say so. Without a readable registry
+ *  there is neither, so only a removal that names no account goes on. */
+function disconnectCustody(home: string, saved: Saved, space: string): { provider: string | null; custody?: string } {
+  let accounts: ReturnType<typeof spaceAccounts>;
+  try { accounts = spaceAccounts(home, saved); }
+  catch (error) {
+    if (!isMeshRegistryError(error)) throw error;
+    return { provider: null };
+  }
+  const entry = accounts.registered.get(space), state = saved.spaces[space];
   const custody = createHash("sha256").update(JSON.stringify([space, state?.owner, entry?.catalogOwner, entry?.catalogId,
     entry?.userAuth?.provider, entry?.userAuth?.idp.url, entry?.userAuth?.idp.issuer])).digest("hex");
-  return { provider, custody };
+  return { provider: accounts.provider(space), custody };
 }
 
 export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite, notify = () => {}, log: (line: string) => void = () => {}) {

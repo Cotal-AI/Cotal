@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import { deleteIdpSession, saveIdpSession, requestAccountMachine } from "@cotal-ai/auth";
 import { remoteManagerClient, type ComputerVitals } from "@cotal-ai/manager";
-import { findMesh, recordMesh, removeMesh } from "@cotal-ai/workspace";
+import { findMesh, meshesDir, meshFile, recordMesh, removeMesh } from "@cotal-ai/workspace";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { queryDaemon } from "../daemon/client.js";
@@ -19,6 +19,7 @@ import { accountComputerId, accountRecordDir } from "../daemon/account-identity.
 import { createAccountComputer } from "../daemon/account.js";
 import { createAccountReconciler } from "../daemon/account-reconcile.js";
 import { createServiceConnections } from "../daemon/service.js";
+import { ServiceDisconnectAccountChanged, serviceDisconnectReview, serviceRequest } from "../daemon/service-request.js";
 import { captureNativeDaemonOutput } from "../daemon/native-log.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { createHostedManagers } from "../daemon/manager.js";
@@ -427,6 +428,65 @@ async function manualSpaceAccountRows() {
   }
 }
 
+/** A registration that can't be read must not keep the other spaces from being disconnected, nor its own from a terminal. */
+async function disconnectWithDamagedRegistration(): Promise<void> {
+  const own = mkdtempSync(join(root, "damaged-registration-"));
+  process.env.COTAL_HOME = own;
+  const closed: string[] = [];
+  const managers = { agents: async () => [], hasLiveChild: () => false, status: (space: string) => ({ space, state: "stopped", restarts: 0 }),
+    disconnect: async (space: string) => { closed.push(`manager ${space}`); } } as unknown as ReturnType<typeof createHostedManagers>;
+  const services = { status: (space: string) => ({ space, state: "connected" }),
+    disconnect: async (space: string) => { closed.push(`service ${space}`); return { space, state: "disconnected" }; } } as unknown as Parameters<typeof createAccountReconciler>[1];
+  const register = (space: string, provider: string) => recordMesh({ space, server: "nats://127.0.0.1:4222", root: own, mode: "user", origin: "manual",
+    ts: new Date().toISOString(), userAuth: { provider: "cotal", idp: { url: provider, issuer: new URL(provider).origin, audience: "fixture" } } });
+  try {
+    saveIdpSession(own, idpUrl, { token: "fixture-session", sub: "owner", expiresAt: Date.now() / 1000 + 3600 });
+    mkdirSync(join(own, "daemon"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(own, "daemon", "account-spaces.json"), JSON.stringify({ v: 1, spaces: {
+      damaged: { owner: createHash("sha256").update(`${issuer}\0owner`).digest("hex"), id: "damaged", revision: 1 },
+    } }), { mode: 0o600 });
+    register("healthy", idpUrl);
+    writeFileSync(meshFile("damaged"), "{", { mode: 0o600 });
+    const reconciler = createAccountReconciler(own, services, managers);
+    const deps = { home: own, services, managers, reconciler, observeDiskFull: () => {} } as unknown as Parameters<typeof serviceRequest>[1];
+    const confirm = async (space: string, provider?: string, custody?: string) => {
+      closed.length = 0;
+      const { state } = await serviceRequest({ v: 1, id: "remove", op: "service-disconnect", space, ...(provider ? { provider } : {}),
+        reviewed: { agents: [], ...(custody ? { custody } : {}) } }, deps);
+      return { state, closed: [...closed].sort() };
+    };
+    const remove = async (space: string, provider?: string) => {
+      const review = await serviceDisconnectReview(space, managers, reconciler);
+      assert.deepEqual(review.agents, []);
+      return confirm(space, provider, provider && review.custody);
+    };
+    const disconnected = (space: string) => ({ state: "disconnected", closed: [`manager ${space}`, `service ${space}`] });
+    const listed = () => Object.fromEntries(reconciler.view().map(row => [row.space, row.provider]));
+    assert.deepEqual(await remove("healthy"), disconnected("healthy"), "a readable registration, from a terminal");
+    assert.deepEqual(await remove("healthy", idpUrl), disconnected("healthy"), "a readable registration, in the app");
+    assert.deepEqual(await remove("damaged"), disconnected("damaged"), "a damaged registration, from a terminal");
+    assert.deepEqual(listed(), { damaged: null, healthy: idpUrl }, "the list names no account for the damaged registration");
+    await assert.rejects(remove("damaged", idpUrl), ServiceDisconnectAccountChanged);
+    assert.deepEqual(closed, [], "this computer's saved record alone doesn't confirm the account, so the app stops nothing");
+    const { custody } = await serviceDisconnectReview("damaged", managers, reconciler);
+    rmSync(meshFile("damaged"));
+    register("damaged", idpUrl);
+    await assert.rejects(confirm("damaged", idpUrl, custody), ServiceDisconnectAccountChanged);
+    assert.deepEqual(closed, [], "a registration restored after the review needs a new one");
+    assert.deepEqual(listed(), { damaged: idpUrl, healthy: idpUrl });
+    assert.deepEqual(await remove("damaged", idpUrl), disconnected("damaged"), "the restored registration, in the app");
+    rmSync(meshesDir(), { recursive: true });
+    writeFileSync(meshesDir(), "");
+    assert.deepEqual(await remove("healthy"), disconnected("healthy"), "from a terminal, without a readable registry");
+    await assert.rejects(remove("healthy", idpUrl), ServiceDisconnectAccountChanged);
+    assert.deepEqual(closed, [], "without a readable registry the app can't confirm the account, and stops nothing");
+    console.log("ok a damaged registration stops no other space from being disconnected, and confirms no account for its own");
+  } finally {
+    process.env.COTAL_HOME = machineHome;
+    rmSync(own, { recursive: true, force: true });
+  }
+}
+
 async function olderDisconnectWorker(): Promise<void> {
   type Routing = Parameters<typeof routeRequests>[0];
   const peer = { version: 5, pending: new Map(), channel: {
@@ -444,6 +504,11 @@ async function olderDisconnectWorker(): Promise<void> {
   console.log("ok a version-5 worker never receives a provider-scoped disconnect");
 }
 
+if (process.argv.includes("--disconnect-damaged-registration")) {
+  try { await disconnectWithDamagedRegistration(); }
+  finally { fixture.closeAllConnections(); await new Promise<void>(resolve => fixture.close(() => resolve())); }
+  process.exit(0);
+}
 if (process.argv.includes("--manual-space-account-rows") || process.argv.includes("--disconnect-current-custody")) {
   try {
     await manualSpaceAccountRows();
@@ -521,6 +586,7 @@ async function checkRetryTimers() {
 }
 try {
   await manualSpaceAccountRows();
+  await disconnectWithDamagedRegistration();
   await until(() => gets > 0 && daemon.status().account?.desiredRevision === 1, "registered and applied complete desired set");
   assert.ok(persistedBeforePut);
   const initialRegistration = registration;
