@@ -724,13 +724,16 @@ try {
     host = spawn(tsx, [join(repo, "extensions/connector-codex/src/host-main.ts")], { cwd: work, env: lockedEnv, stdio: ["ignore", "pipe", "pipe"] });
     host.stdout?.on("data", (c) => hostOut.push(String(c)));
     host.stderr?.on("data", (c) => hostOut.push(String(c)));
-    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === lockedUid && p.status === "idle"), 20_000);
+    cody = undefined;
+    const lockedServed = await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === lockedUid && p.status === "idle" && p.runtime !== undefined), 20_000);
     const lockedPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === lockedUid && p.status === "idle");
-    if (lockedPresence?.runtime) cody = { owner: A, actor: "cody", uid: lockedUid, runtimeId: lockedPresence.runtime.id };
-    const lockedList = await call("commands");
-    const lockedCommands = lockedList.ok && lockedList.value.ok ? (lockedList.value.data as { commands?: CommandEntry[] }).commands : undefined;
+    if (lockedServed && lockedPresence?.runtime) cody = { owner: A, actor: "cody", uid: lockedUid, runtimeId: lockedPresence.runtime.id };
+    const lockedList = cody ? await call("commands") : undefined;
+    const lockedCommands = lockedList?.ok && lockedList.value.ok ? (lockedList.value.data as { commands?: CommandEntry[] }).commands : undefined;
     check("a modelPolicy seat's real commands endpoint does not advertise model or permissions",
-      lockedCommands !== undefined && lockedCommands.every((entry) => entry.name !== "model" && entry.name !== "permissions"), lockedCommands ?? verdict(lockedList));
+      lockedCommands?.some((entry) => entry.target === "command" && entry.name === "compact") === true
+        && lockedCommands.every((entry) => entry.name !== "model" && entry.name !== "permissions"),
+      lockedCommands ?? (lockedList ? verdict(lockedList) : "the new lifecycle did not serve a runtime"));
   }
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);
