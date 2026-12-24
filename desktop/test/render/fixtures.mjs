@@ -1663,6 +1663,21 @@ export const scenarios = [
     },
   },
   ...[
+    ["stopped", "Cotal couldn't install version 0.161.0 automatically and won't try this version again. Open the release page to install it yourself.", "update-release-page"],
+    ["setup-incomplete", "Cotal 0.161.0 is installed, but setup didn't finish. Choose Repair to check the background service.", "update-repair"],
+    ["retry", "Cotal couldn't install version 0.161.0 automatically. It will try again.", null],
+  ].map(([kind, copy, button]) => ({ name: `settings-service-install-${kind}`,
+    state: { installed: true, connected: true, platform: "linux", appUpdate: { phase: "unconfigured" },
+      update: { ...update, channel: "npm", installResult: { kind, version: "0.161.0" }, lastResult: "reconcile failed: test record" } },
+    act: page => page.click("#view-settings"), expect: async page => {
+      assert.equal(await page.locator("#settings-update-summary").textContent(), copy);
+      const actions = page.locator("#settings-update-summary").locator("../..").locator("button:visible");
+      assert.deepEqual(await actions.evaluateAll(items => items.map(item => item.id)), button ? [button] : []);
+      assert.equal(await page.locator("#update-result-details").isVisible(), true);
+      assert.equal(await page.locator("#update-result-detail").isVisible(), false);
+    },
+  })),
+  ...[
     ["zero", { state: "known", count: 0 }, "No agents are running."],
     ["one", { state: "known", count: 1 }, "1 agent is running, but Cotal isn’t managing it right now."],
     ["two", { state: "known", count: 2 }, "2 agents are running, but Cotal isn’t managing them right now."],
@@ -2732,8 +2747,10 @@ export const scenarios = [
       assert.equal(await page.locator("#recover").isVisible(), true);
       await page.click("#view-settings");
     }, expect: async page => {
-      assert.doesNotMatch(await page.locator("#settings-update-summary").textContent(), /Install again/);
-      assert.equal(await page.locator("#restart-update").isVisible(), false);
+      assert.match(await page.locator("#settings-update-summary").textContent(), /Install again/);
+      assert.equal(await page.locator("#restart-update").textContent(), "Install again");
+      assert.equal(await page.locator("#restart-update").isVisible(), true);
+      assert.equal(await page.locator("#settings-last-check").isVisible(), false);
       assert.equal(await page.locator("#release-notes").isVisible(), true, "the app knows its own version while setup is interrupted");
     } },
   { name: "settings-update-stopped-partway-check-failed",
@@ -2746,8 +2763,8 @@ export const scenarios = [
       await page.click("#view-settings");
     }, expect: async page => {
       assert.equal(await page.locator("#restart-update").isVisible(), true);
-      assert.equal(await page.locator("#restart-update").textContent(), "Try again");
-      assert.doesNotMatch(await page.locator("#settings-update-summary").textContent(), /Install again/);
+      assert.equal(await page.locator("#restart-update").textContent(), "Install again");
+      assert.match(await page.locator("#settings-update-summary").textContent(), /Install again/);
       assert.equal(await page.locator("#release-notes").isVisible(), true, "the app knows its own version while setup is interrupted");
     } },
   { name: "update-stopped-partway-newer",
@@ -2893,8 +2910,8 @@ export const scenarios = [
       assert.equal(await page.locator("#recovery-panel").isVisible(), false);
     } },
   // The updater started the new service and it never answered. Settings says it in the one sentence Home shows, never in the raw setup
-  // line: no "Setup code" and no command outside Details. Windows gets that setup line as the update view's reason, beside the receipt.
-  ...[["windows", "win32", { appUpdate: { phase: "current", reason: "Setup code 23: Cotal 0.156.0 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status." }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }],
+  // line: no "Setup code" and no command outside Details. Windows gets that setup line on the receipt.
+  ...[["windows", "win32", { appUpdate: { phase: "current" }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", reason: "Cotal 0.156.0 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status.", continuity: { state: "unconfirmed" } } }],
     ["macos", "darwin", { appUpdate: { phase: "current" }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true }, serviceRecord: { target: "0.156.0", outcome: "started-unconfirmed", code: 23 } }]].map(([system, platform, extra]) => ({ name: `settings-service-not-confirmed-${system}`, state: {
     installed: true, signedIn: true, connected: true, platform, statusRefusal: { code: "NOT_RUNNING", message: "The service did not answer." }, ...extra,
   }, act: async page => { await page.click("#view-settings"); }, expect: async page => {
@@ -2903,8 +2920,8 @@ export const scenarios = [
     const settings = await page.locator("#settings-panel").innerText();
     assert.doesNotMatch(settings, /Setup code/, "no raw setup line in Settings");
     assert.doesNotMatch(settings, /cotal daemon status/, "no command in Settings");
-    if (system === "windows") assert.equal(await page.locator("#refusal-detail").textContent(), extra.appUpdate.reason, "the old receipt's own line stays available in Details");
     assert.doesNotMatch(await page.locator("#settings-update-summary").textContent(), /You are up to date/, "the update view's own message does not stand beside it");
+    if (system === "windows") assert.match(await page.locator("#update-result-detail").textContent(), /cotal daemon status/, "the raw line stays available in Details");
     // The row carries its one action, the way the still-closing row carries Try again: Repair, the same Repair Home opens, and no install or retry button beside it.
     const row = page.locator(".settings-row", { has: page.locator("#settings-update-summary") });
     assert.deepEqual(await row.getByRole("button", { name: "Repair", exact: true }).allTextContents(), ["Repair"], "the Updates row shows its Repair button");

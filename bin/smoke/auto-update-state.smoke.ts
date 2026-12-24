@@ -15,6 +15,11 @@ let eligible = true;
 const updater = automaticUpdates({ version: "1.0.0", eligible: () => eligible, prepare: async () => {}, abort: async () => {}, report: () => {} });
 try {
  assert.equal(updater.status().failures, 2);
+ assert.deepEqual(updater.status().installResult, { kind: "stopped", version: "2.0.0" });
+ writeFileSync(path, JSON.stringify({ version: "2.0.0", failures: 1, result: "Windows automatic update refused: updater exited with 1; retrying automatically", next: Date.now() + 3600_000 }));
+ assert.deepEqual(updater.status().installResult, { kind: "retry", version: "2.0.0" });
+ writeFileSync(path, JSON.stringify({ version: "1.0.0", failures: 2, result: "version 1.0.0 failed twice; waiting for a newer version or manual update", next: Date.now() + 3600_000 }));
+ assert.equal(updater.status().installResult, undefined, "a version that runs by now is not one that couldn't be installed");
  const { recordUpdateCompletion, writeUpdateRecovery, clearUpdateRecovery } = await import("@cotal-ai/workspace");
  const fallback = { version: "2.0.0", to: "1.0.0", reason: "3 starts in a row ended with an error before the daemon answered", at: "2026-12-05T04:00:00.000Z" };
  const sentence = "Cotal 2.0.0 did not start, so Cotal went back to 1.0.0. It will not install 2.0.0 again by itself; a newer version will be taken when there is one.";

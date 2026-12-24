@@ -278,7 +278,7 @@ pub(crate) mod delivery {
 mod configured {
     use super::UpdateView;
     use crate::update_view::{Cache, UpdateReasonCode};
-    use crate::update_check_time::{cached_success, last_success};
+    use crate::update_check_time::{cached_reason, cached_success, last_success};
     use crate::{app_activity::Activity, read_limit::limited, request_slots::{begin_automatic, Begin, RequestSlots}, DesktopRequest};
     use std::{fs, io::{Read, Write}, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
     use tauri::{AppHandle, Emitter, Manager};
@@ -368,7 +368,7 @@ mod configured {
                 "failed" => "failed",
                 _ => "idle",
             };
-            pending.view.reason = cache.reason;
+            pending.view.reason = cached_reason(&cache.phase, cache.reason);
             pending.view.version = restored.as_ref().map(|update| update.version.clone());
             pending.view.checked_at = cached_success(cache.v, &cache.phase, cache.checked_at);
             pending.update = restored;
@@ -427,21 +427,12 @@ mod configured {
                         &app.package_info().version.to_string(),
                         setup_result.as_ref().map(|opt| opt.as_ref()).map_err(String::as_str),
                     );
-                    if let Some(reason) = reason {
+                    if reason.is_some() && receipt.phase == "installed" {
                         if let Ok(mut pending) = state.pending.lock() {
-                            if receipt.phase == "installed" {
-                                pending.view.phase = "current";
-                                pending.view.version = None;
-                                pending.update = None;
-                                pending.bytes = None;
-                            }
-                            pending.view.reason = Some(reason);
-                        }
-                        if let Err(save_error) = save(app, &state) {
-                            if let Ok(mut pending) = state.pending.lock() {
-                                pending.view.phase = "failed";
-                                pending.view.reason = Some(format!("Could not save desktop update check: {save_error}"));
-                            }
+                            pending.view.phase = "current";
+                            pending.view.version = None;
+                            pending.update = None;
+                            pending.bytes = None;
                         }
                     }
                     if crate::update_receipt::stopped_partway(&receipt) {
