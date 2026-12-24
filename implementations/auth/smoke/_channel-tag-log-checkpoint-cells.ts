@@ -154,6 +154,25 @@ async function withholdAndDrain(f: Fixture, terminal: "save" | "terminal", run: 
   return proved;
 }
 
+function countLogPublishes(f: Fixture) {
+  const connections = [f.writer.nc, f.inspector.nc];
+  const requests = connections.map(connection => connection.request);
+  let count = 0;
+  connections.forEach((connection, index) => {
+    const request = requests[index];
+    assert(request);
+    connection.request = function(subject, data, options) {
+      if (subject === f.subject) count++;
+      return request.call(this, subject, data, options);
+    };
+  });
+  return { count: () => count, restore: () => connections.forEach((connection, index) => {
+    const request = requests[index];
+    assert(request);
+    connection.request = request;
+  }) };
+}
+
 async function forceCheckpoint(f: Fixture) {
   assert(f.pinnedStore);
   for (let count = 0; count < 12; count++) {
@@ -879,12 +898,15 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
       finally { liveNc.request = liveRequest; }
       assert.equal(livePublishes, 0);
       const witness = f.placementAuthority.witness;
+      let proofRemoved = 0;
       f.placementAuthority.beforeAccept = async cut => {
         if (cut.kind !== "checkpoint") return;
         f.placementAuthority.beforeAccept = undefined;
+        proofRemoved++;
         witness.restore({ ...witness.snapshot(), drained: [] });
       };
       assert.equal(await store.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 }), "unavailable");
+      assert.equal(proofRemoved, 1);
       assert.equal(checkpoints, 0);
       const time = f.placementAuthority.read();
       assert(time);
@@ -922,17 +944,15 @@ async function runningOpenMarker(broker: HostedAuthFixture, account: HostedAuthA
       withExclusiveSelection: run => run(() => owner) });
     const live = { ...f, authority: { ...f.authority, owner, store: other } };
     const resultCut = kind === "prepare" ? "terminal" : kind === "prepare-save" ? "save" : "abort";
-    let checkpoints = 0;
-    const nc = f.writer.nc, request = nc.request;
-    nc.request = function(subject, data, options) {
-      if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:")) checkpoints++;
-      return request.call(this, subject, data, options);
-    };
+    const publishes = countLogPublishes(f);
+    let hookCalls = 0, blockedPublishes = -1, blocked: Awaited<ReturnType<typeof submitAs>> | undefined;
     f.placementAuthority.beforeAccept = async cut => {
       if (cut.kind !== resultCut) return;
       f.placementAuthority.beforeAccept = undefined;
-      assert.deepEqual(await submitAs(live, `${kind}-running`, operation(120), expected), reply(`${kind}-running`, "V"));
-      assert.equal(checkpoints, 0);
+      hookCalls++;
+      const before = publishes.count();
+      blocked = await submitAs(live, `${kind}-running`, operation(120), expected);
+      blockedPublishes = publishes.count() - before;
     };
     try {
       if (kind === "recovery") {
@@ -943,11 +963,26 @@ async function runningOpenMarker(broker: HostedAuthFixture, account: HostedAuthA
         const result = await decide(f, original, basis);
         assert(["stored", "stopped"].includes(result.kind));
       }
-    } finally { nc.request = request; f.placementAuthority.beforeAccept = undefined; }
+    } finally { publishes.restore(); f.placementAuthority.beforeAccept = undefined; }
+    assert.equal(hookCalls, 1);
+    assert.deepEqual(blocked, reply(`${kind}-running`, "V"));
+    assert.equal(blockedPublishes, 0);
+    assert.equal(publishes.count(), 2);
     const rows = await secondHistory(f), allocation = rows.rows.get(original.attempt), last = rows.points.at(-1);
     const marker = allocation?.recovery ?? allocation?.marker;
     assert(marker && last);
     assert.equal(last.seq, marker.position + 1);
+    const markerEntry = await f.manager.streams.getMessage(f.stream, { seq: marker.position });
+    const resultEntry = await f.manager.streams.getMessage(f.stream, { seq: marker.position + 1 });
+    assert(markerEntry?.header && resultEntry?.header);
+    assert.equal(markerEntry.header.get(eventHeader)?.split(":", 1)[0], kind);
+    assert.equal(resultEntry.header.get(eventHeader)?.split(":", 1)[0], kind === "prepare-save" ? "save" : "terminal");
+    const terminal = resultEntry.json<{ registrations: Record<string, { terminal?: { kind: string; predecessor: number; phase: string; reason?: string } }> }>()
+      .registrations[original.key]?.terminal;
+    assert(terminal);
+    assert.equal(terminal.kind, kind === "prepare-save" ? "stored" : "stop");
+    assert.equal(terminal.predecessor, marker.position);
+    if (kind === "recovery") assert.deepEqual({ phase: terminal.phase, reason: terminal.reason }, { phase: "before-target", reason: "A" });
   } finally { await f.close(); }
 }
 
