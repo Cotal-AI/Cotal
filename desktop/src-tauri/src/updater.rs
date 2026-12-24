@@ -569,7 +569,7 @@ mod configured {
     }
 
     pub use crate::update_receipt::{Receipt, ServiceRecord};
-    use crate::update_receipt::{after_read, not_confirmed, Seen, Step};
+    use crate::update_receipt::{after_read, not_confirmed, seen, Seen, Step};
 
     pub async fn download_only(app: &AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let _gate = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
@@ -595,21 +595,20 @@ mod configured {
         let slots = app.state::<RequestSlots>();
         let Ok(_permit) = slots.take(&DesktopRequest::Status {}).await else { return Seen::Silent };
         match tokio::time::timeout(Duration::from_secs(5), crate::app::run_held(app, DesktopRequest::Status {}, None, None)).await {
-            Ok(Ok(frame)) if frame["ok"].as_bool() == Some(true) => if frame["result"]["version"].as_str() == Some(target) { Seen::Answered } else { Seen::OtherVersion },
+            Ok(Ok(frame)) => seen(&frame, target),
             _ => Seen::Silent,
         }
     }
     /// After an update this app finished, wait for the new background service to answer. The wait ends at the deadline the
     /// guard uses once the read that holds a slot has finished; a read that waits for a slot counts from when it gets one, so
     /// with every slot held a "did not answer" record is written late, and it is still true. At the deadline, a service that
-    /// never answered is recorded as started but not confirmed.
+    /// never answered is recorded as started but not confirmed. A computer with no service set up ends the wait at once.
     /// One read at a time, a pause between, so the window's own requests always find a slot.
     pub fn watch_service(app: AppHandle) {
         let Some(Watch { target, until }) = app.state::<Updates>().watch.lock().ok().and_then(|mut watch| watch.take()) else { return };
         tauri::async_runtime::spawn(async move {
             loop {
-                let seen = read_status(&app, &target).await;
-                match after_read(seen, now_ms(), until) {
+                match after_read(read_status(&app, &target).await, now_ms(), until) {
                     Step::Done => return,
                     Step::ReadAgain => tokio::time::sleep(Duration::from_secs(1)).await,
                     Step::Record => {
@@ -825,6 +824,11 @@ mod configured {
 
     /// Whether this process was started by `cotal update --self` with no app window of its own.
     pub fn headless() -> bool { std::env::args().any(|arg| arg == "--update") }
+    /// Why the app can't be replaced yet. Nobody can finish anything in a process with no window, so its reason names the command.
+    fn busy() -> &'static str {
+        if headless() { "Cotal was still starting, so nothing was changed. Run `cotal update --self` again." }
+        else { "An app operation is still running. Finish it, then choose Restart to update." }
+    }
     /// The one update every explicit caller runs: the Update button, `cotal update --self`, and a second press of either. The first
     /// caller owns the run record and does the work. A caller that finds a live record waits for that run and does nothing itself.
     /// `check_first` looks for a release before installing, as a caller with no window must. `quiet` keeps this caller's own window
@@ -904,6 +908,14 @@ mod configured {
             if let Some(reason) = reason {
                 return waiting_for_agents(&app, state, reason);
             }
+            // Setup would refuse again for a program that is still open, after another download and restart.
+            let open = match state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?.as_ref() {
+                Some(Ok(receipt)) => crate::update_receipt::still_open(receipt, crate::update_run::process_start),
+                _ => Vec::new(),
+            };
+            if !open.is_empty() {
+                return waiting(&app, state, &format!("The update installs after these programs have closed: {}.", open.join(", ")));
+            }
         }
         drop(slot);
         let recovery_reason = receipt_path(&app).and_then(|path| crate::update_receipt::read(&path))?.filter(crate::update_receipt::stopped_partway).and_then(|receipt| receipt.reason);
@@ -927,7 +939,8 @@ mod configured {
         #[cfg(not(target_os = "windows"))]
         let reason_code = None;
         let result: Result<UpdateView, String> = async {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            // A process with no window waits only for its own start-up requests, which a slow computer needs longer for.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(if headless() { 60 } else { 5 });
             let counted_drained = || -> Result<bool, String> {
                 #[cfg(windows)]
                 if !explicit && !activity.automatic_reads_drained()? { return Ok(false); }
@@ -945,7 +958,7 @@ mod configured {
                         let names = activity.request_names()?;
                         record_drain_timeout(&app, &names)?;
                     }
-                    return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                    return waiting(&app, state, busy());
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
@@ -982,12 +995,12 @@ mod configured {
             #[cfg(windows)]
             {
                 if !activity.terminate_reads(explicit) {
-                    return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                    return waiting(&app, state, busy());
                 }
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 while !activity.reads_exited() {
                     if tokio::time::Instant::now() >= deadline {
-                        return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                        return waiting(&app, state, busy());
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }

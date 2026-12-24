@@ -53,7 +53,7 @@ const assert: typeof nodeAssert = new Proxy(nodeAssert, {
  * guarantee is the false-green shape this package keeps being bitten by. Pinning the floor turns a
  * smaller green into a red. Raise it deliberately when you add a cell; a drop means one vanished.
  */
-const EXPECTED_CELLS = process.platform === "linux" ? 205 : 195;
+const EXPECTED_CELLS = process.platform === "linux" ? 209 : 199;
 const EXPECTED_WINDOWS_CELLS = 29;
 
 if (process.platform === "win32") {
@@ -174,7 +174,7 @@ const PER_SESSION = [
   "COTAL_HERMES_UV_BIN", "COTAL_HERMES_RESUME_SOURCE",
   "COTAL_LIFECYCLE_UID", "COTAL_ID", "COTAL_ROLE", "COTAL_MODEL", "COTAL_VARIANT",
   "COTAL_AGENT_FILE", "COTAL_LINK", "COTAL_SUBSCRIBE", "COTAL_ALLOW_SUBSCRIBE",
-  "COTAL_ALLOW_PUBLISH", "COTAL_CAPABILITIES", "COTAL_EVENTS", "COTAL_WORKSPACE_ROOT",
+  "COTAL_ALLOW_PUBLISH", "COTAL_CAPABILITIES", "COTAL_EVENTS", "COTAL_WORKSPACE_ROOT", "COTAL_SEAT_CWD",
   "COTAL_CHANNEL", "COTAL_CODEX_HOME", "COTAL_OPENCODE_PROMPT", "COTAL_TOKEN", "COTAL_BACKFILL_FLOOR",
 ] as const;
 
@@ -253,6 +253,10 @@ const armed = buildLaunch({ space: "smoke", name: "hermes-events", events: undef
 assert.equal(armed.COTAL_EVENTS, "1", "a launch that does not opt out arms the event plane");
 assert.equal(armed.COTAL_WORKSPACE_ROOT, "/srv/smoke-root", "the event plane's write-ahead log lives under the workspace root");
 assert.throws(() => hermesConnector.buildLaunch({ space: "smoke", name: "hermes-events" }), /workspace root/, "an armed launch without a workspace root is refused");
+
+const placed = buildLaunch({ space: "smoke", name: "hermes-placed", workspaceRoot: "/srv/smoke-root", cwd: "/srv/checkout" }).env ?? {};
+assert.equal(placed.COTAL_SEAT_CWD, "/srv/checkout", "the folder the seat starts in is forwarded");
+assert.equal(armed.COTAL_SEAT_CWD, undefined, "and a launch without one names none");
 
 // A floor request DOES forward, distinct from the per-session ambient reset asserted above.
 const withFloor = buildLaunch({ space: "smoke", name: "hermes-1", backfillFloor: 42 }).env ?? {};

@@ -51,7 +51,7 @@ async function neutral(broker: HostedAuthFixture, account: HostedAuthAccount) {
       const after = await f.read();
       assert.deepEqual(after.head.policy, before.head.policy, "no policy, tag or revision change");
       assert.equal((await f.manager.streams.info(f.stream)).state.messages, before.position + 2 * Number(denied), "no audit or charge");
-      assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
+      assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.auditStream, f.stream].sort());
     } finally { await f.close(); }
   }
 }
@@ -64,20 +64,28 @@ type Trace = readonly [string, Control?, Operation?];
 // STAND-IN: the fixture models intent, ownership, application, and retirement, with foreign or
 // unexplained closures distinct from this operation's. It exposes no decision outcome.
 export function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string; changed?: string; profiles?: readonly TagProfile[];
-  beforeRetire?: (fence: number) => Promise<void> } = {}) {
-  const installed = new Map<string, Operation>();
+  beforeRetire?: (fence: number) => Promise<void>; state?: { installed: Map<string, Operation>; closed: Set<string> } } = {}) {
+  const state = options.state ?? { installed: new Map<string, Operation>(), closed: new Set<string>() };
+  const { installed, closed } = state;
   let recorded: { operation: Operation; intents: readonly Control[] } | undefined;
   return {
     generations: () => { trace.push(["generations"]); return { authority: "a1", sources: "s1", effect: "e1" }; },
     register: async (operation: Operation, intents: readonly Control[]) => {
+      if (closed.has(operation.attempt)) return false;
       recorded = { operation, intents };
       for (const intent of intents) trace.push(["register", intent, operation]);
       return true;
     },
     acquire: async (operation: Operation, intent: Control) => {
+      if (closed.has(operation.attempt)) return false;
       trace.push(["acquire", intent, operation]);
       if (options.fail === intent.placement) return false;
       installed.set(JSON.stringify(intent), operation);
+      return true;
+    },
+    close: async (space: string, key: string, attempt: string) => {
+      if ([...installed.values()].some(operation => operation.space === space && operation.key === key && operation.attempt === attempt)) return false;
+      closed.add(attempt);
       return true;
     },
     pathGeneration: (_cut: DecisionCut, path: { profile: string | null; placement: string }) => {
@@ -112,7 +120,7 @@ function operationOf(f: Fixture, original: Creator, before: Awaited<ReturnType<F
 async function assertNoEdit(f: Fixture, before: Awaited<ReturnType<Fixture["read"]>>, appends: number) {
   assert.deepEqual((await f.read()).head.policy, before.head.policy, "no policy, tag or revision change");
   assert.equal((await f.manager.streams.info(f.stream)).state.messages, before.position + appends, "no audit or charge");
-  assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
+  assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.auditStream, f.stream].sort());
 }
 
 export const policyClose = (right: Right): Control => ({ kind: "close", profile: null, lineage: null,

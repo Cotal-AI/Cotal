@@ -1,5 +1,60 @@
 # cotal-ai
 
+## 0.227.1
+
+### Patch Changes
+
+- c07a36d: On Windows, `cotal update --self` in the desktop app runs one update. When setup refused, for example because a program from the Cotal folder was still open, the app started the whole update again, with a new download each time, until that program was closed. Now Cotal starts again in the background, and running the command again says what setup did.
+- c07a36d: On a Mac with no background service set up, `cotal update --self` in the desktop app finishes as soon as the new version is installed and exits 0. It no longer waits two minutes for a background service that isn't there and then reports the update as not confirmed.
+- c07a36d: On a slow computer, `cotal update --self` in the desktop app waits up to a minute for the hidden app it started to finish its own start-up requests. It used to give up after 5 seconds and tell you to finish an app operation that nobody had started.
+- 631ca42: On Windows, an automatic update of the desktop app that found a program from the Cotal folder still open downloaded the installer again and restarted the app every ten minutes. It now waits until that program has closed.
+- Updated dependencies [4921086]
+- Updated dependencies [4921086]
+- Updated dependencies [c07a36d]
+  - @cotal-ai/connector-core@0.227.1
+  - @cotal-ai/cli@0.227.1
+  - @cotal-ai/manager@0.227.1
+  - @cotal-ai/auth@0.227.1
+  - @cotal-ai/delivery@0.227.1
+  - @cotal-ai/registry@0.227.1
+  - @cotal-ai/runtime@0.227.1
+  - @cotal-ai/core@0.227.1
+  - @cotal-ai/owner-session@0.227.1
+  - @cotal-ai/seat@0.227.1
+  - @cotal-ai/workspace@0.227.1
+
+## 0.227.0
+
+### Patch Changes
+
+- 8f0e272: On Windows, Cotal now works with a Claude Code or Codex installed through npm or pnpm. Those installs put a command file on PATH that Cotal could not start, so "Set up chats" and `cotal setup` reported the app as unavailable, the model list could not be read, and Codex agents could not start. Cotal now runs the program behind the command file.
+- e8bb18d: On Windows, the skills a Codex agent can use are listed again. Codex starts other programs in the background, and one of them could still be using the temporary folder Cotal deletes after reading the list, so the list was lost. Cotal now ends them first.
+- 551ff3d: On Linux, `cotal daemon status`, the update notice and `cotal update --auto` no longer tell you to update Cotal Desktop with an installer. The installed package updates itself, and `cotal update --self` updates it at once.
+- e212804: On Linux, the background service and its agent hosts now run from one private copy of a Cotal version. Computers that kept a separate copy for each now use about half the disk space for every new version. On a file system that can clone files, such as Btrfs, the copy takes very little extra space. Copies of earlier versions stay on disk.
+- 3dd94b1: On Windows, restoring the connectors saved before an interrupted update now checks who can write every file in the saved copy, not only its folders. If another account can change one, nothing is moved, and the message names the file.
+- 67236e2: On Windows, finishing an interrupted update now checks that no other account can write the saved copy it puts back. If one can, the update names the folder and restores nothing.
+- d58c180: On a Mac with no background service set up, the desktop app shows a finished update as installed. It no longer waits for a background service that isn't there and then offers Repair for it.
+- 7c58647: On Windows, the Cotal app can update while a Claude Code, Claude Desktop or Codex chat is connected. Before, an open chat stopped every update until you closed it. Chats you connected earlier still have to be closed for the first update. After it, the next `cotal` command or agent start moves them over, and new chats stay open from then on. If Cotal can't move your chats over, it tells you why.
+- Updated dependencies [8f0e272]
+- Updated dependencies [e212804]
+- Updated dependencies [3dd94b1]
+- Updated dependencies [67236e2]
+- Updated dependencies [0ceaf10]
+- Updated dependencies [2c9dfc5]
+- Updated dependencies [bc8397b]
+- Updated dependencies [7c58647]
+  - @cotal-ai/connector-core@0.227.0
+  - @cotal-ai/workspace@0.227.0
+  - @cotal-ai/cli@0.227.0
+  - @cotal-ai/core@0.227.0
+  - @cotal-ai/auth@0.227.0
+  - @cotal-ai/manager@0.227.0
+  - @cotal-ai/delivery@0.227.0
+  - @cotal-ai/runtime@0.227.0
+  - @cotal-ai/registry@0.227.0
+  - @cotal-ai/owner-session@0.227.0
+  - @cotal-ai/seat@0.227.0
+
 ## 0.226.0
 
 ### Minor Changes

@@ -115,7 +115,7 @@ async function checkedFormGeneration(broker: HostedAuthFixture, account: HostedA
       assert.deepEqual(f.projections, []);
       assert.equal(f.releases(), 1);
       assert.equal(f.terminalSends(), 1);
-      assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
+      assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.auditStream, f.stream].sort());
       assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, selected.position);
     });
   }
@@ -361,7 +361,7 @@ async function decisionAck(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.deepEqual(await f.call(agent, "submit", "full"), reply("full", "V"));
     assert.deepEqual(await f.read(), before);
   });
-  const checkpointHeadBytes = 5160;
+  const checkpointHeadBytes = 5313;
   await scenario(broker, account, { capacity: 2, maxHeadBytes: checkpointHeadBytes }, async (f) => {
     const original = await f.register(person, previousRevision);
     const before = await f.read();

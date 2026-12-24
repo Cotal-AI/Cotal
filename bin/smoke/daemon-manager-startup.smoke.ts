@@ -18,6 +18,7 @@ import { daemonPathsFor } from "../daemon/endpoint.js";
 import { platformManagerHost } from "../daemon/manager-host-platform.js";
 import { ManagerUnitIdentityTimeout } from "../daemon/manager-unit.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
+import { DESKTOP_FEED } from "../daemon/desktop-latest.js";
 privateUserHome();
 
 const home = realpathSync(mkdtempSync(join(tmpdir(), "manager-startup-")));
@@ -62,13 +63,15 @@ const managers = createHostedManagers(home);
 let closeBroker = () => {};
 const lookup = dns.lookup, promiseLookup = dns.promises.lookup;
 const missing = "startup-proof.invalid";
+// The computer counts as offline only when the release address can't be looked up either.
+const offline = new Set([missing, new URL(DESKTOP_FEED).hostname]);
 const dnsFailure = () => Object.assign(new Error("fixture lookup failed"), { code: "ENOTFOUND" });
 dns.lookup = ((host: string, ...args: unknown[]) => {
-  if (host !== missing) return Reflect.apply(lookup, dns, [host, ...args]);
+  if (!offline.has(host)) return Reflect.apply(lookup, dns, [host, ...args]);
   const done = args.at(-1) as (error: Error) => void;
   queueMicrotask(() => done(dnsFailure()));
 }) as typeof dns.lookup;
-dns.promises.lookup = ((host: string, ...args: unknown[]) => host === missing
+dns.promises.lookup = ((host: string, ...args: unknown[]) => offline.has(host)
   ? Promise.reject(dnsFailure()) : Reflect.apply(promiseLookup, dns.promises, [host, ...args])) as typeof promiseLookup;
 syncBuiltinESMExports();
 try {
@@ -203,7 +206,7 @@ try {
       assert.equal(readFileSync(repairAttempts, "utf8"), "repair\n");
       assert.match(refusal.reason ?? "", /fixture repair could not replace the connector/);
       assert.equal(existsSync(launched), false);
-      assert.equal(existsSync(join(home, "daemon", "app-manager-runtimes")), false);
+      for (const store of ["daemon-runtimes", "app-manager-runtimes"]) assert.equal(existsSync(join(home, "daemon", store)), false);
     } finally { await appManagers.close(); }
     const restored = createInstalledManagers(home, version);
     try {

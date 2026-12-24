@@ -147,6 +147,8 @@ export function buildStructuredLaunch(opts: LaunchOpts, controller: string): Lau
       ...(launchArmsEvents(opts) ? { COTAL_EVENTS: "1" } : {}),
       // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
       ...(opts.workspaceRoot ? { COTAL_WORKSPACE_ROOT: opts.workspaceRoot } : {}),
+      // The folder this seat was started in: the send tool also takes files from there.
+      ...(opts.cwd ? { COTAL_SEAT_CWD: opts.cwd } : {}),
     } };
   } catch (error) {
     discardLaunchArtifacts(artifacts);

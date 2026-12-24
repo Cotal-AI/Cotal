@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
-import { isAgentId, isLifecycle, isPersonId, liveFloor, nonempty, registrationKey, type Registration, type RegistrationHead } from "./channel-tag-store.js";
+import { isAgentId, isLifecycle, isPersonId, liveFloor, nonempty, registrationAudit, registrationKey, type Registration, type RegistrationHead } from "./channel-tag-store.js";
 import { boundedTagReference, tagPolicyRevision, verifiedTagTerminal } from "./channel-tag-terminal.js";
 import { isTagAttemptId } from "./tag-store-broker.js";
 import { validTagSave } from "./channel-tag-save-records.js";
@@ -75,6 +75,12 @@ function validHeadShape(head: RegistrationHead) {
     && typeof capacity === "number" && Number.isSafeInteger(capacity) && capacity >= Object.keys(head.registrations).length;
 }
 
+function checkpointFloor(checkpoint: RequestCheckpoint) {
+  const { floor } = checkpoint.head;
+  if (floor === checkpoint.before.floor) return true;
+  return floor > checkpoint.before.floor && liveFloor({ ...checkpoint.head, floor: checkpoint.before.floor }) === floor;
+}
+
 function validRegistrationShape(key: string, row: Registration, terminalAllowed: boolean) {
   const stamp = operationStamp(row.operationId), fields = ["v", "operationId", "writer", "input", "ceiling", "selectedAt", "attempt", "owner", "fence"];
   const exact = terminalAllowed && row.terminal !== undefined ? [...fields, "terminal"] : fields;
@@ -143,7 +149,7 @@ export function decodeCheckpoint(text: string, incarnation: string): RequestChec
     || !Number.isSafeInteger(before.floor) || before.floor < 0 || !Array.isArray(checkpoint.rows)
     || !checkpoint.head || typeof checkpoint.head !== "object" || Array.isArray(checkpoint.head)
     || !checkpoint.head.registrations || typeof checkpoint.head.registrations !== "object" || Array.isArray(checkpoint.head.registrations)
-    || before.revision !== tagPolicyRevision(rawTagPolicy(checkpoint.head)) || before.floor !== checkpoint.head.floor
+    || before.revision !== tagPolicyRevision(rawTagPolicy(checkpoint.head)) || !checkpointFloor(checkpoint) || !registrationAudit(checkpoint.head.audit)
     || !validHeadShape(checkpoint.head)
     || Object.entries(checkpoint.head.registrations).some(([key, row]) => !validRegistrationShape(key, row, true))) return undefined;
   const seen = new Set<string>(), positions = new Set<number>(), ids = new Set<string>();
@@ -267,7 +273,7 @@ export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: Re
   if (event.kind === "genesis") return !previous && position === 1 && next.registrations && Object.keys(next.registrations).length === 0
     && validHeadShape(next)
     && !Object.hasOwn(next, "owners") && !Object.hasOwn(next, "cut")
-    && next.fence === 0 && next.auditSeq === undefined;
+    && next.fence === 0 && next.auditSeq === undefined && registrationAudit(next.audit) && next.audit.last === 0;
   if (!previous || !previousId || event.kind === "checkpoint") return false;
   if (event.kind === "control") return validateControl(previous, next);
   if (event.kind === "external") {

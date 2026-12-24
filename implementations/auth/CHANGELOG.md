@@ -1,5 +1,26 @@
 # @cotal-ai/auth
 
+## 0.227.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.227.1
+  - @cotal-ai/lang@0.227.1
+  - @cotal-ai/workspace@0.227.1
+
+## 0.227.0
+
+### Patch Changes
+
+- 2c9dfc5: The internal log for channel tag changes can now move old results into an archive, so that it keeps room for new changes. This log is not in use yet.
+- Updated dependencies [e212804]
+- Updated dependencies [3dd94b1]
+- Updated dependencies [0ceaf10]
+- Updated dependencies [7c58647]
+  - @cotal-ai/workspace@0.227.0
+  - @cotal-ai/core@0.227.0
+  - @cotal-ai/lang@0.227.0
+
 ## 0.226.0
 
 ### Patch Changes

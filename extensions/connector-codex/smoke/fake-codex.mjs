@@ -266,6 +266,29 @@ const serverRequest = (method, params) =>
     write({ jsonrpc: "2.0", id, method, params });
   });
 
+const SETTINGS_HOLD = process.env.FAKE_CODEX_SETTINGS_HOLD;
+const SETTINGS_APPLIED = process.env.FAKE_CODEX_SETTINGS_APPLIED;
+const listedModel = (name, effort = "high") => ({
+  id: name, model: name, displayName: name, description: "", hidden: false, isDefault: name === "fake-model",
+  supportedReasoningEfforts: ["low", "medium", "high"].map((reasoningEffort) => ({ reasoningEffort, description: reasoningEffort })),
+  defaultReasoningEffort: effort,
+});
+
+function updateSettings(id, params) {
+  if (SETTINGS_APPLIED) writeFileSync(SETTINGS_APPLIED, JSON.stringify(params ?? {}));
+  const answer = () => {
+    reply(id, {});
+    notify("thread/settings/updated", { threadId: THREAD, threadSettings: { model: params?.model ?? "fake-model", effort: params?.effort ?? null } });
+  };
+  if (!SETTINGS_HOLD || !existsSync(SETTINGS_HOLD)) return answer();
+  const wait = setInterval(() => {
+    if (existsSync(SETTINGS_HOLD)) return;
+    clearInterval(wait);
+    answer();
+  }, 25);
+  wait.unref();
+}
+
 // ROLLOUT MODE (FAKE_CODEX_ROLLOUT=1 or =late). Off by default, so every existing cell keeps the
 // constant thread id it asserts on. On, this fake behaves like the real app-server in the two ways
 // the event plane depends on: each INCARNATION gets its OWN thread id, and the thread's activity is
@@ -671,6 +694,7 @@ function onChunk(d) {
     // FAKE_CODEX_SILENT_METHODS (comma-separated) names methods this fake never answers, as an
     // app-server does while it waits on a slow MCP startup or the network.
     if (id !== undefined && (process.env.FAKE_CODEX_SILENT_METHODS ?? "").split(",").includes(method)) continue;
+    if (id !== undefined && process.env.FAKE_CODEX_SILENT_MARK && existsSync(process.env.FAKE_CODEX_SILENT_MARK) && method === "model/list") continue;
     switch (method) {
       case "initialize":
         if (params?.capabilities?.experimentalApi !== true) {
@@ -764,6 +788,12 @@ function onChunk(d) {
           account: process.env.FAKE_CODEX_NOAUTH === "1" ? null : { type: "fake", planType: "test" },
           requiresOpenaiAuth: true,
         });
+        break;
+      case "model/list":
+        reply(id, { data: [listedModel("fake-model"), listedModel("fake-next", "low")], nextCursor: null });
+        break;
+      case "thread/settings/update":
+        updateSettings(id, params);
         break;
       case "turn/start": {
         const text = (params?.input ?? []).map((i) => i.text ?? "").join("\n");

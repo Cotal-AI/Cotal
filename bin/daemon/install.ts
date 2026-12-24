@@ -45,7 +45,7 @@ export { disableFailedPersonStart, windowsPersonStartFailure } from "./install-w
 import { removeAllServiceRecords } from "./service-records.js";
 import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
 import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
-import { presenceRounds } from "./install-presence-observe.js";
+import { presenceRounds, serviceSource } from "./install-presence-observe.js";
 import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLocked, UNFINISHED_MOVE } from "./install-source-edit.js";
 import type { RetainedMoveReview } from "./retained-service-move.js";
 import { finishServiceRemoval, planInterruptedRemoval as planRemoval, recordServiceRemoval, resumeInterruptedRemoval } from "./install-removal.js";
@@ -654,9 +654,9 @@ export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daem
 }
 
 /**
- * Read the native registration without creating a unit, including when its receipt was lost. With `observe`, on Linux, it takes
- * no lock and changes nothing: it refuses on a parked receipt instead of restoring it, and refuses while another live process
- * holds the service-repair or startup-recovery lock; a stale lock does not refuse. Each round asks the user manager first, then
+ * Read the native registration without creating a unit, including when its receipt was lost. With `observe`, on Linux and macOS,
+ * it takes no lock and changes nothing: it refuses on a parked receipt instead of restoring it, and refuses while another live process
+ * holds the service-repair or startup-recovery lock; a stale lock does not refuse. Each round asks systemd or launchd first, then
  * reads service-repair.lock with the recorded intents and the parked receipt, the receipt, the startup-recovery lock and the unit
  * file. Every Cotal path that writes the unit or its receipt, parks the receipt, or makes the manager learn it, holds one of those
  * locks or leaves the unit file, the receipt or an intent refused here. A change made under service-repair.lock leaves files read
@@ -665,11 +665,11 @@ export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daem
  * during the first. A unit only the manager knows, learned after the last round asked it, is not seen.
  */
 export function nativeDaemonPresence(paths: DaemonPaths, daemonHome?: string, observe = false): "absent" | "present" | "unavailable" {
-  if (process.platform !== "linux") {
+  if (process.platform !== "linux" && !(observe && process.platform === "darwin")) {
     const plan = planInstall(paths, daemonHome);
     return plan.alreadyInstalled || plan.recovered ? "present" : "absent";
   }
-  return presenceRounds(paths, daemonUnitName(daemonHome), observe, () => assertNoServiceRepair(paths, undefined, observe ? "observe" : false));
+  return presenceRounds(paths, serviceSource(daemonHome), observe, () => assertNoServiceRepair(paths, undefined, observe ? "observe" : false));
 }
 
 /** The caller still needs lifetime exclusion. In particular, an installed service whose

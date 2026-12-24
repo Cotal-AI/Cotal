@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { userInfo } from "node:os";
-import { DEFAULT_SERVER, DEV_OWNER, LAUNCH_MATERIAL_ENV, MODEL_POLICY_ENV, assertValidName, brokerUrlHasUserinfo, discardLaunchMaterial, assertLifecycleToken, assertValidChannel, assertValidKind, channelInAllow, credsClaims, eventChannel, idFromCreds, isConcreteChannel, loadAgentFile, parseJoinLink, parsePersonaEndpoints, resolveReadAcl, type AgentDef, type EndpointKind, type FixedOptions, type PersonaEndpoint } from "@cotal-ai/core";
+import { DEFAULT_SERVER, DEV_OWNER, LAUNCH_MATERIAL_ENV, MODEL_POLICY_ENV, assertValidName, brokerUrlHasUserinfo, discardLaunchMaterial, assertLifecycleToken, assertValidChannel, assertValidKind, channelInAllow, credsClaims, eventChannel, hasPinnedBaselineTurnPendingRoute, idFromCreds, isConcreteChannel, loadAgentFile, parseJoinLink, parsePersonaEndpoints, resolveReadAcl, type AgentDef, type EndpointKind, type FixedOptions, type PersonaEndpoint } from "@cotal-ai/core";
 import { readMaterial } from "./session-env.js";
 
 /** Keyed beta intake — used when a `COTAL_FEEDBACK_KEY` is configured. */
@@ -272,11 +272,7 @@ function staticManagerRouteFromEnv(
   const managerInstanceId = env.COTAL_MANAGER_INSTANCE?.trim() || undefined;
   if (managerInstanceId !== undefined) assertLifecycleToken(managerInstanceId, "COTAL_MANAGER_INSTANCE");
   const rows = initialCreds === undefined ? [] : credsClaims(initialCreds).nats?.pub?.allow ?? [];
-  const pinned = managerInstanceId !== undefined &&
-    rows.some((row) => row.includes(`.ep.inst.manager.${managerInstanceId}.turn-pending.self.`) ||
-      row.includes(`.ep.v1.inst.manager.${managerInstanceId}.turn-pending.self.`)) &&
-    !rows.some((row) => row.includes(".ep.one.manager.turn-pending.self.") ||
-      row.includes(".ep.v1.one.manager.turn-pending.self."));
+  const pinned = managerInstanceId !== undefined && hasPinnedBaselineTurnPendingRoute(rows, managerInstanceId);
   return { managerInstanceId, ...(pinned ? { staticManagerInstancePinned: true } : {}) };
 }
 

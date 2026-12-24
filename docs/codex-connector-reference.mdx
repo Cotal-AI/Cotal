@@ -45,6 +45,9 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   The connector refuses to quiesce while a turn, command, approval or workflow delivery is active.
   On an idle seat it waits for its attached TUI to exit and checks the thread is still idle before
   pausing delivery. Unquiescing restores delivery and reattaches the TUI if the seat uses one.
+  A live connector upgrade waits while a native command is unresolved. Before handoff completes,
+  the replacement must have its `agent` endpoint accepted by the broker, so owner commands do not
+  cross into a connected worker that is not serving them yet.
 - **Ready means on the mesh.** The host announces `ready` and hands the terminal to Codex only
   after the app-server, MCP surface, and mesh endpoint are all live (including the initial
   presence publish). If the broker cannot be reached, startup fails within 15 seconds with the
@@ -178,8 +181,28 @@ counts because it can start a turn after the host's idle check, and Codex's comp
 running turn. Use `/compact` in the TUI then. When Codex starts no compaction turn within 10 s, or
 the turn it starts ends without the marker, the command reads `unknown`.
 
+The host also lists `model`. Give it a model ID and an optional reasoning effort, separated by a
+space. It reads `model/list`, checks both values, and sends `thread/settings/update` for this thread.
+The command waits in the command queue while a turn runs, then applies from the next turn. A model
+policy locks it. Codex is asked for `model/list` first. An unlisted model or effort is refused before
+the settings write. The driver keeps the selection for an app-server restart. The agent card records
+it with the `ai.cotal.model-set` marker that a Manager relaunch reads. Model and permission commands
+share the settings lane with `options`, `set-option` and `set-model`, so their reads and writes run in
+arrival order. A native settings write waits at most 10 seconds for Codex.
+If the reply is lost, the command reads `unknown`; the driver keeps the requested state and reconciles
+a later error reply before applying that state to a restarted app-server.
+
 The app-server has no method that lists or runs Codex's other slash commands or custom prompts, so
-any other `command` name is refused as `not-found`.
+any other `command` name is refused as `not-found`. The `model` entry is a bounded native adapter,
+not text sent to Codex's composer.
+
+The host lists `permissions` when the launch allows at least one permission setting to change. Give
+it one setting and value, such as `approval-policy on-request` or `sandbox read-only`. The connector
+checks the value against the launch's `fixedOptions`, then sends `thread/settings/update` for this
+thread. Codex reports the updated setting to every attached client, and the next turn uses it. The
+command waits in the command queue while a turn runs. A value the launch did not allow is refused
+before the write. The command does not open the TUI's permissions panel. After an app-server
+restart, the host reapplies the setting before the resumed thread runs another turn.
 
 ## Model reporting
 

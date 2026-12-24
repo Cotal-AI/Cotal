@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { ConnectorSetupProvider } from "@cotal-ai/core";
 import { homeCotalDir, resolvedWindowsCodex } from "@cotal-ai/workspace";
 import { extensionNames, materializeExtension } from "../ext-loader.js";
-import { connectorArgv } from "../lib/self-exec.js";
+import { connectorPrograms } from "../lib/self-exec.js";
 import { setupProviderAvailable } from "./setup-harness-readiness.js";
 import { reportUncheckedPreparedRecords } from "./update-continuity.js";
 import type { UpdateRuntime } from "./update.js";
@@ -38,7 +38,7 @@ async function reportCurrentConnectorState(version: string, rt: {
         const missing = setupProviderAvailable(provider) && provider.status?.({ version, skillsRemedy: "run `cotal update`", ...selected }).some((row) =>
           row.state === "error" && /^- `cotal-mesh` at .+: marketplace root does not contain a supported manifest$/m.test(row.text));
         if (missing && provider.refresh) {
-          const detail = await provider.refresh.run({ cotal: connectorArgv(), ...selected });
+          const detail = await provider.refresh.run({ ...connectorPrograms(), ...selected });
           rt.out(current);
           rt.out(`${provider.refresh.title}: ${detail}`);
           return;

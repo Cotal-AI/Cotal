@@ -28,6 +28,7 @@ import { AppServerDriver } from "../src/app-server.js";
 import { codexConnector } from "../src/extension.js";
 import { guardWidening, startRefusal, type FixedPolicy } from "../src/fixed-options.js";
 import { codexOptionDispatcher } from "../src/options.js";
+import { codexCommands } from "../src/commands.js";
 
 if (process.platform === "win32") skipSuite("managed Codex agents are POSIX-only");
 
@@ -138,6 +139,25 @@ try {
       await driver.stop();
     }
   }
+  {
+    const policy = { fixed: FIXED } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      (commands.options as ReturnType<typeof codexOptionDispatcher>).bindExclusive!(async (fn) => { await held; return fn(); });
+      const before = updates().length;
+      const pending = commands.dispatch({ target: "command", name: "permissions", args: "approval-policy on-request" });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      check("a native permissions command waits for the shared option lane", updates().length === before, updates().slice(before));
+      release();
+      await pending;
+      check("the shared option lane releases the native permissions write",
+        isDeepStrictEqual(updates().slice(before), [{ threadId: "t_fixed", approvalPolicy: "on-request" }]), updates().slice(before));
+    } finally { await driver.stop(); }
+  }
 
   // A seat with no map, or under a model policy, keeps both settings locked.
   for (const [label, policy] of [["no map", { fixed: undefined }], ["a model policy", { fixed: FIXED, policed: "reviewer" }]] as const) {
@@ -148,9 +168,35 @@ try {
       const writes = [await refusedWrite(options, "approval-policy", "on-request"), await refusedWrite(options, "sandbox", "workspace-write")];
       check(`with ${label}, approvals and sandbox are locked and every write is refused before Codex is asked`,
         both.every((o) => typeof o?.locked === "string") && writes.every((w) => w.startsWith("failed-precondition")) && updates().length === 0, { both, writes, updates: updates() });
+      if (label === "a model policy") {
+        const commands = codexCommands(() => driver, undefined, undefined, policy);
+        const listed = await commands.list();
+        check("a model policy does not advertise model or permissions commands",
+          listed.every((entry) => entry.name !== "model" && entry.name !== "permissions"), listed);
+      }
     } finally {
       await driver.stop();
     }
+  }
+  {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      const listed = await commands.list();
+      check("permissions is advertised when one fixedOptions setting is writable", listed.some((entry) => entry.name === "permissions"), listed);
+    } finally { await driver.stop(); }
+  }
+  {
+    const policy = { fixed: {} } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    try {
+      await driver.start();
+      const listed = await codexCommands(() => driver, undefined, undefined, policy).list();
+      check("permissions is not advertised when fixedOptions allows no permission setting, while model remains writable",
+        listed.some((entry) => entry.name === "model") && listed.every((entry) => entry.name !== "permissions"), listed);
+    } finally { await driver.stop(); }
   }
 
   // The terminal, or any other client, widens: written back, and a turn outside the set interrupted.
