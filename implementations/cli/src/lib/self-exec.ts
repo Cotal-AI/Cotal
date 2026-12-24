@@ -2,7 +2,8 @@ import { spawnSync } from "node:child_process";
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
-import { cmdSpawnSpec, codeSpan, executionIdentity, isWorkspaceTargetError, logicalExecutionEntry, resolveOnPath, windowsShellWord } from "@cotal-ai/workspace";
+import type { ConnectorSetupInput } from "@cotal-ai/core";
+import { chatNode, cmdSpawnSpec, codeSpan, executionIdentity, isWorkspaceTargetError, logicalExecutionEntry, resolveOnPath, windowsShellWord } from "@cotal-ai/workspace";
 import { cliPackageRoot, entryScript, seedWriterKind } from "../seed/paths.js";
 import { shellWord } from "./endpoint-errors.js";
 import { workingFolderRemoved } from "./paths.js";
@@ -106,6 +107,13 @@ function persistentArgv(installedAliases: boolean): string[] {
 /** The CLI invocation recorded by connector assets that run with an application's own PATH. */
 export function connectorArgv(): string[] {
   return persistentArgv(true);
+}
+
+/** The programs a connector's setup records: this CLI, and on request the Node an open chat keeps running when that is another file. */
+export function connectorPrograms(): Pick<ConnectorSetupInput, "cotal" | "chatNode"> {
+  const cotal = connectorArgv();
+  let found: { node: string | undefined } | undefined;
+  return { cotal, chatNode: () => (found ??= { node: chatNode(cotal[0]!, cotal.at(-1)!) }).node };
 }
 
 /** {@link selfArgv} for a long-lived daemon: the same verified entry, under {@link DAEMON_NODE_FLAGS}.

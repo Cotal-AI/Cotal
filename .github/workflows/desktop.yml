@@ -103,6 +103,8 @@ on:
       - 'packages/workspace/src/win32-process.ts'
       - 'packages/smoke-kit/**'
       - 'packages/workspace/smoke/codex-selection.smoke.ts'
+      - 'packages/workspace/src/chat-node.ts'
+      - 'packages/workspace/smoke/chat-node-native.smoke.ts'
       - '.github/workflows/desktop.yml'
 permissions:
   contents: read
@@ -244,6 +246,9 @@ jobs:
           if errorlevel 1 exit /b 1
       - if: runner.os == 'Windows'
         run: pnpm smoke:daemon-transport
+      - name: Give chats a private copy of the app's Node on Windows
+        if: runner.os == 'Windows'
+        run: pnpm exec tsx packages/workspace/smoke/chat-node-native.smoke.ts
       - name: Replace an older Codex installation through the desktop bridge
         if: runner.os == 'Windows'
         timeout-minutes: 12
