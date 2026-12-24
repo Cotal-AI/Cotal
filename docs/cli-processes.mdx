@@ -705,16 +705,17 @@ cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 
 After a start request, the CLI prints a status command to check readiness. If you passed `--daemon-home`, the status command keeps that home.
 
-On Windows, `cotal daemon stop --json` reports four scheduled-task failures under `error.cause.code`. The outer error remains `OPERATION_UNKNOWN` and the command exits 3.
+When the system does not confirm one of the steps below, `cotal daemon stop --json` names that step under `error.cause.code`. The outer error is then `OPERATION_UNKNOWN` and the command exits 3. A stop that is refused before the first step keeps its own error.
 
-| Native code | What happened |
-|---|---|
-| `STOP_DISABLE_FAILED` | Task Scheduler did not confirm the disable command. |
-| `STOP_DISABLE_UNCONFIRMED` | The next read did not show a disabled task. |
-| `STOP_TASK_NOT_DISABLED` | The task was not confirmed disabled before the command could end it. |
-| `STOP_TASK_END_UNCONFIRMED` | The command could not confirm a disabled task with no running instances. |
+| Native code | System | What happened |
+|---|---|---|
+| `STOP_DISABLE_FAILED` | all | The request to turn automatic start off was not confirmed. |
+| `STOP_DISABLE_UNCONFIRMED` | all | The next read did not show automatic start off. |
+| `STOP_END_UNCONFIRMED` | macOS, Linux | Automatic start is off, but the service was not confirmed stopped. |
+| `STOP_TASK_NOT_DISABLED` | Windows | The task was not confirmed disabled before the command could end it. |
+| `STOP_TASK_END_UNCONFIRMED` | Windows | The command could not confirm a disabled task with no running instances. |
 
-`error.cause.detail.autostart` is `on` or `off` when the scheduler reports that state. It is `unknown` if the disable command failed or the task was absent at the relevant read.
+`error.cause.detail.autostart` is `on` or `off` when the system's service manager reports that state. It is `unknown` if the request to turn it off was not confirmed or the state could not be read.
 
 The app's Background service row in Settings shows the state, version, verified runtime location and agent names. It reads them through `{"op":"service"}` on `cotal daemon desktop`. When the installation cannot be verified, `identityKnown` is false and the runtime location is omitted.
 
