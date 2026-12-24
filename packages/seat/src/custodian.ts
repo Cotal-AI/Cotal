@@ -9,6 +9,7 @@ import { ControllerFence, assignmentOf } from "./controller-fence.js";
 import { SeatHold, holdLifecycleOf, holdPath } from "./hold.js";
 import { peerCredentials } from "./peercred.js";
 import { preferSeatForOomKill } from "./oom.js";
+import { readPtyRest } from "./pty-rest.js";
 import {
   DEFAULT_COLS,
   DEFAULT_ROWS,
@@ -362,7 +363,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     armUnobservedHandoff();
   };
 
-  proc.onData((d) => {
+  const output = (d: string): void => {
     term.write(d);
     diagnostic.push(d);
     if (early.length < MAX_FRAME_SIZE) {
@@ -373,7 +374,9 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
       for (const sock of socks) send(sock, { event: "output", sub, data: encoded });
     }
     if (confirmGate?.push(d)) proc.write("\r");
-  });
+  };
+  proc.onData(output);
+  readPtyRest(proc, output);
   proc.onExit(({ exitCode, signal }) => {
     markExited({ code: exitCode, ...(signal === undefined ? {} : { signal }) });
   });

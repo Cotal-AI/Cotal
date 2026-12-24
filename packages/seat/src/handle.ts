@@ -158,6 +158,9 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
               }
               sessionUnsubs.add(u);
               liveUnsubs.add(u);
+              // The custodian sends the output of an exited child after its reply to the subscription.
+              // It answers in order, so that output has arrived once it answers the next request.
+              if (c.info().status === "exited") await c.health();
             } finally {
               releaseOutput();
             }

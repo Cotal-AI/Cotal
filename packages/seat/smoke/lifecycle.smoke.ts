@@ -337,6 +337,50 @@ try {
   }
 
   {
+    // The child prints and exits while its custodian is not running, as on a busy machine, so the
+    // custodian's first read comes after the exit. One read of a Linux pty returns 4095 bytes at most.
+    // Several rounds, because the exit overtook the output in about one of four.
+    const rounds: Array<{ child: string; exited: boolean; bytes: number; mark: boolean; code?: number }> = [];
+    for (let round = 0; round < 8; round++) {
+      const go = join(root, `late-read-go-${round}`);
+      const rec = launchSeat({
+        root,
+        name: `late-read-${round}`,
+        spec: {
+          command: process.execPath,
+          args: ["-e", `const t = setInterval(() => { if (!require("node:fs").existsSync(${JSON.stringify(go)})) return; clearInterval(t); process.stdout.write("x".repeat(9000) + "\\nLATE_MARK=1\\n", () => process.exit(3)); }, 10)`],
+          env: { PATH: process.env.PATH ?? "" },
+        },
+        cwd: process.cwd(),
+      });
+      const h = adoptSeatSync(rec);
+      handles.push(h);
+      process.kill(rec.custodianPid, "SIGSTOP");
+      try {
+        writeFileSync(go, "");
+        await until(() => state(rec.childPid) === "Z", 5_000);
+      } finally {
+        process.kill(rec.custodianPid, "SIGCONT");
+      }
+      const child = state(rec.childPid);
+      const sess = h.attach();
+      let buf = "";
+      sess.onData((b) => {
+        buf += b.toString("utf8");
+      });
+      const atExit = await new Promise<string | undefined>((resolve) => {
+        const timer = setTimeout(() => resolve(undefined), 5_000);
+        sess.onExit(() => {
+          clearTimeout(timer);
+          resolve(buf);
+        });
+      });
+      rounds.push({ child, exited: atExit !== undefined, bytes: atExit?.length ?? 0, mark: atExit?.includes("LATE_MARK=1") ?? false, code: h.exitInfo()?.code });
+    }
+    check("output an exited child left behind reaches onData before onExit", rounds.every((r) => r.exited && r.mark && r.code === 3), rounds);
+  }
+
+  {
     const leakRoot = makeSeatRoot("sl-");
     try {
       const here = dirname(fileURLToPath(import.meta.url));
