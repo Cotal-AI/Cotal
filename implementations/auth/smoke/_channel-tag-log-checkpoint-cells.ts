@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { cpSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -6,7 +7,7 @@ import { enterChannelTagWrite } from "../src/channel-tag-entry.js";
 import { checkpointRequestLog, openRequestLog, readRequestLog, type RequestLogHistory } from "../src/channel-tag-log-broker.js";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import { recoverChannelTagEntries, type ChannelTagAppendResult, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
-import type { RequestCheckpoint } from "../src/channel-tag-log-records.js";
+import { decodeCheckpoint, encodeCheckpoint, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 import { decide, fixture, openConnection, operationId, person, pin, policyModule, reply, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -404,17 +405,29 @@ async function roomBound(broker: HostedAuthFixture, account: HostedAuthAccount) 
     assert.deepEqual(await f.read(), before);
     assert.equal(before.head.registrations[original.key]?.attempt, original.attempt);
   } finally { await f.close(); }
+  for (const maxRetainedMessages of [9, 8]) {
+    const boundary = await fixture(broker, account, { capacity: 8, maxRetainedMessages });
+    try {
+      const before = (await boundary.manager.streams.info(boundary.stream)).state.last_seq;
+      const result = await boundary.call(person, "submit", `boundary-${maxRetainedMessages}`, operation(130), "9007199254740993");
+      if (maxRetainedMessages === 9) assert.equal(result.kind, "registered");
+      else {
+        assert.deepEqual(result, reply(`boundary-${maxRetainedMessages}`, "V"));
+        assert.equal((await boundary.manager.streams.info(boundary.stream)).state.last_seq, before);
+      }
+    } finally { await boundary.close(); }
+  }
 }
 
 async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  for (const missed of [false, true]) {
+  for (const missed of [0, 1, 2]) {
     const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 14 });
     try {
       assert(f.pinnedStore);
       const creators = [];
       for (let index = 30; index < 32; index++) creators.push(await f.register(person, "7", "team:eng", operation(index)));
       if (missed) await appendControl(f.pinnedStore);
-      const retained = missed ? await retainRemovedPrefix(f, 1) : undefined;
+      const retained = missed ? await retainRemovedPrefix(f, missed) : undefined;
       try {
         if (missed) await forceCheckpoint(f);
         for (const creator of creators) {
@@ -434,6 +447,11 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
           const real = (await f.manager.streams.info(f.stream)).state;
           assert.equal(counts.reportedMessages, counts.oldMessages + real.messages);
           assert.equal(counts.reportedBytes, counts.oldBytes + real.bytes);
+          if (missed === 2) {
+            const history = await secondHistory(f);
+            const promised = [...history.rows.values()].reduce((sum, row) => sum + row.slots, 0);
+            assert.equal(history.retained + promised, 14);
+          }
         }
       } finally { retained?.restore(); }
     } finally { await f.close(); }
@@ -721,6 +739,7 @@ async function exactCheckpoint(broker: HostedAuthFixture, account: HostedAuthAcc
 }
 
 async function refusedCheckpointForms(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await checkpointDecoderTable(broker, account);
   const variants = ["accepted", "head", "row-less", "slots", "before-digest", "rollup", "extra"] as const;
   for (const variant of variants) {
     const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 16, capacity: 8 });
@@ -772,6 +791,41 @@ async function refusedCheckpointForms(broker: HostedAuthFixture, account: Hosted
     await purged.manager.streams.purge(purged.stream, { seq: 3 });
     await assert.rejects(() => openChannelTagPolicyStore({ ...purged.openOptions, ...purged.inspector }), /incomplete retained history|invalid retained history/);
   } finally { await purged.close(); }
+}
+
+async function checkpointDecoderTable(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 16, capacity: 8 });
+  try {
+    assert(f.pinnedStore);
+    await finishSave(f, 140);
+    const first = await f.register(person, "7", "team:eng", operation(141));
+    const second = await f.register(person, "7", "team:eng", operation(142));
+    for (const creator of [first, second]) {
+      await withholdAndDrain(f, "save", async () => { await decide(f, creator, await pin(f)); });
+    }
+    await forceCheckpoint(f);
+    const entry = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
+    assert(entry);
+    const body = entry.json<RequestCheckpoint>(), incarnation = f.openOptions.incarnation;
+    assert(decodeCheckpoint(encodeCheckpoint(body), incarnation));
+    const mutations = [
+      { ...body, before: { ...body.before, revision: null } },
+      { ...body, before: { ...body.before, floor: body.before.floor + 1 } },
+      { ...body, head: { ...body.head, policyVersion: 2 } },
+      { ...body, head: { ...body.head, now: null } },
+      { ...body, head: { ...body.head, capacity: 1 } },
+      { ...body, head: { ...body.head, registrations: { ...body.head.registrations,
+        [first.key]: { ...body.head.registrations[first.key]!, writer: null } } } },
+      { ...body, head: { ...body.head, registrations: { ...body.head.registrations,
+        [first.key]: { ...body.head.registrations[first.key]!, extra: true } } } },
+      { ...body, rows: body.rows.map((row, index) => index ? row : { ...row, marker: { ...row.marker!, position: 1 } }) },
+      { ...body, rows: body.rows.map((row, index) => index === 1 ? { ...row, marker: { ...row.marker!, position: body.rows[0]!.marker!.position } } : row) },
+      { ...body, rows: body.rows.map((row, index) => index === 1 ? { ...row, marker: { ...row.marker!, id: body.rows[0]!.marker!.id } } : row) },
+      { ...body, rows: body.rows.map((row, index) => index ? row : { ...row, marker: { ...row.marker!, position: body.before.position,
+        id: `${incarnation}:${randomUUID()}` } }) },
+    ];
+    for (const changed of mutations) assert.equal(decodeCheckpoint(encodeCheckpoint(changed as RequestCheckpoint), incarnation), undefined);
+  } finally { await f.close(); }
 }
 
 async function refusedInfoTotals(broker: HostedAuthFixture, account: HostedAuthAccount) {
