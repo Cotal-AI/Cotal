@@ -180,7 +180,7 @@ try {
     const on = choice("on");
     assert.equal(on.status, 0, on.stderr);
     if (effective) assert.match(flat(on.stdout), /Automatic updates: on Cotal Desktop uses this choice for its own updates\./);
-    else assert.match(flat(on.stdout), /have no effect here; update the desktop app with its signed platform installer/);
+    else assert.match(flat(on.stdout), /On Linux, Cotal Desktop doesn't use this choice\. Turn automatic updates on or off in the app's Settings\./);
     const result = JSON.parse(choice("--json").stdout).result;
     assert.deepEqual([result.enabled, result.effective], [true, effective], `${platform}: ${JSON.stringify(result)}`);
     assert.equal(JSON.parse(choice("off", "--json").stdout).result.effective, false);

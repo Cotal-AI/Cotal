@@ -8352,21 +8352,21 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             writeFileSync(join(home, "update-attempt.json"), JSON.stringify({ version: "0.151.3", failures: 0, result: "fixture due", next: 0 }));
             await sleep(35_000);
             const status = await cli("status");
-            check("DU desktop runtime reports newer release without automatic attempt", status.doc.result?.update?.channel === "desktop" && status.doc.result.update.latest === "0.151.3" && status.doc.result.update.automatic === false && status.doc.result.update.failures === 0 && status.doc.result.update.lastResult.includes("desktop app"), status);
+            check("DU desktop runtime reports newer release without automatic attempt", status.doc.result?.update?.channel === "desktop" && status.doc.result.update.latest === "0.151.3" && status.doc.result.update.automatic === false && status.doc.result.update.failures === 0 && status.doc.result.update.lastResult === "Cotal Desktop updates this service", status);
             check("DU desktop runtime never truncates updater log", readFileSync(join(home, "update-attempt.log"), "utf8") === "desktop fixture retained log\n");
             const preference = spawn(process.execPath, [cliEntry, "update", "--auto", "on"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
             let preferenceOutput = "";
             preference.stdout.on("data", chunk => preferenceOutput += chunk);
             preference.stderr.on("data", chunk => preferenceOutput += chunk);
             const preferenceCode = await new Promise(resolve => preference.once("exit", resolve));
-            check("DU desktop auto on explains app installer and exits successfully", preferenceCode === 0 && preferenceOutput.includes("have no effect here") && preferenceOutput.includes("signed platform installer"), preferenceOutput);
+            check("DU desktop auto on points to the app's Settings and exits successfully", preferenceCode === 0 && preferenceOutput.includes("in the app's Settings"), preferenceOutput);
             const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
             const terminal = spawn("script", ["-qec", `${quote(process.execPath)} ${quote(cliEntry)} --version`, "/dev/null"], { cwd: root, env: { ...env, CI: "", CONTINUOUS_INTEGRATION: "", BUILD_NUMBER: "", COTAL_NO_UPDATE_CHECK: "" }, stdio: ["ignore", "pipe", "pipe"] });
             let terminalOutput = "";
             terminal.stdout.on("data", chunk => terminalOutput += chunk);
             terminal.stderr.on("data", chunk => terminalOutput += chunk);
             const terminalCode = await new Promise(resolve => terminal.once("exit", resolve));
-            check("DU real terminal notice directs desktop app installer", terminalCode === 0 && terminalOutput.includes("update available") && terminalOutput.includes("signed platform installer") && !terminalOutput.includes("Run cotal update --self"), terminalOutput);
+            check("DU real terminal notice names the update command", terminalCode === 0 && terminalOutput.includes("update available") && terminalOutput.includes("Run `cotal update --self`."), terminalOutput);
             return;
           }
           if (process.argv.includes("--auto-update-repro")) {

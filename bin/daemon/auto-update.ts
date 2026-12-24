@@ -133,7 +133,7 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
     }
   }
   if (!["linux", "darwin", "win32"].includes(process.platform)) reason = `${reason}. Automatic installation is unavailable on ${process.platform === "win32" ? "Windows" : process.platform} in this release. Run \`cotal update --self\` here`;
-  if (desktop) reason = process.platform === "linux" ? "update the desktop app with its signed platform installer" : "Cotal Desktop updates this service";
+  if (desktop) reason = "Cotal Desktop updates this service";
   return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(cached?.error ? { checkFailed: true } : {}), ...(installResult ? { installResult } : {}), ...(fallbackFor(state, cached?.latest ?? state.version) ? { fallback: fallbackFor(state, cached?.latest ?? state.version) } : {}), ...(!capped && !paused && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
 }
 
