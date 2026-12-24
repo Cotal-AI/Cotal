@@ -270,15 +270,15 @@ for (const [op, words] of [["login-start", "signing in"], ["register", "register
 
 for (const stopped of [true, false]) {
   let changes = "free";
-  const s = service({ prepare: async () => true, limits: { platform: "darwin", holdChanges: async () => { changes = "held"; return async () => { changes = "free"; }; } } });
+  const s = service({ prepare: async () => true, limits: { platform: "darwin", holdMs: 500, holdChanges: async () => { changes = "held"; return async () => { changes = "free"; }; } } });
   const a = s.open();
   a.probe("p");
   await pause(50);
+  const verified = s.count("verify");
   a.commit("c");
-  await pause(50);
-  const commit = reply(a.frames, "c");
-  check(`P2: macOS holds changes and seats, and refuses a commit request without ending the hold (${stopped ? "then stopped by launchd" : "then the requester leaves"})`,
-    reply(a.frames, "p")?.ok === true && changes === "held" && commit?.ok === false && commit.error?.code === "HANDOFF_UNAVAILABLE" && s.count("close") === 0 && s.count("release-seats") === 0, { frames: a.frames, calls: s.calls, changes });
+  await pause(1000);
+  check(`P2: a macOS commit checks the Managers again, leaves the service running and keeps the hold past its time (${stopped ? "then stopped by launchd" : "then the requester leaves"})`,
+    reply(a.frames, "p")?.ok === true && reply(a.frames, "c")?.ok === true && s.count("verify") === verified + 1 && changes === "held" && s.count("close") === 0 && s.count("release-seats") === 0 && s.count("abort") === 0, { frames: a.frames, calls: s.calls, changes });
   if (stopped) s.closing();
   a.close();
   await pause(50);
@@ -286,6 +286,20 @@ for (const stopped of [true, false]) {
     s.count("release-seats") === 0 && s.count("abort") === 0 && changes === "held", { calls: s.calls, changes });
   else check("P3 control: without a stop, the closing connection gives everything back",
     s.count("release-seats") === 1 && s.count("abort") === 1 && changes === "free", { calls: s.calls, changes });
+}
+
+{
+  let changes = "free";
+  const s = service({ prepare: async () => true, limits: { platform: "darwin", holdMs: 50, holdChanges: async () => { changes = "held"; return async () => { changes = "free"; }; } } });
+  const a = s.open();
+  a.probe("p");
+  await pause(200);
+  const free = changes;
+  a.commit("c");
+  await pause(50);
+  const commit = reply(a.frames, "c");
+  check("P4: a macOS hold that ran out takes changes again, and its late commit is refused HANDOFF_NOT_HELD",
+    reply(a.frames, "p")?.ok === true && free === "free" && commit?.ok === false && commit.error?.code === "HANDOFF_NOT_HELD" && changes === "free" && s.count("close") === 0, { frames: a.frames, calls: s.calls, changes });
 }
 
 finish();

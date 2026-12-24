@@ -5,6 +5,9 @@
  * connection only, re-verifies the held handoff and closes the service with the Managers retained. One
  * connection holds at a time. Every refusal leaves the service running, and nothing falls back to a plain
  * close: a requester that cannot keep the Managers is told so and decides itself.
+ *
+ * On macOS the requester ends the service, by unloading its LaunchAgent. The commit there re-verifies the handoff
+ * and then keeps it for as long as the connection is open.
  */
 import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import type { DaemonResponse, DaemonStatus } from "./protocol.js";
@@ -14,7 +17,8 @@ import { RetainStopBusy } from "./retain-admission.js";
  * How long a held handoff waits for its commit. The setup helper's steps between the hold and the commit
  * (the process census, the state write and disabling the task) are each bounded by its 30 s task timeout,
  * so 90 s at worst, plus margin. A closed connection releases the hold at once, so this bounds only a
- * requester that is stuck but still connected.
+ * requester that is stuck but still connected. It never bounds a committed hold on macOS: a requester that was
+ * delayed there could otherwise unload a service that takes changes again.
  */
 export const RETAIN_HOLD_MS = 120_000;
 
@@ -190,8 +194,6 @@ export function createRetainStop(deps: Deps) {
       const commit = async (id: string) => {
         if (holder !== key) return refuse(id, "HANDOFF_NOT_HELD", "this connection holds no handoff; it was not stopped");
         if (committing) return refuse(id, "HANDOFF_BUSY", "The handover is already being checked. Wait for its result.");
-        // launchd starts a service that ends by itself again from the old definition, so there the unload is the commit.
-        if (platform === "darwin") return refuse(id, "HANDOFF_UNAVAILABLE", "on macOS, unloading the service's LaunchAgent ends a held handover; it was not stopped");
         committing = true;
         let reason = "the hosted Managers changed since the handoff was held";
         let outcome: boolean | typeof TIMED_OUT;
@@ -205,9 +207,11 @@ export function createRetainStop(deps: Deps) {
           return refuse(id, "HANDOFF_CHANGED", `the check of the hosted Managers did not finish in ${seconds(commitBoundMs)}; it was not stopped`);
         }
         if (!outcome) { release(); return refuse(id, "HANDOFF_CHANGED", `${reason}; it was not stopped`); }
-        keep();
+        // launchd starts a service that ends by itself again from the old definition, so there the requester unloads it.
+        const unloaded = platform === "darwin";
+        if (unloaded) clearTimeout(expiry); else keep();
         await write({ v: DAEMON_PROTOCOL_VERSION, id, ok: true, result: deps.status() });
-        await deps.close();
+        if (!unloaded) await deps.close();
       };
       return {
         handle(req: { id: string; commit?: boolean }): void {

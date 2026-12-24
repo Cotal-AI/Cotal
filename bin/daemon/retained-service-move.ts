@@ -66,7 +66,7 @@ async function openRetainedStop(paths: DaemonPaths) {
     return repairReplyResult(JSON.parse(await answer), id, "daemon-retain-stop");
   }
   return {
-    commit: (onSent: () => void) => request(true, onSent),
+    commit: (onSent?: () => void) => request(true, onSent),
     async hold() {
       const deadline = performance.now() + 3000;
       for (;;) {
@@ -295,7 +295,8 @@ export async function moveRetainingManagers(paths: DaemonPaths, home: string | u
     }
     intent = withPhase(paths, intent, "commit-pending");
     if (darwin) {
-      // The held service takes launchd's stop as the commit. It must be unloaded before anything starts it again.
+      // The committed hold lasts while this connection is open, so launchd stops a service that still takes no changes.
+      await connection.commit();
       commitSent = true;
       commitAcknowledged = await unloadLaunchAgent(receipt, { pid: review.pid, birth: review.birth });
     } else {

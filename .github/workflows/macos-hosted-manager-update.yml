@@ -5,7 +5,7 @@ on:
       coordinate:
         description: Installed source and expected custody
         type: choice
-        options: [baseline, retained, move, move-restore, move-killed, '0.192.0', '0.193.1']
+        options: [baseline, retained, move, move-equal, move-late, move-restore, move-killed, '0.192.0', '0.193.1']
         default: baseline
       offline_operation:
         description: Operation to verify after a retained update and crash
