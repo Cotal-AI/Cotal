@@ -183,7 +183,7 @@ const ANNOTATIONS = {
   cotal_artifact_send: {
     effect: "uploads a file and posts one attachment reference",
     availability: "requires the `artifacts` capability, a workspace root, and permission to post to the named chat channel. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
-    notes: "Paths that resolve outside the workspace and the folder the agent was started in are refused, including symlink escapes. So is a file in a `.cotal` folder, except an attachment the agent fetched. A chat's workspace is the folder it works in. A chat can also send an attachment it fetched, by its saved path, and nothing else from the Cotal home. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case.",
+    notes: "Paths that resolve outside the workspace and the folder the agent was started in are refused, including symlink escapes. So is a file in a `.cotal` folder, except in `.cotal/attachments` of the workspace, where fetched attachments are saved. A chat's workspace is the folder it works in. A chat can also send an attachment it fetched, by its saved path, and nothing else from the Cotal home. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case.",
   },
 };
 

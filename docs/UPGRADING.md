@@ -1,15 +1,15 @@
 # Upgrading a running deployment
 
-## From 0.226.0 to 0.227.0: files an agent may send
+## Files an agent may send
 
-`cotal_artifact_send` now also takes files from the folder a manager started the agent in. Two things
-change for agents that already use it:
+From 0.227.0 on, `cotal_artifact_send` also takes files from the folder a manager started the agent in.
+Two things change for agents that already use it:
 
 - A relative path starts at the folder the agent was started in. Before, it started at the manager's
   workspace root. For an agent that runs in that root nothing changes. An agent in another folder has to
   name a file under the root by its absolute path.
-- No file in a `.cotal` folder is sent, in the root or in the start folder. Attachments the agent fetched
-  are the exception. Copy another file out of the `.cotal` folder first if it is meant to be shared.
+- No file in a `.cotal` folder is sent, in the root or in the start folder. The exception is
+  `.cotal/attachments` in the root, where fetched attachments are saved. Copy another file out of the `.cotal` folder first if it is meant to be shared.
 
 Which channels an agent may post to does not change, and neither does the `artifacts` capability. Only
 which local files the tool accepts does. The start folder is part of an agent's launch, so an agent that
