@@ -111,7 +111,7 @@ async function planAgainst(answer?: { code: string; message: string }) {
 async function planUnanswered(holder: "none" | "ended" | "live") {
   const cotal = join(mkdtempSync(join(tmpdir(), "retain-quiet-")), "cotal");
   mkdirSync(cotal, { mode: 0o700 });
-  const paths = daemonPathsFor(cotal, { ...process.env, XDG_RUNTIME_DIR: mkdtempSync(process.platform === "win32" ? join(tmpdir(), "retain-rt-") : "/tmp/retain-rt-") });
+  const paths = daemonPathsFor(cotal, { XDG_RUNTIME_DIR: mkdtempSync(process.platform === "win32" ? join(tmpdir(), "retain-rt-") : "/tmp/retain-rt-") });
   for (const dir of [paths.parent, paths.dir]) if (dir) mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (holder === "ended") writeFileSync(paths.lock, JSON.stringify({ v: 1, pid: process.pid, start: "an earlier process", startedAt: "2026-12-20T00:00:00.000Z" }), { mode: 0o600 });
   const lock = holder === "live" ? holdLifetime(paths.lock) : undefined;
