@@ -37,6 +37,7 @@ import { CHOOSE_ACCOUNT, loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { confirmStart, watchStartExit } from "./start-confirmation.js";
 import { holdStopRequests } from "./stop-requests.js";
+import { holdUpdateForRetainStop } from "./retain-admission.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation, runningHeldSentence } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstallFrom, planUninstall, planUninstallCommand, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
@@ -51,6 +52,7 @@ import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE, isDaemonSpaceName, SPACE_PATTERN, type ServiceDisconnectReview } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
+import { stoppedMacDaemonFailure } from "./stopped-mac-daemon.js";
 import { readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { readWorkerStartup, recordWorkerStartup, WorkerLaunchFailure } from "./worker-startup-report.js";
 import type { DaemonPeerLifetime } from "./lifetime.js";
@@ -166,7 +168,7 @@ function statusView(s: DaemonStatus & { heldAgents: HeldAgents }): Report {
     ...(s.runtimeNotice ? [{ title: "Service runtime", blocks: [{ kind: "lines" as const, lines: [s.runtimeNotice] }] }] : []),
     ...(s.vitals ? [{ title: "Computer vitals", blocks: [{ kind: "fields" as const, rows: [["Sampled", s.vitals.sampledAt], ["CPU", `${s.vitals.cpu.logicalCount} logical, ${s.vitals.cpu.utilisationPercent.toFixed(1)}% over ${s.vitals.cpu.intervalMs}ms`], ...(s.vitals.cpu.load1 !== undefined ? [["Load (1/5/15m)", `${s.vitals.cpu.load1} / ${s.vitals.cpu.load5} / ${s.vitals.cpu.load15}`]] : []), ["Memory", capacityText(s.vitals.memory.totalBytes, s.vitals.memory.availableBytes)], ["System uptime", uptimeText(s.vitals.uptimeSeconds)], ...s.vitals.filesystems.map(fs => [fs.mount, capacityText(fs.totalBytes, fs.freeBytes)])] as [string, string][] }] }] : []),
     ...(s.vitalsError ? [{ title: "Computer vitals error", blocks: [{ kind: "lines" as const, lines: [s.vitalsError] }] }] : []),
-    ...(s.update ? [{ title: "Updates", blocks: [{ kind: "fields" as const, rows: [["Current", s.update.current], ["Latest seen", s.update.latest ?? "unknown"], ["Last check", s.update.lastCheck ?? "not checked"], ["Automatic updates", s.update.automatic ? "on" : s.update.channel === "desktop" && process.platform !== "linux" ? "set in Cotal Desktop" : "off"], ["Last result", s.update.lastResult], ["Failures", String(s.update.failures)], ...(s.update.fallback ? [["Release that did not start", `${s.update.fallback.version}: ${s.update.fallback.reason}. Its error text is in the service log (journalctl --user -u cotal-daemon on Linux, daemon.log in the daemon folder on macOS)`]] as [string, string][] : []), ["Next attempt", s.update.nextAttempt ?? "none"]] as [string, string][] }] }] : []),
+    ...(s.update ? [{ title: "Updates", blocks: [{ kind: "fields" as const, rows: [["Current", s.update.current], ["Latest seen", s.update.latest ?? "unknown"], ["Last check", s.update.lastCheck ?? "not checked"], ["Automatic updates", s.update.automatic ? "on" : s.update.channel === "desktop" ? "set in Cotal Desktop" : "off"], ["Last result", s.update.lastResult], ["Failures", String(s.update.failures)], ...(s.update.fallback ? [["Release that did not start", `${s.update.fallback.version}: ${s.update.fallback.reason}. Its error text is in the service log (journalctl --user -u cotal-daemon on Linux, daemon.log in the daemon folder on macOS)`]] as [string, string][] : []), ["Next attempt", s.update.nextAttempt ?? "none"]] as [string, string][] }] }] : []),
     ...(s.account ? (s.account.accounts?.length ? s.account.accounts : [s.account]).map(account => ({ title: `Account computer${account.machineId ? `: ${account.machineId}` : ""}`, blocks: [{ kind: "fields" as const, rows: [["Computer", account.machineId ?? "not registered"], ["Mode", account.mode], ["Host support", account.hostSupport], ["Last registration", account.lastRegistration ?? "none"], ["Desired revision", String(account.desiredRevision ?? "unknown")], ...(account.message ? [["Next", account.message]] : []), ...(account.spaces.some(space => space.lastRefusal === "no available application") ? [["Next", `Install an agent application, then run \`cotal daemon setup${(s.account?.accounts?.length ?? 0) > 1 && account.idpUrl ? ` --idp ${account.idpUrl}` : ""}\` again in a terminal that finds it.`]] : []), ...account.spaces.map((space) => [space.space, `${space.desired ? "desired" : "connected here, not in the account's list"}: ${space.observed}${space.lastRefusal ? ` (${space.lastRefusal})` : ""}${space.custodyRecovery ? "; open the app and choose Move to this account to confirm moving this connection" : ""}${space.machineService === "approval-pending" ? "; machine status service waits for the space owner's approval" : space.machineService ? `; machine status service ${space.machineService}` : ""}`])] as [string, string][] }] })) : []),
     ...(held ? [{ title: "Agents without a Manager (all spaces on this computer)", blocks: [{ kind: "lines" as const, lines: [held] }] }] : []),
     ...(s.agents ?? []).map(inventory => ({ title: `Agents: ${inventory.space}`, blocks: inventory.state === "unreadable"
@@ -317,12 +319,7 @@ async function status(args: ParsedArgs): Promise<void> {
         native: { code: e.code },
       });
     }
-    if (process.platform === "darwin" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING" && personStopped(paths)) {
-      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "You stopped the background service. It stays installed.", {
-        remedy: `start it again with ${codeSpan(daemonCommandCopy("start", home))}`,
-        native: { code: e.code },
-      });
-    }
+    if (process.platform === "darwin" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING") throw stoppedMacDaemonFailure(e, paths, home);
     throw asFailure(e, home);
   }
   if (!reply.ok) {
@@ -861,16 +858,16 @@ async function nativeRuntimeMode(paths: DaemonPaths, home: string | undefined) {
   if (!nativeLinux) return { nativeLinux, workerEligible: false };
   // A repair may already have published the source/receipt pair but still be proving startup.
   verifyStartingLinuxServiceNode(paths.state, () => recordedUnit(paths, home, undefined, false, true).receipt, () => daemonServeArgv(home));
-  const { linkedRuntimeNotice, linkedLinuxRuntime } = await import("./runtime-layout.js");
+  const { linkedRuntimeNotice, linkedLinuxRuntime, refusedRuntimeCopy } = await import("./runtime-layout.js");
   const entry = logicalExecutionEntry();
   const linked = linkedLinuxRuntime();
   let runtimeNotice = linked ? linkedRuntimeNotice : undefined;
   if (entry && linked !== "unsupported" && readReceipt(paths)) {
     notifySystemdStartup("Preparing the Linux daemon owner runtime");
-    const reason = await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2), linked === "pnpm");
-    runtimeNotice = reason ? `${linkedRuntimeNotice} Private runtime copy refused: ${reason}` : undefined;
+    const refused = await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2), linked === "pnpm");
+    runtimeNotice = refused ? refusedRuntimeCopy(refused.message) : undefined;
   } else if (linked === "unsupported") {
-    runtimeNotice = `${linkedRuntimeNotice} Private runtime copy refused: unrecognized virtual store layout.`;
+    runtimeNotice = refusedRuntimeCopy("unrecognized virtual store layout.");
   }
   return { nativeLinux, runtimeNotice, entry, workerEligible: entry !== undefined && runtimeNotice === undefined };
 }
@@ -916,6 +913,7 @@ async function serve(args: ParsedArgs): Promise<void> {
   if (runtimeNotice) process.stderr.write(`daemon: ${runtimeNotice}\n`);
   let running;
   let updates: ReturnType<typeof automaticUpdates> | undefined;
+  const retainUpdate = holdUpdateForRetainStop(() => updates);
   let owned = false;
   let ownershipPending = process.env.COTAL_DAEMON_NATIVE_SERVICE === "1";
   let provenance = new AbortController();
@@ -951,6 +949,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     running = await serveDaemon({ paths, updateCheck: async () => { if (!updates) throw new Error("Update controller is starting."); return updates.check(); }, updateStatus: () => updates?.status() ?? { current: binVersion(), automatic: false, failures: 0, lastResult: "starting" }, version: binVersion(), peerUid, stopAllowed,
       ...(nativeWorker && ownerUnit && entry ? { worker: (opts, machineHome, services, notify) => nativeWorker.createWorkerOwner({ opts, machineHome, services, notify, ownerUnit, logicalEntry: entry }) } : {}),
       ...(runtimeNotice ? { runtimeNotice } : {}),
+      ...(!(nativeWorker && ownerUnit && entry) ? { holdRetainStopUpdate: retainUpdate.hold } : {}),
       independentManagerUnits: nativeLaunchd || process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" || nativeLinux,
       ...(process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" ? { admit: () => admitWindowsNativeDaemon(paths, home) } : {}),
       log: (l) => process.stderr.write(`${l}\n`), ...(home !== undefined ? { sessionDir: home } : {}) });
@@ -986,7 +985,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     let recoveryBusy = false;
     if (observedLiveUpdater) {
       recoveryTimer = setInterval(() => {
-        if (closed || recoveryBusy) return;
+        if (closed || recoveryBusy || retainUpdate.held()) return;
         const watched = readUpdateRecoveryState();
         if (isDamagedUpdateRecord(watched)) { clearInterval(recoveryTimer); process.stderr.write(`daemon: ${unverifiedUpdateRecord}\n`); return; }
         const record = watched.kind === "valid" ? watched.record : undefined;
@@ -1037,7 +1036,7 @@ async function serve(args: ParsedArgs): Promise<void> {
         await updates?.close();
         await running.close(retainManagers);
         resolve();
-      }, (line) => process.stderr.write(`${line}\n`), (version, reason, meta) => running.generationPending(version, reason, meta), () => owned, workflowWait);
+      }, (line) => process.stderr.write(`${line}\n`), (version, reason, meta) => running.generationPending(version, reason, meta), () => owned, workflowWait, retainUpdate.held);
     });
     const stop = () => { closed = true; clearInterval(recoveryTimer); provenance.abort(); stopWatching(); void updates!.close().then(() => running.close(nativeLaunchd)).then(resolve, reject); };
     void running.stopped.then(stop, reject);

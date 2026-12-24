@@ -1,4 +1,4 @@
-import { activationSummary, renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, homeAppUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, hasReadableEmptyInventory, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, linuxRequestMessage, linuxResolveAction, linuxScheduleDescription, linuxNeedsCheckAgain, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "./app-update";
+import { activationSummary, renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, homeAppUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, appOnlyUpdate, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, hasReadableEmptyInventory, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, linuxRequestMessage, linuxResolveAction, linuxScheduleDescription, linuxNeedsCheckAgain, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { runningAgentNamesInSpaces } from "./agents";
 import { pendingAdds, removalPending, spaceItem, spaceSummary } from "./space-list";
@@ -8,12 +8,12 @@ import { AgentApps } from "./agent-apps";
 import { revealInScroller } from "./reveal";
 import { computerName } from "./computer-name";
 import { prepareCommandLine, renderCommandLineNote } from "./command-line";
-import { updateNotice, updatePolicy, updateSummary, releaseUpdateRow, newerVersion, releaseUrl, latestReleaseUrl, installerLink, lastChecked, accountHost, type ReleaseCheck, type UpdateStatus } from "./updates";
+import { updateNotice, updatePolicy, updateSummary, daemonInstallResult, releaseUpdateRow, newerVersion, releaseUrl, latestReleaseUrl, installerLink, lastChecked, accountHost, type ReleaseCheck, type UpdateStatus } from "./updates";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
 import { preferenceRetry } from "./preference-retry";
-import { forTerminal, setupDetailLine, unavailableLinkNotice, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, localOnlyLogoutNotice, conversationLogoutNotice, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, withExitsInARow, withRepairFlag, startOutcome, serviceSilence, serviceSilenceSurface, computerSummary, spaceConnectionRefused, closedApproval, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, accountPickerLabels, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState, type AccessTarget, type LogoutFile, type ReviewedLogout } from "./model";
+import { forTerminal, setupDetailLine, unavailableLinkNotice, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, localOnlyLogoutNotice, conversationLogoutNotice, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, withHostStartup, withRepairFlag, startOutcome, serviceSilence, serviceSilenceSurface, computerSummary, spaceConnectionRefused, closedApproval, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, accountPickerLabels, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState, type AccessTarget, type LogoutFile, type ReviewedLogout } from "./model";
 import { accessChanged, accessFailureCopy, accessMore, accessRestored, accessResultCopy, accessTargetCopy, accessTargets, bindLocalAccessRecovery, openAccessQuestion, renderLocalAccessRecovery, changedLogoutAccount, logoutOutcome, openLogoutQuestion, renderAccountConfirmation, logoutRequest, logoutReviewCopy, logoutReviewRequest, reviewedLogout, reviewFor } from "./logout-review";
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consentCopy, consents, failedDetail, moveNeeded, readPlan, readResult, reinstallNeeded, renderRepair, renderRepairResult, repairApplyRequest, repairPlanRequest, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairRowAction } from "./repair";
@@ -90,6 +90,7 @@ let countdown: ReturnType<typeof setInterval> | undefined;
 let stage: Stage = "welcome";
 let ready = false;
 let appVersion: string | undefined;
+let nativeAppVersion: string | undefined;
 const viewTabs = Array.from(document.querySelectorAll<HTMLButtonElement>('#desktop-views [role="tab"]'));
 let activeView = "view-connection";
 let appsLoadedAt = 0;
@@ -228,7 +229,7 @@ function observeNoServiceMark(error: unknown): void {
  *  an installed update of the running version with no continuity loss. The mark names the target, so a receipt the updater's
  *  service record replaced for the same target stays done, whatever that record says. */
 const updateDone = (receipt: AppUpdateReceipt | undefined) => !!receipt && (receipt === verifiedUpdate
-  || receipt.phase === "installed" && receipt.target === noServiceTarget && receipt.target === appVersion && !continuityLoss(receipt));
+  || receipt.phase === "installed" && (receipt.target === noServiceTarget || appOnlyUpdate(receipt)) && receipt.target === appVersion && !continuityLoss(receipt));
 /** A service reply belongs beside the connection, not in place of its controls. */
 function activationLine(): string | undefined {
   if (continuityLoss(appliedUpdate) || appliedUpdate?.phase === "failed" || setupActive) return;
@@ -559,7 +560,7 @@ async function readUpdatePolicy(background = false): Promise<void> {
       notifyUpdates = parsed.notify;
       return;
     }
-    if (typeof policy.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
+    if (typeof policy.auto !== "boolean" && policy.auto !== "unknown") throw new Error("The automatic update preference is unavailable.");
     autoUpdates = policy.auto;
     notifyUpdates = typeof policy.notify === "boolean" ? policy.notify : undefined;
   } catch {
@@ -712,6 +713,7 @@ function renderSettings(skipPortraitLoad = false): void {
   const notify = installerOnly() ? notifyUpdates ?? updateStatus?.notify ?? false : updateStatus?.notify;
   const channel = release?.version || installerOnly() ? "desktop" : updateStatus?.channel;
   const releaseRow = release && releaseUpdateRow(release, appVersion ?? "", offered);
+  const serviceInstall = appUpdaterConfigured() ? undefined : daemonInstallResult(updateStatus);
   const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate, appPlatform) : updateNotice({ notify, channel, latest: offered }, appVersion, dismissedUpdate) : undefined;
   const noticeAllowed = configured || (initialized && installerOnly() && !setupActive && Boolean(release?.version));
   const nextTray = noticeAllowed ? latest : undefined;
@@ -719,8 +721,8 @@ function renderSettings(skipPortraitLoad = false): void {
   const activation = activationLine(), progress = updateProgress();
   el("update-banner").hidden = !noticeAllowed || activeView === "view-settings" || !latest || !!activation || !!progress || updateStillClosing(appliedUpdate);
   text("settings-computer", savedComputerName);
-  text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
-  el("release-notes").hidden = !appVersion;
+  text("settings-versions", `App ${nativeAppVersion ?? "Unavailable"} · Service ${daemonVersion}`);
+  el("release-notes").hidden = !nativeAppVersion;
   const applied = activation ?? continuityLoss(appliedUpdate) ?? (appliedUpdate && updateDone(appliedUpdate) ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone, appPlatform));
   // While setup is interrupted after it stopped partway, the recovery card says this with its button.
   const onCard = problem === "SETUP_INTERRUPTED" && stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) !== undefined;
@@ -738,6 +740,9 @@ function renderSettings(skipPortraitLoad = false): void {
   const linuxManaged = linuxManagedUpdater();
   const selfUpdating = appUpdaterConfigured() && ["darwin", "win32"].includes(appPlatform);
   const phase = appUpdate?.phase;
+  const stoppedInSettings = appPlatform === "win32" && problem === "SETUP_INTERRUPTED" ? stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) : undefined;
+  // The Windows installer's own line names programs, processes and commands: it stands under Details only.
+  const setupDetail = appPlatform === "win32" && !updateDone(appliedUpdate) ? appliedUpdate?.reason ?? (stoppedInSettings && stoppedUpdate?.reason) : undefined;
   const downloadFailure = appUpdate?.phase === "download-failed" ? appUpdateSummary(appUpdate, autoUpdates, appPlatform) : undefined;
   const downloadFailed = downloadFailure !== undefined;
   // The row carries its one action with it when the updater's record says the new service never answered: the Repair Home opens. Home shows no
@@ -745,13 +750,14 @@ function renderSettings(skipPortraitLoad = false): void {
   // reads the update feed again and is not what is wrong, is hidden too. (A failed download hides it the same way.)
   const repairInRow = appUpdaterConfigured() && serviceNotConfirmed(appliedUpdate) && restartWaitProgress(appliedUpdate, serviceStatus, undefined, statusReadDone)?.failed === true;
   const canUpdate = !moveRequired && Boolean(appUpdate?.version) && (linuxManaged ? appUpdate!.phase === "available" : selfUpdating && ["available", "ready", "failed", "download-failed"].includes(appUpdate!.phase));
-  el("restart-update").hidden = !canUpdate || repairInRow;
+  el("restart-update").hidden = !stoppedInSettings && (!canUpdate || repairInRow);
   // The pause's one way out: an administrator's install, through its own request, never the Update button's apply.
   const resolve = linuxManaged && appUpdate ? linuxResolveAction(appUpdate) : undefined;
   el("resolve-update").hidden = !resolve || appApplyRunning;
   // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
   const restartLabel = linuxManaged ? "Update" : downloadFailed ? "Retry download" : updateStillClosing(appliedUpdate) || phase === "failed" ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : phase === "ready" ? "Restart to update" : "Download update";
   for (const id of ["restart-update", "update-restart"]) text(id, pressedLabel ?? restartLabel);
+  if (stoppedInSettings) text("restart-update", stoppedInSettings.label);
   // Settings and the banner offer the same move step: Move to Applications, then Open Cotal from Applications once
   // a copy is already there, Check again or Download installer when that is the step, and nothing when the refusal
   // has no step this window can take. Its reason stays on the banner in every case.
@@ -772,7 +778,11 @@ function renderSettings(skipPortraitLoad = false): void {
   el("update-download").hidden = bannerAction !== "download";
   const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
   for (const id of ["restart-update", "move-update", "update-restart", "update-move", "applied-update-retry"]) el<HTMLButtonElement>(id).disabled = updateActionBusy;
-  if (checking) {
+  if (stoppedInSettings) {
+    el<HTMLButtonElement>("restart-update").disabled ||= stoppedInSettings.busy;
+    text("settings-update-summary", stoppedInSettings.description);
+    delete el("settings-update-summary").dataset.updateState;
+  } else if (checking) {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
   } else if (pressedLabel !== undefined && appUpdate?.phase !== "downloading" && appUpdate?.phase !== "installing") {
@@ -784,29 +794,35 @@ function renderSettings(skipPortraitLoad = false): void {
     delete el("settings-update-summary").dataset.updateState;
   } else if (appUpdaterConfigured()) {
     // The updater started the new service and it never answered: Settings says what Home says, and the update view's own
-    // message and raw setup line stay out of it. The raw line remains in Details.
+    // message stays out of it.
     if (unconfirmedService) {
       text("settings-update-summary", restartWaitProgress(appliedUpdate, serviceStatus, undefined, statusReadDone)?.text ?? "");
       el("settings-update-summary").dataset.updateState = "service-not-confirmed";
-      // Windows puts setup's own line in the update view's reason. It stays readable in Details, closed, and only when Details is free.
-      if (appUpdate?.reason && !el("refusal-detail").textContent) { text("refusal-detail", appUpdate.reason); el("details").hidden = false; }
     } else if (receiptInRow) {
       text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone, appPlatform) ?? "");
       el("settings-update-summary").dataset.updateState = appUpdate!.phase;
+    } else if (setupDetail && appliedUpdate?.phase === "failed" && ["idle", "available", "ready"].includes(phase ?? "")) {
+      text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone, appPlatform) ?? "");
+      delete el("settings-update-summary").dataset.updateState;
     } else renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates, false, appPlatform);
   }
   else {
-    text("settings-update-summary", releaseRow?.summary ?? (updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : ""));
+    text("settings-update-summary", serviceInstall ? updateSummary(updateStatus, appVersion ?? "")
+      : releaseRow?.summary ?? (updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : ""));
     delete el("settings-update-summary").dataset.updateState;
   }
   const checkedAt = appUpdaterConfigured() ? appUpdate?.checkedAt === undefined ? undefined : new Date(appUpdate.checkedAt).toISOString() : updateStatus?.lastCheck;
-  text("settings-last-check", (downloadFailed ? undefined : installerMessage) ?? releaseRow?.lastCheck ?? lastChecked(checkedAt));
+  el("settings-last-check").hidden = !!stoppedInSettings && !installerMessage;
+  text("settings-last-check", stoppedInSettings && !installerMessage ? "" : (downloadFailed ? undefined : installerMessage) ?? releaseRow?.lastCheck ?? lastChecked(checkedAt));
   const settingsMessage = el("settings-message").textContent;
   if ((!busy && !loginActive && !setupActive && settingsMessage === busyCheckMessage) ||
       (!appApplyRunning && !appMoveRunning && settingsMessage === updatingCheckMessage)) text("settings-message", "");
   const policy = updatePolicy(installerOnly() ? "desktop" : updateStatus?.channel, appPlatform, appUpdaterConfigured());
   text("update-preference-label", policy.label);
-  text("update-policy", linuxManaged
+  const choiceLost = appUpdaterConfigured() && !linuxManaged && autoUpdates === "unknown";
+  el("update-preference-on").hidden = !choiceLost;
+  el<HTMLButtonElement>("update-preference-on").disabled = busy;
+  text("update-policy", choiceLost ? "Cotal couldn't read your automatic update setting, so it isn't installing updates by itself." : linuxManaged
     ? linuxScheduleDescription(linuxSchedule)
     : appUpdate?.phase === "unconfigured" ? updateStatus?.channel === "npm" ? `${policy.description} This build updates through the installer.` : "Cotal tells you here when a new version is out. This build updates through the installer." : policy.description);
   const preference = el<HTMLInputElement>("update-preference");
@@ -816,15 +832,21 @@ function renderSettings(skipPortraitLoad = false): void {
   preference.checked = appUpdaterConfigured() ? (linuxManaged ? effectiveLinuxPolicy === "on" : autoUpdates === true) : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : notify !== false;
   preference.disabled = busy || unknownPreference || (installerOnly() && appCheckRunning);
   el("update-preference-switch").hidden = unknownPreference;
-  el("update-repair").hidden = !repairInRow || checking;
+  el("update-repair").hidden = (!repairInRow && serviceInstall?.kind !== "setup-incomplete") || checking;
   el<HTMLButtonElement>("update-repair").disabled = busy;
   text("check-updates", linuxManaged
     ? linuxNeedsCheckAgain(appUpdate, effectiveLinuxPolicy, linuxRequestUnconfirmed) ? "Check again" : "Check now"
     : appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
-  el("check-updates").hidden = (downloadFailed && Boolean(canUpdate)) || (repairInRow && !checking);
+  el("check-updates").hidden = !!serviceInstall || !!stoppedInSettings || (downloadFailed && Boolean(canUpdate)) || (repairInRow && !checking);
+  el("update-release-page").hidden = serviceInstall?.kind !== "stopped";
+  el<HTMLButtonElement>("update-release-page").disabled = updateActionBusy;
+  const resultDetail = serviceInstall ? updateStatus?.lastResult : setupDetail;
+  el("update-result-details").hidden = !resultDetail;
+  if (!resultDetail) el<HTMLDetailsElement>("update-result-details").open = false;
+  text("update-result-detail", resultDetail ?? "");
   const available = appVersion && newerVersion(offered, appVersion);
   // The installer list is read only where a download button can be shown.
-  const showInstaller = !moveRequired && !linuxManaged && (!selfUpdating || preparing) && Boolean(available);
+  const showInstaller = !serviceInstall && !moveRequired && !linuxManaged && (!selfUpdating || preparing) && Boolean(available);
   if (showInstaller && offered && releaseVersion !== offered && !releaseLoading && releaseFailed !== offered) void loadRelease(offered);
   const download = offered && (releaseVersion === offered || releaseFailed === offered) ? installerLink(offered, appPlatform, appArch, releaseVersion === offered ? releaseAssets : [], linuxPackage) : undefined;
   for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? "Checking release…"); el<HTMLButtonElement>(id).disabled = !download; }
@@ -864,7 +886,12 @@ function settingsAccount(provider: string | undefined): ComputerAccount | undefi
   return (serviceStatus?.account as { accounts?: ComputerAccount[] } | undefined)?.accounts?.find(item => sameProvider(item.idpUrl, provider))
     ?? (sameProvider(computerAccount?.idpUrl, provider) ? computerAccount : undefined);
 }
-function disconnectSpaces(provider: string | undefined): string[] { return disconnectSpacesForProvider(provider, computerAccount, connections, providers); }
+function disconnectSpaces(provider: string | undefined): string[] {
+  const account = serviceStatus?.account as ComputerAccount | undefined;
+  const identified = new Map<string, string | null>(providers);
+  for (const row of account?.spaces ?? []) if (row.provider !== undefined) identified.set(row.space, row.provider);
+  return disconnectSpacesForProvider(provider, settingsAccount(provider), connections, identified);
+}
 function signedInAccountProvider(): string | undefined {
   const provider = accountProvider();
   if (!provider || [...signedOutProviders].some(item => sameProvider(item, provider))) return undefined;
@@ -890,6 +917,10 @@ function renderAccountActions(): void {
   const spaceCount = disconnectSpaces(accountProvider()).length;
   text("settings-spaces", signedIn ? (spaceCount ? `Signed in · ${spaceCount} ${spaceCount === 1 ? "space" : "spaces"}` : "Signed in") : "");
   el("settings-spaces").hidden = !signedIn;
+  const account = settingsAccount(accountProvider());
+  const message = account?.mode === "account" ? account.message : undefined;
+  text("settings-account-message", message ?? "");
+  el("settings-account-message").hidden = !message;
   el<HTMLButtonElement>("settings-signout").disabled = blocked || !signedIn;
   el<HTMLButtonElement>("settings-disconnect").disabled = blocked || !spaceCount;
   el<HTMLButtonElement>("settings-repair").disabled = busy;
@@ -926,7 +957,8 @@ async function confirmDisconnect(previous?: DisconnectAction, fresh?: { space: s
   if (busy || loginActive) return;
   const provider = previous?.provider ?? accountProvider();
   if (!provider) return;
-  const spaces = previous?.spaces ?? disconnectSpaces(provider);
+  const eligible = disconnectSpaces(provider);
+  const spaces = previous ? previous.spaces.filter(space => eligible.includes(space)) : eligible;
   if (!spaces.length) return;
   clearAccountOutcomeState();
   const target: DisconnectAction = { kind: "disconnect", provider, spaces };
@@ -1065,14 +1097,16 @@ async function runAccountAction(): Promise<void> {
     } else if (target.kind === "disconnect" && target.reviews) {
       for (const review of target.reviews) {
         const { space } = review;
+        if (!disconnectSpaces(target.provider).includes(space)) continue;
         try {
-          const result = await request({ op: "service-disconnect", space, reviewed: reviewedDisconnect(review) });
+          const result = await request({ op: "service-disconnect", space, provider: target.provider, reviewed: reviewedDisconnect(review, true) });
           if (result.state !== "disconnected" || launchReady(result.manager)) throw new Error(typeof result.message === "string" ? result.message : `Disconnect not confirmed (${typeof result.state === "string" ? result.state : "unknown status"}).`);
           acknowledged.add(space);
           outcomes.push(`${spaceLabel(space)}: service reports disconnected; checking current status.`);
         } catch (error) {
           if (error instanceof DaemonRefusal && error.code === "REVIEW_REQUIRED") { rereview = error; changedSpace = space; break; }
           outcomes.push(`${spaceLabel(space)}: ${error instanceof Error ? error.message : String(error)}`);
+            if (error instanceof DaemonRefusal && error.code === "DISCONNECT_ACCOUNT_CHANGED") break;
         }
         text("account-outcome", outcomes.join("\n"));
       }
@@ -1087,7 +1121,7 @@ async function runAccountAction(): Promise<void> {
     }
     if (target.kind === "disconnect" && ready) {
       for (const space of target.spaces) {
-        const row = sameProvider(computerAccount?.idpUrl, target.provider) ? computerAccount?.spaces.find(item => item.space === space) : undefined;
+        const row = settingsAccount(target.provider)?.spaces.find(item => item.space === space);
         try {
           const service = await request({ op: "service-status", space });
           if (!["disconnected", "not-requested"].includes(String(service.state)) || launchReady(service.manager) || (service.manager as { registrationCleanup?: unknown } | undefined)?.registrationCleanup || observedReadySpaces.includes(space) || row?.desired || (row && !["removed on this computer", "disconnected", "not-requested"].includes(row.observed))) {
@@ -1961,7 +1995,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
     const managers = Array.isArray(status.managers) ? status.managers : [];
     const serviceIdentityRepair = new Map((Array.isArray(status.serviceIdentityRepair) ? status.serviceIdentityRepair : []).map(row => [row.space, row.unconfirmed ? "unconfirmed" as const : row.damaged ? "damaged" as const : "lost" as const]));
     const stale = new Map(managers.filter(manager => manager.startupFailure === "manager-cleanup-repair-required" || manager.lastRefusal === "Manager cleanup identity differs from its recorded instance").map(manager => [manager.space, manager]));
-    const spaces = computerAccount.spaces.map(row => withExitsInARow(row, managers)).map(row => {
+    const spaces = computerAccount.spaces.map(row => withHostStartup(row, managers)).map(row => {
       const manager = stale.get(row.space);
       if (manager?.hostingIntent === false && (row.observed === "removed on this computer" || (!row.desired && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")))
         return { ...row, removalNeedsRepair: true as const };
@@ -2327,7 +2361,8 @@ el("login-form").addEventListener("submit", (event) => {
       if (result.outcome !== "signed-in") {
         const reason = String(result.reason ?? "refused");
         const code = reason === "unreachable" ? "SIGN_IN_UNREACHABLE" : reason.toUpperCase().replaceAll("-", "_");
-        throw new DaemonRefusal(code, String(result.message ?? "Sign-in was not completed."));
+        const detail = reason === "authorization-refused" ? "The sign-in service refused the request." : String(result.message ?? "Sign-in was not completed.");
+        throw new DaemonRefusal(code, detail);
       }
       signedInProvider = provider;
       for (const space of approvalFailures.keys()) if (sameProvider(providers.get(space) ?? computerAccount?.idpUrl, provider)) approvalFailures.delete(space);
@@ -2465,14 +2500,30 @@ async function refreshAddSpacePicker(): Promise<void> {
   showStage("finished");
   try { await load; } catch (error) { showRefusalDetail(error); }
 }
-el("another-space").addEventListener("click", async () => {
+async function openAddSpace(target?: string, provider?: string): Promise<void> {
   await action(progressCopy.loadSpaces, async () => {
     editing = addingSpace = choosingSpace = true;
     progress = progressNames.map(() => "waiting");
     await refreshAddSpacePicker();
+    if (!target || !addingSpace) return;
+    const entry = [...accountSpaces.values()].find(item => (item.space === target || item.catalogId === target) && sameProvider(item.provider, provider));
+    if (!entry || !sameProvider(computerAccount?.idpUrl, provider) || computerAccount?.mode !== "account") {
+      closePicker();
+      notice(unavailableLinkNotice([], target, undefined, false) ?? "");
+      return;
+    }
+    const select = el<HTMLSelectElement>("space");
+    if (![...select.options].some(option => option.value === entry.space && !option.disabled)) {
+      closePicker();
+      notice(standing(entry.space) === "using" ? `${spaceName(entry.space)} is already on this computer.` : `Cotal can't add ${spaceName(entry.space)} right now. Check its status on Home.`);
+      return;
+    }
+    select.value = entry.space;
+    picker.choose();
   });
   if (addingSpace && activeView === "view-connection") el("space").focus();
-});
+}
+el("another-space").addEventListener("click", () => void openAddSpace());
 el("retry-login").addEventListener("click", () => beginSignIn());
 el("sign-in-again").addEventListener("click", () => {
   if (busy) return;
@@ -2562,7 +2613,14 @@ function openDashboard(fromTray = false): void {
     if (!fromTray && spaceId && addedManager && instanceId === addedManager && verified(space)) url.searchParams.set("space", spaceId);
     void showDashboardInBrowser(url.href);
   } else if (verified(space) && spaceId && instanceId && provider) void showDashboardInBrowser(machinesUrl(provider, spaceId, instanceId));
-  else { openSettings(); notice("The dashboard needs a verified connection and the space's saved address. Refresh spaces before trying again."); }
+  else {
+    selectView("view-connection");
+    el("connection-title").focus();
+    const hasSpace = space || listedConnections().all.length > 0;
+    notice(!hasSpace ? "Connect this computer to a space first, then open the dashboard."
+      : !verified(space) ? "Cotal can’t open the dashboard until this space is connected. Its row says what it’s waiting for."
+        : "Cotal doesn’t know a dashboard page for this space.");
+  }
 }
 async function showDashboardInBrowser(url: string): Promise<void> {
   try { await openBrowser(url); }
@@ -2838,6 +2896,13 @@ async function settingsAction(body: Request): Promise<void> {
   }
   finally { endProgress(); busy = false; refreshGeneration++; renderSettings(); }
 }
+async function turnOnAutomaticUpdates(): Promise<void> {
+  const button = el<HTMLButtonElement>("update-preference-on");
+  if (button.disabled) return;
+  await settingsAction({ op: "update-policy", auto: true });
+  // Once the choice is saved the switch takes the button's place, and the focus the button had.
+  if (button.hidden && activeView === "view-settings" && [button, document.body].includes(document.activeElement as HTMLElement)) el("update-preference").focus();
+}
 async function moveForUpdate(button: string): Promise<void> {
   if (el<HTMLButtonElement>(button).disabled || !appUpdate?.moveRequired) return;
   if (moveNext === "refresh") { await manualUpdateCheck(); return; }
@@ -2865,7 +2930,13 @@ async function moveForUpdate(button: string): Promise<void> {
   }
   finally { endProgress(); appMoveRunning = false; bannerMoving = false; renderSettings(); }
 }
-el("restart-update").addEventListener("click", () => void chooseAppUpdate());
+el("restart-update").addEventListener("click", () => {
+  const stopped = appPlatform === "win32" && problem === "SETUP_INTERRUPTED" ? stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) : undefined;
+  if (el<HTMLButtonElement>("restart-update").disabled) return;
+  if (stopped?.action === "reinstall") void reinstallAfterStop(true);
+  else if (stopped?.action === "installer") void openBrowser(latestReleaseUrl).catch(refusal);
+  else void chooseAppUpdate();
+});
 el("resolve-update").addEventListener("click", () => void resolvePausedUpdate());
 el("update-restart").addEventListener("click", () => void chooseAppUpdate());
 el("applied-update-retry").addEventListener("click", () => {
@@ -2877,6 +2948,10 @@ el("move-update").addEventListener("click", () => void moveForUpdate("move-updat
 el("update-move").addEventListener("click", () => void moveForUpdate("update-move"));
 el("update-repair").addEventListener("click", () => { if (!el<HTMLButtonElement>("update-repair").disabled) el("settings-repair").click(); });
 el("check-updates").addEventListener("click", () => void manualUpdateCheck());
+el("update-release-page").addEventListener("click", () => {
+  const install = !appUpdaterConfigured() && daemonInstallResult(updateStatus);
+  if (install && install.kind === "stopped" && !el<HTMLButtonElement>("update-release-page").disabled) void openBrowser(releaseUrl(install.version)).catch(refusal);
+});
 el("update-preference").addEventListener("change", () => {
   const preference = el<HTMLInputElement>("update-preference");
   if (preference.disabled) return;
@@ -2884,6 +2959,7 @@ el("update-preference").addEventListener("change", () => {
   const policy = updatePolicy(updateStatus?.channel, appPlatform, appUpdaterConfigured());
   void settingsAction(appUpdaterConfigured() ? { op: "update-policy", auto: enabled } : installerOnly() ? { op: "update-policy", notify: enabled } : { op: "update-settings", ...(policy.label === "Install updates automatically" ? { auto: enabled } : { notify: enabled }) });
 });
+el("update-preference-on").addEventListener("click", () => void turnOnAutomaticUpdates());
 el("update-download").addEventListener("click", () => void openInstaller());
 el("settings-download").addEventListener("click", () => void openInstaller());
 el("apps-fix-connection").addEventListener("click", () => {
@@ -2939,16 +3015,28 @@ el("settings-panel").addEventListener("keydown", event => {
   if (event.key === "Escape" && pendingAccountAction) { event.preventDefault(); event.stopPropagation(); closeAccountConfirmation(); }
 });
 el("update-later").addEventListener("click", () => { dismissedUpdate = offeredVersion(); if (dismissedUpdate) localStorage.setItem("dismissed-update", dismissedUpdate); renderSettings(); });
-el("release-notes").addEventListener("click", () => { if (appVersion) void openBrowser(releaseUrl(appVersion)).catch(refusal); });
+el("release-notes").addEventListener("click", () => { if (nativeAppVersion) void openBrowser(releaseUrl(nativeAppVersion)).catch(refusal); });
 el("autostart").addEventListener("change", () => void action(progressCopy.autostart, async () => {
   const checkbox = el<HTMLInputElement>("autostart");
   await setLoginPreference(checkbox.checked);
 }, "preferences"));
+function showSignedInLink(link: ReturnType<typeof onboardingLink>): boolean {
+  if (!ready || !link.space || computerAccount?.mode !== "account" || computerAccount.hostSupport !== "supported"
+    || !sameProvider(computerAccount.idpUrl, link.idp)) return false;
+  requestedSpace = undefined;
+  linked = false;
+  selectView("view-connection");
+  void openAddSpace(link.space, link.idp);
+  return true;
+}
+
 function receiveLinks(urls: string[]): void {
   if (busy || loginActive) { refusal(new Error("Finish the current operation before opening another connection link.")); return; }
   if (urls.length !== 1) { refusal(new Error("Open one computer-connection link at a time.")); return; }
   try {
-    const link = onboardingLink(urls[0]); el<HTMLInputElement>("provider").value = link.idp;
+    const link = onboardingLink(urls[0]);
+    if (showSignedInLink(link)) return;
+    el<HTMLInputElement>("provider").value = link.idp;
     requestedSpace = link.space; linked = true; editing = true;
     text("link-context", `${link.space ? "Connecting your account at" : "Connecting with"} ${new URL(link.idp).host}. Sign in below to continue.`); el("link-context").hidden = false;
     notice(""); showStage("welcome");
@@ -3085,6 +3173,7 @@ async function start(): Promise<void> {
       if (!busy && !appApplyRunning) {
         lastTickAt = Date.now();
         if (!watchActive) await refresh("background");
+        else if ([...computerRows.values()].some(row => row.unitUnconfirmedSince !== undefined && lastTickAt - row.unitUnconfirmedSince >= 120_000)) renderConnections();
         void checkAppUpdates(); void applyAppUpdate(false, true); void retryUnreadablePreference();
       }
     } finally {
@@ -3101,6 +3190,8 @@ async function start(): Promise<void> {
     // launch offer's move, or `--relocated` typed by hand, carries no record and continues nothing.
     const relocated = await invoke<string | null>("take_relocated_setup").catch(() => null) ?? undefined;
     await onOpenUrl(receiveLinks); const initialLinks = await getCurrent(); if (initialLinks?.length) receiveLinks(initialLinks);
+    const version = await invoke<unknown>("app_version").catch(() => undefined);
+    if (typeof version === "string" && version) nativeAppVersion = version;
     // While setup is incomplete every bridge request is refused, about included. The updater does not
     // use a bridge and is the fix there, so a refused about must not stop the update path below.
     let info: Record<string, unknown> | undefined;
@@ -3184,6 +3275,7 @@ async function start(): Promise<void> {
       if (selectedSpace()) { if (!linked && !isSignedOutComputerAccount(computerAccount)) showStage("connect"); await refresh(); }
       else if (!listOpened && !linked && !isSignedOutComputerAccount(computerAccount) && el<HTMLSelectElement>("space").options.length > 1) showStage("connect");
       if (relocated && !linked && !isSignedOutComputerAccount(computerAccount) && selectedSpace() === relocated && !connected()) connect("resume");
+      if (linked && requestedSpace) showSignedInLink({ idp: el<HTMLInputElement>("provider").value, space: requestedSpace });
     }
   } catch (error) {
     if (error instanceof DaemonRefusal && (error.code === "SETUP_INTERRUPTED" || error.code === "SETUP_RUNNING")) text("machine-details", "Computer information is unavailable while setup is incomplete.");

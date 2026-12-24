@@ -25,7 +25,7 @@
  * with no path or URL, `checkpoints` and an action Codex does not carry out are `unimplemented`, and
  * presence carries the native controls counter.
  *
- * `set-model` (fake only) reads every page of `model/list`, then sends `thread/settings/update` with
+ * The `model` command and `set-model` (fake only) read every page of `model/list`, then send `thread/settings/update` with
  * the model and effort, and answers them. The next turn runs on them, and its `turn/start` names
  * neither. Without a variant it sends the model's default effort, and without a model it keeps the
  * model the thread runs, the switched one. An unlisted model is `not-found` and an unlisted effort
@@ -42,6 +42,11 @@
  * attached TUI shows on the next read. After a crash the host sends the owner's mode to the new
  * thread before any `turn/start`.
  *
+ * The `permissions` command (fake only) takes an approval policy or sandbox the launch allows,
+ * sends one in `thread/settings/update`, reads the reported settings, and applies it to the
+ * next turn. It queues while busy, survives an app-server restart and refuses stale runtimes,
+ * unlisted values and policy-locked values before a native write.
+ *
  * Run: pnpm smoke:codex-skill-command:auth   (needs `nats-server` on PATH; local-only)
  */
 import { randomUUID } from "node:crypto";
@@ -56,7 +61,7 @@ import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { SignJWT, generateKeyPair, type CryptoKey } from "jose";
 import {
   AGENT_ENDPOINT, CotalEndpoint, EpEnvelopeError, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity,
-  provisionAgentDurables, serverConfig, setupSpaceStreams,
+  provisionAgentDurables, serverConfig, setupSpaceStreams, writeLaunchMaterial,
   type CommandEntry, type CommandState, type EndpointReply, type EpPrincipal, type Presence,
 } from "@cotal-ai/core";
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
@@ -133,7 +138,8 @@ interface FakeEntry {
   input?: { type: string; name?: string; path?: string; text?: string }[];
   model?: string;
   effort?: string;
-  runs?: { model: string; effort: string | null };
+  runs?: { model: string; effort: string | null; mode: string };
+  permissions?: { approval: string; sandbox: string };
 }
 const fakeEntries = (): FakeEntry[] => existsSync(fakeLog) ? readFileSync(fakeLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as FakeEntry) : [];
 const fakeTurns = (): FakeEntry[] => fakeEntries().filter((e) => e.method === "turn/start");
@@ -193,9 +199,16 @@ function hostEnv(bearerFile: string, sentinelFile: string): NodeJS.ProcessEnv {
     delete env.OPENAI_API_KEY;
   } else {
     const bin = join(dir, "fake-codex");
+    const bearerCmd = [process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile];
+    const material = writeLaunchMaterial({
+      servers,
+      userAuth: { owner: A, actor: "cody", sentinelCredsPath: sentinelFile, bearerCmd },
+      fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] },
+    });
     writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${join(repo, "extensions/connector-codex/smoke/skill-command-app-server.mjs")}" "$@"\n`);
     chmodSync(bin, 0o755);
-    Object.assign(env, { COTAL_CODEX_BIN: bin, FAKE_CODEX_LOG: fakeLog, COTAL_MODEL: "fake-model" });
+    Object.assign(env, { COTAL_CODEX_BIN: bin, COTAL_LAUNCH_MATERIAL: material, FAKE_CODEX_LOG: fakeLog, COTAL_MODEL: "fake-model" });
+    for (const key of ["COTAL_SERVERS", "COTAL_OWNER", "COTAL_ACTOR", "COTAL_SENTINEL_CREDS", "COTAL_BEARER_CMD"]) delete env[key];
   }
   return env;
 }
@@ -240,6 +253,10 @@ try {
     const r = await call("command-state", { id });
     return r.ok && r.value.ok ? label((r.value.data as { state: CommandState }).state) : verdict(r);
   };
+  const commandState = async (id: string | undefined): Promise<CommandState | undefined> => {
+    const r = await call("command-state", { id });
+    return r.ok && r.value.ok ? (r.value.data as { state: CommandState }).state : undefined;
+  };
   const settle = async (id: string | undefined, ms = 10_000): Promise<string> => {
     let s = await readState(id);
     for (const end = Date.now() + ms; (s === "queued" || s === "taken") && Date.now() < end; s = await readState(id)) await sleep(25);
@@ -247,7 +264,7 @@ try {
   };
   const run = async (args: Record<string, unknown>) => {
     const q = await queue(args);
-    return { verdict: q.verdict, label: await settle(q.id) };
+    return { ...q, label: await settle(q.id) };
   };
 
   const bearerFile = join(dir, "bearer"), sentinelFile = join(dir, "sentinel.creds");
@@ -292,11 +309,15 @@ try {
   const catalog = listed.ok && listed.value.ok ? (listed.value.data as { supported: boolean; commands?: CommandEntry[] }) : undefined;
   const echo = catalog?.commands?.find((e) => e.name === "smoke-echo");
   const names = catalog?.commands?.map((e) => e.name) ?? [];
-  check("commands lists Codex's compact command first, then its enabled skills as skills, once each, the repo skill first under its name and description, and leaves out the disabled one",
+  const modelCommand = catalog?.commands?.find((e) => e.name === "model");
+  const permissionsCommand = catalog?.commands?.find((e) => e.name === "permissions");
+  check("commands lists Codex's compact, model and permissions commands first, then its enabled skills as skills, once each, the repo skill first under its name and description, and leaves out the disabled one",
     catalog?.supported === true && same(echo, { name: "smoke-echo", target: "skill", description: "Reply with the word PINEAPPLE." })
     && names.filter((n) => n === "smoke-echo").length === 1 && !names.includes("smoke-off") && names.includes("imagegen")
     && catalog.commands![0]?.target === "command" && catalog.commands![0]?.name === "compact"
-    && catalog.commands!.slice(1).every((e) => e.target === "skill"), catalog ?? verdict(listed));
+    && same(modelCommand, { name: "model", target: "command", description: "Switch this Codex thread to a listed model and optional reasoning effort.", inputHint: "<model> [effort]" })
+    && same(permissionsCommand, { name: "permissions", target: "command", description: "Set one Codex permission within its launch limits.", inputHint: "<approval-policy|sandbox> <value>" })
+    && catalog.commands!.slice(3).every((e) => e.target === "skill"), catalog ?? verdict(listed));
   check("the reply carries no skill path", !JSON.stringify(catalog ?? {}).includes("SKILL.md"), catalog);
   check("listing ran nothing", turnCount() === 0, turnCount());
 
@@ -315,11 +336,17 @@ try {
   const before = turnCount();
   const unknown = await run({ target: "skill", name: "nope" });
   const off = await run({ target: "skill", name: "smoke-off" });
-  const command = await run({ target: "command", name: "review" });
+  const unsupported = await Promise.all(["context", "clear", "reload", "mcp"].map(async (name) => {
+    const ran = await run({ target: "command", name });
+    return { name, ran, state: await commandState(ran.id) };
+  }));
   const compactArgs = await run({ target: "command", name: "compact", args: "now" });
-  check("an unknown and a disabled skill, a command Codex's app-server does not run, and compact with arguments are accepted and end refused",
-    unknown.label === "refused/not-found" && off.label === "refused/not-found" && command.label === "refused/not-found" && compactArgs.label === "refused/failed-precondition",
-    [unknown, off, command, compactArgs]);
+  check("context, clear, reload and mcp retain the exact no-native-method refusal",
+    unsupported.every(({ name, ran, state }) => ran.label === "refused/not-found" && state?.kind === "refused"
+      && state.message === `Codex runs no command named "${name}" through its app-server`), unsupported);
+  check("an unknown and a disabled skill, and compact with arguments are accepted and end refused",
+    unknown.label === "refused/not-found" && off.label === "refused/not-found" && compactArgs.label === "refused/failed-precondition",
+    [unknown, off, compactArgs]);
   await sleep(500);
   check("none of them started a turn", turnCount() === before, turnCount() - before);
   if (!live) {
@@ -400,7 +427,7 @@ try {
       JSON.stringify(fakeTurns()[heldAt + 1]?.input ?? []).includes("NOW-WORDS"), fakeTurns().slice(heldAt).map((t) => t.input));
     await settle(waitingSkill.id);
 
-    // set-model: checked against model/list, then thread/settings/update, from the next turn on.
+    // model command and set-model: checked against model/list, then thread/settings/update, from the next turn on.
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
     const updates = () => fakeEntries().filter((e) => e.method === "thread/settings/update").map((e) => e.params);
     const answer = (r: Awaited<ReturnType<typeof call>>) => (r.ok && r.value.ok ? r.value.data : verdict(r));
@@ -411,12 +438,92 @@ try {
       await until(() => find() !== undefined);
       return find() ?? ({ ev: `the turn did not run: ${verdict(r)} ${state}` } as FakeEntry);
     };
+    const commandStart = updates().length;
+    const modelRan = await run({ target: "command", name: "model", args: "fake-next low" });
+    check("the model command reads started and reports the native selection",
+      modelRan.verdict === "ok" && modelRan.label === "started", modelRan);
+    const commandLists = fakeEntries().filter((e) => e.method === "model/list").map((e) => e.params);
+    check("the model command read both model/list pages and sent thread/settings/update for this thread",
+      same(commandLists, [{ includeHidden: true }, { includeHidden: true, cursor: "page-2" }])
+      && same(updates().slice(commandStart), [{ threadId: "t_skills", model: "fake-next", effort: "low" }]), [commandLists, updates().slice(commandStart)]);
+    check("the model command completed without a harness turn and left the seat idle",
+      fakeTurns().every((turn) => !JSON.stringify(turn.input).includes("fake-next low"))
+      && webEp.getRoster().find((p) => p.card.id === `${A}.cody`)?.status === "idle");
+    const switchedCard = webEp.getRoster().find((p) => p.card.id === `${A}.cody`)?.card.meta;
+    check("the model command records its selection on the agent card",
+      switchedCard?.model === "fake-next" && switchedCard.variant === "low"
+      && same(switchedCard["ai.cotal.model-set"], { model: "fake-next", variant: "low" }), switchedCard);
+    const commandTurn = await ownerTurn("AFTER-MODEL-COMMAND");
+    check("the next turn runs on the model command's model and effort",
+      same(commandTurn?.runs, { model: "fake-next", effort: "low", mode: "default" }), commandTurn);
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
+    const beforeStale = updates().length;
+    const stale = await settled(webEp.callPrincipal({ endpoint: AGENT_ENDPOINT, principal: { ...cody!, runtimeId: `${cody!.runtimeId}-stale` }, command: "command", authority: "owner", args: { target: "command", name: "model", args: "fake-model high" }, deadlineMs: 1000 }));
+    check("a model command sent to a stale runtime is unavailable and sends no native write",
+      verdict(stale) === "unavailable/not-executed" && updates().length === beforeStale, [verdict(stale), updates().slice(beforeStale)]);
+    const beforeBadCommand = updates().length;
+    const noModel = await run({ target: "command", name: "model", args: "gpt-nope" });
+    const noEffort = await run({ target: "command", name: "model", args: "fake-next medium" });
+    const badShape = await run({ target: "command", name: "model", args: "" });
+    check("the model command refuses an unlisted model, an unlisted effort and missing input before a native write",
+      noModel.label === "refused/failed-precondition" && noEffort.label === "refused/failed-precondition"
+      && badShape.label === "refused/failed-precondition" && updates().length === beforeBadCommand,
+      [noModel, noEffort, badShape, updates().slice(beforeBadCommand)]);
+    writeFileSync(`${fakeLog}.late-model`, "");
+    const lateStartedAt = Date.now();
+    const lateQueued = await queue({ target: "command", name: "model", args: "fake-late low" });
+    const lateModel = { ...lateQueued, label: await settle(lateQueued.id, 20_000) };
+    const lateElapsed = Date.now() - lateStartedAt;
+    check("a native model command gives up after 10 seconds instead of holding the command lane for 60",
+      lateModel.label === "unknown/internal" && lateElapsed >= 9_000 && lateElapsed < 20_000, { lateModel, lateElapsed });
+    await sleep(1_000);
+    const lateRestartAt = fakeEntries().length;
+    writeFileSync(`${fakeLog}.crash`, "");
+    await until(() => fakeEntries().slice(lateRestartAt).some((e) => e.method === "thread/settings/update"), 30_000);
+    check("a late successful model write remains the restart selection",
+      fakeEntries().slice(lateRestartAt).some((e) => e.method === "thread/settings/update" && e.params?.model === "fake-late" && e.params?.effort === "low"),
+      fakeEntries().slice(lateRestartAt).map((e) => ({ method: e.method, params: e.params })));
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
+
+    const beforeQueuedModel = updates().length;
+    await webEp.unicast(`${A}.cody`, "HOLD-OPEN model command");
+    await until(() => fakeTurns().some((t) => JSON.stringify(t.input).includes("HOLD-OPEN model command")));
+    const queuedModel = await queue({ target: "command", name: "model", args: "fake-model high" });
+    await sleep(300);
+    check("a model command sent while a turn runs stays queued and sends no settings update",
+      queuedModel.verdict === "ok" && await readState(queuedModel.id) === "queued" && updates().length === beforeQueuedModel,
+      [queuedModel, await readState(queuedModel.id), updates().slice(beforeQueuedModel)]);
+    await call("interrupt");
+    const queuedModelState = await settle(queuedModel.id);
+    check("after the turn ends, the queued model command sends its native switch and reads started",
+      queuedModelState === "started" && same(updates().at(-1), { threadId: "t_skills", model: "fake-model", effort: "high" }),
+      [queuedModelState, updates().at(-1)]);
+
+    writeFileSync(`${fakeLog}.hold-settings`, "");
+    const serialStart = updates().length;
+    const serialCommand = await queue({ target: "command", name: "model", args: "fake-next low" });
+    await until(() => updates().length === serialStart + 1);
+    const serialSetModel = call("set-model", { model: "fake-model", variant: "medium" });
+    await sleep(300);
+    check("a set-model call waits behind an in-flight model command on the shared option lane",
+      updates().length === serialStart + 1, updates().slice(serialStart));
+    rmSync(`${fakeLog}.hold-settings`, { force: true });
+    const serialSetModelAnswer = await serialSetModel;
+    check("the shared option lane sends the command and set-model writes in arrival order",
+      await settle(serialCommand.id) === "started" && verdict(serialSetModelAnswer) === "ok"
+      && same(updates().slice(serialStart), [
+        { threadId: "t_skills", model: "fake-next", effort: "low" },
+        { threadId: "t_skills", model: "fake-model", effort: "medium" },
+      ]), [updates().slice(serialStart), verdict(serialSetModelAnswer)]);
+
+    const setModelStart = updates().length;
+    const listStart = fakeEntries().filter((e) => e.method === "model/list").length;
     const next = await call("set-model", { model: "fake-next", variant: "low" });
     check("set-model to a listed model and effort answers the model and effort Codex runs",
       same(answer(next), { model: "fake-next", variant: "low" }), answer(next));
-    const lists = fakeEntries().filter((e) => e.method === "model/list").map((e) => e.params);
+    const lists = fakeEntries().filter((e) => e.method === "model/list").slice(listStart).map((e) => e.params);
     check("the host read both pages of model/list with hidden models, then sent thread/settings/update with that model and effort",
-      same(lists, [{ includeHidden: true }, { includeHidden: true, cursor: "page-2" }]) && same(updates(), [{ threadId: "t_skills", model: "fake-next", effort: "low" }]), [lists, updates()]);
+      same(lists, [{ includeHidden: true }, { includeHidden: true, cursor: "page-2" }]) && same(updates().slice(setModelStart), [{ threadId: "t_skills", model: "fake-next", effort: "low" }]), [lists, updates().slice(setModelStart)]);
     const switched = await ownerTurn("AFTER-SWITCH");
     check("the next turn runs on fake-next at low effort, and its turn/start names neither, so the thread's setting decides",
       same(switched?.runs, { model: "fake-next", effort: "low", mode: "default" }) && switched?.model === undefined && switched?.effort === undefined, switched);
@@ -471,9 +578,11 @@ try {
     check("options lists the collaboration mode, Default or Plan, in force default, applying from the next turn, with nothing pending",
       mode0?.value === "default" && mode0.applies === "next-turn" && mode0.pending === undefined && mode0.locked === undefined
       && same(mode0.choices?.map((c) => c.value), ["default", "plan"]), first);
-    check("approvals and sandbox are listed as Codex reports them, and locked",
+    check("approvals and sandbox are listed as Codex reports them, with the launch's allowed choices",
       opt(first, "approval-policy")?.value === "never" && opt(first, "sandbox")?.value === "workspace-write"
-      && typeof opt(first, "approval-policy")?.locked === "string" && typeof opt(first, "sandbox")?.locked === "string", first);
+      && opt(first, "approval-policy")?.locked === undefined && opt(first, "sandbox")?.locked === undefined
+      && same(opt(first, "approval-policy")?.choices?.map((c) => c.value), ["on-request", "never"])
+      && same(opt(first, "sandbox")?.choices?.map((c) => c.value), ["read-only", "workspace-write"]), first);
     const seq0 = seqOf();
     const sentBefore = updates().length;
     const planned = await call("set-option", { id: "collaboration-mode", value: "plan" });
@@ -515,33 +624,130 @@ try {
     check("a mode chosen at the TUI shows as pending plan on the next read, and moves options.seq",
       opt(tui, "collaboration-mode")?.pending === "plan" && (seqOf() ?? -1) > (seqBeforeTui ?? -1), [tui, seqBeforeTui, seqOf()]);
 
-    // The owner's mode survives an app-server restart: it is reapplied before any turn.
+    // Keep plan selected for the later restart, which also proves permissions survive it.
     await call("set-option", { id: "collaboration-mode", value: "plan" });
-    const mark2 = fakeEntries().length;
+
+    // permissions command: one bounded setting per native write, queued while busy.
+    const permissionsBefore = updates().length;
+    const approvalCommand = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    const sandboxCommand = await run({ target: "command", name: "permissions", args: "sandbox read-only" });
+    check("the permissions commands each send one per-thread native update and read started",
+      approvalCommand.label === "started" && sandboxCommand.label === "started"
+      && same(updates().slice(permissionsBefore), [{ threadId: "t_skills", approvalPolicy: "on-request" }, { threadId: "t_skills", sandboxPolicy: { type: "readOnly" } }]),
+      [approvalCommand, sandboxCommand, updates().slice(permissionsBefore)]);
+    const singlePermissionAt = updates().length;
+    const singlePermission = await run({ target: "command", name: "permissions", args: "approval-policy never" });
+    check("the endpoint permissions command changes one launch-named setting without a sandbox argument",
+      singlePermission.label === "started" && same(updates().slice(singlePermissionAt), [{ threadId: "t_skills", approvalPolicy: "never" }]),
+      [singlePermission, updates().slice(singlePermissionAt)]);
+    await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    writeFileSync(`${fakeLog}.late-permission`, "");
+    const latePermissionAt = Date.now();
+    const latePermissionQueued = await queue({ target: "command", name: "permissions", args: "approval-policy never" });
+    const latePermission = await settle(latePermissionQueued.id, 20_000);
+    const latePermissionElapsed = Date.now() - latePermissionAt;
+    check("a native permissions command gives up after 10 seconds instead of holding the command lane for 60",
+      latePermission === "unknown/internal" && latePermissionElapsed >= 9_000 && latePermissionElapsed < 20_000, { latePermission, elapsed: latePermissionElapsed });
+    await sleep(1_000);
+    await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    const permissionsOptions = await optionsNow();
+    check("Codex's settings event proves the permissions command changed approvals and sandbox",
+      opt(permissionsOptions, "approval-policy")?.value === "on-request" && opt(permissionsOptions, "sandbox")?.value === "read-only", permissionsOptions);
+    const permissionsStaleAt = updates().length;
+    const stalePermissions = await settled(webEp.callPrincipal({ endpoint: AGENT_ENDPOINT, principal: { ...cody!, runtimeId: `${cody!.runtimeId}-stale` }, command: "command", authority: "owner", args: { target: "command", name: "permissions", args: "approval-policy never" }, deadlineMs: 1000 }));
+    check("a permissions command sent to a stale runtime is unavailable and sends no native update",
+      verdict(stalePermissions) === "unavailable/not-executed" && updates().length === permissionsStaleAt,
+      [verdict(stalePermissions), updates().slice(permissionsStaleAt)]);
+    const permissionsTurn = await ownerTurn("AFTER-PERMISSIONS");
+    check("the next turn runs with the permissions command's approval policy and sandbox",
+      permissionsTurn?.permissions?.approval === "on-request" && permissionsTurn.permissions.sandbox === "readOnly", permissionsTurn);
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
+    const permissionsRestartAt = fakeEntries().length;
     writeFileSync(`${fakeLog}.crash`, "");
-    await until(() => fakeEntries().slice(mark2).filter((e) => e.method === "thread/settings/update").length >= 2, 30_000);
-    const tail2 = fakeEntries().slice(mark2);
-    const restarted2 = tail2.findIndex((e) => e.method === "thread/resume" && e.params?.threadId === "t_skills");
-    const modeAgain = tail2.findIndex((e, i) => i > restarted2 && e.method === "thread/settings/update" && (e.params as { collaborationMode?: unknown })?.collaborationMode !== undefined);
-    const firstTurn2 = tail2.findIndex((e, i) => i > restarted2 && e.method === "turn/start");
+    await until(() => fakeEntries().slice(permissionsRestartAt).filter((e) => e.method === "thread/settings/update").length >= 3, 30_000);
+    const permissionsRestart = fakeEntries().slice(permissionsRestartAt);
+    const permissionsResume = permissionsRestart.findIndex((e) => e.method === "thread/resume");
+    const permissionsWrites = permissionsRestart
+      .map((e, i) => ({ e, i }))
+      .filter(({ e, i }) => i > permissionsResume && e.method === "thread/settings/update");
+    const permissionsFirstTurn = permissionsRestart.findIndex((e, i) => i > permissionsResume && e.method === "turn/start");
+    const modeAgain = permissionsWrites.find(({ e }) => e.params?.collaborationMode !== undefined);
     check("after a restart, the host sends the plan mode to the resumed thread before any turn/start",
-      restarted2 >= 0 && modeAgain > restarted2 && (firstTurn2 < 0 || firstTurn2 > modeAgain), tail2.map((e) => e.method ?? e.ev));
+      permissionsResume >= 0 && modeAgain !== undefined && (permissionsFirstTurn < 0 || modeAgain.i < permissionsFirstTurn),
+      permissionsRestart.map((e) => ({ method: e.method, params: e.params })));
+    check("after a restart, the host reapplies both permissions settings before any turn starts",
+      permissionsResume >= 0 && permissionsWrites.some(({ e }) => e.params?.approvalPolicy === "on-request")
+      && permissionsWrites.some(({ e }) => same(e.params?.sandboxPolicy, { type: "readOnly" }))
+      && (permissionsFirstTurn < 0 || permissionsWrites.every(({ i }) => i < permissionsFirstTurn)),
+      permissionsRestart.map((e) => ({ method: e.method, params: e.params })));
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
     const reborn2 = await optionsNow();
     check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
+    const badPermissionsAt = updates().length;
+    const badPermissions = await run({ target: "command", name: "permissions", args: "anything everywhere" });
+    check("the permissions command refuses an unlisted profile before Codex is asked",
+      badPermissions.label === "refused/failed-precondition" && updates().length === badPermissionsAt, [badPermissions, updates().slice(badPermissionsAt)]);
+
+    await webEp.unicast(`${A}.cody`, "HOLD-OPEN permissions command");
+    await until(() => fakeTurns().some((t) => JSON.stringify(t.input).includes("HOLD-OPEN permissions command")));
+    const queuedPermissions = await queue({ target: "command", name: "permissions", args: "approval-policy never" });
+    await sleep(300);
+    check("a permissions command sent while a turn runs stays queued and sends no native update",
+      await readState(queuedPermissions.id) === "queued" && updates().length === badPermissionsAt,
+      [await readState(queuedPermissions.id), updates().slice(badPermissionsAt)]);
+    await call("interrupt");
+    check("after the turn ends, the queued permissions command sends its native update and reads started",
+      await settle(queuedPermissions.id) === "started" && same(updates().at(-1), { threadId: "t_skills", approvalPolicy: "never" }),
+      updates().at(-1));
     // A write Codex never answers (unknown, unsettled) is the option lane's, covered with a fake
     // dispatcher in smoke:option-lane.
+
+  }
+  if (!live && host && host.exitCode === null && host.signalCode === null) {
+    const child = host;
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    child.kill("SIGTERM");
+    await Promise.race([exited, sleep(5_000)]);
+    if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; }
+    const lockedUid = mintLifecycleUid();
+    const lockedWho = { ...W.cody, uid: lockedUid };
+    ledger.set(lockedUid, lockedWho);
+    await provisionAgentDurables(provisioner, { owner: A, actor: "cody", lifecycleUid: lockedUid }, { durableMembership: false });
+    writeFileSync(bearerFile, await bearer(lockedWho), { mode: 0o600 });
+    const lockedEnv = hostEnv(bearerFile, sentinelFile);
+    const lockedMaterial = writeLaunchMaterial({
+      servers,
+      userAuth: { owner: A, actor: "cody", sentinelCredsPath: sentinelFile, bearerCmd: [process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile] },
+      fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] },
+    });
+    Object.assign(lockedEnv, { COTAL_LAUNCH_MATERIAL: lockedMaterial, COTAL_LIFECYCLE_UID: lockedUid, COTAL_MODEL_POLICY: "reviewer" });
+    host = spawn(tsx, [join(repo, "extensions/connector-codex/src/host-main.ts")], { cwd: work, env: lockedEnv, stdio: ["ignore", "pipe", "pipe"] });
+    host.stdout?.on("data", (c) => hostOut.push(String(c)));
+    host.stderr?.on("data", (c) => hostOut.push(String(c)));
+    cody = undefined;
+    const lockedServed = await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === lockedUid && p.status === "idle" && p.runtime !== undefined && p.prompts !== undefined), 20_000);
+    const lockedPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === lockedUid && p.status === "idle" && p.prompts !== undefined);
+    if (lockedServed && lockedPresence?.runtime) cody = { owner: A, actor: "cody", uid: lockedUid, runtimeId: lockedPresence.runtime.id };
+    const lockedList = cody ? await call("commands") : undefined;
+    const lockedCommands = lockedList?.ok && lockedList.value.ok ? (lockedList.value.data as { commands?: CommandEntry[] }).commands : undefined;
+    check("a modelPolicy seat's real commands endpoint does not advertise model or permissions",
+      lockedCommands?.some((entry) => entry.target === "command" && entry.name === "compact") === true
+        && lockedCommands.every((entry) => entry.name !== "model" && entry.name !== "permissions"),
+      lockedCommands ?? (lockedList ? verdict(lockedList) : "the new lifecycle did not serve a runtime"));
   }
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);
 } finally {
   if (host && host.exitCode === null && host.signalCode === null) {
     const child = host;
-    await new Promise<void>((resolve) => { child.once("exit", () => resolve()); child.kill("SIGTERM"); });
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    child.kill("SIGTERM");
+    await Promise.race([exited, sleep(5_000)]);
+    if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; }
   }
   for (const stop of stops.reverse()) await stop().catch(() => {});
   mock.closeAllConnections();
-  mock.close();
+  await new Promise<void>((resolve) => mock.close(() => resolve()));
   await killAndAwaitExit(broker);
   rmSync(dir, { recursive: true, force: true });
   releaseBroker();

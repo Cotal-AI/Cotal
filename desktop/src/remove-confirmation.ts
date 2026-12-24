@@ -7,7 +7,7 @@ import { agentLabel, spaceOf } from "./logout-review";
 import { DaemonRefusal, type ReviewedDisconnect } from "./model";
 
 type Part = "title" | "cancel" | "remove";
-export type DisconnectReview = ReturnType<typeof spaceOf>;
+export type DisconnectReview = ReturnType<typeof spaceOf> & { custody?: string };
 interface Pending {
   readonly space: string;
   readonly shown: string;
@@ -25,14 +25,15 @@ export const changedDisconnect = copy.changed;
 export function readDisconnectReview(value: unknown, space: string): DisconnectReview {
   const invalid = () => new Error("Cotal couldn't read which agents stop. Nothing was stopped or removed.");
   if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid();
-  const { kind, ...row } = value as Record<string, unknown>;
+  const { kind, custody, ...row } = value as Record<string, unknown>;
   if (kind !== "service-disconnect-review" || row.space !== space) throw invalid();
-  try { return spaceOf(row, new Set()); }
+  if (custody !== undefined && (typeof custody !== "string" || !/^[0-9a-f]{64}$/.test(custody))) throw invalid();
+  try { return { ...spaceOf(row, new Set()), ...(custody === undefined ? {} : { custody }) }; }
   catch { throw invalid(); }
 }
 
-export function reviewedDisconnect(review: DisconnectReview): ReviewedDisconnect {
-  return { agents: review.agents?.map(agent => agent.id) ?? null };
+export function reviewedDisconnect(review: DisconnectReview, scoped = false): ReviewedDisconnect {
+  return { agents: review.agents?.map(agent => agent.id) ?? null, ...(scoped && review.custody !== undefined ? { custody: review.custody } : {}) };
 }
 
 export function disconnectAgentsCopy(review: DisconnectReview): string {

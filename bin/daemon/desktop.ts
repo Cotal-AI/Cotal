@@ -55,7 +55,7 @@ export type DesktopRequest =
   | { readonly op: "setup"; readonly space: string; readonly idp: string }
   | { readonly op: "connect-check" | "register" | "register-again" | "service-connect" | "service-status" | "manager-start"; readonly space: string }
   | { readonly op: "service-disconnect-review"; readonly space: string }
-  | { readonly op: "service-disconnect"; readonly space: string; readonly reviewed?: ReviewedServiceDisconnect }
+  | { readonly op: "service-disconnect"; readonly space: string; readonly reviewed?: ReviewedServiceDisconnect; readonly provider?: string }
   | { readonly op: "repair-plan"; readonly space?: string; readonly handover?: RepairHandover }
   | { readonly op: "repair-apply"; readonly digest: string; readonly consent: readonly RepairConsent[]; readonly space?: string; readonly handover?: RepairHandover }
   | { readonly op: "agent-app-sign-in-cancel"; readonly attempt: string }
@@ -75,10 +75,11 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("request must be an object");
   const o = value as Record<string, unknown>;
   if (o.op === "service-disconnect" || o.op === "service-disconnect-review") {
-    if (!isDaemonSpaceName(o.space) || Object.keys(o).some(key => key !== "op" && key !== "space" && !(key === "reviewed" && o.op === "service-disconnect"))) throw new Error("invalid space removal request");
-    if (o.reviewed === undefined) return { op: o.op, space: o.space };
-    if (!isReviewedServiceDisconnect(o.reviewed)) throw new Error("invalid space removal review");
-    return { op: "service-disconnect", space: o.space, reviewed: o.reviewed };
+    if (!isDaemonSpaceName(o.space) || Object.keys(o).some(key => key !== "op" && key !== "space" && !(o.op === "service-disconnect" && (key === "reviewed" || key === "provider")))) throw new Error("invalid space removal request");
+    if (o.op === "service-disconnect-review") return { op: o.op, space: o.space };
+    if (o.reviewed !== undefined && !isReviewedServiceDisconnect(o.reviewed)) throw new Error("invalid space removal review");
+    if (o.provider !== undefined && (typeof o.provider !== "string" || o.provider.length > 2048)) throw new Error("invalid disconnect provider");
+    return { op: o.op, space: o.space, ...(o.reviewed !== undefined ? { reviewed: o.reviewed } : {}), ...(o.provider !== undefined ? { provider: normalizeIdpUrl(o.provider) } : {}) };
   }
   if (o.op === "logout-repair") {
     if (Object.keys(o).length !== 3 || typeof o.idp !== "string" || o.idp.length > 2048 || !isFileAccessTargets(o.targets)) throw new Error("invalid file access repair");
@@ -235,13 +236,14 @@ function serviceInstallation(target: ReturnType<DesktopBridgeOptions["resolveTar
 
 /**
  * Whether nativeDaemonPresence (install.ts), in its observe mode, finds no service. It takes no lock. Each of its two rounds asks
- * the user manager first and then reads the service's locks, recorded intents, receipt and unit file, so a service that Cotal sets
- * up, or is setting up, before those reads is not missed; a unit only the user manager knows, learned after its last read, is not
- * seen. Linux only; any other answer, a throw included, shows nothing. On a status read with no receipt this asks the user manager
- * up to three times: once for its unit directory (2 s bound), and once per round for the unit's LoadState (3 s bound each).
+ * systemd or launchd first and then reads the service's locks, recorded intents, receipt and unit file, so a service that Cotal sets
+ * up, or is setting up, before those reads is not missed; a unit only the service manager knows, learned after its last read, is not
+ * seen. Linux and macOS only; any other answer, a throw included, shows nothing. On a status read with no receipt this asks systemd
+ * up to three times: once for its unit directory (2 s bound), and once per round for the unit's LoadState (3 s bound each). On macOS
+ * it asks launchd for the job once per round.
  */
 function noServiceShown(target: ReturnType<DesktopBridgeOptions["resolveTarget"]>): boolean {
-  if (process.platform !== "linux") return false;
+  if (process.platform !== "linux" && process.platform !== "darwin") return false;
   try { return nativeDaemonPresence(target.paths, target.home, true) === "absent"; }
   catch { return false; }
 }
@@ -1117,7 +1119,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
         : stoppedService
         ? "The background service is installed but stopped. Choose Start service to start it."
         : "The background service is not running on this computer. Choose Start service to set it up and start it.")
-      : code === "NO_RUNTIME_DIR" ? "The daemon runtime path is unavailable or too long. On Linux, check XDG_RUNTIME_DIR for the intended operating-system user."
+      : code === "NO_RUNTIME_DIR" ? "Cotal can't use the private folder this computer makes for your account when you sign in, so it can't reach its background service."
       : code === "UNSUPPORTED_PLATFORM" ? "This platform does not have the required native daemon support."
       : code === "PEER_UID_MISMATCH" || code === "PEER_NOT_LOCK_OWNER" ? "The local daemon identity could not be verified. The requested change was not sent."
       : code === "DAEMON_LOST" ? "The background service stopped before this could finish, so it did not complete. Try again when the service is running."
@@ -1130,14 +1132,18 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
   }
 }
 
-/** The app's update preferences. A read answers only when every choice is known, so the app never shows a choice the
- *  person did not make; otherwise it fails as an unreadable preference. A set names a refusal in a plain sentence. */
+/** Saved settings a new choice cannot be written over: a read of them fails, so the app offers no choice to save. */
+const FIXED_SETTINGS: ReadonlySet<UpdateChoices["file"]> = new Set(["unreadable", "ambiguous", "unsupported"]);
+
+/** The app's update preferences. A read names a choice the saved settings lost as "unknown", so the app never shows a
+ *  choice the person did not make. It fails when the settings cannot be read at all or a new choice could not be saved
+ *  over them. A set answers with the known choices, or names its refusal in a plain sentence. */
 function updatePolicyFrame(req: Extract<DesktopRequest, { readonly op: "update-policy" }>): unknown {
   const known = (saved: UpdateChoices) => ({ v: 1, ...(saved.auto === "unknown" ? {} : { auto: saved.auto }), ...(saved.notify === "unknown" ? {} : { notify: saved.notify }) });
   if (req.auto === undefined && req.notify === undefined) {
     const saved = readUpdateChoices();
-    if (saved.auto === "unknown" || saved.notify === "unknown") throw new Error("update preferences could not be read");
-    return { v: 1, event: "result", ok: true, result: known(saved) };
+    if (FIXED_SETTINGS.has(saved.file)) throw new Error("update preferences could not be read");
+    return { v: 1, event: "result", ok: true, result: { v: 1, auto: saved.auto, notify: saved.notify } };
   }
   try {
     return { v: 1, event: "result", ok: true, result: known(writeUpdateChoices({ auto: req.auto, notify: req.notify }).saved) };

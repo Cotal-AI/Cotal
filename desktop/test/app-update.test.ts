@@ -41,6 +41,7 @@ test("a current phase without a check time claims no latest version, whatever th
   assert.equal(appUpdateSummary({ phase: "current" }, false), "Automatic updates are off. Latest version unknown.");
   assert.equal(appUpdateSummary({ phase: "current" }, "unreadable"), "Latest version unknown. Could not read the automatic update preference.");
   assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, "unreadable"), "You are up to date. Could not read the automatic update preference.");
+  assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, "unknown"), "You are up to date.", "a lost choice is told beside its own button");
   assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, true), "You are up to date.", "a dated check keeps its claim");
 });
 test("publication gaps cannot turn a registry-only version into a main-view notice", () => {
@@ -181,7 +182,7 @@ test("a program still running from the installation is named as the thing to clo
   assert.equal(updateStillClosing({ ...receipt, phase: "installed" }), false);
   assert.equal(updateStillClosing(undefined), false);
   const partway = appliedUpdateSummary({ ...receipt, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." }, "0.164.8", undefined)!;
-  assert.equal(partway, "Cotal 0.164.9 stopped partway through installing, so its background service is off. Choose Install again to finish.");
+  assert.equal(partway, "Cotal 0.164.9 stopped partway through installing, so its background service is off. Install again finishes the update.");
   assert.equal(forTerminal(partway), false);
   // The interrupted-setup card offers Install again whenever the updater is configured, and keeps the
   // installer download only for a build without one.

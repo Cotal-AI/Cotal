@@ -28,6 +28,7 @@ import { AppServerDriver } from "../src/app-server.js";
 import { codexConnector } from "../src/extension.js";
 import { guardWidening, startRefusal, type FixedPolicy } from "../src/fixed-options.js";
 import { codexOptionDispatcher } from "../src/options.js";
+import { codexCommands } from "../src/commands.js";
 
 if (process.platform === "win32") skipSuite("managed Codex agents are POSIX-only");
 
@@ -55,6 +56,9 @@ const sentinel = join(mkdtempSync(join(tmpdir(), "codex-fixed-sc-")), "sentinel.
 writeFileSync(sentinel, "sentinel", { mode: 0o600 });
 const userAuth = { owner: "o", actor: "a", sentinelCredsPath: sentinel, bearerCmd: ["cmd"] };
 const build = (opts: Partial<LaunchOpts>) => codexConnector.buildLaunch({ space: "s", name: "n", events: false, userAuth, ...opts });
+const launchPolicy = (opts: Partial<LaunchOpts>): FixedPolicy => ({
+  fixed: readLaunchMaterial(build(opts).env?.[LAUNCH_MATERIAL_ENV] as string).fixedOptions,
+});
 check("the Codex connector enforces approval-policy and sandbox", isDeepStrictEqual(codexConnector.fixedOptions, ["approval-policy", "sandbox"]));
 const asking = build({ askPermissions: true, fixedOptions: FIXED });
 const materialPath = asking.env?.[LAUNCH_MATERIAL_ENV] as string;
@@ -72,6 +76,8 @@ check("a launch that names only the sandbox, starting inside it, is built", refu
 const tampered = join(mkdtempSync(join(tmpdir(), "codex-fixed-mat-")), "material.json");
 writeFileSync(tampered, JSON.stringify({ servers: "nats://x", fixedOptions: { sandbox: [] } }), { mode: 0o600 });
 check("the session refuses material whose map lists no value for a setting", /invalid fixedOptions/.test(refusal(() => readLaunchMaterial(tampered))));
+writeFileSync(tampered, JSON.stringify({ servers: "nats://x", fixedOptions: { sandbox: ["read-only", "read-only"] } }));
+check("the session refuses material whose allowed values repeat", /sandbox lists a value twice/.test(refusal(() => readLaunchMaterial(tampered))));
 writeFileSync(tampered, JSON.stringify({ servers: "nats://x", fixedOptions: { sandbox: ["read-only"] } }));
 chmodSync(tampered, 0o644);
 check("and material readable beyond its owner", /readable beyond its owner/.test(refusal(() => readLaunchMaterial(tampered))));
@@ -91,6 +97,7 @@ const until = async (f: () => boolean, ms = 5000): Promise<boolean> => {
   return f();
 };
 const ASKING = { approvalPolicy: "untrusted", sandbox: "read-only" };
+const DEFAULTS = { approvalPolicy: "never", sandbox: "workspace-write" };
 
 /** A seat's driver with its guard, as host.ts wires them, on a thread that starts asking. */
 async function seat(policy: FixedPolicy, threadSettings: Readonly<Record<string, unknown>> = ASKING) {
@@ -107,6 +114,23 @@ const opt = async (d: ReturnType<typeof codexOptionDispatcher>, id: string) => {
 };
 const refusedWrite = async (d: ReturnType<typeof codexOptionDispatcher>, id: string, value: string): Promise<string> =>
   d.setOption!(id, value).then(() => "", (e: unknown) => (e instanceof OptionRefused ? `${e.code}: ${e.message}` : `other: ${(e as Error).message}`));
+const permissionSurface = async (policy: FixedPolicy, threadSettings: Readonly<Record<string, unknown>> = ASKING) => {
+  const { driver, options } = await seat(policy, threadSettings);
+  try {
+    await driver.start();
+    const commands = await codexCommands(() => driver, undefined, undefined, policy).list();
+    const read = await options.options!();
+    const widening = read.supported ? read.options.filter((o) => o.id === "approval-policy" || o.id === "sandbox") : [];
+    return { commands, widening };
+  } finally {
+    await driver.stop();
+  }
+};
+const commandNamed = (surface: Awaited<ReturnType<typeof permissionSurface>>, name: string) => surface.commands.some((entry) => entry.name === name);
+const optionNamed = (surface: Awaited<ReturnType<typeof permissionSurface>>, id: string) => surface.widening.find((option) => option.id === id);
+const choiceValues = (option: ReturnType<typeof optionNamed>) => option?.type === "select" ? option.choices.map((choice) => choice.value) : undefined;
+const listingAgrees = (surface: Awaited<ReturnType<typeof permissionSurface>>) =>
+  commandNamed(surface, "permissions") === surface.widening.some((option) => option.locked === undefined);
 
 // The driver's stop waits on unref'd timers; hold the loop open so a slow child exit is waited for.
 const keepAlive = setInterval(() => {}, 1000);
@@ -138,6 +162,57 @@ try {
       await driver.stop();
     }
   }
+  {
+    const policy = { fixed: FIXED } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      (commands.options as ReturnType<typeof codexOptionDispatcher>).bindExclusive!(async (fn) => { await held; return fn(); });
+      const before = updates().length;
+      const pending = commands.dispatch({ target: "command", name: "permissions", args: "approval-policy on-request" });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      check("a native permissions command waits for the shared option lane", updates().length === before, updates().slice(before));
+      release();
+      await pending;
+      check("the shared option lane releases the native permissions write",
+        isDeepStrictEqual(updates().slice(before), [{ threadId: "t_fixed", approvalPolicy: "on-request" }]), updates().slice(before));
+    } finally { await driver.stop(); }
+  }
+
+  // Command listing follows the same known alternatives as the options it presents.
+  {
+    const surface = await permissionSurface(launchPolicy({ fixedOptions: { "approval-policy": ["never"], sandbox: ["workspace-write"] } }), DEFAULTS);
+    check("one allowed value per setting, equal to the current values, leaves both options locked and lists model but not permissions",
+      surface.widening.every((option) => typeof option.locked === "string")
+      && commandNamed(surface, "model") && !commandNamed(surface, "permissions") && listingAgrees(surface), surface);
+  }
+  {
+    const surface = await permissionSurface(launchPolicy({ fixedOptions: { "approval-policy": ["never"], sandbox: ["workspace-write", "read-only"] } }), DEFAULTS);
+    check("two allowed sandbox values open that option and list permissions",
+      optionNamed(surface, "approval-policy")?.locked !== undefined && optionNamed(surface, "sandbox")?.locked === undefined
+      && commandNamed(surface, "permissions") && listingAgrees(surface), surface);
+  }
+  {
+    const surface = await permissionSurface(launchPolicy({ fixedOptions: { "approval-policy": ["never"], sandbox: ["workspace-write", "future-sandbox"] } }), DEFAULTS);
+    const sandbox = optionNamed(surface, "sandbox");
+    check("a current sandbox plus an unsupported token leaves the known sandbox choices locked and does not list permissions",
+      sandbox?.locked !== undefined && isDeepStrictEqual(choiceValues(sandbox), ["workspace-write"])
+      && !commandNamed(surface, "permissions") && listingAgrees(surface), surface);
+  }
+  for (const [label, policy] of [["an empty map", launchPolicy({ fixedOptions: {} })], ["no map", launchPolicy({})]] as const) {
+    const surface = await permissionSurface(policy, DEFAULTS);
+    check(`with ${label}, both options are locked, model remains listed and permissions is absent`,
+      surface.widening.every((option) => typeof option.locked === "string")
+      && commandNamed(surface, "model") && !commandNamed(surface, "permissions") && listingAgrees(surface), surface);
+  }
+  {
+    const failed = refusal(() => build({ fixedOptions: { sandbox: ["read-only"] } }));
+    check("a launch that allows only a sandbox value other than its current default is refused before it can list commands",
+      /starts with sandbox workspace-write, which its fixedOptions do not allow \(read-only\)/.test(failed), failed);
+  }
 
   // A seat with no map, or under a model policy, keeps both settings locked.
   for (const [label, policy] of [["no map", { fixed: undefined }], ["a model policy", { fixed: FIXED, policed: "reviewer" }]] as const) {
@@ -148,11 +223,17 @@ try {
       const writes = [await refusedWrite(options, "approval-policy", "on-request"), await refusedWrite(options, "sandbox", "workspace-write")];
       check(`with ${label}, approvals and sandbox are locked and every write is refused before Codex is asked`,
         both.every((o) => typeof o?.locked === "string") && writes.every((w) => w.startsWith("failed-precondition")) && updates().length === 0, { both, writes, updates: updates() });
+      if (label === "a model policy") {
+        const commands = codexCommands(() => driver, undefined, undefined, policy);
+        const listed = await commands.list();
+        check("a model policy does not advertise model or permissions commands, agreeing with its locked options",
+          listed.every((entry) => entry.name !== "model" && entry.name !== "permissions")
+          && both.every((option) => typeof option?.locked === "string"), { listed, both });
+      }
     } finally {
       await driver.stop();
     }
   }
-
   // The terminal, or any other client, widens: written back, and a turn outside the set interrupted.
   {
     const { driver, logs } = await seat({ fixed: FIXED });

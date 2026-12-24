@@ -53,6 +53,7 @@ function stubFeed(outcome: () => ModAnswer = () => ({ id: ANSWER_ID, op: "prompt
   const feed: CommandFeed = {
     unsupported: () => undefined,
     awaiting: () => false,
+    readerStatus: () => ({ attached: true, awaiting: false }),
     request: async (ask) => {
       asked.push(ask);
       return outcome();

@@ -53,6 +53,7 @@ import {
   CotalEndpoint,
   DEV_OWNER,
   createSpaceAuth,
+  credsClaims,
   credRowKey,
   discardLaunchArtifacts,
   epAuthBucket,
@@ -2427,6 +2428,8 @@ try {
 
     // Overwrite expired-cred-seat's materialized static credential with a 1-second TTL JWT for the same seed, then let it expire while Manager is down!
     const expRecord = readSeatRecord(staticWs, staticSpace, "expired-cred-seat");
+    check("Cell 20aa: sleep preserves the static Manager instance-route flag before renewal",
+      expRecord?.agent.launch.staticManagerInstanceRoutes === true, expRecord?.agent.launch);
     if (expRecord?.agent.identity.mode === "static") {
       const credPath = expRecord.agent.identity.credential.path;
       const secrets = workspaceSecretStore(staticWs);
@@ -2477,9 +2480,14 @@ try {
       wakeAfterRestart);
 
     const wakeExpiredStatic = await mgr.wake("expired-cred-seat");
-    check("Cell 20b: expired-cred-seat renews its expired static credential before broker probe and wakes cleanly",
-      wakeExpiredStatic?.ok === true,
-      wakeExpiredStatic);
+    const renewedRecord = readSeatRecord(staticWs, staticSpace, "expired-cred-seat");
+    const renewedRows = renewedRecord?.agent.identity.mode === "static"
+      ? credsClaims(readFileSync(renewedRecord.agent.identity.credential.path, "utf8")).nats?.pub?.allow ?? []
+      : [];
+    check("Cell 20b: expired-cred-seat carries the preserved flag through wake into real renewal before broker probe",
+      expRecord?.agent.launch.staticManagerInstanceRoutes === true && wakeExpiredStatic?.ok === true && renewedRecord?.agent.launch.staticManagerInstanceRoutes === true &&
+        renewedRows.some((row) => row.includes(`.ep.v1.inst.manager.${(mgr as unknown as { managerInstanceId: string }).managerInstanceId}.turn-pending.self.`)),
+      { wakeExpiredStatic, launch: renewedRecord?.agent.launch, renewedRows });
 
     const crashSpawn = await mgr.startAgent({ name: "crash-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     assert.equal(crashSpawn.ok, true, JSON.stringify(crashSpawn));
@@ -2967,7 +2975,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 124;
+const EXPECTED_CHECKS = 125;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
