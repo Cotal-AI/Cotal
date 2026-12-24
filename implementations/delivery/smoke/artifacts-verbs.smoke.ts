@@ -284,9 +284,11 @@ try {
   // The daemon renews its lease every half TTL, and a renewal the restart swallows unbinds the endpoint
   // until the signer holder's next adoption. So each restart follows a renewal, with a whole interval to spare.
   const leaseRenewed = async () => {
-    const since = async () => (await alice.readDeliveryLease(0))?.since;
-    const before = await since();
-    for (const end = Date.now() + LEASE_TTL_MS; Date.now() < end; await wait(100)) if (await since() !== before) return wait(500);
+    const before = await alice.readDeliveryLease(0);
+    for (const end = Date.now() + LEASE_TTL_MS; Date.now() < end; await wait(100)) {
+      const now = await alice.readDeliveryLease(0);
+      if (before?.ready && now?.ready && now.incarnation === before.incarnation && now.since > before.since) return wait(500);
+    }
     throw new Error(`the delivery daemon did not renew its lease within ${LEASE_TTL_MS} ms`);
   };
   // Restarted over the same store with a limit that carries a small stored chunk and every request and
