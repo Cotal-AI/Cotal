@@ -42,7 +42,7 @@ const SITES: Readonly<Record<string, Site>> = {
   "implementations/auth/src/display-label-authority.ts": { kind: "evidence", uses: ["epRequestGrantRows"] },
   "implementations/cli/src/lib/endpoint-scatter.ts": { kind: "evidence", uses: ["epRequestSubject"] },
   "implementations/delivery/src/endpoint-bind.ts": { kind: "serve", uses: ["epServeGrantRows"] },
-  "implementations/manager/src/managed-static-lifecycle.ts": { kind: "evidence", uses: ["epPrincipalServeGrantRows"] },
+  "implementations/manager/src/managed-static-lifecycle.ts": { kind: "evidence", uses: ["epPrincipalServeGrantRows", "epRequestGrantRows"] },
   "implementations/manager/src/run-hosting.ts": { kind: "contract", uses: ["epRequestSubject"] },
   "implementations/registry/src/answer.ts": { kind: "evidence", uses: ["epRequestSubject", "epjSubject"] },
   "packages/core/src/call-forbid.ts": { kind: "permissionsFor", uses: [], inline: true },
@@ -80,6 +80,7 @@ const SITES: Readonly<Record<string, Site>> = {
       "managerCallerPermissions", "runMediatorGrants", "teardownPermissions",
     ],
   },
+  "packages/core/src/request-account.ts": { kind: "serve", uses: ["epServeSubscribeRows"] },
   "packages/core/src/registry-contract.ts": { kind: "contract", uses: [], inline: true },
   "packages/core/src/run-driver-grants.ts": { kind: "permissionsFor", uses: ["epDescribeAllGrantRow", "epRequestGrantRows", "runMediatorGrants"] },
   "packages/core/src/run-submission-client.ts": { kind: "contract", uses: ["epRequestSubject"] },
@@ -106,6 +107,7 @@ const SIGNING_SITES: Readonly<Record<string, string>> = {
   "implementations/auth/src/store.ts": "the claims of an existing credential, renewed",
   "implementations/auth/src/tool-result-prerequisites.ts": "names no request row builder",
   "packages/core/src/provision-jwt.ts": "mintCreds and mintPublicUserJwt build through permissionsFor; the serve and observer mints carry no caller request row",
+  "packages/core/src/request-account.ts": "its serve rows, no caller request row",
 };
 
 const INLINE = /(\.ep\.(\$\{|one\b|all\b|inst\b|prin\b|v1\b)|\.epj\.|`ep\.|"ep\.|\.epj`|\$\{[a-zA-Z.()]*\}\.ep\b|\.ep\$\{)/;
