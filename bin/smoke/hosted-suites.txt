@@ -1,0 +1,46 @@
+# Suites the hosted `smoke` job of the CI workflow runs, one script name per line, in execution order.
+# The whole gate (`ci-suites.txt` and `ci-suites.d/`) takes far longer than a hosted job may, and runs
+# on the test machines with `pnpm smoke:ci`. Every name here is also in that gate, which
+# `smoke:ci-suites` checks, so leaving a suite off this list never leaves it untested.
+#
+# Two kinds belong here: checks of the repository itself, which start nothing, and suites that need a
+# machine Cotal was never installed on. Keep the job well inside its time limit.
+
+# The repository
+smoke:dist-freshness
+smoke:gate-inventory
+smoke:gate-invocations
+smoke:ci-suites
+smoke:ci-fragments
+smoke:ci-declarations
+smoke:ci-suites-freeze
+smoke:ci-suites-freeze-drop
+smoke:ci-policy
+smoke:shard-stability
+smoke:shard-sentinel
+smoke:shard-never-ran
+smoke:dep-pins
+smoke:lang-pins
+smoke:frozen-exports
+smoke:workspace-import-exports
+smoke:connector-endpoint-boundary
+smoke:web-client-boundary
+smoke:broker-migration
+smoke:capability-census
+smoke:user-home-census
+smoke:flag-inventory
+
+# A clean machine
+smoke:install
+smoke:installer-selection
+smoke:install-probe-ci
+smoke:post-publish-install-probe
+smoke:npm-publish-preflight
+smoke:npm-umask
+smoke:ext-install-copies
+smoke:seed-upgrade-resume
+smoke:seat-installed-dist
+smoke:daemon-install-native
+smoke:setup-provider-pack
+smoke:auto-update-unwritable-install
+smoke:live-conformance-install-guard

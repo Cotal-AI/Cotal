@@ -39,9 +39,9 @@ concurrency:
 # still accepts both runner homes, so a later move back is a label change only.
 # Same coverage as before, fanned across parallel jobs so wall-clock is the slowest job, not the sum:
 #   • unit  — typecheck + build + unit tests + the broker-free view/pack checks (fast).
-#   • smoke — the protocol/security suite (smoke:ci), round-robin sharded across runners by
-#             bin/smoke/shard.mjs (each smoke still runs in its own broker; shards are on separate
-#             runners, so no cross-smoke port contention).
+#   • smoke — the suites in bin/smoke/hosted-suites.txt: checks of the repository, and suites that
+#             need a clean machine. The whole gate (smoke:ci) runs on the test machines, because one
+#             hosted hour covers less than a third of it.
 #   • live  — the Linux-only live/lifecycle e2es (real broker + real agents, tmux/cmux/opencode).
 #   • platforms — the suites in bin/smoke/platform-suites.txt, run the same way on Linux, macOS and
 #             Windows, so each must pass on all three.
@@ -146,23 +146,20 @@ jobs:
   smoke:
     if: ${{ github.event_name != 'workflow_dispatch' }}
     needs: [workspace-native, seat-native-linux-x64, seat-native-linux-arm64]
-    name: smoke (shard ${{ matrix.shard }}/4)
-    # Shard 2/4 runs ~39-40 min, so the previous 40 left a median margin of 15 seconds and
-    # cancelled healthy runs (#1220 died at 40m18s). Sized at ~1.5x the slowest observed
-    # success, which absorbs runner variance and lets the corpus grow before this binds again.
+    name: smoke (shard ${{ matrix.shard }}/2)
+    # On 2026-12-23 four shards of the whole gate started 471 of 1,651 suites in this limit, so none
+    # could end green. The list this job runs now has to stay well inside it. Two shards,
+    # because check:shard-stability cannot judge a single one.
     timeout-minutes: 60
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          # egress-guard-differential resolves the predecessor commit of the egress classifier and
-          # diffs HEAD's verdicts against it. A depth-1 clone reaches no role-carrying ancestor of
-          # agui.ts, so the resolver cell fails with "deepen the checkout" and takes shard 0 with
-          # it. Same reason the unit job pins this.
+          # ci-suites-freeze and shard-stability compare the suite lists with an earlier commit.
           fetch-depth: 0
       - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
         with:
@@ -252,10 +249,10 @@ jobs:
           SEAT_NATIVE_DARWIN_ARM64: ${{ runner.temp }}/seat-host-native/seat-native-darwin-arm64/peercred.node
           SEAT_NATIVE_WIN32_X64: ${{ runner.temp }}/seat-host-native/seat-native-win32-x64/peercred.node
           SEAT_NATIVE_WIN32_ARM64: ${{ runner.temp }}/seat-host-native/seat-native-win32-arm64/peercred.node
-      - name: Protocol & security smoke tests (shard ${{ matrix.shard }}/4)
+      - name: Protocol & security smoke tests (shard ${{ matrix.shard }}/2)
         # The detector grades committed blobs. Earlier steps must not change inputs or execution hooks.
         shell: /usr/bin/env -u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS /usr/bin/bash --noprofile --norc -e -o pipefail {0}
-        run: /usr/bin/git --no-replace-objects show "$GITHUB_SHA:bin/smoke/verify-shard-inputs.sh" | /usr/bin/bash --noprofile --norc -s -- "$GITHUB_SHA" ${{ matrix.shard }} 4 ci "${{ steps.smoke-tools.outputs.node_path }}" "${{ steps.smoke-tools.outputs.node_target }}" "${{ steps.smoke-tools.outputs.node_sha }}" "${{ steps.smoke-tools.outputs.pnpm_path }}" "${{ steps.smoke-tools.outputs.pnpm_target }}" "${{ steps.smoke-tools.outputs.pnpm_sha }}"
+        run: /usr/bin/git --no-replace-objects show "$GITHUB_SHA:bin/smoke/verify-shard-inputs.sh" | /usr/bin/bash --noprofile --norc -s -- "$GITHUB_SHA" ${{ matrix.shard }} 2 ci "${{ steps.smoke-tools.outputs.node_path }}" "${{ steps.smoke-tools.outputs.node_target }}" "${{ steps.smoke-tools.outputs.node_sha }}" "${{ steps.smoke-tools.outputs.pnpm_path }}" "${{ steps.smoke-tools.outputs.pnpm_target }}" "${{ steps.smoke-tools.outputs.pnpm_sha }}"
 
   live:
     if: ${{ github.event_name != 'workflow_dispatch' }}

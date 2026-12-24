@@ -77,6 +77,14 @@ suite smaller than its gap to the lightest shard, it moves the suite closest to 
 Commit the table. The stability check reports each pinned move as `REBALANCED` and still fails
 any move the table does not pin.
 
+## Hosted list
+
+The hosted `smoke` job runs only the suites in `hosted-suites.txt`: checks of the repository and suites
+that need a clean machine. The whole gate takes several hours on a hosted runner, so it runs on the test
+machines with `pnpm smoke:ci`. A new suite goes into `ci-suites.d/` as before. Add it to the hosted list
+too only when it is one of those two kinds. `pnpm smoke:ci-suites` checks that the gate has every suite
+of the hosted list.
+
 ## Pooled suites
 
 On Linux, the runner can first overlap `smoke:attach-stdin`, `smoke:opencode` and

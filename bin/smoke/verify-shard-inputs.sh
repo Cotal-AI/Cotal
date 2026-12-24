@@ -12,6 +12,7 @@ trap '/bin/rm -f "$tmp"' EXIT
 
 for path in \
   bin/smoke/ci-suites.txt \
+  bin/smoke/hosted-suites.txt \
   bin/smoke/ci-suite-costs.json \
   bin/smoke/ci-suites.mjs \
   bin/smoke/shard.mjs \
@@ -148,4 +149,5 @@ exec /usr/bin/env -i \
   RUNNER_ARCH=X64 \
   BASE="$base_rev" \
   HEAD="$head_rev" \
+  COTAL_CI_SUITES=bin/smoke/hosted-suites.txt \
   "$node_bin" bin/smoke/shard.mjs "$2" "$3"

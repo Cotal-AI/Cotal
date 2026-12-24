@@ -314,7 +314,7 @@ const verifierMatches = (sha: string): boolean => {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const actual = createHash("sha256").update(source).digest("hex");
-    return actual === "9a73df1cb332d8f38f260db870e89bba928a8a09376b637ae90e878e07c0f2e5";
+    return actual === "e868ddb0a4a93ed144c24418bd81817acce6494345590020b99ea18a41dfe0ec";
   } catch {
     return false;
   }
@@ -459,6 +459,7 @@ const replaceRefRuntimeControl = (): boolean => {
       ["bin/smoke/ci-suites.txt", "smoke:first\nsmoke:second\n"],
       ["bin/smoke/ci-suites.d/control.txt", "smoke:fragment\n"],
       ["bin/smoke/ci-suite-costs.json", '{ "count": 1, "suites": {} }\n'],
+      ["bin/smoke/hosted-suites.txt", "smoke:original\n"],
       ["bin/smoke/ci-suites.mjs", "export {};\n"],
       ["bin/smoke/shard.mjs", "export {};\n"],
       ["bin/smoke/shard-pool.mjs", "export {};\n"],

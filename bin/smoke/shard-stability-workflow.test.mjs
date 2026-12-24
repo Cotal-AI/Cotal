@@ -85,8 +85,8 @@ test('the shipped detector refuses duplicate and quoted job conditions', () => {
   expect(run(workflow, workflow.replace(header, `  smoke:\n    "if": \${{ github.event_name != 'workflow_dispatch' }}\n`)), 2, 'ABORT');
 });
 test('the shipped detector retains fail-closed matrix and shard-step checks', () => {
-  expect(run(workflow, workflow.replace('        shard: [0, 1, 2, 3]', '        shard: [0, 1, 2, 2]')), 2, 'ABORT');
-  const step = '      - name: Protocol & security smoke tests (shard ${{ matrix.shard }}/4)';
+  expect(run(workflow, workflow.replace('        shard: [0, 1]', '        shard: [0, 0]')), 2, 'ABORT');
+  const step = '      - name: Protocol & security smoke tests (shard ${{ matrix.shard }}/2)';
   assert.equal(workflow.split(step).length, 2);
   expect(run(workflow, workflow.replace(step, `${step}\n        if: \${{ false }}`)), 2, 'ABORT');
 });
