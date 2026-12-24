@@ -80,6 +80,7 @@ function mirrorError(run: () => void): unknown {
 
 const root = mkdtempSync(join(tmpdir(), "cotal-jcode-private-state-"));
 try {
+  if (process.platform !== "win32") {
   const pathological = join(root, ...Array.from({ length: 18 }, (_, index) => `deep-workspace-component-${index.toString().padStart(2, "0")}`), "managed-home");
   mkdirSync(pathological, { recursive: true, mode: 0o700 });
   const short = shortSocketHome(pathological);
@@ -118,7 +119,6 @@ try {
   );
   afterRelink.dispose();
 
-  if (process.platform !== "win32") {
   const sources = {
     jcodeHome: join(root, "source-jcode"),
     appConfigDir: join(root, "source-config", "jcode"),
@@ -192,7 +192,10 @@ try {
   // home's own state alone. The four families are restored so every kind of copy is present.
   for (const mirror of removalCases) writeFileSync(mirror.source, `throwaway-${mirror.family}`, { mode: 0o600 });
   mirrorJcodeCredentials(home, sources);
-  const mirrored = () => jcodeCredentialMirrorInventory(home, sources).filter((entry) => existsSync(join(home, entry.destinationRelative)));
+  // Counted by file: where names ignore case, as on macOS, the inventory names Cursor's one copy twice.
+  const mirrored = () => [...new Map(jcodeCredentialMirrorInventory(home, sources)
+    .filter((entry) => existsSync(join(home, entry.destinationRelative)))
+    .map((entry) => [lstatSync(join(home, entry.destinationRelative)).ino, entry])).values()];
   const present = mirrored().map((entry) => entry.family);
   const removedCount = removeJcodeCredentials(home, sources);
   check("retirement removes every mirrored credential copy, Cursor state included",
@@ -702,9 +705,9 @@ try {
       { status: hostRun.status, stderr: hostRun.stderr.slice(-2000) },
     );
   } else {
-    // The connector refuses Windows in buildLaunch, so the pin never runs there. Assert that
-    // refusal is named and skip the battery. A `check(name, true)` here would report a passing
-    // cell that cannot fail, which reads as coverage this platform does not have.
+    // The connector refuses Windows in buildLaunch, so neither the socket alias nor the pin runs
+    // there. Assert that the pin's refusal is named and skip the battery. A `check(name, true)` here
+    // would report a passing cell that cannot fail, which reads as coverage this platform does not have.
     const refuseHome = join(root, "managed");
     mkdirSync(refuseHome, { recursive: true, mode: 0o700 });
     let removalNamed = false;
@@ -714,7 +717,7 @@ try {
       removalNamed = /requires a directory pin to name each parent by inode/.test((error as Error).message);
     }
     check("Windows credential mirror removal names the unavailable directory pin", removalNamed);
-    console.log(`  .. credential mirror battery skipped on ${process.platform}: the connector refuses it before launch`);
+    console.log(`  .. socket alias and credential mirror battery skipped on ${process.platform}: the connector refuses it before launch`);
   }
 
   console.log(`\n${pass} checks passed`);
