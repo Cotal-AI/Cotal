@@ -1,0 +1,50 @@
+name: Size of kept versions (trial)
+on:
+  push:
+    branches: ['lane/probe-kept-versions']
+permissions:
+  contents: read
+jobs:
+  size:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 build
+      - run: pnpm --filter @cotal-ai/seat build:native
+      - name: Build the store of the change and of main
+        run: |
+          set -euo pipefail
+          cp -a bin/dist bin/dist-after
+          git checkout HEAD~2 -- bin/execution-store.ts
+          pnpm --dir bin build > /dev/null
+          cp -a bin/dist bin/dist-before
+          ! cmp -s bin/dist-after/execution-store.js bin/dist-before/execution-store.js
+          grep -c FICLONE bin/dist-after/execution-store.js; ! grep -q FICLONE bin/dist-before/execution-store.js
+      - name: Make the other filesystems
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q btrfs-progs xfsprogs > /dev/null
+          for fs in btrfs xfs; do
+            truncate -s 6G "$RUNNER_TEMP/$fs.img"; mkfs.$fs -q "$RUNNER_TEMP/$fs.img"
+            sudo mkdir -p /mnt/$fs; sudo mount -o loop "$RUNNER_TEMP/$fs.img" /mnt/$fs; sudo chown "$USER" /mnt/$fs; chmod 700 /mnt/$fs
+          done
+          mkdir -p "$RUNNER_TEMP/ext4"; df -T "$RUNNER_TEMP/ext4" /mnt/btrfs /mnt/xfs
+      - name: The suites of kept versions on a filesystem that clones
+        if: '!cancelled()'
+        run: |
+          set -uo pipefail; bad=0; umask 077
+          git checkout HEAD~1 -- bin/execution-store.ts && pnpm --dir bin build > /dev/null
+          sudo mkdir -p /mnt/ext4 && sudo chown "$USER" /mnt/ext4 && chmod 700 /mnt/ext4; for fs in ext4 btrfs xfs; do mkdir -p /mnt/$fs/p; for s in execution-generation-cli execution-generations; do
+            log="$RUNNER_TEMP/$fs-$s.log"
+            if TMPDIR=/mnt/$fs/p node_modules/.bin/tsx bin/smoke/$s.smoke.ts > "$log" 2>&1; then echo "ok   $fs $s: $(tail -1 "$log") $(grep -a 'this filesystem' "$log" || true)"; else echo "BAD  $fs $s"; head -45 "$log"; bad=1; fi
+          done; done; exit $bad
