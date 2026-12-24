@@ -79,7 +79,7 @@ export interface SetOptionOutput {
 /** A proof that a write had no effect: the connector sent nothing, or the harness refused it. */
 export class OptionRefused extends Error {
   override readonly name = "OptionRefused";
-  constructor(message: string, readonly code: "failed-precondition" | "bad-request" | "not-found" | "unavailable" = "failed-precondition") {
+  constructor(message: string, readonly code: "failed-precondition" | "bad-request" | "not-found" | "unavailable" | "unimplemented" = "failed-precondition") {
     super(message);
   }
 }
