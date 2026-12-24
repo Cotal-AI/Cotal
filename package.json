@@ -213,6 +213,7 @@
     "smoke:claude-refresh-readonly:live": "tsx bin/smoke/claude-refresh-readonly-live.smoke.ts",
     "smoke:codex-setup-refresh": "tsx extensions/connector-codex/smoke/setup-refresh.smoke.ts",
     "smoke:codex-setup-refresh:live": "tsx extensions/connector-codex/smoke/setup-refresh-live.smoke.ts",
+    "smoke:codex-app-server-children": "tsx extensions/connector-codex/smoke/app-server-children.smoke.ts",
     "smoke:codex-plugin-list-buffer": "tsx extensions/connector-codex/smoke/plugin-list-buffer.smoke.ts",
     "smoke:codex-saved-sessions": "tsx extensions/connector-codex/smoke/saved-sessions.smoke.ts",
     "smoke:codex-failed-turn-redrive": "tsx extensions/connector-codex/smoke/failed-turn-redrive.smoke.ts",

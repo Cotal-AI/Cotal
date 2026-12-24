@@ -9,7 +9,8 @@
  * and without one it prints an activity feed. Self-registers on import; the manager resolves it
  * by agent type "codex".
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
@@ -142,7 +143,8 @@ async function codexSkillCatalog(opts: CommandListOpts): Promise<CommandCatalog>
     if (!Array.isArray(r?.data)) throw new Error("skills/list answered with no data list");
     return { supported: true, commands: codexSkillEntries(r.data.flatMap((entry) => entry.skills ?? [])) };
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    // Windows can report a folder in use for a moment after the last program in it ended.
+    await rm(home, { recursive: true, force: true, maxRetries: 5 });
   }
 }
 
