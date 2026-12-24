@@ -53,7 +53,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 48;
+const EXPECTED_CELLS = 49;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -741,6 +741,19 @@ try {
     const none = await inGroups();
     check("a removal takes one group of an upload's chunks at a time, the first group last, so the sweep finds and finishes one that was cut off",
       whole.join() === [UPLOAD_GROUP_CHUNKS, UPLOAD_GROUP_CHUNKS, 1].join() && /the daemon stopped/.test(cutOff) && afterCut.join() === [UPLOAD_GROUP_CHUNKS, 0, 0].join() && found && none.join() === "0,0,0", { whole, cutOff, afterCut, found, none });
+
+    // An upload of 40 TB has 150,000 groups. The broker's answer is made up here, and the guard stops before any purge.
+    const sweeper = (await (objects as unknown as { sweeperManager(): Promise<JetStreamManager> }).sweeperManager()).streams, realInfo = sweeper.info, realPurge = sweeper.purge;
+    const manyGroups = Object.fromEntries(Array.from({ length: 150_000 }, (_, g) => [uploadChunkSubject(space, wideDigest, wide, g * UPLOAD_GROUP_CHUNKS), 1]));
+    const filters: string[] = [];
+    sweeper.info = async (name, query) => { const i = await realInfo.call(sweeper, name, query); return { ...i, state: { ...i.state, subjects: manyGroups } }; };
+    sweeper.purge = async (_name, opts) => { filters.push(String(opts?.filter)); return { success: true, purged: 0 }; };
+    let asked = 0;
+    const huge = await refusal(objects.uploads.remove(wideDigest, wide, () => { if (++asked === 3) throw new Error("the daemon stopped"); }));
+    sweeper.info = realInfo;
+    sweeper.purge = realPurge;
+    check("a removal finds the last group of an upload with 150,000 of them and starts there", /the daemon stopped/.test(huge)
+      && filters.join() === [150_000, 149_999].map((group) => uploadChunkFilter(space, wideDigest, wide, group)).join(), { huge, filters });
 
     const many: string[] = [];
     for (let i = 0; i < ARTIFACT_MAX_STAGED_UPLOADS; i++) many.push(await beginLarge(bob, 2 ** 40, sha(bytesOf(10, 70 + i))));

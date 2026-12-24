@@ -10,9 +10,10 @@
  * select another subject (the credential holds only the subject-scoped direct-get row, never the bare
  * one a `seq` read needs).
  *
- * An upload too large to hold until its commit is written as it arrives: chunk `i` of upload `u` of digest `h` is
- * the one message on `$O.<obj>.C.<h>.<u>.<i>`, and the meta record then carries `upload: u`. Until that record is
- * there, nothing reads those chunks, and the sweep removes the ones no upload and no record names.
+ * An upload too large to hold until its commit is written as it arrives: chunk `k` of group
+ * `g` of upload `u` of digest `h` is the one message on `$O.<obj>.C.<h>.<u>.<g>.<k>`, and the meta record then
+ * carries `upload: u`. Until that record is there, nothing reads those chunks, and the sweep removes the ones no
+ * upload and no record names.
  *
  * Bytes are hashed BEFORE the meta record is written (S2): the meta record is the commit, and it is
  * written only for bytes this service hashed to the digest the caller declared. A crash between the
@@ -289,8 +290,9 @@ export class ArtifactObjects implements ArtifactStoreSpace {
       // only the next one can hold any.
       const jsm = await this.sweeperManager(), stream = objectStoreStream(artifactBucket(this.space));
       const firsts = uploadChunkFilter(this.space, digest, uploadId, "*").slice(0, -1) + "0";
-      const groups = Object.keys((await jsm.streams.info(stream, { subjects_filter: firsts })).state.subjects ?? {}).map((s) => Number(s.split(".").at(-2)));
-      for (let group = Math.max(-1, ...groups) + 1; group >= 0; group--) {
+      let last = -1;
+      for (const s of Object.keys((await jsm.streams.info(stream, { subjects_filter: firsts })).state.subjects ?? {})) last = Math.max(last, Number(s.split(".").at(-2)));
+      for (let group = last + 1; group >= 0; group--) {
         guard("the upload purge");
         await jsm.streams.purge(stream, { filter: uploadChunkFilter(this.space, digest, uploadId, group) });
       }
