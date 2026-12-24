@@ -237,19 +237,6 @@ async function promisedPlaces(broker: HostedAuthFixture, account: HostedAuthAcco
       } finally { await f.close(); }
     }
   }
-
-  const { asked, gate } = closingGate(), f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 16_384, evidence: { gate6: gate } });
-  try {
-    const cuts = watchCuts(f);
-    for (const index of [1, 2]) await f.register(person, revision, "team:eng", operationAt(1000, index));
-    await moveTime(f, 100);
-    assert.equal(removableRows(await historyOf(f)).length, 2, "both could leave");
-    const before = await f.read();
-    assert.deepEqual(await f.call(person, "submit", "too-large", operationAt(1100, 3), "9".repeat(16_384)), reply("too-large", "V"));
-    assert.deepEqual([asked, cuts], [[], []]);
-    assert.deepEqual(await f.read(), before);
-    assert.deepEqual(await archive(f), []);
-  } finally { await f.close(); }
 }
 
 async function atTheFloor(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -623,15 +610,16 @@ async function overtakenRemoval(broker: HostedAuthFixture, account: HostedAuthAc
     const initial = await firstAudit(f, account), saves = [await saveTag(f, "o1", operationAt(1000, 1)), await saveTag(f, "o2", operationAt(1000, 2))];
     await moveTime(f, 200);
     const before = await f.read(), { audit, entries } = copied(account, initial, saves), { store } = await successor(f);
-    let competing: RegistrationSnapshot | undefined, between: Read | undefined;
+    let competing: RegistrationSnapshot | undefined, between: Read | undefined, refusal = "";
     f.placementAuthority.beforeAccept = async cut => { if (cut.kind === "checkpoint") competing ??= await store.read(); };
     const copies = watchSends(f, "copy"), sends = watchSends(f, "checkpoint", async (count, send) => {
-      if (count === 1) {
-        assert(competing);
-        assert.equal(await store.append(competing, { ...competing.head, fence: competing.head.fence + 1 }), "landed");
-        between = await f.read();
-      }
-      return send();
+      if (count > 1) return send();
+      assert(competing);
+      assert.equal(await store.append(competing, { ...competing.head, fence: competing.head.fence + 1 }), "landed");
+      const answer = await send();
+      refusal = answer.string();
+      between = await f.read();
+      return answer;
     });
     let next: Creator;
     try { next = await f.register(person, await currentRevision(f), "o1", operationAt(1200, 3)); }
@@ -640,9 +628,10 @@ async function overtakenRemoval(broker: HostedAuthFixture, account: HostedAuthAc
       copies.restore();
       f.placementAuthority.beforeAccept = undefined;
     }
+    assert.match(refusal, /wrong last sequence/i, "the first removal lost its position and did not land");
     assert(between);
     assert.deepEqual(between, { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1 } },
-      "with both copies in the archive the head still holds the results");
+      "after that loss, with both copies in the archive, the head still holds the results");
     assert.equal(sends.count(), 2);
     assert.equal(copies.count(), 2, "the second try takes both copies over");
     await checkpointAfter(f, between, { floor: 1101, audit, registrations: {} });
@@ -815,7 +804,12 @@ async function fullMessage(broker: HostedAuthFixture, account: HostedAuthAccount
     assert(attempts.length > 1 && attempts.length < capacity, "the capacity has room");
     assert(messages + 1 + 4 * (attempts.length + 1) + 3 <= maxRetainedMessages, "the log has room");
     await moveTime(f, 100);
-    const before = await f.read(), next = await f.register(person, revision, "team:eng", operationAt(1100, 99));
+    const before = await f.read(), cuts = watchCuts(f);
+    assert.equal(removableRows(await historyOf(f)).length, attempts.length, "all of them could leave");
+    assert.deepEqual(await f.call(person, "submit", "too-large", operationAt(1100, 98), "9".repeat(16_384)), reply("too-large", "V"));
+    assert.deepEqual([asked, cuts, await archive(f)], [[], [], []], "even the largest removal does not help this one");
+    assert.deepEqual(await f.read(), before);
+    const next = await f.register(person, revision, "team:eng", operationAt(1100, 99));
     assert.deepEqual(asked, attempts);
     await checkpointAfter(f, before, { floor: 1001, audit, registrations: {} });
     assert.deepEqual(attemptsIn((await f.read()).head), [next.attempt]);
