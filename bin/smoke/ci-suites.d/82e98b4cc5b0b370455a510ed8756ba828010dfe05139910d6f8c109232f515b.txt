@@ -1,0 +1,2 @@
+# A one-shot Codex server and everything it started are gone before its folder is deleted.
+smoke:codex-app-server-children

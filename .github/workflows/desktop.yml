@@ -253,6 +253,9 @@ jobs:
       - name: Verify the saved Codex selection on Windows
         if: runner.os == 'Windows'
         run: pnpm exec tsx packages/workspace/smoke/codex-selection.smoke.ts
+      - name: End what a short Codex server started on Windows
+        if: runner.os == 'Windows'
+        run: pnpm smoke:codex-app-server-children
       - if: runner.os == 'Windows'
         run: pnpm --dir desktop test
       - if: runner.os == 'Windows'
