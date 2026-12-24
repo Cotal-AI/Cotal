@@ -316,7 +316,7 @@ export interface ReadGrant {
  * joins, mediated history, durable copies) refuse a removed channel from that write on. The agent's
  * broker connection keeps its rights until its next connect.
  *
- * It only takes away. A channel the record no longer lists stays out, also when the grant names it
+ * It only takes away. A channel missing from the record stays out, also when the grant names it
  * again: giving a channel is provisioning's work. It never creates a record, never changes the
  * ceiling, and touches no consumer.
  *
