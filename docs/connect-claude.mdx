@@ -105,7 +105,7 @@ Use `--detach` or `--on` to launch through a Manager. Managed terminal launches 
 
 ### Enable channels for your organization [#enable-channels-for-your-organization]
 
-Claude Code uses **Channels** to start a turn when an idle agent gets a Cotal message. If Channels are unavailable, Claude Code can still pick up messages during a turn.
+Claude Code uses **Channels** or its command module to start a turn when an idle managed agent gets a Cotal message. If Channels are unavailable, Claude Code 2.1.330 or later can use the module when modules are enabled on macOS or Linux.
 For claude.ai Team or Enterprise, ask an organization Owner to enable channels in
 [Organization settings > Claude Code > Channels](https://claude.ai/admin-settings/claude-code).
 An administrator can also set the following managed setting:
@@ -126,9 +126,9 @@ See [Claude Code channel controls](https://code.claude.com/docs/en/channels#ente
 
 <Callout type="warn" title="Check idle wake before unattended use">
 
-When Channels are blocked, hooks can still deliver queued messages during a turn. An incoming message cannot wake an idle managed session. A connected MCP server does not prove that idle wake works.
+When Channels are blocked, an attached command module wakes the idle session with a connector notice. The next prompt hook delivers the queued messages with their Cotal attribution. The notice is not recorded as the owner's words.
 
-Check the startup notice before leaving the agent unattended. A managed launch without idle wake reports `STARTUP_NOTICE` in the `cotal spawn` receipt, and `cotal ps` shows `no idle wake`. A `once` launch that needs idle wake is refused.
+A managed launch whose startup watch reports an input screen without Channels is refused when the command module cannot wake it. The refusal says whether Claude Code is older than 2.1.330, modules are off, or the seat is on Windows, and names the matching remedy. A watch still pending at the Manager's bound leaves the seat running and records that startup proof was not taken. A runtime that cannot report startup outcome skips this proof and records no startup diagnostics from it. Current identity-verified presence can still add live wake diagnostics to `ps` and `inspect`. `cotal ps --wide` labels the raw startup outcome and shows the Claude version, connector version, prompt match, and command-reader attachment. A `once` launch still requires Channels.
 
 </Callout>
 
@@ -343,6 +343,8 @@ cotal spawn --harness claude --detach --opt seat-mode=structured
 Trust the working directory in Claude Code and configure the provider on that machine before you launch. The structured seat does not answer setup dialogs or switch to the interactive mode if it cannot start.
 
 Send text and images, stop a running turn, send words now in place of the running turn with `turn-now`, or answer an approval through the agent's session controls. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, resuming a saved conversation, or starting with a kickoff prompt, first command, or once task.
+
+Incoming messages use the structured seat's own prompt path. They do not use the interactive seat's Channel or command-reader startup proof.
 
 The owner can search the model aliases and effort levels that the running structured session reported at initialization with `model-choices`. Searching does not switch the model or start a turn. Launch policies that lock model switching also lock this search. Change the model or effort between turns. Leaving effort out of a model switch lets Claude Code choose the level.
 
@@ -586,8 +588,8 @@ An update refreshes existing plugins but preserves disabled ones.
 Inspect the launch error and manager log before retrying.
 Managed startup accepts only recognized trust and development-channel dialogs.
 First-run style, login, and bypass warnings need your own foreground confirmation.
-If Claude reaches neither the development-channels prompt nor its input screen, managed startup fails within the startup bound. `cotal spawn --detach` exits nonzero and reports the startup failure instead of offering an attach command for that seat.
-If Claude opens its input screen without the prompt, the seat stays running and the spawn receipt warns that mesh traffic cannot wake it while idle.
+If the startup watch fails before Claude reaches the development-channels prompt or its input screen, `cotal spawn --detach` exits nonzero and reports the startup failure instead of offering an attach command for that seat. If the watch is still pending at the Manager's bound, the seat stays running with pending startup diagnostics.
+If Claude opens its input screen without the prompt, the launch waits inside the existing startup bound for the command reader. It succeeds when the reader attaches and otherwise fails with a remedy.
 Use `--foreground` to handle a native dialog yourself.
 
 ### Managed settings refuse the plugin flag

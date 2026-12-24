@@ -89,5 +89,6 @@ assert.match(run(["update", "--notify", "off"]), /Update notices: off/);
 assert.doesNotMatch(run(["--version"], true), /Cotal update available:/);
 assert.match(run(["update", "--notify", "on"]), /Update notices: on/);
 assert.equal((run(["--version"], true).match(/Cotal update available:/g) ?? []).length, 1);
+assert.match(run(["--version"], true), /Cotal update available: \S+ -> \S+\. Run `cotal update --self`\./);
 recoveryDuringStartup();
 emitSentinel({ passed: counted.cells(), failed: 0 });

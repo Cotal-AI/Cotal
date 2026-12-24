@@ -27,7 +27,7 @@ function winner(directory: string, code: number, message: string, name?: string)
   const run = runInNewContext(`${text}; (code, message, name) => outcome(code, message, name)`, {
     JSON, Date, writeFileSync, renameSync, join,
     resultFile: join(directory, 'result.json'), messageFile: join(directory, 'message.txt'), targetVersion: target,
-    state: undefined, skippedProcesses: [], executableNames: [], process: { pid: process.pid, stdout: { write: () => true }, exitCode: undefined },
+    state: undefined, skippedProcesses: [], executableNames: [], blocking: undefined, process: { pid: process.pid, stdout: { write: () => true }, exitCode: undefined },
     lastStep: 'entry',
   }) as (code: number, message: string, name?: string) => void;
   run(code, message, name);
@@ -124,6 +124,20 @@ test('the owning setup alone reaches the app with its real code 23', () => {
   const { root, directory } = folder();
   try {
     writeCode23(directory);
+    assert.deepEqual(appReads(directory, target), { phase: 'installed', code: 23 });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the Windows code 23 setup message opens the app rather than naming a terminal command', () => {
+  const { root, directory } = folder();
+  try {
+    const source = helper.match(/^\s*(outcome\(23, `[^`]+`, 'started-unconfirmed'\);)$/m)?.[1];
+    assert.ok(source, 'the real code 23 outcome');
+    runInNewContext(source, { version: target, outcome: (code: number, message: string, name: string) => winner(directory, code, message, name) });
+    const [record, message] = commonFiles(directory);
+    assert.equal(message, `Cotal ${target} is installed. Its background service is still starting. Open Cotal to see when it is ready.\r\n`);
+    assert.doesNotMatch(message!, /daemon status|terminal/);
+    assert.equal(JSON.parse(record!).outcome, 'started-unconfirmed');
     assert.deepEqual(appReads(directory, target), { phase: 'installed', code: 23 });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

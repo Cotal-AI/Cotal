@@ -12,6 +12,7 @@
  *    hold.
  *  - A guard that throws stops the write, a retry's included.
  *  - A stream deleted and made again under a running service takes no write from it.
+ *  - A deletion marker goes by itself, in a new bucket and in one from before, and no row goes with it.
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync } from "node:fs";
@@ -20,13 +21,16 @@ import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
-import { artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, isCasLoss, isReachable, setupSpaceStreams } from "@cotal-ai/core";
+import { artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, isCasLoss, isReachable, setupSpaceStreams, type ArtifactStoreSpace } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { IndexSeal, IndexTails, openIndex, type IndexBucket, type IndexRows, type IndexStream } from "../src/artifact-index-rows.js";
+import { startSweeps } from "../src/artifact-sweep.js";
+import { DigestLocks } from "../src/artifact-verbs.js";
 import { TEST_INDEX_KEY, testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 21;
+const EXPECTED_CELLS = 26;
+const DAY = 24 * 60 * 60 * 1000;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -155,6 +159,92 @@ try {
   const second = await openIndex(nc3, space, right, new IndexTails());
   await Promise.all(Array.from({ length: 40 }, (_, i) => (i % 2 ? one : second).possess.put(`pair.${i}`, { i }, unfenced)));
   check("two services that do not know each other's last position both land every row", (await kv.possess.live("pair.*")).length === 40);
+
+  // ---- deletion markers ----
+  {
+    // A space whose buckets were made before setup let markers expire, and one that setup makes now.
+    const TTL = 1500, make = async (sp: string) => { await setupSpaceStreams({ servers, space: sp }); return sp; };
+    const newSpace = await make("idxmarksnew"), oldSpace = await make("idxmarksold");
+    const bucketsOf = (sp: string) => [artifactAttachBucket(sp), artifactPossessBucket(sp), artifactReserveBucket(sp)];
+    for (const name of bucketsOf(oldSpace)) {
+      await jsm.streams.delete(`KV_${name}`);
+      await kvm.create(name, { history: 1, max_bytes: -1, maxValueSize: 4096, allow_direct: false, storage: "file" });
+    }
+    const open = (sp: string) => openIndex(nc, sp, new IndexSeal(sp, TEST_INDEX_KEY, STORE), new IndexTails(), TTL);
+    const stored = async (sp: string) => { const n = []; for (const name of bucketsOf(sp)) n.push((await jsm.streams.info(`KV_${name}`)).state.messages); return n.join(); };
+    const churn = async (set: Awaited<ReturnType<typeof open>>) => {
+      for (const rows of [set.attach, set.possess, set.reserve]) {
+        for (const k of ["live.a", "live.b", "again"]) await rows.put(k, row, unfenced);
+        for (let i = 0; i < 100; i++) { await rows.put(`gone.${i}`, row, unfenced); await rows.delete(`gone.${i}`, unfenced); }
+        await rows.delete("again", unfenced);
+        await rows.put("again", row, unfenced);
+      }
+    };
+    const whole = async (set: Awaited<ReturnType<typeof open>>) => (await Promise.all([set.attach, set.possess, set.reserve].map(async (rows) => (await rows.scan()).map((e) => `${e.key} ${e.operation}`).sort().join()))).every((s) => s === "again PUT,live.a PUT,live.b PUT");
+    const fresh = await open(newSpace);
+    await churn(fresh);
+    const full = await stored(newSpace);
+    await wait(TTL + 2500);
+    check("in a new bucket the markers of deleted rows go by themselves, and the rows stay, one written over a marker too",
+      full === "103,103,103" && await stored(newSpace) === "3,3,3" && await whole(fresh), { full, now: await stored(newSpace) });
+
+    const before2 = await open(oldSpace);
+    await churn(before2);
+    await wait(TTL + 2500);
+    const keptThere = await stored(oldSpace), notYet = await before2.attach.expireOldMarkers(Date.now() + DAY, unfenced.guard);
+    await setupSpaceStreams({ servers, space: oldSpace });
+    const upgraded = await open(oldSpace), all3 = [upgraded.attach, upgraded.possess, upgraded.reserve];
+    const young = await upgraded.attach.expireOldMarkers(Date.now() - DAY, unfenced.guard), rewritten = [];
+    for (const rows of all3) rewritten.push(await rows.expireOldMarkers(Date.now(), unfenced.guard));
+    await wait(TTL + 2500);
+    check("in a bucket from before, a delete works as it did; once setup has changed the bucket, its old markers get a lifetime and go, and the rows stay",
+      keptThere === "103,103,103" && notYet === 0 && young === 0 && rewritten.join() === "100,100,100" && await stored(oldSpace) === "3,3,3" && await whole(upgraded), { keptThere, notYet, young, rewritten, now: await stored(oldSpace) });
+
+    // The daemon from before the update still serves the changed bucket: it reads every row, and its markers wait for the next one.
+    await before2.attach.put("live.c", row, unfenced);
+    await before2.attach.delete("live.c", unfenced);
+    await before2.attach.put("live.a", { ...row, name: "h" }, unfenced);
+    await wait(2 * TTL + 500);
+    const itsMarker = (await upgraded.attach.get("live.c"))?.operation, reads = (await upgraded.attach.get("live.a"))?.json<{ name: string }>().name;
+    const later = await upgraded.attach.expireOldMarkers(Date.now(), unfenced.guard);
+    check("a daemon that opened the bucket before setup changed it works on, and the next one gives its markers a lifetime", itsMarker === "DEL" && reads === "h" && later === 1, { itsMarker, reads, later });
+
+    // The daemon's own schedule, over one set of buckets that it opened before setup changed them. A marker from right
+    // before the change is too young for the first pass, and an older daemon writes another one after it.
+    {
+      const sp = await make("idxmarkssched"), names3 = bucketsOf(sp);
+      for (const name of names3) {
+        await jsm.streams.delete(`KV_${name}`);
+        await kvm.create(name, { history: 1, max_bytes: -1, maxValueSize: 4096, allow_direct: false, storage: "file" });
+      }
+      const older = await open(sp), set = await open(sp);
+      for (const rows of [older.attach, older.possess, older.reserve]) { await rows.put("kept", row, unfenced); await rows.put("early", row, unfenced); await rows.delete("early", unfenced); }
+      await setupSpaceStreams({ servers, space: sp });
+      const lines: string[] = [];
+      const stop = startSweeps({
+        intervalMs: 200, tidyMs: 500, log: (line) => lines.push(line),
+        current: () => ({ space: sp, objects: { digests: async () => [] } as unknown as ArtifactStoreSpace, kv: set, locks: new DigestLocks(), fence: () => {}, emit: () => {} }),
+      });
+      await wait(1000);
+      const young2 = await stored(sp);
+      for (const rows of [older.attach, older.possess, older.reserve]) { await rows.put("late", row, unfenced); await rows.delete("late", unfenced); }
+      await wait(2 * TTL + 1000 + TTL + 2500);
+      stop();
+      await stop.settled();
+      check("the daemon's own schedule gives a lifetime to markers that were too young at its first pass, and to those that an older daemon writes later, without opening the buckets again",
+        young2 === "2,2,2" && await stored(sp) === "1,1,1" && (await set.attach.get("kept"))?.operation === "PUT" && lines.length === 0, { young2, now: await stored(sp), lines });
+    }
+
+    // The bytes of a row that is gone, marker and all.
+    const rawNew = await kvm.open(artifactAttachBucket(newSpace));
+    await fresh.attach.put("replayed", row, unfenced);
+    const bytes = (await rawNew.get("replayed"))!.value;
+    await fresh.attach.delete("replayed", unfenced);
+    await wait(TTL + 2500);
+    const nothing = await fresh.attach.get("replayed");
+    await rawNew.put("replayed", bytes);
+    check("an earlier row's bytes published again are refused also once its marker is gone", nothing === null && refused(await read(fresh.attach, "replayed")), { nothing: nothing?.operation });
+  }
 
   // ---- the guard ----
   const endBefore = await next("attach");

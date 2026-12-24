@@ -26,6 +26,7 @@ import { SMOKE_BROKER_TOKEN, awaitBrokerReady, countedAssert, emitSentinel, kill
 import { authorizeRemoteManagerRenewal, issueRemoteManagerAuthority } from "../../auth/src/manager-authority.js";
 import { remoteManagerCurrentRegistrationProof } from "../../auth/src/retained-manager-validation.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { OVER_STANDING_BUDGET, REMOTE_STANDING_BUDGET_MS } from "../src/credential-renewal.js";
 import { Manager } from "../src/manager.js";
 import { MANAGER_CONTRACTS, MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { remoteManagerRenewalCredentials } from "../src/remote-authority.js";
@@ -311,10 +312,10 @@ try {
   const candidateOldNc = m.servePlane.serviceServe!.nc;
   stallCandidate = true;
   const failedCandidateStart = performance.now();
-  await assert.rejects(renew(), /standing serve flush exceeded its 10000ms aggregate budget/);
+  await assert.rejects(renew(), new RegExp(`standing serve flush ${OVER_STANDING_BUDGET}`));
   const failedCandidateMs = performance.now() - failedCandidateStart;
   assert.ok(candidateFlushAt > 0, "native replacement handshake completed and subscription flush reached the relay");
-  assert.ok(failedCandidateMs >= 9_500 && failedCandidateMs < 12_000, `failed native candidate took ${failedCandidateMs}ms`);
+  assert.ok(failedCandidateMs >= REMOTE_STANDING_BUDGET_MS - 500 && failedCandidateMs < REMOTE_STANDING_BUDGET_MS + 2_000, `failed native candidate took ${failedCandidateMs}ms`);
   assert.equal(m.servePlane.serviceServe!.nc, candidateOldNc, "failed replacement never replaces the old serving connection");
   assert.equal(candidateOldNc.isClosed(), false, "failed replacement cleanup leaves the old transport alive");
   await wait(100);

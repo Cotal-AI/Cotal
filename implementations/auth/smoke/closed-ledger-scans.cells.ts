@@ -385,7 +385,7 @@ async function checkLineages(nc: NatsConnection, check: Check): Promise<void> {
     await put(chain);
     const bad = await refusal(() => enumerateRootRows(reg));
     check(`G17-p a lineage of ${name} refuses failed-precondition naming the lineage`,
-      bad?.code === "failed-precondition" && bad.message.includes("carries the sourceChain") && bad.message.includes(JSON.stringify(chain)));
+      bad?.code === "failed-precondition" && bad.message.includes(`sourceChain ${JSON.stringify(chain)} is none of`));
     await put(handles);
     const back = await enumerateRootRows(reg);
     check(`G17-p control: the same row with its handle chain restored enumerates after ${name}`, back.roots.length === 1 && back.descendants.length === 1);

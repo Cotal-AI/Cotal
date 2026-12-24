@@ -558,10 +558,12 @@ each replacement connection.
 [hosted runtime contract](design/hosted-runtime-contracts.md) records the bounded additions and
 their ownership; it is not a shipped pooled service.
 
-A standing-family renewal has a ten-second aggregate budget for the host response, all five broker
+A standing-family renewal has a thirty-second aggregate budget for the host response, all five broker
 preflights and the post-adoption reconnect wait. Failed preparation retains the current family and
 reports renewal debt. When the authority answers HTTP 503, the Manager retries after two seconds if
-another renewal has not started. Each attempt has its own ten-second budget. A hosted run read that
+another renewal has not started. Each attempt has its own thirty-second budget. A Manager that
+stops after it has started waits at most ten seconds for a renewal in flight, which can then adopt nothing.
+A stop during the start waits for the start itself, with its first renewal. A hosted run read that
 cannot obtain an operator credential because of HTTP 503 reports `unavailable` and asks the caller
 to retry the read in a few seconds. A late host response cannot adopt credentials. Timeout does not cancel host
 issuance or prove it failed; the host still owns that operation, and all five held subjects are
@@ -572,7 +574,7 @@ and are not replayed. The current serving transport stays intact.
 After adoption, reconnect timeout leaves the adopted family and native transport reconnects intact.
 Existing requests retain their original outcomes and are never replayed by this recovery.
 
-Each remote closed-serve recovery attempt also has a ten-second budget across joining renewal and
+Each remote closed-serve recovery attempt also has a thirty-second budget across joining renewal and
 dialing. The existing retries wait one, five and thirty seconds before their attempts. Exhaustion
 releases the manager lease and exits loudly. Executor maintenance joins the same bounded family
 renewal before it submits maintenance work. Healthy old transports keep serving during preparation;

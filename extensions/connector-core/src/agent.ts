@@ -184,7 +184,7 @@ export class MeshAgent extends EventEmitter {
       () => this.config,
       () => this.ep,
       () => this.launchEnv,
-      (...args) => this.invokeEndpoint(...args),
+      (...args) => this.invokeEndpointRaw(...args),
     );
     // Seed per-channel attention from the operator's file default (one-way: the runtime never writes
     // back — the persona file is a shared template). muted/quiet are validated disjoint at file load.
@@ -567,10 +567,9 @@ export class MeshAgent extends EventEmitter {
   private connectFlight?: Promise<void>;
   private startupError?: EventStateConflictError;
   private agentEndpoint?: AgentEndpoint;
-  private agentEndpointOpened = false;
+  private agentEndpointFlight?: Promise<void>;
   private eventStartupChecked = false;
   private eventPlaneBlocked?: string;
-
   private async connectLoop(retryMs: number): Promise<void> {
     while (!this._stopping && !this._connected) {
       try {
@@ -588,7 +587,7 @@ export class MeshAgent extends EventEmitter {
             (this.config.backfillFloor !== undefined ? ` (backfill floor ${this.config.backfillFloor})` : ""),
         );
         this.armTurnRelay();
-        void this.serveAgentEndpoint();
+        void this.ensureAgentEndpoint().catch((e: Error) => this.log(`the agent endpoint is not served: ${e.message}`));
       } catch (e) {
         const error = e instanceof Error ? e : new Error(String(e));
         // stop() can win while the initial endpoint start is still pending. A rejection arriving
@@ -629,33 +628,34 @@ export class MeshAgent extends EventEmitter {
     }
   }
 
-  /** Served on every mesh mode (SPEC 13.21). A credential without the serve rows, one minted before
-   *  they existed, is refused by the broker, and the log line names the remedy. */
+  private ensureAgentEndpoint(): Promise<void> {
+    return this.agentEndpointFlight ??= this.serveAgentEndpoint();
+  }
   private async serveAgentEndpoint(): Promise<void> {
-    if (this.agentEndpointOpened) return;
-    this.agentEndpointOpened = true;
-    try {
-      const served = await openAgentEndpoint(this.ep, {
-        warn: (msg) => this.log(msg),
-        onNamed: () => this.naming?.end(),
-        showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
-        policed: this.config.modelPolicy,
-        authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
-        mcpConsent: this.options.mcpConsent ?? "off",
-        dispatcher: this.options.commands,
-        onQueued: () => {
-          if (!this.quiesced) this.emit("command");
-        },
-        first: takeFirstCommand(),
-      });
-      if (this._stopping) return void served.close();
-      this.agentEndpoint = served;
-      // A command that arrived before the broker confirmed the serve was announced to a connector
-      // that could not take it yet.
-      if (served.commands.queued > 0 && !this.quiesced) this.emit("command");
-    } catch (e) {
-      this.log(`the agent endpoint is not served: ${(e as Error).message}`);
-    }
+    const served = await openAgentEndpoint(this.ep, this.agentEndpointOptions());
+    if (this._stopping) { await served.close(); throw new Error("the agent stopped before its endpoint became ready"); }
+    this.agentEndpoint = served;
+    if (served.commands.queued > 0 && !this.quiesced) this.emit("command");
+  }
+  private agentEndpointOptions(): Parameters<typeof openAgentEndpoint>[1] {
+    return {
+      warn: (msg) => this.log(msg), onNamed: () => this.naming?.end(),
+      showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
+      policed: this.config.modelPolicy, authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
+      mcpConsent: this.options.mcpConsent ?? "off", dispatcher: this.options.commands,
+      onQueued: () => { if (!this.quiesced) this.emit("command"); }, first: takeFirstCommand(),
+    };
+  }
+  /** Wait until the broker accepted this process's agent endpoint serve. */
+  async waitUntilAgentEndpoint(timeoutMs = 15_000): Promise<void> {
+    if (this.agentEndpoint) return;
+    if (this._stopping) throw new Error("the agent stopped before its endpoint became ready");
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`agent endpoint did not become ready within ${timeoutMs}ms`)), Math.max(1, timeoutMs));
+      timer.unref?.();
+    });
+    await Promise.race([this.ensureAgentEndpoint(), timeout]).finally(() => clearTimeout(timer));
   }
 
   /** The prompt desk of this process's `agent` endpoint, where a harness adapter opens the dialogs it
@@ -675,9 +675,7 @@ export class MeshAgent extends EventEmitter {
     return this.options.commands?.commandIssue?.();
   }
 
-  /** Where this connector's dispatcher holds a turn's images, for a harness that takes no image
-   *  bytes with a prompt. `cotal_turn_images` reads it for the connection it belongs to; a
-   *  connector that hands its harness the images themselves keeps none. */
+  /** Where this connector holds images for a harness that takes no image bytes with a prompt. */
   get turnImages(): TurnImageStore | undefined {
     return this.options.commands?.turnImages;
   }
@@ -686,9 +684,9 @@ export class MeshAgent extends EventEmitter {
   get ownerFirst(): boolean {
     return this.agentEndpoint?.commands.ownerFirst ?? false;
   }
-
   /** Hand the oldest waiting command to the connector's dispatcher. Call it only while no turn runs. */
-  dispatchNextCommand(): Promise<CommandDispatch> {
+  dispatchNextCommand(starts?: (value: boolean) => void): Promise<CommandDispatch> {
+    starts?.(this.agentEndpoint?.commands.nextStartsTurn() ?? true);
     return this.agentEndpoint?.commands.dispatchNext() ?? Promise.resolve("empty");
   }
 
@@ -1139,14 +1137,14 @@ export class MeshAgent extends EventEmitter {
     return this.managerCalls.execBearerCmd(argv, signal, timeoutMs);
   }
 
-  /** Named seat reads use presence to select a manager, never the class queue. Presence confers
-   *  no authority: an instance route or manager-call exchange the caller cannot obtain remains
-   *  permission-denied. On a user-auth mesh a pending pause also selects the manager that relayed
-   *  it to this seat. Other invocations keep their existing credential path. */
   async invokeEndpoint(
-    endpoint: string,
-    command: string,
+    endpoint: string, command: string,
     args?: Record<string, unknown>,
+    opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
+  ): Promise<EpAttributedReply> { return this.managerCalls.invokeStaticRoute(endpoint, command, args, opts); }
+
+  private async invokeEndpointRaw(
+    endpoint: string, command: string, args?: Record<string, unknown>,
     opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
   ): Promise<EpAttributedReply> {
     let ownerInstance = opts.instanceId;
@@ -1166,7 +1164,8 @@ export class MeshAgent extends EventEmitter {
       const roster = await this.logicPort.read.readRoster();
       const live = roster.filter(p => p.status !== "offline" && p.status !== "asleep" &&
         (!this.config.userAuth || p.card.id.startsWith(`${this.config.userAuth.owner}.`)));
-      const peer = resolvePeerInRoster(live, args!.name as string);
+      const held = live.filter(p => opts.instanceId !== undefined && p.card.meta?.["ai.cotal.manager.instance"] === opts.instanceId);
+      const peer = resolvePeerInRoster(held, args!.name as string) ?? resolvePeerInRoster(live, args!.name as string);
       if (!peer) throw new EpEnvelopeError("not-found", `no agent ${JSON.stringify(args!.name)} is held in live presence`, undefined, "not-executed");
       const instance = peer.card.meta?.["ai.cotal.manager.instance"];
       if (typeof instance !== "string")
@@ -1518,14 +1517,15 @@ export class MeshAgent extends EventEmitter {
     requireConnected: (...args) => this.requireConnected(...args),
     yieldTurn: (...args) => this.yieldTurn(...args),
   });
-
   private inOrder(write: () => Promise<void>, forDeparture = false): Promise<void> { return this.presence.inOrder(write, forDeparture); }
   abandonPresenceWrites(): void { return this.presence.abandonPresenceWrites(); }
   async setStatus(status: PresenceStatus, activity?: string, failure?: string): Promise<void> { return this.presence.setStatus(status, activity, failure); }
   async resetStatus(status: PresenceStatus, activity?: string): Promise<void> { return this.presence.resetStatus(status, activity); }
   async setActivity(activity: string): Promise<void> { return this.presence.setActivity(activity); }
   async setCondition(condition: PresenceCondition | null): Promise<void> { return this.presence.setCondition(condition); }
+  async setCardMeta(changes: Readonly<Record<string, string | Readonly<Record<string, string>> | undefined>>): Promise<void> { return this.presence.setCardMeta(changes); }
   noteActivity(at?: number): void { return this.presence.noteActivity(at); }
   async setModel(model: string, variant?: string, provider?: string): Promise<void> { return this.presence.setModel(model, variant, provider); }
+  async showModelSwitch(model: string, variant?: string): Promise<void> { return this.presence.switchModel(model, variant); }
   async setCwd(cwd: string): Promise<void> { return this.presence.setCwd(cwd); }
 }

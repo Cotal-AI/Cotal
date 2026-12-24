@@ -2,7 +2,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { measureComputerVitals, type ComputerVitals } from "@cotal-ai/manager/vitals";
 import { defaultComputerName, readComputerName, saveComputerName } from "./computer-name.js";
-import { codeSpan, findMesh } from "@cotal-ai/workspace";
+import { codeSpan, findMesh, oneLine } from "@cotal-ai/workspace";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { daemonCommandCopy } from "./guidance.js";
 import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountReadFailure, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, writeAccountSpaceIntent, type AccountCloud, type AccountCloudReason, type AccountRead, type AccountReadFailure } from "./account-retry.js";
@@ -15,7 +15,8 @@ import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import type { AccountScope, CloudRepair } from "./cloud-repair.js";
 
 const ACCOUNT_POLL_MS = 5_000;
-type AccountContext = { state: AccountComputerStatus; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentName?: string; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud; reading?: AccountRead };
+const COMPUTER_RECORD_UNAVAILABLE = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
+type AccountContext = { state: AccountComputerStatus; recordError?: string; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentName?: string; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud; reading?: AccountRead };
 
 function readSignedOutIdp(home: string): string | undefined {
   const file = join(home, "daemon", "signed-out-account.json");
@@ -78,14 +79,20 @@ async function runAccountSpaceIntent(
   if (!account) throw new Error("Sign in again and refresh your spaces before changing this computer's connection.");
   if (contexts.get(account.ownerKey)?.state.mode === "per-space") return false;
   await settlePoll(account.ownerKey);
-  const context = contexts.get(account.ownerKey)!;
+  const context = contexts.get(account.ownerKey);
+  if (context?.recordError) throw new Error(COMPUTER_RECORD_UNAVAILABLE);
+  if (!context || context.abort.signal.aborted) throw new Error("Sign in again and refresh your spaces before changing this computer's connection.");
   if (context.state.mode === "per-space") return false;
   if (!entry.catalogId || !entry.catalogOwner) throw new Error("Refresh your account's spaces before connecting this computer.");
   if (context.state.mode === "sign-in-required") throw new Error("Sign in again before changing this computer's spaces.");
   if (context.state.hostSupport !== "supported") throw new Error("The account host is unavailable. Check your connection and try again.");
-  const machineId = observedComputerId(home, account, observe);
   const spaceId = entry.catalogId;
   await reconciler.serial(async () => {
+    if (context.abort.signal.aborted) throw new Error("This computer's account changed. Refresh your spaces and try again.");
+    let machineId: string;
+    try { machineId = observedComputerId(home, account, observe); }
+    catch { throw new Error(COMPUTER_RECORD_UNAVAILABLE); }
+    if (machineId !== context.state.machineId) throw new Error("This computer's account changed. Refresh your spaces and try again.");
     await writeAccountSpaceIntent(home, account, machineId, spaceId, enabled, context, abortSignal, { requireSignIn });
     context.intentGeneration = (context.intentGeneration ?? 0) + 1;
     delete context.etag;
@@ -118,6 +125,29 @@ async function recoverAccountSpace(home: string, reconciler: ReturnType<typeof c
 function observedComputerId(home: string, account: { issuer: string; sub: string }, observe?: ObserveWrite): string {
   try { return accountComputerId(home, account); }
   catch (error) { observe?.(error, writeDirectory(error, accountRecordDir(home, account))); throw error; }
+}
+
+/** A bad local identity fences only its own context, including a poll still in flight. */
+function accountContext(context: AccountContext | undefined, read: () => string, log: (line: string) => void): AccountContext {
+  let machineId: string | undefined, recordError: string | undefined;
+  try { machineId = read(); }
+  catch (error) { recordError = oneLine(String(error instanceof Error ? error.message : error)); }
+  if (context && context.recordError === recordError && context.state.machineId === machineId) return context;
+  context?.abort.abort();
+  if (recordError !== undefined) log(`daemon: account computer record unavailable: ${recordError}`);
+  const state: AccountComputerStatus = { mode: "account", hostSupport: "unknown", spaces: [],
+    ...(machineId !== undefined ? { machineId } : { message: COMPUTER_RECORD_UNAVAILABLE }) };
+  return { state, recordError, lastHeartbeat: 0, abort: new AbortController(), failures: 0, retryAt: 0 };
+}
+
+function distinctComputers(ordered: AccountContext[]): AccountContext[] {
+  const seen = new Set<string>();
+  return ordered.filter(({ state: { machineId } }) => {
+    if (machineId === undefined) return true;
+    if (seen.has(machineId)) return false;
+    seen.add(machineId);
+    return true;
+  });
 }
 
 /** What one account's repair request may act on: the spaces this computer holds for it, by its own
@@ -200,8 +230,8 @@ export function createAccountComputer(home: string, version: string, reconciler:
     if (signedOutIdp) { signedOutIdp = undefined; clearSignedOutIdp(home); }
     for (const key of contexts.keys()) if (!accounts.some(account => account.ownerKey === key)) { contexts.get(key)!.abort.abort(); contexts.delete(key); }
     accounts.forEach((account) => {
-      const machineId = observedComputerId(home, account, observe);
-      const context: NonNullable<ReturnType<typeof contexts.get>> = contexts.get(account.ownerKey) ?? { state: { machineId, mode: "account", hostSupport: "unknown", spaces: [] } as AccountComputerStatus, lastHeartbeat: 0, abort: new AbortController(), failures: 0, retryAt: 0 };
+      const context = accountContext(contexts.get(account.ownerKey), () => observedComputerId(home, account, observe), log);
+      const { machineId } = context.state;
       const session = loadIdpSession(home, account.idpUrl);
       Object.assign(context.state, { idpUrl: account.idpUrl, sub: account.sub, label: session?.label, computer: name });
       if (context.cloud?.state === "retrying") {
@@ -211,7 +241,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       }
       contexts.set(account.ownerKey, context);
       state = context.state;
-      if (context.work || context.state.mode === "per-space" || context.state.mode === "sign-in-required") return;
+      if (machineId === undefined || context.work || context.state.mode === "per-space" || context.state.mode === "sign-in-required") return;
       const now = Date.now();
       if (context.retryAt > now || (scheduled && !context.retryAt && (context.pollAt ?? 0) > now)) return;
       const hooks = { beginRetry, finishRetry, requireSignIn, log };
@@ -235,7 +265,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     if (timer) clearTimeout(timer);
     const now = Date.now();
     const waits = [...contexts.values()].flatMap(context => {
-      if (context.work || context.state.mode !== "account" || context.abort.signal.aborted) return [];
+      if (context.state.machineId === undefined || context.work || context.state.mode !== "account" || context.abort.signal.aborted) return [];
       const due = [(context.retryAt || context.pollAt || now + ACCOUNT_POLL_MS) - now];
       const since = context.cloud?.state === "retrying" && context.cloud.since ? Date.parse(context.cloud.since) : NaN;
       if (Number.isFinite(since) && since + ACCOUNT_CLOUD_QUIET_MS > now && !accountCloudNotice(context.cloud, now, runningAgents())) due.push(since + ACCOUNT_CLOUD_QUIET_MS - now);
@@ -246,7 +276,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   }
   function run() {
     if (stopped || paused || work) return;
-    work = tick(true).catch(() => { if (!stopped) { for (const context of contexts.values()) if (context.state.mode === "account") beginRetry(context, "unreachable"); } }).finally(() => {
+    work = tick(true).catch(() => { if (!stopped) { for (const context of contexts.values()) if (!context.recordError && context.state.mode === "account") beginRetry(context, "unreachable"); } }).finally(() => {
       work = undefined;
       notify();
       arm();
@@ -264,6 +294,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     /** Start polling and settle every account's initial attempt before saved hosting resumes. */
     async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent,
     async pause() { paused = true; clearTimeout(timer); await work; await Promise.all([...tasks]); await reconciler.settled(); },
+    retainStopBusy: () => work !== undefined || tasks.size !== 0,
     resume() { paused = false; run(); },
     recover: (space: string, candidate: string, holder: string) => recoverAccountSpace(home, reconciler, contexts, tick, space, candidate, holder).then(notify),
     vitals: () => vitals,
@@ -280,7 +311,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       }
       // Polling owns network work. Saving a local preference never waits for a host.
       notify();
-      void tick().catch(() => { for (const context of contexts.values()) if (context.state.mode === "account") beginRetry(context, "unreachable"); });
+      void tick().catch(() => { for (const context of contexts.values()) if (!context.recordError && context.state.mode === "account") beginRetry(context, "unreachable"); });
       return name;
     },
     beginLogout: (idpUrl: string) => pauseAccountLogout(idpUrl, pausedLogoutIdps, contexts, async () => { await work; await Promise.all([...tasks]); await reconciler.settled(); }, run),
@@ -299,9 +330,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     },
     status: (): AccountComputerStatus => {
       const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
-      const computers = new Map<string | undefined, typeof ordered[number]>();
-      for (const context of ordered) if (!computers.has(context.state.machineId)) computers.set(context.state.machineId, context);
-      return { ...(ordered[0]?.state ?? state), accounts: [...computers.values()].map(context => ({ ...context.state, spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })), spaces: reconciler.view() };
+      return { ...(ordered[0]?.state ?? state), accounts: distinctComputers(ordered).map(context => ({ ...context.state, spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })), spaces: reconciler.view() };
     },
     async close() { stopped = true; if (timer) clearTimeout(timer); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
   };

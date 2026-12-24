@@ -73,7 +73,7 @@ const BUILD_LIMIT_MS = 1_800_000;
 
 type Role = "from" | "next";
 type Seen = { role: Role; ev: string; [field: string]: unknown };
-type Scenario = "refused-stop" | "late-resume" | "late-quiesce" | "quiesce-exit" | "resume-error" | "silent-resume" | "full-map" | "coalesced-ok" | "coalesced-error";
+type Scenario = "refused-stop" | "late-resume" | "late-quiesce" | "quiesce-exit" | "resume-error" | "silent-resume" | "full-map" | "coalesced-ok" | "coalesced-error" | "retain-stop";
 interface Rig {
   readonly events: () => Seen[];
   readonly ask: () => Promise<string>;
@@ -470,7 +470,10 @@ try {
   if (built) {
     console.log(`NOT REACHED arm=all reason=${built}`);
     process.exitCode = 1;
-  } else await runArms(entry);
+  } else {
+    await retainedOwnerArms(entry);
+    if (!process.argv.includes("--retain-stop-only")) await runArms(entry);
+  }
 } catch (error) {
   console.log(`NOT REACHED arm=all reason=suite-threw:${error instanceof Error ? error.name : "non-error"}`);
   process.exitCode = 1;
@@ -478,6 +481,51 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 finish();
+
+async function retainedOwnerArms(entry: string): Promise<void> {
+  for (const cell of ["busy", "disconnect", "replaced", "commit"] as const) {
+    const rig = await start("retain-stop", entry);
+    if (typeof rig === "string") { check(`retained owner ${cell} reached`, false, rig); continue; }
+    const paths = daemonPaths({ XDG_RUNTIME_DIR: rig.where.runtime }, rig.where.home);
+    let socket: Socket | undefined;
+    const events = (name: string) => rig.events().filter(row => row.ev === name).length;
+    const called = (method: string) => rig.events().some(row => row.ev === "answered" && row.method === method);
+    const request = async (on: Socket, op: string, extra = {}) => {
+      const id = randomUUID().replaceAll("-", "");
+      on.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id, op, ...extra })}\n`);
+      const reply = JSON.parse(await readLine(on, 10_000));
+      if (reply.id !== id) throw new Error("unexpected retained-owner response");
+      return reply;
+    };
+    try {
+      if (cell === "busy") rig.hold();
+      socket = await openVerified({ paths });
+      const held = await request(socket, "daemon-retain-stop");
+      if (cell === "busy") {
+        check("rolling owner names worker work and does not hold seats", held.error?.code === "HANDOFF_BUSY" && /registering a space/.test(held.error.message) && !called("retain-hold-seats") && (await request(socket, "status")).ok, held);
+        continue;
+      }
+      if (!held.ok || !called("retain-hold-seats")) { check(`retained owner ${cell} holds worker seats`, false, held); continue; }
+      if (cell === "disconnect") {
+        const reads = await Promise.all([request(socket, "status"), rig.ask()]);
+        socket.destroy();
+        const released = await until(() => called("retain-release-changes"), 5000);
+        check("rolling owner answers reads, fences writes and releases on disconnect", reads[0].ok && reads[1] === "HANDOFF_BUSY" && released && called("retain-release-seats") && (await rig.ask()) === "SCRIPTED_WORKER_REPLY");
+      } else if (cell === "replaced") {
+        const before = events("welcome");
+        rig.fill();
+        const replaced = await until(() => events("welcome") > before && events("activate") > 1, 10_000);
+        const commit = await request(socket, "daemon-retain-stop", { commit: true });
+        check("a replacement worker cannot commit an earlier worker's hold", replaced && commit.error?.code === "HANDOFF_CHANGED" && events("retain-close") === 0, commit);
+      } else {
+        const commit = await request(socket, "daemon-retain-stop", { commit: true });
+        const stopped = await until(() => called("close"), 5000);
+        check("rolling owner commits with a retained worker close and no seat release", commit.ok && stopped && rig.events().some(row => row.ev === "retain-close" && row.retained === true) && !called("retain-release-seats"), commit);
+      }
+    } catch (error) { check(`retained owner ${cell} completed`, false, String(error)); }
+    finally { socket?.destroy(); await rig.close(); }
+  }
+}
 
 async function runArms(entry: string): Promise<void> {
   const refused = await arm(() => refusedStop(entry));

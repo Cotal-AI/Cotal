@@ -9,7 +9,7 @@ const previousRevision = "9007199254740992";
 // A normal marker is spent and its acknowledgement is lost with every berth of the bound promised:
 // the bounded recovery marker, abort and cleanup must still fit and complete.
 async function spentMarkerAtBound(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  for (const limit of [{ maxRetainedMessages: 7 }, { maxRetainedBytes: 49000 }]) {
+  for (const limit of [{ maxRetainedMessages: 9 }, { maxRetainedBytes: 66000 }]) {
     const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
     try {
       const original = await f.register(person, previousRevision);

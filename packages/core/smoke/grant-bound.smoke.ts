@@ -384,6 +384,10 @@ console.log("capabilities");
   const art = names(over(evidence({ capabilities: ["spawn", "run"] }), { capabilities: ["artifacts"] }));
   ok("artifacts from a spawner without it is refused, even one holding spawn and run", same(art, ["capabilities:artifacts"]), art);
   ok("artifacts from an artifacts holder is within", over(evidence({ capabilities: ["artifacts"] }), { capabilities: ["artifacts"] }).length === 0);
+  const launcher = "managerinstance000000000000001";
+  const pinned = evidence({ capabilities: ["spawn"], managerInstanceId: launcher });
+  ok("launcher-pinned baseline rows do not widen delegated spawn authority",
+    over(pinned, { capabilities: ["spawn"] }).length === 0 && over(evidence({ capabilities: ["spawn"] }), { capabilities: ["spawn"] }).length === 0);
 }
 
 console.log("ceiling modes");

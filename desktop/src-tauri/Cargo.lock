@@ -611,6 +611,7 @@ name = "cotal-desktop"
 version = "0.1.0"
 dependencies = [
  "core-foundation 0.10.1",
+ "gtk",
  "libc",
  "rustls",
  "security-framework",

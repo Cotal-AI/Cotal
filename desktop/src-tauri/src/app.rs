@@ -112,6 +112,11 @@ fn app_platform() -> &'static str {
     match std::env::consts::OS { "windows" => "win32", "macos" => "darwin", other => other }
 }
 
+#[tauri::command]
+fn app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
 pub(crate) fn stop_watch(app: &AppHandle) {
     if let Ok(mut active) = app.state::<ActiveWatch>().0.lock() {
         if let Some((_, prev)) = active.take() {
@@ -604,6 +609,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             daemon_request,
             app_platform,
+            app_version,
             open_browser,
             open_codex_recovery,
             set_connection_state,
@@ -624,7 +630,8 @@ pub fn run() {
             crate::updater::app_update_resolve,
             crate::updater::app_update_receipt,
             crate::updater::app_update_service_record,
-            crate::linux_package::linux_package_format
+            crate::linux_package::linux_package_format,
+            crate::announcement::say_to_screen_reader
         ])
         .setup(|app| {
             #[cfg(all(cotal_updater, not(target_os = "linux")))]

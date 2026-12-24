@@ -95,6 +95,49 @@ DLV bind. A denied bind without that evidence refuses startup. Re-granting chann
 DLV with its existing `DeliverPolicy.All` policy; the new endpoint uses the updated resolved ACL.
 The auth service applies the same conditional DLV readback when admitting chat sessions.
 
+#### Editing the grant of a living agent
+
+A host that edits the grant of a living agent calls `narrowGrantedReads` on its provisioner endpoint
+right after the edit. The call names the agent's lifecycle and passes a function that reads the
+committed grant. It cuts the agent's read record down to that grant. Files, durable joins, mediated
+history and durable copies then refuse a removed channel in every check that starts after the write. The
+call never adds a channel, creates a record or provisions a consumer.
+
+The host owns the edit until the call has answered:
+
+- `narrowed` confirms every edit committed before the call. A later edit needs a call of its own.
+- `absent` means that the agent had no record when the call read it.
+- A throw means the result is unconfirmed, for example because the record can't be read. Keep the edit
+  pending where a restart finds it, and call again.
+
+Until the call has written, the old list applies. The call is not the policy enforcement of
+[SPEC §15](../SPEC.md): the agent's broker connection keeps its rights until its next connect, a file link
+already handed out works until it expires, and a durable copy already queued for the agent still arrives.
+
+A host that provisions an agent while its grant can be edited passes `currentReads`, which returns the
+committed read list and throws when the grant is gone or belongs to another lifecycle.
+`provisionAgentDurables` then records only what the request and that list share, and returns that list. A
+delayed call can't write back a channel that a completed `narrowed` took away. A call without
+`currentReads` can. A channel in `subscribe` that the grant lacks is refused. Where the agent has no record
+yet, a closed one is written first, so a call that stops halfway leaves the agent without channels until
+it is provisioned again. A live-only agent has no record, and `provisionAgent` takes no `currentReads`.
+
+A removed channel stays out only while your host keeps two conditions. Cotal checks neither of them:
+
+- **Every writer of the agent's read record follows the committed grant.** Each process that provisions the
+  same lifecycle passes `currentReads`, or can't run while the edit is made. One that doesn't, such as an
+  older version of your host during a rolling update, writes its own list over a narrowed record. So does a
+  call that began before the edit and finishes after it.
+- **A restore is reconciled before anything serves.** The restored record and the restored grant can come
+  from different moments, with no edit marked as pending. Call `narrowGrantedReads` for each living agent
+  before a delivery daemon or your host serves the space again.
+
+Cotal's own commands don't call `narrowGrantedReads` and pass no `currentReads`. A host that does neither
+writes the same records as before.
+
+Both keep plugin channels apart from chat wildcards. In a space whose plugin route is off, pass
+`pluginChannelsEnabled: false`.
+
 ### Multiple spaces on a broker
 
 Broker trust and space accounts are separate authorities: `createBrokerAuth` mints the one

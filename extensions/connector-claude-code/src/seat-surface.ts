@@ -27,6 +27,8 @@ export interface ClaudeWorkerHandle {
   readonly version: string;
   readonly capabilities: ClaudeNegotiatedCapabilities;
   readonly agent: MeshAgent;
+  /** Non-secret idle-wake diagnostics for local status and launch proof. */
+  wakeStatus(): { connectorVersion: string; channelActive: boolean; commandReaderAttached: boolean; commandReaderAwaiting: boolean; claudeVersion?: string; commandReaderReason?: string };
   start(): Promise<void>;
   startFromHandoff(): Promise<void>;
   callTool(name: string, args: Record<string, unknown>): Promise<ToolResult>;
@@ -35,7 +37,7 @@ export interface ClaudeWorkerHandle {
   session(): string | undefined;
   quiesce(): QuiesceReply;
   onForkSource?(frame: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>>;
-  setChannelActive(active: boolean): void;
+  setChannelActive(active: boolean): boolean;
   hasActiveLatch(): boolean;
   beginSwapDrain(): Promise<void>;
   cancelSwapDrain(): void;

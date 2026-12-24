@@ -11,7 +11,7 @@ import { CommandFailure } from "@cotal-ai/workspace";
 import { daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { openVerified } from "./client.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
-import { nativeRun } from "./install-native-run.js";
+import { nativeRun, stopIncomplete } from "./install-native-run.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { prepareLinuxAccountResume, recordedUnit, requestInstalledDaemon, restartWindowsInstalled, withRecoveredVersion, type DaemonStartPlan, type NativeService, type UninstallPlan } from "./install.js";
 import { claimSuspendableServiceRepairLock, startSystemdDaemonUnit } from "./startup-recovery.js";
@@ -168,13 +168,15 @@ export async function stopInstalled(paths: DaemonPaths, daemonHome: string | und
     if (service?.finishStop) await service.finishStop(receipt);
     else if (service) await service.stop(receipt);
     else {
-      submitSystemdUnitRegistration("disable", plan.unit);
-      const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", plan.unit, "--property=UnitFileState", "--value"], daemonUserServiceEnv());
-      if (read.status !== 0) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `systemctl --user show ${plan.unit} did not confirm UnitFileState after disable (${read.detail}); the service was not stopped`);
-      const state = read.stdout.trim();
-      if (state !== "disabled" && state !== "static") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `the recorded service ${plan.unit} did not confirm automatic start off (${state || "empty"}); it was not stopped`);
+      try { submitSystemdUnitRegistration("disable", plan.unit); }
+      catch (error) { throw stopIncomplete("STOP_DISABLE_FAILED", "unknown", plan.unit, error); }
+      let read: ReturnType<typeof nativeRun>;
+      try { read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", plan.unit, "--property=UnitFileState", "--value"], daemonUserServiceEnv()); }
+      catch (error) { throw stopIncomplete("STOP_DISABLE_UNCONFIRMED", "unknown", plan.unit, error); }
+      const state = read.status === 0 ? read.stdout.trim() : "";
+      if (state !== "disabled" && state !== "static") throw stopIncomplete("STOP_DISABLE_UNCONFIRMED", state === "enabled" ? "on" : "unknown", plan.unit);
       try { submitSystemdUnitControl("stop", plan.unit); }
-      catch (error) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `automatic start is already off for ${plan.unit}, and the service did not stop. Start it again with \`cotal daemon start\` to turn automatic start back on.`, { cause: error }); }
+      catch (error) { throw stopIncomplete("STOP_END_UNCONFIRMED", "off", plan.unit, error); }
     }
     if (process.platform === "linux" || process.platform === "darwin" || process.platform === "win32") {
       const { excludeLifetime } = await import("./lifetime.js");

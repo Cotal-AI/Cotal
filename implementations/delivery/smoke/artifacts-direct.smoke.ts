@@ -7,7 +7,8 @@
  * Cells: the whole put, commit, attach and fetch path; every named commit refusal; a begin of someone
  * else's digest that sends nothing; possession refused when the store holds other bytes of the same
  * length at the stage or at the kept copy; a revision 2 client; the read gate before any link; dedupe;
- * parallel begins; the sweep and the stray pass; another location refused at re-adoption; a reader
+ * parallel begins; a file of more than 256 MiB, put from a source and read a piece at a time, and the store's
+ * own limit; the sweep and the stray pass; another location refused at re-adoption; a reader
  * narrowed out of the channel through the real read ACL; no link in any log.
  */
 import { spawn } from "node:child_process";
@@ -20,7 +21,7 @@ import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND,
   ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS,
   ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_LINK_MAX_TTL_SECONDS, composeSpaceAuth, confirmAttach, CotalEndpoint,
-  createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, idFromCreds, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
+  ARTIFACT_MAX_BYTES, ARTIFACT_STAGE_TTL_MS, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, fetchArtifactTo, idFromCreds, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams,
   beginPut, commitPut, principalKey, type SecretStore,
 } from "@cotal-ai/core";
@@ -29,7 +30,7 @@ import {
   daemonEndpointKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, readArtifactStoreProof, readDirectMaterialSnapshot, renewDaemonEndpoint, snapshotMaterialReader,
   type ArtifactStoreProofRecord,
 } from "@cotal-ai/workspace";
-import { referenceDirectStore, referenceOpenFacets, referenceServer, stopReferenceServers, type ReferenceObjectServer } from "@cotal-ai/reference-direct-store";
+import { REFERENCE_MAX_OBJECT_BYTES, referenceDirectStore, referenceOpenFacets, referenceServer, stopReferenceServers, type ReferenceObjectServer } from "@cotal-ai/reference-direct-store";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
@@ -38,9 +39,10 @@ import { DirectIndex } from "../src/artifact-direct-index.js";
 import { DigestLocks } from "../src/artifact-verbs.js";
 import { servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
+import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 30;
+const EXPECTED_CELLS = 34;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -76,9 +78,10 @@ const broker = await createBrokerAuth("artifacts-direct");
 const space = `artdir-${Date.now()}`;
 const account = await createSpaceAccountAuth(broker, space);
 const auth = composeSpaceAuth(broker, account);
+const requestAccount = await withRequestAccount(broker, account, auth);
 const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const confPath = join(brokerDir, "server.conf");
-writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js") }));
+writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: requestAccount.extraAccounts }));
 let nats = spawn("nats-server", ["-c", confPath], { stdio: "ignore" });
 let release = teardownOnSignal(nats, brokerDir);
 const daemonLog: string[] = [];
@@ -106,6 +109,7 @@ try {
   await provisionerEp.start();
 
   const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
+  await requestAccount.save(store);
   const composition = { injected: true as const };
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
   await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));
@@ -289,8 +293,11 @@ try {
     await wait(1500);
     release();
     const [committed, renewed] = await Promise.all([committing, renewing]);
+    // The renewal answers while the bind it replaced still closes, so the old store space goes a little later.
+    const atAnswer = referenceOpenFacets(), closing = Date.now();
+    while (referenceOpenFacets() !== facetsBefore && Date.now() - closing < 15_000) await wait(20);
     check("a commit paused inside the store while the endpoint is re-adopted finishes on the store it began with, the re-adoption completes, and no store space is left open",
-      committed === "ok" && renewed === "ok" && referenceOpenFacets() === facetsBefore, { committed, renewed, facetsBefore, after: referenceOpenFacets() });
+      committed === "ok" && renewed === "ok" && referenceOpenFacets() === facetsBefore, { committed, renewed, facetsBefore, atAnswer, after: referenceOpenFacets() });
   }
 
   // ---- revision 2 clients, and the read gate ----
@@ -315,8 +322,8 @@ try {
   await confirmAttach(alice, { digest: a1.digest, channel, seq: ap.seq });
   const bConfirm = await refusal(confirmAttach(bob, { digest: b1.digest, channel, seq: bp.seq }));
   const copies = (await listKeys(`objects/${seg}/`)).filter((k) => k.includes(a1.digest.slice(7)));
-  check("two callers upload the same bytes: same reply, both hold possession, both copies exist until the stray pass",
-    JSON.stringify(a1) === JSON.stringify(b1) && bConfirm === "ok" && copies.length === 2, { a1, b1, bConfirm, copies: copies.length });
+  check("two callers upload the same bytes: same reply, both hold possession, and the store keeps one copy",
+    JSON.stringify(a1) === JSON.stringify(b1) && bConfirm === "ok" && copies.length === 1, { a1, b1, bConfirm, copies: copies.length });
 
   // ---- parallel begins never pass the staging bound ----
   const carol = await agentOf("carol", [channel], [channel]);
@@ -334,11 +341,47 @@ try {
   const objs = new DirectObjects(referenceDirectStore.open(space, { material }), referenceDirectStore);
   await objs.prove();
   objs.bindIndex(index);
+
+  // ---- a file larger than a server could hold for everyone: the store says how large ----
+  const dora = await agentOf("dora", [channel], [channel]);
+  const largeSize = ARTIFACT_MAX_BYTES + 1024 * 1024 + 5;
+  // Every 4 KiB block starts with its own number, so a piece out of place changes the digest.
+  const pieceOf = (offset: number, length: number) => {
+    const b = Buffer.alloc(length, 0xa5);
+    for (let block = Math.ceil(offset / 4096); block * 4096 + 8 <= offset + length; block++) b.writeBigUInt64LE(BigInt(block), block * 4096 - offset);
+    return b;
+  };
+  let longest = 0;
+  const large = await putArtifact(dora, { size: largeSize, read: async (offset, length) => { longest = Math.max(longest, length); return pieceOf(offset, length); } }, { name: "large.bin", mediaType: "application/octet-stream" });
+  const largePost = await dora.multicastWithAck("large", { channel, parts: [part("large.bin", large.digest, large.size)] });
+  await confirmAttach(dora, { digest: large.digest, channel, seq: largePost.seq });
+  let taken = 0, whole = true;
+  const gotLarge = await fetchArtifactTo(bob, large.digest, channel, () => (piece) => { whole &&= taken % 4096 !== 0 || pieceOf(taken, piece.length).equals(piece); taken += piece.length; });
+  check("a file of more than 256 MiB goes in from a source read at most 1 MiB at a time, and comes out a piece at a time with its digest verified",
+    large.size === largeSize && longest <= 1024 * 1024 && gotLarge.size === largeSize && taken === largeSize && whole, { size: large.size, longest, taken });
+  const sized = (size: number) => ({ name: "n", mediaType: "x/y", size, digest: sha(randomBytes(4)), accept: ["link"] });
+  const atLimit = await raw(dora, ARTIFACTS_PUT_BEGIN_COMMAND, sized(REFERENCE_MAX_OBJECT_BYTES));
+  const beside = await refusal(raw(dora, ARTIFACTS_PUT_BEGIN_COMMAND, sized(REFERENCE_MAX_OBJECT_BYTES)));
+  const pastLimit = await refusal(raw(dora, ARTIFACTS_PUT_BEGIN_COMMAND, sized(REFERENCE_MAX_OBJECT_BYTES + 1)));
+  check("the store's own limit holds: an upload of that size begins, also beside another one, and one byte more is refused by name before anything is staged",
+    beside === "ok" && /resource-exhausted/.test(pastLimit) && pastLimit.includes(`over the ${REFERENCE_MAX_OBJECT_BYTES}-byte artifact limit; nothing was staged`) && /not-executed/.test(pastLimit), { beside, pastLimit });
+  const heldFor = (await index.upload(atLimit.uploadId as string)).value!.deadline - Date.now();
+  check("an upload is held for an hour and for the time that its bytes take at 256 KiB a second", heldFor > ARTIFACT_STAGE_TTL_MS + 4000_000 && heldFor <= ARTIFACT_STAGE_TTL_MS + 4096_000, { heldFor });
+  // A store that names no limit, and one that names a bad one, over the same proven facet.
+  const facet = objs.direct as { maxObjectBytes?: number };
+  facet.maxObjectBytes = undefined;
+  const unnamed = [objs.admits(ARTIFACT_MAX_BYTES), objs.admits(ARTIFACT_MAX_BYTES + 1)];
+  const badStore = new DirectObjects({ get direct() { return { ...facet, maxObjectBytes: 0.5 }; }, prove: async () => {} } as never, referenceDirectStore);
+  const badLimit = await refusal(badStore.prove());
+  const older = await refusal(new DirectObjects({ direct: { at: () => ({}) }, prove: async () => {} } as never, referenceDirectStore).prove());
+  facet.maxObjectBytes = REFERENCE_MAX_OBJECT_BYTES;
+  check("a store that names no limit takes 256 MiB, and one that names no whole number, or cannot empty an upload, is not bound",
+    unnamed[0] === undefined && /over the 268435456-byte artifact limit/.test(unnamed[1] ?? "") && /not a positive whole number/.test(badLimit) && /has no emptyStaged/.test(older), { unnamed, badLimit, older });
   const sweep = (offsetMs: number) => directSweep({ objects: objs, index, kv: sweepKv, charges: new DirectCharges(), locks: new DigestLocks(), fence: () => {}, now: Date.now() + offsetMs, log: (l) => daemonLog.push(l) });
 
   const s1 = await sweep(2 * 60 * 60 * 1000 + 60_000);
   const copiesAfter = (await listKeys(`objects/${seg}/`)).filter((k) => k.includes(a1.digest.slice(7)));
-  check("the stray pass removes the dedupe loser and the failed uploads' leftovers, and keeps the kept copy",
+  check("the stray pass removes the failed uploads' leftovers, and keeps the kept copy",
     copiesAfter.length === 1 && s1.strays >= 1, { s1, copiesAfter });
   const stillThere = await fetchArtifact(bob, a1.digest, channel);
   check("the kept copy still reads after the stray pass", sha(stillThere.bytes) === a1.digest);

@@ -1369,7 +1369,9 @@ operator-facing views of this section: [docs/identity-authority.mdx](docs/identi
 [docs/channels-and-permissions.mdx](docs/channels-and-permissions.mdx); the threat model is
 [docs/security.mdx](docs/security.mdx).)*
 
-- **Account = space, user = agent.** A space is one NATS account. The **broker's** operator signs
+- **Account = space, user = agent.** A space is one NATS account. A space that serves an endpoint whose
+  requests the broker attributes has a second one, the request account, which holds no user of a
+  member (§13.2). The **broker's** operator signs
   the account; an account signing key mints per-agent user JWTs. A broker (one nats-server trust
   root: one operator, one system account) MAY host several spaces — one account per space, every
   account signed by that one operator. Broker trust is therefore per-broker, never per-space: a
@@ -3531,6 +3533,38 @@ narrow a request the subject already routed, and attribution still comes from th
 a refusal attributed to the very incarnation the caller bound is incoherent and MUST be rejected
 (`internal`) rather than honored. A responder that does not implement the fence ignores the field
 (§5) and executes; the caller-side check remains the only protection in that skewed pair.
+
+**A publisher stated by the broker.** The caller triple in a request subject is forge-locked for
+what a client publishes, because the client's grant allows only its own. An endpoint whose section
+requires more takes its requests through a **request account** and runs one only when the broker states
+that a client connection of the caller's principal published it:
+
+- The request account is a second NATS account of the space, signed by the broker's operator. It
+  exports the endpoint's request subjects, every `one`, `all` and `inst` form on both rails, as a
+  private service. It has no JetStream, no leaf node and no import. Its only users are the endpoint's
+  serving instances, each with a **request credential** that subscribes the instance's serve rows
+  (§13.9) and publishes nothing.
+- The space's data account imports that service on the same subjects with `share` set. It MUST NOT
+  import any other service: the broker keeps the header of a message that came through an earlier import.
+- The serving instance subscribes requests in the request account alone, and publishes replies in the
+  data account. A caller's subjects, grants and reply rail do not change.
+- For each request the instance MUST check the broker's header `Nats-Request-Info` before it reads the
+  body. There is exactly one, and it parses. Its `kind` is `Client`, its `acc` is the space's data
+  account, and it has no `svc`. Its principal is the owner and actor in the request subject: the one
+  `principal:` tag in `tags` of a credential the space's signer minted, or the dash-form (§2) in `user`
+  of one the auth callout issued. If both are there, they agree.
+- A request that fails one of these checks MUST NOT run and gets no reply, because the broker statement
+  did not establish the named caller as publisher.
+- The header does not carry the lifecycle UID or the generation. The caller's publish grant pins them,
+  and the broker checks that grant before the import. The endpoint still checks that the lifecycle is
+  the live one.
+- The broker MUST be one that replaces such a header when a client sends it: nats-server 2.12.6 or
+  later. On an earlier one, or without the import, the endpoint MUST refuse to serve. It MUST NOT take
+  requests in the data account instead.
+- Registering the endpoint again ends every request credential issued before. A registration that cannot
+  confirm this at the broker MUST fail.
+
+An open mesh has no accounts, so no endpoint there has this property.
 
 The **caller's** process epoch is
 deliberately NOT encoded in the rails: reply consumption binds to the requesting process
@@ -9267,8 +9301,12 @@ as revision 2, whether or not `accept` is sent. No command is added and no capab
 Revision 2 callers are unchanged on a store without the direct path. On a direct store they are
 refused by name, never served through the server.
 
+**Revision 4 (contract note).** The schemas of revision 4 bound `size` and `offset` only as integers of at
+most 2^53 - 1. How large an artifact may be is not part of the contract: the server refuses one it cannot take
+at `put-begin`. No command is added and no capability changes.
+
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
-constant: cluster URN `ai.cotal.artifacts`, revision 3, every input schema closed. Every command is
+constant: cluster URN `ai.cotal.artifacts`, revision 4, every input schema closed. Every command is
 ephemeral and untargeted. The reference serves it from the delivery daemon, only when asked
 (`cotal up --serve artifacts`); a daemon not asked serves nothing new.
 
@@ -9282,6 +9320,10 @@ ephemeral and untargeted. The reference serves it from the delivery daemon, only
 | `list` | `{channel, limit?, after?}` | `{rows, next?}` | yes |
 | `confirm-attach` | `{digest, channel, seq}` | `{}` | no |
 | `pin` | `{digest, channel}` | `{}` | no |
+
+**Requests.** Every command runs only for a publisher the broker states (§13.2). The reference makes the
+space's request account when the space first serves this endpoint, and ends a bind that no request of the
+space has reached within 60 seconds.
 
 **Callers.** An agent holds the request rows for these commands only when minted with the capability
 token `artifacts`; no agent's baseline credential carries them, and no grant is made implicitly. A
@@ -9364,19 +9406,24 @@ direct store:
   this space's store needs a client that uploads directly; nothing was staged`. With it, the server
   writes the upload's record before it signs, and the reply carries `upload: {url, headers,
   expiresAt}`: one PUT, with the declared SHA-256, the length, create-only and
-  `content-type: application/octet-stream` signed in.
+  `content-type: application/octet-stream` signed in. The per-artifact limit is the store's own, the
+  largest object that one PUT and one copy can make. The bound on the bytes a lifecycle has staged does not
+  apply, because the server holds none of them; the bound on the number of its uploads does.
 - `put-chunk` is refused: `put-chunk: this space's store takes uploads directly; nothing was staged`.
 - `put-commit` asks the store for its own record of the upload and commits only when it holds a
-  full-object SHA-256 equal to the declared digest and the declared length. A missing upload while its
-  link may still be used is `put-commit: the upload has not arrived at the store; send it, then commit
+  full-object SHA-256 equal to the declared digest and the declared length. While a request on its link may
+  still land, a missing upload is `put-commit: the upload has not arrived at the store; send it, then commit
   again` (`not-executed`), and the upload stays open. An ambiguous answer is `put-commit: the store did
   not answer; retry` (`not-executed`). A mismatch is a named refusal (`… the store holds <n> bytes, not
   the declared <m>`, `… the store recorded no SHA-256 for the upload`, `… the store did not record a
   full-object SHA-256 for the upload`, `… the store does not hold the declared bytes`), the upload
-  ends, and the refusal carries `outcome: unknown` because that is a write. The uploaded object is
-  removed only once its link can no longer start a request, so the link cannot store it again. A store-side `412` or a
+  ends, and the refusal carries `outcome: unknown` because that is a write. When an upload ends, the server
+  empties its uploaded object, and removes the object's key only once no request on the link can land, so the
+  link cannot store the bytes again. An ended upload whose bytes the server could not remove counts for the bound
+  on the number of the lifecycle's uploads until they are gone, or until the space changes its store. A store-side `412` or a
   lost reply to the PUT is not proof of anything: only the store's record decides. A commit retried
-  after a lost reply returns the same `{digest, size}` for at least 7 days. Possession is written only
+  after a lost reply returns the same `{digest, size}` for at least 7 days, or until the space changes its
+  store. Possession is written only
   after the server read back a durable copy of this caller's own upload with the declared SHA-256.
 - `fetch-chunk` without `accept: ["link"]` is refused after the read check: `fetch-chunk: this
   space's store needs a client that downloads directly`. With it, the reply is `{link: {url, headers,
@@ -9409,8 +9456,10 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
 
 **Operator reads (delivery-admin).** All are read-only, on the delivery-admin rail, for `{endpoint:
 "artifacts"}`:
-- `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. On a direct store, `state`
-  carries `proofFailed: boolean`, true while the bound store's last daily proof failed.
+- `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. `state` carries `reached:
+  boolean`, true once a request whose publisher the broker stated has arrived since this bind. On a
+  direct store it also carries `proofFailed: boolean`, true while the bound store's last daily proof
+  failed.
 - `artifactHolders` answers, from a scan made for the request by the server that holds the space's
   lease, `{marker: {configId, generation} | null, live, capped, consistent, serving}`, with `refused`
   set to the reason only while nothing serves because the last bind was refused. `live` counts live rows as above, at most a bound, with `capped`
@@ -12007,6 +12056,10 @@ single-function profiles, each granting only the verbs its function needs and no
   completeness-proven scans, flow control, and value publishes for deletes and tombstones; on the
   object store: `STREAM.INFO` and `STREAM.PURGE`. No message get or direct get anywhere and no `$O`
   publish, so it reads no object bytes. Never issuable to a peer.
+- request credential (draft): the one kind of user in a space's request account (§13.2), held by the
+  daemon that serves the endpoint. It subscribes the serve rows of its instance's commands and
+  `describe`, publishes nothing and expires after 24 hours. It holds no row in the data account. Never
+  issuable to a peer.
 - `membership-rw`: the derived channel-membership graph feed reader/writer.
 - `operator`, `purger`, `teardown`, `channel-writer`, `control-caller-*`, `deployer`, `probe`: the
   human-CLI and maintenance surfaces, each scoped to its verbs. `teardown` also lists stream names,
@@ -12114,6 +12167,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-23 | **An artifact as large as the store takes (§13.23), additive.** The `artifacts` cluster advances to revision 4, which bounds `size` and `offset` only as integers of at most 2^53 - 1. On a store that takes bytes directly, the per-artifact limit is the store's own, and the per-lifecycle bound on staged bytes does not apply. A server that holds an upload itself keeps both of its limits. |
 | 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |
 | 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 18. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, first OpenCode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
 | 2026-12-19 | **The auth service sweeps expired sessions, and the ledger's store is named correctly (§13.6, §13.9, §13.12).** The session ledger lives in the dedicated `cotal_sessions_<space>` store, which §13.9 and §13.12 named as the auth store; the store table gains its row and the auth store's row no longer claims the family. The expiry sweep is the auth service's, not the serving manager's, because a manager that crashed is exactly the case the sweep exists for. It walks `session.>` with the leader-served `STREAM.MSG.GET` and holds no consumer on that stream in any form, re-reads each key before it acts, pins each write to the revision it read, revokes a credential before it marks the row, and never deletes a row: a deletion marker under `session.>` is corruption and is reported, because a deleted row takes both credential ids with it. The idle-work census reads the same store the same way. |

@@ -3,10 +3,15 @@
  *  outlasts its bound is answered at once, while the fence stays with the unfinished check until it settles, so a
  *  late answer is aborted exactly once by its own owner; a held handoff with no commit is released when its time
  *  runs out. */
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import * as retainStopModule from "../daemon/retain-stop.js";
 import type { DaemonResponse, DaemonStatus } from "../daemon/protocol.js";
 import { createSuite } from "./sentinel.mjs";
+import { retainAdmission, retainedStopActivity, RetainStopBusy } from "../daemon/retain-admission.js";
 
 const { check, finish } = createSuite();
 const { createRetainStop } = retainStopModule;
@@ -36,7 +41,7 @@ function service(opts: { prepare: () => Promise<boolean>; verify?: () => Promise
     holdSeats: async () => { calls.push("hold-seats"); },
     releaseSeats: async () => { calls.push("release-seats"); },
     status, refused: () => {}, log: () => {},
-    // The op runs only on Windows; this suite drives it on any host through the injected platform.
+    // This suite drives the op on any host through the injected platform.
     platform: "win32",
     ...opts.limits,
   } as Deps;
@@ -47,15 +52,101 @@ function service(opts: { prepare: () => Promise<boolean>; verify?: () => Promise
     const connection = op.connection({}, opts.observe ?? (async () => ({ state: "owned" as const })), () => gone, async (frame: DaemonResponse) => { frames.push(frame as unknown as Frame); });
     return {
       frames,
-      probe: (id: string) => connection.handle({ id }),
+      probe: (id: string, holdChanges?: true) => connection.handle({ id, ...(holdChanges ? { holdChanges } : {}) }),
       commit: (id: string) => connection.handle({ id, commit: true }),
       close: () => { gone = true; connection.closed(); },
     };
   };
-  return { calls, open, count: (name: string) => calls.filter(call => call === name).length };
+  return { calls, open, closing: () => op.closing(), count: (name: string) => calls.filter(call => call === name).length };
 }
 
 const reply = (frames: Frame[], id: string) => frames.find(frame => frame.id === id);
+
+if (process.platform !== "linux") console.log("  SKIP native ownership import: Linux only");
+else {
+  const home = mkdtempSync(join(tmpdir(), "retain-ownership-"));
+  try {
+    mkdirSync(join(home, "daemon"), { mode: 0o700 });
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "NODE_OPTIONS"));
+    const entry = new URL("../dist/cotal.js", import.meta.url);
+    const install = new URL("../dist/daemon/install.js", import.meta.url);
+    const probe = join(home, "ownership.mjs");
+    writeFileSync(probe, `
+      import assert from "node:assert/strict";
+      import { once } from "node:events";
+      import { Worker } from "node:worker_threads";
+      const entry = ${JSON.stringify(fileURLToPath(entry))};
+      const identity = { logicalEntry: entry, loadedEntry: entry };
+      Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), { value: Object.freeze(identity) });
+      process.env.COTAL_DAEMON_NATIVE_SERVICE = "1";
+      process.env.COTAL_HOME = ${JSON.stringify(home)};
+      const { observeDaemonOwnedService } = await import(${JSON.stringify(install.href)});
+      const observed = await observeDaemonOwnedService(${JSON.stringify({ state: join(home, "daemon"), lock: join(home, "daemon", "daemon.lock"), socket: join(home, "daemon.sock") })});
+      assert.deepEqual(observed, { state: "unknown", reason: "observation-failed" });
+      const worker = new Worker(\`
+        const { workerData } = require("node:worker_threads");
+        Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), { value: Object.freeze(workerData.identity) });
+        process.argv[1] = workerData.entry;
+        import(workerData.url);
+      \`, { eval: true, execArgv: [], workerData: { identity, entry, url: ${JSON.stringify(entry.href)} } });
+      await assert.rejects(once(worker, "exit"), /Cannot redefine property: Symbol\\(cotal\\.execution\\.identity\\)/);
+    `, { mode: 0o600 });
+    const child = spawnSync(process.execPath, [probe], { env: { ...env, HOME: home }, encoding: "utf8", timeout: 15_000 });
+    check("native ownership loads without bootstrapping the CLI inside its worker", child.status === 0, child.stderr || child.error?.message);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+}
+
+{
+  type Request = Parameters<typeof retainedStopActivity>[0];
+  const reads = ["status", "status-watch", "spaces", "service-status", "service-disconnect-review", "logout-review", "agent-app-versions", "agent-apps", "name"] as const;
+  const writes = [{ op: "spaces", refresh: true }, { op: "agent-apps", refresh: true }, { op: "name", name: "changed" }, { op: "daemon-stop", commit: true }];
+  check("the shared Linux handover classification lets reads through and fences refreshes and stop",
+    reads.every(op => retainedStopActivity({ op } as Request) === null) && writes.every(req => retainedStopActivity(req as Request) !== null));
+}
+
+for (const [op, words] of [["login-start", "signing in"], ["register", "registering a space"], ["space-intent", "changing a space connection"],
+  ["service-disconnect", "disconnecting a space"], ["connectors-repair", "repairing connectors"], ["agent-app-install", "installing an agent app"], ["update-check", "checking for updates"]] as const) {
+  const admission = retainAdmission();
+  const work = deferred<void>();
+  let releases = 0;
+  const s = service({ prepare: async () => true, limits: { platform: "linux", async holdChanges() {
+    admission.hold();
+    return async () => { releases++; admission.release(); };
+  } } });
+  const request = { op, id: "work" } as Parameters<typeof admission.track>[0];
+  let replies = 0;
+  const connection = { write: async () => {}, replyTask() { replies++; } } as unknown as Parameters<typeof admission.track>[1];
+  admission.track(request, connection, (_request, accepted) => {
+    if (op === "login-start") accepted.background!(work.promise);
+    else accepted.replyTask(work.promise);
+  });
+  if (op === "login-start") check("a tracked device sign-in does not register a finite reply on the connection", replies === 0);
+  const busy = s.open();
+  busy.probe("busy");
+  await pause(15);
+  const response = reply(busy.frames, "busy");
+  check(`Linux refuses while ${op} is accepted`, response?.error?.code === "HANDOFF_BUSY" && response.error.message.includes(words) && s.count("prepare") === 0, response);
+  work.resolve();
+  await pause(15);
+  const available = s.open();
+  available.probe("available");
+  await pause(15);
+  let admitted = false;
+  admission.track(request, connection, () => { admitted = true; });
+  available.close();
+  await pause(15);
+  let reopened = false;
+  admission.track(request, connection, () => { reopened = true; });
+  check(`Linux ${op} control holds then reopens admission`, reply(available.frames, "available")?.ok === true && !admitted && reopened && releases === 1 && s.count("close") === 0, { releases, admitted, reopened });
+}
+
+{
+  const s = service({ prepare: async () => true, limits: { platform: "linux", holdChanges: async () => { throw new RetainStopBusy("working on an update"); } } });
+  const a = s.open();
+  a.probe("updater");
+  await pause(15);
+  check("Linux refuses a busy automatic updater", reply(a.frames, "updater")?.error?.code === "HANDOFF_BUSY" && s.count("hold-seats") === 0, a.frames);
+}
 
 {
   const s = service({ prepare: async () => true, verify: () => new Promise<boolean>(() => {}), limits: { commitBoundMs: 50 } });
@@ -168,13 +259,66 @@ const reply = (frames: Frame[], id: string) => frames.find(frame => frame.id ===
 }
 
 {
-  const s = service({ prepare: async () => true, limits: { platform: "linux" } });
+  const s = service({ prepare: async () => true, limits: { platform: "darwin" } });
   const a = s.open();
   a.probe("p");
   await pause(50);
   const answer = reply(a.frames, "p");
-  check("P1: on any platform but Windows the probe is refused HANDOFF_UNAVAILABLE by name, before any check of the Managers",
-    answer?.ok === false && answer.error?.code === "HANDOFF_UNAVAILABLE" && /only on Windows/.test(answer.error.message) && s.count("prepare") === 0, { answer, calls: s.calls });
+  check("P1: macOS refuses HANDOFF_UNAVAILABLE before checking the Managers when the service can't hold changes",
+    answer?.ok === false && answer.error?.code === "HANDOFF_UNAVAILABLE" && /cannot hold changes/.test(answer.error.message) && s.count("prepare") === 0, { answer, calls: s.calls });
+}
+
+for (const stopped of [true, false]) {
+  let changes = "free";
+  const s = service({ prepare: async () => true, limits: { platform: "darwin", holdMs: 500, holdChanges: async () => { changes = "held"; return async () => { changes = "free"; }; } } });
+  const a = s.open();
+  a.probe("p");
+  await pause(50);
+  const verified = s.count("verify");
+  a.commit("c");
+  await pause(1000);
+  check(`P2: a macOS commit checks the Managers again, leaves the service running and keeps the hold past its time (${stopped ? "then stopped by launchd" : "then the requester leaves"})`,
+    reply(a.frames, "p")?.ok === true && reply(a.frames, "c")?.ok === true && s.count("verify") === verified + 1 && changes === "held" && s.count("close") === 0 && s.count("release-seats") === 0 && s.count("abort") === 0, { frames: a.frames, calls: s.calls, changes });
+  if (stopped) s.closing();
+  a.close();
+  await pause(50);
+  if (stopped) check("P3: a stop that keeps the Managers commits the hold, so the closing connection gives no seat back",
+    s.count("release-seats") === 0 && s.count("abort") === 0 && changes === "held", { calls: s.calls, changes });
+  else check("P3 control: without a stop, the closing connection gives everything back",
+    s.count("release-seats") === 1 && s.count("abort") === 1 && changes === "free", { calls: s.calls, changes });
+}
+
+{
+  let changes = "free";
+  const s = service({ prepare: async () => true, limits: { platform: "darwin", holdMs: 50, holdChanges: async () => { changes = "held"; return async () => { changes = "free"; }; } } });
+  const a = s.open();
+  a.probe("p");
+  await pause(200);
+  const free = changes;
+  a.commit("c");
+  await pause(50);
+  const commit = reply(a.frames, "c");
+  check("P4: a macOS hold that ran out takes changes again, and its late commit is refused HANDOFF_NOT_HELD",
+    reply(a.frames, "p")?.ok === true && free === "free" && commit?.ok === false && commit.error?.code === "HANDOFF_NOT_HELD" && changes === "free" && s.count("close") === 0, { frames: a.frames, calls: s.calls, changes });
+}
+
+for (const asked of [true, false]) {
+  let changes = "free";
+  const s = service({ prepare: async () => true, limits: { platform: "win32", holdChanges: async () => { changes = "held"; return async () => { changes = "free"; }; } } });
+  const a = s.open(), b = s.open();
+  a.probe("p", asked || undefined);
+  await pause(50);
+  b.probe("q", asked || undefined);
+  await pause(50);
+  const second = reply(b.frames, "q")?.error?.code, checks = s.count("verify");
+  if (asked) check("P5: on Windows a requester that asks for it holds changes too, checks the Managers again and makes another one wait",
+    reply(a.frames, "p")?.ok === true && changes === "held" && checks === 1 && second === "HANDOFF_BUSY", { frames: a.frames, second, calls: s.calls, changes });
+  else check("P5 control: on Windows setup's request leaves changes alone",
+    reply(a.frames, "p")?.ok === true && changes === "free" && checks === 0 && second === "HANDOFF_UNAVAILABLE", { frames: a.frames, second, calls: s.calls, changes });
+  a.commit("c");
+  await pause(50);
+  check(`P6: a commit on Windows closes the service with every hold kept (${asked ? "with" : "without"} changes held)`,
+    reply(a.frames, "c")?.ok === true && s.count("close") === 1 && s.count("release-seats") === 0 && changes === (asked ? "held" : "free"), { frames: a.frames, calls: s.calls, changes });
 }
 
 finish();

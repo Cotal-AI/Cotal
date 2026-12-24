@@ -222,6 +222,54 @@ switch (args.slice(0, 3).join(" ")) {
       assert.ok(!row().text.includes(config));
     } finally { rmSync(executable, { force: true }); }
   });
+  // A chat's server and helpers can run on another Node than the CLI, so the app that owns the CLI's Node can be replaced.
+  if (process.platform !== "win32") await check("a separate chat Node runs the server and helpers, the CLI keeps its own, and a second refresh changes nothing", async () => {
+    const f = fixture("chat-node", true);
+    const market = join(process.env.COTAL_HOME!, "claude-plugin"), plugin = join(market, "cotal"), config = join(f.config, ".claude.json"), executable = join(emptyBin, "claude");
+    const cotal = [process.execPath, join(root, "cotal.js")], node = join(root, "chat-node");
+    mkdirSync(f.config, { recursive: true });
+    mkdirSync(f.plugins, { recursive: true });
+    writeFileSync(f.records, JSON.stringify({ plugins: { "cotal@cotal-mesh": [{ scope: "user" }] } }));
+    writeFileSync(config, "{}");
+    const calls = join(f.home, "calls");
+    writeFileSync(executable, `#!${process.execPath}
+import { appendFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(calls)}, args.join(" ") + "\\n");
+switch (args.slice(0, 3).join(" ")) {
+  case "--version": console.log("2.0.0"); break;
+  case "plugin list --json": console.log(JSON.stringify([{ id: "cotal@cotal-mesh", scope: "user", enabled: true, readFromFolder: ${JSON.stringify(plugin)} }])); break;
+  case "plugin marketplace list": console.log(JSON.stringify([{ name: "cotal-mesh", source: "directory", path: ${JSON.stringify(market)} }])); break;
+  case "plugin marketplace add": case "plugin marketplace update": break;
+  case "mcp remove --scope": writeFileSync(${JSON.stringify(config)}, "{}"); break;
+  case "mcp add --scope": writeFileSync(${JSON.stringify(config)}, JSON.stringify({ mcpServers: { cotal: { command: args[6], args: args.slice(7) } } })); break;
+  default: process.exit(1);
+}
+`, { mode: 0o700 });
+    const read = (...path: string[]) => JSON.parse(readFileSync(join(...path), "utf8"));
+    const named = () => ({ server: read(plugin, ".mcp.json").mcpServers.cotal.command, user: read(config).mcpServers.cotal.command, record: read(plugin, "dist", "cli.json"),
+      hooks: [...new Set(readFileSync(join(plugin, "hooks", "hooks.json"), "utf8").match(/'[^']+' \\"\$\{CLAUDE_PLUGIN_ROOT\}\/dist\/hook\.cjs/g)?.map((text) => text.split("'")[1]))] });
+    try {
+      await claudeSetupProvider.refresh!.run({ cotal, chatNode: () => node });
+      assert.deepEqual(named(), { server: node, user: node, record: { argv: cotal, node }, hooks: [node] });
+      writeFileSync(calls, "");
+      await claudeSetupProvider.refresh!.run({ cotal, chatNode: () => node });
+      assert.doesNotMatch(readFileSync(calls, "utf8"), /^(?:plugin update|mcp (?:add|remove))/m);
+      const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
+      const rows = claudeSetupProvider.status!({ version, skillsRemedy: "" }).filter((row) => row.action === "connector");
+      assert.deepEqual(rows.map((row) => row.state), ["ok", "ok"]);
+      // A Node that can't be trusted stops setup and refresh before they change anything. Neither uses the CLI's own instead.
+      writeFileSync(calls, "");
+      const refused = { cotal, chatNode: () => { throw new Error("the private Node was refused"); } };
+      for (const action of [claudeSetupProvider.refresh!, claudeSetupProvider.connector!])
+        await assert.rejects(async () => action.run(refused), /the private Node was refused/, action.name);
+      assert.deepEqual(named(), { server: node, user: node, record: { argv: cotal, node }, hooks: [node] });
+      assert.doesNotMatch(readFileSync(calls, "utf8"), /^(?:plugin (?:install|update|marketplace (?:add|update))|mcp (?:add|remove))/m);
+      // Control: without a separate Node every file names the CLI's own, and the record says nothing of another.
+      await claudeSetupProvider.refresh!.run({ cotal });
+      assert.deepEqual(named(), { server: process.execPath, user: process.execPath, record: { argv: cotal }, hooks: [process.execPath] });
+    } finally { rmSync(executable, { force: true }); }
+  });
   if (process.platform !== "win32" && process.getuid?.() !== 0) await check("a read-only or broken-link Cotal marketplace defers refresh and fails explicit setup while 0400 lock files are reclaimed", async () => {
     for (const [pluginId, expected] of [
       ["cotal@cotal-mesh", "Claude integration refresh"],
