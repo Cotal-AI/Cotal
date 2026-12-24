@@ -116,7 +116,7 @@ async function runCell(label: Cell, registry: string) {
   const cotal = async <T>(verb: string, args: string[] = [], startMayStillBePending = false): Promise<T | undefined> => {
     const result = await exec(cli, ["daemon", verb, "--daemon-home", daemonHome, ...args, "--json"], { cwd: root, env, timeout: 160_000 })
       .then(({ stdout }) => ({ stdout, code: 0 }), error => ({ stdout: String(error.stdout ?? ""), code: error.code as string | number | undefined }));
-    const doc = JSON.parse(result.stdout || "{}") as { result: T; outcome?: string; error?: { code?: string; cause?: { code?: string } } };
+    const doc = JSON.parse(result.stdout || "{}") as { result: T; outcome?: string; error?: { code?: string; message?: string; cause?: { code?: string } } };
     if (startMayStillBePending && doc.error?.code === "OPERATION_UNKNOWN" && existsSync(source)) {
       // The client has a shorter deadline than Type=notify. Observe the submitted job without starting it again.
       const deadline = Date.now() + 40_000;
@@ -127,7 +127,7 @@ async function runCell(label: Cell, registry: string) {
         await delay(500);
       }
     }
-    assert.equal(result.code, 0, `${manager} daemon ${verb}: ${doc.error?.code ?? "no result"}/${doc.error?.cause?.code ?? ""}`);
+    assert.equal(result.code, 0, `${manager} daemon ${verb}: ${doc.error?.code ?? "no result"}/${doc.error?.cause?.code ?? ""}: ${doc.error?.message ?? ""}`);
     assert.equal(doc.outcome, "ok", `${manager} daemon ${verb}: ${doc.error?.code ?? "no result"}/${doc.error?.cause?.code ?? ""}`);
     return doc.result;
   };
@@ -362,12 +362,23 @@ async function runCell(label: Cell, registry: string) {
       await install(versions[1]);
       if (manager === "pnpm") {
         // pnpm can move the CLI to a new physical global-store path; Repair rebinds the installed unit.
-        const plan = (await cotal<{ digest: string; steps: { step: string; consent?: string; keepsAgents?: true }[] }>("repair"))!;
-        const takeover = plan.steps.find(step => step.step === "service-owner");
-        assert.equal(takeover?.consent, "takeover");
-        // This unit has a systemd override, so the plan must be the one that can run: it stops the Manager and says so.
-        assert.equal(takeover?.keepsAgents, undefined, "a service with a systemd override can't be moved in place");
-        await cotal("repair", ["--apply", plan.digest, "--yes"]);
+        const moveHere = async () => {
+          const plan = (await cotal<{ digest: string; steps: { step: string; consent?: string; keepsAgents?: true }[] }>("repair"))!;
+          const takeover = plan.steps.find(step => step.step === "service-owner");
+          assert.equal(takeover?.consent, "takeover", `Repair's plan: ${JSON.stringify(plan.steps)}`);
+          // This unit has a systemd override, so the plan must be the one that can run: it stops the Manager and says so.
+          assert.equal(takeover?.keepsAgents, undefined, "a service with a systemd override can't be moved in place");
+          await cotal("repair", ["--apply", plan.digest, "--yes"]);
+        };
+        // The service checks for an update about half a minute after it starts. Repair then changes nothing and asks to try again.
+        for (let tries = 0; ; tries++) {
+          try { await moveHere(); break; }
+          catch (error) {
+            if (tries === 5 || !String(error).includes("Wait for it to finish, then try again.")) throw error;
+            console.log(`pnpm Repair, try ${tries + 1}: the service is busy`);
+            await delay(1000);
+          }
+        }
       } else {
         await systemctl(["restart", unit]);
       }
