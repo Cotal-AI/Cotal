@@ -164,6 +164,8 @@ pub enum DesktopRequest {
     Disconnect {
         space: String,
         #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
         reviewed: Option<ReviewedDisconnect>,
     },
     #[serde(rename = "service-disconnect-review")]
@@ -280,6 +282,8 @@ struct ReviewedSpace {
 pub struct ReviewedDisconnect {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     agents: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+    custody: Option<String>,
 }
 
 fn validate_reviewed_agents(agents: &[String]) -> Result<(), String> {
@@ -446,6 +450,17 @@ impl DesktopRequest {
                 return Err("The removal request is too large.".into());
             }
             if let Some(agents) = &reviewed.agents { validate_reviewed_agents(agents)?; }
+            if let Some(custody) = &reviewed.custody {
+                if custody.len() != 64 || !custody.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+                    return Err("Invalid custody in space removal review.".into());
+                }
+            }
+        }
+        if let Self::Disconnect { provider: Some(provider), .. } = self {
+            let url = browser_url(provider)?;
+            if provider.len() > 2048 || url.query().is_some() || url.fragment().is_some() {
+                return Err("Invalid provider in space removal request.".into());
+            }
         }
         if let Self::Logout { reviewed: Some(reviewed), .. } = self {
             // Same line limit as the bundled command's stdin reader, including its newline.
@@ -764,6 +779,8 @@ mod tests {
         use serde_json::json;
         assert_native_logout_forwards(json!({"op":"service-disconnect-review","space":"team"}));
         assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team"}));
+        assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team","provider":"https://cotal.cloud/api/auth","reviewed":{"agents":[]}}));
+        assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team","provider":"https://cotal.cloud/api/auth","reviewed":{"agents":[],"custody":"a".repeat(64)}}));
         for agents in [json!(null), json!([]), json!(["uid_writer"])] {
             assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team","reviewed":{"agents":agents}}));
         }
@@ -771,7 +788,10 @@ mod tests {
             json!({"op":"service-disconnect-review","space":"team","reviewed":{}}),
             json!({"op":"service-disconnect","space":"team","reviewed":null}),
             json!({"op":"service-disconnect","space":"team","reviewed":{}}),
+            json!({"op":"service-disconnect","space":"team","provider":null}),
+            json!({"op":"service-disconnect-review","space":"team","provider":"https://cotal.cloud/api/auth"}),
             json!({"op":"service-disconnect","space":"team","reviewed":{"agents":null,"space":"team"}}),
+            json!({"op":"service-disconnect","space":"team","reviewed":{"agents":[],"custody":null}}),
         ] {
             assert!(serde_json::from_value::<DesktopRequest>(input).is_err());
         }
