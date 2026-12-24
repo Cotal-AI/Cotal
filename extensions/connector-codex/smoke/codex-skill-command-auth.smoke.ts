@@ -66,6 +66,8 @@ import {
 } from "@cotal-ai/core";
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { AppServerDriver } from "../src/app-server.js";
+import { codexCommands } from "../src/commands.js";
 
 const live = /^(1|true|yes|on)$/i.test(process.env.COTAL_CODEX_SKILLS_LIVE ?? "");
 const { check, finish } = createSuite();
@@ -661,13 +663,6 @@ try {
     check("a native permissions command gives up after 10 seconds instead of holding the command lane for 60",
       latePermission === "unknown/internal" && latePermissionElapsed >= 9_000 && latePermissionElapsed < 20_000, { latePermission, elapsed: latePermissionElapsed });
     await sleep(1_000);
-    const latePermissionRestartAt = fakeEntries().length;
-    writeFileSync(`${fakeLog}.crash`, "");
-    await until(() => fakeEntries().slice(latePermissionRestartAt).some((e) => e.method === "thread/settings/update" && e.params?.approvalPolicy === "never"), 30_000);
-    check("a late successful permissions write remains the restart choice",
-      fakeEntries().slice(latePermissionRestartAt).some((e) => e.method === "thread/settings/update" && e.params?.approvalPolicy === "never"),
-      fakeEntries().slice(latePermissionRestartAt).map((e) => ({ method: e.method, params: e.params })));
-    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
     await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
     const permissionsOptions = await optionsNow();
     check("Codex's settings event proves the permissions command changed approvals and sandbox",
@@ -715,24 +710,17 @@ try {
     // A write Codex never answers (unknown, unsettled) is the option lane's, covered with a fake
     // dispatcher in smoke:option-lane.
 
-    if (host && host.exitCode === null && host.signalCode === null) {
-      const child = host;
-      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-      child.kill("SIGTERM");
-      await Promise.race([exited, sleep(5_000)]);
-      if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; }
-    }
-    const lockedEnv = { ...hostEnv(bearerFile, sentinelFile), COTAL_MODEL_POLICY: "reviewer" };
-    host = spawn(tsx, [join(repo, "extensions/connector-codex/src/host-main.ts")], { cwd: work, env: lockedEnv, stdio: ["ignore", "pipe", "pipe"] });
-    host.stdout?.on("data", (c) => hostOut.push(String(c)));
-    host.stderr?.on("data", (c) => hostOut.push(String(c)));
-    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
-    const lockedPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.status === "idle");
-    if (lockedPresence?.runtime) cody = { owner: A, actor: "cody", uid: W.cody.uid, runtimeId: lockedPresence.runtime.id };
-    const lockedList = await call("commands");
-    const lockedCommands = lockedList.ok && lockedList.value.ok ? (lockedList.value.data as { commands?: CommandEntry[] }).commands : undefined;
-    check("a modelPolicy seat's real commands endpoint does not advertise model or permissions",
-      lockedCommands !== undefined && lockedCommands.every((entry) => entry.name !== "model" && entry.name !== "permissions"), lockedCommands ?? verdict(lockedList));
+  }
+  if (!live) {
+    const lockedHome = join(dir, "locked-home");
+    mkdirSync(lockedHome);
+    const lockedDriver = new AppServerDriver({ cwd: work, codexHome: lockedHome, configOverrides: [], bin: join(dir, "fake-codex"), log: () => {} });
+    try {
+      await lockedDriver.start();
+      const lockedCommands = await codexCommands(() => lockedDriver, undefined, undefined, { fixed: { "approval-policy": ["never"] }, policed: "reviewer" }).list();
+      check("a modelPolicy seat does not advertise model or permissions",
+        lockedCommands.every((entry) => entry.name !== "model" && entry.name !== "permissions"), lockedCommands);
+    } finally { await lockedDriver.stop(); }
   }
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);

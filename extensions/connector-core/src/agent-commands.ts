@@ -180,7 +180,7 @@ export interface CommandQueue {
   /** The next one is the owner's `turn-now` words, which go before any waiting message too. */
   readonly ownerFirst: boolean;
   /** Whether the next queued entry is expected to start a harness turn. */
-  readonly nextStartsTurn: boolean;
+  nextStartsTurn(): boolean;
   /** Take the oldest queued command and hand it to the dispatcher. At most one is taken at a time. A
    *  call made while another call's take is in flight takes nothing: it answers when that take settles,
    *  `empty` if nothing is queued then, else `busy`, and the connector checks the harness is free
@@ -598,10 +598,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     get ownerFirst() {
       return order.priority.length > 0;
     },
-    get nextStartsTurn() {
-      const job = queued()[0]?.job;
-      return !job || "turn" in job || dispatcher?.startsTurn?.(job.command) !== false;
-    },
+    nextStartsTurn: () => { const job = queued()[0]?.job; return !job || "turn" in job || dispatcher?.startsTurn?.(job.command) !== false; },
     dispatchNext: gate,
     closed: () => closed,
     onClosed: (changed) => { onClosed = changed; },

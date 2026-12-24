@@ -675,9 +675,7 @@ export class MeshAgent extends EventEmitter {
     return this.options.commands?.commandIssue?.();
   }
 
-  /** Where this connector's dispatcher holds a turn's images, for a harness that takes no image
-   *  bytes with a prompt. `cotal_turn_images` reads it for the connection it belongs to; a
-   *  connector that hands its harness the images themselves keeps none. */
+  /** Where this connector holds images for a harness that takes no image bytes with a prompt. */
   get turnImages(): TurnImageStore | undefined {
     return this.options.commands?.turnImages;
   }
@@ -686,10 +684,9 @@ export class MeshAgent extends EventEmitter {
   get ownerFirst(): boolean {
     return this.agentEndpoint?.commands.ownerFirst ?? false;
   }
-  get nextCommandStartsTurn(): boolean { return this.agentEndpoint?.commands.nextStartsTurn ?? true; }
-
   /** Hand the oldest waiting command to the connector's dispatcher. Call it only while no turn runs. */
-  dispatchNextCommand(): Promise<CommandDispatch> {
+  dispatchNextCommand(starts?: (value: boolean) => void): Promise<CommandDispatch> {
+    starts?.(this.agentEndpoint?.commands.nextStartsTurn() ?? true);
     return this.agentEndpoint?.commands.dispatchNext() ?? Promise.resolve("empty");
   }
 
@@ -1527,6 +1524,7 @@ export class MeshAgent extends EventEmitter {
   async setActivity(activity: string): Promise<void> { return this.presence.setActivity(activity); }
   async setCondition(condition: PresenceCondition | null): Promise<void> { return this.presence.setCondition(condition); }
   noteActivity(at?: number): void { return this.presence.noteActivity(at); }
-  async setModel(model: string, variant?: string, provider?: string, asSwitch = false): Promise<void> { return asSwitch ? this.presence.switchModel(model, variant) : this.presence.setModel(model, variant, provider); }
+  async setModel(model: string, variant?: string, provider?: string): Promise<void> { return this.presence.setModel(model, variant, provider); }
+  async showModelSwitch(model: string, variant?: string): Promise<void> { return this.presence.switchModel(model, variant); }
   async setCwd(cwd: string): Promise<void> { return this.presence.setCwd(cwd); }
 }

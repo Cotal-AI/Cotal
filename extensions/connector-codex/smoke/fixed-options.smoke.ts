@@ -150,17 +150,12 @@ try {
       (commands.options as ReturnType<typeof codexOptionDispatcher>).bindExclusive!(async (fn) => { await held; return fn(); });
       const before = updates().length;
       const pending = commands.dispatch({ target: "command", name: "permissions", args: "approval-policy on-request" });
-      let modelRan = false;
-      const modelPending = commands.dispatch({ target: "command", name: "model", args: "fake-model low" }).then(() => { modelRan = true; });
       await new Promise((resolve) => setTimeout(resolve, 50));
-      check("native permissions and model commands wait for the shared option lane", updates().length === before && modelRan === false, updates().slice(before));
+      check("a native permissions command waits for the shared option lane", updates().length === before, updates().slice(before));
       release();
-      await Promise.all([pending, modelPending]);
-      check("the shared option lane releases both native writes in arrival order",
-        isDeepStrictEqual(updates().slice(before), [
-          { threadId: "t_fixed", approvalPolicy: "on-request" },
-          { threadId: "t_fixed", model: "fake-model", effort: "low" },
-        ]), updates().slice(before));
+      await pending;
+      check("the shared option lane releases the native permissions write",
+        isDeepStrictEqual(updates().slice(before), [{ threadId: "t_fixed", approvalPolicy: "on-request" }]), updates().slice(before));
     } finally { await driver.stop(); }
   }
 

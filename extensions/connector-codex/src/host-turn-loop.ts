@@ -99,10 +99,12 @@ export class CodexTurnLoop {
     let resolveDrive!: () => void;
     this.driveSettled = new Promise<void>((done) => { resolveDrive = done; });
     this.surfaced = [];
-    this.awaitingTurnEnd = this.agent.nextCommandStartsTurn;
+    let startsTurn = true;
+    const dispatch = this.agent.dispatchNextCommand((value) => { startsTurn = value; });
+    this.awaitingTurnEnd = startsTurn;
     let outcome;
     try {
-      outcome = await this.agent.dispatchNextCommand();
+      outcome = await dispatch;
     } finally {
       this.driving = false;
       resolveDrive();

@@ -109,12 +109,12 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
   const skills = async (): Promise<Map<string, CodexSkill>> => enabledSkills(await host().listSkills());
   const options = codexOptionDispatcher(host, policy);
   const nativeCommand = <T>(fn: () => Promise<T>): Promise<T> => options.exclusive(fn);
-  const permissionsWritable = policy.policed === undefined
-    && ((policy.fixed?.["approval-policy"]?.length ?? 0) > 0 || (policy.fixed?.sandbox?.length ?? 0) > 0);
   return {
     targets: new Set(["skill", "command"]),
     startsTurn: ({ target, name }) => target !== "command" || (name !== CODEX_MODEL.name && name !== CODEX_PERMISSIONS.name),
     async list(): Promise<CommandEntry[]> {
+      const permissionsWritable = policy.policed === undefined
+        && ((policy.fixed?.["approval-policy"]?.length ?? 0) > 0 || (policy.fixed?.sandbox?.length ?? 0) > 0);
       return [CODEX_COMPACT, ...(policy.policed === undefined ? [CODEX_MODEL] : []), ...(permissionsWritable ? [CODEX_PERMISSIONS] : []), ...codexSkillEntries(await host().listSkills())];
     },
     async dispatch({ target, name, args }) {

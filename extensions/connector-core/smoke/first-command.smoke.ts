@@ -332,7 +332,7 @@ mock.timers.reset();
   };
   const lane = createCommandLane(dispatcher, () => {});
   await call(lane, "command", { target: "command", name: "setting" });
-  check("a command declared turnless ends started and returns completed", lane.nextStartsTurn === false && await lane.dispatchNext() === "completed");
+  check("a command declared turnless ends started and returns completed", lane.nextStartsTurn() === false && await lane.dispatchNext() === "completed");
 }
 {
   // A take that fails does not stop the next one.

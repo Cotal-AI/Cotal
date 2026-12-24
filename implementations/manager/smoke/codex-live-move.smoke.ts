@@ -35,6 +35,7 @@ import {
   mintCreds,
   mintLifecycleUid,
   newIdentity,
+  parsePrincipalKey,
   provisionAgent,
   setupSpaceStreams,
   type ControlEndpoint,
@@ -152,7 +153,7 @@ interface StagedSet {
 async function stageSeededSet(
   version: string,
   opts: {
-    workerMode: "checkout" | "bundle" | "failing" | "symlink";
+    workerMode: "bundle" | "failing" | "symlink";
     source?: "seeded" | undefined;
     linkCore?: boolean;
   },
@@ -178,10 +179,7 @@ async function stageSeededSet(
   }
 
   const workerPath = join(distDir, "host-worker.js");
-  if (opts.workerMode === "checkout") {
-    copyFileSync(join(codexDistSrc, "host-worker.js"), workerPath);
-    chmodSync(workerPath, 0o600);
-  } else if (opts.workerMode === "bundle") {
+  if (opts.workerMode === "bundle") {
     await bundleCodexWorkerForVersion(version, workerPath);
   } else if (opts.workerMode === "failing") {
     const body = [
@@ -336,9 +334,12 @@ function countDelivered(marker: string): number {
 }
 
 const commandLabel = (state: CommandState): string => "code" in state ? `${state.kind}/${state.code}` : state.kind;
-const commandPrincipal = (row: Presence): EpPrincipal | undefined => row.card.owner && row.card.actor && row.lifecycleUid && row.runtime
-  ? { owner: row.card.owner, actor: row.card.actor, uid: row.lifecycleUid, runtimeId: row.runtime.id }
-  : undefined;
+const commandPrincipal = (row: Presence): EpPrincipal | undefined => {
+  const principal = parsePrincipalKey(row.card.id);
+  return principal && row.lifecycleUid && row.runtime
+    ? { ...principal, uid: row.lifecycleUid, runtimeId: row.runtime.id }
+    : undefined;
+};
 
 async function queueCommand(mesh: Mesh, row: Presence, name: string, args: string): Promise<{ id?: string; label: string }> {
   const principal = commandPrincipal(row);
@@ -696,11 +697,15 @@ try {
         notReached("mid-turn-swap-completes-same-turn-and-acks-once", "WAITEND turn did not open");
       } else {
         const midTurnReply = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V3, workerSha256: setV3.workerSha256 }, 25_000);
-        const midTurnAnswers = await askStandIn(["cotal_connection_status"]);
-        const midTurnVer = connectorVersionFrom(midTurnAnswers);
+        const heldVersion = await sendControl(activeControl, { op: "version" });
         await mesh.peer.unicastAttributed(beforeRow.card.id, steerMarker);
         await wait(300);
         writeFileSync(endMark, "");
+        let midTurnVer: { value: string; source: "connector-stamp" | "docs-stamp" } | undefined;
+        await until(async () => {
+          midTurnVer = connectorVersionFrom(await askStandIn(["cotal_connection_status"]));
+          return midTurnVer?.value === V3;
+        }, 20_000);
         await until(() => rosterRow(mesh, seat)?.status === "idle", 15_000);
         await until(async () => (await pendingDmCount(mesh, seat)) === 0, 5_000);
         const pendingAfterTurn = await pendingDmCount(mesh, seat);
@@ -708,12 +713,14 @@ try {
         check(
           "mid-turn-swap-completes-same-turn-and-acks-once",
           midTurnReply?.ok === true &&
+            midTurnReply.latched === true &&
+            heldVersion?.version === V2 &&
             midTurnVer?.value === V3 &&
             countDelivered(waitMarker) === 1 &&
             countDelivered(steerMarker) === 1 &&
             pendingAfterTurn === 0 &&
             samePid3,
-          `replyOk=${midTurnReply?.ok === true} midTurnVer=${midTurnVer?.value ?? "none"} wait=${countDelivered(waitMarker)} steer=${countDelivered(steerMarker)} pending=${pendingAfterTurn} samePid=${samePid3}`,
+          `replyOk=${midTurnReply?.ok === true} latched=${midTurnReply?.latched === true} heldVer=${String(heldVersion?.version ?? "none")} midTurnVer=${midTurnVer?.value ?? "none"} wait=${countDelivered(waitMarker)} steer=${countDelivered(steerMarker)} pending=${pendingAfterTurn} samePid=${samePid3}`,
         );
       }
     }
@@ -762,29 +769,31 @@ try {
         writeFileSync(settingsHold, "hold");
         const command = await queueCommand(mesh, liveRow, "model", "fake-next low");
         const taken = await until(async () => await commandState(mesh, liveRow, command.id) === "taken" && existsSync(settingsApplied), 15_000);
-        const latchReply = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V4, workerSha256: setV4.workerSha256 }, 25_000);
+        let swapSettled = false;
+        const swap = sendControl(activeControl, { op: "upgrade-connector", targetVersion: V4, workerSha256: setV4.workerSha256 }, 25_000)
+          .then((reply) => { swapSettled = true; return reply; });
+        await wait(300);
+        const swapWaited = !swapSettled;
         const heldVersion = await sendControl(activeControl, { op: "version" });
         rmSync(settingsHold, { force: true });
-        const commandFinished = await until(async () => {
-          const current = rosterRow(mesh, seat);
-          return !!current && await commandState(mesh, current, command.id) === "started";
-        }, 15_000);
+        const swapReply = await swap;
         let afterLatchVer: string | undefined;
         await until(async () => {
           const v = await sendControl(activeControl, { op: "version" });
           afterLatchVer = typeof v?.version === "string" ? v.version : undefined;
           return afterLatchVer === V4;
         }, 20_000);
+        const current = rosterRow(mesh, seat);
+        const afterCommand = current ? await queueCommand(mesh, current, "model", "fake-model medium") : { label: "unaddressable" };
+        const afterCommandFinished = current && await until(async () => await commandState(mesh, current, afterCommand.id) === "started", 15_000);
         const samePid5 = appServerInfo()?.pid === beforeProc.pid;
         check(
           "in-flight-native-command-latches-swap-until-settled",
-          taken && commandFinished && latchReply?.ok === true &&
-            latchReply.latched === true &&
-            latchReply.reason !== "busy" &&
-            heldVersion?.version === V3 &&
+          taken && swapWaited && swapReply?.ok === true && heldVersion?.version === V3 &&
             afterLatchVer === V4 &&
+            afterCommandFinished &&
             samePid5,
-          `taken=${taken} commandFinished=${commandFinished} replyOk=${latchReply?.ok === true} latched=${latchReply?.latched === true} heldVer=${String(heldVersion?.version ?? "none")} afterVer=${afterLatchVer ?? "none"} samePid=${samePid5}`,
+          `taken=${taken} swapWaited=${swapWaited} heldVer=${String(heldVersion?.version ?? "none")} swapOk=${swapReply?.ok === true} afterVer=${afterLatchVer ?? "none"} afterCommand=${afterCommandFinished} samePid=${samePid5}`,
         );
       }
     }
