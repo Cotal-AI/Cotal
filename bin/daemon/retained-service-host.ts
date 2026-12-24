@@ -24,7 +24,7 @@ export interface MoveHost {
   publish(receipt: UnitReceipt, known: readonly string[]): void;
   /** Publishing left the reviewed run in place. */
   undisturbed(receipt: UnitReceipt, source: string, owner: ServiceProcess, run: ServiceRun): boolean;
-  /** End the held service with its Managers kept. `sent` runs once the end can no longer be taken back. True once it is proven. */
+  /** End the held service with its Managers kept. `sent` runs once nothing can take the end back. True once it is proven. */
   end(commit: (sent: () => void) => Promise<unknown>, sent: () => void, receipt: UnitReceipt, owner: ServiceProcess, run: ServiceRun): Promise<boolean>;
   /** Start the definition on disk if the service manager runs nothing. */
   start(receipt: UnitReceipt): Promise<void>;
