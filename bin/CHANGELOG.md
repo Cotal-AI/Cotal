@@ -1,5 +1,197 @@
 # cotal-ai
 
+## 0.224.7
+
+### Patch Changes
+
+- ccfecbc: The records of deleted artifact rows no longer stay for good. Each deleted row of the artifact index left a small marker behind, and nothing removed it. The markers now expire after a day, and the delivery daemon gives the markers from before a lifetime too. A new or restored space has the setting for this from the start. In a space that exists already, `cotal up` turns it on when it starts the space's broker, except where it resumes a preserved stop such as `cotal down --preserve-state` makes, and on a running mesh that no service stack manages. Until then a space works as before and its markers stay. A bucket scan also no longer waits for good when the last entry it was to read expires first.
+- 1c72562: If a space's address can't be looked up but the internet works, Cotal says it can't reach the space instead of saying the whole computer is offline.
+- 4d20356: `cotal daemon status`, `cotal update --auto` and the update notice now say that Cotal Desktop updates its own copy on macOS and Windows. They used to say that automatic updates were off or had no effect there.
+- ff3db35: A space with a very long agent list no longer hides the agents of your other spaces, and a space that couldn't start is no longer reported as unreadable agents.
+- 38a1f89: Opening a space link while signed in shows the space in the Add picker or explains why it can't be added.
+- 38a1f89: When a sign-in service refuses a request, the desktop app explains it without showing terminal flags.
+- c1606d0: Removing a space now names the agents it will stop. If the list has changed when Cotal checks it again, nothing is stopped and Cotal asks again.
+- 38a1f89: A Windows app update finishes without showing a service restart when no background service was set up.
+- Updated dependencies [ccfecbc]
+- Updated dependencies [4d20356]
+  - @cotal-ai/cli@0.224.7
+  - @cotal-ai/core@0.224.7
+  - @cotal-ai/delivery@0.224.7
+  - @cotal-ai/connector-core@0.224.7
+  - @cotal-ai/auth@0.224.7
+  - @cotal-ai/manager@0.224.7
+  - @cotal-ai/registry@0.224.7
+  - @cotal-ai/runtime@0.224.7
+  - @cotal-ai/owner-session@0.224.7
+  - @cotal-ai/workspace@0.224.7
+  - @cotal-ai/seat@0.224.7
+
+## 0.224.6
+
+### Patch Changes
+
+- 8155b0d: When a space's optional approval has expired or was declined, its row now says that the space is still connected. The app also no longer promises to start a space by itself once the space owner allows it; choose Check again.
+- 0c2f7e5: `cotal daemon setup --no-input` and `cotal daemon login --no-input` refuse when a person must approve the sign-in, instead of waiting for the approval. When the service is signed out, `cotal daemon setup` names `--cloud` as well as `--idp <url>`.
+- 22f083d: When a desktop update fails, Cotal Settings now says in plain words what went wrong and that nothing was installed, instead of showing an internal error.
+- 3e2e6bb: A space stays connected more reliably over a slow network. Renewing its credentials now has 30 seconds instead of 10.
+- 6d074e1: The list of who started an agent, which is stored on the agent's row, is now checked by one shared rule instead of two copies. For these stored rows, what is accepted and what is refused stays the same. `parseAgentStartChain` in `@cotal-ai/core` now also takes `undefined` as the agent ID, for a row that records none.
+- dded2ab: Repair now waits for another change to the background service instead of telling you to reinstall Cotal, and Settings no longer calls a running service stopped.
+- ee56490: A space connects sooner over a poor network. When the connection a start uses goes silent or becomes very slow, the start now moves to a new one instead of waiting on the old one.
+- Updated dependencies [3e2e6bb]
+- Updated dependencies [6d074e1]
+- Updated dependencies [ee56490]
+  - @cotal-ai/manager@0.224.6
+  - @cotal-ai/auth@0.224.6
+  - @cotal-ai/core@0.224.6
+  - @cotal-ai/connector-core@0.224.6
+  - @cotal-ai/cli@0.224.6
+  - @cotal-ai/delivery@0.224.6
+  - @cotal-ai/registry@0.224.6
+  - @cotal-ai/runtime@0.224.6
+  - @cotal-ai/owner-session@0.224.6
+  - @cotal-ai/workspace@0.224.6
+  - @cotal-ai/seat@0.224.6
+
+## 0.224.5
+
+### Patch Changes
+
+- a071967: On Linux, Cotal no longer trusts an update record that says a check for updates reached the install step. A check never gets that far, so the record is damaged, and Cotal says it couldn’t check.
+- 98ec88b: The background service can help you sign in to Codex with a browser on another device. This requires Codex 0.118.0 or later and device sign-in enabled in your ChatGPT security settings.
+- e44289b: A credential's recorded source is accepted only in the three forms the protocol allows: the root on its own, a chain of handles with none twice, or one session. A mixed or repeated chain, such as the root together with a session, is now refused when the credential is recorded and when the record is read. No released version writes such a chain.
+- 4206024: The desktop app on Linux now tells a screen reader what changes, such as an install that starts or fails. The web view it uses on Linux sends a screen reader nothing for these messages, so they were silent. The window now sends them itself. This was heard with Orca 50 on Ubuntu 26.04. Orca 46, which Ubuntu 24.04 has, receives them but does not speak them.
+- 6a7e96e: On Linux app packages, Settings now says what the updater is missing on your computer and what you can do about it. It also says that updates are paused when automatic updates are off.
+- deebdb6: On Linux app packages, `cotal update --check` and `cotal update --self` now say when installs are paused and name the command an administrator runs to resume them. With `--json`, the result has it as `installs`.
+- 74d35e0: `cotal stop`, `cotal input` and `cotal attach` answer correctly in three cases they got wrong. When the manager's answer to the name lookup is lost, the command now says the request was not sent and exits 2; `stop` and `input` exited 3, as if something might have happened. An agent that was renamed is found by the name the roster shows. With `--on <instance>`, the command takes the agent that manager runs, even when an agent elsewhere shows the same name.
+- 396c91c: Running agents remain manageable after a hosted Manager update when their original launch used imperative connector options.
+  
+  Released-seat adoption keeps authority, identity, privacy, integrity and ACL checks, but defers launch-option completeness until a process relaunch is requested. The machine daemon names any seat that is still awaiting adoption in its local warning.
+- 3228023: Sign out in the desktop app shows a spinner while it checks which agents are running.
+- Updated dependencies [a071967]
+- Updated dependencies [98ec88b]
+- Updated dependencies [e44289b]
+- Updated dependencies [deebdb6]
+- Updated dependencies [74d35e0]
+- Updated dependencies [396c91c]
+  - @cotal-ai/cli@0.224.5
+  - @cotal-ai/core@0.224.5
+  - @cotal-ai/workspace@0.224.5
+  - @cotal-ai/auth@0.224.5
+  - @cotal-ai/manager@0.224.5
+  - @cotal-ai/connector-core@0.224.5
+  - @cotal-ai/delivery@0.224.5
+  - @cotal-ai/registry@0.224.5
+  - @cotal-ai/runtime@0.224.5
+  - @cotal-ai/owner-session@0.224.5
+  - @cotal-ai/seat@0.224.5
+
+## 0.224.4
+
+### Patch Changes
+
+- e97c8aa: While an agent app waits for you to sign in, Cotal Desktop no longer shows the long sign-in link. It tells you to choose Open sign-in page if the page didn’t open. Pressing Agent apps in the sidebar now takes you from an app’s own page back to the list.
+- 119027d: The desktop app shows **Open sign-in page** for Claude Code again while its sign-in waits. If nobody finishes an agent app's sign-in within 10 minutes, the app says so.
+- b9b62cc: On Linux app packages, Settings now says why an update was refused: the computer’s package settings blocked that version, automatic updates were off, or Cotal couldn’t confirm the result of an earlier update. It used to say only that the update didn’t start.
+- 5ab7bea: In the desktop app, screen readers hear a message again when you repeat the action that caused it, such as copying the approval code twice.
+  
+  The **Copy** button beside the sign-in code has its icon again after it said "Copied".
+- e7f23dc: When Cotal can't open some of its own files, the desktop app now shows which ones and asks before it restores access. Your agents, spaces and sign-in stay as they are.
+- 8a068bd: In the desktop app, keyboard focus stays in the Background service settings when Restart or Remove disappears after a service check.
+- 7b710b4: Cotal Desktop and `cotal daemon status` now show when agents are still running without a Manager on Linux.
+- 77a7125: On Linux, Cotal Desktop also finds programs on the PATH that Bash adds for a terminal. If a login startup file hands over to another program before Cotal can read PATH, the app explains how to adjust that startup file.
+- Updated dependencies [c7deb32]
+  - @cotal-ai/runtime@0.224.4
+  - @cotal-ai/manager@0.224.4
+  - @cotal-ai/connector-core@0.224.4
+  - @cotal-ai/auth@0.224.4
+  - @cotal-ai/cli@0.224.4
+  - @cotal-ai/delivery@0.224.4
+  - @cotal-ai/registry@0.224.4
+  - @cotal-ai/core@0.224.4
+  - @cotal-ai/owner-session@0.224.4
+  - @cotal-ai/seat@0.224.4
+  - @cotal-ai/workspace@0.224.4
+
+## 0.224.3
+
+### Patch Changes
+
+- d1556c8: A space comes online on a connection where the sign-in service answers slowly. A Manager's start gave up when its sign-in proof took longer than 30 seconds, and the next start began again from nothing. It now waits up to 50 seconds. Any other request that asks for a proof still starts with the default of 30 seconds, and `COTAL_IDP_TIMEOUT_MS` still sets both.
+- 8dacbe6: Before you sign out, Cotal shows which running agents will stop, in the desktop app and with `cotal logout`, and names any space it couldn’t check. If your account or the running agents change after that, nothing is stopped or signed out, and Cotal asks you to review the list again. If the desktop app can’t read the files it needs for sign-out, it offers to sign out on this computer only, with its own review.
+- Updated dependencies [464d1f0]
+- Updated dependencies [d1556c8]
+- Updated dependencies [8dacbe6]
+  - @cotal-ai/core@0.224.3
+  - @cotal-ai/auth@0.224.3
+  - @cotal-ai/manager@0.224.3
+  - @cotal-ai/connector-core@0.224.3
+  - @cotal-ai/cli@0.224.3
+  - @cotal-ai/delivery@0.224.3
+  - @cotal-ai/registry@0.224.3
+  - @cotal-ai/runtime@0.224.3
+  - @cotal-ai/owner-session@0.224.3
+  - @cotal-ai/workspace@0.224.3
+  - @cotal-ai/seat@0.224.3
+
+## 0.224.2
+
+### Patch Changes
+
+- 72700c6: A space's start no longer ends because one display text was slow to save. The Manager now puts that text in its first roster record instead of writing it separately.
+- Updated dependencies [72700c6]
+  - @cotal-ai/manager@0.224.2
+  - @cotal-ai/connector-core@0.224.2
+  - @cotal-ai/auth@0.224.2
+  - @cotal-ai/cli@0.224.2
+  - @cotal-ai/delivery@0.224.2
+  - @cotal-ai/registry@0.224.2
+  - @cotal-ai/runtime@0.224.2
+  - @cotal-ai/core@0.224.2
+  - @cotal-ai/owner-session@0.224.2
+  - @cotal-ai/seat@0.224.2
+  - @cotal-ai/workspace@0.224.2
+
+## 0.224.1
+
+### Patch Changes
+
+- 5717720: A computer on a connection that stalls now and then connects to its spaces sooner. At each start the Manager reads its contracts from the space, and one read that got no answer in time ended the whole start, so the next one began again. It now asks again, and starts no further attempt after a minute. A read that fails for another reason is not asked again.
+- 9560344: A computer on a slow connection no longer drops out of its spaces because its Manager is restarted over and over. The background service stops a start that shows no progress for 90 seconds, but it did not recognise the Manager's progress lines, because each one starts with the time. So it stopped every start after 90 seconds, however far it had come, and the next one began again. It now counts those lines, and a start that keeps making progress is left to finish. A start that shows nothing new for 90 seconds is still stopped.
+- Updated dependencies [5717720]
+- Updated dependencies [9560344]
+  - @cotal-ai/core@0.224.1
+  - @cotal-ai/manager@0.224.1
+  - @cotal-ai/connector-core@0.224.1
+  - @cotal-ai/auth@0.224.1
+  - @cotal-ai/cli@0.224.1
+  - @cotal-ai/delivery@0.224.1
+  - @cotal-ai/registry@0.224.1
+  - @cotal-ai/runtime@0.224.1
+  - @cotal-ai/owner-session@0.224.1
+  - @cotal-ai/workspace@0.224.1
+  - @cotal-ai/seat@0.224.1
+
+## 0.224.0
+
+### Minor Changes
+
+- 7e0bb8b: The `artifacts` endpoint runs a command only for the member that published it, as the broker states it. Each space that serves files gets a second NATS account for the requests. Agents and their credentials do not change. A space that already serves files on a broker started by `cotal up` needs `cotal down`, then `cotal up --serve artifacts`, once after the update: until then files are not served, and everything else is. A standalone broker on the full account resolver takes the account while it runs. **A root that holds no system signing seed, as one created before 0.97 may, stops serving files: registering ends the credentials issued before, which it cannot do.** On a broker with one space, `cotal down`, then `cotal up --rotate-sys --serve artifacts` gives it one. Earlier full backups cannot be restored after that rotation, so take a new `cotal backup`. The broker has to be nats-server 2.12.6 or later. A host that writes the broker's configuration itself calls `requestAccountFor` and preloads the account it returns, and gives `bootstrapDaemonEndpoint` the system signing seed. An earlier release still serves the space, without this check.
+
+### Patch Changes
+
+- Updated dependencies [7e0bb8b]
+  - @cotal-ai/core@0.224.0
+  - @cotal-ai/workspace@0.224.0
+  - @cotal-ai/delivery@0.224.0
+  - @cotal-ai/manager@0.224.0
+  - @cotal-ai/cli@0.224.0
+  - @cotal-ai/connector-core@0.224.0
+  - @cotal-ai/auth@0.224.0
+  - @cotal-ai/registry@0.224.0
+  - @cotal-ai/runtime@0.224.0
+  - @cotal-ai/owner-session@0.224.0
+  - @cotal-ai/seat@0.224.0
+
 ## 0.223.1
 
 ### Patch Changes

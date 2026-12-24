@@ -24,7 +24,7 @@ import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { caughtEnvelope } from "./turn-relay.js";
 import { lifecycleBlocked, lifecycleBlockedFrom } from "@cotal-ai/core";
-import { REMOTE_STANDING_BUDGET_MS, remoteStandingTimeLeft } from "./credential-renewal.js";
+import { OVER_STANDING_BUDGET, REMOTE_STANDING_BUDGET_MS, remoteStandingTimeLeft } from "./credential-renewal.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -204,7 +204,7 @@ export class ServePlane {
       // A subscribed replacement must be visible to the broker before the old rails retire.
       if (deadline === undefined) await nc.flush();
       else await this.deps.withTimeout(nc.flush(), this.deps.remoteStandingTimeLeft(deadline),
-        "remote manager standing serve flush exceeded its 10000ms aggregate budget");
+        `remote manager standing serve flush ${OVER_STANDING_BUDGET}`);
     } catch (e) {
       await this.parts.brokerTransport.discardServeCandidate(nc, handle);
       throw e;
@@ -272,10 +272,10 @@ export class ServePlane {
       // Let an admitted renewal finish owning its candidate before recovery opens another.
       if (deadline === undefined) await this.parts.credentialRenewal.remoteBundleRenewal;
       else await this.deps.withTimeout(Promise.resolve(this.parts.credentialRenewal.remoteBundleRenewal), this.deps.remoteStandingTimeLeft(deadline),
-        "remote manager closed-serve renewal wait exceeded its 10000ms aggregate budget");
+        `remote manager closed-serve renewal wait ${OVER_STANDING_BUDGET}`);
       if (this.leaseStopping || this.serviceServe !== s || s.nc !== closed) return true;
       if (deadline !== undefined) await this.deps.withTimeout(this.deps.renewRemoteBeforeRedial("serve", () => s.creds), this.deps.remoteStandingTimeLeft(deadline),
-        "remote manager closed-serve renewal wait exceeded its 10000ms aggregate budget");
+        `remote manager closed-serve renewal wait ${OVER_STANDING_BUDGET}`);
       else if (inspectCredHealth(s.creds ?? "").state !== "healthy" && s.creds !== undefined) {
         s.creds = await this.remintServeCreds(s);
         this.parts.credentialRenewal.scheduleServeRenewal(s.creds);

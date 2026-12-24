@@ -146,9 +146,9 @@ export interface CommandFeed {
    *  each time the reader the stream was asked of is replaced or goes away: what that reader had still to
    *  say is not heard. */
   stream(sink: (deltas: ModDelta[]) => void, compaction?: (edge: ModCompaction) => void, lost?: () => void): void;
-  /** Stream compaction edges and loss notices for the bound conversation. The returned function
-   *  detaches only this subscription, even if another conversation has since replaced it. */
-  streamCompactions(session: string, sink: (edge: ModCompaction) => void, lost: () => void): () => void;
+  /** Stream reply text, compaction edges and loss notices for the bound conversation. The returned
+   *  function detaches only this subscription, even if another conversation has since replaced it. */
+  streamBound(session: string, deltas: (deltas: ModDelta[]) => void, compaction: (edge: ModCompaction) => void, lost: () => void): () => void;
   /** Close every connection and remove the socket file. */
   close(): void;
 }
@@ -207,20 +207,20 @@ class CommandSocket implements CommandFeed {
   };
 
   readonly stream = (sink: (deltas: ModDelta[]) => void, compaction?: (edge: ModCompaction) => void, lost?: () => void): void => {
-    this.detachCompactions();
+    this.detachBound();
     this.sink = { deltas: sink, compaction, lost };
     this.askStream();
   };
 
-  readonly streamCompactions = (session: string, compaction: (edge: ModCompaction) => void, lost: () => void): (() => void) => {
-    const sink = { binding: { session, id: requestId() }, compaction, lost };
-    this.detachCompactions();
+  readonly streamBound = (session: string, deltas: (deltas: ModDelta[]) => void, compaction: (edge: ModCompaction) => void, lost: () => void): (() => void) => {
+    const sink = { binding: { session, id: requestId() }, deltas, compaction, lost };
+    this.detachBound();
     this.sink = sink;
     this.askStream();
-    return () => { if (this.sink === sink) this.detachCompactions(); };
+    return () => { if (this.sink === sink) this.detachBound(); };
   };
 
-  private detachCompactions(): void {
+  private detachBound(): void {
     if (this.sink?.binding === undefined) return;
     this.heardNoMore();
     const id = this.streamId;
@@ -234,7 +234,7 @@ class CommandSocket implements CommandFeed {
 
   readonly close = (): void => {
     this.waiting = false;
-    this.detachCompactions();
+    this.detachBound();
     this.setReader({ state: "absent" });
     this.rejectAll("the command feed closed");
     for (const s of this.connections) s.destroy();
@@ -350,7 +350,7 @@ class CommandSocket implements CommandFeed {
 /** Serve this process's command socket for the Claude Code process `claudePid`. */
 export async function openCommandFeed(claudePid: number, opts: { warn(msg: string): void }): Promise<CommandFeed> {
   if (process.platform === "win32") {
-    return { unsupported: () => WINDOWS_UNSUPPORTED, awaiting: () => false, readerStatus: () => ({ attached: false, awaiting: false, reason: WINDOWS_UNSUPPORTED }), request: () => Promise.reject(new Error(WINDOWS_UNSUPPORTED)), watch: () => () => {}, stream: () => {}, streamCompactions: () => () => {}, close: () => {} };
+    return { unsupported: () => WINDOWS_UNSUPPORTED, awaiting: () => false, readerStatus: () => ({ attached: false, awaiting: false, reason: WINDOWS_UNSUPPORTED }), request: () => Promise.reject(new Error(WINDOWS_UNSUPPORTED)), watch: () => () => {}, stream: () => {}, streamBound: () => () => {}, close: () => {} };
   }
   removeDeadSockets();
   const feed = new CommandSocket(opts.warn);

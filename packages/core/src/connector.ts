@@ -533,7 +533,11 @@ export interface HarnessInstall {
   readonly installers: Readonly<Partial<Record<"darwin" | "linux" | "win32", HarnessInstaller>>>;
   /** The harness's own sign-in, when it has a command that checks it and one that starts it in the
    *  browser. Each command starts with an executable from {@link Connector.requires}. */
-  readonly signIn?: { readonly status: readonly string[]; readonly login: readonly string[] };
+  readonly signIn?: {
+    readonly status: readonly string[];
+    readonly login: readonly string[];
+    readonly elsewhere?: { readonly kind: "device-code"; readonly argv: readonly string[] };
+  };
   /** The maker's documented update for each operating system. */
   readonly update?: Readonly<Partial<Record<"darwin" | "linux" | "win32", HarnessUpdate>>>;
   /** The maker's documented removal for each operating system. */

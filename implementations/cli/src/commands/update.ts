@@ -16,6 +16,7 @@ import {
   updateClosureOwner, withWindowsUpdateIdentity,
   homeCotalDir,
   readUpdateRecovery,
+  readUpdateRecoveryState, isDamagedUpdateRecord, unverifiedUpdateRecord,
   isWaitingRestore, waitingRestore,
   clearUpdateRecovery,
   writeUpdateRecovery,
@@ -116,7 +117,7 @@ import {
 import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
 import { repairLocalSplitDelivery } from "./update-delivery-repair.js";
 import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "./update-legacy-cutover-live.js";
-import { recordUpdateStop, standingUpdateRefusal, takeStandingStop } from "./update-refusal-record.js";
+import { recordUpdateStop, standingUpdateRefusal, takeStandingStop, updateStopReason } from "./update-refusal-record.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
@@ -318,7 +319,8 @@ export const updateRuntime: UpdateRuntime = {
 };
 
 export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime): Promise<void> {
-  validateUpdateArguments(args);
+  const packaged = args.values.self === true || args.values.check === true ? packageInstall() : undefined;
+  validateUpdateArguments(args, packaged);
   if (args.values.auto || args.values.notify) {
     const key = args.values.auto ? "auto" : "notify";
     const value = args.positionals[0];
@@ -330,7 +332,9 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     const settings = written?.settings ?? readUpdateSettings();
     const disabledByEnv = rt.env.COTAL_NO_UPDATE_CHECK === "1";
     const desktop = key === "auto" && existsSync(join(cliPackageRoot(), "desktop-runtime.json"));
-    const advice = desktop
+    // On macOS and Windows the app reads this same choice. A Linux package keeps its own.
+    const shared = desktop && (rt.desktopApp?.platform ?? process.platform) !== "linux";
+    const advice = shared ? "Cotal Desktop uses this choice for its own updates." : desktop
       ? "This runtime belongs to the desktop app. Automatic npm updates have no effect here; update the desktop app with its signed platform installer."
       : key === "auto" && settings.auto && ["linux", "darwin", "win32"].includes(process.platform) && !disabledByEnv
         ? await rt.automaticUpdateAdvice()
@@ -349,7 +353,7 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     writeResult(presentationOf(args.values), {
       command: "update",
       target: null,
-      result: { kind: "update-preference", preference: key, enabled: settings[key], effective: !disabledByEnv && !desktop && settings[key], disabledByEnv, advice: advice ?? null, file },
+      result: { kind: "update-preference", preference: key, enabled: settings[key], effective: !disabledByEnv && (!desktop || shared) && settings[key], disabledByEnv, advice: advice ?? null, file },
       warnings,
       noOp,
     }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: advice ? [line, advice] : [line] }] }] }));
@@ -357,7 +361,6 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
   }
   // One package decision for the whole run: a positively identified Linux package with its worker goes to its system updater, and
   // every other app runtime, a package without its worker included, keeps the app's own update or its refusal.
-  const packaged = args.values.self === true || args.values.check === true ? packageInstall() : undefined;
   const desktopRoot = args.values.self === true && packaged?.kind !== "package" ? desktopRuntimeRoot() : undefined;
   const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => desktopRoot ? updateDesktopRuntime(args, rt, desktopRoot) : updateWithScratch(args, rt, packaged));
   if (args.values.check === true) return run();
@@ -424,23 +427,43 @@ function reportConfigProtectionFailure(rt: UpdateRuntime, version: string, error
   if (isCommandFailure(error)) recordOperationContext({ reportedFailure: { outcome: error.outcome, code: error.code } });
 }
 
+/** Probe before the ordinary preflight can change modes or recover a promotion in the old copy. */
+async function repairAutomaticInventory(): Promise<boolean> {
+  try { loadExtensionsManifest(); return false; }
+  catch (error) { if (!(error instanceof CorruptExtensionsManifestError)) return false; }
+  const recovery = readUpdateRecoveryState();
+  if (recovery.kind === "valid") return false;
+  if (isDamagedUpdateRecord(recovery)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", unverifiedUpdateRecord);
+  try {
+    assertConfigAncestorProtected();
+    await runSeed({ repair: true, repairOnSeparateCopy: true }, true);
+    return true;
+  } catch (error) {
+    throw new CommandFailure("refused", "SCHEMA_INVALID", `Automatic extensions inventory repair: ${refusal(error)}`);
+  }
+}
+
 async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime, packaged: PackageInstall | undefined): Promise<string | undefined> {
   if (packaged?.kind === "package") {
-    updateThroughSystemUpdater(rt, args.values.check === true ? "check" : "self", packaged.worker, presentationOf(args.values));
+    await updateThroughSystemUpdater(rt, args.values.check === true ? "check" : "self", packaged.worker, presentationOf(args.values));
     return;
   }
   if (packaged?.kind === "worker-absent" && args.values.self === true) throw workerAbsent();
   if (args.values.check === true) { await checkUpdate(args, rt); return; }
   let connectorSelection: UnreadableConnectorSelection | undefined;
   let preflightChanged = false;
+  let inventoryRepaired = false;
   let permissionsRestored = false;
   let promotionRecovered = false, hadUpdateRecovery = false;
   if (args.values.self === true) {
+    if (rt.env.COTAL_AUTO_UPDATE === "1" && childBinding(rt).kind === "none" && rt.env.COTAL_UPDATE_LINUX_RESTORE_ONLY !== "1") {
+      preflightChanged = inventoryRepaired = await repairAutomaticInventory();
+    }
     const reportManifestAccess = manifestAccessReporter(line => { preflightChanged = true; rt.out(line); });
-    try { preflightChanged = rt.preflightExecution?.() === true; }
+    try { if (rt.preflightExecution?.() === true) preflightChanged = true; }
     catch (error) {
       if (isCommandFailure(error)) throw error;
-      const refusal = `This installation cannot update itself from this account: ${message(error)}; no changes were made`;
+      const refusal = `This installation cannot update itself from this account: ${message(error)}; ${inventoryRepaired ? "the damaged extensions list was repaired and nothing else was changed" : "no changes were made"}`;
       if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateRefusal(rt.version(), refusal);
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", refusal, {
         native: { outcome: "not-executed" },
@@ -487,7 +510,7 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime, packaged:
   // reconcile is allowed to run.
   if (!(args.values.self === true && rt.prepareExecution) && repairOwnedModes(rt)) preflightChanged = true;
   if (childBinding(rt).kind === "none") reclaimPreviousExtensionStages();
-  const code = await executeUpdate(Boolean(args.values.self), rt, args.values, restored ? undefined : connectorSelection, preflightChanged, promotionRecovered, permissionsRestored, hadUpdateRecovery);
+  const code = await executeUpdate(Boolean(args.values.self), rt, args.values, restored ? undefined : connectorSelection, preflightChanged, promotionRecovered, permissionsRestored, hadUpdateRecovery, inventoryRepaired);
   if (code !== 0) process.exitCode = code;
   else if (args.values.self !== true && childBinding(rt).kind !== "bound") {
     clearUpdateRecovery();
@@ -665,7 +688,7 @@ async function recoverUnderClosure(rt: UpdateRuntime, startup: boolean, flags: s
 }
 
 /** Check mode is installation metadata only; target and mutation inputs are never ignored. */
-export function validateUpdateArguments(args: ParsedArgs): void {
+export function validateUpdateArguments(args: ParsedArgs, packaged?: PackageInstall): void {
   presentationOf(args.values);
   if (args.values["stop-agents"] && args.values.self !== true) throw new CommandFailure("refused", "USAGE_INVALID", "--stop-agents requires `cotal update --self`");
   if (args.values.auto || args.values.notify) {
@@ -677,7 +700,8 @@ export function validateUpdateArguments(args: ParsedArgs): void {
   if (args.values.check === true) {
     if (args.values.self || args.values.space !== undefined || args.values.server !== undefined || args.values.creds !== undefined || args.values.on !== undefined)
       throw new CommandFailure("refused", "USAGE_INVALID", "update --check reads this installation and takes no --self, mesh selection or --on");
-  } else if (args.values.json) throw new CommandFailure("refused", "UNSUPPORTED", "`--json` is only available with `--check`, `--auto` or `--notify`. Use `--plain` for update progress.");
+  } else if (args.values.json && !(args.values.self === true && (packaged ?? packageInstall()).kind === "package"))
+    throw new CommandFailure("refused", "UNSUPPORTED", "`--json` is only available with `--check`, `--auto` or `--notify`. Use `--plain` for update progress.");
 }
 
 function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
@@ -731,7 +755,7 @@ function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
   ] }));
 }
 /** Injectable command body: production keeps one process seam; the smoke covers every decision branch. */
-export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRuntime, target: Record<string, unknown> = {}, unreadableSelection?: UnreadableConnectorSelection, preflightChanged = false, promotionRecovered = false, permissionsRestored = false, hadUpdateRecovery = false): Promise<number> {
+export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRuntime, target: Record<string, unknown> = {}, unreadableSelection?: UnreadableConnectorSelection, preflightChanged = false, promotionRecovered = false, permissionsRestored = false, hadUpdateRecovery = false, inventoryRepaired = false): Promise<number> {
   const current = rt.version();
   const child = childBinding(rt);
   if (child.kind === "invalid") {
@@ -807,9 +831,9 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
       return 0;
     }
     reportConnectorAccessRestored(rt, permissionsRestored);
-    if (await reportWithoutConnectorReconciliation(current, rt, target, hadUpdateRecovery || promotionRecovered)) {
-      if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateCompletion(current, "up to date", true);
-      reportVersion(current, latest.version, rt, false);
+    if (await reportWithoutConnectorReconciliation(current, rt, target, hadUpdateRecovery || promotionRecovered, inventoryRepaired)) {
+      if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateCompletion(current, inventoryRepaired ? "connectors reconciled" : "up to date", true);
+      reportVersion(current, latest.version, rt, inventoryRepaired);
       return 0;
     }
 
@@ -1075,7 +1099,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   try {
     if (!rt.prepareExecution && await rt.reportRunningManager(target) === "legacy") { recordUpdateDeferral(targetVersion, "waiting for agents to stop"); return 1; }
   } catch (e) {
-    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt); recordUpdateStop(targetVersion, "waiting for agents to stop", e);
+    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt); recordUpdateStop(targetVersion, updateStopReason("the running Manager check", e), e);
     failUpdate(rt, "running manager continuity check", c.red(`✗ running manager continuity check: ${refusal(e)}`));
     return 1;
   }

@@ -44,19 +44,25 @@ const originalError = console.error;
 console.error = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); originalError(...args); };
 // The broker behind a slow link. The link takes everything the broker sends at once and passes on at most
 // SLOW_BYTES_PER_TICK bytes each 100 ms while `slow` answers true, so the broker never sees a slow reader.
+// While `stalled` answers true it passes on nothing and keeps the connection open. Both are asked for each connection.
 const SLOW_BYTES_PER_TICK = 8 * 1024;
-let slow = () => false;
+let bytesPerTick = SLOW_BYTES_PER_TICK;
+let slow: (client: Socket) => boolean = () => false;
+let stalled: (client: Socket) => boolean = () => false;
+let asked: (client: Socket, request: string) => void = () => {};
+let dials = 0;
 const sockets = new Set<Socket>();
 const link = createServer(client => {
+  dials++;
   const upstream = tcpConnect(port, "127.0.0.1");
   let held = Buffer.alloc(0);
   const pass = (): void => {
-    const size = slow() ? Math.min(SLOW_BYTES_PER_TICK, held.length) : held.length;
+    const size = stalled(client) ? 0 : slow(client) ? Math.min(bytesPerTick, held.length) : held.length;
     if (size > 0) { client.write(held.subarray(0, size)); held = held.subarray(size); }
   };
   const tick = setInterval(pass, 100);
-  upstream.on("data", chunk => { held = Buffer.concat([held, chunk]); if (!slow()) pass(); });
-  client.on("data", chunk => upstream.write(chunk));
+  upstream.on("data", chunk => { held = Buffer.concat([held, chunk]); if (!slow(client)) pass(); });
+  client.on("data", chunk => { asked(client, chunk.toString("latin1")); upstream.write(chunk); });
   for (const [socket, peer] of [[client, upstream], [upstream, client]] as const) {
     sockets.add(socket);
     socket.on("error", () => {});
@@ -210,7 +216,163 @@ try {
   assert.ok(totals.every(count => count === total), "each line names the size of the family");
   assert.ok(since().some(line => line === `manager registration: revoked ${total} of ${total} superseded credential rows`), "the read was complete before the revocation step");
   assert.equal((await gate.observe())!.state, "open");
+  assert.ok(!since().some(line => /connecting again$/.test(line)), "a read that is slow but moves stays on its connection");
   console.log("  ✓ a slow read of a large retained family reports its progress and the registration completes");
+
+  // One connection on which that read crawls, while a new one to the same broker is fast.
+  const beforeCrawl = logged.length;
+  const sinceCrawl = (): string[] => logged.slice(beforeCrawl);
+  const crawlEpoch = (await gate.observe())!.processEpoch;
+  let crawling: Socket | undefined;
+  bytesPerTick = 512;
+  slow = client => {
+    if (sinceCrawl().some(line => /acquiring the serving registration$/.test(line))) crawling ??= client;
+    return client === crawling;
+  };
+  dials = 0;
+  const crawlStarted = Date.now();
+  await registerRemoteManagerAuthority({ ...base, server: `nats://127.0.0.1:${address.port}`, prepareCreds: await executorCreds(120), evict: async holders => holders.map(() => true) });
+  console.log("CRAWLING_FAMILY_READ", JSON.stringify({ dials, elapsedMs: Date.now() - crawlStarted }));
+  assert.equal(sinceCrawl().filter(line => line === "manager registration: the retained credential rows arrive too slowly on this connection; connecting again").length, 1,
+    "the start says once that it leaves the crawling connection");
+  assert.equal(dials, 2, "the rest ran on one new connection");
+  assert.ok(sinceCrawl().some(line => /^manager registration: revoked (\d+) of \1 superseded credential rows$/.test(line)), "the whole family was read on the new connection");
+  assert.equal((await gate.observe())!.processEpoch, crawlEpoch + 1, "one registration came out of both connections");
+  assert.equal((await gate.observe())!.state, "open");
+  console.log("  ✓ a start leaves a connection on which the retained rows crawl, and registers once on a new one");
+
+  // One stall longer than a contract read waits, from the moment the start asks for its contracts.
+  const STALL_MS = 12_000;
+  slow = () => false;
+  const beforeStall = logged.length;
+  const sinceStall = (): string[] => logged.slice(beforeStall);
+  let stalledAt: number | undefined;
+  stalled = () => {
+    if (!sinceStall().some(line => /^manager registration: verifying \d+ contract artifacts/.test(line))) return false;
+    return Date.now() - (stalledAt ??= Date.now()) < STALL_MS;
+  };
+  const beforeEpoch = (await gate.observe())!.processEpoch;
+  await registerRemoteManagerAuthority({ ...base, server: `nats://127.0.0.1:${address.port}`, prepareCreds: await executorCreds(120), evict: async holders => holders.map(() => true) });
+  assert.equal(sinceStall().filter(line => line === "manager registration: contract reads got no answer in time; connecting again").length, 1,
+    "the stall outlasted a contract read, and the start says once that it connects again");
+  assert.ok(sinceStall().some(line => /^manager registration: verified (\d+) of \1 contract artifacts$/.test(line)), "every contract was read after the stall");
+  assert.equal((await gate.observe())!.processEpoch, beforeEpoch + 1, "one registration came out of it");
+  assert.equal((await gate.observe())!.state, "open");
+  console.log("  ✓ a stall during the contract reads delays the registration and does not end it");
+
+  // One connection that never answers again after the first batch, while the link itself works.
+  const beforeSilence = logged.length;
+  const sinceSilence = (): string[] => logged.slice(beforeSilence);
+  let silent: Socket | undefined;
+  stalled = client => {
+    if (sinceSilence().some(line => /^manager registration: verified 32 of \d+ contract artifacts$/.test(line))) silent ??= client;
+    return client === silent;
+  };
+  dials = 0;
+  const silenceStarted = Date.now();
+  await registerRemoteManagerAuthority({ ...base, server: `nats://127.0.0.1:${address.port}`, prepareCreds: await executorCreds(120), evict: async holders => holders.map(() => true) });
+  const silenceMs = Date.now() - silenceStarted;
+  console.log("SILENT_CONNECTION", JSON.stringify({ dials, elapsedMs: silenceMs }));
+  assert.equal(sinceSilence().filter(line => line === "manager registration: contract reads got no answer in time; connecting again").length, 1, "one timeout is enough to leave the silent connection");
+  assert.equal(dials, 2, "the rest ran on one new connection");
+  assert.ok(silenceMs < 40_000, `the start does not wait for the silent connection: ${silenceMs} ms`);
+  assert.equal(sinceSilence().filter(line => /^manager registration: verified 32 of/.test(line)).length, 1, "contracts read on the first connection are not read again");
+  assert.equal((await gate.observe())!.processEpoch, beforeEpoch + 2, "one registration came out of both connections");
+  assert.equal((await gate.observe())!.state, "open");
+  console.log("  ✓ a start leaves a connection that went silent during the contract reads");
+
+  // Every connection goes silent at its first contract read after the first batch. That batch has one deadline over all of them.
+  const beforeDeadline = logged.length;
+  const sinceDeadline = (): string[] => logged.slice(beforeDeadline);
+  const muted = new Set<Socket>();
+  let batchAt = 0;
+  asked = (client, request) => {
+    if (!request.includes("$JS.API.DIRECT.GET.EPC_") || !sinceDeadline().some(line => /^manager registration: verified 32 of/.test(line))) return;
+    muted.add(client);
+    batchAt ||= Date.now();
+  };
+  stalled = client => muted.has(client);
+  const endless = registerRemoteManagerAuthority({ ...base, server: `nats://127.0.0.1:${address.port}`, prepareCreds: await executorCreds(240), evict: async holders => holders.map(() => true) });
+  const ending = await Promise.race([endless.then(() => "registered", String), new Promise<string>(resolve => { setTimeout(resolve, 120_000, "still asking").unref(); })]);
+  const batchMs = Date.now() - batchAt;
+  console.log("SILENT_EVERY_CONNECTION", JSON.stringify({ silent: muted.size, batchMs }));
+  assert.match(ending, /the contract-store read for [0-9a-f]{64} failed/, "the start ends with the read that got no answer");
+  assert.ok(muted.size > 2, "the batch was asked for again on several connections");
+  assert.ok(batchMs >= 60_000 && batchMs < 75_000, `the batch has one deadline over all its connections: ${batchMs} ms`);
+  assert.deepEqual(sinceDeadline().filter(line => /^manager registration: verified \d+ of/.test(line)).map(line => line.split(" ")[3]), ["32"], "the first batch is not read again, and no other is verified");
+  assert.equal((await gate.observe())!.state, "open");
+  console.log("  ✓ a batch of contract reads keeps one deadline over every connection it is asked on");
+
+  // The batch's time runs out while a new connection opens: no connection answers its sign-in for 57 seconds, and the next one
+  // has its sign-in answered only when the minute is over. The batch is not asked again on it.
+  const beforeLate = logged.length;
+  const sinceLate = (): string[] => logged.slice(beforeLate);
+  let lateAt = 0, askedAgain = 0;
+  let firstAsked: Socket | undefined;
+  const opening = new Set<Socket>();
+  asked = (client, request) => {
+    if (request.includes("$JS.API.DIRECT.GET.EPC_") && sinceLate().some(line => /^manager registration: verified 32 of/.test(line))) {
+      firstAsked ??= client;
+      lateAt ||= Date.now();
+      if (client !== firstAsked) askedAgain++;
+    } else if (lateAt && client !== firstAsked && request.startsWith("CONNECT ")) opening.add(client);
+  };
+  stalled = client => {
+    if (!lateAt) return false;
+    const age = Date.now() - lateAt;
+    return client === firstAsked || age < 57_000 || (age < 60_900 && opening.has(client));
+  };
+  await assert.rejects(registerRemoteManagerAuthority({ ...base, server: `nats://127.0.0.1:${address.port}`, prepareCreds: await executorCreds(240), evict: async holders => holders.map(() => true) }),
+    /the contract-store read for [0-9a-f]{64} failed/, "the start ends with the read that got no answer");
+  const lateMs = Date.now() - lateAt;
+  console.log("LATE_CONNECTION", JSON.stringify({ opened: opening.size, askedAgain, lateMs }));
+  assert.equal(opening.size, 1, "one new connection opened, after the minute was over");
+  assert.equal(askedAgain, 0, "the batch is not asked again on it");
+  assert.ok(lateMs >= 60_000 && lateMs < 66_000, `the start ends as soon as that connection is open: ${lateMs} ms`);
+  assert.ok(sinceLate().some(line => line === "manager registration: the new connection failed; trying again"), "the connections before it failed, and the start says that it tries again");
+  assert.equal((await gate.observe())!.state, "open");
+  console.log("  ✓ a batch whose time ran out while a new connection opened is not asked again");
+
+  // One connection that goes silent as the retained rows are asked for: before the read's own answer, and before its first row.
+  const familyScan = `$JS.API.CONSUMER.CREATE.KV_${epAuthBucket(space)}`;
+  for (const [what, from] of [["the read itself gets no answer", familyScan], ["no row follows its answer", "\nSUB "]] as const) {
+    const beforeQuiet = logged.length;
+    const quietEpoch = (await gate.observe())!.processEpoch;
+    let scanning = false;
+    let quiet: Socket | undefined;
+    asked = (client, request) => {
+      scanning ||= request.includes(familyScan);
+      if (scanning && `\n${request}`.includes(from)) quiet ??= client;
+    };
+    stalled = client => client === quiet;
+    dials = 0;
+    const quietStarted = Date.now();
+    await registerRemoteManagerAuthority({ ...base, server: `nats://127.0.0.1:${address.port}`, prepareCreds: await executorCreds(120), evict: async holders => holders.map(() => true) });
+    const quietMs = Date.now() - quietStarted;
+    console.log("QUIET_FAMILY_READ", JSON.stringify({ what, dials, elapsedMs: quietMs }));
+    assert.ok(quiet, `the connection went silent where ${what}`);
+    assert.equal(logged.slice(beforeQuiet).filter(line => line === "manager registration: the retained credential rows arrive too slowly on this connection; connecting again").length, 1,
+      `the start says once that it leaves the connection when ${what}`);
+    assert.equal(dials, 2, "the rest ran on one new connection");
+    assert.ok(quietMs < 40_000, `the start does not wait for the silent connection: ${quietMs} ms`);
+    assert.equal((await gate.observe())!.processEpoch, quietEpoch + 1, "one registration came out of both connections");
+    assert.equal((await gate.observe())!.state, "open");
+  }
+  asked = () => {};
+  console.log("  ✓ a start leaves a connection that goes silent before the first retained row");
+
+  // A connection that ends is not a timeout: its reads are not asked again.
+  const beforeEnd = logged.length;
+  const sinceEnd = (): string[] => logged.slice(beforeEnd);
+  stalled = () => {
+    if (!sinceEnd().some(line => /^manager registration: verifying \d+ contract artifacts/.test(line))) return false;
+    for (const socket of sockets) socket.destroy();
+    return true;
+  };
+  await assert.rejects(registerRemoteManagerAuthority({ ...base, server: `nats://127.0.0.1:${address.port}`, prepareCreds: await executorCreds(120), evict: async holders => holders.map(() => true) }),
+    /the contract-store read for [0-9a-f]{64} failed/);
+  assert.ok(!sinceEnd().some(line => /connecting again$/.test(line)), "a read that failed for another reason is not asked again");
+  console.log("  ✓ a contract read that fails for another reason is not asked again and ends the start");
 } finally {
   console.error = originalError;
   sampleRunning = false;
@@ -222,4 +384,4 @@ try {
   await killAndAwaitExit(broker);
   release();
 }
-console.log("remote-registration-expiry: 6 passed, 0 failed");
+console.log("remote-registration-expiry: 13 passed, 0 failed");

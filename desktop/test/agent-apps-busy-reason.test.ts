@@ -335,7 +335,7 @@ test("T1: a late progress frame from an earlier sign-in can't change the retry, 
     const first = a.held.shift()!;
     // Control: the frame while #1 is still the current attempt.
     first.progress(`#1 late line ${URL_1}`); await settle(); a.render();
-    const control = (a.line("claude")?.textContent ?? "").startsWith("#1 late line") && !!a.row("claude").querySelector(".app-action button.text-button");
+    const control = a.line("claude")?.textContent === "If the page didn’t open, choose Open sign-in page." && !!a.row("claude").querySelector(".app-action button.text-button");
     first.resolve({ v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "it stopped" } }); await settle(); a.render();
     a.button("claude").click(); await settle();
     const second = a.held.shift()!;

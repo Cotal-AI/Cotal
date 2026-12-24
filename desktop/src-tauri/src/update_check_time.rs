@@ -4,6 +4,12 @@ pub(crate) fn cached_success(version: u8, phase: &str, checked: u64) -> Option<u
         .then_some(checked)
 }
 
+/// Only a failed check has a reason to show at the next start. An older app also saved the Windows installer's own line here,
+/// which belongs to the update's result.
+pub(crate) fn cached_reason(phase: &str, reason: Option<String>) -> Option<String> {
+    reason.filter(|_| phase == "failed")
+}
+
 pub(crate) fn last_success(previous: Option<u64>, completed: Option<u64>) -> Option<u64> {
     completed.or(previous)
 }
@@ -24,6 +30,14 @@ mod tests {
         assert_eq!(cached_success(1, "preparing", 100), None);
         assert_eq!(cached_success(1, "failed", 100), None);
         assert_eq!(cached_success(1, "current", 100), Some(100));
+    }
+
+    #[test]
+    fn only_a_failed_check_keeps_its_reason() {
+        let setup = || Some("Setup code 21: Close programs using this installation before retrying: node.exe (5724).".to_string());
+        assert_eq!(cached_reason("available", setup()), None);
+        assert_eq!(cached_reason("current", setup()), None);
+        assert_eq!(cached_reason("failed", Some("The update feed could not be reached.".into())), Some("The update feed could not be reached.".into()));
     }
 
     #[test]

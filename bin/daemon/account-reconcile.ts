@@ -5,9 +5,9 @@ import { mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount } from
 import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import type { ServiceConnections } from "./service.js";
 import { isDaemonSpaceName, type HostedManager } from "./protocol.js";
-import { cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { checkIdpUrl, cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
-import { foldManagerAuthorityRoute, knownMachineAccounts } from "@cotal-ai/auth";
+import { foldManagerAuthorityRoute, knownMachineAccounts, signedInMachineAccounts } from "@cotal-ai/auth";
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
 import { isManagerStatusScopeRefused, managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
@@ -16,7 +16,7 @@ import { clearCompletedLocalWithdrawal, managerLogin, readManagerWithdrawal } fr
 import { loadIdpSession } from "@cotal-ai/auth";
 import { readManagerCleanup, readStaleManagerCleanup, STALE_MANAGER_CLEANUP, StaleManagerAuthorityRefusal } from "./manager-cleanup.js";
 import type { StaleCleanup, StaleCleanupOutcome } from "./manager-stale-cleanup.js";
-import { canFinishSpaceWithdrawal, SPACE_ACCESS_UNCONFIRMED, WITHDRAWAL_NEEDED } from "./account-state.js";
+import { canFinishSpaceWithdrawal, SPACE_ACCESS_UNCONFIRMED, WITHDRAWAL_NEEDED, type AccountComputerStatus } from "./account-state.js";
 
 interface RemovalAttempt { recorded: string; current: string; failure?: string }
 interface ManagedSpace { owner: string; id: string; revision: number; removedAt?: number; removalAttempt?: RemovalAttempt }
@@ -33,6 +33,46 @@ interface Managers {
 
 const DISCONNECT_REFUSED = "disconnect refused; inspect daemon status before retrying";
 const INTERRUPTED_REMOVAL = "Automatic removal did not report a result.";
+
+export function accountProviderKey(value: string | undefined): string | null {
+  const checked = value && checkIdpUrl(value);
+  return checked && checked.ok ? checked.url.origin + (checked.url.pathname.replace(/\/+$/, "") || "/api/auth") : null;
+}
+
+function spaceProviders(home: string) {
+  const signedIn = signedInMachineAccounts(home);
+  const accounts = new Map([...knownMachineAccounts(home), ...signedIn].map(account => [account.ownerKey, account]));
+  return (saved: ManagedSpace | undefined, entry: MeshEntry | undefined): string | null => {
+    const catalogOwner = entry?.catalogOwner;
+    const owner = saved?.owner ?? catalogOwner;
+    const registered = accountProviderKey(entry?.userAuth?.idp.url);
+    if (owner === undefined) return entry?.origin === "catalog" ? null : registered;
+    if (saved && catalogOwner && entry?.catalogId !== saved.id) return null;
+    const account = accounts.get(owner);
+    const provider = accountProviderKey(account?.idpUrl);
+    if (provider && signedIn.some(active => accountProviderKey(active.idpUrl) === provider && active.sub !== account?.sub)) return null;
+    if (provider && (!entry || (registered === provider && (entry.origin === "catalog"
+      ? catalogOwner === owner && entry.userAuth?.idp.issuer === account?.issuer : catalogOwner === undefined)))) return provider;
+    // A verified, possibly interrupted Cloud re-key must match the stable binding and pinned issuer.
+    const current = catalogOwner === undefined ? undefined : accounts.get(catalogOwner);
+    if (saved && current && cloudAliasOwnerKeys(current).has(owner)
+      && cloudAliasRegistration(entry, current, saved, new Set([current.ownerKey])) && registered === accountProviderKey(current.idpUrl)
+      && !signedIn.some(active => accountProviderKey(active.idpUrl) === registered && active.sub !== current.sub)) return registered;
+    return null;
+  };
+}
+
+function reconciledSpaceRows(home: string, saved: Saved, desired: Set<string>, connectedHere: (space: string) => boolean,
+  spaceView: (space: string, desired: boolean) => AccountComputerStatus["spaces"][number]): AccountComputerStatus["spaces"] {
+  const entries = new Map(readMeshRegistry().entries.map(entry => [entry.space, entry]));
+  const spaces = new Set([...desired, ...Object.keys(saved.spaces), ...[...entries.keys()].filter(connectedHere)]);
+  const providerFor = spaceProviders(home);
+  return [...spaces].map(space => {
+    const entry = entries.get(space);
+    const provider = providerFor(saved.spaces[space], entry);
+    return { ...spaceView(space, desired.has(space)), provider };
+  });
+}
 
 function validRemovalAttempt(attempt: RemovalAttempt | undefined): boolean {
   return attempt === undefined || Boolean(attempt && typeof attempt.recorded === "string" && typeof attempt.current === "string"
@@ -354,6 +394,14 @@ function currentManagerRefusal(saved: string | undefined, hosted: HostedManager 
   return hosted?.accessObservation ?? (hosted?.state === "starting" ? "Manager is not answering" : undefined);
 }
 
+function disconnectCustody(home: string, saved: Saved, space: string) {
+  const entry = findMesh(space), state = saved.spaces[space];
+  const provider = entry || state ? spaceProviders(home)(state, entry) : null;
+  const custody = createHash("sha256").update(JSON.stringify([space, state?.owner, entry?.catalogOwner, entry?.catalogId,
+    entry?.userAuth?.provider, entry?.userAuth?.idp.url, entry?.userAuth?.idp.issuer])).digest("hex");
+  return { provider, custody };
+}
+
 export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite, notify = () => {}, log: (line: string) => void = () => {}) {
   const file = join(home, "daemon", "account-spaces.json"), saved = readSavedSpaces(file);
   const persist = () => saveAccountSpaces(file, saved, observe);
@@ -497,10 +545,8 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     logoutOwner: (owner: string) => { clearOwnerState(owner, saved, refusals, holds, managerOnly, desiredByOwner, persist); report.forget(owner); },
     spacesForOwner: (owner: string): string[] => Object.entries(saved.spaces).filter(([, state]) => state.owner === owner && state.removedAt === undefined).map(([space]) => space),
     ownerForSpace: (space: string): string | undefined => saved.spaces[space]?.owner,
-    view: () => {
-      const desired = desiredAll();
-      return [...new Set([...desired, ...Object.keys(saved.spaces), ...readMeshRegistry().entries.filter(entry => connectedHere(entry.space)).map(entry => entry.space)])].map(space => spaceView(space, desired.has(space)));
-    },
+    disconnectCustody: (space: string) => disconnectCustody(home, saved, space),
+    view: () => reconciledSpaceRows(home, saved, desiredAll(), connectedHere, spaceView),
     settled: () => queue,
   };
 }

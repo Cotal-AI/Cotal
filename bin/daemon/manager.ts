@@ -2,16 +2,17 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
+import { accessUnconfirmed, childIsLive, hostedManagerStatus } from "./manager-status.js";
 import { probeReplacementManagerBoot } from "./manager-move-custodied.js";
 import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
 import { linuxSupervisorPins } from "./manager-host-linux.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
 import { retainedManagerRuntime } from "./manager-runtime-node.js";
-import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff } from "./manager-adoption.js";
+import { abortMoveHold, attachHostedManagerUnit, attachHostedManagerUnits, SEAT_HOLD_UNCONFIRMED, settleAdoptedExit, verifyHostedHandoff } from "./manager-adoption.js";
 import { hostedAgentInventory, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
-import { SPACE_ACCESS_ACTION_REFUSAL, SPACE_ACCESS_UNCONFIRMED } from "./account-state.js";
+import { SPACE_ACCESS_ACTION_REFUSAL } from "./account-state.js";
 import type { DaemonPaths } from "./endpoint.js";
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -27,7 +28,7 @@ import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, managerAuthorityD
 import { loadRemoteManagerInstanceId } from "@cotal-ai/manager/remote-authority";
 import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, executionIdentity, findMesh, homeCotalDir, isCommandFailure, isConnectRefusal, isDiskFull, isWorkflowUpdateWait, liveUpdateClosureOwner, loginRecoveryCommand, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, updateActivationBlocked, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
-import { deferredWindowsManagerStart, hasDeferredWindowsManagerStart, hostedAppConnectorMismatch, installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
+import { deferredWindowsManagerStart, hostedAppConnectorMismatch, installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
 import { connectorWriter, ConnectorRepairRefusal, type ConnectorWriter } from "./connector-writer.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
@@ -115,6 +116,7 @@ async function awaitRestartReadiness(l: Live, child: ManagerChild, deadline: num
       })]);
       if (!reply.ok) throw new Error(reply.error ?? "the hosted Manager refused status");
       if (!current()) break;
+      l.unitUnconfirmedSince = undefined;
       l.accessObservation = undefined; l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, next: undefined, observedAt: new Date().toISOString() };
     } catch (error) { reason = safeDiagnostic(error instanceof Error ? error.message : String(error)).slice(0, 1000); }
     finally { if (timer) clearTimeout(timer); }
@@ -143,6 +145,7 @@ export interface ProbeSession {
   readonly expiresAtMs: number;
 }
 export interface Live {
+  seatHoldUnconfirmed?: true;
   view: HostedManager;
   startupFailure?: ManagerStartFailureCode;
   deferredWindowsTarget?: string;
@@ -168,6 +171,8 @@ export interface Live {
   failures: number;
   /** The exits at start since this Manager last answered. Connector setup retries are not exits and do not count. */
   exits?: ExitRun;
+  /** First failed unit identity confirmation in the current startup. */
+  unitUnconfirmedSince?: number;
   healthFailures?: number;
   /** Consecutive health checks in which the Manager graded its serve connection unbound. */
   unboundSamples?: number;
@@ -199,14 +204,6 @@ function localServiceStatus({ live, status, refresh, describeLoss, generationPen
     if (bound === undefined || child !== l.child || view.state !== "answering" || generationPending() || l.stopping) return refresh(space);
     return { ...view, connection: bound ? undefined : view.connection ?? await describeLoss(space) };
   };
-}
-
-function childIsLive(child: ManagerChild | undefined): boolean {
-  return !!child?.pid && (child instanceof ManagerUnit ? child.connected : child.exitCode === null && child.signalCode === null);
-}
-
-function accessUnconfirmed(local: Live | undefined): boolean {
-  return local?.view.state === "starting" && !local.stopping && childIsLive(local.child) && local.accessObservation?.child === local.child && local.accessObservation?.observedAt === local.view.observedAt;
 }
 
 function ordinaryStarting(l: Live, reason: string, next: string): void {
@@ -559,7 +556,7 @@ async function observeAdoptedManager(l: Live, instanceId: string, probe: (l: Liv
   if (l.child !== selected || l.stopping || closed()) return;
   if (reply.ok) {
     rmSync(refusalFile(l.view.space), { force: true });
-    l.startupFailure = undefined; l.exits = undefined;
+    l.startupFailure = undefined; l.exits = undefined; l.unitUnconfirmedSince = undefined;
     l.accessObservation = undefined; l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
   }
   observe(l);
@@ -692,19 +689,13 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     notify();
     return l.view;
   };
-  const status = (space: string): HostedManager => {
-    const view = rawStatus(space);
-    const retried = view.state === "starting" || view.state === "restarting" ? live.get(space)?.exits : undefined;
-    const code = view.state === "refused" ? startupFailure(space) : retried?.code;
-    const target = code === "update-pending" ? live.get(space)?.deferredWindowsTarget : undefined;
-    return { ...view, ...(view.state === "starting" && accessUnconfirmed(live.get(space)) ? { accessObservation: SPACE_ACCESS_UNCONFIRMED } : {}), hostingIntent: existsSync(daemonManagerIntentFile(space, home)), ...(retried ? { exitsInARow: retried.count } : {}), ...(code ? { startupFailure: code } : {}), ...(target && hasDeferredWindowsManagerStart(target) ? { windowsActivationDeferred: true } : {}), ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
-  };
+  const status = (space: string): HostedManager => hostedManagerStatus(space, rawStatus(space), live.get(space), home, startupFailure, command);
   const cleanupRemedy = (space: string, instanceId: string | undefined, idpUrl?: string): string => cleanupRemedyForSpace(home, space, instanceId, idpUrl);
   const rawStatus = (space: string): HostedManager => {
     const current = live.get(space);
     const invalid = recordError(space);
     if (invalid) return { ...(current?.view ?? { space, restarts: 0 }), pid: current?.child?.pid, state: "refused", startupPhase: undefined, reason: invalid, lastRefusal: invalid, next: `run \`cotal daemon setup --space ${space}\` to repair its hosting records` };
-    if (current) return { ...current.view, ...moveNote(current), startupPhase: current.stopping || closed || generationPending || current.view.state === "refused" ? undefined : current.view.startupPhase, pid: current.child?.pid, startup: current.view.state === "starting" ? current.startup?.status() : undefined };
+    if (current) return { ...current.view, ...moveNote(current), ...(current.seatHoldUnconfirmed ? { reason: SEAT_HOLD_UNCONFIRMED } : {}), startupPhase: current.stopping || closed || generationPending || current.view.state === "refused" ? undefined : current.view.startupPhase, pid: current.child?.pid, startup: current.view.state === "starting" ? current.startup?.status() : undefined };
     const cleanup = readManagerCleanup(home, space);
     const savedRefusal = existsSync(refusalFile(space)) ? readRefusal(space) : undefined;
     if (savedRefusal?.startupFailure === "manager-cleanup-repair-required") return { ...savedRefusal, startupFailure: undefined, pid: undefined };
@@ -826,7 +817,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         const reply = await Promise.race([probe(l, selected), new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error("the pinned Manager status observation did not complete within 15000ms")), 15_000); })]);
         if (!reply.ok) throw new Error(reply.error ?? "the hosted Manager did not answer status");
         if (l.child === child && !l.stopping && !closed) {
-          l.startupFailure = undefined; l.exits = undefined;
+          l.startupFailure = undefined; l.exits = undefined; l.unitUnconfirmedSince = undefined;
           l.accessObservation = undefined; l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
         }
       } catch (error) {
@@ -923,6 +914,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const launchFailed = (l: Live, error: unknown): HostedManager => {
     const { space } = l.view;
     if (error instanceof ManagerUnitIdentityTimeout) {
+      l.unitUnconfirmedSince ??= Date.now();
       blockedUnits.set(space, error.message);
       l.view = { ...l.view, state: "starting", reason: error.message, next: "The background service will check the same Manager unit again." };
       scheduleAdoptionRetry();
@@ -1113,7 +1105,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
             writeSecretFileAtomic(path, JSON.stringify({ v: 1, space }));
             rmSync(refusalFile(space), { force: true });
             l.accessObservation = undefined; l.view = { ...l.view, state: "answering", registrationCleanup: undefined, connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
-            l.failures = 0; l.exits = undefined; l.startupFailure = undefined; l.startup = undefined; startup.seal();
+            l.failures = 0; l.exits = undefined; l.unitUnconfirmedSince = undefined; l.startupFailure = undefined; l.startup = undefined; startup.seal();
             try { l.agents = { space, observedAt: new Date().toISOString(), state: "read", agents: await readHostedAgents(child) }; } catch {}
             notify();
             observe(l);
@@ -1196,7 +1188,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         writeSecretFileAtomic(daemonManagerIntentFile(space, home), JSON.stringify({ v: 1, space }));
         rmSync(refusalFile(space), { force: true });
         l.accessObservation = undefined; l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
-        l.startupFailure = undefined; l.exits = undefined;
+        l.startupFailure = undefined; l.exits = undefined; l.unitUnconfirmedSince = undefined;
         const repair = repairMismatch();
         if (repair) {
           const child = l.child;
@@ -1260,7 +1252,11 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   };
   async function attachUnit(space: string, existing?: Live): Promise<boolean> {
     return attachHostedManagerUnit({ home, version, paths: independentUnits!, control, live, intent: space => daemonManagerIntentFile(space, home),
-      exited(l) { blockedUnits.delete(space); closeProbeSession(l); l.child = undefined; if (!closed && !l.stopping) schedule(l); },
+      exited(l, child) {
+        if (l.child === child) { blockedUnits.delete(space); closeProbeSession(l); l.child = undefined; if (!closed && !l.stopping) schedule(l); }
+        if (settleAdoptedExit(child, generationAttempts, retries)) settleGeneration();
+      },
+      abortMoveHold: (l, child) => abortMoveHold(l, child, generationAttempts, retries, generationCall, notify),
       ready: (l, instanceId) => observeAdoptedManager(l, instanceId, probe, () => closed, refusalFile, observe),
     }, space, existing);
   }
@@ -1284,13 +1280,14 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     prepareHandoff: () => prepareHostedHandoff(independentUnits, () => generationPending,
       () => { handoffPending = generationPending = true; }, () => { handoffPending = false; resumeGenerationActivity(); }, live, blockedUnits),
     abortHandoff() { handoffPending = false; resumeGenerationActivity(); },
-    verifyHandoff: () => verifyHostedHandoff(live, blockedUnits),
+    connectorWriteBusy: writer.busy,
+    verifyHandoff: () => verifyHostedHandoff(live, blockedUnits, process.platform === "linux" && independentUnits ? { paths: independentUnits, home } : undefined),
     holdHandoffSeats: () => holdRetainedSeats(live, generationAttempts, generationCall, retries),
     releaseHandoffSeats: () => releaseRetainedSeats(live, generationAttempts, generationCall, retries),
     start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => childIsLive(live.get(space)?.child),
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
     refreshConnectors: () => refreshHostedConnectors(live, () => closed || generationPending, notify),
-    agents: (cachedOnly = false) => hostedAgentInventory(cachedOnly, attachingUnits, live, blockedUnits),
+    agents: (cachedOnly = false) => hostedAgentInventory(home, cachedOnly, attachingUnits, live, blockedUnits),
     preparedGenerationEvidence: () => preparedEvidence(() => generationPrepared, live, generationCall, generationAttempts),
     generationSeats: () => generationSeats(live, generationCall),
     holdServiceAdmission(owner: string): Promise<void> {
@@ -1429,7 +1426,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         });
       }
       held.view = { ...held.view, state: "stopped", pid: undefined, reason: undefined, lastRefusal: undefined, next: options?.account ? "enable this space for this computer in the dashboard to host its Manager again" : `run \`cotal daemon setup --space ${space}\` to host its Manager again` };
-      held.agents = undefined; held.startupFailure = undefined; held.exits = undefined;
+      held.agents = undefined; held.startupFailure = undefined; held.exits = undefined; held.unitUnconfirmedSince = undefined;
       if (target && options?.local) writeManagerWithdrawal(home, space, target, true, true);
       else if (!options?.local) remove(withdrawalFile(intent));
       remove(refusalFile(space));

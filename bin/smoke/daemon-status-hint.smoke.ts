@@ -1,0 +1,67 @@
+/**
+ * What `cotal daemon status` tells a person to do on macOS when no background service answers.
+ *
+ * The next step is chosen from two files in the daemon's own state folder: the service record and the
+ * marker of a stop the person made. Those cells call the shipped choice with real files and run on
+ * every platform. On macOS the built CLI is also run for an empty daemon home of its own, which has its
+ * own socket, so it never reaches the account's service.
+ *
+ * Run: pnpm smoke:daemon-status-hint
+ */
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
+import { EndpointRefusal } from "../daemon/endpoint.js";
+import { daemonCommandCopy } from "../daemon/guidance.js";
+import { stoppedMacDaemonFailure } from "../daemon/stopped-mac-daemon.js";
+
+const { check, finish } = createSuite();
+const root = realpathSync(mkdtempSync(join(tmpdir(), "status-hint-")));
+try {
+  const home = join(root, "daemon");
+  mkdirSync(home, { mode: 0o700 });
+  const paths = { state: home };
+  const absent = new EndpointRefusal("NOT_RUNNING", "no daemon endpoint at the test socket");
+  const record = (daemonHome: string, mechanism: string) => writeFileSync(join(home, "service-unit.json"),
+    `${JSON.stringify({ v: 1, mechanism, unit: "ai.cotal.daemon", unitPath: join(root, "ai.cotal.daemon.plist"), unitSha256: "0".repeat(64), installedAt: "2026-01-01T00:00:00.000Z", daemonHome })}\n`, { mode: 0o600 });
+  const read = () => { const f = stoppedMacDaemonFailure(absent, paths, home); return { code: f.code, native: f.native?.code, message: f.message, remedy: f.remedy ?? "" }; };
+  const setup = daemonCommandCopy("setup", home), start = daemonCommandCopy("start", home);
+
+  const none = read();
+  check("with no service set up, the next step is setup", none.remedy === `set up the background service with \`${setup}\``, none);
+  check("the refusal keeps its codes and its message", none.code === "TARGET_UNAVAILABLE" && none.native === "NOT_RUNNING" && none.message === absent.message, none);
+
+  record(home, "launchd-agent");
+  const recorded = read();
+  check("a recorded service that isn't running points to start and to its log",
+    recorded.remedy === `start the recorded service with \`${start}\`. If it doesn't start, read ${join(home, "daemon.log")} for its last launch output` && recorded.message === absent.message, recorded);
+
+  writeFileSync(join(home, "service-stopped-by-you"), "stopped\n", { mode: 0o600 });
+  const stopped = read();
+  check("a stop the person made says so and points to start", stopped.message === "You stopped the background service. It stays installed." && stopped.remedy === `start it again with \`${start}\``, stopped);
+  rmSync(join(home, "service-stopped-by-you"));
+
+  record(join(root, "another"), "launchd-agent");
+  check("a record of another daemon home isn't taken for this one", read().remedy === none.remedy, read());
+  record(home, "systemd-user");
+  check("a record of another service system isn't taken for a LaunchAgent", read().remedy === none.remedy, read());
+
+  for (const shown of [none, recorded, stopped]) check("no hint names the foreground command", !shown.remedy.includes("daemon serve"), shown.remedy);
+
+  if (process.platform === "darwin") {
+    const cotal = join(root, "cotal"), user = join(root, "user"), empty = join(root, "empty");
+    for (const dir of [cotal, user, empty]) mkdirSync(dir, { mode: 0o700 });
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !["NODE_OPTIONS", "NODE_PATH"].includes(key)));
+    Object.assign(env, { HOME: user, COTAL_HOME: cotal, COTAL_NO_UPDATE_CHECK: "1", COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", ...smokeTelemetryOff });
+    const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+    const run = spawnSync(process.execPath, [cli, "daemon", "status", "--daemon-home", empty, "--json"], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
+    const error = run.stdout ? (JSON.parse(run.stdout) as { error?: { code?: string; remedy?: string; cause?: { code?: string } } }).error : undefined;
+    check("the built CLI points a Mac with no service to setup", run.status === 2 && error?.code === "TARGET_UNAVAILABLE" && error.cause?.code === "NOT_RUNNING"
+      && error.remedy === `set up the background service with \`${daemonCommandCopy("setup", empty)}\``, { status: run.status, error, stderr: run.stderr.slice(0, 500) });
+  } else console.log(`  ○ the built CLI on macOS was not run on ${process.platform}`);
+} finally { rmSync(root, { recursive: true, force: true }); }
+
+finish();

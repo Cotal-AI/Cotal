@@ -42,8 +42,8 @@ export type CommandAsk =
 export type CommandRequest = CommandAsk & { id: RequestId };
 
 /** Without a binding, relay reply deltas and compaction edges for a launched seat. With a binding,
- *  relay only compaction edges from that conversation. The binding id lives across reader reconnects
- *  but changes on a new mesh connection. `unstream` releases the matching request. */
+ *  relay them only from that conversation. The binding id lives across reader reconnects but changes
+ *  on a new mesh connection. `unstream` releases the matching request. */
 export type StreamRequest =
   | { id: RequestId; op: "stream"; binding?: { session: string; id: RequestId } }
   | { id: RequestId; op: "unstream" };
