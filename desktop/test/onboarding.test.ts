@@ -218,6 +218,10 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       if (cmd === "take_command_line_note") return options.takeCommandLineNote?.() ?? false;
       if (cmd === "set_connection_state") return;
       if (cmd === "app_platform" && options.platform) return options.platform;
+      if (cmd === "app_version") {
+        if (options.interruptedAbout && !options.appVersion) throw new Error("Native app version unavailable");
+        return options.appVersion ?? "test";
+      }
       nativeCalls.push(cmd);
       if (cmd === "app_update_check") {
         checkArgs.push({ manual: args.manual });
@@ -1444,6 +1448,20 @@ test("Settings hides Release notes while the app's version is unknown", async ()
     await a.emit("desktop-open-settings");
     assert.match(a.node("settings-versions").textContent!, /^App Unavailable/);
     assert.equal(a.node("release-notes").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
+test("interrupted setup shows the native app version and opens its release notes", async () => {
+  const a = await app({ interruptedAbout: true, platform: "win32", appVersion: "0.164.7" });
+  try {
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("settings-versions").textContent, "App 0.164.7 · Service Unavailable");
+    assert.equal(a.node("connection-title").textContent, "Setup was interrupted");
+    assert.equal(a.node("machine-details").textContent, "Computer information is unavailable while setup is incomplete.");
+    assert.equal(a.node("release-notes").hidden, false);
+    assert.equal(a.calls.filter(r => r.op === "update-latest" || r.op === "update-policy").length, 0);
+    await a.click("release-notes");
+    assert.deepEqual(a.urls, ["https://github.com/Cotal-AI/Cotal/releases/tag/v0.164.7"]);
   } finally { a.dom.window.close(); }
 });
 
@@ -3154,8 +3172,8 @@ test("the tray uses only the current catalog address, even when Home retains a c
       await a.emit("desktop-open-dashboard");
       if (!count) {
         assert.deepEqual(a.urls, [url], "no old address after the catalog drops this space");
-        assert.equal(a.node("settings-panel").hidden, false);
-        await a.click("view-connection");
+        assert.equal(a.node("connection-view").hidden, false);
+        assert.equal(a.node("notice").textContent, "Cotal can’t open the dashboard until this space is connected. Its row says what it’s waiting for.");
       }
     }
     assert.deepEqual(a.urls, [url, url], "the target is usable again after a fresh catalog read");
@@ -3569,6 +3587,31 @@ test("Open dashboard keeps the explicitly added account space without retargetin
     assert.deepEqual([...a.doc.querySelectorAll<HTMLElement>('[data-testid="connected-space-row"]')].filter(row => row.querySelector(".dot.connected")).map(row => row.dataset.space).sort(), ["other", "team"]);
     await a.click("dashboard"); assert.equal(destination().href, new URL("/machines?space=sp_other", COTAL_CLOUD_IDP).href);
     await a.emit("desktop-open-dashboard"); assert.equal(destination().search, "");
+  } finally { a.dom.window.close(); }
+});
+
+for (const [label, expected] of [
+  ["no space", "Connect this computer to a space first, then open the dashboard."],
+  ["unconfirmed connection", "Cotal can’t open the dashboard until this space is connected. Its row says what it’s waiting for."],
+  ["no dashboard page", "Cotal doesn’t know a dashboard page for this space."],
+] as const) for (const from of ["tray", "button"] as const) test(`Open dashboard stays on Home with ${label} from the ${from}`, async () => {
+  const options = { installed: true, connected: label === "no dashboard page", count: label === "no space" ? 0 : 1 };
+  const a = await app({ ...options, serviceControl: request => label === "no dashboard page" && request.op === "spaces"
+    ? { spaces: [{ space: "team", label: "My team", mode: "user", idp: COTAL_CLOUD_IDP }] } : undefined });
+  try {
+    if (from === "tray") {
+      await a.emit("desktop-open-settings"); await a.emit("desktop-open-dashboard");
+    } else {
+      // Some refusal states hide the control. Dispatch its click as a press whose eligibility changed after paint.
+      a.node<HTMLButtonElement>("dashboard").disabled = false;
+      await a.click("dashboard");
+    }
+    assert.equal(a.node("connection-view").hidden, false, "Home stays visible for the dashboard explanation");
+    assert.equal(a.node("settings-panel").hidden, true);
+    assert.equal(a.node("notice").hidden, false);
+    assert.equal(a.node("notice").textContent, expected);
+    assert.equal(a.doc.activeElement, a.node("connection-title"));
+    assert.deepEqual(a.urls, []);
   } finally { a.dom.window.close(); }
 });
 
