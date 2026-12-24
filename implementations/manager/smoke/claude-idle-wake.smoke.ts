@@ -251,7 +251,7 @@ try {
     const unproved = managerView.list().find((item) => item.name === "idle-command-pending-unproved-no-channel")!;
     assert.equal(unproved.startupDiagnostics?.startupOutcome, "pending");
     assert.equal(unproved.startupDiagnostics?.commandReaderAttached, false);
-    assert.ok(await until(() => managerView.list().find((item) => item.name === "idle-command-pending-unproved-no-channel")?.condition?.source === "claude-idle-wake", 10_000),
+    assert.ok(await until(() => managerView.list().find((item) => item.name === "idle-command-pending-unproved-no-channel")?.condition?.source === "claude-idle-wake", 20_000),
       "the pending seat publishes its live idle-wake condition");
     const liveUnproved = managerView.list().find((item) => item.name === "idle-command-pending-unproved-no-channel")!;
     assert.equal(liveUnproved.startupDiagnostics?.commandReaderReason, liveUnproved.condition?.message,

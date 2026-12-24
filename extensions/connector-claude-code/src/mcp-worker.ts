@@ -59,8 +59,20 @@ function stopManagedWake(stopReport: (() => void) | undefined, stopWatch: (() =>
   stopWatch?.();
 }
 
-function reportManagedChannelActive(managed: ReturnType<typeof managedWake>): void {
-  managed.report();
+/** Open the command feed, attach its managed wake watch, and stream its event deltas. */
+async function openManagedCommandFeed(
+  claudePid: number | undefined,
+  warn: (message: string) => void,
+  managed: ReturnType<typeof managedWake>,
+  wake: () => WakePolicy | undefined,
+  plane: () => ClaudeEventPlane | undefined,
+): Promise<[CommandFeed | undefined, (() => void) | undefined]> {
+  if (claudePid === undefined) return [undefined, undefined];
+  const feed = await openCommandFeed(claudePid, { warn });
+  const stop = watchManagedWake(feed, wake, managed.report);
+  const eventPlane = plane();
+  if (eventPlane) feed.stream((list: ModDelta[]) => eventPlane.deltas(list), (edge) => eventPlane.compaction(edge), () => eventPlane.feedLost());
+  return [feed, stop];
 }
 
 export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: ClaudeHandoffState): ClaudeWorkerHandle {
@@ -71,7 +83,8 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   let feed: CommandFeed | undefined;
   let plane: ClaudeEventPlane | undefined;
   let swapDraining = false;
-  let commandReaderWatchStop: (() => void) | undefined, stopWakeReport: (() => void) | undefined;
+  let commandReaderWatchStop: (() => void) | undefined;
+  let stopWakeReport: (() => void) | undefined;
 
   const claude = createClaudeHandle({
     env,
@@ -127,10 +140,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   const fork = buildWorkerFork(env, surface.claudePid, config.lifecycleUid, () => feed);
 
   const openCommandSocket = async (): Promise<void> => {
-    if (surface.claudePid === undefined) return;
-    feed = await openCommandFeed(surface.claudePid, { warn });
-    commandReaderWatchStop = watchManagedWake(feed, () => wake, managed.report);
-    if (plane) feed.stream((list: ModDelta[]) => plane.deltas(list), (edge) => plane.compaction(edge), () => plane.feedLost());
+    [feed, commandReaderWatchStop] = await openManagedCommandFeed(surface.claudePid, warn, managed, () => wake, () => plane);
   };
 
   return {
@@ -170,7 +180,8 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     setChannelActive: (active: boolean) => {
       channelActive = active;
       wake?.setChannelActive(active);
-      reportManagedChannelActive(managed); return channelActive;
+      managed.report();
+      return channelActive;
     },
     hasActiveLatch: () => agent.queuedCommands > 0 || agent.quiesced || agent.inboxPreview().some((i) => i.id === ""),
     async beginSwapDrain(): Promise<void> { swapDraining = true; },
