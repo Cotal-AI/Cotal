@@ -782,7 +782,10 @@ try {
           beforeSwapState = await commandState(mesh, liveRow, command.id);
           return beforeSwapState === "taken" && existsSync(settingsApplied);
         }, 15_000);
+        const swapStartedAt = Date.now();
         const swapReply = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V4, workerSha256: setV4.workerSha256 }, 25_000);
+        const swapElapsedMs = Date.now() - swapStartedAt;
+        const stateBeforeRelease = await commandState(mesh, liveRow, command.id);
         const heldVersion = await sendControl(activeControl, { op: "version" });
         rmSync(settingsHold, { force: true });
         let afterLatchVer: string | undefined;
@@ -792,16 +795,20 @@ try {
           return afterLatchVer === V4;
         }, 20_000);
         const current = rosterRow(mesh, seat);
-        const afterCommand = current ? await queueCommand(mesh, current, "model", "fake-model medium") : { label: "unaddressable" };
-        const afterCommandFinished = current !== undefined && await until(async () => await commandState(mesh, current, afterCommand.id) === "started", 15_000);
+        const unambiguousCutover = swapReply?.ok === true && afterLatchVer === V4
+          && ((swapReply.latched === true && heldVersion?.version === V3) || (swapReply.latched !== true && heldVersion?.version === V4));
+        const afterCommand = current && unambiguousCutover ? await queueCommand(mesh, current, "model", "fake-model medium") : { label: "not-called" };
+        const afterCommandFinished = current !== undefined && afterCommand.id !== undefined
+          && await until(async () => await commandState(mesh, current, afterCommand.id) === "started", 15_000);
         const samePid5 = appServerInfo()?.pid === beforeProc.pid;
+        const runtimeSelection = `${liveRow.runtime?.id === current?.runtime?.id ? "same" : "changed"}/${current?.prompts !== undefined ? "prompts" : "no-prompts"}`;
         check(
           "in-flight-native-command-latches-swap-until-settled",
           taken && swapReply?.ok === true && swapReply.latched === true && heldVersion?.version === V3 &&
             afterLatchVer === V4 &&
             afterCommandFinished &&
             samePid5,
-          `queued=${command.label}/${command.id ? "id" : "no-id"} beforeSwap=${beforeSwapState} taken=${taken} latched=${swapReply?.latched === true} heldVer=${String(heldVersion?.version ?? "none")} swapOk=${swapReply?.ok === true} afterVer=${afterLatchVer ?? "none"} afterCommand=${afterCommand.label}/${afterCommandFinished} samePid=${samePid5}`,
+          `queued=${command.label}/${command.id ? "id" : "no-id"} beforeSwap=${beforeSwapState} taken=${taken} swapMs=${swapElapsedMs} commandBeforeRelease=${stateBeforeRelease} latched=${swapReply?.latched === true} heldVer=${String(heldVersion?.version ?? "none")} swapOk=${swapReply?.ok === true} afterVer=${afterLatchVer ?? "none"} runtime=${runtimeSelection} afterCommand=${afterCommand.label}/${afterCommandFinished} samePid=${samePid5}`,
         );
       }
     }
