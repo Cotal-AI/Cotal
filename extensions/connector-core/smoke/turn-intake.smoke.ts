@@ -695,6 +695,33 @@ for (const status of ["blocked", "handoff"] as const) {
       { lines: pinnedTroubleLines },
     );
 
+    const relayConfig: AgentConfig = { ...pinnedCfg, creds: async () => "not-used", staticManagerInstancePinned: true };
+    delete relayConfig.userAuth;
+    const relayAgent = new MeshAgent(relayConfig);
+    const dispatched: Array<{ command: string; instanceId?: string }> = [];
+    (relayAgent as unknown as { invokeEndpointRaw(endpoint: string, command: string, args: unknown, opts: { instanceId?: string }): Promise<unknown> }).invokeEndpointRaw = async (_endpoint, command, _args, opts) => {
+      dispatched.push({ command, instanceId: opts.instanceId });
+      return { reply: { v: 1, id: "turn-relay-smoke", ok: true, data: { turns: [], notices: true } }, responder: { endpoint: "manager", instanceId: pinnedInstanceId, epoch: 1 } };
+    };
+    type RelayInvoke = (command: string, args: Record<string, unknown> | undefined, opts: { target?: { mode: "self" }; instanceId?: string }) => Promise<{ ok: boolean; error?: string }>;
+    const relay = relayAgent as unknown as { _connected: boolean; managerInvoke: RelayInvoke; pollTurns(): Promise<void> };
+    relay._connected = true;
+    const originalInvoke = relay.managerInvoke.bind(relay);
+    const selections = [undefined, pinnedInstanceId, "b".repeat(26)];
+    const inputs: Array<string | undefined> = [];
+    relay.managerInvoke = (command, args, opts) => {
+      const instanceId = selections[inputs.length];
+      inputs.push(instanceId);
+      return originalInvoke(command, args, { ...opts, ...(instanceId !== undefined ? { instanceId } : {}) });
+    };
+    await relay.pollTurns();
+    await relay.pollTurns();
+    await relay.pollTurns();
+    check("T2b: agent-turns sends omitted, matching and conflicting instance inputs through the pinned turn-relay path",
+      inputs.length === 3 && inputs[0] === undefined && inputs[1] === pinnedInstanceId && inputs[2] === "b".repeat(26) &&
+        dispatched.length === 2 && dispatched.every((call) => call.command === "turn-pending" && call.instanceId === pinnedInstanceId),
+      { inputs, dispatched });
+
     // N3: TURN_PULL_RETRY_MS is exported from turn-poll.ts and is not exposed on @cotal-ai/connector-core root
     check(
       "N3: TURN_PULL_RETRY_MS is exported from turn-poll.ts (15000) and is not exported from @cotal-ai/connector-core package root",
@@ -1564,7 +1591,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 65;
+const EXPECTED_CELLS = 66;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

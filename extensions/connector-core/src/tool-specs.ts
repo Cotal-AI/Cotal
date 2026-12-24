@@ -203,7 +203,7 @@ const endpointInstanceArg = z
     catch { return false; }
   }, "instance must be a lifecycle token ([a-z0-9]{26,32})")
   .optional()
-  .describe("Optional instance id: call this one instance of the endpoint on its own rail, never another. Pass it when you were handed a command on one instance; cotal_orientation shows which. Omitted, the endpoint picks an instance.");
+  .describe("Optional instance id: call this one instance of the endpoint on its own rail, never another. Pass it when you were handed a command on one instance; cotal_orientation shows which. Omitted, a launcher-pinned Manager call uses its launcher and other calls let the endpoint pick.");
 
 /** One-line meaning of each attention mode, echoed back on set/read so the agent always sees the
  *  effect of a mode it may have set turns ago (self-visibility is the escape hatch for `focus`). */

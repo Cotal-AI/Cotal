@@ -102,7 +102,7 @@ let ran = 0;
  * when a `check` is deliberately added or removed, because completeness is something only this
  * suite knows, so it has to be the thing that says it.
  */
-const EXPECTED_CHECKS = 76;
+const EXPECTED_CHECKS = 78;
 function check(label: string, cond: boolean, extra?: unknown): void {
   console.log(`${cond ? "✓" : "✗"} ${label}${cond ? "" : ` — ${JSON.stringify(extra) ?? ""}`}`);
   ran++;
@@ -464,6 +464,12 @@ try {
   check("a known-capable seat renewal retains instance-only self routes",
     afterRenewRows.some((row) => row.includes(`.ep.v1.inst.manager.${M.managerInstanceId}.turn-pending.self.`)) &&
     !afterRenewRows.some((row) => row.includes(".ep.v1.one.manager.turn-pending.self.")), afterRenewRows);
+  const launcher = M.managerInstanceId;
+  M.managerInstanceId = "n".repeat(26);
+  let movedRefusal = "";
+  await M.renewManagedStaticCred(managedA).catch((e: unknown) => { movedRefusal = (e as Error).message; });
+  check("renewal by another Manager instance is refused as a changed ceiling", /different ceiling/.test(movedRefusal), movedRefusal);
+  M.managerInstanceId = launcher;
   managedA.launch.staticManagerInstanceRoutes = undefined;
   await new Promise((r) => setTimeout(r, 1100));
   await M.renewManagedStaticCred(managedA);
@@ -485,6 +491,11 @@ try {
     legacyBeforeRows.some((row) => row.includes(".ep.v1.one.manager.turn-pending.self.")) &&
     legacyAfterRows.some((row) => row.includes(".ep.v1.one.manager.turn-pending.self.")) &&
     !legacyAfterRows.some((row) => row.includes(`.ep.v1.inst.manager.${M.managerInstanceId}.turn-pending.self.`)), legacyAfterRows);
+  legacyManaged.launch.staticManagerInstanceRoutes = true;
+  let flaggedClassRefusal = "";
+  await M.renewManagedStaticCred(legacyManaged).catch((e: unknown) => { flaggedClassRefusal = (e as Error).message; });
+  check("a flagged launch record cannot renew class-only evidence", /different ceiling/.test(flaggedClassRefusal), flaggedClassRefusal);
+  legacyManaged.launch.staticManagerInstanceRoutes = undefined;
   instanceRoutes = true;
   M.namesCapacity.freeSlot(legacyManaged, false, "process-exit");
   const legacySettled = await until(async () => !M.retirement.retiring.has("legacy"), 30_000, "the legacy seat terminal");

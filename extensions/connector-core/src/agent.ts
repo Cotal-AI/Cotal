@@ -9,7 +9,6 @@ import {
   acquireLocalConsumer,
   type HeldLock,
   BASELINE_LIFECYCLE_ENDPOINT,
-  isBaselineSelfLifecycleCommand,
   assertLifecycleToken,
   EpEnvelopeError,
   EP_UNANSWERED,
@@ -38,7 +37,6 @@ import { eventPlaneArmed, isAuthed, type AgentConfig } from "./config.js";
 import { checkEventStartup, EventStateConflictError } from "./event-startup.js";
 import { claimOnceHandoff } from "./once.js";
 import { AgentManagerCalls, invokeUserManager } from "./manager-call.js";
-import { staticSelfManagerInstance } from "./static-manager-route.js";
 import { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";
 import { AutoNaming } from "./agent-naming.js";
 import { takeFirstCommand } from "./first-command.js";
@@ -186,7 +184,7 @@ export class MeshAgent extends EventEmitter {
       () => this.config,
       () => this.ep,
       () => this.launchEnv,
-      (...args) => this.invokeEndpoint(...args),
+      (...args) => this.invokeEndpointRaw(...args),
     );
     // Seed per-channel attention from the operator's file default (one-way: the runtime never writes
     // back — the persona file is a shared template). muted/quiet are validated disjoint at file load.
@@ -1141,23 +1139,17 @@ export class MeshAgent extends EventEmitter {
     return this.managerCalls.execBearerCmd(argv, signal, timeoutMs);
   }
 
-  /** Named seat reads use presence to select a manager, never the class queue. Presence confers
-   *  no authority: an instance route or manager-call exchange the caller cannot obtain remains
-   *  permission-denied. On a user-auth mesh a pending pause also selects the manager that relayed
-   *  it to this seat. Other invocations keep their existing credential path. */
   async invokeEndpoint(
-    endpoint: string,
-    command: string,
+    endpoint: string, command: string,
     args?: Record<string, unknown>,
+    opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
+  ): Promise<EpAttributedReply> { return this.managerCalls.invokeStaticRoute(endpoint, command, args, opts); }
+
+  private async invokeEndpointRaw(
+    endpoint: string, command: string, args?: Record<string, unknown>,
     opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
   ): Promise<EpAttributedReply> {
     let ownerInstance = opts.instanceId;
-    const staticSelfLifecycle = this.config.creds !== undefined && this.config.staticManagerInstancePinned === true && this.config.managerInstanceId !== undefined &&
-      endpoint === BASELINE_LIFECYCLE_ENDPOINT && opts.target?.mode === "self" && isBaselineSelfLifecycleCommand(command);
-    if (staticSelfLifecycle) {
-      ownerInstance = staticSelfManagerInstance(this.config, endpoint, command, opts.target, opts.instanceId);
-      opts = { ...opts, instanceId: ownerInstance };
-    }
     const seatRead = endpoint === BASELINE_LIFECYCLE_ENDPOINT &&
       command === "inspect" && typeof args?.name === "string";
     const user = this.config.userAuth;
@@ -1211,7 +1203,7 @@ export class MeshAgent extends EventEmitter {
       return reply;
     } catch (error) {
       dropBearer?.();
-      if ((seatRead || pauseAnswer || staticSelfLifecycle) && ownerInstance !== undefined && error instanceof EpEnvelopeError && unansweredRequest(error)) {
+      if ((seatRead || pauseAnswer) && ownerInstance !== undefined && error instanceof EpEnvelopeError && unansweredRequest(error)) {
         const discoveryUnanswered = error.details?.some((d) => d.kind === EP_UNANSWERED && d.command === "describe");
         throw new EpEnvelopeError("unavailable", `TARGET_UNAVAILABLE: manager instance ${ownerInstance} did not answer ${endpoint}.${command}`,
           error.details, pauseAnswer && discoveryUnanswered ? "not-executed" : error.outcome);

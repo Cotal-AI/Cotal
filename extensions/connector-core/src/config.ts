@@ -263,7 +263,8 @@ function backfillFloorFromEnv(env: NodeJS.ProcessEnv): number | undefined {
   return backfillFloor;
 }
 
-/** Read the launcher address and prove whether the static credential carries its instance routes. */
+/** Read the launcher address and choose routing from the credential's claims. The broker's verified
+ * rows remain the authority: this bit only chooses an attempted route, never authorizes or retries it. */
 function staticManagerRouteFromEnv(
   env: NodeJS.ProcessEnv,
   initialCreds: string | undefined,
@@ -380,8 +381,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
   const lifecycleUid = env.COTAL_LIFECYCLE_UID?.trim() || undefined;
   const backfillFloor = backfillFloorFromEnv(env);
   const acceptedToken = env.COTAL_ACCEPTED_TOKEN?.trim() || undefined;
-  // The credential, not the environment variable, proves that this static seat may use the
-  // instance route. This keeps pre-change class-only files on their old path after an upgrade.
+  // The credential, not the environment variable, selects the static seat's route. The broker still
+  // enforces its signed rows; refusal stays on that route and never falls back to the class rail.
   const { managerInstanceId, staticManagerInstancePinned } = staticManagerRouteFromEnv(env, initialCreds);
   if (acceptedToken && !credsPath)
     throw new Error("COTAL config: COTAL_ACCEPTED_TOKEN names a static issuance and needs COTAL_CREDS beside it (a broken launcher, not a mode)");

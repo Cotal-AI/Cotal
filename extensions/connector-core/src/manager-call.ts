@@ -1,7 +1,6 @@
 import { drainAndClose } from "@cotal-ai/core";
 import {
   BASELINE_LIFECYCLE_ENDPOINT,
-  isBaselineSelfLifecycleCommand,
   EpEnvelopeError,
   EP_UNANSWERED,
   controlReplyFrom,
@@ -35,7 +34,7 @@ import {
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { AgentConfig } from "./config.js";
 import { CONNECTOR_VERSION } from "./version.generated.js";
-import { staticSelfManagerInstance } from "./static-manager-route.js";
+import { invokeWithStaticManagerRoute, staticSelfManagerInstance } from "./static-manager-route.js";
 
 type ManagerConfig = Pick<AgentConfig, "space" | "servers" | "tls" | "lifecycleUid" | "userAuth" | "managerInstanceId">;
 type UserAuth = NonNullable<AgentConfig["userAuth"]>;
@@ -100,6 +99,31 @@ export class AgentManagerCalls {
 
   clear(): void {
     this.managerBearers.clear();
+  }
+
+  invokeStaticRoute(
+    endpoint: string,
+    command: string,
+    args: Record<string, unknown> | undefined,
+    opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
+  ): Promise<EpAttributedReply> {
+    return invokeWithStaticManagerRoute(this.config, (routed) => this.invokeEndpoint(endpoint, command, args, routed), endpoint, command, opts);
+  }
+
+  async staticSelfInvoke(
+    command: string,
+    args: Record<string, unknown> | undefined,
+    opts: Parameters<CotalEndpoint["invokeService"]>[3],
+  ): Promise<EpAttributedReply> {
+    const pinnedInstanceId = staticSelfManagerInstance(this.config, BASELINE_LIFECYCLE_ENDPOINT, command, opts.target, opts.instanceId);
+    const launchLocal = command === "stop" || command === "spawn" || command === "define-persona";
+    const classInstanceId = this.config.creds && launchLocal && opts.instanceId === undefined && pinnedInstanceId === undefined
+      ? this.config.managerInstanceId : undefined;
+    return this.invokeStaticRoute(BASELINE_LIFECYCLE_ENDPOINT, command, args, {
+      ...opts,
+      ...(pinnedInstanceId !== undefined ? { instanceId: pinnedInstanceId } : {}),
+      ...(classInstanceId !== undefined ? { classInstanceId } : {}),
+    });
   }
 
   /** The control credential is independent of the bearer used by the standing connection. */
@@ -239,21 +263,7 @@ export class AgentManagerCalls {
           }) : undefined,
         });
       } else {
-        const selfLifecycle = opts.target?.mode === "self" && isBaselineSelfLifecycleCommand(command);
-        const pinnedInstanceId = selfLifecycle
-          ? staticSelfManagerInstance(this.config, BASELINE_LIFECYCLE_ENDPOINT, command, opts.target, opts.instanceId)
-          : undefined;
-        // The six self lifecycle commands of a newly issued managed static seat have only this
-        // instance route. Old class-only credentials omit the pin and keep their current route.
-        // Other launch-local class calls retain their attributed bind fence.
-        const launchLocal = command === "stop" || command === "spawn" || command === "define-persona";
-        const classInstanceId = this.config.creds && launchLocal && opts.instanceId === undefined && pinnedInstanceId === undefined
-          ? this.config.managerInstanceId : undefined;
-        r = await this.invokeEndpoint(BASELINE_LIFECYCLE_ENDPOINT, command, input, {
-          ...opts,
-          ...(pinnedInstanceId !== undefined ? { instanceId: pinnedInstanceId } : {}),
-          ...(classInstanceId !== undefined ? { classInstanceId } : {}),
-        });
+        r = await this.staticSelfInvoke(command, input, opts);
       }
     } catch (e) {
       // The verdict "nobody answered" comes from core's answer-provenance marker, NEVER from the
