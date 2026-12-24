@@ -21,7 +21,7 @@ import { listModelChoices } from "./model-choices.js";
 import { switchModel } from "./model-switch.js";
 import { codexNative, type NativeHost } from "./native.js";
 import { codexOptionDispatcher, type SettingsHost } from "./options.js";
-import { APPROVAL_VALUES, SANDBOX_VALUES, settingsWrite, writeRefusal, type FixedPolicy } from "./fixed-options.js";
+import { APPROVAL_VALUES, SANDBOX_VALUES, settingsWrite, writeRefusal, type CodexWideningId, type FixedPolicy } from "./fixed-options.js";
 import { codexSkillEntries, enabledSkills } from "./skills.js";
 import { codexSteer, type CodexSteerHost } from "./steer.js";
 
@@ -51,19 +51,22 @@ function modelArgs(args: string): { model: string; effort?: string } {
 
 async function setPermissions(host: ThreadHost, policy: FixedPolicy, args: string): Promise<string> {
   const [id, value, extra] = args.trim().split(/\s+/).filter(Boolean);
-  const values = id === "approval-policy" ? APPROVAL_VALUES : id === "sandbox" ? SANDBOX_VALUES : undefined;
-  if (!values || !value || extra || !(values as readonly string[]).includes(value))
+  const setting: CodexWideningId | undefined = id === "approval-policy" || id === "sandbox" ? id : undefined;
+  if (!setting || !value || extra)
     throw new CommandRefused("failed-precondition", "Codex's permissions command takes approval-policy <value> or sandbox <value>");
-  const reason = writeRefusal(policy, id, value);
-  if (reason) throw new CommandRefused("failed-precondition", `Codex's ${id} cannot be set to ${value}: ${reason}`);
-  const fields = settingsWrite(id, value);
+  const values = setting === "approval-policy" ? APPROVAL_VALUES : SANDBOX_VALUES;
+  if (!(values as readonly string[]).includes(value))
+    throw new CommandRefused("failed-precondition", "Codex's permissions command takes approval-policy <value> or sandbox <value>");
+  const reason = writeRefusal(policy, setting, value);
+  if (reason) throw new CommandRefused("failed-precondition", `Codex's ${setting} cannot be set to ${value}: ${reason}`);
+  const fields = settingsWrite(setting, value);
   try {
-    await host.writeSettings(fields, { id, fields });
+    await host.writeSettings(fields, { id: setting, fields });
   } catch (e) {
     if (e instanceof AppServerRpcError) throw new CommandRefused("failed-precondition", `Codex refused the permissions: ${e.message}`);
     throw e;
   }
-  return `${id} ${value}`;
+  return `${setting} ${value}`;
 }
 
 /** The native host as `host`, with `tuiAttached` read from the seat. Each member reads the host at
