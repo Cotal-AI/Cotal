@@ -75,7 +75,7 @@ export function publicTagSaveAudit(row: Registration) {
   const owner = row.writer.kind === "person" ? row.writer.id : row.writer.member;
   const form = (item: AssignmentRecord | null) => item === null ? null : readDonorAssignment(item, owner);
   const before = form(terminal.audit.before), after = form(terminal.audit.after);
-  if (before === undefined || after === undefined || !isDeepStrictEqual(terminal.audit.after.object, { kind: "channel", id: row.input[1] })
+  if (before === undefined || !after || !isDeepStrictEqual(terminal.audit.after.object, { kind: "channel", id: row.input[1] })
     || terminal.audit.after.tag !== row.input[2] || !isDeepStrictEqual(terminal.audit.after.owner, owner)) return undefined;
   return { ...terminal.audit, before, after };
 }

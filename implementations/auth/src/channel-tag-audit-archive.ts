@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from "node:util";
 import { DiscardPolicy, PersistMode, PubHeaders, RetentionPolicy, StorageType, type JetStreamManager, type StreamInfo } from "@nats-io/jetstream";
 import { headers } from "@nats-io/transport-node";
 import { recordedTagActor, auditCreated, type Registration, type RegistrationAudit } from "./channel-tag-store.js";
-import type { TagSave } from "./channel-tag-save-records.js";
+import type { TagActor } from "./channel-tag-match.js";
+import type { TagAssignment } from "./tag-store-records.js";
 import { closedFields } from "./tag-store-records.js";
 import { isTagAttemptId } from "./tag-store-broker.js";
 import { logDigest } from "./channel-tag-log-records.js";
@@ -10,7 +11,9 @@ import { logDigest } from "./channel-tag-log-records.js";
 const incarnationMetadata = "cotal_tag_incarnation";
 export type AuditArchiveLimits = Readonly<{ maxBytes: number; maxMessageSize: number }>;
 export type AuditSave = Readonly<{ attempt: string; position: number; id: string; digest: string }>;
-export type TagAuditRecord = Readonly<{ v: 1; previous: string; save: AuditSave; audit: TagSave["audit"] }>;
+export type PublicTagAudit = Readonly<{ v: 1; seq: number; op: "write"; writer: TagActor; at: number;
+  before: TagAssignment | null; after: TagAssignment }>;
+export type TagAuditRecord = Readonly<{ v: 1; previous: string; save: AuditSave; audit: PublicTagAudit }>;
 
 export function auditCoordinates(space: string) {
   const bucket = `cotal_tag_audit_${space}`;
@@ -39,7 +42,7 @@ export const initialAuditDigest = (account: string, space: string, incarnation: 
   logDigest(JSON.stringify([account, space, incarnation, created]));
 
 export function auditRecord(previous: string, row: Registration, position: number, id: string, digest: string,
-  audit?: TagSave["audit"],
+  audit?: PublicTagAudit,
 ): TagAuditRecord | undefined {
   const terminal = row.terminal;
   if (terminal?.kind !== "stored" || !audit) return undefined;
@@ -53,7 +56,7 @@ function validAudit(value: unknown): value is TagAuditRecord["audit"] {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const audit = value as Partial<TagAuditRecord["audit"]>;
   const assignment = (item: unknown) => item === null || !!item && typeof item === "object" && !Array.isArray(item)
-    && closedFields(item, "object", "owner", "tag", "record") && typeof (item as { record?: unknown }).record === "string";
+    && closedFields(item, "v", "object", "tag", "writerOwner", "addedBy", "addedAt");
   return closedFields(value, "v", "seq", "op", "writer", "at", "before", "after") && audit.v === 1
     && Number.isSafeInteger(audit.seq) && (audit.seq ?? 0) > 0 && audit.op === "write" && recordedTagActor(audit.writer) !== undefined
     && Number.isSafeInteger(audit.at) && (audit.at ?? -1) >= 0 && assignment(audit.before) && assignment(audit.after);
