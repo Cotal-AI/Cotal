@@ -1257,7 +1257,8 @@ async function checkpointRace(broker: HostedAuthFixture, account: HostedAuthAcco
     assert([10070, 10071].includes(nativeError ?? 0));
     const history = await secondHistory(f);
     assert.equal(history.snapshot?.head.registrations[result.key]?.attempt, result.attempt);
-    assert.equal(history.snapshot.head.fence, 1);
+    assert(competing);
+    assert.equal(history.snapshot.head.fence, competing.head.fence + 1);
     for (const point of history.points) assert.notEqual(point.id, refusedId);
   } finally { await f.close(); }
 }
@@ -1370,6 +1371,7 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
   } finally { await f.close(); }
   await firstHeadSize(broker, account);
   await firstHeadRoom(broker, account);
+  await firstHeadControls(broker, account);
 }
 
 async function firstHeadSize(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -1455,6 +1457,46 @@ function firstUseFormCharges(use: Awaited<ReturnType<typeof firstUse>>, maxMessa
     m: maxMessageSize + overhead };
 }
 
+async function firstHeadControls(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const base = await fixture(broker, account);
+  try {
+    const probe = await firstUse(base, "c0", { maxMessages: 12, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 });
+    const created = await probe.provision(), genesis = await base.manager.streams.getMessage(probe.stream, { seq: 1 });
+    assert(genesis);
+    const preliminary = firstUseFormCharges(probe, 512 * 1024, genesis), exact = preliminary.k - (512 * 1024 + Buffer.byteLength(`$KV.cotal_tag_operations_${probe.options.space}.entry.v1`) + 34);
+    const forms = firstUseFormCharges(probe, exact, genesis), bytes = forms.h + forms.k + 2 * forms.m;
+    assert(bytes - 1 >= forms.g + 3 * forms.m, "the first message still has its room one byte below");
+    await base.manager.streams.delete(probe.stream);
+    void created;
+    for (const delta of [-1, 0]) {
+      const use = await firstUse(base, delta ? "c1" : "c2", { maxMessages: 12, maxBytes: bytes + delta, maxMessageSize: exact });
+      let made = false;
+      try {
+        if (delta) {
+          await assert.rejects(use.provision);
+          assert.equal(use.authority.witness.snapshot().claimed, undefined);
+          await assert.rejects(() => base.manager.streams.info(use.stream), /stream not found/i);
+          continue;
+        }
+        const useCreated = await use.provision();
+        made = true;
+        assert(policyModule);
+        const second = await policyModule.openChannelTagPolicyStore({ ...use.options, ...base.inspector, created: useCreated });
+        const checkpoints = new Set<number>();
+        let controls = 0;
+        while (checkpoints.size < 2) {
+          assert(controls++ < 9);
+          await appendControl(second);
+          const { first_seq } = (await base.manager.streams.info(use.stream)).state;
+          const message = await base.manager.streams.getMessage(use.stream, { seq: first_seq });
+          if (message?.header?.get(eventHeader)?.startsWith("checkpoint:")) checkpoints.add(first_seq);
+        }
+        assert.equal((await second.read())?.head.fence, use.head.fence + controls);
+      } finally { if (made) await base.manager.streams.delete(use.stream); }
+    }
+  } finally { await base.close(); }
+}
+
 export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
   return [
     ["a compact log admits more completed work than its retained limit", () => continuingLog(broker, account)],
@@ -1467,6 +1509,7 @@ export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAc
     ["registration room keeps promised, control and checkpoint berths", async () => {
       await roomBound(broker, account);
       await promisedEntries(broker, account);
+      await secondRegistrationBytes(broker, account);
     }],
     ["the checkpoint carries the exact closed body, and a changed body, room or total is refused", async () => {
       await exactCheckpoint(broker, account);
@@ -1475,6 +1518,63 @@ export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAc
     }],
     ["an open marker keeps its next position while its result can still arrive", () => openMarkerBlocksCheckpoint(broker, account)],
   ] as const;
+}
+
+async function secondRegistrationBytes(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const limits = { capacity: 8, maxHeadBytes: 16_384, maxRetainedMessages: 64 };
+  let first = 0, second = 0;
+  const { f: measured } = await effectFixture(broker, account, neutralSave, limits);
+  try {
+    const charge = async (query: { seq: number } | { last_by_subj: string }) => {
+      const message = await measured.manager.streams.getMessage(measured.stream, query);
+      assert(message);
+      return storedCharge(measured, message);
+    };
+    await finishSave(measured, 170);
+    const genesis = await charge({ seq: 1 }), registration = await charge({ seq: 2 });
+    const bound = await openRequestLog({ ...measured.openOptions, ...measured.writer }), history = await readRequestLog(bound), snapshot = history.snapshot;
+    assert(snapshot);
+    assert.equal(await checkpointRequestLog(bound, history, { ...snapshot.head, fence: snapshot.head.fence + 1 },
+      { kind: "control", epoch: bound.epoch }), "moved");
+    const checkpoint = await charge({ last_by_subj: measured.subject });
+    assert.equal((await submitAs(measured, "measure", operation(171), "7")).kind, "registered");
+    const next = await charge({ last_by_subj: measured.subject }), places = 7 * (16_384 + Buffer.byteLength(measured.subject) + 34);
+    first = genesis + registration + places;
+    second = checkpoint + next + places;
+    assert(first < second - 1);
+  } finally { await measured.close(); }
+  for (const maxRetainedBytes of [first, second - 1, second]) {
+    const { f } = await effectFixture(broker, account, neutralSave, { ...limits, maxRetainedBytes });
+    try {
+      assert(policyModule);
+      await finishSave(f, 170);
+      if (maxRetainedBytes === second) {
+        assert.equal((await submitAs(f, "fits", operation(171), "7")).kind, "registered");
+        assert.equal((await firstRetained(f)).kind, "checkpoint");
+        continue;
+      }
+      const refused = async (name: string, id: string) => {
+        const rows = [...(await secondHistory(f)).rows], sent = countLogPublishes(f);
+        try { assert.deepEqual(await submitAs(f, name, id, "7"), reply(name, "V")); }
+        finally { sent.restore(); }
+        assert.equal(sent.count(), 0);
+        assert.deepEqual([...(await secondHistory(f)).rows], rows);
+      };
+      await refused("no-room", operation(171));
+      const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
+      const fence = (await other.read())?.head.fence, checkpoints = new Set<number>();
+      assert(fence !== undefined);
+      let controls = 0;
+      while (checkpoints.size < 2) {
+        assert(controls++ < 64);
+        await appendControl(other);
+        const oldest = await firstRetained(f);
+        if (oldest.kind === "checkpoint") checkpoints.add(oldest.position);
+      }
+      assert.equal((await other.read())?.head.fence, fence + controls);
+      await refused("still-no-room", operation(172));
+    } finally { await f.close(); }
+  }
 }
 
 export function laterCheckpointCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
