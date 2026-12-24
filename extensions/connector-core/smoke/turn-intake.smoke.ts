@@ -695,7 +695,7 @@ for (const status of ["blocked", "handoff"] as const) {
       { lines: pinnedTroubleLines },
     );
 
-    const relayConfig: AgentConfig = { ...pinnedCfg, creds: async () => "not-used", staticManagerInstancePinned: true };
+    const relayConfig: AgentConfig = { ...pinnedCfg, id: pinnedId.id, creds: async () => "not-used", staticManagerInstancePinned: true };
     delete relayConfig.userAuth;
     const relayAgent = new MeshAgent(relayConfig);
     const dispatched: Array<{ command: string; instanceId?: string }> = [];
