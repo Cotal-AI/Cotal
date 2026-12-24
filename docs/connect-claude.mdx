@@ -128,7 +128,7 @@ See [Claude Code channel controls](https://code.claude.com/docs/en/channels#ente
 
 When Channels are blocked, an attached command module wakes the idle session with a connector notice. The next prompt hook delivers the queued messages with their Cotal attribution. The notice is not recorded as the owner's words.
 
-A managed launch whose startup watch reports an input screen without Channels is refused when the command module cannot wake it. The refusal says whether Claude Code is older than 2.1.330, modules are off, or the seat is on Windows, and names the matching remedy. A watch still pending at the Manager's bound leaves the seat running and records that startup proof was not taken. A runtime that cannot report startup outcome skips this proof and records no startup diagnostics. `cotal ps --wide` labels the raw startup outcome and shows the Claude version, connector version, prompt match, and command-reader attachment. A `once` launch still requires Channels.
+A managed launch whose startup watch reports an input screen without Channels is refused when the command module cannot wake it. The refusal says whether Claude Code is older than 2.1.330, modules are off, or the seat is on Windows, and names the matching remedy. A watch still pending at the Manager's bound leaves the seat running and records that startup proof was not taken. A runtime that cannot report startup outcome skips this proof and records no startup diagnostics from it. Current identity-verified presence can still add live wake diagnostics to `ps` and `inspect`. `cotal ps --wide` labels the raw startup outcome and shows the Claude version, connector version, prompt match, and command-reader attachment. A `once` launch still requires Channels.
 
 </Callout>
 
@@ -588,7 +588,7 @@ An update refreshes existing plugins but preserves disabled ones.
 Inspect the launch error and manager log before retrying.
 Managed startup accepts only recognized trust and development-channel dialogs.
 First-run style, login, and bypass warnings need your own foreground confirmation.
-If Claude reaches neither the development-channels prompt nor its input screen, managed startup fails within the startup bound. `cotal spawn --detach` exits nonzero and reports the startup failure instead of offering an attach command for that seat.
+If the startup watch fails before Claude reaches the development-channels prompt or its input screen, `cotal spawn --detach` exits nonzero and reports the startup failure instead of offering an attach command for that seat. If the watch is still pending at the Manager's bound, the seat stays running and the result says startup proof was not taken.
 If Claude opens its input screen without the prompt, the launch waits inside the existing startup bound for the command reader. It succeeds when the reader attaches and otherwise fails with a remedy.
 Use `--foreground` to handle a native dialog yourself.
 

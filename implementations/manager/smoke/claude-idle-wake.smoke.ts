@@ -251,8 +251,11 @@ try {
     const unproved = managerView.list().find((item) => item.name === "idle-command-pending-unproved-no-channel")!;
     assert.equal(unproved.startupDiagnostics?.startupOutcome, "pending");
     assert.equal(unproved.startupDiagnostics?.commandReaderAttached, false);
-    assert.ok(unproved.condition?.source !== "claude-idle-wake" || unproved.startupDiagnostics?.commandReaderReason === unproved.condition.message,
-      "when current wake presence arrives, the status row projects its live reason");
+    assert.ok(await until(() => managerView.list().find((item) => item.name === "idle-command-pending-unproved-no-channel")?.condition?.source === "claude-idle-wake", 10_000),
+      "the pending seat publishes its live idle-wake condition");
+    const liveUnproved = managerView.list().find((item) => item.name === "idle-command-pending-unproved-no-channel")!;
+    assert.equal(liveUnproved.startupDiagnostics?.commandReaderReason, liveUnproved.condition?.message,
+      "the status row projects the current live wake reason");
     const unprovedControl = managerView.agents.get("idle-command-pending-unproved-no-channel")?.control;
     assert.ok(unprovedControl);
     const unprovedWake = await controlWakeStatus(unprovedControl);

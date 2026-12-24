@@ -129,7 +129,8 @@ whether the process runs.
 
 A launch whose runtime reports an input screen without Channels must establish another idle-wake
 route inside its startup bound. Otherwise the launch is refused with the connector's remedy. A
-runtime that cannot report startup outcome retains its raw diagnostics without claiming wake proof.
+runtime that cannot report startup outcome skips this proof and records no diagnostics from it.
+Current identity-verified presence can still add live wake diagnostics to `ps` and `inspect`.
 If both routes later disappear, the seat's current identity-verified `ps` row carries
 `startupNotice`, shown as `no idle wake` beside its mesh status.
 
