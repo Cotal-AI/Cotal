@@ -663,7 +663,12 @@ try {
       && whileApprovalHeld.label === "started"
       && same(updates().slice(permissionWriteCount), [{ threadId: "t_skills", sandboxPolicy: { type: "workspaceWrite" } }]),
       [blockedSetOptionError, whileApprovalHeld, updates().slice(permissionWriteCount)]);
-    await run({ target: "command", name: "permissions", args: "sandbox read-only" });
+    const restoreSandboxAt = updates().length;
+    const restoreSandbox = await run({ target: "command", name: "permissions", args: "sandbox read-only" });
+    check("the unrelated-setting control restores the sandbox state it found",
+      restoreSandbox.label === "started"
+      && same(updates().slice(restoreSandboxAt), [{ threadId: "t_skills", sandboxPolicy: { type: "readOnly" } }]),
+      [restoreSandbox, updates().slice(restoreSandboxAt)]);
     await sleep(1_000);
     const afterLateSuccess = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
     check("a permissions write's own late success releases its setting", afterLateSuccess.label === "started", afterLateSuccess);

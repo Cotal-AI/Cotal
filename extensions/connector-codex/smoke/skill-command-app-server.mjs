@@ -97,14 +97,14 @@ function updateSettings(msg) {
   }
   if (name !== undefined) thread.model = name;
   if (effort !== undefined) thread.effort = effort;
-  if (approvalPolicy !== undefined) thread.approval = approvalPolicy;
-  if (sandboxPolicy?.type !== undefined) thread.sandbox = sandboxPolicy.type;
-  if (LATE_PERMISSION && existsSync(LATE_PERMISSION)) { rmSync(LATE_PERMISSION, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
   if (LATE_PERMISSION_ERROR && existsSync(LATE_PERMISSION_ERROR)) {
     rmSync(LATE_PERMISSION_ERROR, { force: true });
     const late = setTimeout(() => write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "late permission refusal" } }), 10_500);
     late.unref(); return;
   }
+  if (approvalPolicy !== undefined) thread.approval = approvalPolicy;
+  if (sandboxPolicy?.type !== undefined) thread.sandbox = sandboxPolicy.type;
+  if (LATE_PERMISSION && existsSync(LATE_PERMISSION)) { rmSync(LATE_PERMISSION, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
   if (LATE_MODEL && existsSync(LATE_MODEL)) { rmSync(LATE_MODEL, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
   const answer = () => { reply(msg.id, {}); notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() }); };
   if (HOLD_SETTINGS && existsSync(HOLD_SETTINGS)) {
