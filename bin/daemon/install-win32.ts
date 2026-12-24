@@ -34,6 +34,7 @@ import { CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace/local
 import { xmlText } from "./install-xml.js";
 import type { DaemonPaths } from "./endpoint.js";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
+import type { Leftover } from "./install-leftover.js";
 import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
 /** A System32 tool, resolved from the Windows directory and never from `PATH`. */
@@ -290,6 +291,27 @@ function runsDefinition(task: RegisteredTask, text: string): boolean {
     && task.userId === element(text, "UserId") && task.logonType === 3 && task.runLevel === 0;
 }
 
+/** Whether a registered task runs Cotal's own service as this user, whichever copy of Cotal registered it. */
+function runsCotalService(task: RegisteredTask, sid: string): boolean {
+  if (task.actions !== 1 || task.userId !== sid || task.logonType !== 3 || task.runLevel !== 0) return false;
+  const program = win32.basename((task.execute ?? "").replace(/^"|"$/g, "")).toLowerCase();
+  return program === "cotal-desktop.exe" ? /^--daemon(?: |$)/.test(task.arguments ?? "") : /[\\/](?:daemon-native|cotal)\.[cm]?js"? daemon serve(?: |$)/i.test(task.arguments ?? "");
+}
+
+/** What an earlier Cotal left under this task's name when no record describes it. A task or a definition that is not Cotal's own
+ *  refuses. The task goes on being registered after its folder is deleted, so its program may be gone. */
+function leftoverTask(unit: string, unitPath: string, sid: string, next: { text: string; sha256: string }, registered: () => RegisteredTask): Leftover | undefined {
+  let file;
+  try { file = lstatSync(unitPath, { throwIfNoEntry: false }); }
+  catch { throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `${unitPath} could not be inspected; no absent task definition was inferred`); }
+  const source = file?.isFile() ? readLocalRecordSource(unitPath, SOURCE_LIMIT, true) : undefined;
+  if (file && !source?.subarray(2).toString("utf16le").includes("<Description>Cotal machine daemon</Description>")) throw new CommandFailure("refused", "CONFLICT", `${unitPath} already exists and is not a Cotal background service definition; it was not written over`);
+  const task = registered();
+  if (task.present && !runsCotalService(task, sid)) throw new CommandFailure("refused", "CONFLICT", `a task named ${unit} is already registered and does not run Cotal's background service; nothing was written`);
+  if (!source && !task.present) return undefined;
+  return source && createHash("sha256").update(source).digest("hex") === next.sha256 && (!task.present || runsDefinition(task, next.text)) ? "same" : "other";
+}
+
 /** The definition on disk, refused unless it is the one the receipt names. */
 function recordedDefinition(receipt: UnitReceipt, sid: string): string {
   // A receipt names only the task and definition this daemon home and user derive, so it can
@@ -298,6 +320,15 @@ function recordedDefinition(receipt: UnitReceipt, sid: string): string {
   const bytes = readLocalRecordSource(receipt.unitPath, SOURCE_LIMIT, true);
   if (!bytes || createHash("sha256").update(bytes).digest("hex") !== receipt.unitSha256 || bytes[0] !== 0xff || bytes[1] !== 0xfe) throw new CommandFailure("refused", "CONFLICT", `${receipt.unitPath} is not the task definition this daemon installed; nothing was removed`);
   return bytes.subarray(2).toString("utf16le");
+}
+
+/** End a task and delete its registration. */
+function deregister(step: (args: readonly string[]) => void, unit: string, task: RegisteredTask): void {
+  if (!task.present) return;
+  // Disabled first, so its one-minute repetition cannot start it between the end and the delete.
+  step(["/Change", "/TN", unit, "/DISABLE"]);
+  if (task.state === "Running") step(["/End", "/TN", unit]);
+  step(["/Delete", "/TN", unit, "/F"]);
 }
 
 /** Change a task between the two definitions a move recorded. */
@@ -428,14 +459,10 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
       const user = sid();
       const unit = scheduledTaskName(daemonHome, user);
       const unitPath = join(paths.state, "service-task.xml");
-      let present = false;
-      try { lstatSync(unitPath); present = true; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `${unitPath} could not be inspected; no absent task definition was inferred`); }
-      if (present) throw new CommandFailure("refused", "CONFLICT", `${unitPath} already exists and no install of this daemon recorded it; it was not written over`);
-      // The first PowerShell launch can be slow. Wait for the read before publishing a definition.
-      if (registered(unit, false, 60_000).present) throw new CommandFailure("refused", "CONFLICT", `a task named ${unit} is already registered and no install of this daemon recorded it; nothing was written`);
       const { text, bytes, sha256 } = renderScheduledTask({ sid: user, argv, workingDirectory: homedir() });
-      return { mechanism: "scheduled-task", unit, unitPath, bytes, sha256, user: userInfo().username,
+      // The first PowerShell launch can be slow. Wait for the read before publishing a definition.
+      const leftover = leftoverTask(unit, unitPath, user, { text, sha256 }, () => registered(unit, false, 60_000));
+      return { mechanism: "scheduled-task", unit, unitPath, bytes, sha256, ...(leftover ? { leftover } : {}), user: userInfo().username,
         restart: `every ${element(text, "Interval")} unless running (${element(text, "MultipleInstancesPolicy")})`, wantedBy: `logon of ${element(text, "UserId")}` };
     },
     publish(plan) {
@@ -468,14 +495,14 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
     ...personTaskControls(owned, step, enable, pending),
     ...moveTaskControls(registered, recorded, owned, step),
     remove(receipt, preserveSource = false) {
-      const task = owned(receipt);
-      if (task.present) {
-        // Disabled first, so its one-minute repetition cannot start it between the end and the delete.
-        step(["/Change", "/TN", receipt.unit, "/DISABLE"]);
-        if (task.state === "Running") step(["/End", "/TN", receipt.unit]);
-        step(["/Delete", "/TN", receipt.unit, "/F"]);
-      }
+      deregister(step, receipt.unit, owned(receipt));
       if (!preserveSource) rmSync(receipt.unitPath, { force: true });
+    },
+    removeLeftover({ unit, unitPath }) {
+      const task = registered(unit);
+      if (task.present && !runsCotalService(task, sid())) throw new CommandFailure("refused", "CONFLICT", `the task registered as ${unit} no longer runs Cotal's background service; nothing was removed`);
+      deregister(step, unit, task);
+      rmSync(unitPath, { force: true });
     },
   };
 }
