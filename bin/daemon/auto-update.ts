@@ -84,6 +84,7 @@ export function updateHandoffRefusal(platform: "Windows" | "launchd", error: unk
 function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolean, linuxUnresolved: string | undefined): DaemonUpdateStatus {
   const cached = readUpdateCheck();
   let automatic = false, notify = false, capped = false, paused = false, reason = state.result;
+  let installResult: DaemonUpdateStatus["installResult"];
   try {
     const settings = readUpdateSettings();
     notify = settings.notify;
@@ -107,6 +108,15 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
     }
     capped = automatic && state.version !== undefined && state.failures >= 2 && (!cached?.latest || cached.latest === state.version) && (!decision || decision.action === "retire");
     if (capped && state.version && !keptWhenCapped(state.result) && fallbackFor(state, state.version) === undefined) reason = failureLimit(state.version);
+    if (!desktop && recovery?.phase === "paused" && recovery.target === recovery.installed && recovery.installed === host.version && decision?.action !== "active" && !state.linuxInterrupted) {
+      installResult = { kind: "setup-incomplete", version: recovery.installed };
+    } else if (!desktop && state.version && newerUpdate(state.version, host.version) && !state.deferred && (!cached?.latest || cached.latest === state.version) && !fallbackFor(state, state.version)) {
+      // Older attempts carry the updater's own fixed refusal prefixes and count, not a result category.
+      if (capped || state.result === failureLimit(state.version)) installResult = { kind: "stopped", version: state.version };
+      else if (/^(?:Windows automatic update refused:|(?:Windows|launchd|systemd) automatic update handoff refused:|updater ended with |global install failed:|update failed; restored and reconciled )/.test(state.result)) {
+        installResult = { kind: automatic && state.failures < 2 ? "retry" : "stopped", version: state.version };
+      }
+    }
     if (linuxUnresolved) { automatic = false; reason = state.result.startsWith(linuxUpdateTimeout) ? `${state.result}. ${linuxUnresolved}` : linuxUnresolved; }
     if (process.platform === "win32" && readWindowsUpdatePause()) { automatic = false; paused = true; reason = WINDOWS_INTERRUPTED_UPDATE; }
   } catch (error) { automatic = false; reason = `automatic updates paused: ${String(error)}`; }
@@ -123,7 +133,7 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
   }
   if (!["linux", "darwin", "win32"].includes(process.platform)) reason = `${reason}. Automatic installation is unavailable on ${process.platform === "win32" ? "Windows" : process.platform} in this release. Run \`cotal update --self\` here`;
   if (desktop) reason = process.platform === "linux" ? "update the desktop app with its signed platform installer" : "Cotal Desktop updates this service";
-  return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(fallbackFor(state, cached?.latest ?? state.version) ? { fallback: fallbackFor(state, cached?.latest ?? state.version) } : {}), ...(!capped && !paused && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
+  return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(cached?.error ? { checkFailed: true } : {}), ...(installResult ? { installResult } : {}), ...(fallbackFor(state, cached?.latest ?? state.version) ? { fallback: fallbackFor(state, cached?.latest ?? state.version) } : {}), ...(!capped && !paused && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
 }
 
 function linuxHandoff(host: UpdateHost, state: Attempt, latest: string, restore: boolean, observe?: ObserveWrite) {
