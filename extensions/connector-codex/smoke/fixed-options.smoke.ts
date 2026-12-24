@@ -301,7 +301,7 @@ try {
       writeFileSync(holdPath, "");
       const before = updates().length;
       const firstPending = lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
-      await until(() => updates().length === before + 1);
+      const received = await until(() => updates().length === before + 1);
       const firstId = journal().find((entry) => entry.ev === "recv" && entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "on-request")?.id;
       const first = await firstPending;
       let blocked: unknown;
@@ -309,26 +309,29 @@ try {
       catch (error) { blocked = error; }
       check(`a set-option write past its bound blocks one same-setting send before ${outcome}`,
         !first.ok && first.code === "internal" && first.outcome === "unknown"
+        && received && firstId !== undefined
         && blocked instanceof CommandRefused && blocked.code === "failed-precondition"
         && blocked.message === "an earlier write to this option is not settled yet"
         && updates().length === before + 1, [first, blocked, updates().slice(before)]);
       if (outcome === "none") {
         const held = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
+        const noAnswer = firstId !== undefined && answers().every((entry) => entry.id !== firstId);
         check("a set-option write with no answer stays unsettled and blocks the setting",
           held.ok && held.data.supported && held.data.options.find((option) => option.id === "approval-policy")?.unsettled === "on-request"
-          && answers().every((entry) => entry.id !== firstId) && updates().length === before + 1,
+          && received && firstId !== undefined && noAnswer && updates().length === before + 1,
           [held, answers(), updates().slice(before)]);
         continue;
       }
       if (outcome === "error") writeFileSync(`${LOG}.refuse-settings`, "");
       rmSync(holdPath, { force: true });
-      await until(() => answers().some((entry) => entry.id === firstId));
-      await driver.listSkills();
+      const answered = firstId !== undefined && await until(() => answers().some((entry) => entry.id === firstId && entry.answer === outcome));
+      if (answered) await driver.listSkills();
       rmSync(`${LOG}.refuse-settings`, { force: true });
       const after = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
       const fresh = await lane.setOption("approval-policy", "untrusted", { deadlineMs: 30_000, receivedAt: performance.now() });
       check(`a set-option late ${outcome} clears only its record and permits one fresh send`,
         after.ok && after.data.supported
+        && received && firstId !== undefined && answered
         && after.data.options.find((option) => option.id === "approval-policy")?.unsettled === undefined
         && after.data.options.find((option) => option.id === "approval-policy")?.value === (outcome === "result" ? "on-request" : "untrusted")
         && fresh.ok && updates().length === before + 2, [after, fresh, answers(), updates().slice(before)]);
