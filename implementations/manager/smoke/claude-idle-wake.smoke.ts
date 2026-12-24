@@ -184,6 +184,8 @@ try {
     assert.equal(started.get("idle-command-late-no-channel")?.ok, true, "a reader that attaches inside the existing deadline keeps the seat");
     assert.equal(started.get("idle-command-pending-no-channel")?.ok, true, "a pending startup keeps its prior behavior instead of claiming Channels are off");
     assert.equal(started.get("idle-command-pending-unproved-no-channel")?.ok, true, "a pending startup with neither path stays running without being called proved");
+    const retainedPending = (started.get("idle-command-pending-unproved-no-channel")?.data as { startupDiagnostics?: { commandReaderReason?: string } } | undefined)?.startupDiagnostics;
+    assert.match(retainedPending?.commandReaderReason ?? "", /proof was not taken/, "the start reply retains the stored pending reason before any live projection");
 
     for (const name of names.slice(0, 4)) assert.ok(await until(() => row(name)?.status === "idle", 10_000), `${name} is idle`);
     await sent("idle-command-no-channel", "one idle message");
@@ -249,7 +251,8 @@ try {
     const unproved = managerView.list().find((item) => item.name === "idle-command-pending-unproved-no-channel")!;
     assert.equal(unproved.startupDiagnostics?.startupOutcome, "pending");
     assert.equal(unproved.startupDiagnostics?.commandReaderAttached, false);
-    assert.match(unproved.startupDiagnostics?.commandReaderReason ?? "", /proof was not taken/);
+    assert.ok(unproved.condition?.source !== "claude-idle-wake" || unproved.startupDiagnostics?.commandReaderReason === unproved.condition.message,
+      "when current wake presence arrives, the status row projects its live reason");
     const unprovedControl = managerView.agents.get("idle-command-pending-unproved-no-channel")?.control;
     assert.ok(unprovedControl);
     const unprovedWake = await controlWakeStatus(unprovedControl);
