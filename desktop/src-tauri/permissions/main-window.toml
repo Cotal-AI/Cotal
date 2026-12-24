@@ -1,0 +1,32 @@
+# Every command `generate_handler!` registers in src/app.rs. capabilities/default.json grants this list to the main window, so no other
+# window or page can call one, and a command that is missing here is refused everywhere.
+[[permission]]
+identifier = "main-window-commands"
+description = "The app's own commands, for its main window."
+commands.allow = [
+  "app_platform",
+  "app_update_apply",
+  "app_update_check",
+  "app_update_download",
+  "app_update_receipt",
+  "app_update_resolve",
+  "app_update_service_record",
+  "app_version",
+  "daemon_request",
+  "desktop_presence",
+  "dismiss_presence_offer",
+  "first_paint",
+  "linux_package_format",
+  "move_to_applications",
+  "open_browser",
+  "open_codex_recovery",
+  "open_installed_app",
+  "pin_to_taskbar",
+  "prepare_command_line",
+  "say_to_screen_reader",
+  "set_connection_state",
+  "set_login_preference",
+  "set_update_notice",
+  "take_command_line_note",
+  "take_relocated_setup",
+]
