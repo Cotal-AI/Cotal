@@ -6,6 +6,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { enterChannelTagWrite } from "../src/channel-tag-entry.js";
 import { checkpointRequestLog, openRequestLog, readRequestLog, type RequestLogHistory } from "../src/channel-tag-log-broker.js";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
+import type { RequestLogLimits } from "../src/channel-tag-log-proof.js";
 import { recoverChannelTagEntries, type ChannelTagAppendResult, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
 import { decodeCheckpoint, encodeCheckpoint, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
@@ -13,6 +14,7 @@ import { decide, fixture, openConnection, operationId, person, pin, policyModule
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { eventHeader } from "./_channel-tag-saved-request.js";
+import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
 
 type FixtureRequest = Fixture["writer"]["nc"]["request"];
 
@@ -129,6 +131,16 @@ async function firstRetained(f: Fixture) {
 async function secondHistory(f: Fixture): Promise<RequestLogHistory> {
   const bound = await openRequestLog({ ...f.openOptions, ...f.inspector });
   return readRequestLog(bound);
+}
+
+async function firstUse(f: Fixture, name: string, limits: RequestLogLimits) {
+  assert(policyModule);
+  const { provisionChannelTagPolicyStore } = policyModule;
+  const authority = new RequestFixtureAuthority(limits), incarnation = randomUUID(), space = `${f.openOptions.space}-${name}`;
+  const head = { ...(await f.read()).head, space, incarnation };
+  const options = { ...f.openOptions, ...f.writer, space, incarnation, proofs: { authority, witness: authority.witness } };
+  return { authority, head, options, stream: `KV_cotal_tag_operations_${space}`,
+    provision: () => provisionChannelTagPolicyStore(options, head, limits) };
 }
 
 async function withholdAndDrain(f: Fixture, terminal: "save" | "terminal", run: () => Promise<unknown>) {
@@ -282,6 +294,7 @@ async function openRowSlots(broker: HostedAuthFixture, account: HostedAuthAccoun
     const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 14, capacity: 8 });
     try {
       assert(policyModule && f.pinnedStore);
+      const { openChannelTagPolicyStore } = policyModule;
       const original = await f.register(person, "7", "team:eng", operation(mode === "recovery" ? 21 : mode === "marker-recovery" ? 22 : 23));
       if (mode !== "recovery") {
         await withholdAndDrain(f, "save", async () => { assert.equal((await decide(f, original, await pin(f))).kind, "unresolved"); });
@@ -421,6 +434,23 @@ async function roomBound(broker: HostedAuthFixture, account: HostedAuthAccount) 
       }
     } finally { await boundary.close(); }
   }
+  const firstFixture = await fixture(broker, account);
+  try {
+    for (const maxMessages of [3, 4]) {
+      const limits = { maxMessages, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 };
+      const use = await firstUse(firstFixture, `a${maxMessages}`, limits);
+      if (maxMessages === 3) {
+        await assert.rejects(use.provision);
+        assert.equal(use.authority.witness.snapshot().claimed, undefined);
+        await assert.rejects(() => firstFixture.manager.streams.info(use.stream), /stream not found/i);
+      } else {
+        try {
+          await use.provision();
+          assert.equal((await firstFixture.manager.streams.info(use.stream)).state.messages, 1);
+        } finally { await firstFixture.manager.streams.delete(use.stream); }
+      }
+    }
+  } finally { await firstFixture.close(); }
 }
 
 async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -744,6 +774,7 @@ async function exactCheckpoint(broker: HostedAuthFixture, account: HostedAuthAcc
 
 async function refusedCheckpointForms(broker: HostedAuthFixture, account: HostedAuthAccount) {
   await checkpointDecoderTable(broker, account);
+  await checkpointRoomVariants(broker, account);
   const variants = ["accepted", "head", "row-less", "slots", "before-digest", "rollup", "extra"] as const;
   for (const variant of variants) {
     const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 16, capacity: 8 });
@@ -795,6 +826,37 @@ async function refusedCheckpointForms(broker: HostedAuthFixture, account: Hosted
     await purged.manager.streams.purge(purged.stream, { seq: 3 });
     await assert.rejects(() => openChannelTagPolicyStore({ ...purged.openOptions, ...purged.inspector }), /incomplete retained history|invalid retained history/);
   } finally { await purged.close(); }
+}
+
+async function checkpointRoomVariants(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const extra of [1, 2]) {
+    const f = await fixture(broker, account, { capacity: 8, maxRetainedMessages: 9 });
+    try {
+      assert(policyModule && f.pinnedStore);
+      const { openChannelTagPolicyStore } = policyModule;
+      const original = await f.register(person, "7", "team:eng", operation(190));
+      await forceCheckpoint(f);
+      const first = await firstRetained(f), nc = f.inspector.nc, request = nc.request, get = `$JS.API.STREAM.MSG.GET.${f.stream}`;
+      nc.request = async function(subject, data, options) {
+        const reply = await request.call(this, subject, data, options);
+        if (subject !== get || !(data instanceof Uint8Array) || JSON.parse(Buffer.from(data).toString()).seq !== first.position) return reply;
+        const raw = reply.json<{ message: { data: string } }>(), body = JSON.parse(Buffer.from(raw.message.data, "base64").toString()) as RequestCheckpoint;
+        const source = body.head.registrations[original.key];
+        assert(source);
+        const registrations = { ...body.head.registrations }, rows = [...body.rows];
+        for (let index = 0; index < extra; index++) {
+          const id = operation(200 + index), key = JSON.stringify(["person", person.id, id]), attempt = randomUUID();
+          registrations[key] = { ...source, operationId: id, attempt };
+          rows.push({ attempt, key, epoch: 1, slots: 4 });
+        }
+        const changed = { ...body, head: { ...body.head, registrations }, rows };
+        return changedReply(reply, { ...raw, message: { ...raw.message, data: Buffer.from(JSON.stringify(changed)).toString("base64") } });
+      };
+      const expected = extra === 1 ? /checkpoint cannot prove current history through possible suffix/ : /invalid retained history transition/;
+      try { await assert.rejects(() => openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }), expected); }
+      finally { nc.request = request; }
+    } finally { await f.close(); }
+  }
 }
 
 async function checkpointDecoderTable(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -857,6 +919,7 @@ async function refusedInfoTotals(broker: HostedAuthFixture, account: HostedAuthA
   const honest = await fixture(broker, account, { maxRetainedMessages: 6 });
   try {
     assert(policyModule && honest.pinnedStore);
+    const { openChannelTagPolicyStore } = policyModule;
     await appendControl(honest.pinnedStore);
     await appendControl(honest.pinnedStore);
     await appendControl(honest.pinnedStore);
@@ -865,7 +928,25 @@ async function refusedInfoTotals(broker: HostedAuthFixture, account: HostedAuthA
       const before = await honest.pinnedStore.read();
       assert(before);
       assert.equal(await honest.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "moved");
-      assert(await policyModule.openChannelTagPolicyStore({ ...honest.openOptions, ...honest.writer }));
+      assert(await openChannelTagPolicyStore({ ...honest.openOptions, ...honest.writer }));
+      const nc = honest.writer.nc, request = nc.request, subject = `$JS.API.STREAM.INFO.${honest.stream}`;
+      const real = await honest.manager.streams.info(honest.stream);
+      for (const variant of ["messages-read", "bytes-read", "positions"] as const) {
+        nc.request = async function(name, data, options) {
+          const reply = await request.call(this, name, data, options);
+          if (name !== subject) return reply;
+          const value = reply.json<{ state: { first_seq: number; last_seq: number; messages: number; bytes: number } }>();
+          const state = { ...value.state };
+          if (variant === "messages-read") state.messages = 1;
+          if (variant === "bytes-read") state.bytes = real.state.bytes;
+          if (variant === "positions") state.messages = state.last_seq - state.first_seq + 2;
+          return changedReply(reply, { ...value, state });
+        };
+        try { await assert.rejects(() => openChannelTagPolicyStore({ ...honest.openOptions, ...honest.writer }),
+          /checkpoint cannot prove current history/); }
+        finally { nc.request = request; }
+      }
+      assert(await openChannelTagPolicyStore({ ...honest.openOptions, ...honest.writer }));
     } finally { retained.restore(); }
   } finally { await honest.close(); }
 }
