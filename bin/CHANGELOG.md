@@ -1,5 +1,28 @@
 # cotal-ai
 
+## 0.227.1
+
+### Patch Changes
+
+- c07a36d: On Windows, `cotal update --self` in the desktop app runs one update. When setup refused, for example because a program from the Cotal folder was still open, the app started the whole update again, with a new download each time, until that program was closed. Now Cotal starts again in the background, and running the command again says what setup did.
+- c07a36d: On a Mac with no background service set up, `cotal update --self` in the desktop app finishes as soon as the new version is installed and exits 0. It no longer waits two minutes for a background service that isn't there and then reports the update as not confirmed.
+- c07a36d: On a slow computer, `cotal update --self` in the desktop app waits up to a minute for the hidden app it started to finish its own start-up requests. It used to give up after 5 seconds and tell you to finish an app operation that nobody had started.
+- 631ca42: On Windows, an automatic update of the desktop app that found a program from the Cotal folder still open downloaded the installer again and restarted the app every ten minutes. It now waits until that program has closed.
+- Updated dependencies [4921086]
+- Updated dependencies [4921086]
+- Updated dependencies [c07a36d]
+  - @cotal-ai/connector-core@0.227.1
+  - @cotal-ai/cli@0.227.1
+  - @cotal-ai/manager@0.227.1
+  - @cotal-ai/auth@0.227.1
+  - @cotal-ai/delivery@0.227.1
+  - @cotal-ai/registry@0.227.1
+  - @cotal-ai/runtime@0.227.1
+  - @cotal-ai/core@0.227.1
+  - @cotal-ai/owner-session@0.227.1
+  - @cotal-ai/seat@0.227.1
+  - @cotal-ai/workspace@0.227.1
+
 ## 0.227.0
 
 ### Patch Changes
