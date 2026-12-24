@@ -55,7 +55,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { CommandFailure, spaceSegment } from "@cotal-ai/workspace";
 import { mkSecretDir } from "@cotal-ai/core";
 import type { DaemonPaths } from "../daemon/endpoint.js";
-import { assertScheduledEntry, reconcileInstalledSystemdOomPolicy, repairMissingInstalledProgram, renderDaemonUnit, planUninstall, refreshedDaemonPath, type NativeResult, type NativeRun, type UnitReceipt } from "../daemon/install.js";
+import { assertScheduledEntry, installationOwner, reconcileInstalledSystemdOomPolicy, repairMissingInstalledProgram, renderDaemonUnit, planUninstall, refreshedDaemonPath, type NativeResult, type NativeRun, type UnitReceipt } from "../daemon/install.js";
+import { recordedServiceProgram } from "../daemon/install-identity.js";
 import { serviceApplicationPath } from "../daemon/desktop-path.js";
 import { upgradedSystemdOomPolicy } from "../daemon/install-linux-repair.js";
 import { nativeRun } from "../daemon/install-native-run.js";
@@ -854,6 +855,13 @@ try {
     check("% refuses", code(() => windowsArgument("%APPDATA%")) === "UNSUPPORTED");
     check("a double quote refuses", code(() => windowsArgument('a"b')) === "UNSUPPORTED");
     check("a relative executable refuses", code(() => renderScheduledTask({ sid, argv: ["node.exe"], workingDirectory: "C:\\" })) === "UNSUPPORTED");
+    const app = join(root, "win-app"), launcher = join(app, "cotal-desktop.exe");
+    mkdirSync(join(app, "runtime"), { recursive: true });
+    writeFileSync(join(app, "runtime", "desktop-runtime.json"), "{}");
+    const started = recordedServiceProgram(renderScheduledTask({ sid, argv: [launcher, "--daemon"], workingDirectory: "C:\\" }).bytes, "scheduled-task").entry;
+    check("a task that starts the app's launcher belongs to the app", started === launcher && installationOwner(started).kind === "app", { started });
+    check("so does the entry inside its runtime", installationOwner(join(app, "runtime", "dist", "cotal.js")).kind === "app");
+    check("guard: a command-line copy stays one", installationOwner(join(root, "win-cli", "dist", "cotal.js")).kind === "cli");
   }
 
   console.log("N4 scheduled-task lifecycle");
