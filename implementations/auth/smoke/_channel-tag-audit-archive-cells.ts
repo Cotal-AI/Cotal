@@ -155,9 +155,9 @@ async function gateFinality(broker: HostedAuthFixture, account: HostedAuthAccoun
     await expire(f, 1001);
     assert.equal((await submit(f, operationAt(1001, 51))).kind, "registered");
     const operation = { space: account.space, key: original.key, attempt: original.attempt, owner: f.authority.owner, fence: 0 };
-    assert.equal(await gate.register(operation, []), false, "register cannot return after close");
+    assert.equal(await gate.register(operation), false, "register cannot return after close");
     const other = { ...operation, attempt: operationAt(1001, 52) };
-    assert.equal(await gate.register(other, []), true, "another attempt under the key stays independent");
+    assert.equal(await gate.register(other), true, "another attempt under the key stays independent");
   } finally { await f.close(); }
 }
 
@@ -189,7 +189,9 @@ async function floorTransitions(broker: HostedAuthFixture, account: HostedAuthAc
     const after = await f.read();
     assert(after.head.floor > before.head.floor, "a removal stores the live floor while its before point keeps the old floor");
     assert(f.pinnedStore);
-    assert((await f.pinnedStore.read()).revision === after.position, "a second read accepts the two allowed floor values and continues");
+    const reread = await f.pinnedStore.read();
+    assert(reread);
+    assert(reread.revision === after.position, "a second read accepts the two allowed floor values and continues");
   } finally { await f.close(); }
 }
 

@@ -481,8 +481,9 @@ async function firstUse(broker: HostedAuthFixture, account: HostedAuthAccount) {
     assert.equal(race.filter(result => result.status === "fulfilled").length, 1);
     for (const result of race) if (result.status === "rejected") assert.match(String(result.reason), /first.use/);
     const genesis = await f.manager.streams.getMessage(stream, { last_by_subj: subject });
+    assert(genesis);
     const audit = await fixtureAudit(f.manager, account.accountPublicKey, space, incarnation);
-    assert.deepEqual({ position: genesis?.seq, head: genesis?.json() }, { position: 1, head: { ...seed, audit } });
+    assert.deepEqual({ position: genesis.seq, head: genesis.json() }, { position: 1, head: { ...seed, audit } });
     await f.manager.streams.delete(stream);
     await f.manager.streams.delete(`KV_cotal_tag_audit_${space}`);
     const interrupted = new RequestFixtureAuthority(limits);

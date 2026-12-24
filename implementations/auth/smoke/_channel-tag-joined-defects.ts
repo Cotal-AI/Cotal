@@ -182,8 +182,9 @@ async function genesisPreflight(broker: HostedAuthFixture, account: HostedAuthAc
     }
     await policyModule.provisionChannelTagPolicyStore(init, seed, limits, 48 * 1024 * 1024);
     const genesis = await f.manager.streams.getMessage(stream, { last_by_subj: subject });
+    assert(genesis);
     const audit = await fixtureAudit(f.manager, account.accountPublicKey, space, incarnation);
-    assert.deepEqual({ position: genesis?.seq, head: genesis?.json() }, { position: 1, head: { ...seed, audit } });
+    assert.deepEqual({ position: genesis.seq, head: genesis.json() }, { position: 1, head: { ...seed, audit } });
     await f.manager.streams.delete(stream);
     await f.manager.streams.delete(`KV_cotal_tag_audit_${space}`);
   } finally { await f.close(); }
