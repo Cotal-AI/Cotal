@@ -1,5 +1,11 @@
 # @cotal-ai/connector-codex
 
+## 0.228.0
+
+### Patch Changes
+
+- 5e2b8be: Codex threads list the `permissions` command only when their launch allows a known permission value other than the one they run.
+
 ## 0.227.1
 
 ### Patch Changes
