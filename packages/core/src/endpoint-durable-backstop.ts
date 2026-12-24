@@ -6,7 +6,7 @@ import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { jetstream, jetstreamManager, JetStreamApiCodes, type JetStreamPublishOptions } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
-import { openAclRegistry, readAcl, readAclForAlias, AmbiguousAclAlias, commitAcl as writeAclRecord, reissueAcl as writeAclReissue } from "./acls.js";
+import { openAclRegistry, readAcl, readAclForAlias, AmbiguousAclAlias, commitAcl as writeAclRecord, narrowGrantedReads, reissueAcl as writeAclReissue, type ReadGrant } from "./acls.js";
 import { effectiveDeliveryClass, readChannelConfig, readChannelDefaults } from "./channels.js";
 import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isCasLoss } from "./endpoint-records.js";
@@ -63,8 +63,13 @@ export class EndpointDurableBackstop {
    * Process discipline: call only in the same act that bakes `allowSubscribe` into the JWT; the
    * write is not crypto-bound to credential bytes.
    */
-  async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[]): Promise<void> {
-    await writeAclReissue(await this.aclRegistry(), targetId, lifecycleUid, allowSubscribe);
+  async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[], currentReads?: () => Promise<readonly string[]>): Promise<void> {
+    await writeAclReissue(await this.aclRegistry(), targetId, lifecycleUid, allowSubscribe, false, currentReads);
+  }
+
+  /** Privileged: cut an agent's read record down to its edited grant (see {@link narrowGrantedReads}). */
+  async narrowGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>): Promise<"narrowed" | "absent"> {
+    return narrowGrantedReads(await this.aclRegistry(), target, readGrant);
   }
 
   /** The server-side delivery daemon's fresh-per-entry ACL read: one LIFECYCLE's current read ACL

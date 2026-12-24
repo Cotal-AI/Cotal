@@ -175,6 +175,32 @@ export function patternsOverlap(a: string, b: string, pluginChannelsEnabled = fa
   return (!pluginChannelsEnabled || sameChannelRail(a, b)) && subjectsOverlap(a, b);
 }
 
+/** The one pattern that matches what the overlapping patterns `a` and `b` both match. */
+function sharedPattern(a: string, b: string): string {
+  const x = a.split("."), y = b.split("."), shared: string[] = [];
+  for (let i = 0; i < x.length || i < y.length; i++) {
+    if (x[i] === ">") return [...shared, ...y.slice(i)].join(".");
+    if (y[i] === ">") return [...shared, ...x.slice(i)].join(".");
+    shared.push(x[i] === "*" ? y[i]! : x[i]!);
+  }
+  return shared.join(".");
+}
+
+/** The channels that both read lists admit. No entry of the result reaches past an entry of either
+ *  list: `a.*` and `a.b.>` share nothing, `a.>` and `a.b` share `a.b`. An entry both lists hold stays
+ *  as it is. Otherwise a chat entry and a plugin entry share nothing, whether or not the plugin route
+ *  is on, so a wildcard never turns into a plugin channel. */
+export function intersectReadLists(a: readonly string[], b: readonly string[]): string[] {
+  const shared = new Set<string>();
+  for (const x of a)
+    for (const y of b) {
+      if (x === y) shared.add(x);
+      else if (patternsOverlap(x, y, true)) shared.add(sharedPattern(x, y));
+    }
+  const entries = [...shared];
+  return entries.filter((entry) => !entries.some((other) => other !== entry && patternCovers(other, entry, true)));
+}
+
 /** Is ACL entry `pattern` within capability list `allow` — covered by SOME single entry? A union of
  *  entries is deliberately NOT considered (`[a.b, a.c]` does not admit `a.*`): per-entry containment
  *  is conservative — it can refuse a technically-covered pattern, never admit an uncovered one —

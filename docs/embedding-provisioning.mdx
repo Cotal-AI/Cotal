@@ -95,6 +95,15 @@ DLV bind. A denied bind without that evidence refuses startup. Re-granting chann
 DLV with its existing `DeliverPolicy.All` policy; the new endpoint uses the updated resolved ACL.
 The auth service applies the same conditional DLV readback when admitting chat sessions.
 
+A host that edits the grant of a living agent calls `narrowGrantedReads` on its provisioner endpoint
+right after the edit. The call cuts the agent's read record down to the committed grant. Files,
+durable joins, mediated history and durable copies then refuse a removed channel before the agent
+connects again. The call never adds a channel, creates a record or provisions a consumer. It returns
+`absent` only when the agent has no record. A throw means the result is unconfirmed, for example
+because the record can't be read: keep the edit pending and call again, also after a restart.
+A host that provisions an agent while its grant can be edited passes `currentReads`, which reads the
+committed read list. A delayed call then cannot write a removed channel back.
+
 ### Multiple spaces on a broker
 
 Broker trust and space accounts are separate authorities: `createBrokerAuth` mints the one

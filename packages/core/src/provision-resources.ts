@@ -19,6 +19,10 @@ export interface ProvisionOpts extends MintOpts {
    *  is not written here — the agent self-joins its durable channels via the daemon's `ctl.delivery` op at
    *  connect. */
   durableMembership?: boolean;
+  /** Reads the read list of the agent's committed grant, for an agent on a bearer whose grant can be
+   *  edited while it is provisioned. The read ACL is then recorded as what `allowSubscribe` and that
+   *  list share. See {@link reissueAcl}. */
+  currentReads?: () => Promise<readonly string[]>;
 }
 
 /** The privileged onboarding ops a launcher needs at spawn — implemented by a connected, permissive
@@ -47,7 +51,7 @@ export interface DurableProvisioner {
    * Raise the mint-time ceiling. Only the provisioning path that also remints the JWT.
    * Process discipline, not crypto binding — see {@link reissueAcl}.
    */
-  reissueAcl(principal: string, lifecycleUid: string, allowSubscribe: string[]): Promise<void>;
+  reissueAcl(principal: string, lifecycleUid: string, allowSubscribe: string[], currentReads?: () => Promise<readonly string[]>): Promise<void>;
   provisionTaskQueue(role: string): Promise<void>;
 }
 
@@ -117,7 +121,7 @@ export async function provisionAgentDurables(
   // (SPEC §9.6). Not crypto-bound to the JWT bytes — process discipline that this call stays next
   // to the mint.
   if (opts.durableMembership !== false) {
-    await provisioner.reissueAcl(principalKey(pr.owner, pr.actor).key, uid, allowSubscribe);
+    await provisioner.reissueAcl(principalKey(pr.owner, pr.actor).key, uid, allowSubscribe, opts.currentReads);
   }
   for (const role of taskRoles(opts.role, opts.capabilities)) await provisioner.provisionTaskQueue(role);
   return allowSubscribe;
