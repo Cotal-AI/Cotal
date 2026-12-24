@@ -394,15 +394,16 @@ function currentManagerRefusal(saved: string | undefined, hosted: HostedManager 
   return hosted?.accessObservation ?? (hosted?.state === "starting" ? "Manager is not answering" : undefined);
 }
 
+function disconnectCustody(home: string, saved: Saved, space: string) {
+  const entry = findMesh(space), state = saved.spaces[space];
+  const provider = entry || state ? spaceProviders(home)(state, entry) : null;
+  const custody = createHash("sha256").update(JSON.stringify([space, state?.owner, entry?.catalogOwner, entry?.catalogId,
+    entry?.userAuth?.provider, entry?.userAuth?.idp.url, entry?.userAuth?.idp.issuer])).digest("hex");
+  return { provider, custody };
+}
+
 export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite, notify = () => {}, log: (line: string) => void = () => {}) {
   const file = join(home, "daemon", "account-spaces.json"), saved = readSavedSpaces(file);
-  const disconnectCustody = (space: string) => {
-    const entry = findMesh(space), state = saved.spaces[space];
-    const provider = entry || state ? spaceProviders(home)(state, entry) : null;
-    const custody = createHash("sha256").update(JSON.stringify([space, state?.owner, entry?.catalogOwner, entry?.catalogId,
-      entry?.userAuth?.provider, entry?.userAuth?.idp.url, entry?.userAuth?.idp.issuer])).digest("hex");
-    return { provider, custody };
-  };
   const persist = () => saveAccountSpaces(file, saved, observe);
   const refusals = new Map<string, string>();
   const removing = new Set<string>();
@@ -544,7 +545,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     logoutOwner: (owner: string) => { clearOwnerState(owner, saved, refusals, holds, managerOnly, desiredByOwner, persist); report.forget(owner); },
     spacesForOwner: (owner: string): string[] => Object.entries(saved.spaces).filter(([, state]) => state.owner === owner && state.removedAt === undefined).map(([space]) => space),
     ownerForSpace: (space: string): string | undefined => saved.spaces[space]?.owner,
-    disconnectCustody,
+    disconnectCustody: (space: string) => disconnectCustody(home, saved, space),
     view: () => reconciledSpaceRows(home, saved, desiredAll(), connectedHere, spaceView),
     settled: () => queue,
   };
