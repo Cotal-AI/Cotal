@@ -41,6 +41,7 @@ test("a current phase without a check time claims no latest version, whatever th
   assert.equal(appUpdateSummary({ phase: "current" }, false), "Automatic updates are off. Latest version unknown.");
   assert.equal(appUpdateSummary({ phase: "current" }, "unreadable"), "Latest version unknown. Could not read the automatic update preference.");
   assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, "unreadable"), "You are up to date. Could not read the automatic update preference.");
+  assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, "unknown"), "You are up to date.", "a lost choice is told beside its own button");
   assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, true), "You are up to date.", "a dated check keeps its claim");
 });
 test("publication gaps cannot turn a registry-only version into a main-view notice", () => {
