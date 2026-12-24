@@ -136,6 +136,14 @@ export class ManagerUnit extends EventEmitter {
     if (this.host.alive(this.id)) throw new Error("The hosted Manager unit did not confirm exit");
   }
 
+  /** End this Manager's own process. Only for a stop a person asked for, after the ordinary stop did not finish. */
+  async end(): Promise<boolean> {
+    try { if (this.host.alive(this.id)) process.kill(this.id.pid, "SIGKILL"); }
+    catch { /* It ended by itself in the meantime. */ }
+    for (let attempt = 0; attempt < 50 && this.host.alive(this.id); attempt++) await pause(100);
+    return !this.host.alive(this.id);
+  }
+
   async observations(): Promise<Frame[]> {
     const reply = await this.request({ kind: "hello" });
     if (reply.v !== 1 || reply.version !== this.version || reply.launch !== this.id.launch || !Array.isArray(reply.observations)) throw new Error("The hosted Manager did not confirm its generation");
