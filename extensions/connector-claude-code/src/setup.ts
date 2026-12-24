@@ -12,6 +12,7 @@ import {
   mcpServerProblem,
   registry,
   writePrivateRecord,
+  type ConnectorSetupInput,
   type ConnectorSetupProvider,
   type ConnectorSkillsSetupInput,
   type ConnectorStatusInput,
@@ -51,21 +52,39 @@ function pluginVersion(root: string, assets: readonly string[], files: Readonly<
   return `${release}+${hash.digest("hex").slice(0, 12)}`;
 }
 
-/** Materialize the `cotal` plugin for the CLI `cotal` and return the version it carries. */
-function materializeCotal(cotal: readonly string[]): string {
+/** What the installed files name: the CLI, and the Node that runs their own server and helpers when it isn't the CLI's. */
+interface Programs { readonly cotal: ConnectorSetupInput["cotal"]; readonly node?: string }
+
+function hostNode({ cotal, node = cotal[0] }: Programs): string {
+  if (!node) throw new Error("the Cotal CLI record has no Node executable");
+  return node;
+}
+
+/** What the plugin's record on disk names. */
+function recordedPrograms(): Programs {
+  const { argv, node } = JSON.parse(readFileSync(join(marketplaceDir(), "cotal", "dist", CLI_RECORD), "utf8")) as { argv: string[]; node?: string };
+  return { cotal: argv, ...(node ? { node } : {}) };
+}
+
+/** The Node an unchanged installation names: a separate one from its record, or this process's. */
+function expectedNode(): string {
+  try { return recordedPrograms().node ?? process.execPath; } catch { return process.execPath; }
+}
+
+/** Materialize the `cotal` plugin for these programs and return the version it carries. */
+function materializeCotal(programs: Programs): string {
   for (const asset of COTAL_ASSETS) if (!existsSync(join(PACKAGE_ROOT, asset))) throw new Error(`plugin asset missing: ${join(PACKAGE_ROOT, asset)}`);
   // How the plugin's server runs the CLI for a plain session's `cotal_connect`, by absolute path:
   // Claude Desktop starts a server with a minimal PATH.
-  const files = pluginFiles(cotal);
+  const files = pluginFiles(programs);
   const version = pluginVersion(PACKAGE_ROOT, COTAL_ASSETS, files);
   materialize("cotal", PACKAGE_ROOT, COTAL_ASSETS, version, files);
   return version;
 }
 
-/** Bind every installed entrypoint to the Node runtime running setup, including minimal app PATHs. */
-function pluginFiles(cotal: readonly string[]): Record<string, string> {
-  const node = cotal[0];
-  if (!node) throw new Error("the Cotal CLI record has no Node executable");
+/** Bind every installed entrypoint to one Node by absolute path, including minimal app PATHs. */
+function pluginFiles(programs: Programs): Record<string, string> {
+  const node = hostNode(programs);
   if (process.platform === "win32" && /[\"%!\r\n]/.test(node))
     throw new Error("the Node executable path contains characters Claude's Windows command hooks cannot safely run");
   const quoted = process.platform === "win32" ? `"${node}"` : `'${node.replace(/'/g, "'\\''")}'`;
@@ -79,17 +98,17 @@ function pluginFiles(cotal: readonly string[]): Record<string, string> {
       hook.command = quoted + ' "${CLAUDE_PLUGIN_ROOT}/dist/hook.cjs"';
   }
   return {
-    [`dist/${CLI_RECORD}`]: `${JSON.stringify({ argv: cotal })}\n`,
+    [`dist/${CLI_RECORD}`]: `${JSON.stringify({ argv: programs.cotal, ...(programs.node ? { node } : {}) })}\n`,
     ".mcp.json": `${JSON.stringify(mcp, null, 2)}\n`,
     "hooks/hooks.json": `${JSON.stringify(hooks, null, 2)}\n`,
   };
 }
 
-/** The `cotal` entry Claude Desktop runs: the materialized server, started by the node that runs the
- *  CLI. Desktop starts it with its own environment, so a non-default Cotal home goes with it. */
-function desktopEntry(cotal: readonly string[]): DesktopEntry {
+/** The `cotal` entry Claude Desktop runs: the materialized server, started by the plugin's own
+ *  node. Desktop starts it with its own environment, so a non-default Cotal home goes with it. */
+function desktopEntry(node: string): DesktopEntry {
   return {
-    command: cotal[0]!,
+    command: node,
     args: [join(marketplaceDir(), "cotal", "dist", "seat.cjs"), "--desktop"],
     ...(process.env.COTAL_HOME ? { env: { COTAL_HOME: process.env.COTAL_HOME } } : {}),
   };
@@ -100,9 +119,7 @@ function desktopEntry(cotal: readonly string[]): DesktopEntry {
  *  user config or the project's `.mcp.json`, never to the launch's `--mcp-config` entry alone. The
  *  entry is the plugin's own server, command and arguments included, so a plain session runs one
  *  process for both and a managed launch's same-named entry replaces it. */
-function userServerEntry(cotal: readonly string[]): McpServerSpec & { command: string; args: string[] } {
-  const node = cotal[0];
-  if (!node) throw new Error("the Cotal CLI record has no Node executable");
+function userServerEntry(node: string): McpServerSpec & { command: string; args: string[] } {
   const mcp = JSON.parse(readFileSync(join(PACKAGE_ROOT, ".mcp.json"), "utf8")) as { mcpServers: { cotal: { args: string[] } } };
   return { command: node, args: mcp.mcpServers.cotal.args.map((arg) => arg.replace("${CLAUDE_PLUGIN_ROOT}", join(marketplaceDir(), "cotal"))) };
 }
@@ -123,8 +140,8 @@ const protectedClaudeConfig = (path: string, change: string): string =>
 
 /** Register the user-scope entry through `claude mcp add`, replacing one that names another server,
  *  and read it back: a registration Claude did not keep is an error, not a seat that never wakes. */
-function registerUserServer(cotal: readonly string[], refreshing = false): string {
-  const desired = userServerEntry(cotal);
+function registerUserServer(node: string, refreshing = false): string {
+  const desired = userServerEntry(node);
   const state = userServerState(claudeUserMcpServers().cotal, desired);
   if (state === "current") return "user MCP entry cotal current";
   const path = claudeUserMcpPath();
@@ -152,7 +169,7 @@ function userServerRow(installed: boolean): ConnectorStatusRow {
     const entry = claudeUserMcpServers().cotal;
     declared = entry !== undefined;
     const path = claudeUserMcpPath();
-    if (installed && userServerState(entry, userServerEntry([process.execPath])) !== "current" && isConfigProtected(path)) {
+    if (installed && userServerState(entry, userServerEntry(expectedNode())) !== "current" && isConfigProtected(path)) {
       return { label: "Claude wake channel", state: "warn", text: protectedClaudeConfig(path, "The Claude Code user MCP entry cotal") };
     }
   } catch (e) {
@@ -176,12 +193,12 @@ function hostedConnector(s: SignedInSpace): string {
  *  only an entry already there is brought current. Setup for a signed-in space writes nothing there
  *  and names the hosted connector instead, and nothing is written while Desktop runs. `undefined`
  *  when there was nothing to do. */
-function desktop(cotal: readonly string[], add: boolean, signedIn?: SignedInSpace): string | undefined {
+function desktop(node: string, add: boolean, signedIn?: SignedInSpace): string | undefined {
   const path = desktopConfigPath();
   if (!path || !existsSync(dirname(path))) return undefined;
   if (signedIn) return `Claude Desktop ${hostedConnector(signedIn)}`;
   if (!add && readDesktopEntry(path) === undefined) return undefined;
-  const state = writeDesktopEntry(path, desktopEntry(cotal));
+  const state = writeDesktopEntry(path, desktopEntry(node));
   if (state === "read-only") {
     const detail = protectedClaudeConfig(path, "The Claude Desktop MCP entry");
     if (add) throw new Error(detail);
@@ -590,10 +607,7 @@ function resolvedPluginCurrent(entry: PluginEntry, version: string, name = "cota
   try {
     const manifest = JSON.parse(readFileSync(join(root, ".claude-plugin", "plugin.json"), "utf8")) as { version?: unknown };
     if (manifest.version !== version) return false;
-    const record = name === "cotal"
-      ? JSON.parse(readFileSync(join(marketplaceDir(), "cotal", "dist", CLI_RECORD), "utf8")) as { argv: string[] }
-      : undefined;
-    const generated = record ? pluginFiles(record.argv) : {};
+    const generated = name === "cotal" ? pluginFiles(recordedPrograms()) : {};
     const same = (asset: string): boolean => {
       const source = join(sourceRoot, asset);
       const target = join(root, asset);
@@ -828,7 +842,7 @@ function desktopRow(signedIn?: SignedInSpace): ConnectorStatusRow | undefined {
   try {
     entry = readDesktopEntry(path);
     if (desktopNameClash(path)) clash = " A server named cotal in Claude Desktop's config uses the same name as the Claude Code plugin.";
-    if (entry !== undefined && !desktopEntryCurrent(path, desktopEntry([process.execPath])) && isConfigProtected(path))
+    if (entry !== undefined && !desktopEntryCurrent(path, desktopEntry(expectedNode())) && isConfigProtected(path))
       return row("warn", protectedClaudeConfig(path, "The Claude Desktop MCP entry"));
   } catch (e) {
     return row("error", (e as Error).message);
@@ -902,19 +916,20 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
     title: "Install the Claude Code plugin",
     explain: "Installs Cotal messaging for Claude Code, including supported local sessions in Desktop's Code tab. For spaces without user sign-in, setup can also add Cotal to Claude Desktop chat. Reopen Claude after setup.",
     context: [DOCS_URL],
-    run({ cotal, signedIn, machineHost, resolvedBinaries, resolvedPath }) {
+    run({ cotal, chatNode, signedIn, machineHost, resolvedBinaries, resolvedPath }) {
       if (machineHost && claudeUserMcpServers().cotal !== undefined) return "user MCP entry cotal already declared";
       if (machineHost && isMainThread) return installMachineWake(cotal, resolvedBinaries?.claude, resolvedPath);
       return setupPath.run(resolvedPath, () => withPluginLock(() => {
         if (machineHost && claudeUserMcpServers().cotal !== undefined) return "user MCP entry cotal already declared";
         assertRegistrationHome();
         if (machineHost && offForAccount()) throw new Error(`Enable the Cotal plugin with \`claude plugin enable cotal@${MARKETPLACE}\` before registering the wake channel.`);
-        const version = materializeCotal(cotal);
+        const programs = { cotal, node: chatNode?.() };
+        const version = materializeCotal(programs);
         install("cotal", "user", version);
-        const entry = registerUserServer(cotal);
+        const entry = registerUserServer(hostNode(programs));
         if (machineHost) return entry;
         // Desktop first: a per-project install that cannot be removed fails the step after it.
-        const app = desktop(cotal, true, signedIn);
+        const app = desktop(hostNode(programs), true, signedIn);
         const removed = retireProjectInstalls();
         const replaced = removed ? `, replacing ${removed} project install${removed === 1 ? "" : "s"}` : "";
         return `cotal@${MARKETPLACE} (user scope${replaced}); ${entry}${app ? `; ${app}` : ""}`;
@@ -926,7 +941,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
     title: "Refresh the Claude Code plugin",
     explain: "Rewrites the copy of the Cotal plugin that Claude Code sessions load, and Cotal's entry in Claude Desktop, for this release.",
     context: [DOCS_URL],
-    run({ cotal, skills }) {
+    run({ cotal, chatNode, skills }) {
       const installed = installedPluginForRefresh();
       const path = desktopConfigPath();
       if (!installed && (path === undefined || readDesktopEntry(path) === undefined)) return "not installed";
@@ -953,7 +968,8 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
         if (!installs.length && !skillInstalls.length && !app) return "not installed";
         assertRegistrationHome();
         if (skillInstalls.length && !skills) throw new Error("current skills are required to refresh the installed Claude skills plugin");
-        const version = installs.length || app ? materializeCotal(cotal) : undefined;
+        const programs = { cotal, node: installs.length || app ? chatNode?.() : undefined };
+        const version = installs.length || app ? materializeCotal(programs) : undefined;
         if (skillInstalls.length) materializeSkills(skills!);
         if (installs.length || skillInstalls.length) writeMarketplace();
         const parts: string[] = [];
@@ -966,13 +982,13 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
           if (promoted !== undefined)
             parts.push(`cotal@${MARKETPLACE} (user scope${promoted ? `, replacing ${promoted} project install${promoted === 1 ? "" : "s"}` : ""})`);
           parts.push(`cotal@${MARKETPLACE} ${version}; start a new Claude Code process to use the updated connector`, ...warnings);
-          parts.push(...deferred, registerUserServer(cotal, true));
+          parts.push(...deferred, registerUserServer(hostNode(programs), true));
         }
         if (skillInstalls.length) {
           const warnings = refreshInstalls("cotal-skills", skillInstalls, skills!.version);
           parts.push(`cotal-skills@${MARKETPLACE} ${skills!.version}`, ...warnings);
         }
-        const desktopText = app ? desktop(cotal, false) : undefined;
+        const desktopText = app ? desktop(hostNode(programs), false) : undefined;
         if (desktopText) parts.push(desktopText);
         return parts.join("; ");
       });
