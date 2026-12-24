@@ -1314,15 +1314,15 @@ export class CotalEndpoint extends EventEmitter {
    * Process discipline: call only in the same act that bakes `allowSubscribe` into the JWT; the
    * write is not crypto-bound to credential bytes.
    */
-  async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[], currentReads?: () => Promise<readonly string[]>): Promise<void> {
-    return this.durableBackstop.reissueAcl(targetId, lifecycleUid, allowSubscribe, currentReads);
+  async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[], currentReads?: () => Promise<readonly string[]>, pluginChannelsEnabled?: boolean): Promise<string[]> {
+    return this.durableBackstop.reissueAcl(targetId, lifecycleUid, allowSubscribe, currentReads, pluginChannelsEnabled);
   }
 
   /** Privileged: whoever edits the grant of a living agent calls this right after the edit, with the
    *  provisioning authority. It cuts the agent's read record down to the grant and never adds to it
    *  (see {@link narrowGrantedReads}). A throw means unconfirmed: keep the edit pending and call again. */
-  async narrowGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>): Promise<"narrowed" | "absent"> {
-    return this.durableBackstop.narrowGrantedReads(target, readGrant);
+  async narrowGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>, opts?: { pluginChannelsEnabled?: boolean }): Promise<"narrowed" | "absent"> {
+    return this.durableBackstop.narrowGrantedReads(target, readGrant, opts);
   }
 
   /** The server-side delivery daemon's fresh-per-entry ACL read: one LIFECYCLE's current read ACL

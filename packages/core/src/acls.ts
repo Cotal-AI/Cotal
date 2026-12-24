@@ -45,8 +45,10 @@ export async function readAcl(
   return usableRecord(await kv.get(aclKey(owner, lifecycleUid)));
 }
 
+const removed = (e: KvEntry): boolean => e.operation === "DEL" || e.operation === "PURGE";
+
 function usableRecord(e: KvEntry | null): { record: AclRecord; revision: number } | undefined {
-  if (!e || e.operation === "DEL" || e.operation === "PURGE") return undefined;
+  if (!e || removed(e)) return undefined;
   try {
     const record = e.json<AclRecord>();
     if (!Array.isArray(record.allowSubscribe)) return undefined; // half/garbled — treat as unknown (DEFER)
@@ -173,14 +175,17 @@ async function enumerateLiveAclRows(
  * record this write replaces, so a delayed call never writes back a channel that
  * {@link narrowGrantedReads} took away. Where there is no record, a closed one (`[]`) is written first
  * and then replaced, so the list never comes from a read that an edit without a record to narrow could
- * have missed. A call that stops in between leaves the agent closed.
+ * have missed. A call that stops in between leaves the agent closed. `pluginChannelsEnabled` then also
+ * says what the two lists share ({@link intersectReadLists}).
+ *
+ * Returns the record this call's accepted write holds. A later writer can have replaced it by then.
  */
 export async function reissueAcl(
   kv: KV,
   owner: string,
   lifecycleUid: string,
   allowSubscribe: string[],
-  pluginChannelsEnabled = false,
+  pluginChannelsEnabled?: boolean,
   currentReads?: () => Promise<readonly string[]>,
 ): Promise<AclRecord> {
   return writeAcl(kv, owner, lifecycleUid, allowSubscribe, { reissue: true, pluginChannelsEnabled, currentReads });
@@ -202,9 +207,10 @@ export async function commitAcl(
 }
 
 /**
- * Record (set) an owner's read ACL — a single ATOMIC CAS put of the full value, never
- * create-then-populate, so a present record is always complete and `[]` always means "no-read", never
- * "not yet written". Bumps `revision`. Retries a revision conflict by re-reading. Idempotent in
+ * Record (set) an owner's read ACL. Every write is one ATOMIC CAS put of the full value, so a present
+ * record is always complete and `[]` always means "no-read". Without a usable record a caller that reads
+ * the committed grant first writes such a closed record, and then replaces it: an edit in between finds a
+ * record to narrow, and a stop in between leaves the agent closed. Bumps `revision`. Retries a revision conflict by re-reading. Idempotent in
  * effect: writing the same `allowSubscribe` is harmless. Use `allowSubscribe: []` to revoke all reads
  * (the reader then DROPS the owner's entries) — distinct from {@link deleteAcl}, which removes the row.
  *
@@ -220,12 +226,12 @@ async function writeAcl(
 ): Promise<AclRecord> {
   if (opts.pluginChannelsEnabled) for (const channel of allowSubscribe) classifyChannel(channel);
   const key = aclKey(owner, lifecycleUid);
-  let lastErr: unknown;
+  let lastErr: unknown, closed = false;
   for (let attempt = 0; attempt < 5; attempt++) {
     const entry = await kv.get(key);
     const cur = usableRecord(entry);
     const current = await opts.currentReads?.();
-    const allow = current ? intersectReadLists(cur ? allowSubscribe : [], current) : allowSubscribe;
+    const allow = current ? intersectReadLists(cur ? allowSubscribe : [], current, opts.pluginChannelsEnabled) : allowSubscribe;
     // Ceiling is writable ONLY by create and by reissueAcl (provision/remint). Plain commitAcl
     // MUST NOT raise it. Legacy rows missing the field treat their then-current allowSubscribe
     // as the ceiling.
@@ -253,13 +259,15 @@ async function writeAcl(
     try {
       // A present but garbled row is replaced whole at its raw revision. `readAcl` reports it like an
       // absent one, and a create would conflict with it on every attempt.
-      if (entry?.operation === "PUT") await kv.update(key, data, entry.revision);
+      if (entry && !removed(entry)) await kv.update(key, data, entry.revision);
       else await kv.create(key, data);
     } catch (e) {
       lastErr = e; // the row moved under us — re-read and retry
       continue;
     }
-    if (cur || !opts.currentReads) return next; // else the closed record was written: now replace it
+    if (cur || !opts.currentReads) return next;
+    if (!closed) attempt = -1; // the closed record is there: replacing it gets its own tries
+    closed = true;
   }
   // Carry the last underlying KV failure: without it the operator sees only this wrapper and the
   // actual cause (timeout, permission, sequence conflict) is permanently lost.
@@ -302,6 +310,8 @@ export async function fenceAcl(kv: KV, owner: string, lifecycleUid: string): Pro
   );
 }
 
+const isNameList = (value: unknown): value is string[] => Array.isArray(value) && value.every((name) => typeof name === "string");
+
 /** The committed grant {@link narrowGrantedReads} cuts a record down to. */
 export interface ReadGrant {
   owner: string;
@@ -313,8 +323,15 @@ export interface ReadGrant {
 /**
  * Cut a living agent's read record down to its grant, right after the grant was edited: the record's
  * own list, limited to the grant's list and to the mint-time ceiling. Trusted readers (files, durable
- * joins, mediated history, durable copies) refuse a removed channel from that write on. The agent's
- * broker connection keeps its rights until its next connect.
+ * joins, mediated history, durable copies) check that record, and refuse a removed channel in every
+ * check that starts after the write.
+ *
+ * It is one write to one record, and not the policy enforcement of SPEC §15. The agent's broker
+ * connection keeps its rights until its next connect. A file link already handed out works until it
+ * expires, and a durable copy already queued for the agent still arrives. Nothing here remembers the
+ * edit: between the edit and the write the old list applies, for as long as nobody calls. A later
+ * writer that doesn't read the grant, such as {@link reissueAcl} without `currentReads`, can write a
+ * removed channel back.
  *
  * It only takes away. A channel missing from the record stays out, also when the grant names it
  * again: giving a channel is provisioning's work. It never creates a record, never changes the
@@ -327,15 +344,19 @@ export interface ReadGrant {
  *
  * - `"narrowed"`: an accepted write covers every edit committed before this call. A later edit needs
  *   its own call.
- * - `"absent"`: the lifecycle has no record, because none was ever written or it was removed. Trusted
- *   readers serve it nothing, and provisioning with `currentReads` starts from the edited grant.
+ * - `"absent"`: when it was read, the lifecycle had no record, because none was ever written or it was
+ *   removed. Trusted readers serve it nothing, and provisioning with `currentReads` starts from the
+ *   edited grant.
  * - A throw means unconfirmed: the record may or may not be narrowed, or it can't be read. The caller
  *   keeps the edit pending and calls again, also after a restart.
+ *
+ * `pluginChannelsEnabled` is as for {@link intersectReadLists}.
  */
 export async function narrowGrantedReads(
   kv: KV,
   target: { owner: string; actor: string; lifecycleUid: string },
   readGrant: () => Promise<ReadGrant>,
+  { pluginChannelsEnabled }: { pluginChannelsEnabled?: boolean } = {},
 ): Promise<"narrowed" | "absent"> {
   const { owner, actor, lifecycleUid } = target;
   const principal = principalKey(owner, actor).key;
@@ -344,15 +365,16 @@ export async function narrowGrantedReads(
   let lastErr: unknown;
   for (let attempt = 0; attempt < 5; attempt++) {
     const entry = await kv.get(key);
-    if (entry?.operation !== "PUT") return "absent";
-    const cur = usableRecord(entry);
-    if (!cur) throw new Error(`${unconfirmed}: its record is unreadable`);
+    if (!entry || removed(entry)) return "absent";
+    const cur = entry.operation === "PUT" ? usableRecord(entry) : undefined;
+    if (!cur || !isNameList(cur.record.allowSubscribe) || !isNameList(cur.record.issuedAllowSubscribe ?? []))
+      throw new Error(`${unconfirmed}: its record is unreadable`);
     const grant = await readGrant();
     if (grant.owner !== owner || grant.actor !== actor || grant.lifecycleUid !== lifecycleUid)
       throw new Error(`the grant read for ${principal} uid ${lifecycleUid} belongs to ${grant.owner}.${grant.actor} uid ${grant.lifecycleUid}`);
     const ceiling = cur.record.issuedAllowSubscribe ?? cur.record.allowSubscribe;
     const next: AclRecord = {
-      allowSubscribe: intersectReadLists(intersectReadLists(cur.record.allowSubscribe, grant.allowSubscribe), ceiling),
+      allowSubscribe: intersectReadLists(intersectReadLists(cur.record.allowSubscribe, grant.allowSubscribe, pluginChannelsEnabled), ceiling, pluginChannelsEnabled),
       issuedAllowSubscribe: [...ceiling],
       revision: (cur.record.revision ?? 0) + 1,
       updatedAt: Date.now(),

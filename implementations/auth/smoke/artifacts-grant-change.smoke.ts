@@ -26,7 +26,7 @@ import { deriveOwnerForIdpSubject, findManagedActor, grantActor, grantManagedAct
 import { startDeliveryService, type DeliveryServiceHandle } from "../../delivery/src/index.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 
-const EXPECTED_CELLS = 32;
+const EXPECTED_CELLS = 34;
 const { check, finish, passed, failed } = createSuite();
 /** "ok" with the right content, or the exact refusal. Anything else, a timeout too, is neither. */
 const outcome = async (p: Promise<boolean>): Promise<string> => p.then((right) => right ? "ok" : "wrong content", (e: Error) =>
@@ -166,7 +166,7 @@ try {
   is("and the file is closed again", await opens(ep), refused("fetch-begin"));
   const ignoring = { provisionDmInbox: async () => {}, provisionDlvInbox: async () => {}, commitAcl: async () => {}, reissueAcl: async () => {}, provisionTaskQueue: async () => {} };
   const unread = await outcome(provisionAgentDurables(ignoring, target(worker), { allowSubscribe: [other], currentReads: async () => [other] }).then(() => true));
-  is("a provisioner that does not read the grant is refused", unread, "Error: provisionAgentDurables: this provisioner did not read the committed grant (currentReads)");
+  is("a provisioner that does not say what it recorded is refused", unread, "Error: provisionAgentDurables: this provisioner does not return the read list it recorded, so it takes no currentReads");
   const fixed = { lifecycleUid: mintLifecycleUid(), allowSubscribe: [other], currentReads: async () => [other] };
   is("a static credential takes no grant reader", await outcome(provisionAgent(ignoring, a.auth, newIdentity(), fixed).then(() => true)),
     "Error: provisionAgent: currentReads is for an agent on a bearer; a static credential carries its own read list");
@@ -203,7 +203,14 @@ try {
   await narrow(late);
   ep = await connectAs(late);
   is("added: the broker serves the channel after the next connect", await reads(ep), "ok");
-  is("its file stays closed until the agent is provisioned again", await opens(ep), refused("fetch-begin"));
+  is("its file stays closed", await opens(ep), refused("fetch-begin"));
+  await provision(late, [channel, other]);
+  is("until the agent is provisioned again", await opens(ep), "ok");
+
+  // ---- the grant loses every channel before the agent is provisioned ----
+  const none = { actor: "none", uid: mintLifecycleUid(), ...newActorToken() };
+  grant(none, []);
+  is("a grant without channels is provisioned with a closed record", `${JSON.stringify(await provision(none, [channel]))}, record ${await recorded(none)}`, "[], record []");
 } catch (e) {
   check("the cell ran to completion", false, (e as Error).stack ?? String(e));
 } finally {

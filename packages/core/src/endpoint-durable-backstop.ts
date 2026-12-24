@@ -63,13 +63,13 @@ export class EndpointDurableBackstop {
    * Process discipline: call only in the same act that bakes `allowSubscribe` into the JWT; the
    * write is not crypto-bound to credential bytes.
    */
-  async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[], currentReads?: () => Promise<readonly string[]>): Promise<void> {
-    await writeAclReissue(await this.aclRegistry(), targetId, lifecycleUid, allowSubscribe, false, currentReads);
+  async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[], currentReads?: () => Promise<readonly string[]>, pluginChannelsEnabled?: boolean): Promise<string[]> {
+    return (await writeAclReissue(await this.aclRegistry(), targetId, lifecycleUid, allowSubscribe, pluginChannelsEnabled, currentReads)).allowSubscribe;
   }
 
   /** Privileged: cut an agent's read record down to its edited grant (see {@link narrowGrantedReads}). */
-  async narrowGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>): Promise<"narrowed" | "absent"> {
-    return narrowGrantedReads(await this.aclRegistry(), target, readGrant);
+  async narrowGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>, opts?: { pluginChannelsEnabled?: boolean }): Promise<"narrowed" | "absent"> {
+    return narrowGrantedReads(await this.aclRegistry(), target, readGrant, opts);
   }
 
   /** The server-side delivery daemon's fresh-per-entry ACL read: one LIFECYCLE's current read ACL
