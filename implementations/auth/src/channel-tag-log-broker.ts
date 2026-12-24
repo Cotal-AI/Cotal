@@ -402,7 +402,7 @@ function checkpointPlan(bound: LogBinding, history: RequestLogHistory, head: Reg
   if (!isDeepStrictEqual(decoded.rows, rows) || !isDeepStrictEqual(decoded.snapshot?.head, checkpoint.head)
     || !fits(bound, { ...history, rows }, body, encodedHeader, event)
     || !targetFitsCheckpoint(bound, history, head, target, checkpoint, point, body, encodedHeader)) return undefined;
-  return { checkpoint, event, id, body, header, point };
+  return { checkpoint, body, header, point };
 }
 
 export function checkpointFits(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead, target: RequestLogEvent,
@@ -417,7 +417,7 @@ export async function checkpointRequestLog(bound: LogBinding, history: RequestLo
   const previous = history.points.at(-1);
   const plan = checkpointPlan(bound, history, head, target, leaving, nonce);
   if (!previous || !plan) return "unavailable";
-  const { checkpoint, event, body, header, point } = plan;
+  const { checkpoint, body, header, point } = plan;
   logTime(bound);
   const result = await bound.proofs.authority.accept({ kind: "checkpoint", epoch: bound.epoch, at: checkpoint.head.now,
     floor: liveFloor(checkpoint.head) ?? checkpoint.head.floor, ...(leaving ? { audit: leaving.audit } : {}) }, async (): Promise<ChannelTagAppendResult> => {
