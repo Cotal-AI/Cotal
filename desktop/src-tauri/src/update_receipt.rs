@@ -239,6 +239,19 @@ fn read_setup_fields(receipt: &mut Receipt, result: &serde_json::Value) {
     }
 }
 
+/// The programs setup refused over that are still open now, as "name (pid)". `start` reads a process's start time, so another
+/// process that has the same id by now does not count.
+pub fn still_open(receipt: &Receipt, start: impl Fn(u32) -> Option<String>) -> Vec<String> {
+    if receipt.phase != "failed" { return Vec::new(); }
+    let rows = receipt.blocking.as_ref().and_then(|value| value.as_array());
+    rows.into_iter().flatten().filter_map(|row| {
+        if row["kind"].as_str() != Some("program") { return None; }
+        let (name, birth) = (row["name"].as_str()?, row["birth"].as_str()?);
+        let pid = u32::try_from(row["pid"].as_u64()?).ok()?;
+        (start(pid)? == birth).then(|| format!("{name} ({pid})"))
+    }).collect()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AgentInventoryWait {
     Unreadable(&'static str),
@@ -305,6 +318,20 @@ pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_setup_names_only_the_programs_that_are_still_open() {
+        let installing = Receipt { schema: 1, from: "0.198.0".into(), target: "0.199.0".into(), phase: "installing".into(), reopen: false, relaunch_pending: true, reason: None, code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
+        let program = |pid: u32, birth: &str| serde_json::json!({"kind":"program","name":"node.exe","pid":pid,"birth":birth});
+        let refused = serde_json::json!({"schema":1,"outcome":"refused","code":21,"message":"Close programs using this installation before retrying.","toVersion":"0.199.0",
+            "blocking":[program(1, "10"), program(2, "20"), program(3, "30"), {"kind":"agent","name":"alpha","space":"work"}, {"kind":"program","name":"node.exe","pid":1}]});
+        let (receipt, _) = reconcile_setup(installing, "0.198.0", Ok(Some(&refused)));
+        // 1 still runs, 2 has ended and 3 is another process by now.
+        let start = |pid: u32| match pid { 1 => Some("10".to_string()), 3 => Some("31".to_string()), _ => None };
+        assert_eq!(still_open(&receipt, start), ["node.exe (1)"]);
+        assert!(still_open(&receipt, |_| None).is_empty());
+        assert!(still_open(&Receipt { phase: "installed".into(), ..receipt }, start).is_empty());
+    }
 
     // The exact durable field list accepted by the v0.198.0 reader.
     #[derive(Deserialize, Serialize)]

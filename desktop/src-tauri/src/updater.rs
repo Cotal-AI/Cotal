@@ -908,6 +908,14 @@ mod configured {
             if let Some(reason) = reason {
                 return waiting_for_agents(&app, state, reason);
             }
+            // Setup would refuse again for a program that is still open, after another download and restart.
+            let open = match state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?.as_ref() {
+                Some(Ok(receipt)) => crate::update_receipt::still_open(receipt, crate::update_run::process_start),
+                _ => Vec::new(),
+            };
+            if !open.is_empty() {
+                return waiting(&app, state, &format!("The update installs after these programs have closed: {}.", open.join(", ")));
+            }
         }
         drop(slot);
         let recovery_reason = receipt_path(&app).and_then(|path| crate::update_receipt::read(&path))?.filter(crate::update_receipt::stopped_partway).and_then(|receipt| receipt.reason);

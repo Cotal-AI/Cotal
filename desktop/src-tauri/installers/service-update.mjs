@@ -53,10 +53,13 @@ let keeping = 0;
 let retaining = false;
 let skippedProcesses = [];
 let executableNames = [];
+// The programs a refusal names, so the app can tell when they have closed.
+let blocking;
+const programs = rows => rows.map(({ name, pid, birth }) => ({ kind: 'program', name, pid, birth }));
 function outcome(code, message, name = code === 0 ? 'updated' : 'refused', activeAgents = 0, service = undefined) {
   lastStep = `outcome:${code}`;
   message = message.replace(/[\r\n\x00-\x1f]/g, ' ').slice(0, 1800);
-  write(resultFile, { schema: 1, outcome: name, code, message, activeAgents, service, fromVersion: state?.oldVersion ?? null, toVersion: targetVersion, skippedProcesses: state?.skippedProcesses ?? skippedProcesses, executableNames: state?.executableNames ?? executableNames, completedAt: new Date().toISOString() });
+  write(resultFile, { schema: 1, outcome: name, code, message, activeAgents, service, blocking, fromVersion: state?.oldVersion ?? null, toVersion: targetVersion, skippedProcesses: state?.skippedProcesses ?? skippedProcesses, executableNames: state?.executableNames ?? executableNames, completedAt: new Date().toISOString() });
   writeFileSync(messageFile, `${message}\r\n`);
   process.stdout.write(`${message}\n`);
   process.exitCode = code;
@@ -182,6 +185,7 @@ function census(servicePid) {
     for (const row of rows) if (allowed.has(row.parentPid) && !allowed.has(row.pid)) { allowed.add(row.pid); changed = true; }
   } while (changed);
   const foreign = rows.filter(row => !allowed.has(row.pid));
+  if (foreign.length) blocking = programs(foreign);
   if (foreign.length) throw Object.assign(new Error(`Close programs using this installation before retrying: ${foreign.map(row => `${row.name} (${row.pid})`).join(', ')}. No files were replaced.`), { foreign });
   // The app and its bridges are allowed to run now, but they must be gone before any file is replaced.
   // Only the app's own bridges are ever recorded for drain to end: the installation's node.exe whose
@@ -300,6 +304,7 @@ async function drain() {
     }
     if (elapsed >= DRAIN_LIMIT_MS) {
       const names = running.map(row => `${row.name} (${row.pid})`).join(', ');
+      blocking = programs(running);
       const error = new Error(`Programs from this installation were still running when setup was ready to replace its files: ${names}.`);
       error.code = 'STILL_RUNNING';
       throw error;
