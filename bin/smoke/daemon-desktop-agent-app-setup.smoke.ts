@@ -61,7 +61,7 @@ registry.register(
     available: path => { const file = process.env.CHAT_REMOVES_SPACE; if (file && existsSync(file)) unlinkSync(file); return path?.split(":").includes(${JSON.stringify(appBin)}) === true; },
     connector: { name: "chats", title: "Set up chats", explain: "Adds the fake chat tools.", run(input) {
       if (!input.resolvedPath?.split(":").includes(${JSON.stringify(appBin)}) || process.env.PATH.split(":").includes(${JSON.stringify(appBin)})) throw Error("setup needs the account path without changing the service path");
-      appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ keys: Object.keys(input).sort(), cotal: Array.isArray(input.cotal) && input.cotal.length >= 2, wrote: typeof input.wrote, machineHost: input.machineHost ?? null, signedIn: input.signedIn ?? null }) + "\\n");
+      appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ keys: Object.keys(input).sort(), cotal: Array.isArray(input.cotal) && input.cotal.length >= 2, wrote: typeof input.wrote, chatNode: typeof input.chatNode, machineHost: input.machineHost ?? null, signedIn: input.signedIn ?? null }) + "\\n");
       appendFileSync(${JSON.stringify(done)}, "done");
       return "set up";
     } },
@@ -122,10 +122,11 @@ try {
   const setup = last(await request({ op: "agent-app-setup", name: "fakechat" }));
   check(setup.ok, `agent-app-setup answers ok: ${JSON.stringify(setup)}`);
   check(ran().length === 1, `the provider's connector action ran once: ${ran().length}`);
-  const input = JSON.parse(ran()[0] ?? "{}") as { keys: string[]; cotal: boolean; wrote: string; machineHost: unknown; signedIn: unknown };
+  const input = JSON.parse(ran()[0] ?? "{}") as { keys: string[]; cotal: boolean; wrote: string; chatNode: string; machineHost: unknown; signedIn: unknown };
   check(input.cotal && input.wrote === "function", `it got this installation's cotal argv and a wrote callback: ${JSON.stringify(input)}`);
+  check(input.chatNode === "function", `it can ask for the private Node a chat keeps running: ${JSON.stringify(input)}`);
   check(input.machineHost === null, "it got no machineHost");
-  check(JSON.stringify(input.keys) === JSON.stringify(["cotal", "resolvedPath", "wrote"]), `the account path and the CLI's inputs for a computer with no signed-in space: ${JSON.stringify(input.keys)}`);
+  check(JSON.stringify(input.keys) === JSON.stringify(["chatNode", "cotal", "resolvedPath", "wrote"]), `the account path and the CLI's inputs for a computer with no signed-in space: ${JSON.stringify(input.keys)}`);
 
   const after = last(await request({ op: "agent-apps" }));
   const reread = (after.result?.apps as Array<{ name: string; chats?: { rows?: Array<{ state: string }> } }> | undefined)?.find(item => item.name === "fakechat");
