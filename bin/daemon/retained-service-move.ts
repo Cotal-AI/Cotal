@@ -1,17 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, realpathSync, rmSync, statSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { CommandFailure, homeCotalDir, readLocalRecordSource } from "@cotal-ai/workspace";
 import { writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
 import { isLockOwner, openVerified, queryDaemon } from "./client.js";
-import { checkDir, DAEMON_PROTOCOL_VERSION, EndpointRefusal, daemonUserServiceEnv, type DaemonPaths } from "./endpoint.js";
+import { DAEMON_PROTOCOL_VERSION, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { readReceipt, writeReceipt } from "./install-receipt.js";
-import { assertLinuxRecordedUnit } from "./install-linux-autostart.js";
-import { recordedSystemdArgv } from "./install-identity.js";
-import { observeSystemdRepairUnit, reloadRecoveredSystemdSource } from "./install-linux-repair.js";
-import { nativeRun } from "./install-native-run.js";
-import { assertSystemdSource, submitSystemdUnitControl } from "./install-cli-helpers.js";
 import type { UnitReceipt } from "./install.js";
 import { readSourceEdit, resumeSourceEditLocked, sourceEditFile, sourceEditKey, writeRetainedSourceEdit, type RetainedManagerIdentity, type SourceEdit } from "./install-source-edit.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
@@ -19,16 +13,20 @@ import { offlineManagerOccurrences } from "./manager-unit-offline.js";
 import { platformManagerHost } from "./manager-host-platform.js";
 import { SEAT_HOLD_UNCONFIRMED } from "./manager-adoption.js";
 import { encode, type DaemonStatus } from "./protocol.js";
-import { assertRecordedLaunchAgent, launchAgentPid, loadLaunchAgent, unloadLaunchAgent } from "./retained-service-darwin.js";
-import { assertServiceRepairPair, repairReplies, repairReplyResult, sourceDigest } from "./service-repair.js";
+import { moveHost, type MoveHost } from "./retained-service-host.js";
+import { assertServiceRepairPair, repairReplies, repairReplyResult, sourceBytes, sourceDigest, sourceText } from "./service-repair.js";
 
 const UNKNOWN_WORDS = "The background service was switched to this app, but it hasn't answered yet. Cotal didn't stop your agents. Run Repair again in a moment.";
+const UNANSWERED_WORDS = "The background service didn't answer whether it can keep your agents running. Run Repair again.";
 export type RetainedMoveReview = { readonly pid: number; readonly birth: string; readonly version: string; readonly managers: readonly RetainedManagerIdentity[]; readonly receiptKey: string };
 type MoveIntent = SourceEdit & { readonly retainedMove: NonNullable<SourceEdit["retainedMove"]> };
 type SettledMove = { spaces: string[]; held: string[]; restored: boolean };
-const darwin = process.platform === "darwin";
 /** Repair can move the service without its Managers where each has its own unit and the definition can be replaced under a hold. */
-export const movesInPlace = darwin || process.platform === "linux";
+export const movesInPlace = moveHost !== undefined;
+function serviceHost(): MoveHost {
+  if (!moveHost) throw new Error("This service cannot move its hosted Managers in place");
+  return moveHost;
+}
 
 export function heldMoveSpaces(spaces: readonly string[]): string {
   return spaces.length ? ` ${spaces.join(", ")} ${spaces.length === 1 ? "doesn't" : "don't"} take new agents yet.` : "";
@@ -61,7 +59,7 @@ async function openRetainedStop(paths: DaemonPaths) {
     if (socket.destroyed || !socket.writable) throw new Error("the connection to the background service closed");
     const id = randomUUID().replaceAll("-", "");
     const answer = replies.read(id, commit ? 25_000 : 70_000);
-    socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "daemon-retain-stop", ...(commit ? { commit: true } : {}) }));
+    socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "daemon-retain-stop", ...(commit ? { commit: true } : moveHost?.mechanism === "scheduled-task" ? { holdChanges: true } : {}) }));
     onSent?.();
     return repairReplyResult(JSON.parse(await answer), id, "daemon-retain-stop");
   }
@@ -103,94 +101,72 @@ async function reviewManagers(paths: DaemonPaths, home: string | undefined, stat
 /**
  * The recorded definition and its running service, exactly as the move needs them. Planning asks the same question,
  * so a service the move would refuse, such as one with a systemd override, gets the plan that stops agents.
- * Any reload of the user manager clears ExecStart's last PID, so the reviewed process and its invocation identify it.
  */
 function recordedService(receipt: UnitReceipt, review: RetainedMoveReview) {
-  const source = localSource(receipt.unitPath);
-  const native = darwin ? { pid: launchAgentPid(receipt), invocation: review.birth } : observeSystemdRepairUnit(nativeRun, receipt, source, undefined, "lifetime");
-  if (native.pid !== review.pid || processBirth(review.pid) !== review.birth || receipt.unitSha256 !== sourceDigest(source)) throw changed();
-  return { source, native };
+  const source = localSource(receipt);
+  const run = serviceHost().running(receipt, source, review);
+  if (!run || processBirth(review.pid) !== review.birth || receipt.unitSha256 !== sourceDigest(source, receipt.mechanism)) throw changed();
+  return { source, run };
 }
 
-export async function planRetainedMove(paths: DaemonPaths, home: string | undefined): Promise<RetainedMoveReview | { busy: string } | undefined> {
-  let connection;
+/** Nothing listens and the process the service recorded has ended, so no answer can still come. */
+function stopped(paths: DaemonPaths, error: unknown): boolean {
+  const owner = readLifetimeRecord(paths.lock);
+  return error instanceof EndpointRefusal && error.code === "NOT_RUNNING" && !(owner?.start && processBirth(owner.pid) === owner.start);
+}
+
+/** `stopped` marks a service that isn't running: a move already approved for it may go on, a new plan must be read again. */
+export async function planRetainedMove(paths: DaemonPaths, home: string | undefined): Promise<RetainedMoveReview | { busy: string; stopped?: true } | undefined> {
+  let connection, answered = false;
   try {
     connection = await openRetainedStop(paths);
-    const review = await reviewManagers(paths, home, await connection.hold());
+    const held = await connection.hold().catch(error => { answered = error instanceof CommandFailure && error.native !== undefined; throw error; });
+    answered = true;
+    const review = await reviewManagers(paths, home, held);
     const receipt = readReceipt(paths);
     if (!receipt) return undefined;
     recordedService(receipt, review);
     return review;
   } catch (error) {
     if (error instanceof CommandFailure && error.native?.code === "HANDOFF_BUSY") return { busy: String(error.native.detail) };
-    return undefined;
+    // A lost answer says nothing about what the service can do, so it is never a reason to offer a move that stops agents.
+    return answered ? undefined : { busy: UNANSWERED_WORDS, ...(stopped(paths, error) ? { stopped: true } : {}) };
   } finally { connection?.close(); }
 }
 
-function localSource(path: string): string {
-  const bytes = readLocalRecordSource(path, 64 * 1024, true);
-  if (!bytes) throw changed();
-  return bytes.toString("utf8");
+function localSource(receipt: UnitReceipt): string {
+  const source = sourceText(readLocalRecordSource(receipt.unitPath, 64 * 1024, true), receipt.mechanism);
+  if (source === undefined) throw changed();
+  return source;
 }
 
 function writePair(paths: DaemonPaths, intent: SourceEdit, next: boolean, expectedSource?: string): void {
   const current = readReceipt(paths);
   if (!current) throw changed();
-  const before = localSource(intent.receipt.unitPath);
+  const host = serviceHost(), before = localSource(intent.receipt);
   assertServiceRepairPair(intent, current, before);
   if (expectedSource !== undefined && before !== expectedSource) throw changed();
   const source = next ? intent.nextSource : intent.previousSource;
-  const receipt = next ? { ...intent.receipt, unitSha256: sourceDigest(source) } : intent.receipt;
-  assertSystemdSource(receipt.unitPath, sourceDigest(before));
-  if (source !== before) writeSecretFileAtomic(receipt.unitPath, source);
-  assertSystemdSource(receipt.unitPath, receipt.unitSha256);
+  const receipt = next ? { ...intent.receipt, unitSha256: sourceDigest(source, intent.receipt.mechanism) } : intent.receipt;
+  host.assertSource(receipt.unitPath, sourceDigest(before, receipt.mechanism));
+  if (source !== before) writeSecretFileAtomic(receipt.unitPath, sourceBytes(source, receipt.mechanism));
+  host.assertSource(receipt.unitPath, receipt.unitSha256);
   if (current.unitSha256 !== receipt.unitSha256) writeReceipt(paths, receipt);
-  if (!darwin) reloadRecoveredSystemdSource(receipt);
-}
-
-/** A rolling daemon's process has exec'd into its protected, content-addressed launcher. */
-function liveProgramMatches(pid: number, argv: readonly string[], entry: string, home: string): boolean {
-  try {
-    const [node, ...args] = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
-    if (!node) return false;
-    args.pop(); // /proc's trailing NUL
-    const daemon = args.length - (argv.at(-2) === "--daemon-home" ? 4 : 2);
-    if (daemon < 1 || JSON.stringify(args.slice(daemon)) !== JSON.stringify(argv.slice(daemon + 1))) return false;
-    const launcher = args[daemon - 1]!;
-    const running = statSync(`/proc/${pid}/exe`), named = statSync(node);
-    if (running.dev !== named.dev || running.ino !== named.ino) return false;
-    if (realpathSync(launcher) === realpathSync(entry)) return realpathSync(node) === realpathSync(argv[0]!);
-    const root = dirname(launcher), store = join(home, "daemon", "daemon-runtimes");
-    const match = /^daemon-([a-f0-9]{64})\.mjs$/.exec(basename(launcher));
-    if (!match || dirname(root) !== store || !/^[a-f0-9]{64}$/.test(basename(root)) || node !== join(root, "cotal-node")) return false;
-    for (const dir of [home, dirname(store), store, root]) checkDir(dir);
-    const stat = statSync(launcher);
-    if (realpathSync(launcher) !== launcher || realpathSync(node) !== node || stat.uid !== process.geteuid!() || (stat.mode & 0o077) !== 0 || !stat.isFile() || stat.size > 64 * 1024) return false;
-    const bytes = localSource(launcher);
-    if (createHash("sha256").update(bytes).digest("hex") !== match[1]) return false;
-    const header = /^Object\.defineProperty\(globalThis, Symbol\.for\('cotal\.execution\.identity'\), \{value:Object\.freeze\(([^\n]+)\)\}\);\n/.exec(bytes);
-    const identity = header ? JSON.parse(header[1]!) : undefined;
-    return identity?.logicalEntry === entry && identity.daemonRuntimeHome === home && identity.daemonRuntimeNode === argv[0];
-  } catch { return false; }
+  host.publish(receipt, [intent.previousSource, intent.nextSource]);
 }
 
 function verifiedMoveOwner(paths: DaemonPaths, home: string | undefined, intent: MoveIntent, status: DaemonStatus, restored: boolean): boolean {
-  const move = intent.retainedMove;
+  const host = serviceHost(), move = intent.retainedMove;
   const source = restored ? intent.previousSource : intent.nextSource;
   const receipt = readReceipt(paths);
   const owner = readLifetimeRecord(paths.lock);
   if (!receipt || !owner?.start || owner.pid !== status.pid || status.version !== (restored ? move.oldVersion : move.nextVersion)) return false;
-  if (receipt.unitSha256 !== sourceDigest(source) || processBirth(owner.pid) !== owner.start) return false;
-  if (darwin) assertRecordedLaunchAgent(home, receipt); else assertLinuxRecordedUnit(paths, home, receipt);
-  assertServiceRepairPair(intent, receipt, localSource(receipt.unitPath));
+  if (receipt.unitSha256 !== sourceDigest(source, receipt.mechanism) || processBirth(owner.pid) !== owner.start) return false;
+  host.assertRecorded(paths, home, receipt);
+  assertServiceRepairPair(intent, receipt, localSource(receipt));
   if (!restored && owner.pid === move.oldPid && owner.start === move.oldBirth) return false;
-  // launchd keeps the command it loaded, so its process from the recorded plist is the running program.
-  if (darwin) return launchAgentPid(receipt) === owner.pid && processBirth(owner.pid) === owner.start && isLockOwner(paths.lock, owner.pid, owner.start);
-  // Reload can reset ExecStart's last executed PID. MainPID, the verified endpoint,
-  // and the live executable/launcher independently identify the running program.
-  const native = observeSystemdRepairUnit(nativeRun, receipt, source, undefined, "lifetime");
-  const argv = recordedSystemdArgv(source), entry = argv[argv.length - (home === undefined ? 3 : 5)];
-  return native.pid === owner.pid && !!entry && liveProgramMatches(owner.pid, argv, entry, home ?? homeCotalDir()) && processBirth(owner.pid) === owner.start && isLockOwner(paths.lock, owner.pid, owner.start);
+  const process = { pid: owner.pid, birth: owner.start };
+  return host.runsRecorded(paths, home, receipt, source, process) && processBirth(owner.pid) === owner.start && isLockOwner(paths.lock, owner.pid, owner.start);
 }
 
 async function adoptedManagers(paths: DaemonPaths, home: string | undefined, status: DaemonStatus, expected: readonly RetainedManagerIdentity[]) {
@@ -230,22 +206,11 @@ async function restoreWithoutOwner(paths: DaemonPaths, intent: MoveIntent): Prom
   catch (error) { if (error instanceof EndpointRefusal && error.code === "LOCK_HELD") return; throw error; }
   try {
     const rollback = withPhase(paths, intent, "restoring");
-    if (darwin && !await unloadLaunchAgent(intent.receipt)) return;
+    if (!await serviceHost().clear(intent.receipt, [intent.previousSource, intent.nextSource])) return;
     writePair(paths, rollback, false);
     return rollback;
   }
   finally { exclusion.release(); }
-}
-
-function startRestoredFailedUnit(paths: DaemonPaths, home: string | undefined, receipt: UnitReceipt, source: string): void {
-  assertLinuxRecordedUnit(paths, home, receipt);
-  const native = observeSystemdRepairUnit(nativeRun, receipt, source);
-  if (!native.settled) return;
-  const env = daemonUserServiceEnv();
-  const state = nativeRun("systemctl", ["--user", "show", "--property=ActiveState", "--value", receipt.unit], env, 3000);
-  if (state.status !== 0 || state.stdout.trim() !== "failed") return;
-  if (nativeRun("systemctl", ["--user", "reset-failed", receipt.unit], env, 3000).status !== 0) return;
-  submitSystemdUnitControl("start", receipt.unit, env);
 }
 
 function withPhase(paths: DaemonPaths, intent: MoveIntent, phase: MoveIntent["retainedMove"]["phase"]): MoveIntent {
@@ -265,16 +230,15 @@ async function restoreMoveWithoutOwner(paths: DaemonPaths, home: string | undefi
   let rollback;
   try { rollback = await restoreWithoutOwner(paths, intent); } catch { throw incomplete(); }
   if (!rollback) throw restored ? incomplete() : unknown();
-  try { if (darwin) await loadLaunchAgent(rollback.receipt); else startRestoredFailedUnit(paths, home, rollback.receipt, rollback.previousSource); }
+  try { await serviceHost().restart(paths, home, rollback.receipt, rollback.previousSource); }
   catch { /* A pending start may already have taken over; observe rather than starting again. */ }
   return settleRetainedMove(paths, home, rollback, false);
 }
 
-export async function moveRetainingManagers(paths: DaemonPaths, home: string | undefined, receipt: UnitReceipt, nextSource: () => string,
-  expected: RetainedMoveReview, version: string) {
-  if (!movesInPlace) throw new Error("This service cannot move its hosted Managers in place");
+export async function moveRetainingManagers(paths: DaemonPaths, home: string | undefined, receipt: UnitReceipt, expected: RetainedMoveReview, version: string) {
+  const host = serviceHost();
   // Prepared before the hold: a definition this installation can't make fails with its own reason.
-  const next = nextSource();
+  const next = host.render(paths, home, receipt);
   const connection = await openRetainedStop(paths).catch(() => { throw changed(); });
   let intent: MoveIntent | undefined;
   let commitSent = false;
@@ -283,29 +247,19 @@ export async function moveRetainingManagers(paths: DaemonPaths, home: string | u
     const held = await connection.hold();
     const review = await reviewManagers(paths, home, held);
     if (JSON.stringify(review) !== JSON.stringify(expected)) throw changed();
-    const { source: previousSource, native } = recordedService(receipt, review);
+    const { source: previousSource, run } = recordedService(receipt, review);
     const prepared: MoveIntent = { v: 1, receipt, previousSource, nextSource: next, retainedMove: { oldPid: review.pid, oldBirth: review.birth,
       oldVersion: review.version, nextVersion: version, managers: review.managers, phase: "publishing" } };
     writeRetainedSourceEdit(paths, prepared);
     intent = prepared;
     writePair(paths, intent, true);
-    if (!darwin) {
-      const loadedNext = observeSystemdRepairUnit(nativeRun, receipt, intent.nextSource, undefined, "lifetime");
-      if (loadedNext.pid !== native.pid || loadedNext.invocation !== native.invocation) throw changed();
-    }
+    const published = { ...receipt, unitSha256: sourceDigest(next, receipt.mechanism) };
+    if (!host.undisturbed(published, next, review, run)) throw changed();
     intent = withPhase(paths, intent, "commit-pending");
-    if (darwin) {
-      // The committed hold lasts while this connection is open, so launchd stops a service that still takes no changes.
-      await connection.commit();
-      commitSent = true;
-      commitAcknowledged = await unloadLaunchAgent(receipt, { pid: review.pid, birth: review.birth });
-    } else {
-      await connection.commit(() => { commitSent = true; });
-      commitAcknowledged = true;
-    }
+    commitAcknowledged = await host.end(sent => connection.commit(sent), () => { commitSent = true; }, published, review, run);
     if (commitAcknowledged) {
       intent = withPhase(paths, intent, "committed");
-      if (darwin) await loadLaunchAgent(receipt);
+      await host.start(published);
     }
   } catch (error) {
     const refused = error instanceof CommandFailure && typeof error.native?.detail === "string";
@@ -330,21 +284,22 @@ async function recoverRetainedMove(paths: DaemonPaths, home: string | undefined,
   const saved = readSourceEdit(paths.state);
   if (!saved?.retainedMove || sourceEditKey(saved) !== expected) throw changed();
   const intent = { ...saved, retainedMove: saved.retainedMove };
-  if (intent.receipt.daemonHome !== home || (intent.receipt.mechanism ?? "systemd-user") !== (darwin ? "launchd-agent" : "systemd-user")) throw changed();
-  const source = localSource(intent.receipt.unitPath);
+  const host = serviceHost();
+  if (intent.receipt.daemonHome !== home || (intent.receipt.mechanism ?? "systemd-user") !== host.mechanism) throw changed();
+  const source = localSource(intent.receipt);
   const receipt = readReceipt(paths);
   if (!receipt) throw changed();
   assertServiceRepairPair(intent, receipt, source);
-  const onDisk = { ...receipt, unitSha256: sourceDigest(source) };
-  if (darwin) assertRecordedLaunchAgent(home, onDisk); else assertLinuxRecordedUnit(paths, home, onDisk);
+  const onDisk = { ...receipt, unitSha256: sourceDigest(source, receipt.mechanism) };
+  host.assertRecorded(paths, home, onDisk);
   const rollback = intent.retainedMove.phase === "committed" ? undefined : await restoreOriginalOwner(paths, intent);
   if (rollback) return settleRetainedMove(paths, home, rollback, false);
   // An interrupted write can leave either definition on disk. Repair its matching receipt
   // before observing that definition's owner. Only a lifetime exclusion permits changing sides.
   try { writePair(paths, intent, source === intent.nextSource, source); }
   catch { return restoreMoveWithoutOwner(paths, home, intent, source === intent.previousSource); }
-  // An interruption between unloading and loading leaves no job. systemd restarts by itself; launchd needs the load.
-  if (darwin) await loadLaunchAgent(onDisk).catch(() => { /* Observing decides, and restores the previous definition if nothing answers. */ });
+  // An interruption can leave nothing running, and not every service manager starts the service by itself.
+  await host.start(onDisk).catch(() => { /* Observing decides, and restores the previous definition if nothing answers. */ });
   return settleRetainedMove(paths, home, intent, true, source === intent.previousSource);
 }
 

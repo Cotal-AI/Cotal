@@ -85,14 +85,21 @@ export interface ServiceRepairIntent extends ServiceRepairPair {
 
 export const serviceRepairFile = (state: string): string => join(state, "service-repair.json");
 export const servicePolicyRepairFile = (state: string): string => join(state, "service-policy-repair.json");
-export const sourceDigest = (source: string): string => createHash("sha256").update(source).digest("hex");
+type Mechanism = UnitReceipt["mechanism"];
+/** A definition's bytes as its service manager reads them. Task Scheduler takes UTF-16 with a byte order mark. */
+export const sourceBytes = (source: string, mechanism?: Mechanism): Buffer =>
+  mechanism === "scheduled-task" ? Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(source, "utf16le")]) : Buffer.from(source);
+/** The definition those bytes hold. Undefined when there are none or they are not in the mechanism's encoding. */
+export const sourceText = (bytes: Buffer | undefined, mechanism?: Mechanism): string | undefined =>
+  mechanism !== "scheduled-task" ? bytes?.toString("utf8") : bytes?.[0] === 0xff && bytes[1] === 0xfe ? bytes.subarray(2).toString("utf16le") : undefined;
+export const sourceDigest = (source: string, mechanism?: Mechanism): string => createHash("sha256").update(sourceBytes(source, mechanism)).digest("hex");
 
 export function validServiceRepairPair(value: ServiceRepairPair): boolean {
   return typeof value.previousSource === "string" && typeof value.nextSource === "string"
-    && value.receipt?.v === 1 && [undefined, "systemd-user", "launchd-agent"].includes(value.receipt.mechanism)
+    && value.receipt?.v === 1 && [undefined, "systemd-user", "launchd-agent", "scheduled-task"].includes(value.receipt.mechanism)
     && typeof value.receipt.unitSha256 === "string" && typeof value.receipt.unit === "string" && typeof value.receipt.unitPath === "string"
     && typeof value.receipt.installedAt === "string" && isAbsolute(value.receipt.unitPath) && /^[a-f0-9]{64}$/.test(value.receipt.unitSha256)
-    && sourceDigest(value.previousSource) === value.receipt.unitSha256;
+    && sourceDigest(value.previousSource, value.receipt.mechanism) === value.receipt.unitSha256;
 }
 
 /** A protected intent binds both permitted file states. Unknown content never becomes repair authority. */
@@ -109,7 +116,7 @@ export function readServiceRepair(state: string, file = serviceRepairFile(state)
 
 /** A crash may leave either old or new source and receipt. Only those recorded pairs may resume. */
 export function assertServiceRepairPair(intent: ServiceRepairPair, receipt: UnitReceipt, source: string): void {
-  const next = { ...intent.receipt, unitSha256: sourceDigest(intent.nextSource) };
+  const next = { ...intent.receipt, unitSha256: sourceDigest(intent.nextSource, intent.receipt.mechanism) };
   if (JSON.stringify(receipt) !== JSON.stringify(intent.receipt) && JSON.stringify(receipt) !== JSON.stringify(next)) throw new Error("the daemon service receipt changed outside repair; nothing was changed");
   if (source !== intent.previousSource && source !== intent.nextSource) throw new Error("the daemon service source changed outside repair; nothing was changed");
 }

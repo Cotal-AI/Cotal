@@ -1278,7 +1278,7 @@ async function openDaemonForRemoval(paths: DaemonPaths, retryBusy: boolean) {
  * there; a move keeps every record and installs this installation's unit instead.
  */
 async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | undefined, recover: boolean, verb: "uninstall" | "move",
-  finish: (plan: UninstallPlan, service: NativeService | undefined, receipt: UnitReceipt) => T | Promise<T>, held?: HeldRead): Promise<T> {
+  finish: (plan: UninstallPlan, service: NativeService | undefined, receipt: UnitReceipt) => T | Promise<T>, held?: HeldRead, stopped = false): Promise<T> {
   const { receipt, plan, service, recovered } = recordedUnit(paths, daemonHome, nativeRun, recover, false, undefined, held);
   if (recovered) {
     const home = held ? undefined : refuseHome(paths.state, snapshotHome(paths.state));
@@ -1309,12 +1309,16 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
   const uncertain = (detail: string) => new CommandFailure("unknown", "OPERATION_UNKNOWN", `${detail}; the daemon source and receipt were retained`, verb === "uninstall"
     ? { remedy: uninstallUnconfirmedRemedy(daemonHome) }
     : { native: { code: "MOVE_UNCONFIRMED" } });
+  // Approved for a stopped service: one that runs again is not covered, and the lifetime taken below keeps it from starting later.
+  const runsAgain = () => new CommandFailure("refused", "CONFLICT", "the background service runs again; nothing was changed. Look at the Repair plan again", { native: { code: "PLAN_CHANGED" } });
   try {
+    if (stopped && (socket || owner?.start && processBirth(owner.pid) === owner.start)) throw runsAgain();
     if (socket && (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start))
       throw uncertain("the daemon lifetime changed while its endpoint was opened");
     if (owner?.start && processBirth(owner.pid) === owner.start && !socket)
       throw uncertain("the recorded daemon has no verified answering endpoint");
-    if (!socket) exclusion = excludeLifetime(paths.lock);
+    if (!socket) try { exclusion = excludeLifetime(paths.lock); }
+    catch (error) { throw stopped && error instanceof EndpointRefusal && error.code === "LOCK_HELD" ? runsAgain() : error; }
     // The supervisor can close this connection during the synchronous native step.
     socket?.on("error", () => {});
     if (socket && owner?.start && processBirth(owner.pid) === owner.start) {
@@ -1403,7 +1407,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
  * removed and before this one is published leaves no unit; the next Repair finds the service not
  * set up and offers to set it up.
  */
-export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string; retain?: RetainedMoveReview }, report?: (detail: string) => void): Promise<MoveResult> {
+export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string; retain?: RetainedMoveReview; stopped?: boolean }, report?: (detail: string) => void): Promise<MoveResult> {
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try {
     const before = recordedUnit(paths, daemonHome, nativeRun, false);
@@ -1422,7 +1426,7 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
       rmSync(plan.unitPath, { force: true });
       if (!service) submitSystemdUnitRegistration("reload", plan.unit);
       rmSync(unitReceiptFile(paths), { force: true });
-    });
+    }, undefined, expected.stopped);
     let unit: string;
     try {
       report?.("installing this installation's background service");
@@ -1444,14 +1448,7 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
 async function moveServiceInPlace(paths: DaemonPaths, home: string | undefined, receipt: UnitReceipt, from: string, version: string, review: RetainedMoveReview): Promise<MoveResult> {
   // Loaded here: the launch check runs this module in a worker, and the move's own imports reach the whole program.
   const { moveRetainingManagers, retainedMoveRestored } = await import("./retained-service-move.js");
-  const moved = await moveRetainingManagers(paths, home, receipt, () => {
-    if (process.platform === "darwin") return renderLaunchAgent({ label: receipt.unit, argv: daemonServeArgv(home), searchPath: serviceApplicationPath(), workingDirectory: homedir(), logPath: join(paths.state, "daemon.log") }).text;
-    const node = linuxServiceNodePath(paths.state);
-    retainLinuxServiceNode(paths.state, node);
-    const rendered = renderDaemonUnit(dirname(receipt.unitPath), home, undefined, node);
-    if (rendered.unit !== receipt.unit || rendered.unitPath !== receipt.unitPath) throw new Error("The new background service definition names a different service.");
-    return rendered.bytes;
-  }, review, version);
+  const moved = await moveRetainingManagers(paths, home, receipt, review, version);
   if (moved.restored) throw retainedMoveRestored(moved.held);
   return { state: "moved", unit: receipt.unit, from, spaces: moved.spaces, ...(moved.held.length ? { heldSpaces: moved.held } : {}) };
 }

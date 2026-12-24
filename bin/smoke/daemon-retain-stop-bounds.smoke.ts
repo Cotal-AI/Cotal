@@ -41,7 +41,7 @@ function service(opts: { prepare: () => Promise<boolean>; verify?: () => Promise
     holdSeats: async () => { calls.push("hold-seats"); },
     releaseSeats: async () => { calls.push("release-seats"); },
     status, refused: () => {}, log: () => {},
-    // The op runs only on Windows; this suite drives it on any host through the injected platform.
+    // This suite drives the op on any host through the injected platform.
     platform: "win32",
     ...opts.limits,
   } as Deps;
@@ -52,7 +52,7 @@ function service(opts: { prepare: () => Promise<boolean>; verify?: () => Promise
     const connection = op.connection({}, opts.observe ?? (async () => ({ state: "owned" as const })), () => gone, async (frame: DaemonResponse) => { frames.push(frame as unknown as Frame); });
     return {
       frames,
-      probe: (id: string) => connection.handle({ id }),
+      probe: (id: string, holdChanges?: true) => connection.handle({ id, ...(holdChanges ? { holdChanges } : {}) }),
       commit: (id: string) => connection.handle({ id, commit: true }),
       close: () => { gone = true; connection.closed(); },
     };
@@ -300,6 +300,25 @@ for (const stopped of [true, false]) {
   const commit = reply(a.frames, "c");
   check("P4: a macOS hold that ran out takes changes again, and its late commit is refused HANDOFF_NOT_HELD",
     reply(a.frames, "p")?.ok === true && free === "free" && commit?.ok === false && commit.error?.code === "HANDOFF_NOT_HELD" && changes === "free" && s.count("close") === 0, { frames: a.frames, calls: s.calls, changes });
+}
+
+for (const asked of [true, false]) {
+  let changes = "free";
+  const s = service({ prepare: async () => true, limits: { platform: "win32", holdChanges: async () => { changes = "held"; return async () => { changes = "free"; }; } } });
+  const a = s.open(), b = s.open();
+  a.probe("p", asked || undefined);
+  await pause(50);
+  b.probe("q", asked || undefined);
+  await pause(50);
+  const second = reply(b.frames, "q")?.error?.code, checks = s.count("verify");
+  if (asked) check("P5: on Windows a requester that asks for it holds changes too, checks the Managers again and makes another one wait",
+    reply(a.frames, "p")?.ok === true && changes === "held" && checks === 1 && second === "HANDOFF_BUSY", { frames: a.frames, second, calls: s.calls, changes });
+  else check("P5 control: on Windows setup's request leaves changes alone",
+    reply(a.frames, "p")?.ok === true && changes === "free" && checks === 0 && second === "HANDOFF_UNAVAILABLE", { frames: a.frames, second, calls: s.calls, changes });
+  a.commit("c");
+  await pause(50);
+  check(`P6: a commit on Windows closes the service with every hold kept (${asked ? "with" : "without"} changes held)`,
+    reply(a.frames, "c")?.ok === true && s.count("close") === 1 && s.count("release-seats") === 0 && changes === (asked ? "held" : "free"), { frames: a.frames, calls: s.calls, changes });
 }
 
 finish();

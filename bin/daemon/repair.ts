@@ -695,7 +695,7 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   // The agent-app admission gate covers every step that changes the service, so no agent-app install,
   // sign-in or pickup runs across a set-up, start, restart, move or space start. The agent-apps step
   // goes through the agent-app routing, which takes the same gate itself, so it runs between them.
-  const done = await runSteps(plan.steps, step => fix(opts, step, probe.service, opts.scope, probe.retainedMove), opts.report, error => { failure = error; },
+  const done = await runSteps(plan.steps, step => fix(opts, step, probe, opts.scope), opts.report, error => { failure = error; },
     run => withAppMutation(opts.paths, run), step => step.step === "agent-apps");
   // The command line reports a failed step as its refusal; the window reads the partial result.
   if (failure !== undefined) opts.onFailure?.(failure);
@@ -724,7 +724,8 @@ export function pickupOutcome(result: AgentAppResult): string {
   throw new Error("the background service did not confirm it picked up your agent apps");
 }
 
-async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["service"], scope?: RepairScope, retain?: RetainedMoveReview): Promise<string> {
+async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, scope?: RepairScope): Promise<string> {
+  const { service, retainedMove: retain } = probe;
   if (step.step === "sign-out-cleanup") {
     const planned = cleanupAccess.get(step);
     if (step.access && !planned) throw new Error("Cotal couldn't verify the planned file access change.");
@@ -773,12 +774,14 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);
     refuseTemporaryEntry();
     if (step.keepsAgents && !retain) throw new CommandFailure("refused", "CONFLICT", "The move could no longer be verified. Review the new plan. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
+    let stopped = !probe.status && !probe.statusUnknown;
     if (!step.keepsAgents && movesInPlace && service.kind === "other" && !service.missing && !service.temporary) {
       const current = await planRetainedMove(opts.paths, opts.daemonHome);
-      if (current && "busy" in current) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${current.busy} Nothing was changed.`, { native: { code: "HANDOFF_BUSY" } });
-      if (current) throw new CommandFailure("refused", "CONFLICT", "Repair can now keep running agents. Review the new plan. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
+      if (current && "busy" in current && !current.stopped) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${current.busy} Nothing was changed.`, { native: { code: "HANDOFF_BUSY" } });
+      if (current && !("busy" in current)) throw new CommandFailure("refused", "CONFLICT", "Repair can now keep running agents. Review the new plan. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
+      stopped ||= current?.stopped === true;
     }
-    const moved = await applyMove(opts.paths, opts.daemonHome, { from: identity.installed, version: opts.version, ...(step.keepsAgents ? { retain } : {}) }, line => opts.report?.(line));
+    const moved = await applyMove(opts.paths, opts.daemonHome, { from: identity.installed, version: opts.version, stopped, ...(step.keepsAgents ? { retain } : {}) }, line => opts.report?.(line));
     return `This app now runs the background service. ${moved.spaces.length === 1 ? "1 space was" : `${moved.spaces.length} spaces were`} kept.${heldMoveSpaces(moved.heldSpaces ?? [])}`;
   }
   if (step.step === "service-owner") {

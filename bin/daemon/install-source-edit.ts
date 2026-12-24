@@ -29,7 +29,7 @@ export interface RetainedSourceMove {
 }
 export interface SourceEdit extends ServiceRepairPair { readonly v: 1; readonly retainedMove?: RetainedSourceMove }
 
-/** Kernel start ticks on Linux, seconds and microseconds on macOS. */
+/** Kernel start ticks on Linux, seconds and microseconds on macOS, the creation time on Windows. */
 const BIRTH = /^\d+(?:\.\d{6})?$/;
 
 function validRetainedMove(value: RetainedSourceMove): boolean {
@@ -37,17 +37,17 @@ function validRetainedMove(value: RetainedSourceMove): boolean {
     && typeof value.oldVersion === "string" && typeof value.nextVersion === "string"
     && ["publishing", "commit-pending", "committed", "restoring"].includes(value.phase)
     && Array.isArray(value.managers) && value.managers.length <= 256 && new Set(value.managers.map(row => row?.space)).size === value.managers.length
-    && value.managers.every(row => row && typeof row.space === "string" && /^(?:cotal-manager-[a-f0-9-]+\.service|ai\.cotal\.manager\.[a-f0-9]{64})$/.test(row.unit)
+    && value.managers.every(row => row && typeof row.space === "string" && /^(?:cotal-manager-[a-f0-9-]+(?:\.service)?|ai\.cotal\.manager\.[a-f0-9]{64})$/.test(row.unit)
       && Number.isSafeInteger(row.pid) && row.pid > 0 && typeof row.birth === "string" && BIRTH.test(row.birth)
       && typeof row.instance === "string" && row.instance.length > 0);
 }
 
 export function readSourceEdit(state: string, platform = process.platform): SourceEdit | undefined {
-  if (platform !== "linux" && platform !== "darwin") return undefined;
+  if (platform !== "linux" && platform !== "darwin" && platform !== "win32") return undefined;
   const bytes = readLocalRecordSource(sourceEditFile(state), 256 * 1024, true);
   if (!bytes) return undefined;
   const edit = JSON.parse(bytes.toString("utf8")) as SourceEdit;
-  if (!edit || edit.v !== 1 || !validServiceRepairPair(edit) || (edit.retainedMove !== undefined && (!edit.retainedMove || !validRetainedMove(edit.retainedMove))))
+  if (!edit || edit.v !== 1 || !validServiceRepairPair(edit) || (platform === "win32" && !edit.retainedMove) || (edit.retainedMove !== undefined && (!edit.retainedMove || !validRetainedMove(edit.retainedMove))))
     throw new CommandFailure("refused", "CONFLICT", "The unfinished background service change could not be verified. Nothing was changed.");
   return edit;
 }
@@ -69,7 +69,7 @@ export function pendingServiceSourceEdit(paths: State): string | undefined {
 }
 
 export async function resumeSourceEditLocked<T>(paths: State, run: () => T | Promise<T>, expected?: string): Promise<T | undefined> {
-  if (process.platform !== "linux" && process.platform !== "darwin") return;
+  if (process.platform !== "linux" && process.platform !== "darwin" && process.platform !== "win32") return;
   if (expected === undefined && !readSourceEdit(paths.state)) return;
   checkDir(paths.state);
   const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"));
