@@ -1133,6 +1133,58 @@ async function lostCheckpointAck(broker: HostedAuthFixture, account: HostedAuthA
       else assert.equal(snapshot.head.registrations[key], undefined);
     } finally { await f.close(); }
   }
+  await checkpointRace(broker, account);
+  await checkpointNeverSent(broker, account);
+}
+
+async function checkpointRace(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const f = await fixture(broker, account, { maxRetainedMessages: 9 });
+  try {
+    assert(policyModule && f.pinnedStore);
+    for (let count = 0; count < 6; count++) await appendControl(f.pinnedStore);
+    const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
+    const nc = f.writer.nc, request = nc.request;
+    let raced = false, refusedId: string | undefined, refused = 0;
+    nc.request = async function(subject, data, options) {
+      if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:") && !raced) {
+        raced = true;
+        refusedId = options.headers.get("Nats-Msg-Id") ?? undefined;
+        await appendControl(other);
+        refused++;
+      }
+      return request.call(this, subject, data, options);
+    };
+    let result: Awaited<ReturnType<typeof submitAs>>;
+    try { result = await submitAs(f, "race", operation(150), "9007199254740993"); }
+    finally { nc.request = request; }
+    assert.equal(result.kind, "registered");
+    assert.equal(refused, 1);
+    const history = await secondHistory(f);
+    assert.equal(history.snapshot?.head.registrations[result.key]?.attempt, result.attempt);
+    for (const point of history.points) assert.notEqual(point.id, refusedId);
+  } finally { await f.close(); }
+}
+
+async function checkpointNeverSent(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const f = await fixture(broker, account, { maxRetainedMessages: 9 });
+  try {
+    assert(f.pinnedStore);
+    for (let count = 0; count < 6; count++) await appendControl(f.pinnedStore);
+    const before = (await f.manager.streams.info(f.stream)).state, nc = f.writer.nc, request = nc.request;
+    let withheld = 0;
+    nc.request = function(subject, data, options) {
+      if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:") && withheld++ === 0) {
+        throw new Error("withheld checkpoint request");
+      }
+      return request.call(this, subject, data, options);
+    };
+    try { assert.deepEqual(await submitAs(f, "never-sent", operation(151), "9007199254740993"), reply("never-sent", "U")); }
+    finally { nc.request = request; }
+    assert.equal(withheld, 1);
+    const after = (await f.manager.streams.info(f.stream)).state;
+    assert.deepEqual({ first: after.first_seq, last: after.last_seq, messages: after.messages },
+      { first: before.first_seq, last: before.last_seq, messages: before.messages });
+  } finally { await f.close(); }
 }
 
 async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -1218,7 +1270,7 @@ export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAc
       await roomBound(broker, account);
       await promisedEntries(broker, account);
     }],
-    ["the checkpoint carries the exact closed body and rejects each changed form", async () => {
+    ["the checkpoint carries the exact closed body, and a changed body, room or total is refused", async () => {
       await exactCheckpoint(broker, account);
       await refusedCheckpointForms(broker, account);
       await refusedInfoTotals(broker, account);
@@ -1231,6 +1283,6 @@ export function laterCheckpointCells(broker: HostedAuthFixture, account: HostedA
   return [
     ["restored files before a checkpoint refuse and files after it continue", () => restoredCheckpoint()],
     ["a lost checkpoint acknowledgement is moved only when the read proves it", () => lostCheckpointAck(broker, account)],
-    ["the largest accepted head checkpoints and one byte less sends nothing", () => checkpointSize(broker, account)],
+    ["a registration at the exact size limit gets its checkpoint, and one byte less sends nothing", () => checkpointSize(broker, account)],
   ] as const;
 }
