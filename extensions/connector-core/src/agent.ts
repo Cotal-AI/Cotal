@@ -1519,13 +1519,13 @@ export class MeshAgent extends EventEmitter {
     requireConnected: (...args) => this.requireConnected(...args),
     yieldTurn: (...args) => this.yieldTurn(...args),
   });
-
   private inOrder(write: () => Promise<void>, forDeparture = false): Promise<void> { return this.presence.inOrder(write, forDeparture); }
   abandonPresenceWrites(): void { return this.presence.abandonPresenceWrites(); }
   async setStatus(status: PresenceStatus, activity?: string, failure?: string): Promise<void> { return this.presence.setStatus(status, activity, failure); }
   async resetStatus(status: PresenceStatus, activity?: string): Promise<void> { return this.presence.resetStatus(status, activity); }
   async setActivity(activity: string): Promise<void> { return this.presence.setActivity(activity); }
   async setCondition(condition: PresenceCondition | null): Promise<void> { return this.presence.setCondition(condition); }
+  async setCardMeta(changes: Readonly<Record<string, string | Readonly<Record<string, string>> | undefined>>): Promise<void> { return this.presence.setCardMeta(changes); }
   noteActivity(at?: number): void { return this.presence.noteActivity(at); }
   async setModel(model: string, variant?: string, provider?: string): Promise<void> { return this.presence.setModel(model, variant, provider); }
   async setCwd(cwd: string): Promise<void> { return this.presence.setCwd(cwd); }

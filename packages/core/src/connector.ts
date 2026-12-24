@@ -741,6 +741,11 @@ export interface Connector extends Extension {
    *  learn that the seat does not wake on its own. A runtime that does not report the outcome
    *  carries no notice. */
   readonly idleWakeNeedsConfirmed?: string;
+  /** A seat on this connector whose startup watch ended `ready` must prove another idle-wake path.
+   *  The value names that requirement. A manager that reports startup outcome refuses the launch
+   *  when no other path is proven. A connector that declares {@link idleWakeNeedsConfirmed} keeps
+   *  that legacy success-and-notice behavior instead. */
+  readonly idleWakeProofRequired?: string;
   /** The most once task text one turn frame of this connector carries, in UTF-16 code units, as
    *  {@link renderOnceTask} renders it. A `once` spawn whose rendered task is longer is refused at
    *  admission. Absent means the connector's frames carry any length. */

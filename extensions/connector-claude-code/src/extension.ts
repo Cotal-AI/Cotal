@@ -193,14 +193,11 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsToolListAnnounce: true, // MCP McpServer.registerTool; SDK fires tools/list_changed
   supportsPrompt: true, // a leading positional is auto-submitted as the first turn — see buildLaunch
   interruptKey: "\x1b", // Escape ends the live turn ("Interrupted · What should Claude do instead?")
-  // A session wakes for a relayed task while idle only with channels on, and Claude reports that only
-  // on its startup screen: the development-channels gate, then its registration notice for this
-  // server (confirmNotice below). A once seat is served its task only when its startup watch saw
-  // both; the hooks hand it over at most once (hooks.ts).
+  // A once task still requires confirmed channels. Standing seats can also wake through the command
+  // mod when its reader attaches; the one wake policy chooses that route over the channel.
   supportsTurnRelay: true,
   onceNeedsConfirmed: "its startup did not show channels on (Claude's development-channels prompt and its notice that server:cotal messages reach the session)",
-  // A plain spawn starts anyway. Its reply and the seat's ps row say that nothing wakes the seat.
-  idleWakeNeedsConfirmed: "channels are off for this session (Claude showed no development-channels prompt), so mesh traffic does not wake it while idle; type into its pane to start a turn, or enable channels for the organization",
+  idleWakeProofRequired: "channels are off for this session, so startup needs an attached command reader to wake it while idle",
   turnFrameLimit: HOOK_CONTEXT_CHARS,
   launchHint: "press Enter at the dev-channels prompt", // Claude Code opens on that one-time gate
   // `--opt resume=` renders a bare `--resume`, which opens Claude's session picker; the session joins

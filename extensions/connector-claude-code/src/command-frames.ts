@@ -14,6 +14,9 @@ export type CommandAsk =
   /** With `prompt`, the id of the prompt the turn to stop began with: the mod stops that turn only. */
   | { op: "interrupt"; prompt?: string }
   | { op: "prompt"; text: string }
+  /** Wake an idle managed session with connector-authored text. The following prompt hook injects
+   *  the attributed inbox; this text is never an owner's turn. */
+  | { op: "wake"; text: string }
   /** The owner's words for the turn that is running (SPEC 13.22 `steer`). `prompt` is the id of the
    *  prompt the displayed run began with, which the mod checks against the prompt the session is on. */
   | { op: "steer"; text: string; prompt: string }
@@ -74,6 +77,8 @@ export type ModAnswer =
   | { id: RequestId; op: "interrupt"; outcome: "interrupted" | "idle"; reason?: string }
   | { id: RequestId; op: "prompt"; outcome: "submitted" }
   | { id: RequestId; op: "prompt"; outcome: "refused"; reason: string }
+  | { id: RequestId; op: "wake"; outcome: "submitted" }
+  | { id: RequestId; op: "wake"; outcome: "refused"; reason: string }
   /** `queued`: the mod holds the words for the running turn, which takes them after its next tool
    *  call, or they become the next turn's prompt. `refused`: it holds nothing. */
   | { id: RequestId; op: "steer"; outcome: "queued" }
@@ -271,6 +276,15 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     if (Object.hasOwn(f, "reason")) text(f.reason, "reason", 1, MAX_REASON);
   },
   prompt(f) {
+    if (f.outcome === "submitted") only(f, ["id", "op", "outcome"]);
+    else {
+      only(f, ["id", "op", "outcome", "reason"]);
+      oneOf(f.outcome, ["refused"], "outcome");
+      text(f.reason, "reason", 1, MAX_REASON);
+    }
+    matches(f.id, ID, "id");
+  },
+  wake(f) {
     if (f.outcome === "submitted") only(f, ["id", "op", "outcome"]);
     else {
       only(f, ["id", "op", "outcome", "reason"]);

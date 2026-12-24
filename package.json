@@ -524,6 +524,7 @@
     "smoke:claude-anycast-take-wake:auth": "tsx extensions/connector-claude-code/smoke/anycast-take-wake-auth.smoke.ts",
     "smoke:claude-one-path": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/one-path.smoke.ts",
     "smoke:claude-command-frames": "tsx extensions/connector-claude-code/smoke/command-frames.smoke.ts",
+    "smoke:manager-claude-idle-wake": "tsx implementations/manager/smoke/claude-idle-wake.smoke.ts",
     "smoke:claude-command-socket": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/command-socket.smoke.ts",
     "smoke:claude-command-seat": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/command-seat.smoke.ts",
     "smoke:claude-command-awaiting": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/command-awaiting.smoke.ts",
