@@ -93,7 +93,7 @@ const WRAPPER = join(repo, "bin", "smoke", "fixtures", "legacy-rig-codex.mjs");
 const CANDIDATE_HOST = join(repo, "implementations", "manager", "smoke", "_codex-live-move-candidate.mjs");
 writeFileSync(join(seatDir, "fake"), FAKE);
 writeFileSync(join(seatDir, "log"), log);
-writeFileSync(join(bin, "codex"), `#!/bin/sh\nexport FAKE_CODEX_ROLLOUT=1\nexec "${process.execPath}" "${WRAPPER}" "${seatDir}" "$@"\n`);
+writeFileSync(join(bin, "codex"), `#!/bin/sh\nexport FAKE_CODEX_ROLLOUT=1\nexport FAKE_CODEX_SETTINGS_HOLD="${settingsHold}"\nexport FAKE_CODEX_SETTINGS_APPLIED="${settingsApplied}"\nexec "${process.execPath}" "${WRAPPER}" "${seatDir}" "$@"\n`);
 chmodSync(join(bin, "codex"), 0o700);
 
 const CURRENT_VERSION = (JSON.parse(readFileSync(join(repo, "extensions", "connector-codex", "package.json"), "utf8")) as { version: string }).version;
