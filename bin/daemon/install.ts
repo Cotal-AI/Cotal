@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, posix } from "node:path";
 import { homedir } from "node:os";
-import { recordedSourceIdentity, recordedSourceMarked } from "./install-identity.js";
+import { installationRoot, recordedSourceIdentity, recordedSourceMarked } from "./install-identity.js";
 import { nativeRun } from "./install-native-run.js";
 import { assertLinuxRecordedUnit, enableLingerCommand, invokingUser, lingerEnabled, lingerRepair, linuxAutostartUnverified, loginctl, readLinger } from "./install-linux-autostart.js";
 export { linuxAutostartUnverified, linuxAutostartWarning } from "./install-linux-autostart.js";
@@ -738,7 +738,7 @@ export function installedDaemonIdentity(paths: Pick<DaemonPaths, "state">, daemo
 
 /** Only the owner's installation kind is public. Never project its entry path. */
 export function installationOwner(installedEntry: string): { kind: "app" | "cli" } {
-  return { kind: existsSync(join(dirname(dirname(installedEntry)), "desktop-runtime.json")) ? "app" : "cli" };
+  return { kind: existsSync(join(installationRoot(installedEntry), "desktop-runtime.json")) ? "app" : "cli" };
 }
 
 /** Detect a candidate without asking the user manager about healthy or absent services. */

@@ -14,7 +14,7 @@
  */
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { CommandFailure, homeCotalDir, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
@@ -24,6 +24,7 @@ import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@
 import { canFinishSpaceWithdrawal } from "./account-state.js";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
 import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, planInterruptedRemoval, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeInterruptedServiceChange, resumeSourceEdit, startInstalled } from "./install.js";
+import { installationRoot } from "./install-identity.js";
 import { repairLinuxLifetime } from "./install-linux-repair.js";
 import { readSourceEdit, sourceEditKey } from "./install-source-edit.js";
 import { heldMoveSpaces, planRetainedMove, resumeRetainedServiceMove, type RetainedMoveReview } from "./retained-service-move.js";
@@ -185,10 +186,10 @@ async function readStatus(opts: RepairOptions): Promise<{ readonly status?: Daem
   }
 }
 
-/** The version an installation's `package.json` names, beside its `dist/cotal.js`. */
+/** The version an installation's `package.json` names. */
 function packageVersion(entry: string): string | undefined {
   try {
-    const version = (JSON.parse(readFileSync(join(dirname(dirname(entry)), "package.json"), "utf8")) as { version?: unknown }).version;
+    const version = (JSON.parse(readFileSync(join(installationRoot(entry), "package.json"), "utf8")) as { version?: unknown }).version;
     return typeof version === "string" ? version : undefined;
   } catch { return undefined; }
 }
