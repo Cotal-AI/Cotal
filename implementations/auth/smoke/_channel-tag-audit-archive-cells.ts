@@ -262,7 +262,8 @@ async function gateFinality(broker: HostedAuthFixture, account: HostedAuthAccoun
 }
 
 async function absentRecovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const { f } = await effectFixture(broker, account, neutralSave, { capacity: 1 });
+  const closed: string[] = [], gate = finalGate(closed), { f } = await effectFixture(broker, account,
+    { ...neutralSave, extraEvidence: { gate6: gate } }, { capacity: 1 });
   try {
     const original = await submit(f, operationAt(1000, 60));
     assert.equal(original.kind, "registered");
@@ -275,7 +276,30 @@ async function absentRecovery(broker: HostedAuthFixture, account: HostedAuthAcco
     const binding = pinnedChannelTagAuthority(current);
     assert(binding);
     assert.equal(await recoverStagedChannelTagWrite(current, { key: original.key, attempt: operationAt(1001, 62), basis: (await f.read()).position }), "owed");
+    assert.deepEqual(closed, [original.attempt]);
   } finally { await f.close(); }
+
+  for (const mode of ["false", "throw"] as const) {
+    let allow = false;
+    const attempts: string[] = [], retryGate = { ...finalGate(), close: async (_space: string, _key: string, attempt: string) => {
+      attempts.push(attempt);
+      if (!allow && mode === "throw") throw new Error("close failed");
+      return allow;
+    } } satisfies TagGate6Authority;
+    const { f: retry } = await effectFixture(broker, account, { ...neutralSave, extraEvidence: { gate6: retryGate } }, { capacity: 1 });
+    try {
+      const original = await submit(retry, operationAt(1000, mode === "false" ? 63 : 64));
+      assert.equal(original.kind, "registered");
+      const ticket = { key: original.key, attempt: original.attempt, basis: (await retry.read()).position };
+      await expire(retry, 1200);
+      assert.equal((await submit(retry, operationAt(1200, mode === "false" ? 65 : 66))).kind, "registered");
+      const basis = await pin(retry); assert(basis);
+      assert.equal(await recoverStagedChannelTagWrite(basis, ticket), "owed");
+      allow = true;
+      assert.equal(await recoverStagedChannelTagWrite(basis, ticket), "reconciled");
+      assert.deepEqual(attempts, [original.attempt, original.attempt]);
+    } finally { await retry.close(); }
+  }
 }
 
 async function floorTransitions(broker: HostedAuthFixture, account: HostedAuthAccount) {
