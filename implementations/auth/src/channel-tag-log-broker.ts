@@ -402,7 +402,7 @@ function checkpointPlan(bound: LogBinding, history: RequestLogHistory, head: Reg
   if (!isDeepStrictEqual(decoded.rows, rows) || !isDeepStrictEqual(decoded.snapshot?.head, checkpoint.head)
     || !fits(bound, { ...history, rows }, body, encodedHeader, event)
     || !targetFitsCheckpoint(bound, history, head, target, checkpoint, point, body, encodedHeader)) return undefined;
-  return { checkpoint, body, header, point };
+  return { checkpoint, event, id, body, header, point };
 }
 
 export function checkpointFits(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead, target: RequestLogEvent,
