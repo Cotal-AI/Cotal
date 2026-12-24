@@ -5289,6 +5289,29 @@ test("a space whose agent host exited at start twice in a row says so on its row
   }
 });
 
+test("an unconfirmed agent host start explains the delay at two minutes, and an older row stays ordinary", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "starting", lastRefusal: "Manager is not answering" },
+  ] };
+  const manager = { space: "team", state: "starting", restarts: 0, hostingIntent: true, unitUnconfirmedSince: Date.now(),
+    reason: "The hosted Manager unit did not publish its process identity" };
+  const older = { space: "team", state: "starting", restarts: 0, hostingIntent: true };
+  const homeStatus = { state: "ready", version: "test", account, managers: [manager] as (typeof manager | typeof older)[] };
+  const a = await app({ installed: true, account, homeStatus });
+  const copy = () => a.doc.querySelector('[data-space="team"] small')?.textContent;
+  try {
+    const ordinary = "Starting this space. Cotal keeps trying by itself.";
+    a.advance(manager.unitUnconfirmedSince + 119_999 - a.dom.window.Date.now()); await a.quietTick();
+    assert.equal(copy(), ordinary);
+    a.advance(1); await a.quietTick();
+    assert.equal(copy(), "Cotal can't start this space's agent host yet. Cotal keeps trying by itself.");
+    assert.doesNotMatch(a.doc.querySelector('[data-space="team"]')?.textContent ?? "", /publish|process identity/);
+    homeStatus.managers = [older];
+    await a.tick();
+    assert.equal(copy(), ordinary);
+  } finally { a.dom.window.close(); }
+});
+
 test("F–G: an access observation changes only its space row and the two action refusals", async () => {
   const reason = "space-access-unconfirmed";
   const rowText = "Cotal couldn't confirm this computer's access to this space. Your agents there keep running. Cotal keeps trying.";

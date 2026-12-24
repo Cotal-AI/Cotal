@@ -1117,7 +1117,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
         : stoppedService
         ? "The background service is installed but stopped. Choose Start service to start it."
         : "The background service is not running on this computer. Choose Start service to set it up and start it.")
-      : code === "NO_RUNTIME_DIR" ? "The daemon runtime path is unavailable or too long. On Linux, check XDG_RUNTIME_DIR for the intended operating-system user."
+      : code === "NO_RUNTIME_DIR" ? "Cotal can't use the private folder this computer makes for your account when you sign in, so it can't reach its background service."
       : code === "UNSUPPORTED_PLATFORM" ? "This platform does not have the required native daemon support."
       : code === "PEER_UID_MISMATCH" || code === "PEER_NOT_LOCK_OWNER" ? "The local daemon identity could not be verified. The requested change was not sent."
       : code === "DAEMON_LOST" ? "The background service stopped before this could finish, so it did not complete. Try again when the service is running."

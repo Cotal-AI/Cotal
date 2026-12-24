@@ -1267,7 +1267,7 @@ and seat fence. Other mismatched-version mutations remain refused.
 Its `about` request reads host metadata without resolving or contacting a daemon. Other requests
 resolve the selected daemon only after request validation. A path-resolution refusal returns a
 versioned `result` frame with `ok: false`, rather than ordinary CLI text. On Linux, a missing or
-overlong runtime path is reported as `NO_RUNTIME_DIR` with a fixed message naming `XDG_RUNTIME_DIR`;
+overlong runtime path is reported as `NO_RUNTIME_DIR` with a fixed sentence for the app's window;
 no raw diagnostic is forwarded.
 
 Once a daemon mode begins, its JSON failure names that mode in `command`, as success does.
