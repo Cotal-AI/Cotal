@@ -9,7 +9,7 @@ try {
     catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
   }
   const count = suite.passed() + suite.failed();
-  suite.check("cell count: 7", count === 7, count);
+  suite.check("cell count: 14", count === 14, count);
 } finally {
   await broker.close();
   suite.finish();

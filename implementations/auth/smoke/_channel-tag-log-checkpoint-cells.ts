@@ -18,7 +18,7 @@ import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
 
 type FixtureRequest = Fixture["writer"]["nc"]["request"];
 
-function changedReply(reply: Awaited<ReturnType<FixtureRequest>>, value: unknown) {
+export function changedReply(reply: Awaited<ReturnType<FixtureRequest>>, value: unknown) {
   const data = Buffer.from(JSON.stringify(value));
   return new Proxy(reply, { get(target, property) {
     if (property === "data") return data;

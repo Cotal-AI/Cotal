@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { encodeAuditRecord, readAuditArchive, type TagAuditRecord } from "../src/channel-tag-audit-archive.js";
 import { enterChannelTagWrite, type EntryAuthority } from "../src/channel-tag-entry.js";
 import { appendRequestLog, checkpointRequestLog, openRequestLog, readRequestLog } from "../src/channel-tag-log-broker.js";
 import type { RequestLogCut } from "../src/channel-tag-log-proof.js";
@@ -7,10 +8,11 @@ import { decodeCheckpoint, transitionHeader, type RequestCheckpoint } from "../s
 import { removableRows } from "../src/channel-tag-log-write.js";
 import type { SavedTagCharge, SavedTagNative, TagSave, TagSaveWork } from "../src/channel-tag-save-records.js";
 import type { TagGate6Authority } from "../src/channel-tag-staging.js";
-import type { Registration, RegistrationAudit } from "../src/channel-tag-store.js";
+import type { Registration, RegistrationAudit, RegistrationSnapshot } from "../src/channel-tag-store.js";
 import type { StoredTagTerminal } from "../src/channel-tag-terminal.js";
-import { decide, decisionModule, fixture, fixtureAudit, person, pin, policyModule, reply, revision, silent, type Creator, type Fixture,
+import { decide, decisionModule, fixture, fixtureAudit, limitsFor, person, pin, policyModule, reply, revision, silent, type Creator, type Fixture,
   type FixtureHead } from "./_channel-tag-decision-fixture.js";
+import { changedReply } from "./_channel-tag-log-checkpoint-cells.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { assignment, bob, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
@@ -18,6 +20,7 @@ import { emptyGuarantee, mixedInventory, pathAuthority, policyClose } from "./ch
 
 type Read = Awaited<ReturnType<Fixture["read"]>>;
 type Trace = Parameters<typeof pathAuthority>[0];
+type Answer = ReturnType<Fixture["writer"]["nc"]["request"]>;
 type Saved = { original: Creator; row: Registration; audit: TagSave["audit"];
   save: { attempt: string; position: number; id: string; digest: string } };
 
@@ -60,6 +63,19 @@ function watchCuts(f: Fixture) {
     return accept(cut, append);
   };
   return cuts;
+}
+
+/** Every copy or every checkpoint that the writer sends goes through `answer`, with its number and the real send. */
+function watchSends(f: Fixture, kind: "copy" | "checkpoint", answer: (count: number, send: () => Answer) => Answer = (_count, send) => send()) {
+  const nc = f.writer.nc, request = nc.request, prefix = `$KV.cotal_tag_audit_${f.openOptions.space}.`;
+  let count = 0;
+  nc.request = async function(subject, data, options) {
+    const send = () => request.call(this, subject, data, options);
+    const watched = kind === "copy" ? subject.startsWith(prefix)
+      : subject === f.subject && options?.headers?.get(transitionHeader)?.startsWith("checkpoint:");
+    return watched ? answer(++count, send) : send();
+  };
+  return { count: () => count, restore: () => { nc.request = request; } };
 }
 
 /** Save one tag through the real decision and keep what the head and the log hold right after it. */
@@ -122,13 +138,14 @@ async function successor(f: Fixture) {
   const owner = "fixture-successor";
   const store = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector, withExclusiveSelection: run => run(() => owner) });
   const authority: EntryAuthority = { ...f.authority, owner, store };
+  const call = (operationId: string) => enterChannelTagWrite(authority, { requester: person, transportId: "successor",
+    raw: Buffer.from(JSON.stringify({ form: "submit", operationId, channel: "build", tag: "team:eng", expectedRevision: "7" })) });
   const submit = async (operationId: string) => {
-    const result = await enterChannelTagWrite(authority, { requester: person, transportId: "successor",
-      raw: Buffer.from(JSON.stringify({ form: "submit", operationId, channel: "build", tag: "team:eng", expectedRevision: "7" })) });
+    const result = await call(operationId);
     assert(result.kind === "registered");
     return result;
   };
-  return { store, submit };
+  return { store, call, submit };
 }
 
 async function repeatedRemoval(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -307,18 +324,16 @@ async function lostCopyAck(broker: HostedAuthFixture, account: HostedAuthAccount
     try {
       const initial = await firstAudit(f, account), saved = await saveTag(f, "l1", operationAt(1000, 1));
       await moveTime(f, 200);
-      const nc = f.writer.nc, request = nc.request, prefix = `$KV.cotal_tag_audit_${account.space}.`;
-      let sends = 0;
       // The first copy loses its acknowledgement, once after it reached the archive and once before.
-      nc.request = async function(subject, data, options) {
-        if (!subject.startsWith(prefix) || ++sends > 1) return request.call(this, subject, data, options);
-        if (stored) await request.call(this, subject, data, options);
+      const copies = watchSends(f, "copy", async (count, send) => {
+        if (count > 1) return send();
+        if (stored) await send();
         throw new Error("copy acknowledgement lost");
-      };
+      });
       let next: Creator;
       try { next = await f.register(person, await currentRevision(f), "l1", operationAt(1200, 2)); }
-      finally { nc.request = request; }
-      assert.equal(sends, stored ? 1 : 2);
+      finally { copies.restore(); }
+      assert.equal(copies.count(), stored ? 1 : 2);
       assert.deepEqual(await archive(f), copied(account, initial, [saved]).entries);
       assert.deepEqual(attemptsIn((await f.read()).head), [next.attempt]);
     } finally { await f.close(); }
@@ -552,6 +567,305 @@ async function floorTransitions(broker: HostedAuthFixture, account: HostedAuthAc
   } finally { await f.close(); }
 }
 
+async function stoppedWriter(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f } = await effectFixture(broker, account, naming("i1", "i2", "i3", "i4"), { capacity: 4 });
+  try {
+    const initial = await firstAudit(f, account), saves: Saved[] = [];
+    for (const index of [1, 2, 3]) saves.push(await saveTag(f, `i${index}`, operationAt(1000, index)));
+    await moveTime(f, 200);
+    const open = await f.register(person, await currentRevision(f), "i4", operationAt(1200, 4)), before = await f.read();
+    const stopped = watchSends(f, "copy", (count, send) => count === 1 ? send() : Promise.reject(new Error("the writer stopped")));
+    try { assert.deepEqual(await f.call(person, "submit", "stopped", operationAt(1200, 5), await currentRevision(f)), reply("stopped", "V")); }
+    finally { stopped.restore(); }
+    assert.equal(stopped.count(), 3, "one copy landed and the second was sent twice");
+    assert.deepEqual(await f.read(), before);
+    assert.deepEqual(await archive(f), copied(account, initial, saves.slice(0, 1)).entries);
+
+    assert.equal((await decide(f, open, await pin(f))).kind, "stored", "another save lands in between");
+    const fresh = await f.read(), row = fresh.head.registrations[open.key], copies = watchSends(f, "copy");
+    assert(row?.terminal?.kind === "stored");
+    let next: Creator;
+    try { next = await f.register(person, await currentRevision(f), "i1", operationAt(1200, 6)); }
+    finally { copies.restore(); }
+    const { audit, entries } = copied(account, initial, saves);
+    assert.equal(copies.count(), 2, "the copy that is there is not sent again");
+    assert.deepEqual(await archive(f), entries);
+    await checkpointAfter(f, fresh, { floor: 1101, audit, registrations: { [open.key]: row } });
+    assert.deepEqual(attemptsIn((await f.read()).head), [open.attempt, next.attempt]);
+  } finally { await f.close(); }
+}
+
+async function lostRemovalAck(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f } = await effectFixture(broker, account, naming("r1", "r2"), { capacity: 2 });
+  try {
+    const initial = await firstAudit(f, account), saves = [await saveTag(f, "r1", operationAt(1000, 1)), await saveTag(f, "r2", operationAt(1000, 2))];
+    await moveTime(f, 200);
+    const before = await f.read(), { audit, entries } = copied(account, initial, saves);
+    const sends = watchSends(f, "checkpoint", async (_count, send) => {
+      await send();
+      throw new Error("checkpoint acknowledgement lost");
+    });
+    let next: Creator;
+    try { next = await f.register(person, await currentRevision(f), "r1", operationAt(1200, 3)); }
+    finally { sends.restore(); }
+    assert.equal(sends.count(), 1, "a removal is never sent twice");
+    await checkpointAfter(f, before, { floor: 1101, audit, registrations: {} });
+    const { head, position } = await f.read();
+    assert.equal(position, before.position + 2);
+    assert.deepEqual(attemptsIn(head), [next.attempt]);
+    assert.deepEqual(await archive(f), entries);
+  } finally { await f.close(); }
+}
+
+async function overtakenRemoval(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f } = await effectFixture(broker, account, naming("o1", "o2"), { capacity: 2 });
+  try {
+    const initial = await firstAudit(f, account), saves = [await saveTag(f, "o1", operationAt(1000, 1)), await saveTag(f, "o2", operationAt(1000, 2))];
+    await moveTime(f, 200);
+    const before = await f.read(), { audit, entries } = copied(account, initial, saves), { store } = await successor(f);
+    let competing: RegistrationSnapshot | undefined, between: Read | undefined;
+    f.placementAuthority.beforeAccept = async cut => { if (cut.kind === "checkpoint") competing ??= await store.read(); };
+    const copies = watchSends(f, "copy"), sends = watchSends(f, "checkpoint", async (count, send) => {
+      if (count === 1) {
+        assert(competing);
+        assert.equal(await store.append(competing, { ...competing.head, fence: competing.head.fence + 1 }), "landed");
+        between = await f.read();
+      }
+      return send();
+    });
+    let next: Creator;
+    try { next = await f.register(person, await currentRevision(f), "o1", operationAt(1200, 3)); }
+    finally {
+      sends.restore();
+      copies.restore();
+      f.placementAuthority.beforeAccept = undefined;
+    }
+    assert(between);
+    assert.deepEqual(between, { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1 } },
+      "with both copies in the archive the head still holds the results");
+    assert.equal(sends.count(), 2);
+    assert.equal(copies.count(), 2, "the second try takes both copies over");
+    await checkpointAfter(f, between, { floor: 1101, audit, registrations: {} });
+    assert.deepEqual(attemptsIn((await f.read()).head), [next.attempt]);
+    assert.deepEqual(await archive(f), entries);
+  } finally { await f.close(); }
+}
+
+type ArchiveInfo = { created: string; config: { metadata: Record<string, string> }; state: { messages: number; last_seq: number } };
+
+/** STAND-IN: the broker lets nobody change or remove a copy, so the writer's connection answers as if somebody had. */
+function answerArchive(f: Fixture, changed: { info?: (info: ArchiveInfo) => ArchiveInfo; record?: (position: number, text: string) => string }) {
+  const nc = f.writer.nc, request = nc.request;
+  nc.request = async function(subject, data, options) {
+    const answer = await request.call(this, subject, data, options);
+    if (changed.info && subject === `$JS.API.STREAM.INFO.${f.auditStream}`) return changedReply(answer, changed.info(answer.json<ArchiveInfo>()));
+    if (!changed.record || subject !== `$JS.API.STREAM.MSG.GET.${f.auditStream}`) return answer;
+    const body = answer.json<{ message: { seq: number; data: string } }>(), { message } = body;
+    const text = changed.record(message.seq, Buffer.from(message.data, "base64").toString());
+    return changedReply(answer, { ...body, message: { ...message, data: Buffer.from(text).toString("base64") } });
+  };
+  return () => { nc.request = request; };
+}
+
+async function changedArchive(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { asked, gate } = closingGate();
+  const tags = ["q1", "q2", "q3", "q4", "q5", "q6"], { f } = await effectFixture(broker, account,
+    { ...naming(...tags), extraEvidence: { gate6: gate } }, { capacity: 3 });
+  try {
+    const initial = await firstAudit(f, account), saves: Saved[] = [];
+    for (const [index, tag] of tags.entries()) {
+      saves.push(await saveTag(f, tag, operationAt(nowOf((await f.read()).head), index)));
+      if (index % 3 === 2) await moveTime(f, 200);
+    }
+    asked.length = 0;
+    const later = (text: string) => {
+      const record = JSON.parse(text) as TagAuditRecord;
+      return JSON.stringify({ ...record, audit: { ...record.audit, at: record.audit.at + 1 } });
+    };
+    const states: Record<string, Parameters<typeof answerArchive>[1]> = {
+      "an older archive": { info: info => ({ ...info, state: { ...info.state, messages: 2, last_seq: 2 } }) },
+      "another last record": { record: (position, text) => position === 3 ? later(text) : text },
+      "another record before the last one": { record: (position, text) => position === 2 ? later(text) : text },
+      "an archive made again": { info: info => ({ ...info, created: "2000-01-01T00:00:00.123456789Z" }) },
+      "an archive of another incarnation": { info: info => ({ ...info, config: { ...info.config,
+        metadata: { ...info.config.metadata, cotal_tag_incarnation: randomUUID() } } }) },
+    };
+    const before = await f.read(), held = await archive(f), policyRevision = await currentRevision(f);
+    assert.equal(before.head.audit?.last, 3);
+    for (const [index, [name, changed]] of Object.entries(states).entries()) {
+      const restore = answerArchive(f, changed);
+      try { assert.deepEqual(await f.call(person, "submit", name, operationAt(1400, 10 + index), policyRevision), reply(name, "V")); }
+      finally { restore(); }
+      assert.deepEqual(asked, [], name);
+      assert.deepEqual(await f.read(), before, name);
+      assert.deepEqual(await archive(f), held, name);
+    }
+    const next = await f.register(person, policyRevision, "q1", operationAt(1400, 20));
+    assert.deepEqual(asked, saves.slice(3).map(({ save }) => save.attempt), "the archive as it is lets the same three leave");
+    assert.deepEqual(await archive(f), copied(account, initial, saves).entries);
+    assert.deepEqual(attemptsIn((await f.read()).head), [next.attempt]);
+  } finally { await f.close(); }
+}
+
+async function strangeCopy(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const strange of [true, false]) {
+    const { asked, gate } = closingGate(), { f } = await effectFixture(broker, account, { ...naming("s1"), extraEvidence: { gate6: gate } }, { capacity: 1 });
+    try {
+      const initial = await firstAudit(f, account), saved = await saveTag(f, "s1", operationAt(1000, 1));
+      await moveTime(f, 200);
+      if (strange) await f.js.publish(`$KV.cotal_tag_audit_${account.space}.9`, JSON.stringify({ v: 1, previous: initial.digest,
+        save: { ...saved.save, attempt: randomUUID() }, audit: { ...saved.audit, seq: 9 } }));
+      const before = await f.read(), held = await archive(f), answer = await f.call(person, "submit", "next", operationAt(1200, 2), await currentRevision(f));
+      if (strange) {
+        assert.deepEqual(answer, reply("next", "V"));
+        assert.deepEqual(asked, []);
+        assert.deepEqual(await f.read(), before);
+        assert.equal(held.length, 1);
+        assert.deepEqual(await archive(f), held);
+      } else {
+        assert.equal(answer.kind, "registered");
+        assert.deepEqual(asked, [saved.save.attempt]);
+        assert.deepEqual(await archive(f), copied(account, initial, [saved]).entries);
+      }
+    } finally { await f.close(); }
+  }
+}
+
+async function archiveNoLongerHeld(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f } = await effectFixture(broker, account, naming("h1", "h2"), { capacity: 2 });
+  try {
+    const initial = await firstAudit(f, account), saves = [await saveTag(f, "h1", operationAt(1000, 1)), await saveTag(f, "h2", operationAt(1000, 2))];
+    await moveTime(f, 200);
+    const before = await f.read(), { audit, entries } = copied(account, initial, saves), policyRevision = await currentRevision(f);
+    let atAcceptance: Awaited<ReturnType<typeof archive>> | undefined;
+    // STAND-IN: the authority loses its hold on the archive after both copies were read back.
+    f.placementAuthority.beforeAccept = async cut => {
+      if (!cut.audit) return;
+      atAcceptance = await archive(f);
+      f.placementAuthority.archiveHeld = false;
+    };
+    const sends = watchSends(f, "checkpoint"), copies = watchSends(f, "copy");
+    try {
+      assert.deepEqual(await f.call(person, "submit", "lost", operationAt(1200, 3), policyRevision), reply("lost", "V"));
+      assert.deepEqual(atAcceptance, entries);
+      assert.equal(sends.count(), 0);
+      assert.deepEqual(await f.read(), before);
+      f.placementAuthority.beforeAccept = undefined;
+      f.placementAuthority.archiveHeld = true;
+      const next = await f.register(person, policyRevision, "h1", operationAt(1200, 4));
+      assert.deepEqual([sends.count(), copies.count()], [1, 2]);
+      await checkpointAfter(f, before, { floor: 1101, audit, registrations: {} });
+      assert.deepEqual(attemptsIn((await f.read()).head), [next.attempt]);
+      assert.deepEqual(await archive(f), entries);
+    } finally {
+      copies.restore();
+      sends.restore();
+    }
+  } finally { await f.close(); }
+}
+
+async function openMarker(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f } = await effectFixture(broker, account, naming("m1", "m2"), { capacity: 2 });
+  try {
+    const initial = await firstAudit(f, account), saved = await saveTag(f, "m1", operationAt(1000, 1));
+    await moveTime(f, 200);
+    const original = await f.register(person, await currentRevision(f), "m2", operationAt(1200, 2)), basis = await pin(f), nc = f.writer.nc, request = nc.request;
+    nc.request = function(subject, data, options) {
+      if (subject === f.subject && options?.headers?.get(transitionHeader)?.startsWith("save:")) throw new Error("save withheld");
+      return request.call(this, subject, data, options);
+    };
+    try { assert.equal((await decide(f, original, basis)).kind, "unresolved"); }
+    finally { nc.request = request; }
+    const before = await f.read(), row = before.head.registrations[original.key], { audit, entries } = copied(account, initial, [saved]);
+    assert(row);
+    // STAND-IN: the witness is told that the withheld result can no longer land. Without that nobody can read this log.
+    const { witness } = f.placementAuthority;
+    witness.certifyDrained(before.position + 1, 1);
+    const { call, submit } = await successor(f), allocation = (await historyOf(f)).rows.get(original.attempt);
+    assert.equal(allocation?.marker?.position, before.position, "the marker is the newest entry");
+
+    f.placementAuthority.beforeAccept = async cut => { if (cut.kind === "checkpoint") witness.restore({ ...witness.snapshot(), drained: [] }); };
+    try { assert.deepEqual(await call(operationAt(1200, 3)), reply("successor", "V")); }
+    finally { f.placementAuthority.beforeAccept = undefined; }
+    assert.deepEqual(await f.read(), before);
+    assert.deepEqual(await archive(f), entries, "a refused removal leaves its copy");
+
+    witness.certifyDrained(before.position + 1, 1);
+    const next = await submit(operationAt(1200, 4));
+    const { body } = await checkpointAfter(f, before, { floor: 1101, audit, registrations: { [original.key]: row } });
+    assert.deepEqual(body.rows, [{ attempt: original.attempt, ...allocation }]);
+    assert.deepEqual(attemptsIn((await f.read()).head), [original.attempt, next.attempt]);
+    assert.deepEqual(await archive(f), entries);
+  } finally { await f.close(); }
+}
+
+async function fullMessage(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { asked, gate } = closingGate(), capacity = 64, maxRetainedMessages = 128;
+  const f = await fixture(broker, account, { capacity, maxRetainedMessages, maxHeadBytes: 16_384, evidence: { gate6: gate } });
+  try {
+    const audit = await firstAudit(f, account), attempts: string[] = [];
+    let answer = await f.call(person, "submit", "n0", operationAt(1000, 0));
+    while (answer.kind === "registered" && attempts.length < capacity) {
+      attempts.push(answer.attempt);
+      answer = await f.call(person, "submit", `n${attempts.length}`, operationAt(1000, attempts.length));
+    }
+    assert.deepEqual(answer, reply(`n${attempts.length}`, "V"));
+    assert.deepEqual(asked, [], "nothing may leave yet");
+    const { messages } = (await f.manager.streams.info(f.stream)).state;
+    assert(attempts.length > 1 && attempts.length < capacity, "the capacity has room");
+    assert(messages + 1 + 4 * (attempts.length + 1) + 3 <= maxRetainedMessages, "the log has room");
+    await moveTime(f, 100);
+    const before = await f.read(), next = await f.register(person, revision, "team:eng", operationAt(1100, 99));
+    assert.deepEqual(asked, attempts);
+    await checkpointAfter(f, before, { floor: 1001, audit, registrations: {} });
+    assert.deepEqual(attemptsIn((await f.read()).head), [next.attempt]);
+  } finally { await f.close(); }
+}
+
+async function tenthRecord(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const tags = Array.from({ length: 11 }, (_, index) => `t${index + 1}`), { f } = await effectFixture(broker, account, naming(...tags), { capacity: 3 });
+  try {
+    // Three digits from the start, so that only the archive's position gets longer.
+    await f.editPolicy({ revision: "100" });
+    const initial = await firstAudit(f, account), saves: Saved[] = [], { incarnation } = f.openOptions;
+    for (const [index, tag] of tags.slice(0, 10).entries()) {
+      saves.push(await saveTag(f, tag, operationAt(nowOf((await f.read()).head), index)));
+      if (index % 3 === 2) await moveTime(f, 200);
+    }
+    await moveTime(f, 200);
+    for (const index of [20, 21]) await f.register(person, await currentRevision(f), "t1", operationAt(1800, index));
+    const before = await f.read(), [tenth, ...open] = Object.entries(before.head.registrations), ten = copied(account, initial, saves);
+    assert.equal(before.head.audit?.last, 9);
+    assert.equal(tenth?.[1].attempt, saves.at(-1)?.save.attempt);
+    saves.push(await saveTag(f, "t11", operationAt(1800, 22)));
+    assert.equal(ten.audit.last, 10);
+    await checkpointAfter(f, before, { floor: 1701, audit: ten.audit, registrations: Object.fromEntries(open) });
+    assert.equal((await currentRevision(f)).length, 3);
+
+    const { snapshot } = await historyOf(f);
+    assert.deepEqual(snapshot?.head.audit, ten.audit);
+    const records = await readAuditArchive(f.manager, account.accountPublicKey, account.space, incarnation, ten.audit, limitsFor().maxMessageSize);
+    assert.deepEqual(records?.map(encodeAuditRecord), ten.entries.map(({ text }) => text));
+    assert.deepEqual(await archive(f), ten.entries);
+
+    await moveTime(f, 200);
+    const last = await f.register(person, await currentRevision(f), "t1", operationAt(2000, 23));
+    assert.deepEqual(attemptsIn((await f.read()).head), [last.attempt]);
+    assert.deepEqual((await f.read()).head.audit, copied(account, initial, saves).audit);
+    assert.deepEqual(await archive(f), copied(account, initial, saves).entries);
+  } finally { await f.close(); }
+}
+
+async function lostRemovalAnswers(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await lostRemovalAck(broker, account);
+  await overtakenRemoval(broker, account);
+}
+
+async function refusedArchives(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await changedArchive(broker, account);
+  await strangeCopy(broker, account);
+}
+
 export function auditArchiveCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
   return [
     ["finished registrations leave over repeated removals", () => repeatedRemoval(broker, account)],
@@ -561,5 +875,12 @@ export function auditArchiveCells(broker: HostedAuthFixture, account: HostedAuth
     ["closing one attempt is final and isolated", () => closedForGood(broker, account)],
     ["recovery reconciles only a proved absent registration", () => absentRecovery(broker, account)],
     ["removal checkpoints bind the old and live floors", () => floorTransitions(broker, account)],
+    ["copies of a stopped writer are taken over on the fresh head", () => stoppedWriter(broker, account)],
+    ["a lost answer neither loses nor repeats a removal", () => lostRemovalAnswers(broker, account)],
+    ["an archive that does not continue the head refuses every removal", () => refusedArchives(broker, account)],
+    ["the archive has to hold until the removal is accepted", () => archiveNoLongerHeld(broker, account)],
+    ["an open marker keeps its next position from a removal", () => openMarker(broker, account)],
+    ["a head that fills one message has room again after a removal", () => fullMessage(broker, account)],
+    ["the archive continues from nine records to ten", () => tenthRecord(broker, account)],
   ] as const;
 }
