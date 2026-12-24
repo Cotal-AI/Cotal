@@ -15,7 +15,6 @@ import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture 
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { eventHeader } from "./_channel-tag-saved-request.js";
 import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
-import { measuredAuditCreated } from "../src/channel-tag-audit-archive.js";
 
 type FixtureRequest = Fixture["writer"]["nc"]["request"];
 
@@ -138,7 +137,8 @@ async function firstUse(f: Fixture, name: string, limits: RequestLogLimits) {
   assert(policyModule);
   const { provisionChannelTagPolicyStore } = policyModule;
   const authority = new RequestFixtureAuthority(limits), incarnation = randomUUID(), space = `${f.openOptions.space}-${name}`;
-  const head = { ...(await f.read()).head, space, incarnation };
+  const { audit: _audit, ...oldHead } = (await f.read()).head;
+  const head = { ...oldHead, space, incarnation };
   const options = { ...f.openOptions, ...f.writer, space, incarnation, proofs: { authority, witness: authority.witness } };
   return { authority, head, options, stream: `KV_cotal_tag_operations_${space}`,
     auditStream: `KV_cotal_tag_audit_${space}`,
@@ -647,8 +647,8 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
 
 async function measuredFullByteLimit(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const measured = await measureRegistrationCharges(broker, account);
-  // The measured head reserves the longest archive and log positions.
-  return { maxHeadBytes: 8192, maxRetainedMessages: 64, maxRetainedBytes: measured.k + measured.r + 7 * measured.m };
+  // The margin covers longer decimal positions after repeated checkpoints.
+  return { maxHeadBytes: 8192, maxRetainedMessages: 64, maxRetainedBytes: measured.k + measured.r + 7 * measured.m + 64 };
 }
 
 async function assertFullRefusals(blocked: Fixture) {
@@ -1506,7 +1506,7 @@ function firstUseFormCharges(use: Awaited<ReturnType<typeof firstUse>>, maxMessa
     `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, `Cotal-Tag-Transition: ${marker}`, "", ""].join("\r\n");
   assert(use.head.now !== null);
   const widest = { ...use.head, fence: largest, horizon: largest, floor: use.head.now, lastTime: use.head.now,
-    audit: { created: measuredAuditCreated, last: largest, digest: x(64) } };
+    audit: { created: "0".repeat(30), last: largest, digest: x(64) } };
   const before = { position: largest, id, digest: x(64), revision: "9007199254740993", floor: widest.floor };
   const checkpoint = JSON.stringify({ v: 1, before, rows: [], head: widest });
   const checkpointHeader = ["NATS/1.0", `Nats-Expected-Stream: ${use.stream}`, `Nats-Expected-Last-Subject-Sequence: ${largest}`,

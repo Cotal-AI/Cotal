@@ -104,6 +104,7 @@ export async function readAuditArchive(manager: JetStreamManager, account: strin
   let info: StreamInfo;
   try { info = await manager.streams.info(stream); } catch { return undefined; }
   const created = normalizeAuditCreated(info.created);
+  // Empty state is all zero; otherwise first is 1, messages equals last, and every position is chain-checked below. Optional deletion fields are not proof.
   if (created !== expected.created || !validConfig(info, space, incarnation, maxMessageSize)
     || info.state.messages !== info.state.last_seq || info.state.first_seq !== (info.state.messages ? 1 : 0)) return undefined;
   const records: TagAuditRecord[] = [], auditNumbers: number[] = [], digests: string[] = [];

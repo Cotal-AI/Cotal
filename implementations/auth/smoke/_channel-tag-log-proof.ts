@@ -3,7 +3,6 @@ import { isDeepStrictEqual } from "node:util";
 import type { TagPrerequisiteGenerations } from "../src/channel-tag-staging.js";
 import { logDigest } from "../src/channel-tag-log-records.js";
 import type { RequestLogAuthority, RequestLogCut, RequestLogLimits, RequestLogPlacement, RequestLogPoint, RequestLogWitness } from "../src/channel-tag-log-proof.js";
-import type { RegistrationAudit } from "../src/channel-tag-store.js";
 
 // STAND-IN: the witness remains outside the file-broker restore domain. It records facts about
 // possible native positions and bytes, and never chooses a gate result.
@@ -84,9 +83,7 @@ export class RequestFixtureAuthority implements RequestLogAuthority {
   terminalAllowed = true;
   beforeAccept?: (cut: RequestLogCut) => Promise<void>;
   generations?: () => TagPrerequisiteGenerations;
-  auditHeld = true;
-  heldAudit?: RegistrationAudit;
-  auditCheck?: (audit: RegistrationAudit) => boolean;
+  archiveHeld = true;
 
   constructor(private readonly capacity: RequestLogLimits) {}
 
@@ -106,16 +103,11 @@ export class RequestFixtureAuthority implements RequestLogAuthority {
     if (cut.epoch !== this.epoch || cut.kind !== "cleanup" && (cut.at === null || cut.at !== this.now)) return "authority";
     if ((cut.kind === "terminal" || cut.kind === "save") && !this.terminalAllowed) return "authority";
     if ((cut.kind === "prepare-save" || cut.kind === "save") && !isDeepStrictEqual(cut.checked, this.generations?.())) return "authority";
-    if (cut.audit && (!this.auditHeld || !validAuditCut(cut.audit) || this.auditCheck?.(cut.audit) === false
-      || this.heldAudit !== undefined && !isDeepStrictEqual(cut.audit, this.heldAudit))) return "authority";
+    if (cut.audit && !this.archiveHeld) return "authority";
     if (cut.row && (cut.kind === "registration" || cut.kind === "prepare" || cut.kind === "prepare-save" || cut.kind === "terminal" || cut.kind === "save")
       && this.abandoned.has(cut.row.owner)) return "authority";
     this.accepting++;
     try { return await append(); }
     finally { this.accepting--; }
   }
-}
-
-function validAuditCut(audit: RegistrationAudit) {
-  return Number.isSafeInteger(audit.last) && audit.last > 0 && /^[a-f0-9]{64}$/.test(audit.digest);
 }

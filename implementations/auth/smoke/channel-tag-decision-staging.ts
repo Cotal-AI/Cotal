@@ -85,9 +85,7 @@ export function pathAuthority(trace: Trace[], options: { fail?: string; hidden?:
       return true;
     },
     close: async (space: string, key: string, attempt: string) => {
-      const owner = recorded?.operation;
-      if (owner?.space === space && owner.key === key && owner.attempt === attempt
-        && [...installed.values()].some(operation => isDeepStrictEqual(operation, owner))) return false;
+      if ([...installed.values()].some(operation => operation.space === space && operation.key === key && operation.attempt === attempt)) return false;
       closed.add(attempt);
       return true;
     },
