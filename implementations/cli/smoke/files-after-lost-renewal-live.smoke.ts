@@ -91,7 +91,7 @@ try {
 
   const back = await until((s) => s.bound === true && s.state?.reached === true, 120_000);
   const seconds = Math.round((Date.now() - resumed) / 1000);
-  console.log(`  files served again ${seconds} s after the broker resumed`);
+  if (back) console.log(`  files served again ${seconds} s after the broker resumed`);
   check("the Manager has the daemon serve artifacts again, and a request of the space reaches it",
     back?.state !== undefined && back.state.adoptionOpId !== before!.state!.adoptionOpId, { seconds, back });
   check("it is the same registration at the same epoch, in the same three processes",
