@@ -32,7 +32,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
-import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
   ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_MAX_STAGED_UPLOADS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ENDPOINT,
@@ -53,7 +53,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 46;
+const EXPECTED_CELLS = 47;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -698,6 +698,32 @@ try {
     await jetstream(nc).publish(metaSubject(space, longDigest), goodRecord);
     check("the sweep keeps the blocks of an attached file whose commit record can't be read, and the file opens again once the record can",
       readable.every((n) => n === 121) && sha(await fetchAll(bob, "team.large", longDigest)) === longDigest, { readable });
+
+    // A replica that is behind still names the upload of a commit that was reclaimed since. The broker here has one
+    // replica, so the late answer and the stream's replica count are put in by hand.
+    const twice = bytesOf(150_000, 73), twiceDigest = sha(twice), twiceMeta = metaSubject(space, twiceDigest);
+    const older = await beginLarge(dave, twice.byteLength, twiceDigest);
+    await send(dave, older, twice);
+    await commitLarge(dave, older);
+    const objectStream = objectStoreStream(artifactBucket(space)), lateRecord = (await jsm.direct.getMessage(objectStream, { last_by_subj: twiceMeta }))!;
+    await sweepLarge(ARTIFACT_RESERVATION_TTL_MS + 60_000);
+    const olderGone = !(await metaPresent(twiceDigest)) && (await stored(twiceDigest, older)) === 0;
+    const newer = await beginLarge(dave, twice.byteLength, twiceDigest);
+    await send(dave, newer, twice);
+    await commitLarge(dave, newer);
+    const dropped = await beginLarge(dave, 150_000, sha(bytesOf(150_000, 74)));
+    await sendPiece(dave, dropped, twice, 0);
+    large.staging.drop(dropped);
+    const inner = objects as unknown as { manager(): Promise<JetStreamManager>; sweeperManager(): Promise<JetStreamManager> };
+    const reads = (await inner.manager()).direct, infos = (await inner.sweeperManager()).streams, getMessage = reads.getMessage.bind(reads), info = infos.info.bind(infos);
+    reads.getMessage = ((name, query) => "last_by_subj" in query && query.last_by_subj === twiceMeta ? Promise.resolve(lateRecord) : getMessage(name, query)) as typeof reads.getMessage;
+    infos.info = async (name, query) => { const i = await info(name, query); return { ...i, config: { ...i.config, num_replicas: 3 } }; };
+    await sweepLarge();
+    const underLate = { newer: await stored(twiceDigest, newer), dropped: await stored(sha(bytesOf(150_000, 74)), dropped) };
+    reads.getMessage = getMessage;
+    infos.info = info;
+    check("on a store with several replicas a record that may be out of date removes no blocks, while those of an upload without any record still go",
+      olderGone && underLate.newer === 3 && underLate.dropped === 0 && (await objects.stat(twiceDigest))?.size === twice.byteLength, { olderGone, underLate });
 
     const many: string[] = [];
     for (let i = 0; i < ARTIFACT_MAX_STAGED_UPLOADS; i++) many.push(await beginLarge(bob, 2 ** 40, sha(bytesOf(10, 70 + i))));

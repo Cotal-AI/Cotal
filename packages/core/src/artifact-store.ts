@@ -90,8 +90,9 @@ export interface ArtifactStoreUploads {
    *  hashed them to it. A record already there is kept, and then the blocks of `uploadId` stay unread. */
   keep(record: ArtifactStoreRecord, uploadId: string, guard: ArtifactStoreGuard): Promise<ArtifactStoreRecord>;
   /** What the commit record of `digest` says: the upload whose blocks are its bytes, or none when they are stored
-   *  otherwise. `absent` only when nothing is stored in the record's place, `unreadable` for anything else. */
-  record(digest: string): Promise<{ uploadId?: string } | "absent" | "unreadable">;
+   *  otherwise. `absent` only when nothing is stored in the record's place. `unknown` when what is there can't be
+   *  read, or may not be the newest. */
+  record(digest: string): Promise<{ uploadId?: string } | "absent" | "unknown">;
   /** Every upload the store holds blocks for, kept or not. Names only, no bytes. */
   list(): Promise<{ digest: string; uploadId: string }[]>;
   /** Remove the blocks of `uploadId`. Idempotent. */

@@ -47,7 +47,7 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, CotalEndpoint, accountRevocations, credentialIdOf, revokeAccountUser, serveIssuanceGateKv, endpointToken, epClassQueueGroup, epcredRowKey, markLedgerRowRevoked, recordSpecKey, spacePrefix, DEV_OWNER, RECORD_KINDS, SERVICE_READY,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES, CotalEndpoint, accountRevocations, credentialIdOf, revokeAccountUser, serveIssuanceGateKv, endpointToken, epClassQueueGroup, epcredRowKey, markLedgerRowRevoked, recordSpecKey, spacePrefix, DEV_OWNER, RECORD_KINDS, SERVICE_READY,
   composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, credsClaims, credsFingerprint, idFromCreds, provisionAgentDurables,
   isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, readSvcRecordLeader, recordStatusKey,
   serverConfig, setupSpaceStreams, epAuthBucket, epgateKey, EpEnvelopeError, endpointRegistrationBarrier, artifactsClusterArtifacts, principalKey, type SecretStore,
@@ -66,7 +66,7 @@ import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 53;
+const EXPECTED_CELLS = 54;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -591,7 +591,7 @@ try {
   const realEndpoint = artifactsServedEndpoint({ space, servers, tls: false, store, delivery: { aclForAlias: (p) => aclReader.aclForAlias(p) }, deliveryJsm: () => readerJsm, log: () => {} }, jetstreamArtifactStore);
   const gated = new DaemonEndpointBinder({
     space, servers, tls: false, log: () => {},
-    endpoint: { ...realEndpoint, defs: (scope) => realEndpoint.defs(scope).map((def) => def.command !== ARTIFACTS_LIST_COMMAND ? def : {
+    endpoint: { ...realEndpoint, defs: (scope) => realEndpoint.defs(scope).map((def) => def.command !== ARTIFACTS_LIST_COMMAND && def.command !== ARTIFACTS_PUT_CHUNK_COMMAND ? def : {
       ...def, handler: (ctx) => {
         const result = Promise.resolve(def.handler(ctx));
         void result.then(() => { const lose = afterReturn; afterReturn = undefined; lose?.(); }, () => { /* the serve loop reports a refusal */ });
@@ -609,6 +609,22 @@ try {
   check("a lease lost after a handler returned and before its reply was published sends the gate's unavailable/unknown, not the rows; the same call before the loss lists",
     gatedBound === "bound" && gatedControl.ok && !gatedLate.ok && gatedLate.error?.code === "unavailable" && gatedLate.error?.outcome === "unknown"
       && /ended before the reply was sent/.test(gatedLate.error?.message ?? "") && !("data" in gatedLate), { gatedBound, gatedControl, gatedLate });
+  // The same loss once a chunk of an upload too large to hold is in the store: only the answer is missing.
+  const rebind = () => { gated.leaseRegained(); return adoptBy(gated); };
+  const ask = async (command: string, args: Record<string, unknown>) => (await member.invokeService(ARTIFACTS_ENDPOINT, command, args)).reply;
+  const chunkOf = (uploadId: string, seq: number) => ask(ARTIFACTS_PUT_CHUNK_COMMAND, { uploadId, seq, data: Buffer.alloc(ARTIFACT_CHUNK_MAX, seq + 1).toString("base64") });
+  const reboundOnce = await rebind();
+  const begun = await ask(ARTIFACTS_PUT_BEGIN_COMMAND, { name: "large.bin", mediaType: "application/octet-stream", size: ARTIFACT_MAX_BYTES + 1, digest: `sha256:${"e".repeat(64)}` });
+  const largeId = begun.ok ? (begun.data as { uploadId: string }).uploadId : "";
+  afterReturn = () => { void gated.quiesce("lost the lease after the chunk was stored"); };
+  const unanswered = await chunkOf(largeId, 0);
+  const reboundTwice = await rebind();
+  const nextChunk = await chunkOf(largeId, 1), sameAgain = await chunkOf(largeId, 1), afterThat = await chunkOf(largeId, 2);
+  check("a lease lost once a chunk of a large upload is stored and before its answer says unknown; the upload goes on after the next bind, and a chunk sent twice ends it",
+    reboundOnce === "bound" && !unanswered.ok && unanswered.error?.code === "unavailable" && unanswered.error?.outcome === "unknown" && reboundTwice === "bound"
+      && nextChunk.ok && (nextChunk.data as { received: number }).received === 2 * ARTIFACT_CHUNK_MAX
+      && !sameAgain.ok && sameAgain.error?.code === "failed-precondition" && sameAgain.error?.outcome === "not-executed" && !afterThat.ok && afterThat.error?.code === "not-found",
+    { reboundOnce, begun, unanswered, reboundTwice, nextChunk, sameAgain, afterThat });
   await gated.close();
 
   // ---- a call that still runs while its bind is replaced, or loses its request connection ----

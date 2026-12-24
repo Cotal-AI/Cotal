@@ -132,10 +132,16 @@ export class ArtifactObjects implements ArtifactStoreSpace {
     return { record: { digest, size: o.size!, blocks: o.chunks!, name: o.name, mediaType: o.mediaType }, upload: o.upload };
   }
 
-  /** Whether the stream's leader has nothing on `subject`. A direct get can be answered by a replica that is behind. */
-  private async nothingOn(subject: string): Promise<boolean> {
-    const info = await (await this.sweeperManager()).streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: subject });
-    return Object.keys(info.state.subjects ?? {}).length === 0;
+  /** The commit record of `digest` as far as it is proven to be the current one. A direct get can be answered by a
+   *  replica that is behind, and this connection can't ask the leader for the record itself. The leader does say
+   *  whether anything is there, and how many replicas can answer. */
+  private async provenRecord(digest: string): Promise<{ uploadId?: string } | "absent" | "unknown"> {
+    const stored = await this.stored(digest);
+    if (stored === "unreadable") return "unknown";
+    const subject = metaSubject(this.space, digest);
+    const { state, config } = await (await this.sweeperManager()).streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: subject });
+    if (stored === "absent") return Object.keys(state.subjects ?? {}).length === 0 ? "absent" : "unknown";
+    return config.num_replicas === 1 ? { uploadId: stored.upload } : "unknown";
   }
 
   /** Chunk `index` of `digest`, or `undefined` when it is gone. A last-by-subject direct get. */
@@ -255,11 +261,7 @@ export class ArtifactObjects implements ArtifactStoreSpace {
       const { digest, name, mediaType, size, blocks } = record;
       return this.writeRecord(record, { digest, name, mediaType, size, chunks: blocks, upload: uploadId }, guard);
     },
-    record: async (digest) => {
-      const stored = await this.stored(digest);
-      if (stored === "absent") return await this.nothingOn(metaSubject(this.space, digest)) ? "absent" : "unreadable";
-      return stored === "unreadable" ? stored : { uploadId: stored.upload };
-    },
+    record: (digest) => this.provenRecord(digest),
     list: async () => {
       // The caller sends no other block before block 0 landed (`StagingLedger.write`), so an upload that has any has it.
       const prefix = `$O.${artifactBucket(this.space)}.C.`;

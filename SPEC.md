@@ -9362,12 +9362,12 @@ memory until `put-commit`. It keeps them apart from the chunks of every other up
 them before the commit. `put-commit` checks the whole upload against the declared digest as above, then
 writes, in this order, the reservation row, the meta record, which names the upload, and the caller's
 possession row. A meta record the digest already has stays as it is. The server removes the chunks of an
-upload that no meta record names, once the upload has ended. The per-lifecycle bound on staged bytes does
-not count such an upload; the bound on the number of staged uploads does. The server MAY refuse a
-`put-chunk` while too many bytes of the same upload wait for the store (`failed-precondition`,
-`not-executed`), but never one sent after the answers to all chunks before it. That refusal ends the
-upload. A chunk the store does not take ends it too (`unavailable`), with `outcome: unknown` once the first
-write of that chunk was sent.
+ended upload that no meta record names, and MAY keep them until it removes the digest's bytes. The
+per-lifecycle bound on staged bytes does not count such an upload; the bound on the number of staged
+uploads does. The server MAY refuse a `put-chunk` while too many bytes of the same upload wait for the
+store (`failed-precondition`, `not-executed`), but never one sent after the answers to all chunks before
+it. That refusal ends the upload. A chunk the store does not take ends it too (`unavailable`), with
+`outcome: unknown` once the first write of that chunk was sent.
 
 **Attach.** A publisher posts an `artifact` part on a channel, learns the chat sequence the broker
 acknowledged for that post, and calls `confirm-attach` with it. The server reads that one chat entry
@@ -9385,7 +9385,7 @@ is refused. An attachment lapses 14 days after it is made unless pinned.
 before every store write and before every reply, a refusal included, and a request that would take a
 staged upload checks before taking it. A refusal raised before the request's first write carries
 `outcome: not-executed`, and an upload such a refusal interrupted stays staged; one raised after a
-write landed carries `outcome: unknown`, and ends the upload when the request was a `put-chunk`.
+write landed carries `outcome: unknown`.
 
 **Fetch.** `fetch-begin` and `fetch-chunk` check the caller's read access to the channel BEFORE
 anything that depends on the digest, so a caller who may not read the channel receives the same
