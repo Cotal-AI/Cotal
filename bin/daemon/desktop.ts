@@ -1130,14 +1130,18 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
   }
 }
 
-/** The app's update preferences. A read answers only when every choice is known, so the app never shows a choice the
- *  person did not make; otherwise it fails as an unreadable preference. A set names a refusal in a plain sentence. */
+/** Saved settings a new choice cannot be written over: a read of them fails, so the app offers no choice to save. */
+const FIXED_SETTINGS: ReadonlySet<UpdateChoices["file"]> = new Set(["unreadable", "ambiguous", "unsupported"]);
+
+/** The app's update preferences. A read names a choice the saved settings lost as "unknown", so the app never shows a
+ *  choice the person did not make. It fails when the settings cannot be read at all or a new choice could not be saved
+ *  over them. A set answers with the known choices, or names its refusal in a plain sentence. */
 function updatePolicyFrame(req: Extract<DesktopRequest, { readonly op: "update-policy" }>): unknown {
   const known = (saved: UpdateChoices) => ({ v: 1, ...(saved.auto === "unknown" ? {} : { auto: saved.auto }), ...(saved.notify === "unknown" ? {} : { notify: saved.notify }) });
   if (req.auto === undefined && req.notify === undefined) {
     const saved = readUpdateChoices();
-    if (saved.auto === "unknown" || saved.notify === "unknown") throw new Error("update preferences could not be read");
-    return { v: 1, event: "result", ok: true, result: known(saved) };
+    if (FIXED_SETTINGS.has(saved.file)) throw new Error("update preferences could not be read");
+    return { v: 1, event: "result", ok: true, result: { v: 1, auto: saved.auto, notify: saved.notify } };
   }
   try {
     return { v: 1, event: "result", ok: true, result: known(writeUpdateChoices({ auto: req.auto, notify: req.notify }).saved) };
