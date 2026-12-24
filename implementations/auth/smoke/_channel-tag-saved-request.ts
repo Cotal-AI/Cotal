@@ -189,7 +189,7 @@ async function saveAcceptance(broker: HostedAuthFixture, account: HostedAuthAcco
     const tag = `${"a".repeat(64)}:${"b".repeat(64)}`;
     const { f } = await effectFixture(broker, account, variant === "capacity" ? {
       ...neutralSave, rules: [{ id: "01", record: neutralSave.rules[0].record.replace("team:eng", tag) }],
-    } : neutralSave, variant === "capacity" ? { maxHeadBytes: 4800 } : undefined);
+    } : neutralSave, variant === "capacity" ? { maxHeadBytes: 5849 } : undefined);
     try {
       const original = await f.register(person, "7", variant === "capacity" ? tag : undefined);
       const before = await f.read();
