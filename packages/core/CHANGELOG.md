@@ -1,5 +1,12 @@
 # @cotal-ai/core
 
+## 0.227.0
+
+### Patch Changes
+
+- 0ceaf10: Move static Manager route detection into the core grant builders. Connector behavior is unchanged.
+- 7c58647: On Windows, the Cotal app can update while a Claude Code, Claude Desktop or Codex chat is connected. Before, an open chat stopped every update until you closed it. Chats you connected earlier still have to be closed for the first update. After it, the next `cotal` command or agent start moves them over, and new chats stay open from then on. If Cotal can't move your chats over, it tells you why.
+
 ## 0.226.0
 
 ### Patch Changes
