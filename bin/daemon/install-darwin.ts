@@ -257,6 +257,10 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
       else step(["bootstrap", `gui/${id}`, receipt.unitPath]);
     },
     async stop(receipt: UnitReceipt) {
+      this.prepareStop(receipt);
+      await this.finishStop(receipt);
+    },
+    prepareStop(receipt: UnitReceipt) {
       const id = uid();
       owned(receipt);
       try { step(["disable", `gui/${id}/${receipt.unit}`]); }
@@ -265,6 +269,9 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
       try { enabled = this.isEnabled!(receipt); }
       catch (error) { throw stopIncomplete("STOP_DISABLE_UNCONFIRMED", "unknown", receipt.unit, error); }
       if (enabled) throw stopIncomplete("STOP_DISABLE_UNCONFIRMED", "on", receipt.unit);
+    },
+    async finishStop(receipt: UnitReceipt) {
+      const id = uid();
       try { if (owned(receipt)) step(["bootout", `gui/${id}/${receipt.unit}`]); }
       catch (error) { throw stopIncomplete("STOP_END_UNCONFIRMED", "off", receipt.unit, error); }
     },
