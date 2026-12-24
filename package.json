@@ -281,6 +281,7 @@
     "smoke:personal-codex-native:live": "tsx implementations/auth/smoke/personal-codex-native.smoke.ts",
     "smoke:personal-codex-local:live": "tsx implementations/cli/smoke/personal-local-codex-live.smoke.ts",
     "smoke:codex-tui-live": "tsx extensions/connector-codex/smoke/codex-tui-live.smoke.ts",
+    "smoke:jcode-artifact-files": "tsx extensions/connector-jcode/smoke/jcode-artifact-files.smoke.ts",
     "smoke:jcode-args": "tsx extensions/connector-jcode/smoke/jcode-args.smoke.ts",
     "smoke:jcode-commands": "tsx extensions/connector-jcode/smoke/jcode-commands.smoke.ts",
     "smoke:jcode-native-controls": "tsx extensions/connector-jcode/smoke/jcode-native-controls.smoke.ts && tsx extensions/connector-jcode/smoke/jcode-native-live.smoke.ts",
