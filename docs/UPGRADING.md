@@ -1,6 +1,6 @@
 # Upgrading a running deployment
 
-## Files an agent may send
+## Files an agent may send in 0.227.0
 
 From 0.227.0 on, `cotal_artifact_send` also takes files from the folder a manager started the agent in.
 Two things change for agents that already use it:
