@@ -315,10 +315,12 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.equal((await decide(f, original, basis)).kind, "stored");
     const ticket = { key: original.key, attempt: original.attempt, basis: 1 };
     await appendControl(f.pinnedStore);
+    assert.deepEqual(await firstRetained(f), { position: 1, kind: "genesis" });
     await appendControl(f.pinnedStore);
     await appendControl(f.pinnedStore);
     await appendControl(f.pinnedStore);
     assert.equal(await pinnedChannelTagAuthority(basis)?.inspectSaveAttempt?.(ticket), "stored");
+    assert.equal((await firstRetained(f)).kind, "checkpoint");
     const snapshot = await f.pinnedStore.read();
     assert(snapshot);
     assert.equal(f.pinnedStore.ownsTerminal?.(snapshot, original.attempt), true);
@@ -326,6 +328,7 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
     const secondSnapshot = await second.read();
     assert(secondSnapshot);
     assert.equal(second.ownsTerminal?.(secondSnapshot, original.attempt), false, "another binding does not own the compacted marker");
+    assert.equal(await pinnedChannelTagAuthority(await policyModule.pinChannelTagSpace(second))?.inspectSaveAttempt?.(ticket), "stored");
   } finally { await f.close(); }
 
   const excluded = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 10 });
@@ -371,6 +374,7 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
       assert(snapshot);
       assert.equal(snapshot.head.registrations[original.key]?.terminal?.kind, "stop");
       assert.equal(stopped.pinnedStore.ownsTerminal?.(snapshot, original.attempt), false);
+      assert.equal(await pinnedChannelTagAuthority(basis)?.inspectSaveAttempt?.(ticket), "excluded");
       if (compact) {
         const first = await firstRetained(stopped);
         const allocation = (await secondHistory(stopped)).rows.get(original.attempt);
