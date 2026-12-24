@@ -569,7 +569,7 @@ mod configured {
     }
 
     pub use crate::update_receipt::{Receipt, ServiceRecord};
-    use crate::update_receipt::{after_read, not_confirmed, Seen, Step};
+    use crate::update_receipt::{after_read, not_confirmed, seen, Seen, Step};
 
     pub async fn download_only(app: &AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let _gate = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
@@ -595,21 +595,20 @@ mod configured {
         let slots = app.state::<RequestSlots>();
         let Ok(_permit) = slots.take(&DesktopRequest::Status {}).await else { return Seen::Silent };
         match tokio::time::timeout(Duration::from_secs(5), crate::app::run_held(app, DesktopRequest::Status {}, None, None)).await {
-            Ok(Ok(frame)) if frame["ok"].as_bool() == Some(true) => if frame["result"]["version"].as_str() == Some(target) { Seen::Answered } else { Seen::OtherVersion },
+            Ok(Ok(frame)) => seen(&frame, target),
             _ => Seen::Silent,
         }
     }
     /// After an update this app finished, wait for the new background service to answer. The wait ends at the deadline the
     /// guard uses once the read that holds a slot has finished; a read that waits for a slot counts from when it gets one, so
     /// with every slot held a "did not answer" record is written late, and it is still true. At the deadline, a service that
-    /// never answered is recorded as started but not confirmed.
+    /// never answered is recorded as started but not confirmed. A computer with no service set up ends the wait at once.
     /// One read at a time, a pause between, so the window's own requests always find a slot.
     pub fn watch_service(app: AppHandle) {
         let Some(Watch { target, until }) = app.state::<Updates>().watch.lock().ok().and_then(|mut watch| watch.take()) else { return };
         tauri::async_runtime::spawn(async move {
             loop {
-                let seen = read_status(&app, &target).await;
-                match after_read(seen, now_ms(), until) {
+                match after_read(read_status(&app, &target).await, now_ms(), until) {
                     Step::Done => return,
                     Step::ReadAgain => tokio::time::sleep(Duration::from_secs(1)).await,
                     Step::Record => {
