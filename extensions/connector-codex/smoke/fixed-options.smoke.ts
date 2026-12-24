@@ -171,7 +171,10 @@ try {
       let release!: () => void;
       const held = new Promise<void>((resolve) => { release = resolve; });
       (commands.options as ReturnType<typeof codexOptionDispatcher>).bindExclusive!(async (fn) => { await held; return fn(); });
-      (commands.options as ReturnType<typeof codexOptionDispatcher>).bindTrackedWrite!(async (_id, _value, fn) => { await held; return fn(); });
+      (commands.options as ReturnType<typeof codexOptionDispatcher>).bindTrackedWrite!(async (_id, _value, fn) => {
+        await held;
+        return fn({ unknown: () => {}, settled: () => {} });
+      });
       const before = updates().length;
       const pending = commands.dispatch({ target: "command", name: "permissions", args: "approval-policy on-request" });
       await new Promise((resolve) => setTimeout(resolve, 50));
