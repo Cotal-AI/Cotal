@@ -4,12 +4,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
-import { saveIdpSession, requestAccountMachine } from "@cotal-ai/auth";
+import { deleteIdpSession, saveIdpSession, requestAccountMachine } from "@cotal-ai/auth";
 import { remoteManagerClient, type ComputerVitals } from "@cotal-ai/manager";
+import { findMesh, recordMesh, removeMesh } from "@cotal-ai/workspace";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { queryDaemon } from "../daemon/client.js";
@@ -17,10 +18,14 @@ import { exchangeDesktopRequest } from "../daemon/desktop.js";
 import { accountComputerId, accountRecordDir } from "../daemon/account-identity.js";
 import { createAccountComputer } from "../daemon/account.js";
 import { createAccountReconciler } from "../daemon/account-reconcile.js";
-import { createHostedManagers } from "../daemon/manager.js";
 import { createServiceConnections } from "../daemon/service.js";
-import { recordMesh } from "@cotal-ai/workspace";
 import { captureNativeDaemonOutput } from "../daemon/native-log.js";
+import { createDiskFullState } from "../daemon/disk-state.js";
+import { createHostedManagers } from "../daemon/manager.js";
+import { createDaemonWorker } from "../daemon/worker.js";
+import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
+import { routeRequests } from "../daemon/worker-owner.js";
+import { DISCONNECT_REVIEW_OLD_SERVICE } from "../daemon/protocol.js";
 
 const root = mkdtempSync(join(tmpdir(), "dacct-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && !["COTAL_TELEMETRY", "COTAL_SKIP_CONNECTOR_SEED"].includes(key)) delete process.env[key];
@@ -114,7 +119,8 @@ const fixture = createServer((req, res) => {
     req.on("data", chunk => { body += String(chunk); });
     req.on("end", () => { assert.ok(Buffer.byteLength(body) <= 16384); registration = JSON.parse(body) as typeof registration; });
     puts++;
-    persistedBeforePut = readdirSync(join(machineHome, "daemon", "accounts"), { recursive: true }).some(path => String(path).endsWith("computer.json"));
+    const accounts = join(machineHome, "daemon", "accounts");
+    persistedBeforePut = existsSync(accounts) && readdirSync(accounts, { recursive: true }).some(path => String(path).endsWith("computer.json"));
     if (holdNext === "any") { heldReply = res; return; }
     if (mode !== 200 && mode !== 304) { if (retryAfter) res.setHeader("retry-after", retryAfter); res.writeHead(mode); res.end(JSON.stringify(refusal ?? {})); return; }
     res.end(JSON.stringify({ v: 1, machine: { id: machine[1], lastSeenAt: new Date().toISOString(), revision } })); return;
@@ -144,7 +150,6 @@ if (process.argv.includes("--account-record-isolation")) {
   fixture.closeAllConnections(); await new Promise<void>(resolve => fixture.close(() => resolve()));
   process.exit(0);
 }
-let daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome, log: line => process.stderr.write(`${line}\n`) });
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 function deferred() {
@@ -284,6 +289,170 @@ async function checkRecordIsolation(): Promise<void> {
     }
   } finally { second.closeAllConnections(); await new Promise<void>(resolve => second.close(() => resolve())); }
 }
+async function manualSpaceAccountRows() {
+  const scopedHome = mkdtempSync(join(root, "row-scope-"));
+  process.env.COTAL_HOME = scopedHome;
+  const other = createServer((_req, res) => { res.writeHead(404); res.end(); });
+  await new Promise<void>(resolve => other.listen(0, "127.0.0.1", resolve));
+  const otherIssuer = `http://127.0.0.1:${(other.address() as { port: number }).port}`;
+  const providerB = `${otherIssuer}/api/auth`;
+  const now = Date.now() / 1000;
+  const spaces = ["manual-a", "manual-b", "manual-unknown"];
+  const regression = process.argv.includes("--disconnect-current-custody");
+  let disconnects = 0;
+  let connectionCloses = 0;
+  const scopedRuntime = join(root, "row-rt");
+  mkdirSync(scopedRuntime, { mode: 0o700 });
+  const scopedPaths = daemonPathsFor(scopedHome, { XDG_RUNTIME_DIR: scopedRuntime });
+  let scoped: Awaited<ReturnType<typeof serveDaemon>> | undefined;
+  try {
+    saveIdpSession(scopedHome, idpUrl, { token: "fixture-session", sub: "owner", expiresAt: now + 3600 });
+    saveIdpSession(scopedHome, providerB, { token: "fixture-b", sub: "owner-b", expiresAt: now + 3600 });
+    for (const [space, provider] of [["manual-a", idpUrl], ["manual-b", providerB]] as const) {
+      recordMesh({ space, server: "nats://127.0.0.1:4222", root: scopedHome, mode: "user", origin: "manual", ts: new Date().toISOString(),
+        userAuth: { provider: "cotal", idp: { url: provider, issuer: new URL(provider).origin, audience: "fixture" } } });
+    }
+    recordMesh({ space: "manual-unknown", server: "nats://127.0.0.1:4222", root: scopedHome, mode: "open", origin: "manual", ts: new Date().toISOString() });
+    if (regression) {
+      const ownerKey = createHash("sha256").update(`${issuer}\0old-owner`).digest("hex");
+      writeFileSync(join(scopedHome, "space-catalogs.json"), JSON.stringify({ ver: 1, accounts: {
+        [ownerKey]: { idpUrl, issuer, sub: "old-owner", ownerKey, advertised: true },
+      } }));
+      recordMesh({ space: "manual-a", server: "nats://127.0.0.1:4222", root: scopedHome, mode: "user", origin: "catalog", catalogOwner: ownerKey,
+        catalogId: "retained-a", catalogRoot: scopedHome, ts: new Date().toISOString(), userAuth: { provider: "cotal", idp: { url: idpUrl, issuer, audience: "fixture" } } });
+      const currentOwner = createHash("sha256").update(`${issuer}\0owner`).digest("hex");
+      mkdirSync(join(scopedHome, "daemon"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(scopedHome, "daemon", "account-spaces.json"), JSON.stringify({ v: 1, spaces: {
+        "manual-b": { owner: createHash("sha256").update(`${otherIssuer}\0owner-b`).digest("hex"), id: "manual-b", revision: 1 },
+      } }), { mode: 0o600 });
+      recordMesh({ space: "manual-unknown", server: "nats://127.0.0.1:4222", root: scopedHome, mode: "user", origin: "catalog", catalogOwner: currentOwner,
+        catalogId: "same-provider", catalogRoot: scopedHome, ts: new Date().toISOString(), userAuth: { provider: "cotal", idp: { url: idpUrl, issuer, audience: "fixture" } } });
+    }
+    scoped = await serveDaemon({ paths: scopedPaths, version: "0.157.2", sessionDir: scopedHome,
+      worker: (opts, home, services, notify) => createDaemonWorker(DAEMON_OWNER_PROTOCOLS, {
+        opts, machineHome: home, services: regression ? { ...services, disconnect: async space => { connectionCloses++; return services.disconnect(space); } } : services,
+        notifyStatusWatchers: notify, diskFull: createDiskFullState(notify),
+        counters: { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0,
+          loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0,
+          serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0 },
+        createManagers: (...args) => {
+          const host = createHostedManagers(...args);
+          return { ...host, status: space => spaces.includes(space) ? { space, state: "answering", restarts: 0 } : host.status(space), ...(regression ? {
+            agents: async () => spaces.map(space => ({ space, state: "read" as const, observedAt: new Date().toISOString(), agents: [] })),
+            disconnect: async () => { disconnects++; return undefined; },
+          } : {}) };
+        },
+      }),
+    });
+    await until(() => scoped?.status().account?.accounts?.some(account => account.idpUrl === providerB && account.hostSupport === "unsupported") === true
+      && scoped?.status().account?.accounts?.some(account => account.idpUrl === idpUrl && account.hostSupport === "supported") === true, "both synthetic accounts are visible");
+    const reply = await queryDaemon({ paths: scopedPaths });
+    assert.ok(reply.ok && reply.result.account);
+    const status = reply.result.account;
+    if (regression) {
+      const rotated = status.spaces.find(row => row.space === "manual-a")?.provider;
+      const scope = { paths: scopedPaths };
+      const savedPath = join(scopedHome, "daemon", "account-spaces.json"), savedBefore = readFileSync(savedPath);
+      const readReview = async (space: string) => {
+        const review = await exchangeDesktopRequest(scope, { op: "service-disconnect-review", space });
+        assert.ok(review.ok && "result" in review && "agents" in review.result && Array.isArray(review.result.agents) && review.result.agents.length === 0, JSON.stringify(review));
+        assert.ok("custody" in review.result && typeof review.result.custody === "string" && /^[0-9a-f]{64}$/.test(review.result.custody));
+        return review.result.custody;
+      };
+      const noEffects = async (space: string, before: ReturnType<typeof findMesh>) => {
+        assert.equal(disconnects, 0, "Manager disconnect was never called");
+        assert.equal(connectionCloses, 0, "service disconnect was never called");
+        assert.deepEqual(findMesh(space), before, "the registration is still present and unchanged");
+        assert.deepEqual(readFileSync(savedPath), savedBefore, "the saved removal state is unchanged");
+        const after = await queryDaemon(scope);
+        assert.ok(after.ok && after.result.account?.spaces.some(row => row.space === space && row.observed === "connected"));
+      };
+      const space = "manual-unknown";
+      {
+        const custody = await readReview(space);
+        const old = findMesh(space)!;
+        const missing = await exchangeDesktopRequest(scope, { op: "service-disconnect", space, provider: idpUrl, reviewed: { agents: [] } });
+        assert.ok(!missing.ok && missing.error.code === "DISCONNECT_ACCOUNT_CHANGED");
+        await noEffects(space, old);
+        saveIdpSession(scopedHome, idpUrl, { token: "next-fixture-session", sub: "next-owner", expiresAt: now + 3600 });
+        const nextOwner = createHash("sha256").update(`${issuer}\0next-owner`).digest("hex");
+        recordMesh({ ...old, catalogOwner: nextOwner });
+        const before = await queryDaemon(scope);
+        assert.ok(before.ok && before.result.account?.spaces.some(row => row.space === space && row.provider === idpUrl));
+        const changed = findMesh(space);
+        const removal = await exchangeDesktopRequest(scope, { op: "service-disconnect", space, provider: idpUrl, reviewed: { agents: [], custody } });
+        console.log(`  COUNT same_provider_custody response=${JSON.stringify(removal)} managerDisconnects=${disconnects} serviceDisconnects=${connectionCloses}`);
+        assert.ok(!removal.ok && removal.error.code === "DISCONNECT_ACCOUNT_CHANGED");
+        await noEffects(space, changed);
+        assert.notEqual(await readReview(space), custody);
+      }
+      const custody = await readReview("manual-b");
+      assert.ok(status.spaces.some(row => row.space === "manual-b" && row.provider === providerB), "reviewed space belonged to the selected provider");
+      recordMesh({ space: "manual-b", server: "nats://127.0.0.1:4222", root: scopedHome, mode: "user", origin: "manual", ts: new Date().toISOString(),
+        userAuth: { provider: "cotal", idp: { url: idpUrl, issuer, audience: "fixture" } } });
+      const changed = findMesh("manual-b");
+      const removal = await exchangeDesktopRequest(scope, { op: "service-disconnect", space: "manual-b", provider: providerB, reviewed: { agents: [], custody } });
+      console.log(`  COUNT disconnect_custody rotated=${JSON.stringify(rotated)} removal=${JSON.stringify(removal)} effects=${disconnects}`);
+      assert.deepEqual([rotated, disconnects, !removal.ok && removal.error.code], [null, 0, "DISCONNECT_ACCOUNT_CHANGED"]);
+      await noEffects("manual-b", changed);
+      deleteIdpSession(scopedHome, idpUrl);
+      const signedOut = await queryDaemon(scope);
+      assert.ok(signedOut.ok);
+      assert.equal(signedOut.result.account?.spaces.find(row => row.space === "manual-a")?.provider, idpUrl, "the retained owner still has its provider when nobody is signed in there");
+      const unscoped = await exchangeDesktopRequest(scope, { op: "service-disconnect", space: "manual-b", reviewed: { agents: [] } });
+      assert.equal(unscoped.ok, true, JSON.stringify(unscoped));
+      assert.equal(disconnects, 1, "Home and older callers still disconnect without a provider");
+      assert.equal(connectionCloses, 1);
+      assert.equal(JSON.parse(readFileSync(savedPath, "utf8")).spaces["manual-b"].removedAt, 1);
+      return;
+    }
+    const a = status.accounts?.find(account => account.idpUrl === idpUrl);
+    const b = status.accounts?.find(account => account.idpUrl === providerB);
+    assert.equal(a?.hostSupport, "supported");
+    assert.equal(b?.hostSupport, "unsupported");
+    console.log(`  COUNT manual_space_account_rows a=${a?.spaces.map(row => row.space).join(",")} b=${b?.spaces.map(row => row.space).join(",")} global=${status.spaces.map(row => row.space).join(",")}`);
+    assert.deepEqual(a.spaces, status.spaces);
+    assert.deepEqual(b.spaces, status.spaces);
+    assert.deepEqual(status.spaces.map(row => row.space).sort(), [...spaces].sort());
+    assert.deepEqual(status.spaces.map(row => [row.space, row.provider, row.desired, row.observed]), [
+      ["manual-a", idpUrl, false, "connected"], ["manual-b", providerB, false, "connected"], ["manual-unknown", null, false, "connected"],
+    ]);
+  } finally {
+    await scoped?.close();
+    other.closeAllConnections();
+    await new Promise<void>(resolve => other.close(() => resolve()));
+    for (const space of spaces) removeMesh(space);
+    process.env.COTAL_HOME = machineHome;
+    rmSync(scopedHome, { recursive: true, force: true });
+  }
+}
+
+async function olderDisconnectWorker(): Promise<void> {
+  type Routing = Parameters<typeof routeRequests>[0];
+  const peer = { version: 5, pending: new Map(), channel: {
+    send: () => { assert.fail("a version-5 worker must not receive the scoped request"); },
+  } } as unknown as NonNullable<ReturnType<Routing["active"]>>;
+  const route = routeRequests({ active: () => peer, fenced: () => false, ready: () => true, retiring: new Set(),
+    status: () => { throw new Error("must refuse before reading status"); }, services: {} as Routing["services"] });
+  const replies: Parameters<Parameters<typeof route>[1]["write"]>[0][] = [];
+  await route({ v: 1, id: "old-worker", op: "service-disconnect", space: "manual-a", provider: idpUrl, reviewed: { agents: [] } }, {
+    write: async reply => { replies.push(reply); },
+  } as Parameters<typeof route>[1]);
+  const reply = replies[0];
+  assert.ok(reply && !reply.ok && reply.error.code === "UNKNOWN_OP" && reply.error.outcome === "refused");
+  assert.equal(reply.error.message, DISCONNECT_REVIEW_OLD_SERVICE);
+  console.log("ok a version-5 worker never receives a provider-scoped disconnect");
+}
+
+if (process.argv.includes("--manual-space-account-rows") || process.argv.includes("--disconnect-current-custody")) {
+  try {
+    await manualSpaceAccountRows();
+    if (process.argv.includes("--disconnect-current-custody")) await olderDisconnectWorker();
+  }
+  finally { fixture.closeAllConnections(); await new Promise<void>(resolve => fixture.close(() => resolve())); }
+  process.exit(0);
+}
+let daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome, log: line => process.stderr.write(`${line}\n`) });
 async function until(test: () => boolean, label: string, timeoutMs = 12_000) {
   const end = Date.now() + timeoutMs;
   while (!test() && Date.now() < end) await sleep(50);
@@ -351,6 +520,7 @@ async function checkRetryTimers() {
   console.log("ok live retry timers stay bounded during a held read and after invalid computer replies");
 }
 try {
+  await manualSpaceAccountRows();
   await until(() => gets > 0 && daemon.status().account?.desiredRevision === 1, "registered and applied complete desired set");
   assert.ok(persistedBeforePut);
   const initialRegistration = registration;

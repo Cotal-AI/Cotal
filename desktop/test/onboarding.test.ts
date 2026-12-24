@@ -54,13 +54,14 @@ test("Settings confirms a live disconnect whose refreshed status is not-requeste
 
 test("Settings reviews both spaces in one question and sends only the ids shown for each", async () => {
   const account = { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: ["team", "other"].map(space => ({ space, desired: true, observed: "connected" })) };
+  const custody = "a".repeat(64);
   let release!: () => void;
   const reading = new Promise<void>(resolve => { release = resolve; });
   const a = await app({ installed: true, count: 2, account,
     serviceControl: async request => {
       if (request.op === "service-disconnect-review") await reading;
       if (request.op === "service-disconnect-review") return { kind: "service-disconnect-review", space: request.space,
-        agents: request.space === "team" ? [{ id: "uid_writer", name: "Writer", application: "codex" }] : null };
+        ...(request.space === "team" ? { agents: [{ id: "uid_writer", name: "Writer", application: "codex" }], custody } : { agents: null }) };
       if (request.op === "service-disconnect") { account.spaces = account.spaces.filter(row => row.space !== request.space); return { state: "disconnected" }; }
     } });
   try {
@@ -81,8 +82,8 @@ test("Settings reviews both spaces in one question and sends only the ids shown 
     assert.equal(a.calls.filter(r => r.op === "service-disconnect").length, 0);
     await a.click("account-confirm");
     assert.deepEqual(structuredClone(a.calls.filter(r => r.op === "service-disconnect")), [
-      { op: "service-disconnect", space: "team", reviewed: { agents: ["uid_writer"] } },
-      { op: "service-disconnect", space: "other", reviewed: { agents: null } },
+      { op: "service-disconnect", space: "team", provider: COTAL_CLOUD_IDP, reviewed: { agents: ["uid_writer"], custody } },
+      { op: "service-disconnect", space: "other", provider: COTAL_CLOUD_IDP, reviewed: { agents: null } },
     ]);
   } finally { a.dom.window.close(); }
 });
@@ -107,10 +108,92 @@ test("Settings stops its disconnect sequence on a changed space and waits for an
     assert.equal(a.doc.activeElement, a.node("account-confirm-title"));
     await a.click("account-confirm");
     assert.deepEqual(structuredClone(a.calls.filter(r => r.op === "service-disconnect")), [
-      { op: "service-disconnect", space: "team", reviewed: { agents: [] } },
-      { op: "service-disconnect", space: "team", reviewed: { agents: ["uid_writer"] } },
-      { op: "service-disconnect", space: "other", reviewed: { agents: [] } },
+      { op: "service-disconnect", space: "team", provider: COTAL_CLOUD_IDP, reviewed: { agents: [] } },
+      { op: "service-disconnect", space: "team", provider: COTAL_CLOUD_IDP, reviewed: { agents: ["uid_writer"] } },
+      { op: "service-disconnect", space: "other", provider: COTAL_CLOUD_IDP, reviewed: { agents: [] } },
     ]);
+  } finally { a.dom.window.close(); }
+});
+
+for (const legacy of [true, false]) test(`Settings Disconnect scopes a ${legacy ? "legacy" : "current"} account frame by the provider of each space`, async () => {
+  const providerB = "https://second.example/api/auth";
+  const rows = ["team", "other", "unknown"].map((space, index) => ({ space, desired: false, observed: "connected",
+    ...(legacy ? {} : { provider: [COTAL_CLOUD_IDP, providerB, null][index] }) }));
+  const accountA = { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: legacy ? rows.slice(0, 2) : rows };
+  const accountB = { idpUrl: providerB, mode: "per-space", hostSupport: "unsupported", spaces: accountA.spaces };
+  const managers = rows.map(({ space }) => ({ space, state: "answering", instanceId: space, connectors: [{ state: "available" }] }));
+  const a = await app({ installed: true, homeStatus: { state: "ready", version: "test", managers, account: { ...accountA, spaces: rows, accounts: [accountA, accountB] } },
+    serviceControl: request => {
+      if (request.op === "spaces") return { signedInProviders: [COTAL_CLOUD_IDP, providerB], spaces: [
+        { space: "team", idp: COTAL_CLOUD_IDP, mode: "user" }, { space: "other", idp: legacy ? providerB : COTAL_CLOUD_IDP, mode: "user" },
+        { space: "unknown", ...(legacy ? {} : { idp: COTAL_CLOUD_IDP }), mode: "user" },
+      ] };
+      if (request.op === "service-disconnect-review") return { kind: "service-disconnect-review", space: request.space, agents: [] };
+    } });
+  try {
+    const shown = [...a.doc.querySelectorAll("#connected-spaces [data-space]")].map(row => row.getAttribute("data-space"));
+    assert.ok(shown.includes("other"), `Home keeps the other provider's space: ${shown.join(", ")}`);
+    if (!legacy) assert.ok(shown.includes("unknown"), `Home keeps the explicitly unknown space: ${shown.join(", ")}`);
+    await a.click("view-settings");
+    await a.click("settings-disconnect");
+    const listed = () => [...a.node("account-confirm-spaces").children].map(row => row.textContent?.split(":")[0]);
+    assert.deepEqual(listed(), ["team"], "A's question includes its own undesired space and excludes B and unknown");
+    await a.click("account-confirm");
+    assert.deepEqual(a.calls.filter(request => request.op === "service-disconnect").map(request => [request.space, request.provider]), [["team", COTAL_CLOUD_IDP]]);
+    const picker = a.node<HTMLSelectElement>("settings-account-picker");
+    picker.value = providerB;
+    picker.dispatchEvent(new a.dom.window.Event("change"));
+    await a.click("settings-disconnect");
+    assert.deepEqual(listed(), ["other"], "B's own question still offers its manually connected space");
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings Disconnect offers a legacy account row with no provider field or older map entry", async () => {
+  const provider = "https://cloud.cotal.ai/api/auth";
+  const account = { idpUrl: provider, mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] };
+  const a = await app({ installed: true, connected: true, account, serviceControl: request => {
+    if (request.op === "spaces") return { signedInProviders: [], spaces: [] };
+    if (request.op === "service-disconnect-review") return { kind: "service-disconnect-review", space: request.space, agents: [] };
+  } });
+  try {
+    await a.click("view-settings");
+    assert.equal(a.node<HTMLButtonElement>("settings-disconnect").disabled, false);
+    await a.click("settings-disconnect");
+    assert.deepEqual(a.calls.filter(request => request.op === "service-disconnect-review").map(request => request.space), ["team"]);
+  } finally { a.dom.window.close(); }
+});
+
+for (const mixed of [false, true]) test(`Settings Disconnect never offers a shared undesired legacy row with no provider evidence (${mixed ? "one account row, two signed-in providers" : "two account rows"})`, async () => {
+  const providerB = "https://second.example/api/auth";
+  const spaces = [{ space: "team", desired: false, observed: "connected" }];
+  const accountA = { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces };
+  const accountB = { ...accountA, idpUrl: providerB };
+  const managers = [{ space: "team", state: "answering", instanceId: "team", connectors: [{ state: "available" }] }];
+  const a = await app({ installed: true, homeStatus: { state: "ready", version: "test", managers, account: { ...accountA, accounts: mixed ? [accountA] : [accountA, accountB] } },
+    serviceControl: request => request.op === "spaces" ? { signedInProviders: [COTAL_CLOUD_IDP, providerB], spaces: [] } : undefined });
+  try {
+    await a.click("view-settings");
+    const disabledA = a.node<HTMLButtonElement>("settings-disconnect").disabled;
+    const picker = a.node<HTMLSelectElement>("settings-account-picker");
+    assert.ok([...picker.options].some(option => option.value === providerB));
+    picker.value = providerB; picker.dispatchEvent(new a.dom.window.Event("change"));
+    const disabledB = a.node<HTMLButtonElement>("settings-disconnect").disabled;
+    assert.deepEqual([disabledA, disabledB], [true, true]);
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings Disconnect reports a changed account and does not continue the reviewed list", async () => {
+  const account = { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: ["team", "other"].map(space =>
+    ({ space, provider: COTAL_CLOUD_IDP, desired: true, observed: "connected" })) };
+  const message = "This space is no longer confirmed for the selected account. Nothing was stopped or removed. Check your spaces again.";
+  const a = await app({ installed: true, count: 2, account, serviceControl: request => {
+    if (request.op === "service-disconnect-review") return { kind: "service-disconnect-review", space: request.space, agents: [] };
+    if (request.op === "service-disconnect") return { error: { code: "DISCONNECT_ACCOUNT_CHANGED", message } };
+  } });
+  try {
+    await a.click("view-settings"); await a.click("settings-disconnect"); await a.click("account-confirm");
+    assert.deepEqual(a.calls.filter(request => request.op === "service-disconnect").map(request => [request.space, request.provider]), [["team", COTAL_CLOUD_IDP]]);
+    assert.ok(a.node("account-outcome").textContent?.includes(message));
   } finally { a.dom.window.close(); }
 });
 // The Manager reason 0.184.1 records, word for word, on a computer with no npm.

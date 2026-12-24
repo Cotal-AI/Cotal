@@ -55,7 +55,7 @@ export type DesktopRequest =
   | { readonly op: "setup"; readonly space: string; readonly idp: string }
   | { readonly op: "connect-check" | "register" | "register-again" | "service-connect" | "service-status" | "manager-start"; readonly space: string }
   | { readonly op: "service-disconnect-review"; readonly space: string }
-  | { readonly op: "service-disconnect"; readonly space: string; readonly reviewed?: ReviewedServiceDisconnect }
+  | { readonly op: "service-disconnect"; readonly space: string; readonly reviewed?: ReviewedServiceDisconnect; readonly provider?: string }
   | { readonly op: "repair-plan"; readonly space?: string; readonly handover?: RepairHandover }
   | { readonly op: "repair-apply"; readonly digest: string; readonly consent: readonly RepairConsent[]; readonly space?: string; readonly handover?: RepairHandover }
   | { readonly op: "agent-app-sign-in-cancel"; readonly attempt: string }
@@ -75,10 +75,11 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("request must be an object");
   const o = value as Record<string, unknown>;
   if (o.op === "service-disconnect" || o.op === "service-disconnect-review") {
-    if (!isDaemonSpaceName(o.space) || Object.keys(o).some(key => key !== "op" && key !== "space" && !(key === "reviewed" && o.op === "service-disconnect"))) throw new Error("invalid space removal request");
-    if (o.reviewed === undefined) return { op: o.op, space: o.space };
-    if (!isReviewedServiceDisconnect(o.reviewed)) throw new Error("invalid space removal review");
-    return { op: "service-disconnect", space: o.space, reviewed: o.reviewed };
+    if (!isDaemonSpaceName(o.space) || Object.keys(o).some(key => key !== "op" && key !== "space" && !(o.op === "service-disconnect" && (key === "reviewed" || key === "provider")))) throw new Error("invalid space removal request");
+    if (o.op === "service-disconnect-review") return { op: o.op, space: o.space };
+    if (o.reviewed !== undefined && !isReviewedServiceDisconnect(o.reviewed)) throw new Error("invalid space removal review");
+    if (o.provider !== undefined && (typeof o.provider !== "string" || o.provider.length > 2048)) throw new Error("invalid disconnect provider");
+    return { op: o.op, space: o.space, ...(o.reviewed !== undefined ? { reviewed: o.reviewed } : {}), ...(o.provider !== undefined ? { provider: normalizeIdpUrl(o.provider) } : {}) };
   }
   if (o.op === "logout-repair") {
     if (Object.keys(o).length !== 3 || typeof o.idp !== "string" || o.idp.length > 2048 || !isFileAccessTargets(o.targets)) throw new Error("invalid file access repair");

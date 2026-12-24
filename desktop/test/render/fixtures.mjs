@@ -5186,6 +5186,25 @@ export const scenarios = [
       },
     };
   }),
+  (() => {
+    const message = "Cotal Cloud refused this computer. Cotal asks again by itself.";
+    const cloud = "https://cloud.cotal.ai/api/auth", other = "https://other.example/api/auth";
+    const account = (idpUrl, extra) => ({ idpUrl, sub: "account-owner", mode: "account", spaces: [], hostSupport: "supported", machineId: "fixture-machine", ...extra });
+    const accounts = [account(cloud, { message, cloud: { state: "retrying", reason: "refused", notice: message } }), account(other)];
+    return {
+      name: "settings-account-message-two-accounts",
+      state: { installed: true, signedIn: true, empty: true, signedInProviders: [cloud, other], account: { ...accounts[0], accounts } },
+      act: page => page.click("#view-settings"),
+      expect: async page => {
+        const paragraph = page.locator("#settings-account-message"), picker = page.locator("#settings-account-picker");
+        for (const [provider, shown] of [[cloud, message], [other, ""], [cloud, message]]) {
+          await picker.selectOption(provider);
+          assert.equal(await paragraph.textContent(), shown, `the sentence belongs to ${provider}`);
+          assert.equal(await paragraph.isHidden(), shown === "");
+        }
+      },
+    };
+  })(),
   { name: "settings-before-sign-in-tray", state: {}, act: page => page.evaluate(() => window.__emitTauri("desktop-open-settings", null)), expect: async page => {
     assert.equal(await page.locator("#settings-panel").isVisible(), true, "the tray's Settings opens Settings before sign-in");
     assert.match(await page.locator("#settings-versions").textContent(), /^App /);
