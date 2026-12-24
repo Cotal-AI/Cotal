@@ -39,6 +39,7 @@ import {
   setupSpaceStreams,
   type ControlEndpoint,
   type CommandState,
+  type EndpointReply,
   type EpPrincipal,
   type Presence,
   type Runtime,
@@ -342,7 +343,7 @@ const commandPrincipal = (row: Presence): EpPrincipal | undefined => row.card.ow
 async function queueCommand(mesh: Mesh, row: Presence, name: string, args: string): Promise<{ id?: string; label: string }> {
   const principal = commandPrincipal(row);
   if (!principal) return { label: "unaddressable" };
-  let queued;
+  let queued: EndpointReply;
   try { queued = await mesh.peer.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command", authority: "owner", args: { target: "command", name, args }, deadlineMs: 15_000 }); }
   catch (error) { return { label: `threw:${(error as Error).message}` }; }
   if (!queued.ok) return { label: `${queued.error.code}/${queued.error.outcome ?? "-"}` };

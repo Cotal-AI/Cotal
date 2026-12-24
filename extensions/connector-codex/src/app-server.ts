@@ -348,7 +348,8 @@ export class AppServerDriver extends EventEmitter {
    *  terminal for a turn we have not claimed is AMBIGUOUS — it may be the turn that request is
    *  about to name, whose notifications overtook its response. JSON-RPC does not order a
    *  notification after the response to a request in flight, so this cannot be assumed away. */
-  private readonly pendingStarts = new Set<number>(), late = new Map<number, (error: boolean) => void>();
+  private readonly pendingStarts = new Set<number>();
+  private readonly late = new Map<number, (error: boolean) => void>();
   /** The compaction this host asked for, until its turn is known. Codex runs a compaction as a turn
    *  of its own, but `thread/compact/start` answers `{}` without that turn's id (codex-cli 0.173.0),
    *  so the turn is claimed by what Codex reports in it: its `contextCompaction` item, which names
@@ -675,7 +676,7 @@ export class AppServerDriver extends EventEmitter {
     if (!this.threadId) throw new Error("thread not started");
     const choices = remember === undefined ? [] : Array.isArray(remember) ? remember : [remember], prior = choices.map(({ id }) => [id, this.chosenWidening.get(id)] as const);
     for (const choice of choices) this.chosenWidening.set(choice.id, choice.fields);
-    try { await this.request("thread/settings/update", { threadId: this.threadId, ...fields }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => error && this.restoreWidening(choices, prior) }); }
+    try { await this.request("thread/settings/update", { threadId: this.threadId, ...fields }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => { if (error) this.restoreWidening(choices, prior); } }); }
     catch (e) { if (e instanceof AppServerRpcError) this.restoreWidening(choices, prior); throw e; }
   }
   private restoreWidening(choices: readonly { id: string; fields: Record<string, unknown> }[], prior: readonly (readonly [string, Record<string, unknown> | undefined])[]): void { for (const [i, choice] of choices.entries()) if (this.chosenWidening.get(choice.id) === choice.fields) { const value = prior[i]![1]; value === undefined ? this.chosenWidening.delete(choice.id) : this.chosenWidening.set(choice.id, value); } }
@@ -752,7 +753,8 @@ export class AppServerDriver extends EventEmitter {
     const gen = ++this.generation;
     this.terminal = false;
     this.finalized = false;
-    this.threadId = undefined; this.late.clear();
+    this.threadId = undefined;
+    this.late.clear();
     this.threadBuild = undefined;
     this.serverBuild = undefined;
     this.threadProvider = undefined;
@@ -974,7 +976,8 @@ export class AppServerDriver extends EventEmitter {
     await this.applyModel(this.threadId, selection);
   }
   private async applyModel(threadId: string, { model, effort }: ModelSelection): Promise<void> {
-    const prior = this.selection, chosen = { model, effort }; this.selection = chosen;
+    const prior = this.selection, chosen = { model, effort };
+    this.selection = chosen;
     try { await this.request("thread/settings/update", { threadId, model, effort }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => { if (error && this.selection === chosen) this.selection = prior; } }); }
     catch (e) { if (e instanceof AppServerRpcError && this.selection === chosen) this.selection = prior; throw e; }
     this.startedModel = model;
@@ -1256,7 +1259,6 @@ export class AppServerDriver extends EventEmitter {
   // ---- JSON-RPC plumbing ---------------------------------------------------
 
   private consecutiveTimeouts = 0;
-
   /** Send one request; counted timeouts contribute to the unresponsive-child limit. */
   private request(method: string, params?: Record<string, unknown>, o: { timeoutMs?: number; counts?: boolean; late?: (error: boolean) => void } = {}): Promise<unknown> {
     const id = this.nextId++;
