@@ -9,7 +9,7 @@ import type { SavedTagCharge, SavedTagNative, TagSave, TagSaveWork } from "../sr
 import type { TagGate6Authority } from "../src/channel-tag-staging.js";
 import type { Registration, RegistrationAudit } from "../src/channel-tag-store.js";
 import type { StoredTagTerminal } from "../src/channel-tag-terminal.js";
-import { decide, decisionModule, fixture, fixtureAudit, person, pin, policyModule, reply, revision, type Creator, type Fixture,
+import { decide, decisionModule, fixture, fixtureAudit, person, pin, policyModule, reply, revision, silent, type Creator, type Fixture,
   type FixtureHead } from "./_channel-tag-decision-fixture.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -475,7 +475,7 @@ async function replacedAttempt(broker: HostedAuthFixture, account: HostedAuthAcc
       }
       return request.call(this, subject, data, options);
     };
-    try { assert.deepEqual(await f.call(person, "submit", "first", id, "7"), reply("first", "U")); }
+    try { assert.deepEqual(await f.call(person, "submit", "first", id, "7"), silent); }
     finally { nc.request = request; }
     assert.equal(withheld, 1);
     assert.deepEqual(await f.read(), before);
