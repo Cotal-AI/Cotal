@@ -354,6 +354,54 @@ try {
       await driver.stop();
     }
   }
+  for (const entry of ["set-option", "permissions"] as const) {
+    for (const prior of [false, true]) {
+      const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
+      const { driver } = await seat(policy);
+      const lane = new OptionLane({ runtime: { id: `fixed-options-stopped-${entry}-${prior}`, startedAt: 1 } });
+      let detach: (() => void) | undefined;
+      try {
+        await driver.start();
+        const commands = codexCommands(() => driver, undefined, undefined, policy);
+        detach = lane.attach(commands.options);
+        if (prior) {
+          if (entry === "set-option") await lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
+          else await runCommand(createCommandLane(commands, () => {}), "approval-policy on-request");
+        }
+        await driver.stop();
+        const beforeAttempt = updates().length;
+        const attempted = prior ? "untrusted" : "on-request";
+        const stopped = entry === "set-option"
+          ? await lane.setOption("approval-policy", attempted, { deadlineMs: 30_000, receivedAt: performance.now() })
+          : await runCommand(createCommandLane(commands, () => {}), `approval-policy ${attempted}`);
+        const noSend = updates().length === beforeAttempt;
+        await driver.start();
+        const replay = updates().slice(beforeAttempt);
+        const read = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
+        const approval = read.ok && read.data.supported ? read.data.options.find((option) => option.id === "approval-policy") : undefined;
+        const freshValue = prior ? "untrusted" : "on-request";
+        const beforeFresh = updates().length;
+        const fresh = entry === "set-option"
+          ? await lane.setOption("approval-policy", freshValue, { deadlineMs: 30_000, receivedAt: performance.now() })
+          : await runCommand(createCommandLane(commands, () => {}), `approval-policy ${freshValue}`);
+        const refusedAsExpected = "ok" in stopped
+          ? !stopped.ok && stopped.code === "unimplemented" && stopped.outcome === "not-executed"
+            && stopped.message === "the harness refused the write: the Codex app-server is not running"
+          : stopped.kind === "refused" && stopped.code === "failed-precondition"
+            && stopped.message === "the Codex app-server is not running";
+        const freshAccepted = "ok" in fresh ? fresh.ok : fresh.kind === "started";
+        check(`a ${entry} write while the driver is stopped directly keeps ${prior ? "the prior confirmed choice" : "no refused choice"}`,
+          noSend && refusedAsExpected
+          && isDeepStrictEqual(replay, prior ? [{ threadId: "t_fixed", approvalPolicy: "on-request" }] : [])
+          && approval?.unsettled === undefined && approval?.value === (prior ? "on-request" : "untrusted")
+          && freshAccepted && updates().length === beforeFresh + 1,
+          [stopped, replay, read, fresh, updates().slice(beforeFresh)]);
+      } finally {
+        detach?.();
+        await driver.stop();
+      }
+    }
+  }
   {
     const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
     const { driver } = await seat(policy);
@@ -400,9 +448,9 @@ try {
       const blocker = lane.runExclusive(async () => { entered(); await held; });
       await active;
       const commandLane = createCommandLane(commands, () => {});
+      const beforeDetach = updates().length;
       const result = runCommand(commandLane, "approval-policy on-request");
       await new Promise<void>((resolve) => setImmediate(resolve));
-      const beforeDetach = updates().length;
       detach();
       detach = undefined;
       const detachedState = await result;

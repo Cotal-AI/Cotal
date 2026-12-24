@@ -136,6 +136,13 @@ export class CompactRefused extends Error {
     this.name = "CompactRefused";
   }
 }
+/** A request the driver could not put on the app-server socket. */
+export class AppServerNotRunningError extends Error {
+  constructor() {
+    super("app-server not running");
+    this.name = "AppServerNotRunningError";
+  }
+}
 /** How long a native read waits for Codex: the native lane's own bound, so the read is given up
  *  when the lane gives up on it. */
 export const NATIVE_READ_TIMEOUT_MS = 10_000;
@@ -599,7 +606,10 @@ export class AppServerDriver extends EventEmitter {
       } });
       lifecycle?.settled();
     } catch (e) {
-      if (e instanceof AppServerRpcError) {
+      if (e instanceof AppServerNotRunningError) {
+        restoreWidening(this.chosenWidening, choices, prior);
+        lifecycle?.settled();
+      } else if (e instanceof AppServerRpcError) {
         restoreWidening(this.chosenWidening, choices, prior);
         lifecycle?.settled();
       } else lifecycle?.unknown();
@@ -1189,7 +1199,7 @@ export class AppServerDriver extends EventEmitter {
     const timeoutMs = o.timeoutMs ?? REQUEST_TIMEOUT_MS;
     return new Promise<unknown>((resolve, reject) => {
       if (!this.writeLine({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) }))
-        return reject(new Error("app-server not running"));
+        return reject(new AppServerNotRunningError());
       if (method === "turn/start") this.pendingStarts.add(id);
       if (method === COMPACT) this.compactClaim = { since: new Set() };
       const timer = setTimeout(() => {
