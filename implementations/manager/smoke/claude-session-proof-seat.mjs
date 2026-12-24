@@ -52,7 +52,7 @@ const picks = name.startsWith("picker-");
 const held = name === "late-start" || picks;
 const channelsOff = name.includes("no-channel");
 const commandReader = name.startsWith("idle-command-");
-const commandReaderHeld = name === "idle-command-late-no-channel";
+const commandReaderHeld = name === "idle-command-late-no-channel" || name === "idle-command-pending-unproved-no-channel";
 const readerGo = join(process.cwd(), `attach-reader-${name}`);
 
 if (!channelsOff) {

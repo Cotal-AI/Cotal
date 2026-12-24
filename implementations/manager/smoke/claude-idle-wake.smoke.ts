@@ -76,7 +76,7 @@ try {
   writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
   chmodSync(claude, 0o700);
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
-  const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel", "idle-command-late-no-channel", "idle-command-pending-no-channel"];
+  const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel", "idle-command-late-no-channel", "idle-command-pending-no-channel", "idle-command-pending-unproved-no-channel"];
   for (const name of names) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -138,15 +138,25 @@ try {
     type LiveAgent = { name: string; control?: Parameters<typeof controlWakeStatus>[0] };
     const liveAgents = (manager as unknown as { agents: Map<string, LiveAgent> }).agents;
     const started = new Map<string, Awaited<ReturnType<Manager["startAgent"]>>>();
-    for (const name of names.filter((item) => item !== "idle-command-late-no-channel" && item !== "idle-command-pending-no-channel"))
+    for (const name of names.filter((item) => item !== "idle-command-late-no-channel" && !item.startsWith("idle-command-pending-")))
       started.set(name, await manager.startAgent({ name, agent: "claude", events: false }));
     // Narrow stand-in at the Manager's protected outcome seam: the real scripted seat reaches its
     // input screen and keeps its attached reader, while this one read models a runtime whose outcome
     // is still pending at the Manager's deadline. No PTY confirmation timeout is changed or bypassed.
     const outcomeHost = manager as unknown as { awaitStartupOutcome(a: LiveAgent, ...rest: unknown[]): Promise<string> };
     const readOutcome = outcomeHost.awaitStartupOutcome.bind(manager);
-    outcomeHost.awaitStartupOutcome = async (agent, ...rest) => agent.name === "idle-command-pending-no-channel" ? "pending" : readOutcome(agent, ...rest);
-    try { started.set("idle-command-pending-no-channel", await manager.startAgent({ name: "idle-command-pending-no-channel", agent: "claude", events: false })); }
+    outcomeHost.awaitStartupOutcome = async (agent, ...rest) => {
+      if (agent.name === "idle-command-pending-unproved-no-channel") {
+        assert.ok(agent.control);
+        await reconcileControlWakeChannel(agent.control, false);
+        return "pending";
+      }
+      return agent.name === "idle-command-pending-no-channel" ? "pending" : readOutcome(agent, ...rest);
+    };
+    try {
+      for (const name of ["idle-command-pending-no-channel", "idle-command-pending-unproved-no-channel"])
+        started.set(name, await manager.startAgent({ name, agent: "claude", events: false }));
+    }
     finally { outcomeHost.awaitStartupOutcome = readOutcome; }
     const lateStart = manager.startAgent({ name: "idle-command-late-no-channel", agent: "claude", events: false });
     let beforeLateAttach: Awaited<ReturnType<typeof controlWakeStatus>> | undefined;
@@ -173,6 +183,7 @@ try {
     assert.equal(started.get("idle-command-drop-no-channel")?.ok, true);
     assert.equal(started.get("idle-command-late-no-channel")?.ok, true, "a reader that attaches inside the existing deadline keeps the seat");
     assert.equal(started.get("idle-command-pending-no-channel")?.ok, true, "a pending startup keeps its prior behavior instead of claiming Channels are off");
+    assert.equal(started.get("idle-command-pending-unproved-no-channel")?.ok, true, "a pending startup with neither path stays running without being called proved");
 
     for (const name of names.slice(0, 4)) assert.ok(await until(() => row(name)?.status === "idle", 10_000), `${name} is idle`);
     await sent("idle-command-no-channel", "one idle message");
@@ -235,6 +246,15 @@ try {
     const pendingWake = await controlWakeStatus(pendingControl);
     assert.equal(pendingWake.channelActive, true, "pending did not establish a final Channel state");
     assert.equal(pendingWake.commandReaderAttached, true);
+    const unproved = managerView.list().find((item) => item.name === "idle-command-pending-unproved-no-channel")!;
+    assert.equal(unproved.startupDiagnostics?.startupOutcome, "pending");
+    assert.equal(unproved.startupDiagnostics?.commandReaderAttached, false);
+    assert.match(unproved.startupDiagnostics?.commandReaderReason ?? "", /proof was not taken/);
+    const unprovedControl = managerView.agents.get("idle-command-pending-unproved-no-channel")?.control;
+    assert.ok(unprovedControl);
+    const unprovedWake = await controlWakeStatus(unprovedControl);
+    assert.equal(unprovedWake.channelActive, false);
+    assert.equal(unprovedWake.commandReaderAttached, false);
     writeFileSync(join(root, "drop-reader-idle-command-drop-no-channel"), "");
     assert.ok(await until(() => readerGone("idle-command-drop-no-channel"), 10_000), "the command server observes its reader leave");
     const dropped = managerView.agents.get("idle-command-drop-no-channel")!;

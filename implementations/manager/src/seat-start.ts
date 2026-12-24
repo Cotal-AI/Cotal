@@ -200,6 +200,10 @@ export class SeatStart {
     managed.startupDiagnostics = this.startupDiagnostics(startup, wake);
     const updateError = channelUpdate && "error" in channelUpdate ? channelUpdate.error : undefined;
     if (updateError) managed.startupDiagnostics.commandReaderReason = updateError;
+    if (startup === "pending") {
+      managed.startupDiagnostics.commandReaderReason = "startup outcome is pending, so idle-wake startup proof was not taken";
+      return undefined;
+    }
     if (!updateError && (startup !== "ready" || wake?.commandReaderAttached)) return undefined;
     const reason = updateError ? `the connector did not accept the startup Channel state: ${updateError}`
       : wake?.commandReaderReason ?? "the command reader did not attach before the startup bound ended";
