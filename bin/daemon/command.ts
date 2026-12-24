@@ -236,10 +236,6 @@ async function runningAgentNames(paths: DaemonPaths, home: string | undefined): 
   return names;
 }
 
-function sameNames(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((name, index) => name === right[index]);
-}
-
 /** Turn off automatic start and stop the recorded service. Files, sign-in and spaces stay. */
 async function stop(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
@@ -255,33 +251,34 @@ async function stop(args: ParsedArgs): Promise<void> {
     ] }));
     return;
   }
+  // What will stop is shown when it can be read. A list that cannot be read never keeps the service running.
   const shown = await runningAgentNames(paths, home);
-  if (shown === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry once it can be read` });
-  if (values.yes !== true && (!process.stdout.isTTY || !process.stdin.isTTY)) {
-    const listed = shown.length ? ` Stopping the background service also stops these: ${shown.join(", ")}.` : "";
-    throw new CommandFailure("refused", "USAGE_INVALID", `There is no terminal to ask.${listed} Confirm with --yes; nothing was stopped`);
-  }
-  if (shown.length && values.yes !== true) {
+  const agents = shown === undefined ? "Cotal could not read which agents are running; any that are stop with the background service."
+    : shown.length ? `Stopping the background service also stops these: ${shown.join(", ")}.` : undefined;
+  if (values.yes !== true && (!process.stdout.isTTY || !process.stdin.isTTY))
+    throw new CommandFailure("refused", "USAGE_INVALID", `There is no terminal to ask.${agents ? ` ${agents}` : ""} Confirm with --yes; nothing was stopped`);
+  if (agents && values.yes !== true) {
     const { createInterface } = await import("node:readline/promises");
     const io = createInterface({ input: process.stdin, output: process.stdout });
-    const answer = (await io.question(`Stopping the background service also stops these: ${shown.join(", ")}. Their managers are asked to stop. Stop it? [y/N] `)).trim().toLowerCase();
+    const answer = (await io.question(`${agents} Stop it? [y/N] `)).trim().toLowerCase();
     io.close();
     if (answer !== "y" && answer !== "yes") {
-      writeResult(presentation, { command: "daemon stop", target: { unit: plan.unit }, result: { state: "not-stopped", agents: shown } }, () => ({ sections: [
+      writeResult(presentation, { command: "daemon stop", target: { unit: plan.unit }, result: { state: "not-stopped", agents: shown ?? null } }, () => ({ sections: [
         { title: "Not stopped", blocks: [{ kind: "lines", lines: [{ text: "Nothing was stopped.", tone: "hint" }] }] },
       ] }));
       return;
     }
   }
-  if (values.yes === true && shown.length) process.stderr.write(`Stopping these: ${shown.join(", ")}.\n`);
-  const fresh = await runningAgentNames(paths, home);
-  if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry once it can be read` });
-  if (!sameNames(shown, fresh)) throw new CommandFailure("refused", "CONFLICT", `the running agents changed to: ${fresh.length ? fresh.join(", ") : "none"}. Nothing was stopped`, { remedy: "run the stop again so it names the current agents" });
-  const result = await stopInstalled(paths, home, fresh, () => runningAgentNames(paths, home));
-  writeResult(presentation, { command: "daemon stop", target: { unit: result.unit }, result: { ...result, state: "stopped", agents: fresh } }, () => ({ sections: [
+  if (values.yes === true && agents) process.stderr.write(shown ? `Stopping these: ${shown.join(", ")}.\n` : `${agents}\n`);
+  const { autostart, unconfirmed, ...stopped } = await stopInstalled(paths, home);
+  const left = [
+    ...(autostart === "off" ? [] : [{ text: "Automatic start could not be turned off, so the service may start again by itself.", tone: "waiting" as const }]),
+    ...(unconfirmed.length ? [{ text: `These spaces' agent hosts did not confirm that they stopped: ${unconfirmed.join(", ")}.`, tone: "waiting" as const }] : []),
+  ];
+  writeResult(presentation, { command: "daemon stop", target: { unit: stopped.unit }, result: { ...stopped, state: "stopped", agents: shown ?? null, autostart, unconfirmed } }, () => ({ sections: [
     { title: "Stopped", blocks: [
-      { kind: "fields", rows: [["Service", result.unit]] },
-      { kind: "lines", lines: [{ text: `The background service is stopped. Start it again with ${codeSpan(daemonCommandCopy("start", home))}. Nothing was removed.`, tone: "hint" }] },
+      { kind: "fields", rows: [["Service", stopped.unit]] },
+      { kind: "lines", lines: [...left, { text: `The background service is stopped. Start it again with ${codeSpan(daemonCommandCopy("start", home))}. Nothing was removed.`, tone: "hint" }] },
     ] },
   ] }));
 }

@@ -301,6 +301,7 @@ export function nativeStub(scenario) {
         state.stopRequestedAt ??= Date.now();
         if (state.stopNoReply) throw new Error("The daemon client exited without a result.");
         if (state.stopRefusal) return { v: 1, event: "result", ok: false, error: state.stopRefusal };
+        if (state.stopUnread && request.confirm !== true) return ok({ state: "needs-confirm", agents: [], lines: [], unread: true });
         const lines = state.confirmLines ?? (state.confirmNames ?? []).map((label) => ({ id: label, label, kind: String(label).endsWith("'s agent host") ? "host" : "agent" }));
         const ids = lines.map((line) => line.id);
         if (request.confirm !== true || JSON.stringify(request.agents) !== JSON.stringify(ids)) return ok({ state: "needs-confirm", agents: lines.map((line) => line.label), lines, ...(state.servicePortrait?.heldAgents ? { heldAgents: state.servicePortrait.heldAgents } : {}) });
@@ -4647,6 +4648,21 @@ export const scenarios = [
   }, expect: async page => {
     assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }, { op: "stop", confirm: true, agents: [] }]);
     assert.equal(await page.locator("#service-confirmation").isVisible(), false);
+    await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
+  } },
+  { name: "service-stop-agents-unread", state: { installed: true, connected: true, signedIn: true, stopUnread: true,
+    servicePortrait: { availability: "unknown", version: "0.185.3", kind: "app", own: true, agents: null },
+  }, act: async page => {
+    await page.click("#view-settings");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service could not be read.");
+    await page.click("#stop-service");
+    await page.getByRole("heading", { name: "Stop the background service?" }).waitFor();
+    assert.equal(await page.locator("#service-confirm-copy").textContent(), "Cotal couldn\u2019t check which agents are running. Any that are will stop.");
+    assert.equal(await page.locator("#service-confirm-agents li").count(), 0);
+  }, expect: async page => {
+    await page.click("#service-confirm");
+    await page.locator("#settings-panel").waitFor({ state: "hidden" });
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }, { op: "stop", confirm: true, agents: [] }]);
     await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
   } },
   { name: "service-stop-distinct-hosts", state: { installed: true, connected: true, signedIn: true, confirmLines: [

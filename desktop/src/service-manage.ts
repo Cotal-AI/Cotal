@@ -108,11 +108,20 @@ export function stopAsk(lines: readonly Pick<ServiceLine, "kind">[]): string {
   return "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:";
 }
 
+/** The question's sentence when the running agents could not be read. The person can still go ahead. */
+export const AGENTS_UNREAD = "Cotal couldn\u2019t check which agents are running. Any that are will stop.";
+
 export function stopPreviewCopy(result: Record<string, unknown>, lines: readonly ServiceLine[]): string {
+  if (result.unread === true) return AGENTS_UNREAD;
   if (!("heldAgents" in result)) return stopAsk(lines);
   const held = readHeld(result.heldAgents);
   const copy = lines.length || !heldBlocksNone(held) ? stopAsk(lines) : held.state === "unknown" ? "No agents are listed." : "";
   return [copy, runningHeldNote(held)].filter(Boolean).join(" ");
+}
+
+/** What a finished stop still has to say. */
+export function stoppedNotice(result: Record<string, unknown>): string {
+  return "autostart" in result ? "The background service is stopped. Cotal couldn\u2019t turn off automatic start, so it may start again by itself." : "";
 }
 
 /** A heading points at its confirmation's sentence while that sentence warns, so the warning is read with the heading. */
@@ -202,7 +211,7 @@ type Deps = {
 
 let deps: Deps | undefined;
 let portrait: ServicePortrait | undefined;
-let review: { op: "restart" | "remove-service"; lines: ServiceLine[]; generation: number; held?: Held; running?: boolean } | undefined;
+let review: { op: "restart" | "remove-service"; lines: ServiceLine[]; generation: number; held?: Held; running?: boolean; unread?: boolean } | undefined;
 let readError: string | undefined;
 let outcome: { sentence: string; label: string; fix: ServiceFix | null } | undefined;
 let stopSentence: string | undefined;
@@ -286,7 +295,7 @@ function paint(): void {
     node("service-manage-held").hidden = !reviewNote;
     const ask = ASK[review.op];
     node("service-manage-title").textContent = ask.title;
-    const asked = review.op !== "restart" ? ask.copy
+    const asked = review.unread ? AGENTS_UNREAD : review.op !== "restart" ? ask.copy
       : review.running && review.lines.length === 0 && held?.state === "unknown" ? "No agents are listed." : restartAsk(review.lines, held);
     node("service-manage-copy").textContent = asked;
     node("service-manage-copy").hidden = !asked;
@@ -322,9 +331,10 @@ function paint(): void {
 /** Stop and Start for this panel. Undefined until the portrait has been read. */
 export function servicePowerShown(): { stop: boolean; start: boolean } | undefined {
   if (stopSentence !== undefined || checking || readError !== undefined) return { stop: false, start: false };
-  if (!portrait || review || outcome || offeredFix()) return portrait ? { stop: false, start: false } : undefined;
-  const manageable = portrait.own && portrait.kind !== null && portrait.identityKnown !== false && (portrait.availability === "running" || portrait.availability === "stopped");
-  return { stop: manageable && portrait.availability === "running", start: manageable && portrait.availability === "stopped" };
+  if (!portrait || review || outcome) return portrait ? { stop: false, start: false } : undefined;
+  // Stop needs neither the list of agents nor an answer from the service.
+  const manageable = portrait.own && portrait.kind !== null && portrait.identityKnown !== false;
+  return { stop: portrait.busy === true || manageable && (portrait.availability === "running" || portrait.availability === "unknown"), start: manageable && portrait.availability === "stopped" };
 }
 
 function syncPowerButtons(): void {
@@ -409,8 +419,9 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
     const next = acceptedLines(result);
     if (next) {
       if (generation !== serviceGeneration) return;
-      review = { op, lines: next, generation, ...(portrait?.availability === "running" ? { running: true, held: review?.held ?? portrait.heldAgents } : {}) };
-      if (portrait && replaceable(portrait)) { portrait = withLines(portrait, next); refreshedLines = next; refreshes++; }
+      const unread = result.unread === true;
+      review = { op, lines: next, generation, ...(unread ? { unread } : {}), ...(portrait?.availability === "running" ? { running: true, held: review?.held ?? portrait.heldAgents } : {}) };
+      if (portrait && !unread && replaceable(portrait)) { portrait = withLines(portrait, next); refreshedLines = next; refreshes++; }
       outcome = undefined;
       paint();
       node("service-manage-title").focus();

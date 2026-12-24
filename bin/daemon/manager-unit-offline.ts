@@ -1,5 +1,6 @@
 import { lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { homeCotalDir, spaceFromSegment } from "@cotal-ai/workspace";
 import { readHostedAgents } from "./agents.js";
 import type { DaemonPaths } from "./endpoint.js";
@@ -55,6 +56,30 @@ export function offlineManagerInventory(paths: DaemonPaths, home: string, allowU
 
 export async function stopIndependentManagers(paths: DaemonPaths, home?: string): Promise<void> {
   await withUnits(paths, home, async (_space, unit) => unit.stopUnit(), process.platform !== "linux");
+}
+
+/** Stop every retained Manager because a person stopped the service. One that does not stop within `graceMs` has its process ended.
+ *  Returns the spaces whose Manager is not confirmed gone, so one that cannot be read never keeps the others running. */
+export async function endIndependentManagers(paths: DaemonPaths, daemonHome: string | undefined, graceMs: number): Promise<string[]> {
+  if (!supportsIndependentManagers) return [];
+  const home = daemonHome ?? homeCotalDir();
+  const dir = join(home, "daemon");
+  if (!lstatSync(dir, { throwIfNoEntry: false })) return [];
+  const left = await Promise.all(readdirSync(dir, { withFileTypes: true }).map(async entry => {
+    const space = entry.isDirectory() ? spaceFromSegment(entry.name) : undefined;
+    if (!space) return [];
+    let unit: Awaited<ReturnType<typeof findManagerUnit>>;
+    try { unit = await findManagerUnit(home, space, paths, process.platform !== "linux"); }
+    catch { return [space]; }
+    if (!unit) return [];
+    const timer = new AbortController();
+    try {
+      const stopped = unit.stopUnit().then(() => true, () => false);
+      const inTime = await Promise.race([stopped, delay(graceMs, false, { signal: timer.signal })]);
+      return inTime || await unit.end() ? [] : [space];
+    } finally { timer.abort(); unit.release(); }
+  }));
+  return left.flat();
 }
 
 export async function stopIndependentManager(paths: DaemonPaths, home: string, space: string, local: boolean, expected: ManagerInvocation): Promise<void> {

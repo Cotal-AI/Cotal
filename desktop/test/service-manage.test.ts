@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DaemonRefusal } from "../src/model.ts";
-import { nextAgentFix, portraitFix, restartAsk, serviceFix, servicePortraitCopy, serviceSentence, type ServicePortrait } from "../src/service-manage.ts";
+import { nextAgentFix, portraitFix, restartAsk, serviceFix, servicePortraitCopy, serviceSentence, stoppedNotice, stopPreviewCopy, type ServicePortrait } from "../src/service-manage.ts";
 
 const own = (over: Partial<ServicePortrait> = {}): ServicePortrait => ({ availability: "running", version: "0.185.3", kind: "app", own: true, agents: [], ...over });
 
@@ -77,6 +77,17 @@ test("restart says what is true for agents and for agent hosts, and that convers
   assert.equal(restartAsk([{ kind: "host" }]), "These agent hosts stop, and they start again with the background service:");
   assert.equal(restartAsk([{ kind: "agent" }, { kind: "host" }]), "Restarting can interrupt work in progress. Some agents may lose their conversation history. Agent hosts restart with the service. Affected agents and hosts:");
   assert.equal(restartAsk([]), "No agents are running.");
+});
+
+test("a stop whose agents could not be read says so and never says that none are running", () => {
+  const unread = "Cotal couldn\u2019t check which agents are running. Any that are will stop.";
+  assert.equal(stopPreviewCopy({ state: "needs-confirm", agents: [], lines: [], unread: true }, []), unread);
+  assert.equal(stopPreviewCopy({ state: "needs-confirm", agents: [], lines: [] }, []), "No agents are running.");
+});
+
+test("a finished stop says when automatic start stayed on", () => {
+  assert.equal(stoppedNotice({ state: "stopped", unit: "service" }), "");
+  assert.match(stoppedNotice({ state: "stopped", unit: "service", autostart: "on" }), /may start again by itself/);
 });
 
 test("one failure code maps to one fixing button", () => {
