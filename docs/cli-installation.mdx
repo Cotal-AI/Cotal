@@ -380,7 +380,7 @@ that it couldn’t check the updater. A Linux app runtime without that updater s
 
 A Linux app package installed before it carried the system updater cannot update itself: Settings says this build cannot update
 itself, and `cotal update --self` refuses and changes nothing. Install the newest Cotal package once yourself, with
-`sudo apt install ./<file>.deb` or `sudo dnf install ./<file>.rpm`. If that package carries the updater, installing it turns on
+`sudo apt install ./<file>.deb` or `sudo dnf install ./<file>.rpm`. Packages from 0.224.7 carry the updater, and installing one turns on
 a daily system timer. From then on, updates install automatically by default, whether or not the app is open. On an RPM system,
 this also needs `dnf` to resolve to `dnf5` and report a DNF5 version (see below). The timer runs once a day, up to an hour after
 midnight at random, and a run missed while the computer was off happens when it starts again. An administrator's mask on the
