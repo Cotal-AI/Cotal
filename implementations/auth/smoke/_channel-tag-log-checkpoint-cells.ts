@@ -10,7 +10,7 @@ import type { RequestLogLimits } from "../src/channel-tag-log-proof.js";
 import { recoverChannelTagEntries, type ChannelTagAppendResult, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
 import { decodeCheckpoint, encodeCheckpoint, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
-import { decide, fixture, openConnection, operationId, person, pin, policyModule, reply, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, openConnection, operationId, person, pin, policyModule, reply, type Fixture, type FixtureHead } from "./_channel-tag-decision-fixture.js";
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { eventHeader } from "./_channel-tag-saved-request.js";
@@ -245,7 +245,14 @@ async function oneCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccou
     await appendControl(f.pinnedStore);
     const before = await f.pinnedStore.read();
     assert(before);
+    assert.equal((await f.manager.streams.getMessage(f.stream, { seq: 1 }))?.seq, 1);
+    assert.equal((await f.manager.streams.getMessage(f.stream, { seq: before.revision }))?.seq, before.revision);
     assert.equal(await f.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "moved");
+    assert.equal(await f.manager.streams.getMessage(f.stream, { seq: 1 }), null);
+    assert.equal(await f.manager.streams.getMessage(f.stream, { seq: before.revision }), null);
+    const checkpoint = await f.manager.streams.getMessage(f.stream, { seq: before.revision + 1 });
+    assert.equal(checkpoint?.seq, before.revision + 1);
+    assert.equal(checkpoint?.header?.get(eventHeader)?.split(":", 1)[0], "checkpoint");
     const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
     assert.deepEqual(await other.read(), { ...before, revision: before.revision + 1 });
     const retained = await kinds(f);
@@ -343,6 +350,8 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.equal(await pinnedChannelTagAuthority(await policyModule.pinChannelTagSpace(second))?.inspectSaveAttempt?.(ticket), "stored");
   } finally { await f.close(); }
 
+  await saveAfterCheckpoint(broker, account);
+
   const excluded = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 10 });
   try {
     const { f: overtaken } = excluded;
@@ -398,6 +407,32 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
     } finally { await recovered.f.close(); }
   }
   await openRowSlots(broker, account);
+}
+
+async function saveAfterCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 9, capacity: 8 });
+  try {
+    assert(policyModule && f.pinnedStore);
+    await forceCheckpoint(f);
+    const first = await firstRetained(f);
+    assert.equal(first.kind, "checkpoint");
+    const original = await f.register(person, "7"), basis = await pin(f);
+    assert(basis);
+    assert.equal((await decide(f, original, basis)).kind, "stored");
+    const retained = await kinds(f);
+    assert.deepEqual(retained.result, ["checkpoint", "registration", "prepare-save", "save"]);
+    assert.equal(retained.state.first_seq, first.position);
+    const second = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
+    const snapshot = await second.read();
+    assert(snapshot);
+    const terminal = snapshot.head.registrations[original.key]?.terminal;
+    assert.equal(terminal?.kind, "stored");
+    assert.equal(terminal?.kind === "stored" ? terminal.savedRevision : undefined, "8");
+    assert.equal(((snapshot.head as FixtureHead).policy as { revision?: string }).revision, "8");
+    const ticket = { key: original.key, attempt: original.attempt, basis: basis.position };
+    const pinned = await policyModule.pinChannelTagSpace(second);
+    assert.equal(await pinnedChannelTagAuthority(pinned)?.inspectSaveAttempt?.(ticket), "stored");
+  } finally { await f.close(); }
 }
 
 async function retainedAccounting(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -1573,7 +1608,7 @@ export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAc
   return [
     ["a compact log admits more completed work than its retained limit", () => continuingLog(broker, account)],
     ["a checkpoint preserves the head and becomes the first retained record", () => oneCheckpoint(broker, account)],
-    ["a stored result and its owner remain proved across a checkpoint", () => savedResult(broker, account)],
+    ["a save is stored before and after a checkpoint, and its result and owner stay proved", () => savedResult(broker, account)],
     ["missing removal and retained accounting keep the next checkpoint bounded", async () => {
       await retainedAccounting(broker, account);
       await oneMissedRemoval(broker, account);
@@ -1649,10 +1684,102 @@ async function secondRegistrationBytes(broker: HostedAuthFixture, account: Hoste
   }
 }
 
+type SavedDigitResult = {
+  kind: string;
+  reason?: string;
+  saves: number;
+  revision?: string;
+  assignments: number;
+  head: FixtureHead;
+};
+
+async function savedDigitRun(broker: HostedAuthFixture, account: HostedAuthAccount, maxHeadBytes: number,
+  tag: string, rules: typeof neutralSave.rules, goOn: boolean,
+): Promise<SavedDigitResult> {
+  const { f } = await effectFixture(broker, account, { ...neutralSave, rules }, { maxHeadBytes, maxRetainedMessages: 14 });
+  try {
+    assert(policyModule);
+    await f.editPolicy({ revision: "9" });
+    const original = await f.register(person, "9", tag, operation(230));
+    const connections = [f.writer.nc, f.inspector.nc], requests = connections.map(connection => connection.request);
+    let saves = 0;
+    connections.forEach((connection, index) => {
+      const request = requests[index];
+      assert(request);
+      connection.request = function(subject, data, options) {
+        if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("save:")) saves++;
+        return request.call(this, subject, data, options);
+      };
+    });
+    let decision: Awaited<ReturnType<typeof decide>>;
+    try { decision = await decide(f, original, await pin(f)); }
+    finally { connections.forEach((connection, index) => { connection.request = requests[index]!; }); }
+    const after = await f.read(), head = after.head, policy = head.policy as { revision?: string; assignments?: unknown[] };
+    const terminal = head.registrations[original.key]?.terminal;
+    assert(terminal);
+    if (goOn) await savedDigitContinues(f, original.key, policy.revision, terminal);
+    return { kind: decision.kind, reason: "reason" in decision ? decision.reason : undefined, saves,
+      revision: policy.revision, assignments: policy.assignments?.length ?? 0, head };
+  } finally { await f.close(); }
+}
+
+async function savedDigitContinues(f: Fixture, key: string, revision: string | undefined,
+  terminal: NonNullable<FixtureHead["registrations"][string]["terminal"]>,
+) {
+  assert(policyModule);
+  const second = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
+  const checkpoints = new Set<number>();
+  let controls = 0;
+  while (checkpoints.size < 2) {
+    assert(controls++ < 64);
+    await appendControl(second);
+    const first = await firstRetained(f);
+    if (first.kind === "checkpoint") checkpoints.add(first.position);
+  }
+  const final = await second.read();
+  assert(final);
+  assert(final.head.fence > 9);
+  assert.equal(((final.head as FixtureHead).policy as { revision?: string }).revision, revision);
+  assert.deepEqual(final.head.registrations[key]?.terminal, terminal);
+}
+
+function savedDigitLimit(head: FixtureHead, stream: string) {
+  assert(head.now !== null);
+  const largest = 9007199254740991, x = (length: number) => "x".repeat(length);
+  const registrations = Object.entries(head.registrations);
+  assert.equal(registrations.length, 1);
+  assert.equal(registrations.filter(([, row]) => row.terminal === undefined && row.stop === undefined).length, 0);
+  const widest = { ...head, fence: largest, horizon: largest, floor: head.now, lastTime: head.now };
+  const id = `${head.incarnation}:${x(36)}`, key = registrations[0]![0];
+  const marker = { kind: "prepare-save", epoch: largest, ref: x(36), terminalId: x(36), digest: x(64), position: largest, id } as const;
+  const body = JSON.stringify({ v: 1, before: { position: largest, id, digest: x(64), revision: "10", floor: widest.floor },
+    rows: [{ attempt: x(36), key, epoch: largest, slots: 0, marker,
+      recovery: { ...marker, kind: "recovery" }, cleanup: true }], head: widest });
+  const header = ["NATS/1.0", `Nats-Expected-Stream: ${stream}`, `Nats-Expected-Last-Subject-Sequence: ${largest}`,
+    `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, `Cotal-Tag-Transition: checkpoint:${largest}`,
+    "Nats-Rollup: sub", "", ""].join("\r\n");
+  return Buffer.byteLength(body) + 128 + Buffer.byteLength(header);
+}
+
+async function savedDigit(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const tag = `${"a".repeat(64)}:${"b".repeat(64)}`;
+  const rules: typeof neutralSave.rules = [{ id: "01", record: neutralSave.rules[0].record.replace("team:eng", tag) }];
+  const roomy = await savedDigitRun(broker, account, 512 * 1024, tag, rules, false);
+  assert.deepEqual({ kind: roomy.kind, saves: roomy.saves, revision: roomy.revision }, { kind: "stored", saves: 1, revision: "10" });
+  const limit = savedDigitLimit(roomy.head, `KV_cotal_tag_operations_${account.space}`);
+  const exact = await savedDigitRun(broker, account, limit, tag, rules, true);
+  assert.deepEqual({ kind: exact.kind, saves: exact.saves, revision: exact.revision }, { kind: "stored", saves: 1, revision: "10" });
+  const under = await savedDigitRun(broker, account, limit - 1, tag, rules, true);
+  assert.deepEqual({ kind: under.kind, reason: under.reason, saves: under.saves, revision: under.revision, assignments: under.assignments },
+    { kind: "stopped", reason: "K", saves: 0, revision: "9", assignments: 0 });
+}
+
 export function laterCheckpointCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
   return [
     ["restored files before a checkpoint refuse and files after it continue", () => restoredCheckpoint()],
     ["a lost checkpoint acknowledgement is moved only when the read proves it", () => lostCheckpointAck(broker, account)],
     ["a registration at the exact size limit gets its checkpoint, and one byte less sends nothing", () => checkpointSize(broker, account)],
+    ["a save at the exact size limit is stored with a longer revision, one byte less refuses the save, and the log goes on after both",
+      () => savedDigit(broker, account)],
   ] as const;
 }
