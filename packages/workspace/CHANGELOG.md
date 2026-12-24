@@ -1,5 +1,13 @@
 # @cotal-ai/workspace
 
+## 0.224.7
+
+### Patch Changes
+
+- Updated dependencies [ccfecbc]
+  - @cotal-ai/core@0.224.7
+  - @cotal-ai/owner-session@0.224.7
+
 ## 0.224.6
 
 ### Patch Changes
