@@ -80,7 +80,7 @@ const SITES: Readonly<Record<string, Site>> = {
       "managerCallerPermissions", "runMediatorGrants", "teardownPermissions",
     ],
   },
-  "packages/core/src/request-account.ts": { kind: "serve", uses: ["epServeSubscribeRows"] },
+  "packages/core/src/request-account.ts": { kind: "serve", uses: ["epServeSubscribeRows"], inline: true },
   "packages/core/src/registry-contract.ts": { kind: "contract", uses: [], inline: true },
   "packages/core/src/run-driver-grants.ts": { kind: "permissionsFor", uses: ["epDescribeAllGrantRow", "epRequestGrantRows", "runMediatorGrants"] },
   "packages/core/src/run-submission-client.ts": { kind: "contract", uses: ["epRequestSubject"] },
