@@ -1,5 +1,29 @@
 # cotal-ai
 
+## 0.226.0
+
+### Minor Changes
+
+- 52f1d63: On Windows, running agents keep running when Repair makes this copy of Cotal run the background service. If a space’s agent host can’t keep its agents through the move, Repair still says which agents stop and asks first. On every system, if the background service was stopped when you approved the move and starts again before it, Repair stops nothing and asks you to look at the new plan.
+
+### Patch Changes
+
+- 9cd365f: One damaged space registration no longer stops `cotal daemon service-disconnect` and Cotal Desktop from disconnecting the other spaces on a computer. This started in 0.225.0. Settings → Disconnect leaves out a space whose own registration is damaged, because Cotal can't tell which account it belongs to. Remove on Home still works for it.
+- 1344451: On Linux, `cotal daemon status` now gives the command that fixes the problem when the background service can't make its private copy of Cotal because other accounts can write to one of the installed folders. A global install with pnpm 11 sometimes leaves such a folder.
+- Updated dependencies [9f4407f]
+- Updated dependencies [b559c93]
+  - @cotal-ai/core@0.226.0
+  - @cotal-ai/cli@0.226.0
+  - @cotal-ai/manager@0.226.0
+  - @cotal-ai/connector-core@0.226.0
+  - @cotal-ai/workspace@0.226.0
+  - @cotal-ai/auth@0.226.0
+  - @cotal-ai/delivery@0.226.0
+  - @cotal-ai/registry@0.226.0
+  - @cotal-ai/runtime@0.226.0
+  - @cotal-ai/owner-session@0.226.0
+  - @cotal-ai/seat@0.226.0
+
 ## 0.225.0
 
 ### Minor Changes
