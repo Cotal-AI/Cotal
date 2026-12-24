@@ -335,7 +335,8 @@ function countDelivered(marker: string): number {
 
 const commandLabel = (state: CommandState): string => "code" in state ? `${state.kind}/${state.code}` : state.kind;
 const commandPrincipal = (row: Presence): EpPrincipal | undefined => {
-  const principal = parsePrincipalKey(row.card.id);
+  // Static/dev seats use their bare actor id on presence, under DEV_OWNER on principal routes.
+  const principal = parsePrincipalKey(row.card.id) ?? { owner: DEV_OWNER, actor: row.card.id };
   return principal && row.lifecycleUid && row.runtime
     ? { ...principal, uid: row.lifecycleUid, runtimeId: row.runtime.id }
     : undefined;
@@ -780,7 +781,7 @@ try {
         }, 20_000);
         const current = rosterRow(mesh, seat);
         const afterCommand = current ? await queueCommand(mesh, current, "model", "fake-model medium") : { label: "unaddressable" };
-        const afterCommandFinished = current && await until(async () => await commandState(mesh, current, afterCommand.id) === "started", 15_000);
+        const afterCommandFinished = current !== undefined && await until(async () => await commandState(mesh, current, afterCommand.id) === "started", 15_000);
         const samePid5 = appServerInfo()?.pid === beforeProc.pid;
         check(
           "in-flight-native-command-latches-swap-until-settled",

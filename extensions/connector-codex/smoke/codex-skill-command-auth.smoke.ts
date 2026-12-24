@@ -709,13 +709,24 @@ try {
     child.kill("SIGTERM");
     await Promise.race([exited, sleep(5_000)]);
     if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; }
-    const lockedEnv = { ...hostEnv(bearerFile, sentinelFile), COTAL_MODEL_POLICY: "reviewer" };
+    const lockedUid = mintLifecycleUid();
+    const lockedWho = { ...W.cody, uid: lockedUid };
+    ledger.set(lockedUid, lockedWho);
+    await provisionAgentDurables(provisioner, { owner: A, actor: "cody", lifecycleUid: lockedUid }, { durableMembership: false });
+    writeFileSync(bearerFile, await bearer(lockedWho), { mode: 0o600 });
+    const lockedEnv = hostEnv(bearerFile, sentinelFile);
+    const lockedMaterial = writeLaunchMaterial({
+      servers,
+      userAuth: { owner: A, actor: "cody", sentinelCredsPath: sentinelFile, bearerCmd: [process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile] },
+      fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] },
+    });
+    Object.assign(lockedEnv, { COTAL_LAUNCH_MATERIAL: lockedMaterial, COTAL_LIFECYCLE_UID: lockedUid, COTAL_MODEL_POLICY: "reviewer" });
     host = spawn(tsx, [join(repo, "extensions/connector-codex/src/host-main.ts")], { cwd: work, env: lockedEnv, stdio: ["ignore", "pipe", "pipe"] });
     host.stdout?.on("data", (c) => hostOut.push(String(c)));
     host.stderr?.on("data", (c) => hostOut.push(String(c)));
-    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
-    const lockedPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.status === "idle");
-    if (lockedPresence?.runtime) cody = { owner: A, actor: "cody", uid: W.cody.uid, runtimeId: lockedPresence.runtime.id };
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === lockedUid && p.status === "idle"), 20_000);
+    const lockedPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === lockedUid && p.status === "idle");
+    if (lockedPresence?.runtime) cody = { owner: A, actor: "cody", uid: lockedUid, runtimeId: lockedPresence.runtime.id };
     const lockedList = await call("commands");
     const lockedCommands = lockedList.ok && lockedList.value.ok ? (lockedList.value.data as { commands?: CommandEntry[] }).commands : undefined;
     check("a modelPolicy seat's real commands endpoint does not advertise model or permissions",
@@ -733,7 +744,7 @@ try {
   }
   for (const stop of stops.reverse()) await stop().catch(() => {});
   mock.closeAllConnections();
-  mock.close();
+  await new Promise<void>((resolve) => mock.close(() => resolve()));
   await killAndAwaitExit(broker);
   rmSync(dir, { recursive: true, force: true });
   releaseBroker();
