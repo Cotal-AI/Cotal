@@ -864,8 +864,8 @@ async function nativeRuntimeMode(paths: DaemonPaths, home: string | undefined) {
   let runtimeNotice = linked ? linkedRuntimeNotice : undefined;
   if (entry && linked !== "unsupported" && readReceipt(paths)) {
     notifySystemdStartup("Preparing the Linux daemon owner runtime");
-    const reason = await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2), linked === "pnpm");
-    runtimeNotice = reason ? refusedRuntimeCopy(reason) : undefined;
+    const refused = await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2), linked === "pnpm");
+    runtimeNotice = refused ? refusedRuntimeCopy(refused.message) : undefined;
   } else if (linked === "unsupported") {
     runtimeNotice = refusedRuntimeCopy("unrecognized virtual store layout.");
   }

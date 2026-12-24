@@ -2,15 +2,26 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { codeSpan, executionIdentity, shellPath } from "@cotal-ai/workspace";
+import { safeDiagnostic } from "./manager-unit-log.js";
 import { pnpmRuntimeRoot } from "./pnpm-runtime.js";
 
 export const linkedRuntimeNotice = "This installation keeps its dependencies outside the Cotal package. The background service runs without the rolling worker, so an update restarts the service and its hosted Managers.";
 
-/** Why the service has no private copy of its runtime. When other accounts can write to the refused path, the notice says how to fix it. */
-export function refusedRuntimeCopy(reason: string): string {
+/** Whether this account owns `path` and gave others write access to it. A link's own mode means nothing, and chmod would follow it. */
+function openToOthers(path: string): boolean {
+  try {
+    const info = lstatSync(path);
+    return !info.isSymbolicLink() && (info.mode & 0o022) !== 0 && info.uid === process.getuid?.();
+  } catch { return false; }
+}
+
+/** Why the service has no private copy of its runtime. When others can write to the refused path, the notice gives the
+ *  command that fixes it, but only for a path it shows unchanged: a shortened or redacted one could name another folder. */
+export function refusedRuntimeCopy(error: string): string {
+  const reason = safeDiagnostic(error).replace(/\s+/g, " ").trim().slice(0, 500) || "unknown retention error";
   const notice = `${linkedRuntimeNotice} Private runtime copy refused: ${reason}`;
-  const path = /^unprotected execution entry: (\/.+)$/.exec(reason)?.[1];
-  if (!path || ((lstatSync(path, { throwIfNoEntry: false })?.mode ?? 0) & 0o022) === 0) return notice;
+  const path = reason === error ? /^unprotected execution entry: (\/\P{C}+)$/u.exec(reason)?.[1] : undefined;
+  if (!path || !openToOthers(path)) return notice;
   return `${notice}. Other accounts can write to it. Run ${codeSpan(`chmod go-w ${shellPath(path)}`)}. The service makes its private copy the next time it starts.`;
 }
 
