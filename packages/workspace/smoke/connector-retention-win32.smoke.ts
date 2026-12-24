@@ -263,7 +263,7 @@ try {
       assert.deepEqual(readFileSync(record), kept);
       assert.equal(workspace.connectorConfigDir(), selected);
     });
-    await cell("W18 a saved snapshot another account can write is not restored", () => {
+    await cell("W18 a saved snapshot is not restored when another account can write it or a file in it", () => {
       const previousConfig = process.env.XDG_CONFIG_HOME!;
       process.env.XDG_CONFIG_HOME = join(root, "restore");
       const config = join(process.env.XDG_CONFIG_HOME, "cotal"), saved = join(config, ".update-snapshot-W18"), users = "*S-1-5-32-545";
@@ -277,13 +277,13 @@ try {
         }
         workspace.writeUpdateRecovery({ previous: "1.0.0", target: "2.0.0", installed: "2.0.0", phase: "paused", snapshot: saved, reason: "smoke" });
         release = workspace.claimUpdateClosureAccess(true);
-        for (const open of [saved, join(saved, "seed"), join(saved, "extensions")]) {
+        for (const open of [saved, ...["seed", "extensions"].flatMap(name => [join(saved, name), join(saved, name, "stamp")])]) {
           if (native) execFileSync("icacls", [open, "/grant", `${users}:(M)`]);
           else writable = open;
           try { assert.throws(restore, /not private: .*lets another account write/, open); }
           finally {
             writable = undefined;
-            if (native) execFileSync("icacls", [open, "/remove:g", users]);
+            if (native && existsSync(open)) execFileSync("icacls", [open, "/remove:g", users]);
           }
           assert.deepEqual([stamps(config), stamps(saved)], [["live", "live"], ["saved", "saved"]], open);
           assert.equal(workspace.readUpdateRecovery()?.renames, undefined, open);

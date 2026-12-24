@@ -1006,7 +1006,8 @@ export function copyConnectorTree(source: string, destination: string, mode = 0,
     cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, ...(include ? { filter: include } : {}) });
     return;
   }
-  checkWindowsCopyEntries(source, include);
+  const gap = windowsTreeWriterGap(source, include);
+  if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}`);
   const junctions: { target: string; path: string }[] = [];
   cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, filter: (path, copy) => {
     if (include && !include(path)) return false;
@@ -1021,28 +1022,29 @@ export function copyConnectorTree(source: string, destination: string, mode = 0,
   for (const { target, path } of junctions) symlinkSync(target, path, "junction");
 }
 
-function checkWindowsCopyEntries(source: string, include?: (path: string) => boolean): void {
+/** The first entry in `source` that another account could write or replace. Links are read, not followed. Windows only. */
+export function windowsTreeWriterGap(source: string, include?: (path: string) => boolean): { path: string; reason: string } | undefined {
   const started = process.env.COTAL_CONNECTOR_COPY_TIMING === "1" ? performance.now() : undefined;
   let entries = 0;
   let batch: { path: string; link: boolean }[] = [];
+  let gap: ReturnType<typeof localWriterGapBatchWin32>;
   const verify = () => {
-    if (!batch.length) return;
-    const gap = localWriterGapBatchWin32(batch);
-    if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}`);
+    if (batch.length) gap ??= localWriterGapBatchWin32(batch);
     batch = [];
   };
   // Verify a directory before entering it. Non-directory siblings can share one native query.
   const walk = (path: string): void => {
-    if (include && !include(path)) return;
+    if (gap || include && !include(path)) return;
     const stat = lstatSync(path);
     entries++;
     batch.push({ path, link: stat.isSymbolicLink() });
     if (stat.isDirectory() || batch.length === 32) verify();
-    if (stat.isDirectory()) for (const name of readdirSync(path)) walk(join(path, name));
+    if (stat.isDirectory() && !gap) for (const name of readdirSync(path)) walk(join(path, name));
   };
   walk(source);
   verify();
   if (started !== undefined) console.error(`Windows connector ACL check (${basename(source)}): ${entries} entries in ${Math.round(performance.now() - started)} ms`);
+  return gap;
 }
 
 function removeRetiredConnectorTree(path: string): void {
