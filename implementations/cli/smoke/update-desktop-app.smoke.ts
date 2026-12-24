@@ -120,6 +120,17 @@ try {
   assert.match(flat(late.stderr), /background service still runs 9\.9\.8/);
   assert.doesNotMatch(flat(late.stdout), /Updated Cotal/);
 
+  // A service that never answers is not a success either.
+  const quiet = run({ ...tree("quiet", "darwin"), platform: "darwin", service: "" });
+  assert.equal(quiet.status, 3, quiet.stderr);
+  assert.match(flat(quiet.stderr), /the background service did not answer; the update is not confirmed/);
+  assert.doesNotMatch(flat(quiet.stdout), /Updated Cotal/);
+
+  // With no service set up there is nothing to wait for: the installed app is the result.
+  const alone = run({ ...tree("alone", "darwin"), platform: "darwin", service: "none" });
+  assert.equal(alone.status, 0, alone.stderr);
+  assert.match(flat(alone.stdout), /Updated Cotal to 9\.9\.9\. No background service is set up\./);
+
   // Two callers at once run one update and both report it.
   const pair: Cell = { ...tree("pair", "darwin"), platform: "darwin", hold: join(root, "pair-release") };
   const callers = [start(pair), start(pair)];
