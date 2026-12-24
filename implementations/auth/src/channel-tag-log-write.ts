@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 import { appendRequestLog, ChannelTagStoreUnavailable, checkpointFits, checkpointRequestLog, readRequestLog, terminalFits,
   type LogBinding, type RequestLogHistory } from "./channel-tag-log-broker.js";
 import { logDigest, rawTagPolicy, validateLogTerminal } from "./channel-tag-log-records.js";
@@ -7,7 +6,7 @@ import { operationStamp } from "./channel-tag-input.js";
 import { liveFloor, recoveryRows, type ChannelTagAppendResult, type Recovery, type Registration, type RegistrationSnapshot } from "./channel-tag-store.js";
 import type { TagGate6Authority, TagPrerequisiteGenerations } from "./channel-tag-staging.js";
 import { tagPolicyRevision, verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
-import { auditRecord, decodeAuditRecord, encodeAuditRecord, putAuditRecord, readAuditArchive, type TagAuditRecord } from "./channel-tag-audit-archive.js";
+import { auditRecord, encodeAuditRecord, putAuditRecord, readAuditArchive, type TagAuditRecord } from "./channel-tag-audit-archive.js";
 import { publicTagSaveAudit } from "./channel-tag-save-records.js";
 
 const ownMarkers = new WeakMap<LogBinding, { attempt: string; markerId: string }>();
