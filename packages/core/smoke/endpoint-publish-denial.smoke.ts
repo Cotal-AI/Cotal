@@ -261,7 +261,7 @@ try {
   const originalPublish = callerNc.publish.bind(callerNc);
   callerNc.publish = ((subject, data, opts) => {
     const parsed = parseEpSubject(subject);
-    if (parsed?.endpoint === "manager" && (parsed.command === "describe" || parsed.command === "turn-pending")) resolvedOrder.push(parsed.command);
+    if (parsed?.plane === "request" && parsed.endpoint === "manager" && (parsed.command === "describe" || parsed.command === "turn-pending")) resolvedOrder.push(parsed.command);
     return originalPublish(subject, data, opts);
   }) as NatsConnection["publish"];
   const pinnedResolved = await ep.invokeService("manager", "turn-pending", {}, { instanceId: IID, target: { mode: "self" }, deadlineMs: 4000 });

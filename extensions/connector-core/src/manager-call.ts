@@ -113,7 +113,7 @@ export class AgentManagerCalls {
   async staticSelfInvoke(
     command: string,
     args: Record<string, unknown> | undefined,
-    opts: Parameters<CotalEndpoint["invokeService"]>[3],
+    opts: NonNullable<Parameters<CotalEndpoint["invokeService"]>[3]>,
   ): Promise<EpAttributedReply> {
     const pinnedInstanceId = staticSelfManagerInstance(this.config, BASELINE_LIFECYCLE_ENDPOINT, command, opts.target, opts.instanceId);
     const launchLocal = command === "stop" || command === "spawn" || command === "define-persona";
