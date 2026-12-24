@@ -1255,8 +1255,10 @@ export class SeatStart {
           return { ok: false, error };
         }
       }
-      // An input screen without the prompt allows a plain launch, but mesh traffic cannot wake it.
-      if (!onceTask && connector.idleWakeNeedsConfirmed !== undefined && runtime.reportsStartupOutcome) {
+      // The legacy declaration reports the unavailable idle wake but preserves the successful launch.
+      // A connector with another path can instead require that the ready launch prove that path.
+      const idleWakeRequirement = connector.idleWakeNeedsConfirmed ?? connector.idleWakeProofRequired;
+      if (!onceTask && idleWakeRequirement !== undefined && runtime.reportsStartupOutcome) {
         const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
         if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
         if (startup === "failed" || startup === "exited") {
@@ -1266,8 +1268,14 @@ export class SeatStart {
           await hooks?.onOutcome?.({ kind: "failed", data: { error } });
           return { ok: false, error };
         }
-        const wakeRefusal = await this.recordIdleWake(managed, startup, launchedAt, readinessTimeoutMs, hooks);
-        if (wakeRefusal) return wakeRefusal;
+        if (connector.idleWakeNeedsConfirmed !== undefined && startup === "ready") {
+          managed.startupNotice = connector.idleWakeNeedsConfirmed;
+          console.error(`! ${name}: ${connector.idleWakeNeedsConfirmed}`);
+        }
+        if (connector.idleWakeNeedsConfirmed === undefined) {
+          const wakeRefusal = await this.recordIdleWake(managed, startup, launchedAt, readinessTimeoutMs, hooks);
+          if (wakeRefusal) return wakeRefusal;
+        }
       }
       if (managed.launch.carried) {
         const refused = await this.sessionRecovery.refuseCarriedFork(managed, readinessTimeoutMs);

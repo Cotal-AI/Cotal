@@ -197,7 +197,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   // mod when its reader attaches; the one wake policy chooses that route over the channel.
   supportsTurnRelay: true,
   onceNeedsConfirmed: "its startup did not show channels on (Claude's development-channels prompt and its notice that server:cotal messages reach the session)",
-  idleWakeNeedsConfirmed: "channels are off for this session, so startup needs an attached command reader to wake it while idle",
+  idleWakeProofRequired: "channels are off for this session, so startup needs an attached command reader to wake it while idle",
   turnFrameLimit: HOOK_CONTEXT_CHARS,
   launchHint: "press Enter at the dev-channels prompt", // Claude Code opens on that one-time gate
   // `--opt resume=` renders a bare `--resume`, which opens Claude's session picker; the session joins
