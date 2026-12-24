@@ -11,12 +11,19 @@
  * charge is held until the upload's buffers are released: an upload that is committing stays charged,
  * and counted, until its commit settles. So overlapping commits cannot refill the bound while earlier
  * buffers are still held. A chunk that carries no byte makes no progress and is refused.
+ *
+ * An upload too large to hold is streamed: each full block goes to the store as it fills, and only the tail and
+ * a running hash stay here. It counts as an upload, and for the space's storage limits, but not for the bound
+ * on bytes held in memory. Its own bound is {@link STREAM_WINDOW_BYTES}. The sweep asks {@link StagingLedger.holds}
+ * before it removes an upload's blocks.
  */
-import { ARTIFACT_MAX_STAGED_BYTES, ARTIFACT_MAX_STAGED_UPLOADS, ARTIFACT_STAGE_TTL_MS } from "@cotal-ai/core";
+import { createHash, type Hash } from "node:crypto";
+import { ARTIFACT_MAX_STAGED_BYTES, ARTIFACT_MAX_STAGED_UPLOADS, ARTIFACT_STAGE_TTL_MS, artifactSendMs } from "@cotal-ai/core";
 import type { Caller } from "./artifact-index.js";
 
 /** One upload: its declared metadata, the blocks staged so far, and where it stands. */
 export interface StagedUpload {
+  id: string;
   caller: Caller;
   name: string;
   mediaType: string;
@@ -25,6 +32,8 @@ export interface StagedUpload {
   /** The store's block size when the upload began, already checked when the store was resolved. The
    *  upload is framed by this value to the end, whatever happens to the daemon's store set meanwhile. */
   blockBytes: number;
+  /** Present on a streamed upload. `blocks` then stays empty. */
+  streamed?: StreamedState;
   /** Full storage blocks, then the tail block filled to `tailFill`. */
   blocks: Buffer[];
   tail: Buffer | undefined;
@@ -36,8 +45,34 @@ export interface StagedUpload {
 
 const sameCaller = (a: Caller, b: Caller): boolean => a.owner === b.owner && a.actor === b.actor && a.uid === b.uid;
 
+/** What this daemon keeps of an upload whose blocks go to the store as they fill. */
+export interface StreamedState {
+  /** Over the bytes so far. */
+  hash: Hash;
+  /** How many full blocks were handed out to be written. */
+  written: number;
+  /** The write of block 0, while it is on its way. */
+  first?: Promise<void>;
+  /** The bytes of the writes that have not settled. */
+  unsettled: number;
+  /** The bytes of the chunks that wait for block 0 before they are taken. */
+  waiting: number;
+  /** The first write that failed. */
+  failure?: { error: unknown };
+  /** Called when the last write on its way settles. */
+  idle?: () => void;
+}
+/** One full block of a streamed upload, for the store. */
+export interface StreamedBlock { index: number; bytes: Buffer }
+/** The most bytes of one streamed upload that may wait for the store's answer: blocks on their way, and chunks that
+ *  wait for block 0. It does not bound the requests no handler has begun with. A client that sends its next chunk
+ *  after the answer to the one before has at most one chunk there. */
+export const STREAM_WINDOW_BYTES = 16 * 1024 * 1024;
+/** The longest a timer can wait. */
+const TIMER_MAX_MS = 2 ** 31 - 1;
+
 /** Why an upload cannot take a chunk, or `undefined` when it can. */
-export type AppendRefusal = "out-of-order" | "empty" | "too-large";
+export type AppendRefusal = "out-of-order" | "empty" | "too-large" | "too-fast";
 
 /** The staged uploads of one daemon, and the charge each caller lifecycle holds. */
 export class StagingLedger {
@@ -45,6 +80,8 @@ export class StagingLedger {
   private readonly open = new Map<string, StagedUpload>();
   /** Uploads whose commit has started and not settled: not addressable by id, still charged. */
   private readonly committing = new Set<StagedUpload>();
+  /** Streamed uploads with a write that has not settled, whether or not the upload has ended. */
+  private readonly writing = new Set<StagedUpload>();
 
   constructor(private readonly ttlMs = ARTIFACT_STAGE_TTL_MS) {}
 
@@ -64,20 +101,36 @@ export class StagingLedger {
     for (const s of [...this.open.values(), ...this.committing]) sums.set(s.caller.owner, (sums.get(s.caller.owner) ?? 0) + s.size);
   }
 
-  /** Why `caller` may not stage `size` more bytes, or `undefined` when it may. */
-  refusal(caller: Caller, size: number): string | undefined {
-    const { uploads, bytes } = this.chargeOf(caller);
+  /** Whether `uploadId` is open or committing here, so that its blocks in the store are still wanted, or has a
+   *  write on its way, which could land after a removal. */
+  holds(uploadId: string): boolean {
+    return this.open.has(uploadId) || [...this.committing, ...this.writing].some((s) => s.id === uploadId);
+  }
+
+  /** Why `caller` may not stage `size` more bytes, or `undefined` when it may. A streamed upload is held to the
+   *  number of uploads only. */
+  refusal(caller: Caller, size: number, streamed: boolean): string | undefined {
+    const charged = this.charged(caller), uploads = new Set([...charged, ...[...this.writing].filter((s) => sameCaller(s.caller, caller))]).size;
+    const bytes = charged.reduce((n, s) => n + (s.streamed === undefined ? s.size : 0), 0);
     if (uploads >= ARTIFACT_MAX_STAGED_UPLOADS)
       return `you already have ${uploads} uploads staged or committing, the most one lifecycle may hold; commit or let one lapse first`;
-    if (bytes + size > ARTIFACT_MAX_STAGED_BYTES)
+    if (!streamed && bytes + size > ARTIFACT_MAX_STAGED_BYTES)
       return `staging ${size} more bytes would put you over ${ARTIFACT_MAX_STAGED_BYTES} staged bytes; nothing was staged`;
     return undefined;
   }
 
-  begin(uploadId: string, upload: Omit<StagedUpload, "blocks" | "tail" | "tailFill" | "received" | "nextSeq" | "timer">): void {
-    const timer = setTimeout(() => this.drop(uploadId), this.ttlMs);
+  begin(uploadId: string, upload: Omit<StagedUpload, "id" | "streamed" | "blocks" | "tail" | "tailFill" | "received" | "nextSeq" | "timer">, streamed: boolean): void {
+    this.open.set(uploadId, {
+      ...upload, id: uploadId, ...(streamed ? { streamed: { hash: createHash("sha256"), written: 0, unsettled: 0, waiting: 0 } } : {}),
+      blocks: [], tail: undefined, tailFill: 0, received: 0, nextSeq: 0, timer: this.lapse(uploadId, streamed ? upload.size : 0),
+    });
+  }
+
+  /** Drop `uploadId` when its time is over. A streamed upload also has the time that sending its bytes may take. */
+  private lapse(uploadId: string, streamedBytes: number): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => this.drop(uploadId), Math.min(this.ttlMs + artifactSendMs(streamedBytes), TIMER_MAX_MS));
     timer.unref?.();
-    this.open.set(uploadId, { ...upload, blocks: [], tail: undefined, tailFill: 0, received: 0, nextSeq: 0, timer });
+    return timer;
   }
 
   /** The open upload `uploadId` owned by `caller`, or `undefined` (another caller's reads as unknown). */
@@ -97,25 +150,82 @@ export class StagingLedger {
 
   /** Why `bytes` cannot be appended at `seq`, or `undefined` when it can. Nothing is changed. */
   appendRefusal(s: StagedUpload, seq: number, bytes: Uint8Array, maxChunk: number): AppendRefusal | undefined {
+    if (s.streamed !== undefined && tooFast(s.streamed, bytes.byteLength)) return "too-fast";
     if (seq !== s.nextSeq) return "out-of-order";
     if (bytes.byteLength === 0) return "empty";
     if (bytes.byteLength > maxChunk || s.received + bytes.byteLength > s.size) return "too-large";
     return undefined;
   }
 
-  /** Copy `bytes` into the upload's storage blocks. The caller checked {@link appendRefusal}. */
-  append(s: StagedUpload, bytes: Uint8Array): void {
+  /** Copy `bytes` into the upload's storage blocks. The caller checked {@link appendRefusal}. Returns the blocks
+   *  of a streamed upload that this filled, for the caller to write. The last one is full too: it is cut to size. */
+  append(s: StagedUpload, bytes: Uint8Array): StreamedBlock[] {
+    const full: StreamedBlock[] = [];
+    s.streamed?.hash.update(bytes);
     let at = 0;
     while (at < bytes.byteLength) {
-      s.tail ??= Buffer.allocUnsafe(Math.min(s.blockBytes, s.size - s.blocks.length * s.blockBytes));
+      s.tail ??= Buffer.allocUnsafe(Math.min(s.blockBytes, s.size - (s.streamed?.written ?? s.blocks.length) * s.blockBytes));
       const n = Math.min(s.tail.byteLength - s.tailFill, bytes.byteLength - at);
       s.tail.set(bytes.subarray(at, at + n), s.tailFill);
       s.tailFill += n;
       at += n;
-      if (s.tailFill === s.tail.byteLength) { s.blocks.push(s.tail); s.tail = undefined; s.tailFill = 0; }
+      if (s.tailFill < s.tail.byteLength) continue;
+      if (s.streamed === undefined) s.blocks.push(s.tail);
+      else full.push({ index: s.streamed.written++, bytes: s.tail });
+      s.tail = undefined;
+      s.tailFill = 0;
     }
     s.received += bytes.byteLength;
     s.nextSeq += 1;
+    return full;
+  }
+
+  /** What a chunk of `bytes` waits for before it is taken: block 0 of its upload, while that is on its way. So a
+   *  chunk that was not taken yet can be refused without ending the upload. Undefined when there is nothing to
+   *  wait for, or when {@link appendRefusal} refuses the chunk as too fast. */
+  afterFirst(s: StagedUpload, bytes: number): Promise<void> | undefined {
+    const { streamed } = s;
+    if (streamed?.first === undefined || tooFast(streamed, bytes)) return undefined;
+    streamed.waiting += bytes;
+    const taken = (): void => { streamed.waiting -= bytes; };
+    return streamed.first.then(taken, taken);
+  }
+
+  /** Hand full blocks of a streamed upload to `put`. Settles once each of them has: rejects when one failed. The
+   *  sweep finds an upload by its block 0, so no other block is sent before that one landed, and none at all when
+   *  it did not. */
+  async write(s: StagedUpload, blocks: StreamedBlock[], put: (block: StreamedBlock) => Promise<void>): Promise<void> {
+    const { streamed } = s;
+    if (streamed === undefined) throw new Error(`upload ${s.id} is held in memory; it has no block to write`);
+    const one = async (block: StreamedBlock): Promise<void> => {
+      streamed.unsettled += block.bytes.byteLength;
+      this.writing.add(s);
+      try {
+        if (block.index > 0 && streamed.first !== undefined) await streamed.first;
+        if (streamed.failure !== undefined) throw streamed.failure.error;
+        await put(block);
+      } catch (error) {
+        streamed.failure ??= { error };
+        throw error;
+      } finally {
+        if (block.index === 0) streamed.first = undefined;
+        streamed.unsettled -= block.bytes.byteLength;
+        if (streamed.unsettled === 0) { this.writing.delete(s); streamed.idle?.(); }
+      }
+    };
+    const writes = blocks.map((block) => {
+      const write = one(block);
+      if (block.index === 0) streamed.first = write;
+      return write;
+    });
+    const failed = (await Promise.allSettled(writes)).find((w) => w.status === "rejected");
+    if (failed !== undefined) throw failed.reason;
+  }
+
+  /** Wait until no write of a streamed upload is on its way, and say whether every one landed. */
+  async landed(streamed: StreamedState): Promise<boolean> {
+    if (streamed.unsettled > 0) await new Promise<void>((resolve) => { streamed.idle = resolve; });
+    return streamed.failure === undefined;
   }
 
   /** Take the open upload `uploadId` for commit: it stops being addressable, and stays charged until
@@ -133,8 +243,7 @@ export class StagingLedger {
     catch (e) {
       this.committing.delete(s);
       if (restorable(e)) {
-        s.timer = setTimeout(() => this.drop(uploadId), this.ttlMs);
-        s.timer.unref?.();
+        s.timer = this.lapse(uploadId, 0);
         this.open.set(uploadId, s);
       } else release(s);
       throw e;
@@ -149,6 +258,8 @@ export class StagingLedger {
     for (const id of [...this.open.keys()]) this.drop(id);
   }
 }
+
+const tooFast = (streamed: StreamedState, bytes: number): boolean => streamed.unsettled + streamed.waiting + bytes > STREAM_WINDOW_BYTES;
 
 function release(s: StagedUpload): void {
   s.blocks = [];

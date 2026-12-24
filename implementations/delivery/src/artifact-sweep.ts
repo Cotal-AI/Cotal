@@ -21,6 +21,11 @@
  *     missing holds its digest too, from one scan of the channel rows before these passes. A store that
  *     takes bytes directly runs its own passes here instead (`artifact-direct-sweep.ts`), claim first.
  *
+ *  5. An upload the store took block by block (`ArtifactStoreSpace.uploads`) that this daemon does not hold, and
+ *     that is not the one its digest's commit record names, loses its blocks. Without a commit record a stored
+ *     reservation keeps them, because a commit may be between the two. A record the store can't vouch for keeps them too, until the
+ *     digest itself is reclaimed.
+ *
  * A refused value (`artifact-index-rows.ts`) on an attachment or a reservation keeps bytes, because the
  * row it stands in for may have held them. The sweep deletes only rows of the service's own, so it keeps
  * them until a new row replaces the value.
@@ -50,6 +55,8 @@ export interface SweepDeps {
   fence: (what: string) => void;
   /** On a direct store, its passes (`artifact-direct-sweep.ts`), run in place of passes 3 and 4 with the locks given. */
   direct?: (now: number, locks: Pick<DigestLocks, "ifFree">) => Promise<DirectSweepReport>;
+  /** Whether this daemon still holds an upload. Absent: pass 5 does not run, and no upload's blocks go. */
+  holdsUpload?: (uploadId: string) => boolean;
   /** One `artifact.unconfirmed-commit` event. */
   emit: (event: { event: typeof UNCONFIRMED_COMMIT_EVENT; digest: string; principal: string; lifecycleUid: string }) => void;
   now?: () => number;
@@ -64,6 +71,7 @@ export interface SweepReport {
   reservationsDeleted: number;
   unconfirmedCommits: number;
   digestsReclaimed: number;
+  uploadsRemoved: number;
   direct?: DirectSweepReport;
 }
 
@@ -75,10 +83,10 @@ function splitPrincipalKey(key: string): { digest: string; principal: string; li
   catch { return undefined; }
 }
 
-/** One sweep, all four passes. */
+/** One sweep, every pass. */
 export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   const now = deps.now?.() ?? Date.now();
-  const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0 };
+  const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0, uploadsRemoved: 0 };
 
   // Pass 1: lapse attachments, and delete old tombstones.
   for (const e of await deps.kv.attach.live()) {
@@ -171,6 +179,20 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       await deps.hold?.("between-purges", digest);
       await deps.objects.removeBytes(digest, deps.fence);
       report.digestsReclaimed++;
+    });
+  }
+
+  // Pass 5: blocks of uploads that nothing will commit.
+  const { uploads } = deps.objects, { holdsUpload } = deps;
+  if (uploads === undefined || holdsUpload === undefined) return report;
+  for (const { digest, uploadId } of await uploads.list()) {
+    await deps.locks.run(digest, async () => {
+      if (holdsUpload(uploadId)) return;
+      const record = await uploads.record(digest);
+      if (record === "unknown" || (record !== "absent" && record.uploadId === uploadId)) return;
+      if (record === "absent" && (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some(isStored)) return;
+      await uploads.remove(digest, uploadId, deps.fence);
+      report.uploadsRemoved++;
     });
   }
   return report;

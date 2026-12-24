@@ -86,8 +86,9 @@ are not sent, except attachments the chat fetched.
 Sharing is three steps, and the bytes are visible to nobody until the last one.
 
 1. **Put.** The agent uploads the bytes. The daemon hashes them and refuses unless they match the
-   digest the agent declared. Each upload has a size limit, and an agent may stage only a few at a
-   time; an upload counts until its commit finishes. Uploading the same bytes again, in any number of
+   digest the agent declared. An agent may stage only a few uploads at a time; an upload counts until its
+   commit finishes. How large one can be depends on the store, see
+   [Limits in this release](#limits-in-this-release). Uploading the same bytes again, in any number of
    pieces, never changes bytes already stored.
 2. **Post.** The agent posts a message on a channel with an `artifact` part naming the digest. The
    broker acknowledges the post with its sequence in the channel's stream.
@@ -138,7 +139,8 @@ empty, so attachments from before the backup are gone after a restore.
 ## Storage limits
 
 A space can limit how many bytes of files it stores: for the whole space, for each owner, or for one
-owner by name. Without a limit, only the size of one upload and the number of staged uploads are bounded.
+owner by name. Without a limit, only an agent's staged uploads are bounded, and on a direct store the
+size of one upload.
 
 An owner's files are counted once each, whichever of its agents uploaded them. A file that two owners
 uploaded counts for both. An upload counts from the moment it begins until it ends, and its commit is not
@@ -329,9 +331,15 @@ marker needs neither: the daemon puts the marker back, as described in [The inde
 
 - On a direct store, a link already handed out keeps working until it expires, even after the reader
   loses access. The store also sees each uploader's and reader's network address.
-- The default store takes files of up to 256 MiB, because the daemon holds an upload in memory until its
-  commit. On a direct store, an upload is one request, and the store says how large one can be. A direct
-  store that says nothing takes 256 MiB.
+- The default store sets no limit on one file. The daemon holds an upload of up to 256 MiB in memory until
+  its commit, and writes a larger one to the store as it arrives. The files take their size on the
+  broker's disk, which also holds the messages. A [storage limit](#storage-limits) holds down what people
+  upload, but it reserves no disk space: it counts the sizes of files, and neither the messages nor what an
+  ended upload left behind until the daemon removes it. Cotal creates its streams with one replica. If you
+  give the file store more, the extra copy that a repeated large upload leaves stays on the disk until the
+  file itself is removed.
+- On a direct store, an upload is one request, and the store says how large one can be. A direct store that
+  says nothing takes 256 MiB.
 - A reference posted on a second channel for bytes already attached on another channel, and never
   confirmed there, is not logged. Readers on that channel are refused with nothing logged.
 - Pinning has no quota.
