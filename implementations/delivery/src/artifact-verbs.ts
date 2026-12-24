@@ -33,7 +33,7 @@ import {
 import type { ArtifactIndex, Caller, WriteGuard } from "./artifact-index.js";
 import { concreteChannel } from "./artifact-keys.js";
 import type { ChatEntryForConfirm } from "./artifact-chat-read.js";
-import { stagedBlocks, StagingLedger, type StagedUpload, type StreamedBlock } from "./artifact-staging.js";
+import { stagedBlocks, StagingLedger, STREAM_WINDOW_BYTES, type AppendRefusal, type StagedUpload, type StreamedBlock } from "./artifact-staging.js";
 import type { ServeScope } from "./endpoint-bind.js";
 import { directFetchChunk, directPutBegin, directPutChecks, directPutCommit, DIRECT, ownedGeneration, type DirectDeps } from "./artifact-direct.js";
 import type { DirectRecord } from "./artifact-direct-objects.js";
@@ -199,19 +199,17 @@ export class ArtifactVerbs {
     const refused = this.staging.appendRefusal(s, args.seq, bytes, ARTIFACT_CHUNK_MAX);
     if (refused !== undefined) {
       this.staging.drop(args.uploadId);
-      throw notExecuted("failed-precondition", refused === "out-of-order"
-        ? `put-chunk: expected chunk ${s.nextSeq}, got ${args.seq}; the upload is dead, begin a new one`
-        : refused === "empty"
-          ? "put-chunk: the chunk carries no byte, so the upload makes no progress; the upload is dead, begin a new one"
-          : `put-chunk: the chunk would take the upload past its declared ${s.size} bytes (or over ${ARTIFACT_CHUNK_MAX} per chunk); the upload is dead, begin a new one`);
+      const why: Record<AppendRefusal, string> = {
+        "out-of-order": `expected chunk ${s.nextSeq}, got ${args.seq}`,
+        "empty": "the chunk carries no byte, so the upload makes no progress",
+        "too-large": `the chunk would take the upload past its declared ${s.size} bytes (or over ${ARTIFACT_CHUNK_MAX} per chunk)`,
+        "too-fast": `the store has yet to take ${STREAM_WINDOW_BYTES} bytes sent before; send a chunk after the answer to the one before it`,
+      };
+      throw notExecuted("failed-precondition", `put-chunk: ${why[refused]}; the upload is dead, begin a new one`);
     }
     const full = this.staging.append(s, bytes), received = s.received;
     if (s.streamed !== undefined && full.length > 0) {
-      const write = this.writeBlocks(s, full, scope);
-      s.streamed.writes = s.streamed.writes.then(() => write);
-      // A commit that waits for these writes reports the failure. Without one, it is reported here only.
-      s.streamed.writes.catch(() => undefined);
-      try { await write; }
+      try { await this.writeBlocks(s, full, scope); }
       catch (e) {
         this.staging.drop(args.uploadId);
         throw new EpEnvelopeError("unavailable", `put-chunk: the store did not take the bytes (${(e as Error).message}); the upload is dead, begin a new one`,
@@ -222,10 +220,12 @@ export class ArtifactVerbs {
   };
 
   /** Write blocks of a streamed upload to the store. They commit nothing, so a fence refusal is `not-executed`. */
-  private async writeBlocks(s: StagedUpload, blocks: StreamedBlock[], scope: ServeScope): Promise<void> {
-    const { uploads } = this.stores("put-chunk").objects;
-    if (uploads === undefined) throw notExecuted("unavailable", "the space's store changed during the upload");
-    await Promise.all(blocks.map((b) => uploads.putBlock(s.digest, s.id, b.index, b.bytes, (what) => scope.fence.check(scope.generation, what))));
+  private writeBlocks(s: StagedUpload, blocks: StreamedBlock[], scope: ServeScope): Promise<void> {
+    return this.staging.write(s, blocks, async (b) => {
+      const { uploads } = this.stores("put-chunk").objects;
+      if (uploads === undefined) throw notExecuted("unavailable", "the space's store changed during the upload");
+      await uploads.putBlock(s.digest, s.id, b.index, b.bytes, (what) => scope.fence.check(scope.generation, what));
+    });
   }
 
   /** The digest of a complete upload. Every block of a streamed one is in the store after this. */

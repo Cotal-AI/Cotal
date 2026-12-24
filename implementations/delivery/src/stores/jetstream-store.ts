@@ -250,7 +250,7 @@ export class ArtifactObjects implements ArtifactStoreSpace {
     },
     kept: async (digest) => (await this.record(digest))?.upload,
     list: async () => {
-      // Chunks are written in order, so an upload that has any has its first.
+      // The caller sends no other block before block 0 landed (`StagingLedger.write`), so an upload that has any has it.
       const prefix = `$O.${artifactBucket(this.space)}.C.`;
       const info = await (await this.sweeperManager()).streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: `${prefix}*.*.0` });
       return Object.keys(info.state.subjects ?? {}).flatMap((subject) => {

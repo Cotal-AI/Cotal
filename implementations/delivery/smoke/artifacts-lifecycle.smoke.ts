@@ -44,6 +44,7 @@ import { ArtifactIndex, type AttachmentRow, type Caller } from "../src/artifact-
 import { ARTIFACT_STORE_CHUNK_BYTES, ArtifactObjects, chunkFilter, chunkSubject, metaSubject, storedChunkCount, uploadChunkSubject } from "../src/stores/jetstream-store.js";
 import { attachmentIndexKey, attachmentKey, principalDigestKey } from "../src/artifact-keys.js";
 import { type IndexRows } from "../src/artifact-index-rows.js";
+import { STREAM_WINDOW_BYTES } from "../src/artifact-staging.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
@@ -52,7 +53,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 38;
+const EXPECTED_CELLS = 41;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -578,6 +579,50 @@ try {
     const inside = await stored(cutDigest, gone);
     await sweepLarge(lapse);
     check("blocks without a record stay while a reservation for their digest does, and go once it has lapsed", inside === 3 && (await stored(cutDigest, gone)) === 0, { inside });
+
+    // The sweep finds an upload by its first block, so the writes themselves have to keep that true.
+    const { putBlock } = objects.uploads;
+    const blockOf = async (d: string, uploadId: string) => ({ first: await subjects(uploadChunkSubject(space, d, uploadId, 0)), all: await stored(d, uploadId) });
+    const failing = bytesOf(250_000, 65), failingDigest = sha(failing);
+    objects.uploads.putBlock = (digest, id, index, block, guard) => index === 0 ? Promise.reject(new Error("no answer for the first block")) : putBlock(digest, id, index, block, guard);
+    const headless = await beginLarge(alice, failing.byteLength, failingDigest);
+    const lostFirst = await refusal(large.putChunk(s)(ctx(alice, { uploadId: headless, seq: 0, data: Buffer.from(failing.subarray(0, 2 * ARTIFACT_STORE_CHUNK_BYTES)).toString("base64") })));
+    const without = await blockOf(failingDigest, headless);
+    check("when the first block does not land, no other block of the upload is written", /no answer for the first block/.test(lostFirst) && without.all === 0 && !large.staging.holds(headless), { lostFirst, without });
+
+    let land = (): void => {}, reached = (): void => {};
+    const landing = new Promise<void>((r) => { land = r; }), atStore = new Promise<void>((r) => { reached = r; });
+    objects.uploads.putBlock = async (digest, id, index, block, guard) => {
+      if (index === 2) { reached(); await landing; }
+      return putBlock(digest, id, index, block, guard);
+    };
+    const slow = await beginLarge(alice, failing.byteLength, failingDigest);
+    const sending = send(alice, slow, failing).catch((e: unknown) => String(e));
+    await atStore;
+    large.staging.drop(slow);
+    const amid = await sweepLarge(lapse), heldAmid = large.staging.holds(slow);
+    land();
+    await sending;
+    const landed = await blockOf(failingDigest, slow), afterwards = await sweepLarge(lapse);
+    check("an upload that ends while a block is on its way is swept only once that block has landed, so none is left behind",
+      amid.uploadsRemoved === 0 && heldAmid && landed.first === 1 && landed.all >= 3 && !large.staging.holds(slow) && afterwards.uploadsRemoved === 1 && (await stored(failingDigest, slow)) === 0,
+      { amid, heldAmid, landed, afterwards });
+
+    let open = (): void => {}, sent = 0;
+    const opening = new Promise<void>((r) => { open = r; });
+    objects.uploads.putBlock = async (digest, id, index, block, guard) => { await opening; return putBlock(digest, id, index, block, guard); };
+    const big = bytesOf(STREAM_WINDOW_BYTES + 200_000, 66), eager = await beginLarge(alice, big.byteLength, sha(big)), piece = 2 * ARTIFACT_STORE_CHUNK_BYTES;
+    const answers: Promise<string>[] = [];
+    for (; sent * piece < STREAM_WINDOW_BYTES + 1; sent++)
+      answers.push(refusal(large.putChunk(s)(ctx(alice, { uploadId: eager, seq: sent, data: Buffer.from(big.subarray(sent * piece, (sent + 1) * piece)).toString("base64") }))));
+    const tooFast = await answers.at(-1)!, ended = large.staging.own(eager, alice) === undefined, stillHeld = large.staging.holds(eager);
+    open();
+    await Promise.all(answers);
+    const swept = await sweepLarge(lapse);
+    check("a client that does not wait for the store is refused at the window, and what it had sent is swept",
+      sent === STREAM_WINDOW_BYTES / piece + 1 && /has yet to take 16777216 bytes/.test(tooFast) && /not-executed/.test(tooFast) && ended && stillHeld && swept.uploadsRemoved === 1 && (await stored(sha(big), eager)) === 0,
+      { sent, tooFast, ended, stillHeld, swept });
+    objects.uploads.putBlock = putBlock;
 
     const many: string[] = [];
     for (let i = 0; i < ARTIFACT_MAX_STAGED_UPLOADS; i++) many.push(await beginLarge(bob, 2 ** 40, sha(bytesOf(10, 70 + i))));

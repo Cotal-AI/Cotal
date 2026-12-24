@@ -82,7 +82,8 @@ export interface ArtifactStoreSpace {
 /** Uploads a store takes before their bytes are proven. A block belongs to one upload of one declared digest,
  *  and nothing reads it until {@link ArtifactStoreUploads.keep} made that upload the digest's bytes. */
 export interface ArtifactStoreUploads {
-  /** Write block `index` of `uploadId`. Create-only: the same block again succeeds, other bytes refuse. */
+  /** Write block `index` of `uploadId`. Create-only: the same block again succeeds, other bytes refuse. The daemon
+   *  sends no other block of an upload before its block 0 landed, so {@link list} may look for that one alone. */
   putBlock(digest: string, uploadId: string, index: number, bytes: Uint8Array, guard: ArtifactStoreGuard): Promise<void>;
   /** Write the commit record that makes the blocks of `uploadId` the bytes of `record.digest`. The caller has
    *  hashed them to it. A record already there is kept, and then the blocks of `uploadId` stay unread. */
