@@ -782,7 +782,7 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
   const systemd = (receipt: UnitReceipt, previous?: string) => {
     const source = readLocalRecordSource(receipt.unitPath, 64 * 1024, true)?.toString("utf8");
     if (!source || sourceDigest(source) !== receipt.unitSha256) throw failure("the recorded unit source changed during repair");
-    return observeSystemdRepairUnit((file, args, env, timeout) => nativeRun(file, args, env ?? daemonUserServiceEnv(), timeout), receipt, source, previous);
+    return observeSystemdRepairUnit((file, args, env, timeout) => nativeRun(file, args, env ?? daemonUserServiceEnv(), timeout), receipt, source, previous, "lifetime");
   };
   const nativePid = (receipt: UnitReceipt) => {
     const job = darwinLaunchdJob(receipt.unit);
