@@ -12,7 +12,7 @@ import { rule } from "./channel-tag-decision-effects.js";
 import { decodeCheckpoint, encodeCheckpoint, logDigest, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
 import type { RequestLogCut } from "../src/channel-tag-log-proof.js";
 import type { TagAuditRecord } from "../src/channel-tag-audit-archive.js";
-import { openRequestLog, readRequestLog } from "../src/channel-tag-log-broker.js";
+import { checkpointRequestLog, openRequestLog, readRequestLog } from "../src/channel-tag-log-broker.js";
 import { removableRows } from "../src/channel-tag-log-write.js";
 
 const operationAt = (at: number, index: number) => {
@@ -48,7 +48,7 @@ async function submit(f: Fixture, id: string, expectedRevision = revision, tag =
 }
 
 async function expire(f: Fixture, now: number) {
-  await f.editFixtureHead(head => ({ ...head, now, horizon: 1 }));
+  await f.editFixtureHead(head => ({ ...head, now }));
 }
 
 async function archiveAndHeadAttempts(f: Fixture) {
@@ -163,8 +163,8 @@ async function outOfOrder(broker: HostedAuthFixture, account: HostedAuthAccount)
       assert.equal(original.kind, "registered");
       assert.equal((await decide(f, original, await pin(f))).kind, "stored");
     }
-    await expire(f, 1001);
-    const next = await submit(f, operationAt(1001, 23));
+    await expire(f, 1200);
+    const next = await submit(f, operationAt(1200, 23));
     assert.equal(next.kind, "registered");
     const head = (await f.read()).head;
     assert.deepEqual(head.registrations[first.key], firstRow, "the real-work registration stays unchanged");
@@ -189,8 +189,8 @@ async function promisedCapacity(broker: HostedAuthFixture, account: HostedAuthAc
       const first = await submit(f, operationAt(1000, 30)), second = await submit(f, operationAt(1000, 31));
       assert.equal(first.kind, "registered");
       assert.equal(second.kind, "registered");
-      await expire(f, 1001);
-      const landed = await submit(f, operationAt(1001, 32));
+      await expire(f, 1100);
+      const landed = await submit(f, operationAt(1100, 32));
       assert.equal(landed.kind, "registered", "open registrations below the floor leave and the request lands on its next try");
       assert.deepEqual(new Set(closed), new Set([first.attempt, second.attempt]));
     } finally { await f.close(); }
@@ -200,7 +200,8 @@ async function promisedCapacity(broker: HostedAuthFixture, account: HostedAuthAc
   try {
     const atFloor = await submit(f, operationAt(1000, 34));
     assert.equal(atFloor.kind, "registered");
-    const before = await f.read(), refused = await submit(f, operationAt(1000, 35));
+    await expire(f, 1099);
+    const before = await f.read(), refused = await submit(f, operationAt(1099, 35));
     assert.notEqual(refused.kind, "registered");
     assert.equal((await f.read()).position, before.position);
     assert.deepEqual(closed, [], "a registration exactly at the floor is not closed or copied");
@@ -304,8 +305,8 @@ async function whoStays(broker: HostedAuthFixture, account: HostedAuthAccount) {
     const equal = await submit(f, operationAt(1000, 40)), leaves = await submit(f, operationAt(1000, 41));
     assert.equal(equal.kind, "registered");
     assert.equal(leaves.kind, "registered");
-    await expire(f, 1001);
-    const next = await submit(f, operationAt(1001, 42));
+    await expire(f, 1100);
+    const next = await submit(f, operationAt(1100, 42));
     assert.equal(next.kind, "registered");
     const head = (await f.read()).head;
     assert(!Object.values(head.registrations).some(row => row.attempt === equal.attempt || row.attempt === leaves.attempt));
@@ -323,11 +324,11 @@ async function gateFinality(broker: HostedAuthFixture, account: HostedAuthAccoun
   try {
     const original = await submit(f, operationAt(1000, 50));
     assert.equal(original.kind, "registered");
-    await expire(f, 1001);
-    assert.equal((await submit(f, operationAt(1001, 51))).kind, "registered");
+    await expire(f, 1200);
+    assert.equal((await submit(f, operationAt(1200, 51))).kind, "registered");
     const operation = { space: account.space, key: original.key, attempt: original.attempt, owner: f.authority.owner, fence: 0 };
     assert.equal(await gate.register(operation), false, "register cannot return after close");
-    const other = { ...operation, attempt: operationAt(1001, 52) };
+    const other = { ...operation, attempt: operationAt(1200, 52) };
     assert.equal(await gate.register(other), true, "another attempt under the key stays independent");
   } finally { await f.close(); }
   await restartFinality(broker, account);
@@ -359,14 +360,14 @@ async function absentRecovery(broker: HostedAuthFixture, account: HostedAuthAcco
     const original = await submit(f, operationAt(1000, 60));
     assert.equal(original.kind, "registered");
     const ticket = { key: original.key, attempt: original.attempt, basis: (await f.read()).position };
-    await expire(f, 1001);
-    assert.equal((await submit(f, operationAt(1001, 61))).kind, "registered");
+    await expire(f, 1200);
+    assert.equal((await submit(f, operationAt(1200, 61))).kind, "registered");
     const current = await pin(f);
     assert(current);
     assert.equal(await recoverStagedChannelTagWrite(current, ticket), "reconciled");
     const binding = pinnedChannelTagAuthority(current);
     assert(binding);
-    assert.equal(await recoverStagedChannelTagWrite(current, { key: original.key, attempt: operationAt(1001, 62), basis: (await f.read()).position }), "owed");
+    assert.equal(await recoverStagedChannelTagWrite(current, { key: original.key, attempt: operationAt(1200, 62), basis: (await f.read()).position }), "owed");
     assert.deepEqual(closed, [original.attempt]);
   } finally { await f.close(); }
 
@@ -399,8 +400,8 @@ async function floorTransitions(broker: HostedAuthFixture, account: HostedAuthAc
     const original = await submit(f, operationAt(1000, 70));
     assert.equal(original.kind, "registered");
     const before = await f.read();
-    await expire(f, 1001);
-    assert.equal((await submit(f, operationAt(1001, 71))).kind, "registered");
+    await expire(f, 1200);
+    assert.equal((await submit(f, operationAt(1200, 71))).kind, "registered");
     const after = await f.read();
     assert(after.head.floor > before.head.floor, "a removal stores the live floor while its before point keeps the old floor");
     const checkpointMessage = await f.manager.streams.getMessage(f.stream, { seq: before.position + 1 });
@@ -416,6 +417,18 @@ async function floorTransitions(broker: HostedAuthFixture, account: HostedAuthAc
     const reread = await f.pinnedStore.read();
     assert(reread);
     assert(reread.revision === after.position, "a second read accepts the two allowed floor values and continues");
+    const second = await openRequestLog({ ...f.openOptions, ...f.inspector }), secondHistory = await readRequestLog(second);
+    assert.equal(await checkpointRequestLog(second, secondHistory, { ...after.head, fence: after.head.fence + 1 },
+      { kind: "control", epoch: second.epoch }), "landed");
+    const plainBefore = await f.read();
+    await expire(f, 1250);
+    const plainHistory = await readRequestLog(second), plainSnapshot = plainHistory.snapshot;
+    assert(plainSnapshot);
+    assert.equal(await checkpointRequestLog(second, plainHistory, { ...plainSnapshot.head, fence: plainSnapshot.head.fence + 1 },
+      { kind: "control", epoch: second.epoch }), "moved");
+    const plain = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
+    assert(plain);
+    assert.deepEqual(plain.json<RequestCheckpoint>().head, plainBefore.head);
   } finally { await f.close(); }
 }
 
