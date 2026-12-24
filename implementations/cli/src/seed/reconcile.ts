@@ -17,6 +17,7 @@ import {
   connectorMetadataStale,
   extensionPackageDir,
   extensionsDir,
+  extensionsManifestPath,
   installedExtensionPackage,
   resolveExtensionEntry,
   inheritConnectorConfig,
@@ -104,6 +105,8 @@ type Mode = "auto" | "force" | "repair" | "reset" | "verify";
 
 export interface SeedFlags {
   readonly repair?: boolean;
+  /** Automatic inventory repair must never fall back to writing the live connector tree. */
+  readonly repairOnSeparateCopy?: boolean;
   readonly reset?: boolean;
   readonly force?: boolean;
   /** Reinstall only a built-in whose installed copy differs from the shipped payload. */
@@ -172,7 +175,7 @@ export function assertSeedRemovalIdle(): void {
 /** `cotal ext seed [--repair|--reset|--force]`: the maintenance entry. Prints a summary. */
 export async function runSeed(flags: SeedFlags, selfUpdate = false, retryFailed = false): Promise<void> {
   const mode: Mode = flags.reset ? "reset" : flags.repair ? "repair" : flags.force ? "force" : flags.verify ? "verify" : "auto";
-  const result = await reconcile(mode, false, false, selfUpdate, retryFailed);
+  const result = await reconcile(mode, false, false, selfUpdate, retryFailed, undefined, flags.repairOnSeparateCopy);
   if (!flags.verify) for (const note of pruneRetainedConnectorNotes()) console.error(note);
   if (result.noop) {
     console.log(c.green("✓ built-in connectors up to date"));
@@ -188,7 +191,7 @@ export async function runSeed(flags: SeedFlags, selfUpdate = false, retryFailed 
 
 const NOOP: ReconcileResult = { noop: true, seeded: [], refreshed: [], verified: [], removedKept: [] };
 
-async function reconcile(mode: Mode, automatic = false, resumeFirstSeed = false, selfUpdate = false, retryFailed = false, localLaunch?: () => boolean): Promise<ReconcileResult> {
+async function reconcile(mode: Mode, automatic = false, resumeFirstSeed = false, selfUpdate = false, retryFailed = false, localLaunch?: () => boolean, repairOnSeparateCopy = false): Promise<ReconcileResult> {
   let readOnlyLaunch = false;
   const waited = localLaunch ? waitForLocalLaunchClosure(() => {
     readOnlyLaunch = localLaunch() && seedInstallationCurrent() && officialExtensionsCurrent(seedGeneration());
@@ -210,12 +213,24 @@ async function reconcile(mode: Mode, automatic = false, resumeFirstSeed = false,
     process.exit(result.code ?? 1);
   }
   if (readOnlyLaunch) return NOOP;
-  return reconcileUnderClosure(mode, automatic, resumeFirstSeed, selfUpdate, retryFailed);
+  return reconcileUnderClosure(mode, automatic, resumeFirstSeed, selfUpdate, retryFailed, repairOnSeparateCopy);
 }
 
-async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirstSeed: boolean, selfUpdate: boolean, retryFailed: boolean): Promise<ReconcileResult> {
+async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirstSeed: boolean, selfUpdate: boolean, retryFailed: boolean, repairOnSeparateCopy: boolean): Promise<ReconcileResult> {
   assertConnectorWriteGeneration();
   const generation = seedGeneration();
+  if (repairOnSeparateCopy) return withConnectorWrite(async () => {
+    let witnessed = false;
+    try { witnessed = readWitness() !== undefined; }
+    catch { /* An unreadable witness cannot establish prior setup. */ }
+    if (!witnessed) throw new Error("Cotal can't tell which built-in connectors were removed from this computer, so it didn't rebuild the extensions list. Run `cotal ext seed --repair` to rebuild it yourself.");
+    await completeSurface();
+    const result = await reconcileWriting("repair", generation, false, false, selfUpdate, retryFailed);
+    // The loader accepts an absent inventory as empty. Persist that result when all built-ins were removed.
+    const inventory = loadExtensionsManifest();
+    if (!existsSync(extensionsManifestPath())) saveExtensionsManifest(inventory);
+    return result;
+  }, false, true);
   const downgrade = seedDowngradeRefusal(generation, true);
   if (downgrade) throw downgrade;
   const previous = newerSeedGeneration(generation);

@@ -9,18 +9,21 @@ import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
 import { readWindowsActivation, windowsActivationDeferred } from "./update-windows-result.js";
-import { WINDOWS_INTERRUPTED_UPDATE, readWindowsUpdatePause } from "@cotal-ai/workspace";
+import { CorruptExtensionsManifestError, WINDOWS_INTERRUPTED_UPDATE, readWindowsUpdatePause } from "@cotal-ai/workspace";
 import { cleanLaunchUpdate, startLaunchUpdate } from "./update-launchd.js";
 import { observeAsyncWrite, observeWrite, type ObserveWrite } from "./write-observation.js";
 import { cleanLinuxUpdate, linuxUpdateReceipt, linuxUpdateTimeout, linuxUpdateUnresolved, startLinuxUpdate } from "./update-linux.js";
 import { UPDATE_HANDOFF_INTERRUPTED, UPDATE_RETRY_SUFFIX } from "./update-handoff-limit.js";
 import { daemonServiceRequirement } from "./guidance.js";
 
-function reconciliationPending(version: string): boolean {
+const unreadableInventory = "Cotal couldn't read its extensions list, so it can't tell whether its connectors are up to date. Run `cotal ext list` to see why.";
+
+/** Whether a built-in connector still needs this version, or the list that says so cannot be read. A damaged list is pending: the update repairs it. */
+function reconciliationPending(version: string): boolean | "unreadable" {
   try {
     return loadExtensionsManifest().extensions.some((entry) => entry.pkg.startsWith("@cotal-ai/") && entry.version !== version);
-  } catch {
-    return false;
+  } catch (error) {
+    return error instanceof CorruptExtensionsManifestError || "unreadable";
   }
 }
 
@@ -299,10 +302,10 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     const latest = restoring ? recovery!.target : cached?.latest;
     if (!latest || !restoring && cached?.error) { state = { ...state, result: cached?.error ?? "registry check unavailable", next: Date.now() + UPDATE_HOUR_MS }; persist(); return; }
     if (!restoring) {
-      const reconciling = !retiring && !newerUpdate(latest, host.version) && reconciliationPending(host.version);
+      const inventory = !retiring && !newerUpdate(latest, host.version) && reconciliationPending(host.version), reconciling = inventory === true;
       if (state.version !== latest) state = { version: latest, failures: 0, result: "new release observed", next: 0, ...(state.fallback ? { fallback: state.fallback } : {}), lastAttemptTiming: state.lastAttemptTiming };
       if (state.failures >= 2) { state = { ...state, result: keptWhenCapped(state.result) || fallbackFor(state, latest) ? state.result : failureLimit(latest), next: Date.now() + UPDATE_DAY_MS }; persist(); return; }
-      if (!retiring && !reconciling && !newerUpdate(latest, host.version)) { state = { ...state, result: "up to date", next: Date.now() + UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS }; persist(); return; }
+      if (!retiring && !reconciling && !newerUpdate(latest, host.version)) { state = { ...state, result: inventory === "unreadable" ? unreadableInventory : "up to date", next: Date.now() + (inventory === "unreadable" ? UPDATE_HOUR_MS : UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS) }; persist(); return; }
       if (!retiring && !reconciling && Date.now() - (cached?.firstSeenAt ?? Date.now()) < UPDATE_HOUR_MS) { state = { ...state, result: "waiting for release hold", next: (cached?.firstSeenAt ?? Date.now()) + UPDATE_HOUR_MS }; persist(); return; }
     }
     try { await host.prepare(); }
