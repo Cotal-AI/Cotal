@@ -297,6 +297,8 @@ export const codexConnector: Connector = {
     }
     // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
     if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
+    // The folder this seat was started in: the send tool also takes files from there.
+    if (opts.cwd) env.COTAL_SEAT_CWD = opts.cwd;
 
     // An agent file carries identity (read in-session via COTAL_AGENT_FILE) plus persona (the
     // host injects it as thread developerInstructions).

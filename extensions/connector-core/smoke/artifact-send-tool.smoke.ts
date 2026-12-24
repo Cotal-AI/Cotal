@@ -30,6 +30,7 @@ const space = "artifact-send";
 const channel = "work.files.reports";
 const deniedChannel = "work.readonly";
 const chatChannel = "work.files.chat";
+const seatChannel = "work.files.seat";
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
 const auth = await createSpaceAuth(space);
@@ -76,7 +77,7 @@ async function serveArtifacts(): Promise<DeliveryServiceHandle> {
 async function startAgent(prov: CotalEndpoint, name: string, allowPublish: string[], root: string): Promise<MeshAgent> {
   const identity = newIdentity();
   const grant = {
-    lifecycleUid: mintLifecycleUid(), subscribe: [], allowSubscribe: [channel, deniedChannel, chatChannel],
+    lifecycleUid: mintLifecycleUid(), subscribe: [], allowSubscribe: [channel, deniedChannel, chatChannel, seatChannel],
     allowPublish, capabilities: [ARTIFACTS_CAPABILITY],
   };
   const creds = await provisionAgent(prov, auth, identity, grant);
@@ -171,6 +172,43 @@ async function checkRefusals(sender: MeshAgent, reader: MeshAgent, workspace: st
     digest: unconfirmed.structured?.digest, size: 4 }], "an omitted text produces only the artifact part and uses the defaults");
 }
 
+/** An agent whose Manager started it in another folder than the workspace root, as with a folder given at spawn. */
+async function seatFolder(sender: MeshAgent, reader: MeshAgent, workspace: string, readerRoot: string): Promise<void> {
+  const folder = join(dir, "checkout"), outside = join(dir, "other.bin");
+  for (const path of [join(folder, "out"), join(folder, ".cotal", "auth")]) mkdirSync(path, { recursive: true });
+  const bytes = Buffer.from([1, 0, 255, 13]);
+  writeFileSync(join(folder, "out", "chart.bin"), bytes);
+  writeFileSync(join(folder, ".cotal", "auth", "session.json"), "sign-in");
+  writeFileSync(join(workspace, "root-only.bin"), Buffer.from([5]));
+  writeFileSync(outside, Buffer.from([42]));
+  const send = toolFor(sender, { COTAL_WORKSPACE_ROOT: workspace, COTAL_SEAT_CWD: folder }, "cotal_artifact_send");
+  const fetch = toolFor(reader, { COTAL_WORKSPACE_ROOT: readerRoot }, "cotal_artifact_fetch");
+  const attached = async () => (await listArtifacts(reader.ep, { channel: seatChannel })).rows.length;
+
+  const sent = await send({ channel: seatChannel, path: "out/chart.bin" });
+  const got = sent.isError ? sent : await fetch({ channel: seatChannel, digest: (sent.structured as { digest: string }).digest });
+  check("an agent sends a file from the folder it was started in, by its path there",
+    !got.isError && readFileSync((got.structured as { path: string }).path).equals(bytes) && await attached() === 1, got.text);
+  const whole = await send({ channel: seatChannel, path: join(folder, "out", "chart.bin") });
+  check("and by its absolute path", !whole.isError, whole.text);
+  const root = await send({ channel: seatChannel, path: join(workspace, "root-only.bin") });
+  check("it still sends a file of the workspace by its absolute path", !root.isError && await attached() === 2, root.text);
+
+  const refused = async (what: string, path: string, why: RegExp) => {
+    const result = await send({ channel: seatChannel, path });
+    check(what, result.isError === true && why.test(result.text) && await attached() === 2, result.text);
+  };
+  await refused("a relative path means that folder, not the workspace root", "root-only.bin", /no such file/);
+  await refused("nothing is sent from a .cotal folder in it", join(".cotal", "auth", "session.json"), /\.cotal folder/);
+  await refused("a file outside both is refused", outside, /inside your workspace or the folder you were started in/);
+  if (process.platform !== "win32") {
+    symlinkSync(outside, join(folder, "outside.bin"));
+    symlinkSync(join(folder, ".cotal", "auth", "session.json"), join(folder, "notes.json"));
+    await refused("so is a link that leads out", "outside.bin", /inside your workspace or the folder you were started in/);
+    await refused("and a link into the .cotal folder", "notes.json", /\.cotal folder/);
+  }
+}
+
 /** An app conversation's own route: a real MCP client calls the gateway, which runs the tool on the
  *  connection it names. The host stands in for the app's, whose folders its own suite checks. */
 async function personalChat(chat: MeshAgent, reader: MeshAgent): Promise<void> {
@@ -254,6 +292,7 @@ try {
   const writer = await startAgent(provisioner, "writer", ["work.files.>"], workspace);
   const reader = await startAgent(provisioner, "reader", [], readerRoot);
   await personalChat(writer, reader);
+  await seatFolder(writer, reader, workspace, readerRoot);
   await exercise(writer, reader, workspace, readerRoot);
 } catch (error) {
   check("the artifact send flow ran to completion", false, (error as Error).stack ?? String(error));

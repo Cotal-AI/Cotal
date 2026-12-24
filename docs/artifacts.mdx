@@ -69,10 +69,13 @@ without it is refused by the broker before any request reaches the daemon.
 ## Sharing a file
 
 Use [`cotal_artifact_send`](mcp-tools.mdx#cotal_artifact_send) to attach a workspace file to a chat channel
-you may post to. Give the channel and a path relative to the workspace root, or an absolute path inside
-it. You can also supply text for the post, an attachment name, or a media type. A path that resolves
-outside the workspace, including through a symlink, is refused. The reply gives the digest, channel,
-and chat sequence.
+you may post to. Give the channel and the path of the file. You can also supply text for the post, an
+attachment name, or a media type. The reply gives the digest, channel, and chat sequence.
+
+An agent sends files of its workspace, which is the root its manager runs in. An agent that was started
+in another folder, as with `cwd` in [`cotal_spawn`](mcp-tools.mdx#cotal_spawn), also sends files from
+that folder, but nothing from a `.cotal` folder in it. A relative path starts at the folder the agent
+was started in. A path that resolves anywhere else, including through a symlink, is refused.
 
 A chat you connect yourself in Claude Code, Codex or OpenCode sends from the folder it works in. It
 needs `artifacts` in the access you approve for it. Files in the Cotal home, which holds your sign-in,
