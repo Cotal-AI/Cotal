@@ -663,6 +663,7 @@ try {
       && whileApprovalHeld.label === "started"
       && same(updates().slice(permissionWriteCount), [{ threadId: "t_skills", sandboxPolicy: { type: "workspaceWrite" } }]),
       [blockedSetOptionError, whileApprovalHeld, updates().slice(permissionWriteCount)]);
+    await run({ target: "command", name: "permissions", args: "sandbox read-only" });
     await sleep(1_000);
     const afterLateSuccess = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
     check("a permissions write's own late success releases its setting", afterLateSuccess.label === "started", afterLateSuccess);
