@@ -45,6 +45,9 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   The connector refuses to quiesce while a turn, command, approval or workflow delivery is active.
   On an idle seat it waits for its attached TUI to exit and checks the thread is still idle before
   pausing delivery. Unquiescing restores delivery and reattaches the TUI if the seat uses one.
+  A live connector upgrade waits while a native command is unresolved. Before handoff completes,
+  the replacement must have its `agent` endpoint accepted by the broker, so owner commands do not
+  cross into a connected worker that is not serving them yet.
 - **Ready means on the mesh.** The host announces `ready` and hands the terminal to Codex only
   after the app-server, MCP surface, and mesh endpoint are all live (including the initial
   presence publish). If the broker cannot be reached, startup fails within 15 seconds with the

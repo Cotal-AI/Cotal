@@ -567,10 +567,9 @@ export class MeshAgent extends EventEmitter {
   private connectFlight?: Promise<void>;
   private startupError?: EventStateConflictError;
   private agentEndpoint?: AgentEndpoint;
-  private agentEndpointOpened = false;
+  private agentEndpointFlight?: Promise<void>;
   private eventStartupChecked = false;
   private eventPlaneBlocked?: string;
-
   private async connectLoop(retryMs: number): Promise<void> {
     while (!this._stopping && !this._connected) {
       try {
@@ -588,7 +587,7 @@ export class MeshAgent extends EventEmitter {
             (this.config.backfillFloor !== undefined ? ` (backfill floor ${this.config.backfillFloor})` : ""),
         );
         this.armTurnRelay();
-        void this.serveAgentEndpoint();
+        void this.ensureAgentEndpoint().catch((e: Error) => this.log(`the agent endpoint is not served: ${e.message}`));
       } catch (e) {
         const error = e instanceof Error ? e : new Error(String(e));
         // stop() can win while the initial endpoint start is still pending. A rejection arriving
@@ -629,33 +628,34 @@ export class MeshAgent extends EventEmitter {
     }
   }
 
-  /** Served on every mesh mode (SPEC 13.21). A credential without the serve rows, one minted before
-   *  they existed, is refused by the broker, and the log line names the remedy. */
+  private ensureAgentEndpoint(): Promise<void> {
+    return this.agentEndpointFlight ??= this.serveAgentEndpoint();
+  }
   private async serveAgentEndpoint(): Promise<void> {
-    if (this.agentEndpointOpened) return;
-    this.agentEndpointOpened = true;
-    try {
-      const served = await openAgentEndpoint(this.ep, {
-        warn: (msg) => this.log(msg),
-        onNamed: () => this.naming?.end(),
-        showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
-        policed: this.config.modelPolicy,
-        authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
-        mcpConsent: this.options.mcpConsent ?? "off",
-        dispatcher: this.options.commands,
-        onQueued: () => {
-          if (!this.quiesced) this.emit("command");
-        },
-        first: takeFirstCommand(),
-      });
-      if (this._stopping) return void served.close();
-      this.agentEndpoint = served;
-      // A command that arrived before the broker confirmed the serve was announced to a connector
-      // that could not take it yet.
-      if (served.commands.queued > 0 && !this.quiesced) this.emit("command");
-    } catch (e) {
-      this.log(`the agent endpoint is not served: ${(e as Error).message}`);
-    }
+    const served = await openAgentEndpoint(this.ep, this.agentEndpointOptions());
+    if (this._stopping) { await served.close(); throw new Error("the agent stopped before its endpoint became ready"); }
+    this.agentEndpoint = served;
+    if (served.commands.queued > 0 && !this.quiesced) this.emit("command");
+  }
+  private agentEndpointOptions(): Parameters<typeof openAgentEndpoint>[1] {
+    return {
+      warn: (msg) => this.log(msg), onNamed: () => this.naming?.end(),
+      showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
+      policed: this.config.modelPolicy, authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
+      mcpConsent: this.options.mcpConsent ?? "off", dispatcher: this.options.commands,
+      onQueued: () => { if (!this.quiesced) this.emit("command"); }, first: takeFirstCommand(),
+    };
+  }
+  /** Wait until the broker accepted this process's agent endpoint serve. */
+  async waitUntilAgentEndpoint(timeoutMs = 15_000): Promise<void> {
+    if (this.agentEndpoint) return;
+    if (this._stopping) throw new Error("the agent stopped before its endpoint became ready");
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`agent endpoint did not become ready within ${timeoutMs}ms`)), Math.max(1, timeoutMs));
+      timer.unref?.();
+    });
+    await Promise.race([this.ensureAgentEndpoint(), timeout]).finally(() => clearTimeout(timer));
   }
 
   /** The prompt desk of this process's `agent` endpoint, where a harness adapter opens the dialogs it
