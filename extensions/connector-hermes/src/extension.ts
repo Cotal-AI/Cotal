@@ -85,6 +85,7 @@ export function hermesLaunchUnavailable(opts: Pick<LaunchOpts, "cwd" | "resume">
 export const hermesConnector: Connector = {
   kind: "connector",
   name: "hermes",
+  staticManagerInstanceRoutes: true,
   setup: { kind: "connector-setup", name: "hermes" },
   supportsFreshStart: true,
   supportsResume: true,
@@ -209,6 +210,7 @@ export const hermesConnector: Connector = {
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
+    if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
     if (opts.backfillFloor !== undefined) env.COTAL_BACKFILL_FLOOR = String(opts.backfillFloor);
     if (opts.acceptedToken) env.COTAL_ACCEPTED_TOKEN = opts.acceptedToken;
     // An agent file carries identity + persona; the launcher applies the persona as

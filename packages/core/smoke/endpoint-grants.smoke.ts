@@ -17,7 +17,7 @@ import {
   SPAWN_CREATE_COMMANDS,
   MAX_CONTROL_LINE_BYTES, CONNECT_ENVELOPE_OVERHEAD_BYTES, MAX_MINTED_JWT_BYTES,
   ARTIFACTS_CAPABILITY, isDelegableCapability, spacePrefix,
-  type EpCapability, type EpCaller,
+  type EpCapability, type EpCaller, type Connector,
 } from "../src/index.js";
 
 let ok = 0, fail = 0;
@@ -27,6 +27,10 @@ const throws = (n: string, fn: () => unknown) => { try { fn(); c(n, false); } ca
 const UID = "u".repeat(26);
 const IID = "i".repeat(26);
 const caller: EpCaller = { owner: "u_abc", actor: "cli", uid: UID };
+const currentConnector: Connector = { kind: "connector", name: "current", staticManagerInstanceRoutes: true, buildLaunch: () => ({ command: "true", args: [] }) };
+const legacyConnector: Connector = { kind: "connector", name: "legacy", buildLaunch: () => ({ command: "true", args: [] }) };
+c("connector instance-route support is explicit and defaults unknown to legacy",
+  currentConnector.staticManagerInstanceRoutes === true && legacyConnector.staticManagerInstanceRoutes === undefined);
 
 // ── caller rows against the §13.9 matrix forms ──
 const spawnCap: EpCapability = { endpoint: "manager", command: "spawn", target: { mode: "owner", tOwner: "u_abc" }, journal: true };
@@ -122,6 +126,43 @@ c("baseline: the reply rail is ALWAYS granted (no capability required)",
   baseline.sub.length === 1 && baseline.sub[0] === epCallerReplyGrantRow("demo", caller));
 c("baseline: no journal rows (the baseline is ephemeral request forms only)",
   baseline.pub.every((r) => !r.includes(".epj.")));
+const pinnedBaseline = epBaselineGrantRows("demo", caller, undefined, IID);
+c("a managed static baseline replaces all six self class routes with the launcher's exact instance routes",
+  ["stop", "turn-participate", "turn-pending", "turn-yield", "turn-unconfirmed", "run-answer"].every((command) =>
+    pinnedBaseline.pub.includes(`cotal.demo.ep.inst.manager.${IID}.${command}.self.u_abc.cli.${UID}.*`) &&
+    !pinnedBaseline.pub.includes(`cotal.demo.ep.one.manager.${command}.self.u_abc.cli.${UID}.*`)), pinnedBaseline.pub);
+c("a managed static baseline adds exact-instance manager describe without removing class describe for unrelated endpoints",
+  pinnedBaseline.pub.includes(`cotal.demo.ep.inst.manager.${IID}.describe.u_abc.cli.${UID}.*`) &&
+  pinnedBaseline.pub.includes(`cotal.demo.ep.one.*.describe.u_abc.cli.${UID}.*`), pinnedBaseline.pub);
+c("a managed static baseline changes no delivery, store-fetch, or reply row",
+  JSON.stringify(pinnedBaseline.pub.filter((row) => !row.includes(".manager."))) === JSON.stringify(baseline.pub.filter((row) => !row.includes(".manager."))) &&
+  JSON.stringify(pinnedBaseline.sub) === JSON.stringify(baseline.sub));
+const pinnedPermissions = permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, {
+  lifecycleUid: caller.uid, managerInstanceId: IID,
+}) as { pub: { allow: string[] }; sub: { allow: string[] } };
+c("a static agent mint applies the launcher instance pin",
+  pinnedPermissions.pub.allow.includes(`cotal.demo.ep.inst.manager.${IID}.turn-pending.self.u_abc.cli.${UID}.*`));
+const pinnedRunPermissions = permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, {
+  lifecycleUid: caller.uid, managerInstanceId: IID, capabilities: ["run"],
+}) as { pub: { allow: string[] } };
+c("run capability does not restore a class run-answer beside the pinned baseline",
+  pinnedRunPermissions.pub.allow.includes(`cotal.demo.ep.inst.manager.${IID}.run-answer.self.u_abc.cli.${UID}.*`) &&
+  !pinnedRunPermissions.pub.allow.includes(`cotal.demo.ep.one.manager.run-answer.self.u_abc.cli.${UID}.*`));
+const explicitCap: EpCapability = { endpoint: "com.example.orders", command: "list" };
+const pinnedExplicitPermissions = permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, {
+  lifecycleUid: caller.uid, managerInstanceId: IID, endpointCapabilities: [explicitCap],
+}) as { pub: { allow: string[] } };
+c("a launcher pin leaves unrelated explicit endpoint capabilities unchanged",
+  pinnedExplicitPermissions.pub.allow.includes(`cotal.demo.ep.one.com_example_orders.list.u_abc.cli.${UID}.*`) &&
+  !pinnedExplicitPermissions.pub.allow.some((row) => row.includes(`.inst.com_example_orders.${IID}.`)));
+c("the launcher pin adds one publish row overall: six instance self rows and exact describe replace six class self rows",
+  pinnedPermissions.pub.allow.length === (permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, {
+    lifecycleUid: caller.uid,
+  }) as { pub: { allow: string[] } }).pub.allow.length + 1,
+  { before: (permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, { lifecycleUid: caller.uid }) as { pub: { allow: string[] } }).pub.allow.length, after: pinnedPermissions.pub.allow.length });
+c("a callout agent ignores the static launcher pin and retains its class baseline",
+  (permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid, readerId: "readerconn" }, { managerInstanceId: IID }) as { pub: { allow: string[] } }).pub.allow
+    .includes(`cotal.demo.ep.one.manager.turn-pending.self.u_abc.cli.${UID}.*`));
 c("the spawn set: spawn and resolve-agent are UNTARGETED (virgin child); despawn/attach ride owner-mode (no owner-stop synonym of despawn); define/remove persona + inspect + list-personas + show-persona + goal-result ride untargeted (the 1c table's connector reads)",
   spawnCallerCapabilities("u_abc").length === 10
   && epCallerGrantRows("demo", spawnCallerCapabilities("u_abc"), caller).pub.join("|")

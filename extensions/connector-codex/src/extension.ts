@@ -163,6 +163,7 @@ function refuseUnsupported(opts: LaunchOpts): void {
 export const codexConnector: Connector = {
   kind: "connector",
   name: "codex",
+  staticManagerInstanceRoutes: true,
   setup: { kind: "connector-setup", name: "codex" },
   supportsFreshStart: true,
   supportsSessionContinuation: true,
@@ -241,6 +242,7 @@ export const codexConnector: Connector = {
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
+    if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
     if (opts.backfillFloor !== undefined) env.COTAL_BACKFILL_FLOOR = String(opts.backfillFloor);
     if (opts.acceptedToken) env.COTAL_ACCEPTED_TOKEN = opts.acceptedToken;
     // The auto-submitted first turn. A prompt with no text in it cannot be submitted, so refuse the

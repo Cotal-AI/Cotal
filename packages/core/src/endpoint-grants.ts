@@ -362,12 +362,35 @@ export function epReservedDescribeGrantRows(space: string, caller: EpCaller): st
 }
 
 /** The baseline {@link EpCapability} set every agent holds (Appendix B) beyond the wildcard
- *  describe row: delivery join/leave/list (untargeted) + self-mode lifecycle. */
-export function baselineCallerCapabilities(): EpCapability[] {
+ *  describe row: delivery join/leave/list (untargeted) + self-mode lifecycle. When the trusted
+ *  static launcher supplies its instance, only those six self rows move from class to that exact
+ *  instance. */
+export function baselineCallerCapabilities(managerInstanceId?: string): EpCapability[] {
+  const self = SELF_LIFECYCLE_SNAP.map((command) => ({
+    endpoint: BASELINE_LIFECYCLE_ENDPOINT,
+    command,
+    target: { mode: "self" } as const,
+    ...(managerInstanceId === undefined ? {} : { instanceId: managerInstanceId, instanceOnly: true as const }),
+  }));
   return [
     ...DELIVERY_COMMANDS_SNAP.map((command) => ({ endpoint: BASELINE_DELIVERY_ENDPOINT, command })),
-    ...SELF_LIFECYCLE_SNAP.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command, target: { mode: "self" } as const })),
+    ...self,
   ];
+}
+
+/** Whether `command` is one of the baseline self lifecycle commands. The private snapshot keeps
+ *  routing decisions on the same immutable vocabulary the grant builder mints. */
+export function isBaselineSelfLifecycleCommand(command: string): command is typeof BASELINE_SELF_LIFECYCLE_COMMANDS[number] {
+  return (SELF_LIFECYCLE_SNAP as readonly string[]).includes(command);
+}
+
+/** Replace every baseline self lifecycle capability in `caps` with the exact launcher instance
+ *  form, leaving every unrelated explicit capability byte-for-byte equivalent. */
+export function pinBaselineSelfLifecycleCapabilities(caps: EpCapability[], managerInstanceId: string): EpCapability[] {
+  const instanceId = assertLifecycleToken(managerInstanceId, "managerInstanceId");
+  return caps.map((cap) => cap.endpoint === BASELINE_LIFECYCLE_ENDPOINT && cap.target?.mode === "self" && isBaselineSelfLifecycleCommand(cap.command)
+    ? { ...cap, instanceId, instanceOnly: true }
+    : cap);
 }
 
 /** The `artifacts` capability token (A1, draft name): the caller rows for the `artifacts` endpoint,
@@ -554,17 +577,25 @@ export function instanceOnlyManagerCapabilities(caps: EpCapability[], instanceId
  *  contract-store FETCH (the Direct Get API on the EPC stream) rides the baseline too: describe
  *  answers digests, and a caller that may describe may fetch-verify-compile the schemas those
  *  digests name (content-addressed public artifacts — a digest is the read capability; the
- *  per-caller authorization surface is the describe VIEW, never the schema bytes). */
-export function epBaselineGrantRows(space: string, caller: EpCaller, listingGeneration?: string): { pub: string[]; sub: string[] } {
-  const base = epCallerGrantRows(space, baselineCallerCapabilities(), caller);
+ *  per-caller authorization surface is the describe VIEW, never the schema bytes). A supplied
+ *  manager instance adds its exact describe and replaces only the six self lifecycle class rows. */
+export function epBaselineGrantRows(space: string, caller: EpCaller, listingGeneration?: string, managerInstanceId?: string): { pub: string[]; sub: string[] } {
+  const base = epCallerGrantRows(space, baselineCallerCapabilities(managerInstanceId), caller);
   const listingCaller = { ...caller, generation: listingGeneration };
   const describe = listingGeneration === undefined ? [epDescribeAllGrantRow(space, caller)] : [
     ...epReservedDescribeGrantRows(space, caller),
     ...epRequestGrantRows(space, REGISTRY_RESOLVE_GRANT, listingCaller),
   ];
+  const managerDescribe = managerInstanceId === undefined ? [] : epRequestGrantRows(space, {
+    endpoint: BASELINE_LIFECYCLE_ENDPOINT,
+    command: "describe",
+    instanceId: managerInstanceId,
+    instanceOnly: true,
+  }, caller);
   return {
     pub: [
       ...describe,
+      ...managerDescribe,
       // ONE subject-scoped Direct Get row (the `DIRECT.GET.<stream>.<subject>` form the client's
       // last_by_subj read rides), pinned to the epc subject space — never the bare/stream-wide
       // form. The D32 matrix audit exempts exactly this row shape from the untrusted-profile

@@ -398,7 +398,7 @@ export interface ManagerResumeAgent {
   role?: string;
   identity: ManagerResumeIdentity;
   launch: {
-    connector: string;
+    connector: string; staticManagerInstanceRoutes?: true;
     runtime: string;
     cwd: string;
     source:

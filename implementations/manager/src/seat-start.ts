@@ -993,6 +993,7 @@ export class SeatStart {
               role,
               capabilities,
               ...(endpoints.length ? { endpointCapabilities: endpoints } : {}),
+              ...(connector.staticManagerInstanceRoutes === true && this.meshMode === "static" ? { managerInstanceId: this.managerInstanceId } : {}),
               lifecycleUid,
               expiresAt: exp,
               issued,
@@ -1045,6 +1046,7 @@ export class SeatStart {
         // at the broker, never silently).
         lifecycleUid,
         acceptedToken: issued?.acceptedToken,
+        ...(connector.staticManagerInstanceRoutes === true && this.meshMode === "static" ? { managerInstanceId: this.managerInstanceId } : {}),
         configPath,
         model,
         variant, modes: opts.modes,
@@ -1067,9 +1069,8 @@ export class SeatStart {
         firstCommand: opts.firstCommand,
         ...(opts.autoName === true ? { autoName: true } : {}),
         ...(opts.once !== undefined ? { once: true } : {}),
-        // The SAME access set the creds were minted from (above) — forwarded so the session's
-        // runtime read/post set matches its credentials. Without this a manifest-spawned agent
-        // (materialized persona has no access frontmatter) has no channel set to read and joins
+        // The same minted access set is forwarded so the session's runtime matches its credentials.
+        // A materialized manifest persona has no access frontmatter and otherwise joins
         // nothing, even though its creds authorize the manifest's channels.
         subscribe,
         allowSubscribe,
@@ -1142,6 +1143,7 @@ export class SeatStart {
         ...(spec ? {} : { handedOff: true as const }),
         launch: {
           runtime: runtime.kind,
+          ...(connector.staticManagerInstanceRoutes === true && this.meshMode === "static" ? { staticManagerInstanceRoutes: true as const } : {}),
           source: opts.resolved
             ? {
                 kind: "manifest",
@@ -1176,8 +1178,6 @@ export class SeatStart {
           forkSource: opts.resume === undefined ? undefined : spec?.resumeRecordSource ?? opts.resume,
           ...(opts.resume !== undefined && spec?.resumeRecordPath ? { resumeRecordPath: spec.resumeRecordPath } : {}),
           ...(carried ? { carried: { transcriptSha256: carried.sha256, host: carried.sourceHost, transferredAt: carried.stagedAt } } : {}),
-          // Opaque values may contain secrets. Preserve only their keys and require the referenced
-          // persona/manifest to resolve the values again; imperative overrides have no safe payload.
           unresolvedLaunchOptionKeys:
             opts.launchOptions && Object.keys(opts.launchOptions).length
               ? Object.keys(opts.launchOptions).sort()

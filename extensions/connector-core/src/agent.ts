@@ -184,7 +184,7 @@ export class MeshAgent extends EventEmitter {
       () => this.config,
       () => this.ep,
       () => this.launchEnv,
-      (...args) => this.invokeEndpoint(...args),
+      (...args) => this.invokeEndpointRaw(...args),
     );
     // Seed per-channel attention from the operator's file default (one-way: the runtime never writes
     // back — the persona file is a shared template). muted/quiet are validated disjoint at file load.
@@ -1139,14 +1139,14 @@ export class MeshAgent extends EventEmitter {
     return this.managerCalls.execBearerCmd(argv, signal, timeoutMs);
   }
 
-  /** Named seat reads use presence to select a manager, never the class queue. Presence confers
-   *  no authority: an instance route or manager-call exchange the caller cannot obtain remains
-   *  permission-denied. On a user-auth mesh a pending pause also selects the manager that relayed
-   *  it to this seat. Other invocations keep their existing credential path. */
   async invokeEndpoint(
-    endpoint: string,
-    command: string,
+    endpoint: string, command: string,
     args?: Record<string, unknown>,
+    opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
+  ): Promise<EpAttributedReply> { return this.managerCalls.invokeStaticRoute(endpoint, command, args, opts); }
+
+  private async invokeEndpointRaw(
+    endpoint: string, command: string, args?: Record<string, unknown>,
     opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
   ): Promise<EpAttributedReply> {
     let ownerInstance = opts.instanceId;
