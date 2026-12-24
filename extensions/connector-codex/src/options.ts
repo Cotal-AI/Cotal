@@ -67,6 +67,16 @@ function wideningOption(id: CodexWideningId, value: string, policy: FixedPolicy)
   return { id, name, description, category: "mode", type: "select", applies: "next-turn", value, choices, ...(open ? {} : { locked: LOCKED }) };
 }
 
+/** The widening settings Codex reported, with the launch policy applied to their known choices. */
+export function codexWideningOptions(s: CodexThreadSettings, policy: FixedPolicy): SessionOption[] {
+  const options: SessionOption[] = [];
+  for (const id of ["approval-policy", "sandbox"] as const) {
+    const current = currentValue(s, id);
+    if (current !== undefined) options.push(wideningOption(id, current, policy));
+  }
+  return options;
+}
+
 /** The options a thread's reported settings make. The mode a turn runs is `value`; one Codex took for
  *  the next turn is `pending` until a turn starts with it. */
 export function codexOptions(s: CodexThreadSettings, policy: FixedPolicy = { fixed: undefined }): SessionOption[] {
@@ -78,10 +88,7 @@ export function codexOptions(s: CodexThreadSettings, policy: FixedPolicy = { fix
     id: "collaboration-mode", name: "Collaboration mode", description: "How Codex works with you, from the next turn.",
     category: "mode", type: "select", applies: "next-turn", value, ...(next !== value ? { pending: next } : {}), choices,
   }];
-  for (const id of ["approval-policy", "sandbox"] as const) {
-    const current = currentValue(s, id);
-    if (current !== undefined) options.push(wideningOption(id, current, policy));
-  }
+  options.push(...codexWideningOptions(s, policy));
   return options;
 }
 
