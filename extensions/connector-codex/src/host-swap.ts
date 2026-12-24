@@ -63,7 +63,7 @@ export function createCodexSwapCoordinator(deps: SwapCoordinatorDeps) {
       releaseGate();
     };
     try {
-      if (oldWorker.hasOutstandingCommandWork?.() === true) return hold(targetVersion, workerSha256, staged, oldWorker);
+      if (oldWorker.hasOutstandingCommandWork()) return hold(targetVersion, workerSha256, staged, oldWorker);
       await oldWorker.beginSwapDrain();
       if (deps.isStopping()) {
         oldWorker.cancelSwapDrain();
