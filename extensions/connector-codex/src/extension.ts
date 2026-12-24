@@ -17,6 +17,7 @@ import { registry, writeLaunchArtifact, type CommandCatalog, type CommandListOpt
 import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { askAppServer } from "./app-server-once.js";
 import { approvedCodexForkLaunch } from "./approved-fork.js";
+import { codexProgram } from "./codex-program.js";
 import { CODEX_FORK_FILE_ENV, FORK_FILE_NAME, CODEX_FORK_REVISION_ENV } from "./fork-bundle.js";
 import { captureCodexSavedSession, listCodexSavedSessions } from "./saved-sessions.js";
 import type { CodexSkill } from "./app-server.js";
@@ -73,15 +74,15 @@ const TIER_CONFLICT =
 /** The file a launch runs: the operator pin, then the path boot resolved, then the bare name. The
  *  pin is read here because discoveryEnv strips every COTAL_* key, which is what keeps a catalog
  *  probe from looking like a managed seat. A later PATH change cannot pick a different file. */
-function codexBin(resolved: Readonly<Record<string, string>> | undefined): string {
-  return process.env.COTAL_CODEX_BIN?.trim() || resolved?.codex || "codex";
+function codexBin(resolved: Readonly<Record<string, string>> | undefined, env: NodeJS.ProcessEnv): string {
+  return codexProgram(process.env.COTAL_CODEX_BIN?.trim() || resolved?.codex || "codex", env);
 }
 
 /** Query the model catalog over a short-lived `codex app-server` (`model/list` — there is no
  *  `codex models` subcommand). Times out rather than hanging the manager's selector UI. */
 async function listCodexModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
-  const bin = codexBin(opts.resolvedBinaries);
-  const result = ((await askAppServer({ bin, env: discoveryEnv(opts.resolvedPath), method: "model/list", params: {}, boundMs: 10_000 })) ?? {}) as { data?: CodexModelEntry[] };
+  const env = discoveryEnv(opts.resolvedPath);
+  const result = ((await askAppServer({ bin: codexBin(opts.resolvedBinaries, env), env, method: "model/list", params: {}, boundMs: 10_000 })) ?? {}) as { data?: CodexModelEntry[] };
   const models = (result.data ?? []).filter((m) => !m.hidden && (m.model || m.id)).map(codexModelInfo);
   return { source: "codex app-server model/list", models };
 }
@@ -137,7 +138,7 @@ async function codexSkillCatalog(opts: CommandListOpts): Promise<CommandCatalog>
   try {
     const params = { cwds: [opts.cwd], forceReload: true };
     const env = { ...launchEnv({ providerKeys: CODEX_ENV_KEYS, envAllow: opts.envAllow, path: opts.resolvedPath }), CODEX_HOME: home };
-    const r = (await askAppServer({ bin: codexBin(opts.resolvedBinaries), env, cwd: opts.cwd, method: "skills/list", params, boundMs: 10_000 })) as { data?: { skills?: CodexSkill[] }[] } | undefined;
+    const r = (await askAppServer({ bin: codexBin(opts.resolvedBinaries, env), env, cwd: opts.cwd, method: "skills/list", params, boundMs: 10_000 })) as { data?: { skills?: CodexSkill[] }[] } | undefined;
     if (!Array.isArray(r?.data)) throw new Error("skills/list answered with no data list");
     return { supported: true, commands: codexSkillEntries(r.data.flatMap((entry) => entry.skills ?? [])) };
   } finally {
