@@ -1453,14 +1453,16 @@ function firstUseFormCharges(use: Awaited<ReturnType<typeof firstUse>>, maxMessa
   const id = `${use.options.incarnation}:${x(36)}`, marker = `prepare-save:${largest}:${x(36)}:${x(36)}:${x(64)}`;
   const nextHeader = ["NATS/1.0", `Nats-Expected-Stream: ${use.stream}`, `Nats-Expected-Last-Subject-Sequence: ${largest}`,
     `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, `Cotal-Tag-Transition: ${marker}`, "", ""].join("\r\n");
-  const before = { position: largest, id, digest: x(64), revision: "9007199254740993", floor: use.head.floor };
-  const checkpoint = JSON.stringify({ v: 1, before, rows: [], head: use.head });
+  assert(use.head.now !== null);
+  const widest = { ...use.head, fence: largest, horizon: largest, floor: use.head.now, lastTime: use.head.now };
+  const before = { position: largest, id, digest: x(64), revision: "9007199254740993", floor: widest.floor };
+  const checkpoint = JSON.stringify({ v: 1, before, rows: [], head: widest });
   const checkpointHeader = ["NATS/1.0", `Nats-Expected-Stream: ${use.stream}`, `Nats-Expected-Last-Subject-Sequence: ${largest}`,
     `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, `Cotal-Tag-Transition: checkpoint:${largest}`,
     "Nats-Rollup: sub", "", ""].join("\r\n");
   const growth = 128;
   return { g: genesis.data.byteLength + Buffer.byteLength(genesis.header?.toString() ?? "") + overhead,
-    h: Buffer.byteLength(JSON.stringify(use.head)) + growth + Buffer.byteLength(nextHeader) + overhead,
+    h: Buffer.byteLength(JSON.stringify(widest)) + growth + Buffer.byteLength(nextHeader) + overhead,
     k: Buffer.byteLength(checkpoint) + growth + Buffer.byteLength(checkpointHeader) + overhead,
     m: maxMessageSize + overhead };
 }
@@ -1523,39 +1525,35 @@ async function controlDigit(broker: HostedAuthFixture, account: HostedAuthAccoun
       const overhead = Buffer.byteLength(`$KV.cotal_tag_operations_${probe.options.space}.entry.v1`) + 34;
       const exact = firstUseFormCharges(probe, 512 * 1024, genesis).k - overhead;
       await base.manager.streams.delete(probe.stream);
-      const use = await firstUse(base, `e${extra}`, { maxMessages: 64, maxBytes: 48 * 1024 * 1024, maxMessageSize: exact + extra });
+      const oldExact = exact - 34;
+      if (extra === 0) {
+        const old = await firstUse(base, "o0", { maxMessages: 64, maxBytes: 48 * 1024 * 1024, maxMessageSize: oldExact });
+        await assert.rejects(old.provision);
+        assert.equal(old.authority.witness.snapshot().claimed, undefined);
+        await assert.rejects(() => base.manager.streams.info(old.stream), /stream not found/i);
+      }
+      const use = await firstUse(base, `e${extra}`, { maxMessages: 12, maxBytes: 48 * 1024 * 1024, maxMessageSize: exact + extra });
       let made = false;
       try {
         const useCreated = await use.provision();
         made = true;
         assert(policyModule);
         const second = await policyModule.openChannelTagPolicyStore({ ...use.options, ...base.inspector, created: useCreated });
-        for (let count = 0; count < 9; count++) assert.equal(await step(second), "landed");
-        const before = (await base.manager.streams.info(use.stream)).state;
-        const tenth = await step(second);
-        if (extra === 0) {
-          assert.equal(tenth, "unavailable", "present behaviour: a control entry at the exact limit stops at the next digit");
-          assert.equal((await second.read())?.head.fence, 9);
-          const after = (await base.manager.streams.info(use.stream)).state;
-          assert.deepEqual({ first: after.first_seq, last: after.last_seq, messages: after.messages },
-            { first: before.first_seq, last: before.last_seq, messages: before.messages });
-        } else {
-          assert.equal(tenth, "landed");
-          assert.equal((await second.read())?.head.fence, 10);
-        }
+        for (let count = 0; count < 12; count++) assert(["landed", "moved"].includes(await step(second)));
+        assert.equal((await second.read())?.head.fence, 12);
+        assert.equal((await firstRetained({ ...base, stream: use.stream } as Fixture)).kind, "checkpoint");
       } finally { if (made) await base.manager.streams.delete(use.stream); }
     } finally { await base.close(); }
   }
   for (const extra of [0, 1]) {
-    const f = await fixture(broker, account, { maxHeadBytes: high + extra, maxRetainedMessages: 64 });
+    const f = await fixture(broker, account, { maxHeadBytes: high + extra, maxRetainedMessages: 14 });
     try {
       assert(f.pinnedStore);
       await f.register(person, "9007199254740992", "team:eng", operation(220 + extra));
-      for (let count = 0; count < 9; count++) assert.equal(await step(f.pinnedStore), "landed");
-      const tenth = await step(f.pinnedStore);
-      if (extra === 0) assert.equal(tenth, "unavailable", "present behaviour: an open head at the exact limit stops at the next digit");
-      else assert.equal(tenth, "landed");
-      assert.equal((await f.pinnedStore.read())?.head.fence, extra ? 10 : 9);
+      for (let count = 0; count < 12; count++) assert(["landed", "moved"].includes(await step(f.pinnedStore)));
+      const second = await secondHistory(f);
+      assert.equal(second.snapshot?.head.fence, 12);
+      assert.equal((await firstRetained(f)).kind, "checkpoint");
     } finally { await f.close(); }
   }
 }

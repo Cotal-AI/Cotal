@@ -251,7 +251,7 @@ async function saveAtBound(broker: HostedAuthFixture, account: HostedAuthAccount
   const roomy = await attempt();
   assert.deepEqual({ kind: roomy.kind, sends: roomy.sends, added: roomy.added, stored: roomy.stored }, { kind: "stored", sends: 1, added: 2, stored: "stored" },
     "the escaped 64:64 tag is saved when the head fits");
-  let low = 5815, high = roomy.saveBytes + 2048;
+  let low = 5849, high = roomy.saveBytes + 2048;
   const probe = async (size: number) => { const seen = probes.get(size) ?? await attempt(size); probes.set(size, seen); return seen.kind === "stored"; };
   assert.equal(await probe(low), false, "the capacity refusal of the existing cell");
   assert.equal(await probe(high), true);

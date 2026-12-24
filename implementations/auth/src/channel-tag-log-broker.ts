@@ -144,7 +144,7 @@ type HeaderBinding = Pick<LogBinding, "stream">;
 type FitBinding = Pick<LogBinding, "placement" | "stream" | "envelope" | "limits">;
 type RoomBinding = Pick<LogBinding, "envelope" | "limits" | "maxCharge" | "overhead">;
 
-function headerFor(bound: HeaderBinding, id: string, event: RequestLogEvent, previous?: RequestLogPoint, rollup = false) {
+function headerFor(bound: HeaderBinding, id: string, event: RequestLogEvent, previous?: Pick<RequestLogPoint, "seq" | "id">, rollup = false) {
   const header = tagAppendHeaders(bound.stream, id, previous?.seq ?? 0, previous?.id);
   header.set(transitionHeader, encodeLogEvent(event));
   if (rollup) header.set("Nats-Rollup", "sub");
@@ -245,7 +245,8 @@ function startCheckpoint(bound: LogBinding, message: Pick<StoredMsg, "subject" |
   const rows = new Map(checkpoint.rows.map(({ attempt, ...row }) => [attempt, row]));
   const history: RequestLogHistory = { snapshot, points: [before, point], spent, retained, rows };
   if (!fits(bound, { ...history, spent: 0, retained: 0 }, message.data, header.toString(), event)) throw new Error("checkpoint exceeds the bound");
-  // The witness proves that rows came from removed entries, stored results agreed with policy and audit, and writers were members when accepted.
+  // The body cannot show that rows came from removed entries, that stored results agreed with policy and audit, or that writers were members then.
+  // The writer read those entries and the witness attests these bytes.
   return history;
 }
 
@@ -438,9 +439,13 @@ export async function provisionRequestLog(options: RequestLogConnection, head: R
 }
 
 function requestRegForms(bound: FitBinding, head: RegistrationHead) {
+  if (head.now === null) return undefined;
+  // Sizes only. A control may widen these integers, so a head that passes also passes every later control entry.
+  const widest = { ...head, fence: Number.MAX_SAFE_INTEGER, horizon: Number.MAX_SAFE_INTEGER, floor: head.now, lastTime: head.now };
   const pending = Object.values(head.registrations).filter(row => row.terminal === undefined && row.stop === undefined).length;
+  // The byte reservation covers retained messages; this bound covers growth of every full-head copy.
   const growth = 128 + pending * (channelTagTerminalGrowth + (tagPolicyRevision(rawTagPolicy(head))?.length ?? 0));
-  const future = Buffer.byteLength(JSON.stringify(head)) + growth;
+  const future = Buffer.byteLength(JSON.stringify(widest)) + growth;
   const marker = { kind: "prepare-save", epoch: Number.MAX_SAFE_INTEGER, ref: "x".repeat(36), terminalId: "x".repeat(36), digest: "x".repeat(64) } as const;
   const id = `${bound.placement.incarnation}:${"x".repeat(36)}`;
   const header = tagAppendHeaders(bound.stream, id, Number.MAX_SAFE_INTEGER, id);
@@ -450,11 +455,10 @@ function requestRegForms(bound: FitBinding, head: RegistrationHead) {
     slots: row.terminal ? 0 : promisedSlots, marker: largestMarker,
     recovery: { ...largestMarker, kind: "recovery" as const }, cleanup: true as const }));
   const before = { position: Number.MAX_SAFE_INTEGER, id, digest: "x".repeat(64),
-    revision: tagPolicyRevision(rawTagPolicy(head)), floor: head.floor };
-  const checkpoint = encodeCheckpoint({ v: 1, before, rows, head });
+    revision: tagPolicyRevision(rawTagPolicy(head)), floor: widest.floor };
+  const checkpoint = encodeCheckpoint({ v: 1, before, rows, head: widest });
   const checkpointHeader = headerFor(bound, id, { kind: "checkpoint", epoch: Number.MAX_SAFE_INTEGER }, {
-    ...bound.placement, stream: bound.stream, created: "", config: "", seq: Number.MAX_SAFE_INTEGER,
-    id, digest: "x".repeat(64), revision: tagPolicyRevision(rawTagPolicy(head)), floor: head.floor,
+    seq: Number.MAX_SAFE_INTEGER, id,
   }, true);
   return { next: { body: future, header: Buffer.byteLength(header.toString()) },
     checkpoint: { body: Buffer.byteLength(checkpoint) + growth, header: Buffer.byteLength(checkpointHeader.toString()) } };
@@ -462,12 +466,15 @@ function requestRegForms(bound: FitBinding, head: RegistrationHead) {
 
 function requestRegFits(bound: FitBinding, head: RegistrationHead) {
   const forms = requestRegForms(bound, head);
+  if (!forms) return false;
   return tagRecordFits(bound.envelope, forms.next.body, forms.next.header)
     && tagRecordFits(bound.envelope, forms.checkpoint.body, forms.checkpoint.header);
 }
 
 function firstUseFits(bound: FitBinding & Pick<LogBinding, "overhead" | "maxCharge">, head: RegistrationHead) {
-  const forms = requestRegForms(bound, head), charge = (form: { body: number; header: number }) => form.body + form.header + bound.overhead;
+  const forms = requestRegForms(bound, head);
+  if (!forms) return false;
+  const charge = (form: { body: number; header: number }) => form.body + form.header + bound.overhead;
   return 2 + checkpointSlots <= bound.limits.maxMessages
     && charge(forms.next) + charge(forms.checkpoint) + checkpointSlots * bound.maxCharge <= bound.limits.maxBytes;
 }

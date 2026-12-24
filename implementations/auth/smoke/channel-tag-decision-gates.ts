@@ -361,7 +361,7 @@ async function decisionAck(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.deepEqual(await f.call(agent, "submit", "full"), reply("full", "V"));
     assert.deepEqual(await f.read(), before);
   });
-  const checkpointHeadBytes = 5126;
+  const checkpointHeadBytes = 5160;
   await scenario(broker, account, { capacity: 2, maxHeadBytes: checkpointHeadBytes }, async (f) => {
     const original = await f.register(person, previousRevision);
     const before = await f.read();
