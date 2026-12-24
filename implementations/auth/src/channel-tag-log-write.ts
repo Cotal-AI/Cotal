@@ -162,8 +162,13 @@ export async function removeForRegistration(bound: LogBinding, history: RequestL
   if (!leaving.length || !closedPlan || !checkpointFits(bound, history, closedPlan.target,
     { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, closedPlan.leaving)) return "unavailable";
   const copied = new Set(provisional.map(record => record.save.attempt));
-  const ordered = [...provisional.map(record => byAttempt.get(record.save.attempt)!),
-    ...leaving.filter(row => row.record && !copied.has(row.row.attempt)).sort((a, b) => a.record!.audit.seq - b.record!.audit.seq)];
+  const taken = provisional.map(record => byAttempt.get(record.save.attempt));
+  if (taken.some(row => row === undefined)) return "unavailable";
+  const rest = leaving.filter(row => row.record && !copied.has(row.row.attempt)).sort((left, right) => {
+    const leftRecord = left.record, rightRecord = right.record;
+    return leftRecord && rightRecord ? leftRecord.audit.seq - rightRecord.audit.seq : 0;
+  });
+  const ordered = [...taken.filter((row): row is Removable => row !== undefined), ...rest];
   const audit = { ...currentAudit };
   let digest = currentAudit.digest, position = currentAudit.last;
   for (const row of ordered) {
@@ -174,5 +179,6 @@ export async function removeForRegistration(bound: LogBinding, history: RequestL
   audit.last = position; audit.digest = digest;
   const finalPlan = planFor(leaving, audit);
   if (!finalPlan) return "unavailable";
-  return checkpointRequestLog(bound, history, finalPlan.target, { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, finalPlan.leaving);
+  return checkpointRequestLog(bound, history, finalPlan.target,
+    { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, finalPlan.leaving);
 }
