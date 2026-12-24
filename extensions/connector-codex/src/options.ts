@@ -21,8 +21,12 @@ import { currentValue, settingsWrite, writeRefusal, type CodexWideningId, type F
 export interface SettingsHost {
   readonly threadSettings: CodexThreadSettings | undefined;
   setCollaborationMode(mode: CodexCollaborationMode): Promise<void>;
-  writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> }): Promise<void>;
+  writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[]): Promise<void>;
   on(event: "settingsChanged", listener: () => void): unknown;
+}
+
+export interface CodexOptionDispatcher extends OptionDispatcher {
+  exclusive<T>(fn: () => Promise<T>): Promise<T>;
 }
 
 const LOCKED = "Changing this can widen what Codex may do without asking. Its launch did not allow another value.";
@@ -83,8 +87,11 @@ export function codexOptions(s: CodexThreadSettings, policy: FixedPolicy = { fix
 
 /** `host` is read at each call, because the driver is built after the agent that owns the dispatcher.
  *  `policy` is what the seat's launch allows, read once from its launch material. */
-export function codexOptionDispatcher(host: () => SettingsHost, policy: FixedPolicy = { fixed: undefined }): OptionDispatcher {
+export function codexOptionDispatcher(host: () => SettingsHost, policy: FixedPolicy = { fixed: undefined }): CodexOptionDispatcher {
+  let exclusive = <T>(fn: () => Promise<T>): Promise<T> => fn();
   return {
+    bindExclusive(run) { exclusive = run; },
+    exclusive: (fn) => exclusive(fn),
     async options(): Promise<OptionRead> {
       const s = host().threadSettings;
       // Before the thread starts there is nothing to read; reads fail as `unavailable` rather than
