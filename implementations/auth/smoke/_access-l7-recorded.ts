@@ -16,7 +16,7 @@ export const L7_RECORDED: readonly L7Recorded[] = [
   { key: "profile environment-manager-supervisor", was: "profile environment-manager-supervisor", digest: "1e17985755bda278bec873516dd59284a46d2d402be17375f3b8f61bf7fde0b1" },
   { key: "profile environment-manager-executor", was: "profile environment-manager-executor", digest: "a3afbc00aa6763a2e6a641f6265ac46f5230e930dd902d412293304967b9e560" },
   { key: "profile environment-manager-goal-writer", was: "profile environment-manager-goal-writer", digest: "9462ab90ec7c1d8c8fa87c195b0fde0d2b97846519656fb91f84ebb6406ec21b" },
-  { key: "profile provisioner", was: "profile provisioner", digest: "8ab28228512482d334eef153354fdac1987db18fb4105890b1beac34b73fa603" },
+  { key: "profile provisioner", was: "profile provisioner", digest: "a4debde3a8647f4efc52cde69eb4cdabda409144ac12759b27a0b155e907711e" },
   { key: "profile deprovisioner", was: "profile deprovisioner", digest: "2a3ee0c407f7063cf99e85d413daac2e22943c9a6ef22a976edbccc8c19bc5b3" },
   { key: "profile boundary-pauser", was: "profile boundary-pauser", digest: "294fe6e263cc9a4f45204831f7462638f6ac3ba70d9881717099f0e2376dfd0d" },
   { key: "profile retirement-requester", was: "profile retirement-requester", digest: "3ecd23438626d9e37910a7b98b2d1dc9160d904cc7654f8cb38d3746d48f3c2a" },
