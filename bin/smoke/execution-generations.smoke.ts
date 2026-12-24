@@ -1,7 +1,7 @@
 import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -686,6 +686,40 @@ try {
     chmodSync(record, 0o600); chmodSync(inventory, 0o600); chmodSync(container, 0o700); chmodSync(store, 0o700);
     assert.equal(selectExecutionProgram(shared).root, kept.root);
     assert.deepEqual(modes(store, container, inventory, record), ["755", "755", "644", "644"]);
+  });
+  check("two kept releases stay separate files, whether or not the filesystem cloned one from the other", () => {
+    const pair = join(scratch, "pair/lib/node_modules/cotal-ai");
+    packageAt(pair, "0.1.0", "pair initial"); chmodSync(pair, 0o700);
+    const retain = (version: string, files: Record<string, [text: string, mode: number]>) => {
+      const release = join(scratch, `pair-${version}/cotal-ai`), dependency = join(release, "node_modules/dependency");
+      packageAt(release, version, `release ${version}`); mkdirSync(dependency, { recursive: true });
+      for (const [name, [text, mode]] of Object.entries(files)) { writeFileSync(join(dependency, name), text); chmodSync(join(dependency, name), mode); }
+      return retainExecutionGeneration(pair, release);
+    };
+    const file = (kept: ReturnType<typeof retain>, name: string) => join(kept.root, "node_modules/dependency", name);
+    const state = (kept: ReturnType<typeof retain>) => readdirSync(join(kept.root, "node_modules/dependency")).map(name => {
+      const info = lstatSync(file(kept, name));
+      return [name, readFileSync(file(kept, name), "utf8"), (info.mode & 0o777).toString(8), info.nlink];
+    });
+    const select = (kept: ReturnType<typeof retain>) => {
+      writeExecutionDescriptor(pair, describeExecutionGeneration(pair, kept));
+      assert.equal(selectExecutionProgram(pair).root, kept.root);
+    };
+    const first = retain("0.2.0", { same: ["same", 0o600], changed: ["old bytes", 0o644], tool: ["tool", 0o644], dropped: ["dropped", 0o644] });
+    select(first);
+    const before = state(first);
+    chmodSync(pair, 0o755);
+    const second = retain("0.3.0", { same: ["same", 0o600], changed: ["new bytes", 0o644], tool: ["tool", 0o755], added: ["added", 0o644] });
+    assert.deepEqual(state(second), [["added", "added", "644", 1], ["changed", "new bytes", "644", 1], ["same", "same", "644", 1], ["tool", "tool", "755", 1]]);
+    assert.deepEqual(state(first), before, "keeping the next release changes nothing in the selected one");
+    select(first); select(second);
+    for (const name of ["same", "changed", "tool"]) { writeFileSync(file(second, name), "written"); chmodSync(file(second, name), 0o700); }
+    assert.throws(() => selectExecutionProgram(pair), /inventory differs/);
+    assert.deepEqual(state(first), before, "a write to the newer release does not reach the older one");
+    select(first);
+    let clones = true;
+    try { copyFileSync(join(first.root, "package.json"), join(scratch, "clone"), constants.COPYFILE_FICLONE_FORCE); } catch { clones = false; }
+    console.log(`  this filesystem ${clones ? "clones" : "does not clone"} files`);
   });
   check("an account that cannot read another account's store runs the package its package manager installed", () => {
     if (typeof process.getuid !== "function" || process.getuid() === 0) return;
