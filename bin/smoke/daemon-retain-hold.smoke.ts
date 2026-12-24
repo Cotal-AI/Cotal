@@ -313,12 +313,12 @@ function managerStandIn() {
   check("d3: a hold-service with an unknown reason word is still accepted, without the word", unknown !== undefined && !("reason" in unknown) && unknown.op === "hold-service", { unknown });
 }
 
-const UNFINISHED = "A Cotal update didn't finish. Run the Cotal installer again; new agents can start once it finishes.";
+const UNFINISHED = "Cotal is being updated or moved on this computer. New agents can start once that finishes. If it stopped partway, run the Cotal installer or Repair again.";
 {
   const m = managerStandIn();
   await m.call("r1", "hold-service", "update");
   const during = await m.startSeat();
-  check("r1: a Manager held for an update refuses a new seat saying the update didn't finish and how to end it",
+  check("r1: a Manager held for an update or a move refuses a new seat saying so and how to end it",
     during.ok === false && String(during.error) === UNFINISHED, { during });
 }
 
