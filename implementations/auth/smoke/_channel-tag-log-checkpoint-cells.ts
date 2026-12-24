@@ -876,7 +876,7 @@ async function checkpointDecoderTable(broker: HostedAuthFixture, account: Hosted
     assert(policyModule && f.pinnedStore);
     const done = await f.register(person, "6", "team:eng", operation(140));
     assert.equal((await decide(f, done, await pin(f))).kind, "stopped");
-    assert.equal((await f.read()).head.policy.revision, "7");
+    assert.equal(((await f.read()).head.policy as { revision: string }).revision, "7");
     const first = await f.register(person, "7", "team:eng", operation(141));
     const owner = "fixture-successor";
     const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.writer, withExclusiveSelection: run => run(() => owner) });
@@ -894,9 +894,10 @@ async function checkpointDecoderTable(broker: HostedAuthFixture, account: Hosted
     assert(entry);
     const body = entry.json<RequestCheckpoint>(), incarnation = f.openOptions.incarnation;
     assert(decodeCheckpoint(encodeCheckpoint(body), incarnation));
-    const finishedRow = body.rows[0], openRow = body.rows[1], newest = body.rows[2];
-    const finished = body.head.registrations[finishedRow?.key ?? ""], openMarker = openRow?.marker, newestMarker = newest?.marker;
-    assert(finishedRow?.marker && finished && openRow && newest && openMarker && newestMarker);
+    const openRow = body.rows[1], newest = body.rows[2];
+    const doneMarker = body.rows[0]?.marker, openMarker = openRow?.marker, newestMarker = newest?.marker, openRegistration = body.head.registrations[first.key];
+    assert(openRow && newest && doneMarker && openMarker && newestMarker && openRegistration);
+    assert.deepEqual(body.rows.map(row => row.attempt), [done.attempt, first.attempt, second.attempt]);
     assert.equal(openMarker.kind, "prepare-save");
     assert.equal(newestMarker.kind, "prepare-save");
     assert.equal(newestMarker.position, body.before.position);
@@ -907,12 +908,12 @@ async function checkpointDecoderTable(broker: HostedAuthFixture, account: Hosted
       { ...body, head: { ...body.head, now: null } },
       { ...body, head: { ...body.head, capacity: 1 } },
       { ...body, head: { ...body.head, registrations: { ...body.head.registrations,
-        [first.key]: { ...finished, writer: null } } } },
+        [first.key]: { ...openRegistration, writer: null } } } },
       { ...body, head: { ...body.head, registrations: { ...body.head.registrations,
-        [first.key]: { ...finished, extra: true } } } },
+        [first.key]: { ...openRegistration, extra: true } } } },
       { ...body, rows: body.rows.map(row => row === openRow ? { ...row, marker: { ...openMarker, position: 1 } } : row) },
-      { ...body, rows: body.rows.map(row => row === openRow ? { ...row, marker: { ...openMarker, position: finishedRow.marker.position } } : row) },
-      { ...body, rows: body.rows.map(row => row === openRow ? { ...row, marker: { ...openMarker, id: finishedRow.marker.id } } : row) },
+      { ...body, rows: body.rows.map(row => row === openRow ? { ...row, marker: { ...openMarker, position: doneMarker.position } } : row) },
+      { ...body, rows: body.rows.map(row => row === openRow ? { ...row, marker: { ...openMarker, id: doneMarker.id } } : row) },
       { ...body, rows: body.rows.map(row => row === newest ? { ...row, marker: { ...newestMarker, id: `${incarnation}:${randomUUID()}` } } : row) },
     ];
     for (const changed of mutations) assert.equal(decodeCheckpoint(encodeCheckpoint(changed as RequestCheckpoint), incarnation), undefined);
@@ -1343,9 +1344,11 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
     const x = (length: number) => "x".repeat(length), largest = 9007199254740991;
     const id = `${literalFixture.openOptions.incarnation}:${x(36)}`;
     const mark = { kind: "prepare-save", epoch: largest, ref: x(36), terminalId: x(36), digest: x(64), position: largest, id } as const;
-    const body = JSON.stringify({ v: 1, before: { position: largest, id, digest: x(64), revision: "9007199254740993", floor: registered.head.floor },
+    assert(registered.head.now !== null);
+    const widest = { ...registered.head, fence: largest, horizon: largest, floor: registered.head.now, lastTime: registered.head.now };
+    const body = JSON.stringify({ v: 1, before: { position: largest, id, digest: x(64), revision: "9007199254740993", floor: widest.floor },
       rows: [{ attempt: x(36), key: entry[0], epoch: largest, slots: 4, marker: mark,
-        recovery: { ...mark, kind: "recovery" }, cleanup: true }], head: registered.head });
+        recovery: { ...mark, kind: "recovery" }, cleanup: true }], head: widest });
     const header = ["NATS/1.0", `Nats-Expected-Stream: ${literalFixture.stream}`, `Nats-Expected-Last-Subject-Sequence: ${largest}`,
       `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, `Cotal-Tag-Transition: checkpoint:${largest}`,
       "Nats-Rollup: sub", "", ""].join("\r\n");
@@ -1405,21 +1408,10 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
 async function firstHeadSize(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const base = await fixture(broker, account);
   try {
-    const probe = await firstUse(base, "s0", { maxMessages: 12, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 });
-    const created = await probe.provision();
-    const genesis = await base.manager.streams.getMessage(probe.stream, { seq: 1 });
-    assert(genesis);
-    const id = `${probe.options.incarnation}:${"x".repeat(36)}`;
-    const body = JSON.stringify({ v: 1, before: { position: 9007199254740991, id, digest: "x".repeat(64), revision: "9007199254740993",
-      floor: probe.head.floor }, rows: [], head: probe.head });
-    const header = ["NATS/1.0", `Nats-Expected-Stream: ${probe.stream}`, "Nats-Expected-Last-Subject-Sequence: 9007199254740991",
-      `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, "Cotal-Tag-Transition: checkpoint:9007199254740991",
-      "Nats-Rollup: sub", "", ""].join("\r\n");
-    const exact = Buffer.byteLength(body) + 128 + Buffer.byteLength(header);
-    const forms = firstUseFormCharges(probe, exact, genesis);
-    assert(forms.h + forms.k + 2 * forms.m - 1 >= forms.g + 3 * forms.m);
+    const { exact, forms } = await measuredFirstUse(base, "s0"), maxBytes = forms.h + forms.k + 2 * forms.m;
+    assert(maxBytes - 1 >= forms.g + 3 * forms.m);
     for (const delta of [-1, 0]) {
-      const limits = { maxMessages: 12, maxBytes: forms.h + forms.k + 2 * forms.m, maxMessageSize: exact + delta };
+      const limits = { maxMessages: 12, maxBytes, maxMessageSize: exact + delta };
       const use = await firstUse(base, delta ? "s1" : "s2", limits);
       if (delta) {
         await assert.rejects(use.provision);
@@ -1434,8 +1426,6 @@ async function firstHeadSize(broker: HostedAuthFixture, account: HostedAuthAccou
         } finally { await base.manager.streams.delete(use.stream); }
       }
     }
-    void created;
-    await base.manager.streams.delete(probe.stream);
   } finally { await base.close(); }
 }
 
@@ -1447,7 +1437,6 @@ async function firstHeadRoom(broker: HostedAuthFixture, account: HostedAuthAccou
       await roomy.provision();
       const message = await base.manager.streams.getMessage(roomy.stream, { seq: 1 });
       assert(message);
-      const subject = `$KV.cotal_tag_operations_${roomy.options.space}.entry.v1`;
       const forms = firstUseFormCharges(roomy, 8192, message), room = forms.g + 3 * forms.m;
       assert(room - 1 >= forms.h + forms.k + 2 * forms.m);
       for (const delta of [0, -1]) {
@@ -1487,20 +1476,26 @@ function firstUseFormCharges(use: Awaited<ReturnType<typeof firstUse>>, maxMessa
     m: maxMessageSize + overhead };
 }
 
+async function measuredFirstUse(base: Fixture, name: string) {
+  const probe = await firstUse(base, name, { maxMessages: 64, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 });
+  await probe.provision();
+  try {
+    const genesis = await base.manager.streams.getMessage(probe.stream, { seq: 1 });
+    assert(genesis);
+    const overhead = Buffer.byteLength(`$KV.cotal_tag_operations_${probe.options.space}.entry.v1`) + 34;
+    const exact = firstUseFormCharges(probe, 512 * 1024, genesis).k - overhead;
+    assert(exact > 0);
+    const forms = firstUseFormCharges(probe, exact, genesis);
+    assert.equal(forms.m, forms.k);
+    return { exact, forms };
+  } finally { await base.manager.streams.delete(probe.stream); }
+}
+
 async function firstHeadControls(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const base = await fixture(broker, account);
   try {
-    const probe = await firstUse(base, "c0", { maxMessages: 12, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 });
-    const created = await probe.provision(), genesis = await base.manager.streams.getMessage(probe.stream, { seq: 1 });
-    assert(genesis);
-    const overhead = Buffer.byteLength(`$KV.cotal_tag_operations_${probe.options.space}.entry.v1`) + 34;
-    const preliminary = firstUseFormCharges(probe, 512 * 1024, genesis), exact = preliminary.k - overhead;
-    assert(exact > 0);
-    const forms = firstUseFormCharges(probe, exact, genesis), bytes = forms.h + forms.k + 2 * forms.m;
-    assert.equal(forms.m, forms.k);
+    const { exact, forms } = await measuredFirstUse(base, "c0"), bytes = forms.h + forms.k + 2 * forms.m;
     assert(bytes - 1 >= forms.g + 3 * forms.m, "the first message still has its room one byte below");
-    await base.manager.streams.delete(probe.stream);
-    void created;
     for (const delta of [-1, 0]) {
       const use = await firstUse(base, delta ? "c1" : "c2", { maxMessages: 12, maxBytes: bytes + delta, maxMessageSize: exact });
       let made = false;
@@ -1536,44 +1531,40 @@ async function controlDigit(broker: HostedAuthFixture, account: HostedAuthAccoun
     assert(snapshot);
     return store.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 });
   };
-  for (const extra of [0, 1]) {
-    const base = await fixture(broker, account);
-    try {
-      const probe = await firstUse(base, `d${extra}`, { maxMessages: 64, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 });
-      const created = await probe.provision(), genesis = await base.manager.streams.getMessage(probe.stream, { seq: 1 });
-      assert(genesis);
-      const overhead = Buffer.byteLength(`$KV.cotal_tag_operations_${probe.options.space}.entry.v1`) + 34;
-      const exact = firstUseFormCharges(probe, 512 * 1024, genesis).k - overhead;
-      await base.manager.streams.delete(probe.stream);
-      const oldExact = exact - 34;
-      if (extra === 0) {
-        const old = await firstUse(base, "o0", { maxMessages: 64, maxBytes: 48 * 1024 * 1024, maxMessageSize: oldExact });
-        await assert.rejects(old.provision);
-        assert.equal(old.authority.witness.snapshot().claimed, undefined);
-        await assert.rejects(() => base.manager.streams.info(old.stream), /stream not found/i);
-      }
-      const use = await firstUse(base, `e${extra}`, { maxMessages: 12, maxBytes: 48 * 1024 * 1024, maxMessageSize: exact + extra });
-      let made = false;
+  const advance = async (store: ChannelTagEntryStore, roomy: boolean) => {
+    if (roomy) for (let count = 0; count < 10; count++) assert.equal(await step(store), "landed");
+    else for (let count = 0; count < 12; count++) await appendControl(store);
+  };
+  const base = await fixture(broker, account);
+  try {
+    assert(policyModule);
+    const { exact } = await measuredFirstUse(base, "d0");
+    // Before a control's numbers were measured at their longest, the limit was 34 bytes lower: fence 15, horizon 13, floor 3 twice.
+    const old = await firstUse(base, "d1", { maxMessages: 64, maxBytes: 48 * 1024 * 1024, maxMessageSize: exact - 34 });
+    await assert.rejects(old.provision);
+    assert.equal(old.authority.witness.snapshot().claimed, undefined);
+    await assert.rejects(() => base.manager.streams.info(old.stream), /stream not found/i);
+    for (const roomy of [true, false]) {
+      const use = await firstUse(base, roomy ? "d2" : "d3", { maxMessages: roomy ? 64 : 12,
+        maxBytes: 48 * 1024 * 1024, maxMessageSize: exact });
+      const created = await use.provision();
       try {
-        const useCreated = await use.provision();
-        made = true;
-        assert(policyModule);
-        const second = await policyModule.openChannelTagPolicyStore({ ...use.options, ...base.inspector, created: useCreated });
-        for (let count = 0; count < 12; count++) assert(["landed", "moved"].includes(await step(second)));
-        assert.equal((await second.read())?.head.fence, 12);
-        assert.equal((await firstRetained({ ...base, stream: use.stream } as Fixture)).kind, "checkpoint");
-      } finally { if (made) await base.manager.streams.delete(use.stream); }
-    } finally { await base.close(); }
-  }
-  for (const extra of [0, 1]) {
-    const f = await fixture(broker, account, { maxHeadBytes: high + extra, maxRetainedMessages: 14 });
+        const writer = await policyModule.openChannelTagPolicyStore({ ...use.options, created });
+        const second = await policyModule.openChannelTagPolicyStore({ ...use.options, ...base.inspector, created });
+        await advance(writer, roomy);
+        assert.equal((await second.read())?.head.fence, roomy ? 10 : 12);
+        assert.equal((await firstRetained({ ...base, stream: use.stream } as Fixture)).kind, roomy ? "genesis" : "checkpoint");
+      } finally { await base.manager.streams.delete(use.stream); }
+    }
+  } finally { await base.close(); }
+  for (const roomy of [true, false]) {
+    const f = await fixture(broker, account, { maxHeadBytes: high, maxRetainedMessages: roomy ? 64 : 14 });
     try {
       assert(f.pinnedStore);
-      await f.register(person, "9007199254740992", "team:eng", operation(220 + extra));
-      for (let count = 0; count < 12; count++) assert(["landed", "moved"].includes(await step(f.pinnedStore)));
-      const second = await secondHistory(f);
-      assert.equal(second.snapshot?.head.fence, 12);
-      assert.equal((await firstRetained(f)).kind, "checkpoint");
+      await f.register(person, "9007199254740992", "team:eng", operation(roomy ? 220 : 221));
+      await advance(f.pinnedStore, roomy);
+      assert.equal((await secondHistory(f)).snapshot?.head.fence, roomy ? 10 : 12);
+      assert.equal((await firstRetained(f)).kind, roomy ? "genesis" : "checkpoint");
     } finally { await f.close(); }
   }
 }
