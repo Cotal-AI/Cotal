@@ -83,15 +83,11 @@ function checkpointFloor(checkpoint: RequestCheckpoint) {
 
 function validRegistrationShape(key: string, row: Registration, terminalAllowed: boolean) {
   const stamp = operationStamp(row.operationId), fields = ["v", "operationId", "writer", "input", "ceiling", "selectedAt", "attempt", "owner", "fence"];
-  const optional = terminalAllowed ? ["stop", "decision", "terminal"].filter(field => Object.hasOwn(row, field)) : [];
-  const exact = [...fields, ...optional];
+  const exact = terminalAllowed && row.terminal !== undefined ? [...fields, "terminal"] : fields;
   return Object.keys(row).length === exact.length && exact.every(field => Object.hasOwn(row, field))
-    && optional.length <= 1
     && row.v === 1 && isTagAttemptId(row.attempt) && nonempty(row.owner) && boundedTagReference(row.ceiling)
     && isChannelTagTuple(row.input) && !!row.writer && key === registrationKey(row.writer, row.operationId)
-    && stamp !== undefined && stamp <= row.selectedAt && (row.stop === undefined || ["A", "F", "K", "P"].includes(row.stop))
-    && (row.decision === undefined || (row.decision.phase === "continuity" || row.decision.phase === "before-target")
-      && Number.isSafeInteger(row.decision.at) && Number.isSafeInteger(row.decision.predecessor));
+    && stamp !== undefined && stamp <= row.selectedAt;
 }
 
 function checkpointAllocation(value: unknown, head: RegistrationHead, seen: Set<string>, incarnation: string, before: RequestCheckpoint["before"],
@@ -278,9 +274,7 @@ export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: Re
     && validHeadShape(next)
     && !Object.hasOwn(next, "owners") && !Object.hasOwn(next, "cut")
     && next.fence === 0 && next.auditSeq === undefined && registrationAudit(next.audit) && next.audit.last === 0;
-  if (!previous || !previousId) return false;
-  if (event.kind === "checkpoint") return checkpointTransition(rows, previous, next);
-  if (event.kind !== "external" && !sameLogBytes(previous.audit, next.audit)) return false;
+  if (!previous || !previousId || event.kind === "checkpoint") return false;
   if (event.kind === "control") return validateControl(previous, next);
   if (event.kind === "external") {
     const changes = logChanges(previous, next);
@@ -291,26 +285,4 @@ export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: Re
     return sameLogBytes(fixed(previous), fixed(next));
   }
   return "ref" in event && applyRowEvent(rows, previous, next, event, position, id, previousId, digest);
-}
-
-function checkpointTransition(rows: Map<string, RequestAllocation>, previous: RegistrationHead, next: RegistrationHead) {
-  if (sameLogBytes(previous, next)) return true;
-  const audit = next.audit;
-  if (!audit || !previous.audit || previous.audit.created !== audit.created || audit.last < previous.audit.last
-    || audit.last > Number.MAX_SAFE_INTEGER || !registrationAudit(audit)) return false;
-  const leaving = Object.entries(previous.registrations).filter(([key]) => !Object.hasOwn(next.registrations, key));
-  if (!leaving.length) return false;
-  const expectedFloor = liveFloor({ ...next, floor: previous.floor });
-  if (expectedFloor === undefined || next.floor !== expectedFloor) return false;
-  if (leaving.some(([key, row]) => rows.get(row.attempt)?.key !== key)) return false;
-  const copied = leaving.filter(([, row]) => row.terminal !== undefined).length;
-  if (leaving.some(([, row]) => row.terminal === undefined && (row.stop !== undefined || row.decision !== undefined))) return false;
-  if (audit.last !== previous.audit.last + copied) return false;
-  if ((!copied && audit.digest !== previous.audit.digest) || (copied > 0 && audit.digest === previous.audit.digest)) return false;
-  const registrations = { ...previous.registrations };
-  for (const [key, row] of leaving) {
-    rows.delete(row.attempt);
-    delete registrations[key];
-  }
-  return sameLogBytes({ ...previous, floor: next.floor, audit, registrations }, next);
 }

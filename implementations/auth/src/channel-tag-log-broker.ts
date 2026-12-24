@@ -282,7 +282,6 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
     for (const message of retained.slice(1)) {
       decodeMessage(bound, history, message);
     }
-    if (!history.snapshot?.head.audit) throw new Error("retained history lacks its audit archive pin");
   } catch (cause) { throw new ChannelTagStoreUnavailable("invalid retained history transition", cause); }
   const latest = await inspectRequestLog(bound);
   logTime(bound);
