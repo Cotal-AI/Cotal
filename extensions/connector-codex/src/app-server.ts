@@ -42,7 +42,7 @@ import WebSocket from "ws";
 import type { PresenceCondition, TurnImage } from "@cotal-ai/core";
 import { codexCondition } from "./agui-map.js";
 import {
-  AppServerRpcError, CODEX_COLLABORATION_MODES,
+  AppServerRpcError,
   type CodexCollaborationMode, type CodexModel, type CodexSkill, type CodexThreadSettings,
   type ModelSelection, type RemoteEndpoint, type ServerRequest, type ThreadItem, type TurnStatus,
 } from "./app-server-contract.js";
