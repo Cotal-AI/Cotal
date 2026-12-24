@@ -186,7 +186,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       const set = installed, scope = sweepScope;
       if (set === undefined || scope === undefined) return undefined;
       return {
-        space: ctx.space, objects: set.objects, kv: set.sweepKv, locks,
+        space: ctx.space, objects: set.objects, kv: set.sweepKv, locks, holdsUpload: (id: string) => verbs.staging.holds(id),
         fence: (what: string) => scope.fence.check(scope.generation, what),
         emit: (event) => ctx.log(`${UNCONFIRMED_COMMIT_EVENT} ${JSON.stringify(event)}`),
         ...directSweepFor(set, direct, (what: string) => scope.fence.check(scope.generation, what), ctx.log),

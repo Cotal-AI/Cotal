@@ -10,6 +10,10 @@
  * select another subject (the credential holds only the subject-scoped direct-get row, never the bare
  * one a `seq` read needs).
  *
+ * An upload too large to hold until its commit is written as it arrives: chunk `i` of upload `u` of digest `h` is
+ * the one message on `$O.<obj>.C.<h>.<u>.<i>`, and the meta record then carries `upload: u`. Until that record is
+ * there, nothing reads those chunks, and the sweep removes the ones no upload and no record names.
+ *
  * Bytes are hashed BEFORE the meta record is written (S2): the meta record is the commit, and it is
  * written only for bytes this service hashed to the digest the caller declared. A crash between the
  * chunks and the meta leaves chunks with no meta, which the sweep reclaims behind its reservation.
@@ -23,7 +27,7 @@ import { headers, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import {
   ARTIFACT_STORE_KIND, ARTIFACT_STORE_MAX_BLOCK_BYTES, artifactBucket, EpEnvelopeError, isCasLoss, objectStoreStream, registry,
-  type ArtifactStore, type ArtifactStoreGuard, type ArtifactStoreHandles, type ArtifactStoreRecord, type ArtifactStoreSpace,
+  type ArtifactStore, type ArtifactStoreGuard, type ArtifactStoreHandles, type ArtifactStoreRecord, type ArtifactStoreSpace, type ArtifactStoreUploads,
 } from "@cotal-ai/core";
 import { digestToken } from "../artifact-keys.js";
 import { JETSTREAM_ARTIFACT_STORE } from "./jetstream-name.js";
@@ -53,10 +57,18 @@ export function chunkSubject(space: string, digest: string, index: number): stri
   return `$O.${artifactBucket(space)}.C.${digestToken(digest)}.${index}`;
 }
 
-/** `$O.<obj>.C.<h>.>`: every chunk of `digest`, the filter one purge removes them by. */
+/** `$O.<obj>.C.<h>.*`: every chunk of `digest` but those of an upload, the filter one purge removes them by. */
 export function chunkFilter(space: string, digest: string): string {
-  return `$O.${artifactBucket(space)}.C.${digestToken(digest)}.>`;
+  return `$O.${artifactBucket(space)}.C.${digestToken(digest)}.*`;
 }
+
+/** `$O.<obj>.C.<h>.<u>.<i>`: chunk `index` of upload `uploadId` of `digest`, or every chunk of it for `*`. */
+export function uploadChunkSubject(space: string, digest: string, uploadId: string, index: number | "*"): string {
+  if (!UPLOAD_ID.test(uploadId)) throw new Error("an upload id is 32 lowercase hex characters");
+  if (index !== "*" && (!Number.isSafeInteger(index) || index < 0)) throw new Error(`chunk index ${index} is not an unsigned integer`);
+  return `$O.${artifactBucket(space)}.C.${digestToken(digest)}.${uploadId}.${index}`;
+}
+const UPLOAD_ID = /^[0-9a-f]{32}$/;
 
 /** The stock meta subject for `digest`. */
 export function metaSubject(space: string, digest: string): string {
@@ -77,11 +89,16 @@ function digestOfChunkSubject(space: string, subject: string): string | undefine
   return m ? `sha256:${m[1]}` : undefined;
 }
 
+/** The headers of a write that lands only where nothing is yet. */
+const createOnly = () => { const h = headers(); h.set("Nats-Expected-Last-Subject-Sequence", "0"); return h; };
+
 /** The store over one space's `artifact-data` and `artifact-sweeper` connections. */
 export class ArtifactObjects implements ArtifactStoreSpace {
   readonly blockBytes = ARTIFACT_STORE_CHUNK_BYTES;
   private jsm?: JetStreamManager;
   private sweeperJsm?: JetStreamManager;
+  /** The upload that holds a digest's bytes, as its record said when it was last read. */
+  private readonly keptUploads = new Map<string, string>();
   constructor(private readonly nc: NatsConnection, private readonly space: string, private readonly sweeper: NatsConnection) {}
 
   private async manager(): Promise<JetStreamManager> {
@@ -97,18 +114,27 @@ export class ArtifactObjects implements ArtifactStoreSpace {
 
   /** The commit record, or `undefined` when the digest has no live meta. A last-by-subject direct get. */
   async stat(digest: string): Promise<ArtifactStoreRecord | undefined> {
+    const stored = await this.record(digest);
+    if (stored?.upload === undefined) this.keptUploads.delete(digest);
+    else this.keptUploads.set(digest, stored.upload);
+    return stored?.record;
+  }
+
+  private async record(digest: string): Promise<{ record: ArtifactStoreRecord; upload?: string } | undefined> {
     const m = await (await this.manager()).direct.getMessage(objectStoreStream(artifactBucket(this.space)), { last_by_subj: metaSubject(this.space, digest) });
     if (m === null) return undefined;
-    let o: Partial<Omit<ArtifactStoreRecord, "blocks">> & { chunks?: number; deleted?: boolean };
+    let o: Partial<Omit<ArtifactStoreRecord, "blocks">> & { chunks?: number; deleted?: boolean; upload?: unknown };
     try { o = JSON.parse(m.string()); } catch { return undefined; }
     if (o.deleted === true || o.digest !== digest || !Number.isSafeInteger(o.size) || !Number.isSafeInteger(o.chunks)
       || typeof o.name !== "string" || typeof o.mediaType !== "string") return undefined;
-    return { digest, size: o.size!, blocks: o.chunks!, name: o.name, mediaType: o.mediaType };
+    if (o.upload !== undefined && (typeof o.upload !== "string" || !UPLOAD_ID.test(o.upload))) return undefined;
+    return { record: { digest, size: o.size!, blocks: o.chunks!, name: o.name, mediaType: o.mediaType }, upload: o.upload };
   }
 
   /** Chunk `index` of `digest`, or `undefined` when it is gone. A last-by-subject direct get. */
-  private async readChunk(digest: string, index: number): Promise<Uint8Array | undefined> {
-    const m = await (await this.manager()).direct.getMessage(objectStoreStream(artifactBucket(this.space)), { last_by_subj: chunkSubject(this.space, digest, index) });
+  private async readChunk(digest: string, index: number, uploadId?: string): Promise<Uint8Array | undefined> {
+    const subject = uploadId === undefined ? chunkSubject(this.space, digest, index) : uploadChunkSubject(this.space, digest, uploadId, index);
+    const m = await (await this.manager()).direct.getMessage(objectStoreStream(artifactBucket(this.space)), { last_by_subj: subject });
     return m === null ? undefined : m.data;
   }
 
@@ -125,10 +151,13 @@ export class ArtifactObjects implements ArtifactStoreSpace {
     const pastEnd = () => new Error(`artifacts: a read to byte ${offset + length}: the range is past the artifact`);
     const first = Math.floor(offset / ARTIFACT_STORE_CHUNK_BYTES), last = Math.floor((offset + length - 1) / ARTIFACT_STORE_CHUNK_BYTES);
     const parts: Uint8Array[] = [];
+    const uploadId = this.keptUploads.get(digest);
     for (let i = first; i <= last; i++) {
-      const c = await this.readChunk(digest, i);
+      const c = await this.readChunk(digest, i, uploadId);
       if (c === undefined) {
         const meta = await this.stat(digest);
+        // The record names other chunks than the ones looked for: read those.
+        if (meta !== undefined && this.keptUploads.get(digest) !== uploadId) return this.read(digest, offset, length);
         if (meta !== undefined && offset + length > meta.size) throw pastEnd();
         return undefined;
       }
@@ -172,33 +201,69 @@ export class ArtifactObjects implements ArtifactStoreSpace {
     // failure after that write, so it says so.
     const tooSmall = this.admits(size);
     if (tooSmall !== undefined) throw new EpEnvelopeError("resource-exhausted", tooSmall, undefined, "unknown");
-    const js = jetstream(this.nc);
     const record: ArtifactStoreRecord = { ...meta, size, blocks: blocks.length };
     // The stored JSON keeps its `chunks` key, so nothing already stored changes shape; in memory the
     // count is the contract's `blocks`.
     const stored = { digest: record.digest, name: record.name, mediaType: record.mediaType, size, chunks: blocks.length };
-    const createOnly = () => { const h = headers(); h.set("Nats-Expected-Last-Subject-Sequence", "0"); return h; };
     for (const [i, chunk] of blocks.entries()) {
       guard(`chunk ${i}`);
-      try { await js.publish(chunkSubject(this.space, meta.digest, i), chunk, { headers: createOnly() }); }
-      catch (e) {
-        if (!isCasLoss(e)) throw e;
-        const there = await this.readChunk(meta.digest, i);
-        if (there === undefined || Buffer.compare(Buffer.from(there), Buffer.from(chunk)) !== 0)
-          throw new Error(`chunk ${i} of ${meta.digest} already holds different bytes; nothing was committed over it`);
-      }
+      await this.writeChunk(meta.digest, i, chunk);
     }
-    guard("the meta record");
-    try { await js.publish(metaSubject(this.space, meta.digest), JSON.stringify(stored), { headers: createOnly() }); }
+    return this.writeRecord(record, stored, guard);
+  }
+
+  /** Publish one chunk create-only. One already there must hold exactly these bytes. */
+  private async writeChunk(digest: string, index: number, chunk: Uint8Array, uploadId?: string): Promise<void> {
+    const subject = uploadId === undefined ? chunkSubject(this.space, digest, index) : uploadChunkSubject(this.space, digest, uploadId, index);
+    try { await jetstream(this.nc).publish(subject, chunk, { headers: createOnly() }); }
     catch (e) {
       if (!isCasLoss(e)) throw e;
-      const there = await this.stat(meta.digest);
+      const there = await this.readChunk(digest, index, uploadId);
+      if (there === undefined || Buffer.compare(Buffer.from(there), Buffer.from(chunk)) !== 0)
+        throw new Error(`chunk ${index} of ${digest} already holds different bytes; nothing was committed over it`);
+    }
+  }
+
+  /** Publish the meta record create-only. One already there must describe the same bytes, and is kept. */
+  private async writeRecord(record: ArtifactStoreRecord, stored: object, guard: ArtifactStoreGuard): Promise<ArtifactStoreRecord> {
+    guard("the meta record");
+    try { await jetstream(this.nc).publish(metaSubject(this.space, record.digest), JSON.stringify(stored), { headers: createOnly() }); }
+    catch (e) {
+      if (!isCasLoss(e)) throw e;
+      const there = await this.stat(record.digest);
       if (there === undefined || there.size !== record.size || there.blocks !== record.blocks)
-        throw new Error(`the meta record of ${meta.digest} already describes ${there ? `${there.size} bytes in ${there.blocks} chunks` : "something unreadable"}; nothing was committed over it`);
+        throw new Error(`the meta record of ${record.digest} already describes ${there ? `${there.size} bytes in ${there.blocks} chunks` : "something unreadable"}; nothing was committed over it`);
       return there;
     }
     return record;
   }
+
+  /** Uploads written as they arrive. The delete side and the inventory use the sweeper connection. */
+  readonly uploads: ArtifactStoreUploads = {
+    putBlock: async (digest, uploadId, index, bytes, guard) => {
+      guard(`chunk ${index}`);
+      await this.writeChunk(digest, index, bytes, uploadId);
+    },
+    keep: (record, uploadId, guard) => {
+      const { digest, name, mediaType, size, blocks } = record;
+      return this.writeRecord(record, { digest, name, mediaType, size, chunks: blocks, upload: uploadId }, guard);
+    },
+    kept: async (digest) => (await this.record(digest))?.upload,
+    list: async () => {
+      // Chunks are written in order, so an upload that has any has its first.
+      const prefix = `$O.${artifactBucket(this.space)}.C.`;
+      const info = await (await this.sweeperManager()).streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: `${prefix}*.*.0` });
+      return Object.keys(info.state.subjects ?? {}).flatMap((subject) => {
+        const [digest, uploadId] = subject.slice(prefix.length).split(".") as [string, string];
+        return /^[0-9a-f]{64}$/.test(digest) && UPLOAD_ID.test(uploadId) ? [{ digest: `sha256:${digest}`, uploadId }] : [];
+      });
+    },
+    remove: async (digest, uploadId, guard) => {
+      const jsm = await this.sweeperManager();
+      guard("the upload purge");
+      await jsm.streams.purge(objectStoreStream(artifactBucket(this.space)), { filter: uploadChunkSubject(this.space, digest, uploadId, "*") });
+    },
+  };
 
   /** Purge `digest`'s meta subject on the sweeper connection. The guard runs after the manager is
    *  ready and immediately before the purge request (E18). */
@@ -216,14 +281,17 @@ export class ArtifactObjects implements ArtifactStoreSpace {
   }
 
   /** Every digest with a chunk or a meta subject in the object stream, from `STREAM.INFO` subject
-   *  counts on the sweeper connection: names only, no object bytes. */
+   *  counts on the sweeper connection: names only, no object bytes. The chunks of an upload are not asked
+   *  for: a large one has hundreds of thousands, and its record names its digest. */
   async digests(): Promise<string[]> {
     const jsm = await this.sweeperManager();
     const out = new Set<string>();
-    const info = await jsm.streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: `$O.${artifactBucket(this.space)}.>` });
-    for (const subject of Object.keys(info.state.subjects ?? {})) {
-      const d = digestOfChunkSubject(this.space, subject) ?? digestOfMetaSubject(this.space, subject);
-      if (d) out.add(d);
+    for (const filter of ["C.*.*", "M.*"]) {
+      const info = await jsm.streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: `$O.${artifactBucket(this.space)}.${filter}` });
+      for (const subject of Object.keys(info.state.subjects ?? {})) {
+        const d = digestOfChunkSubject(this.space, subject) ?? digestOfMetaSubject(this.space, subject);
+        if (d) out.add(d);
+      }
     }
     return [...out];
   }

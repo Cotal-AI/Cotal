@@ -20,6 +20,8 @@
  *       the collapsed confirm refusals read possession exactly where they must; crash cuts: index-first,
  *       channel-row delete, reservation-only, re-put before possession, chunks only, and between the meta
  *       and chunk purges, each with its pre-repair state shown; a channel row whose index row is gone.
+ *  An upload too large to hold: its blocks go to the store as they arrive and nothing reads them before the
+ *       commit; the sweep keeps the blocks of an upload under way and of a kept one, and removes all others.
  *  Values the service did not write in the index: they open no file, and they keep bytes until the service
  *       writes a row in their place. A confirm or a pin whose attachment changed after it was read is never
  *       answered from the row it read.
@@ -39,7 +41,7 @@ import {
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { ArtifactIndex, type AttachmentRow, type Caller } from "../src/artifact-index.js";
-import { ARTIFACT_STORE_CHUNK_BYTES, ArtifactObjects, chunkFilter, chunkSubject, metaSubject, storedChunkCount } from "../src/stores/jetstream-store.js";
+import { ARTIFACT_STORE_CHUNK_BYTES, ArtifactObjects, chunkFilter, chunkSubject, metaSubject, storedChunkCount, uploadChunkSubject } from "../src/stores/jetstream-store.js";
 import { attachmentIndexKey, attachmentKey, principalDigestKey } from "../src/artifact-keys.js";
 import { type IndexRows } from "../src/artifact-index-rows.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
@@ -50,7 +52,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 30;
+const EXPECTED_CELLS = 38;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -511,6 +513,80 @@ try {
     await sweep();
     check("a cut between the meta and chunk purges leaves chunks only, and the next sweep purges them",
       /crashed at between-purges/.test(String(crashed)) && between && (await subjects(chunkFilter(space, d))) === 0, { crashed, between });
+  }
+
+  // ---- an upload too large to hold until its commit ----
+  {
+    const large = new ArtifactVerbs({
+      space, stores: () => ({ index, objects }), locks, heldBytes: 100_000,
+      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }),
+      mayReadChannel: async () => {}, readChatEntry: async (seq) => chat.get(seq), hold: (point) => hold(point),
+    });
+    const sweepLarge = (offsetMs = 0) => sweepOnce({ space, objects, kv, locks, fence: () => {}, emit: () => {}, now: () => Date.now() + offsetMs, holdsUpload: (id) => large.staging.holds(id) });
+    const beginLarge = async (c: Caller, size: number, digest: string) =>
+      (await large.putBegin(s)(ctx(c, { name: "l.bin", mediaType: "x/y", size, digest }))).uploadId;
+    const send = async (c: Caller, uploadId: string, bytes: Uint8Array) => {
+      for (let off = 0, seq = 0; off < bytes.byteLength; off += 90_000, seq++)
+        await large.putChunk(s)(ctx(c, { uploadId, seq, data: Buffer.from(bytes.subarray(off, off + 90_000)).toString("base64") }));
+    };
+    const commitLarge = (c: Caller, uploadId: string) => large.putCommit(s)(ctx(c, { uploadId }));
+    const stored = (d: string, uploadId: string) => subjects(uploadChunkSubject(space, d, uploadId, "*"));
+    const bytes = bytesOf(300_000, 61), d = sha(bytes), count = storedChunkCount(bytes.byteLength);
+
+    const first = await beginLarge(alice, bytes.byteLength, d);
+    await send(alice, first, bytes);
+    const held = large.staging.own(first, alice)!;
+    check("the blocks of an upload too large to hold are in the store before its commit, none is held, and no record names them",
+      (await stored(d, first)) === count && held.blocks.length === 0 && held.tail === undefined && !(await metaPresent(d)) && (await objects.stat(d)) === undefined,
+      { stored: await stored(d, first), count, heldBlocks: held.blocks.length });
+    const during = await sweepLarge(lapse);
+    check("a sweep leaves the blocks of an upload that is under way", (await stored(d, first)) === count && during.uploadsRemoved === 0, during);
+    await commitLarge(alice, first);
+    await confirm(alice, "team.large", d);
+    const back = await fetchAll(bob, "team.large", d);
+    const unread = new ArtifactObjects(nc, space, nc);
+    const middle = await unread.read(d, 130_000, 70_000);
+    check("once committed it opens with the same bytes, also for a store that has not read its record yet, and has no chunk outside its upload",
+      sha(back) === d && (await objects.stat(d))?.blocks === count && Buffer.compare(Buffer.from(middle!), Buffer.from(bytes.subarray(130_000, 200_000))) === 0 && (await subjects(chunkFilter(space, d))) === 0);
+
+    const second = await beginLarge(carol, bytes.byteLength, d);
+    await send(carol, second, bytes);
+    await commitLarge(carol, second);
+    const both = [await stored(d, first), await stored(d, second)];
+    const after = await sweepLarge();
+    check("a second upload of the same bytes is committed, the first one's blocks stay the file, and the sweep removes the second's",
+      both.every((n) => n === count) && after.uploadsRemoved === 1 && (await stored(d, second)) === 0 && (await stored(d, first)) === count
+        && (await kv.possess.get(principalDigestKey(d, carol)))?.operation === "PUT" && sha(await fetchAll(bob, "team.large", d)) === d, { both, after });
+
+    const other = bytesOf(200_000, 62), claimed = sha(bytesOf(200_000, 63));
+    const wrong = await beginLarge(dave, other.byteLength, claimed);
+    await send(dave, wrong, other);
+    const mismatch = await refusal(commitLarge(dave, wrong));
+    const left = await stored(claimed, wrong);
+    const unwired = await sweepOnce({ space, objects, kv, locks, fence: () => {}, emit: () => {} });
+    const leftUnwired = await stored(claimed, wrong);
+    await sweepLarge();
+    check("bytes that are not the declared ones are refused at the commit with no record, and the next sweep removes their blocks, but never one that cannot ask which uploads are under way",
+      /the bytes hash to/.test(mismatch) && /not-executed/.test(mismatch) && !(await metaPresent(claimed)) && left === 4 && unwired.uploadsRemoved === 0 && leftUnwired === 4 && (await stored(claimed, wrong)) === 0,
+      { mismatch, left, leftUnwired });
+
+    // A commit cut between its reservation and its record, by a daemon that is gone.
+    const cutBytes = bytesOf(150_000, 64), cutDigest = sha(cutBytes), gone = randomUUID().replaceAll("-", "");
+    for (let i = 0; i < 3; i++) await objects.uploads.putBlock(cutDigest, gone, i, cutBytes.subarray(i * ARTIFACT_STORE_CHUNK_BYTES, (i + 1) * ARTIFACT_STORE_CHUNK_BYTES), () => {});
+    await index.writeReservation(cutDigest, alice, { deadline: Date.now() + ARTIFACT_RESERVATION_TTL_MS, reservationId: randomUUID() }, () => {});
+    await sweepLarge();
+    const inside = await stored(cutDigest, gone);
+    await sweepLarge(lapse);
+    check("blocks without a record stay while a reservation for their digest does, and go once it has lapsed", inside === 3 && (await stored(cutDigest, gone)) === 0, { inside });
+
+    const many: string[] = [];
+    for (let i = 0; i < ARTIFACT_MAX_STAGED_UPLOADS; i++) many.push(await beginLarge(bob, 2 ** 40, sha(bytesOf(10, 70 + i))));
+    const fifth = await refusal(beginLarge(bob, 100_001, d));
+    many.forEach((id) => large.staging.drop(id));
+    check("uploads of a terabyte each are let in, up to the number one lifecycle may have open", many.length === ARTIFACT_MAX_STAGED_UPLOADS && /the most one lifecycle may hold/.test(fifth), fifth);
+
+    const reclaimed = await sweepLarge(ARTIFACT_ATTACHMENT_TTL_MS + 60_000);
+    check("once its attachment has lapsed, the same sweep removes the record and every block", reclaimed.digestsReclaimed >= 1 && !(await metaPresent(d)) && (await stored(d, first)) === 0, reclaimed);
   }
 
   // ---- values the service did not write, where its rows were ----

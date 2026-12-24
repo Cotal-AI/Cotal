@@ -33,7 +33,7 @@ import {
 import type { ArtifactIndex, Caller, WriteGuard } from "./artifact-index.js";
 import { concreteChannel } from "./artifact-keys.js";
 import type { ChatEntryForConfirm } from "./artifact-chat-read.js";
-import { stagedBlocks, StagingLedger } from "./artifact-staging.js";
+import { stagedBlocks, StagingLedger, type StagedUpload, type StreamedBlock } from "./artifact-staging.js";
 import type { ServeScope } from "./endpoint-bind.js";
 import { directFetchChunk, directPutBegin, directPutChecks, directPutCommit, DIRECT, ownedGeneration, type DirectDeps } from "./artifact-direct.js";
 import type { DirectRecord } from "./artifact-direct-objects.js";
@@ -102,6 +102,8 @@ export interface VerbDeps {
   /** The direct path's handles when the installed store takes bytes directly (SPEC 13.23 rev 3). */
   direct?: () => DirectDeps | undefined;
   now?: () => number;
+  /** The largest upload held in memory until its commit. Absent: {@link ARTIFACT_MAX_BYTES}. */
+  heldBytes?: number;
   /** Ordered test barriers: awaited at the named point of a real handler, so a cell holds a verb there
    *  and drives the sweep or a quiesce against it. Absent in a running daemon. */
   hold?: (point: "commit-locked" | "confirm-locked" | "fetch-gated" | "fetch-read") => Promise<void>;
@@ -161,8 +163,10 @@ export class ArtifactVerbs {
     if (args.size === 0) throw notExecuted("bad-request", "put-begin: an artifact holds at least one byte; nothing was staged");
     const { objects } = this.stores("put-begin");
     const direct = this.deps.direct?.();
-    // Without a direct store the upload is held in this process until its commit.
-    if (direct === undefined && args.size > ARTIFACT_MAX_BYTES) throw notExecuted("resource-exhausted", `put-begin: ${args.size} bytes is over the ${ARTIFACT_MAX_BYTES}-byte artifact limit; nothing was staged`);
+    // Without a direct store a small upload is held in this process until its commit, and a larger one goes to the
+    // store block by block.
+    const streamed = direct === undefined && args.size > (this.deps.heldBytes ?? ARTIFACT_MAX_BYTES);
+    if (streamed && objects.uploads === undefined) throw notExecuted("resource-exhausted", `put-begin: ${args.size} bytes is over the ${ARTIFACT_MAX_BYTES}-byte artifact limit; nothing was staged`);
     const tooSmall = objects.admits(args.size);
     if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${tooSmall}; nothing was staged`);
     if (direct !== undefined) directPutChecks(args, sctx.replyFits !== undefined);
@@ -172,11 +176,11 @@ export class ArtifactVerbs {
         return directPutBegin(direct, caller, args, fence.guard, fence.reply, (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING));
       }
       // The staging bound is checked and charged in one step.
-      const over = this.staging.refusal(caller, args.size);
+      const over = this.staging.refusal(caller, args.size, streamed);
       if (over !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${over}`);
       scope.fence.check(scope.generation, "staging the upload");
       const uploadId = randomBytes(16).toString("hex");
-      this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest, blockBytes: objects.blockBytes });
+      this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest, blockBytes: objects.blockBytes }, streamed);
       return { uploadId };
     };
     return this.deps.admit === undefined ? begin() : this.deps.admit(caller, args.digest, args.size, begin);
@@ -201,9 +205,39 @@ export class ArtifactVerbs {
           ? "put-chunk: the chunk carries no byte, so the upload makes no progress; the upload is dead, begin a new one"
           : `put-chunk: the chunk would take the upload past its declared ${s.size} bytes (or over ${ARTIFACT_CHUNK_MAX} per chunk); the upload is dead, begin a new one`);
     }
-    this.staging.append(s, bytes);
-    return { received: s.received };
+    const full = this.staging.append(s, bytes), received = s.received;
+    if (s.streamed !== undefined && full.length > 0) {
+      const write = this.writeBlocks(s, full, scope);
+      s.streamed.writes = s.streamed.writes.then(() => write);
+      // A commit that waits for these writes reports the failure. Without one, it is reported here only.
+      s.streamed.writes.catch(() => undefined);
+      try { await write; }
+      catch (e) {
+        this.staging.drop(args.uploadId);
+        throw new EpEnvelopeError("unavailable", `put-chunk: the store did not take the bytes (${(e as Error).message}); the upload is dead, begin a new one`,
+          undefined, e instanceof EpEnvelopeError ? e.outcome : "unknown");
+      }
+    }
+    return { received };
   };
+
+  /** Write blocks of a streamed upload to the store. They commit nothing, so a fence refusal is `not-executed`. */
+  private async writeBlocks(s: StagedUpload, blocks: StreamedBlock[], scope: ServeScope): Promise<void> {
+    const { uploads } = this.stores("put-chunk").objects;
+    if (uploads === undefined) throw notExecuted("unavailable", "the space's store changed during the upload");
+    await Promise.all(blocks.map((b) => uploads.putBlock(s.digest, s.id, b.index, b.bytes, (what) => scope.fence.check(scope.generation, what))));
+  }
+
+  /** The digest of a complete upload. Every block of a streamed one is in the store after this. */
+  private async settleBytes(s: StagedUpload): Promise<string> {
+    if (s.streamed === undefined) {
+      const hash = createHash("sha256");
+      for (const b of stagedBlocks(s)) hash.update(b);
+      return `sha256:${hash.digest("hex")}`;
+    }
+    await s.streamed.writes;
+    return `sha256:${s.streamed.hash.copy().digest("hex")}`;
+  }
 
   putCommit = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsPutCommitOutput> => {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "put-commit");
@@ -225,12 +259,9 @@ export class ArtifactVerbs {
     const committed = await this.staging.commit(args.uploadId, async (s) => {
       if (s.received !== s.size)
         throw notExecuted("failed-precondition", `put-commit: ${s.received} of the declared ${s.size} bytes arrived; nothing was committed`);
-      const blocks = stagedBlocks(s);
-      // Hash before anything is written (S2): the meta record is only ever written for bytes this
-      // service hashed to the digest the caller declared.
-      const hash = createHash("sha256");
-      for (const b of blocks) hash.update(b);
-      const digest = `sha256:${hash.digest("hex")}`;
+      // Hash before the commit record is written (S2): it is only ever written for bytes this service hashed
+      // to the digest the caller declared.
+      const digest = await this.settleBytes(s);
       if (digest !== s.digest) throw notExecuted("failed-precondition", `put-commit: the bytes hash to ${digest}, not the declared ${s.digest}; nothing was committed`);
       const { index, objects } = this.stores("put-commit");
       await this.deps.locks.run(digest, async () => {
@@ -242,11 +273,16 @@ export class ArtifactVerbs {
         // since put-begin, or while this commit waited for the digest (E23).
         const tooSmall = objects.admits(s.size);
         if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-commit: ${tooSmall}; nothing was committed`);
+        if (s.streamed !== undefined && objects.uploads === undefined)
+          throw notExecuted("failed-precondition", "put-commit: the space's store changed during the upload; nothing was committed");
         // Commit order (plan section 6): reservation, chunks, meta, possession. A blob is never visible
         // to the sweep without a live reservation in front of it.
         const reservationId = randomUUID();
         await index.writeReservation(digest, caller, { deadline: this.now() + ARTIFACT_RESERVATION_TTL_MS, reservationId }, fence.guard);
-        const meta = await objects.put({ digest, name: s.name, mediaType: s.mediaType }, blocks, fence.guard);
+        const record = { digest, name: s.name, mediaType: s.mediaType };
+        const meta = s.streamed === undefined
+          ? await objects.put(record, stagedBlocks(s), fence.guard)
+          : await objects.uploads!.keep({ ...record, size: s.size, blocks: s.streamed.written }, s.id, fence.guard);
         await index.writePossession(digest, caller, { size: meta.size, name: s.name, mediaType: s.mediaType, committedAt: this.now(), reservationId }, fence.guard);
       });
       return { digest, size: s.size };

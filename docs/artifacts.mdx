@@ -329,9 +329,11 @@ marker needs neither: the daemon puts the marker back, as described in [The inde
 
 - On a direct store, a link already handed out keeps working until it expires, even after the reader
   loses access. The store also sees each uploader's and reader's network address.
-- The default store takes files of up to 256 MiB, because the daemon holds an upload in memory until its
-  commit. On a direct store, an upload is one request, and the store says how large one can be. A direct
-  store that says nothing takes 256 MiB.
+- The default store sets no limit on one file. The daemon holds an upload of up to 256 MiB in memory until
+  its commit, and writes a larger one to the store as it arrives. The files take their size on the
+  broker's disk, which also holds the messages. Set a [storage limit](#storage-limits) to keep room for them.
+- On a direct store, an upload is one request, and the store says how large one can be. A direct store that
+  says nothing takes 256 MiB.
 - A reference posted on a second channel for bytes already attached on another channel, and never
   confirmed there, is not logged. Readers on that channel are refused with nothing logged.
 - Pinning has no quota.

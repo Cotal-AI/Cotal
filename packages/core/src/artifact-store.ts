@@ -57,7 +57,7 @@ export interface ArtifactStoreSpace {
   /** Remove the commit record. Idempotent. After it, `stat` answers undefined. `guard` runs
    *  immediately before the removal's effect, after any setup the store awaits. */
   removeRecord(digest: string, guard: ArtifactStoreGuard): Promise<void>;
-  /** Remove the bytes. Idempotent. `guard` runs as for {@link removeRecord}. A cut between the two
+  /** Remove the bytes, except those of {@link uploads}. Idempotent. `guard` runs as for {@link removeRecord}. A cut between the two
    *  removals leaves bytes that {@link digests} still finds. */
   removeBytes(digest: string, guard: ArtifactStoreGuard): Promise<void>;
   /** Every digest the store holds anything for, committed or not (a blocks-only cut included).
@@ -67,6 +67,9 @@ export interface ArtifactStoreSpace {
    *  writes while it proves runs `guard` immediately before each write; the daemon passes the bind's own
    *  still-ours check, so a candidate that lost its lease stops writing. */
   prove(guard?: ArtifactStoreGuard): Promise<void>;
+  /** Present on a store that takes an upload block by block as it arrives. The daemon uses it for an upload too
+   *  large to hold until its commit, and refuses one on a store without it. */
+  readonly uploads?: ArtifactStoreUploads;
   /** Present on a store that takes bytes directly. The daemon then reaches the bytes only through this
    *  facet, and the digest-keyed methods above refuse. */
   readonly direct?: ArtifactStoreDirect;
@@ -74,6 +77,22 @@ export interface ArtifactStoreSpace {
    *  candidate that is not installed, for a replaced set after its requests and its sweep pass finished,
    *  and at the endpoint's close. A caller that proves once and keeps nothing calls it too. Idempotent. */
   close?(): void;
+}
+
+/** Uploads a store takes before their bytes are proven. A block belongs to one upload of one declared digest,
+ *  and nothing reads it until {@link ArtifactStoreUploads.keep} made that upload the digest's bytes. */
+export interface ArtifactStoreUploads {
+  /** Write block `index` of `uploadId`. Create-only: the same block again succeeds, other bytes refuse. */
+  putBlock(digest: string, uploadId: string, index: number, bytes: Uint8Array, guard: ArtifactStoreGuard): Promise<void>;
+  /** Write the commit record that makes the blocks of `uploadId` the bytes of `record.digest`. The caller has
+   *  hashed them to it. A record already there is kept, and then the blocks of `uploadId` stay unread. */
+  keep(record: ArtifactStoreRecord, uploadId: string, guard: ArtifactStoreGuard): Promise<ArtifactStoreRecord>;
+  /** The upload whose blocks are the bytes of `digest`, or undefined when no record names one. */
+  kept(digest: string): Promise<string | undefined>;
+  /** Every upload the store holds blocks for, kept or not. Names only, no bytes. */
+  list(): Promise<{ digest: string; uploadId: string }[]>;
+  /** Remove the blocks of `uploadId`. Idempotent. */
+  remove(digest: string, uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
 }
 
 /** A short-lived link and the exact headers signed into it. A bearer: never logged or stored. */
