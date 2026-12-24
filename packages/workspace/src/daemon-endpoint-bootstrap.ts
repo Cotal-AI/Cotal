@@ -90,8 +90,9 @@ export function isDaemonNotReady(e: unknown): boolean {
   return isUnansweredDeliveryAdmin(e) || STILL_STARTING.test(text) || LEASE_IN_QUESTION.test(text);
 }
 
-/** Whether the daemon serves an endpoint. `refused` is unbound because it refused the last bind, and `unknown`
- *  is no answer about the endpoint, from a daemon that is away or that was not asked to serve it. */
+/** Whether the daemon serves an endpoint. `refused` is unbound because it refused the last bind for a reason other
+ *  than its own lease, and `unknown` is no answer about the endpoint, from a daemon that is away or that was not
+ *  asked to serve it. */
 export type DaemonEndpointAnswer = "bound" | "unbound" | "refused" | "unknown";
 
 /** Read the daemon's reply to `serveState` for one endpoint. */
@@ -99,7 +100,7 @@ export function daemonEndpointAnswer(reply: ControlReply): DaemonEndpointAnswer 
   const data = reply.ok ? reply.data as { bound?: unknown; cause?: unknown } | undefined : undefined;
   if (data?.bound === true) return "bound";
   if (data?.bound !== false || typeof data.cause !== "string") return "unknown";
-  return /: the last bind was refused: /.test(data.cause) ? "refused" : "unbound";
+  return /: the last bind was refused: /.test(data.cause) && !LEASE_IN_QUESTION.test(data.cause) ? "refused" : "unbound";
 }
 
 /** What names this space's registration of `endpoint`: its instance and the serve credential stored for it.

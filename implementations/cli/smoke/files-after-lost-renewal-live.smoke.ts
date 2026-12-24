@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ARTIFACTS_ENDPOINT, CotalEndpoint, LEASE_TTL_MS, mintCreds, newIdentity } from "@cotal-ai/core";
+import { ARTIFACTS_ENDPOINT, CotalEndpoint, LEASE_TTL_MS, mintCreds, mintLifecycleUid, newIdentity } from "@cotal-ai/core";
 import { canonicalLocalProcessPath, DELIVERY_PIDFILE, getSpaceAuth, MANAGER_PIDFILE, NATS_PIDFILE, parsePid, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
@@ -51,7 +51,7 @@ try {
   const auth = (await getSpaceAuth(workspaceSecretStore(mesh), space))!;
   const connect = async (profile: "endpoint-evictor" | "agent") => {
     const id = newIdentity();
-    const ep = new CotalEndpoint({ space, servers: server, creds: await mintCreds(auth, id, profile, { expiresInSeconds: 900 }),
+    const ep = new CotalEndpoint({ space, servers: server, creds: await mintCreds(auth, id, profile, { expiresInSeconds: 900, ...(profile === "agent" ? { lifecycleUid: mintLifecycleUid(), allowSubscribe: [], allowPublish: [] } : {}) }),
       card: { id: id.id, name: `files-renewal-${profile}`, kind: "endpoint" }, channels: [], consume: false, watchChannels: false, watchPresence: false, registerPresence: false });
     ep.on("error", () => {});
     await ep.start();
@@ -73,10 +73,13 @@ try {
   // The daemon renews every half TTL. The row's time names the renewal, so the pause starts 1.5 s before the next one
   // and outlasts that request's 5 s.
   const reader = await connect("agent");
-  const renewedAt = async () => (await reader.readDeliveryLease(0))?.since;
-  const last = await renewedAt();
-  for (const end = Date.now() + LEASE_TTL_MS; Date.now() < end && await renewedAt() === last; ) await wait(100);
-  assert.notEqual(await renewedAt(), last, "the delivery daemon renews its lease");
+  const last = await reader.readDeliveryLease(0);
+  let renewed = false;
+  for (const end = Date.now() + LEASE_TTL_MS; Date.now() < end && !renewed; await wait(100)) {
+    const now = await reader.readDeliveryLease(0);
+    renewed = last !== undefined && now?.ready === true && now.incarnation === last.incarnation && now.since > last.since;
+  }
+  assert.ok(renewed, "the delivery daemon renews its lease");
   await wait(LEASE_TTL_MS / 2 - 1_500);
   await reader.stop();
   process.kill(running.broker, "SIGSTOP");
