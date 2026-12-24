@@ -218,7 +218,8 @@ for (const mode of ["uninstall-erases", "declined", "app-change-running", "moved
 import * as fs from 'node:fs'; import * as cp from 'node:child_process';
 const args=process.argv.slice(2).join(' ');
 if (${JSON.stringify(realSystemctl ?? "")} && / cotal-manager-[a-f0-9-]+[.]service$/.test(args) && args.includes('show ')) {
-  const result=cp.spawnSync(${JSON.stringify(realSystemctl ?? "")}, process.argv.slice(2), {stdio:'inherit', env:{...process.env,
+  const ambient=Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('COTAL_')));
+  const result=cp.spawnSync(${JSON.stringify(realSystemctl ?? "")}, process.argv.slice(2), {stdio:'inherit', env:{...ambient,
     XDG_RUNTIME_DIR:${JSON.stringify(process.env.XDG_RUNTIME_DIR)}, DBUS_SESSION_BUS_ADDRESS:${JSON.stringify(process.env.DBUS_SESSION_BUS_ADDRESS)}}});
   process.exit(result.status ?? 1);
 }
