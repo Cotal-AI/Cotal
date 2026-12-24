@@ -22,6 +22,7 @@ import {
   EpEnvelopeError, newIdentity, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, type EpServeGrant, type Identity,
 } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { daemonEndpointAnswer, isDaemonNotReady } from "@cotal-ai/workspace";
 import { assertServeCandidateClaims, DaemonEndpointBinder } from "../src/endpoint-bind.js";
 import type { JetStreamManager } from "@nats-io/jetstream";
 import { attachmentIndexKey, attachmentKey, attachmentKeyDigest, channelAttachmentsFilter, digestToken, principalDigestKey } from "../src/artifact-keys.js";
@@ -29,7 +30,7 @@ import { attachmentIndexKey, attachmentKey, attachmentKeyDigest, channelAttachme
 /** A manager no cell reaches: an adoption refused before the bind starts never reads the gate. */
 const unreachedJsm = new Proxy({}, { get: () => { throw new Error("no broker in this cell"); } }) as JetStreamManager;
 
-const EXPECTED_CELLS = 22;
+const EXPECTED_CELLS = 23;
 const { check, finish, passed, failed } = createSuite();
 
 const space = "bindproof";
@@ -144,6 +145,17 @@ await adoptWhileQuiesced.quiesce("lost the lease");
 let quiescedAdopt: string | undefined;
 try { await adoptWhileQuiesced.adopt({ creds: credsWith0, requestCreds: credsWith0, instanceId, serveId: serve.id, adoptionOpId: "op", jsm: unreachedJsm }); } catch (e) { quiescedAdopt = (e as Error).message; }
 check("an adoption while the lease is not held binds nothing and says so", quiescedAdopt !== undefined && /stopped serving its shard before the bind started; nothing was bound/.test(quiescedAdopt), quiescedAdopt);
+
+// ---- what the Manager's endpoint check reads from the daemon's own words ----
+const refusing = new DaemonEndpointBinder({ space, servers: "nats://127.0.0.1:1", tls: false, endpoint: { endpoint: ARTIFACTS_ENDPOINT, cluster, defs: () => [] }, log: () => {} });
+const answerOf = (b: DaemonEndpointBinder) => daemonEndpointAnswer({ ok: true, data: b.serveState() });
+const unadopted = answerOf(refusing);
+let refusedAdopt: unknown;
+try { await refusing.adopt({ creds: credsWith0, requestCreds: credsWith0, instanceId, serveId: serve.id, adoptionOpId: "op", jsm: unreachedJsm }); } catch (e) { refusedAdopt = e; }
+check("an endpoint the lease ended reads unbound, one that refused its bind reads refused, and only a lease in question reads as a daemon that is not ready",
+  unadopted === "unbound" && answerOf(adoptWhileQuiesced) === "unbound" && answerOf(refusing) === "refused" && refusedAdopt !== undefined
+    && !isDaemonNotReady(refusedAdopt) && isDaemonNotReady(new Error(`the delivery daemon did not bind the credential just minted: ${quiescedAdopt}`)),
+  { unadopted, quiesced: answerOf(adoptWhileQuiesced), refusing: refusing.serveState(), refusedAdopt: String(refusedAdopt) });
 
 // ---- the key builders (S13) ----
 const digest = `sha256:${"a".repeat(64)}`;

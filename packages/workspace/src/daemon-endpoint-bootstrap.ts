@@ -30,9 +30,9 @@ import {
 import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND,
   daemonEndpointKey, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, loadOrCreateDaemonEndpointInstanceId,
-  loadOrCreateDaemonEndpointServeIdentity,
+  loadOrCreateDaemonEndpointServeIdentity, readDaemonEndpointInstanceId,
 } from "./daemon-endpoint-material.js";
-import { registerDaemonEndpoint, remintDaemonEndpointServe, renewRequestAccount, writeDaemonEndpointReady, type DaemonEndpointContract } from "./daemon-endpoint-registration.js";
+import { credentialFingerprint, registerDaemonEndpoint, remintDaemonEndpointServe, renewRequestAccount, writeDaemonEndpointReady, type DaemonEndpointContract } from "./daemon-endpoint-registration.js";
 import { assertClaimsPublishable } from "./broker-revocation.js";
 import { mintRequestReader, readRequestAccount } from "./request-account.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, isUnansweredDeliveryAdmin, untilDeliveryAdminAnswers, withScopedEndpoint } from "./endpoint-evict.js";
@@ -79,6 +79,36 @@ export function parseServeEndpoints(raw: string): string[] {
 const STILL_STARTING = /has not finished starting; nothing adopted/;
 
 class DaemonStillStarting extends Error {}
+
+/** A daemon whose lease came into question during a bind answers with this text, and nothing is bound. */
+const LEASE_IN_QUESTION = /the daemon stopped serving its shard /;
+
+/** Whether a failed {@link renewDaemonEndpoint} met a daemon that did not answer, had not finished starting or
+ *  was checking its lease. Any other failure is a refusal of the renewal. */
+export function isDaemonNotReady(e: unknown): boolean {
+  const text = e instanceof Error ? e.message : String(e);
+  return isUnansweredDeliveryAdmin(e) || STILL_STARTING.test(text) || LEASE_IN_QUESTION.test(text);
+}
+
+/** Whether the daemon serves an endpoint. `refused` is unbound because it refused the last bind, and `unknown`
+ *  is no answer about the endpoint, from a daemon that is away or that was not asked to serve it. */
+export type DaemonEndpointAnswer = "bound" | "unbound" | "refused" | "unknown";
+
+/** Read the daemon's reply to `serveState` for one endpoint. */
+export function daemonEndpointAnswer(reply: ControlReply): DaemonEndpointAnswer {
+  const data = reply.ok ? reply.data as { bound?: unknown; cause?: unknown } | undefined : undefined;
+  if (data?.bound === true) return "bound";
+  if (data?.bound !== false || typeof data.cause !== "string") return "unknown";
+  return /: the last bind was refused: /.test(data.cause) ? "refused" : "unbound";
+}
+
+/** What names this space's registration of `endpoint`: its instance and the serve credential stored for it.
+ *  `undefined` when the space holds no complete registration. */
+export async function daemonEndpointRegistration(store: SecretStore, space: string, endpoint: string): Promise<string | undefined> {
+  const instanceId = await readDaemonEndpointInstanceId(store, space, endpoint);
+  const creds = await store.get(daemonEndpointKey(space, endpoint, DAEMON_ENDPOINT_SERVE_CREDS_KIND));
+  return instanceId === undefined || creds === undefined ? undefined : `${instanceId} ${credentialFingerprint(creds)}`;
+}
 
 /** Send one delivery-admin request on a scoped, short-lived `endpoint-evictor` credential: the one
  *  profile that publishes exactly that rail and nothing else. */

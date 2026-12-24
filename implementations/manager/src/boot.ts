@@ -456,6 +456,7 @@ export class ManagerBoot {
       await this.renewDaemonCreds();
       this.credRenewTimer = setInterval(() => { void this.renewDaemonCreds(); }, credRenewIntervalMs(STANDING_RENEWABLE_TTL_SEC));
       this.credRenewTimer.unref?.();
+      this.parts.credentialRenewal.startEndpointCheck();
     } else if (this.remoteAuthority) {
       if (this.remoteAuthority.renewStandingBundle) await this.renewRemoteStandingBundle();
       else await this.renewRemoteExecutor();
