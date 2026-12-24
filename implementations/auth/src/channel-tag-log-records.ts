@@ -267,7 +267,7 @@ export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: Re
   if (event.kind === "genesis") return !previous && position === 1 && next.registrations && Object.keys(next.registrations).length === 0
     && validHeadShape(next)
     && !Object.hasOwn(next, "owners") && !Object.hasOwn(next, "cut")
-    && next.fence === 0 && next.auditSeq === undefined && Number.isSafeInteger(next.capacity) && next.capacity! >= 0;
+    && next.fence === 0 && next.auditSeq === undefined;
   if (!previous || !previousId || event.kind === "checkpoint") return false;
   if (event.kind === "control") return validateControl(previous, next);
   if (event.kind === "external") {

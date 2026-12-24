@@ -141,7 +141,7 @@ export async function inspectRequestLog(bound: LogBinding) {
 }
 
 type HeaderBinding = Pick<LogBinding, "stream">;
-type FitBinding = Pick<LogBinding, "placement" | "stream" | "created" | "config" | "envelope" | "limits">;
+type FitBinding = Pick<LogBinding, "placement" | "stream" | "envelope" | "limits">;
 type RoomBinding = Pick<LogBinding, "envelope" | "limits" | "maxCharge" | "overhead">;
 
 function headerFor(bound: HeaderBinding, id: string, event: RequestLogEvent, previous?: RequestLogPoint, rollup = false) {
@@ -410,11 +410,13 @@ export async function provisionRequestLog(options: RequestLogConnection, head: R
   }
   if (!decodeRegistrationHead(Buffer.from(JSON.stringify(head)), head.space, 1)?.indexProved) throw new ChannelTagStoreUnavailable("invalid first-use genesis");
   const capacity = boundEnvelope(connection, limits);
-  const provisional = { ...connection, limits, created: "", config: "", ...capacity };
+  const provisional = { ...connection, limits, ...capacity };
+  const nonce = randomUUID(), id = `${connection.placement.incarnation}:${nonce}`;
   const body = Buffer.from(JSON.stringify(head)), event = { kind: "genesis" as const, epoch: connection.epoch };
-  const header = headerFor(provisional, connection.placement.incarnation, event).toString();
+  const header = headerFor(provisional, id, event).toString();
   const history: RequestLogHistory = { snapshot: undefined, points: [], rows: new Map(), spent: 0, retained: 0 };
-  if (!requestRegFits(provisional, head) || !fits(provisional, history, body, header, event)) {
+  // A first use can be claimed only once, so a log that could not go on is refused before that.
+  if (!requestRegFits(provisional, head) || !fits(provisional, history, body, header, event) || !firstUseFits(provisional, head)) {
     throw new ChannelTagStoreUnavailable("first-use genesis exceeds the retained reservation");
   }
   if (!options.proofs.witness.claim(connection.placement)) throw new ChannelTagStoreUnavailable("independent first-use claim unproved");
@@ -430,13 +432,12 @@ export async function provisionRequestLog(options: RequestLogConnection, head: R
   const bound = bindLog(connection, info, info.created);
   if (info.state.last_seq !== 0 || info.state.messages !== 0 || await appendRequestLog(bound, {
     snapshot: undefined, points: [], rows: new Map(), spent: 0, retained: 0,
-  }, head, { kind: "genesis", epoch: bound.epoch }) !== "landed") throw new ChannelTagStoreUnavailable("first-use genesis acknowledgement unproved");
+  }, head, { kind: "genesis", epoch: bound.epoch }, nonce) !== "landed") throw new ChannelTagStoreUnavailable("first-use genesis acknowledgement unproved");
   await readRequestLog(bound);
   return info.created;
 }
 
-function requestRegFits(bound: FitBinding, head: RegistrationHead) {
-  // The byte reservation covers retained messages; this bound covers growth of every full-head copy.
+function requestRegForms(bound: FitBinding, head: RegistrationHead) {
   const pending = Object.values(head.registrations).filter(row => row.terminal === undefined && row.stop === undefined).length;
   const growth = 128 + pending * (channelTagTerminalGrowth + (tagPolicyRevision(rawTagPolicy(head))?.length ?? 0));
   const future = Buffer.byteLength(JSON.stringify(head)) + growth;
@@ -452,10 +453,21 @@ function requestRegFits(bound: FitBinding, head: RegistrationHead) {
     revision: tagPolicyRevision(rawTagPolicy(head)), floor: head.floor };
   const checkpoint = encodeCheckpoint({ v: 1, before, rows, head });
   const checkpointHeader = headerFor(bound, id, { kind: "checkpoint", epoch: Number.MAX_SAFE_INTEGER }, {
-    ...bound.placement, stream: bound.stream, created: bound.created, config: bound.config, seq: Number.MAX_SAFE_INTEGER,
+    ...bound.placement, stream: bound.stream, created: "", config: "", seq: Number.MAX_SAFE_INTEGER,
     id, digest: "x".repeat(64), revision: tagPolicyRevision(rawTagPolicy(head)), floor: head.floor,
   }, true);
-  return tagRecordFits(bound.envelope, future, Buffer.byteLength(header.toString()))
-    && tagRecordFits(bound.envelope, Buffer.byteLength(checkpoint) + growth,
-      Buffer.byteLength(checkpointHeader.toString()));
+  return { next: { body: future, header: Buffer.byteLength(header.toString()) },
+    checkpoint: { body: Buffer.byteLength(checkpoint) + growth, header: Buffer.byteLength(checkpointHeader.toString()) } };
+}
+
+function requestRegFits(bound: FitBinding, head: RegistrationHead) {
+  const forms = requestRegForms(bound, head);
+  return tagRecordFits(bound.envelope, forms.next.body, forms.next.header)
+    && tagRecordFits(bound.envelope, forms.checkpoint.body, forms.checkpoint.header);
+}
+
+function firstUseFits(bound: FitBinding & Pick<LogBinding, "overhead" | "maxCharge">, head: RegistrationHead) {
+  const forms = requestRegForms(bound, head), charge = (form: { body: number; header: number }) => form.body + form.header + bound.overhead;
+  return 2 + checkpointSlots <= bound.limits.maxMessages
+    && charge(forms.next) + charge(forms.checkpoint) + checkpointSlots * bound.maxCharge <= bound.limits.maxBytes;
 }
