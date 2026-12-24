@@ -46,7 +46,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "update-settings": { required: [], optional: ["auto", "notify"] },
   "update-check": { required: [], optional: [] },
   "daemon-stop": { required: [], optional: ["commit"] },
-  "daemon-retain-stop": { required: [], optional: ["commit"] },
+  "daemon-retain-stop": { required: [], optional: ["commit", "holdChanges"] },
   "service-hold-admission": { required: [], optional: [] },
   "restore-lifetime": { required: [], optional: [] },
   "space-recover": { required: ["space", "candidate", "holder"], optional: [] },
@@ -186,7 +186,7 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-check" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "name"; readonly name?: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "daemon-stop"; readonly commit?: boolean }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "daemon-retain-stop"; readonly commit?: boolean }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "daemon-retain-stop"; readonly commit?: boolean; readonly holdChanges?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-hold-admission" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "restore-lifetime" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "space-recover"; readonly space: string; readonly candidate: string; readonly holder: string }
@@ -562,7 +562,8 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
   }
   if (op === "daemon-stop" || op === "daemon-retain-stop") {
     if (obj.commit !== undefined && typeof obj.commit !== "boolean") return bad(id, "commit must be a boolean");
-    return { ok: true, request: { v, id, op, ...(obj.commit !== undefined ? { commit: obj.commit } : {}) } };
+    if (obj.holdChanges !== undefined && (obj.holdChanges !== true || obj.commit)) return bad(id, "holdChanges must be true and cannot be combined with commit");
+    return { ok: true, request: { v, id, op, ...(obj.commit !== undefined ? { commit: obj.commit } : {}), ...(obj.holdChanges ? { holdChanges: true as const } : {}) } };
   }
   if (op === "connectors-repair") {
     if (obj.spaces === undefined) return { ok: true, request: { v, id, op } };

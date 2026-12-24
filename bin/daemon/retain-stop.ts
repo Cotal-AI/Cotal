@@ -45,7 +45,7 @@ interface Deps {
   holdSeats: (() => Promise<void>) | undefined;
   /** Gives back the seat holds; a hold a Manager does not confirm ending is asked again by the service. */
   releaseSeats: (() => Promise<void>) | undefined;
-  /** Linux and macOS must exclude daemon work as well as Manager seat starts. */
+  /** Repair's move must exclude daemon work as well as Manager seat starts. */
   holdChanges?(): Promise<() => Promise<void>>;
   abort(): void;
   committing?(): void;
@@ -81,7 +81,6 @@ export function createRetainStop(deps: Deps) {
   const commitBoundMs = deps.commitBoundMs ?? RETAIN_COMMIT_BOUND_MS;
   const probeBoundMs = deps.probeBoundMs ?? RETAIN_PROBE_BOUND_MS;
   const platform = deps.platform ?? process.platform;
-  const repair = platform !== "win32";
   let holder: object | undefined;
   let probing = false;
   let committed = false;
@@ -125,11 +124,11 @@ export function createRetainStop(deps: Deps) {
       };
       // One bound covers the launch provenance read and the check of the Managers. The requester is answered at the
       // bound or when the work settles, whichever comes first; the check itself keeps its fence until it settles.
-      const probe = async (id: string) => {
+      const probe = async (id: string, exclusive: boolean) => {
         let answered = false;
         let stage: "provenance" | "check" = "provenance";
         const work = async (): Promise<Refusal | "held" | undefined> => {
-          if (repair && !deps.holdChanges) return ["HANDOFF_UNAVAILABLE", "this service cannot hold changes; it was not stopped"];
+          if (exclusive && !deps.holdChanges) return ["HANDOFF_UNAVAILABLE", "this service cannot hold changes; it was not stopped"];
           const observation = await observe();
           // Answered at the bound while the read ran: the check never starts.
           if (answered || gone()) return undefined;
@@ -140,13 +139,13 @@ export function createRetainStop(deps: Deps) {
           if (!deps.verify) return ["HANDOFF_UNAVAILABLE", "this service cannot re-verify a held handoff; it was not stopped"];
           const holdSeats = deps.holdSeats;
           if (!holdSeats || !deps.releaseSeats) return ["HANDOFF_UNAVAILABLE", "this service cannot hold its hosted Managers' new seats; it was not stopped"];
-          if (probing) return [repair ? "HANDOFF_BUSY" : "HANDOFF_UNAVAILABLE", "an earlier check has not finished; it was not stopped"];
-          if (committed || holder) return [repair ? "HANDOFF_BUSY" : "HANDOFF_UNAVAILABLE", "another request holds this service's handoff; it was not stopped"];
+          if (probing) return [exclusive ? "HANDOFF_BUSY" : "HANDOFF_UNAVAILABLE", "an earlier check has not finished; it was not stopped"];
+          if (committed || holder) return [exclusive ? "HANDOFF_BUSY" : "HANDOFF_UNAVAILABLE", "another request holds this service's handoff; it was not stopped"];
           probing = true;
           stage = "check";
           let held: boolean;
           try {
-            if (repair) releaseChanges = await deps.holdChanges!();
+            if (exclusive) releaseChanges = await deps.holdChanges!();
             held = !answered && !gone() && await deps.prepare();
           }
           catch (error) {
@@ -161,7 +160,7 @@ export function createRetainStop(deps: Deps) {
           }
           try {
             await holdSeats();
-            if (repair && !await deps.verify!()) throw new Error("the hosted Managers changed while their seats were held");
+            if (exclusive && !await deps.verify!()) throw new Error("the hosted Managers changed while their seats were held");
           }
           catch (error) {
             try { await giveBack(); } finally { probing = false; }
@@ -214,8 +213,9 @@ export function createRetainStop(deps: Deps) {
         if (!unloaded) await deps.close();
       };
       return {
-        handle(req: { id: string; commit?: boolean }): void {
-          void (req.commit ? commit(req.id) : probe(req.id)).catch(error => deps.log(`daemon: retaining stop failed: ${String(error)}`));
+        // Windows setup only replaces files, so there a requester that changes the service asks for the wider hold.
+        handle(req: { id: string; commit?: boolean; holdChanges?: true }): void {
+          void (req.commit ? commit(req.id) : probe(req.id, platform !== "win32" || req.holdChanges === true)).catch(error => deps.log(`daemon: retaining stop failed: ${String(error)}`));
         },
         closed(): void { if (holder === key) release(); },
       };
