@@ -68,6 +68,9 @@ export interface LaunchOpts {
    *  mint. The connector forwards it (`COTAL_ACCEPTED_TOKEN`) so the session's endpoint reads the
    *  generation the issuer bound and pins it into its caller rails. Static issued launches only. */
   acceptedToken?: string;
+  /** Stable instance id of the Manager issuing this launch. Supplied only to a connector whose
+   *  registered build declares {@link Connector.staticManagerInstanceRoutes}. */
+  managerInstanceId?: string;
   servers?: string;
   /** The agent's resolved access policy — the SAME read/post set the manager mints the agent's
    *  creds from. The connector forwards it (`COTAL_SUBSCRIBE` / `COTAL_ALLOW_SUBSCRIBE` /
@@ -583,6 +586,10 @@ export interface Connector extends Extension {
   supportsLaunchValidation?: true;
   readonly kind: "connector";
   readonly name: string;
+  /** Seats launched by this connector understand launcher-pinned static Manager self routes. The
+   *  Manager records this declaration with the lifecycle and may issue instance-only baseline rows
+   *  only when it is true. Absent is legacy/unknown and never inferred from a connector name. */
+  readonly staticManagerInstanceRoutes?: true;
   /** Connector-owned setup surface. The base CLI resolves this through the extension registry and
    * never carries a harness's asset names or native install commands itself. */
   readonly setup?: ExtensionRef;
@@ -741,6 +748,11 @@ export interface Connector extends Extension {
    *  learn that the seat does not wake on its own. A runtime that does not report the outcome
    *  carries no notice. */
   readonly idleWakeNeedsConfirmed?: string;
+  /** A seat on this connector whose startup watch ended `ready` must prove another idle-wake path.
+   *  The value names that requirement. A manager that reports startup outcome refuses the launch
+   *  when no other path is proven. A connector that declares {@link idleWakeNeedsConfirmed} keeps
+   *  that legacy success-and-notice behavior instead. */
+  readonly idleWakeProofRequired?: string;
   /** The most once task text one turn frame of this connector carries, in UTF-16 code units, as
    *  {@link renderOnceTask} renders it. A `once` spawn whose rendered task is longer is refused at
    *  admission. Absent means the connector's frames carry any length. */

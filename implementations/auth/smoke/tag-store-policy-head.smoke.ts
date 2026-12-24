@@ -478,10 +478,13 @@ function logTransitions() {
 
 function genesis() {
   const accepts = (head: RegistrationHead) => Boolean(applyLogEvent(new Map(), undefined, head, { kind: "genesis", epoch: 1 }, 1, "id", undefined, ""));
-  assert.ok(accepts(headOf()), "control: a genesis without the fields is accepted");
-  assert.ok(!accepts(headOf({ owners: { [ownerKey(alice)]: true } })), "a genesis carrying owners is refused");
-  assert.ok(!accepts(headOf({ cut: emptyCut })), "a genesis carrying cut is refused");
-  assert.ok(!accepts(headOf({ owners: {}, cut: emptyCut })), "a genesis carrying both is refused");
+  const audit = { created: "2000-01-01T00:00:00.000000000Z", last: 0, digest: "0".repeat(64) };
+  assert.ok(accepts(headOf({ audit })), "control: a genesis without the fields is accepted");
+  assert.ok(!accepts(headOf({ audit, owners: { [ownerKey(alice)]: true } })), "a genesis carrying owners is refused");
+  assert.ok(!accepts(headOf({ audit, cut: emptyCut })), "a genesis carrying cut is refused");
+  assert.ok(!accepts(headOf({ audit, owners: {}, cut: emptyCut })), "a genesis carrying both is refused");
+  assert.ok(!accepts(headOf()), "a genesis without its archive's first position is refused");
+  assert.ok(!accepts(headOf({ audit: { ...audit, last: 1 } })), "a genesis whose archive already holds a record is refused");
 }
 
 function dormancy() {

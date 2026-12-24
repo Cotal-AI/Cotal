@@ -6,11 +6,13 @@ import { DiscardPolicy, JetStreamApiCodes, JetStreamApiError, PersistMode, Reten
 import type { NatsConnection } from "@nats-io/transport-node";
 import { tagAppendHeaders, isTagAttemptId } from "./tag-store-broker.js";
 import { tagRecordFits } from "./tag-store-head.js";
-import { channelTagHeadKey, decodeRegistrationHead, liveFloor, type ChannelTagAppendResult, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
-import { applyLogEvent, commonControlSlots, decodeLogEvent, encodeLogEvent, logDigest, rawTagPolicy, transitionHeader,
-  type RequestAllocation, type RequestLogEvent } from "./channel-tag-log-records.js";
+import { channelTagHeadKey, decodeRegistrationHead, liveFloor, type ChannelTagAppendResult, type Registration, type RegistrationAudit, type RegistrationHead,
+  type RegistrationSnapshot } from "./channel-tag-store.js";
+import { applyLogEvent, checkpointSlots, commonControlSlots, decodeCheckpoint, decodeLogEvent, encodeCheckpoint, encodeLogEvent, logDigest,
+  promisedSlots, rawTagPolicy, transitionHeader, type RequestAllocation, type RequestCheckpoint, type RequestLogEvent } from "./channel-tag-log-records.js";
 import { channelTagTerminalGrowth, tagPolicyRevision } from "./channel-tag-terminal.js";
 import type { RequestLogCut, RequestLogLimits, RequestLogPlacement, RequestLogPoint, RequestLogProofs } from "./channel-tag-log-proof.js";
+import { auditCoordinates, measuredAuditCreated, provisionAuditArchive } from "./channel-tag-audit-archive.js";
 
 export type RequestLogConnection = RequestLogPlacement & { nc: NatsConnection; user: string; proofs: RequestLogProofs };
 export class ChannelTagStoreUnavailable extends Error {
@@ -32,7 +34,7 @@ function configFor(placement: RequestLogPlacement, limits: RequestLogLimits) {
   const { stream, subject } = requestLogCoordinates(placement.space);
   return { name: stream, subjects: [subject], storage: StorageType.File, retention: RetentionPolicy.Limits, discard: DiscardPolicy.New,
     max_msgs: limits.maxMessages, max_bytes: limits.maxBytes, max_msg_size: limits.maxMessageSize, max_msgs_per_subject: -1,
-    max_age: 0, deny_delete: true, deny_purge: true, allow_rollup_hdrs: false, allow_direct: false, num_replicas: 1,
+    max_age: 0, deny_delete: true, deny_purge: false, allow_rollup_hdrs: true, allow_direct: false, num_replicas: 1,
     ...(limits.duplicateWindow === undefined ? {} : { duplicate_window: limits.duplicateWindow }),
     metadata: { cotal_tag_incarnation: placement.incarnation } };
 }
@@ -87,7 +89,14 @@ async function connectLog(options: RequestLogConnection) {
 
 type LogConnection = Awaited<ReturnType<typeof connectLog>>;
 export type LogBinding = Awaited<ReturnType<typeof bindLog>>;
-export type RequestLogHistory = { snapshot: RegistrationSnapshot | undefined; points: RequestLogPoint[]; spent: number; rows: Map<string, RequestAllocation> };
+export type RequestLogHistory = {
+  snapshot: RegistrationSnapshot | undefined;
+  /** May start with the point before a checkpoint. Find points by `seq`, never by array index. */
+  points: RequestLogPoint[];
+  spent: number;
+  retained: number;
+  rows: Map<string, RequestAllocation>;
+};
 
 function boundEnvelope(connection: LogConnection, limits: RequestLogLimits) {
   if (!finite(limits.maxMessages, 128) || !finite(limits.maxBytes) || !finite(limits.maxMessageSize) || !connection.proofs.authority.budget(limits)) {
@@ -133,9 +142,14 @@ export async function inspectRequestLog(bound: LogBinding) {
   return info;
 }
 
-function headerFor(bound: LogBinding, id: string, event: RequestLogEvent, previous?: RequestLogPoint) {
+type HeaderBinding = Pick<LogBinding, "stream">;
+type FitBinding = Pick<LogBinding, "placement" | "stream" | "envelope" | "limits">;
+type RoomBinding = Pick<LogBinding, "envelope" | "limits" | "maxCharge" | "overhead">;
+
+function headerFor(bound: HeaderBinding, id: string, event: RequestLogEvent, previous?: Pick<RequestLogPoint, "seq" | "id">, rollup = false) {
   const header = tagAppendHeaders(bound.stream, id, previous?.seq ?? 0, previous?.id);
   header.set(transitionHeader, encodeLogEvent(event));
+  if (rollup) header.set("Nats-Rollup", "sub");
   return header;
 }
 
@@ -153,12 +167,19 @@ function pointFor(bound: LogBinding, head: RegistrationHead, id: string, body: U
     revision: tagPolicyRevision(rawTagPolicy(head)), floor: head.floor });
 }
 
-function fits(bound: LogBinding, history: RequestLogHistory, point: RequestLogPoint, body: Uint8Array, header: string, keepControl: boolean) {
+function reservedSlots(history: RequestLogHistory, event: RequestLogEvent) {
   const owed = [...history.rows.values()].reduce((sum, row) => sum + row.slots, 0);
-  const slots = owed + (keepControl ? commonControlSlots : 0);
+  if (event.kind === "checkpoint") return owed;
+  if (event.kind === "registration" || event.kind === "genesis") return owed + commonControlSlots + checkpointSlots;
+  if (event.kind === "control") return owed + checkpointSlots;
+  return owed;
+}
+
+function fits(bound: RoomBinding, history: RequestLogHistory, body: Uint8Array, header: string, event: RequestLogEvent) {
+  const slots = reservedSlots(history, event);
   const charge = body.byteLength + Buffer.byteLength(header) + bound.overhead;
   return tagRecordFits(bound.envelope, body.byteLength, Buffer.byteLength(header))
-    && point.seq + slots <= bound.limits.maxMessages
+    && history.retained + 1 + slots <= bound.limits.maxMessages
     && history.spent + charge + slots * bound.maxCharge <= bound.limits.maxBytes;
 }
 
@@ -168,7 +189,8 @@ function decodeMessage(bound: LogBinding, history: RequestLogHistory, message: S
   const event = decodeLogEvent(header?.get(transitionHeader) ?? "");
   if (!id?.startsWith(`${bound.placement.incarnation}:`) || !isTagAttemptId(id.slice(bound.placement.incarnation.length + 1)) || !event
     || message.subject !== bound.subject || message.seq !== (previous?.seq ?? 0) + 1
-    || history.points.some(point => point.id === id) || header?.toString() !== headerFor(bound, id, event, previous).toString()) {
+    || history.points.some(point => point.id === id) || event.kind === "checkpoint"
+    || header?.toString() !== headerFor(bound, id, event, previous).toString()) {
     throw new Error("wrong native predecessor or transition header");
   }
   const snapshot = decodeRegistrationHead(message.data, bound.placement.space, message.seq);
@@ -178,33 +200,106 @@ function decodeMessage(bound: LogBinding, history: RequestLogHistory, message: S
   const point = pointFor(bound, head, id, message.data, header.toString(), previous);
   if (event.kind === "external" && !bound.proofs.witness.external(point, message.data)) throw new Error("unproved external fixture transition");
   if (!applyLogEvent(history.rows, history.snapshot?.head, head, event, message.seq, id, previous?.id, logDigest(message.data))
-    || (event.kind === "registration" || event.kind === "control" || event.kind === "external" || event.kind === "save") && !requestRegFits(bound, head)
-    || !fits(bound, history, point, message.data, header.toString(), event.kind === "registration" || event.kind === "genesis")) {
+    || (event.kind === "genesis" || event.kind === "registration" || event.kind === "control" || event.kind === "external" || event.kind === "save") && !requestRegFits(bound, head)
+    || !fits(bound, history, message.data, header.toString(), event)) {
     throw new Error("invalid typed transition or reservation");
   }
   history.points.push(point);
   history.snapshot = snapshot;
   history.spent += message.data.byteLength + Buffer.byteLength(header.toString()) + bound.overhead;
+  history.retained++;
+}
+
+function checkpointRows(history: RequestLogHistory): RequestCheckpoint["rows"] {
+  return [...history.rows].map(([attempt, row]) => ({ attempt, ...row }));
+}
+
+/** The registrations that a checkpoint leaves out, and the end of the archive that holds their results. */
+type CheckpointLeaving = Readonly<{ attempts: ReadonlySet<string>; audit: RegistrationAudit }>;
+function checkpointFor(history: RequestLogHistory, leaving?: CheckpointLeaving): RequestCheckpoint {
+  const point = history.points.at(-1), head = history.snapshot?.head;
+  if (!point || !head) throw new Error("ChannelTagTransitionUnproved: checkpoint needs a complete history");
+  const before = { position: point.seq, id: point.id, digest: point.digest, revision: point.revision, floor: point.floor }, rows = checkpointRows(history);
+  if (!leaving) return { v: 1, before, rows, head };
+  const floor = liveFloor(head);
+  if (floor === undefined) throw new Error("ChannelTagTransitionUnproved: checkpoint needs a live floor");
+  const stays = ({ attempt }: { attempt: string }) => !leaving.attempts.has(attempt);
+  const registrations = Object.fromEntries(Object.entries(head.registrations).filter(([, row]) => stays(row)));
+  return { v: 1, before, rows: rows.filter(stays), head: { ...head, floor, audit: leaving.audit, registrations } };
+}
+
+function pointBefore(bound: LogBinding, checkpoint: RequestCheckpoint): RequestLogPoint {
+  return Object.freeze({ ...bound.placement, stream: bound.stream, created: bound.created, config: bound.config,
+    seq: checkpoint.before.position, id: checkpoint.before.id, digest: checkpoint.before.digest,
+    revision: checkpoint.before.revision, floor: checkpoint.before.floor });
+}
+
+function startCheckpoint(bound: LogBinding, message: Pick<StoredMsg, "subject" | "seq" | "data" | "header">,
+  retained: number, spent: number,
+): RequestLogHistory {
+  const header = message.header, id = header?.get("Nats-Msg-Id"), event = decodeLogEvent(header?.get(transitionHeader) ?? "");
+  const checkpoint = decodeCheckpoint(Buffer.from(message.data).toString(), bound.placement.incarnation);
+  if (!id?.startsWith(`${bound.placement.incarnation}:`) || !isTagAttemptId(id.slice(bound.placement.incarnation.length + 1))
+    || event?.kind !== "checkpoint" || header?.get("Nats-Rollup") !== "sub" || !checkpoint
+    || message.subject !== bound.subject || message.seq !== checkpoint.before.position + 1
+    || header.toString() !== headerFor(bound, id, event, pointBefore(bound, checkpoint), true).toString()) {
+    throw new Error("invalid checkpoint record");
+  }
+  const snapshot = decodeRegistrationHead(Buffer.from(JSON.stringify(checkpoint.head)), bound.placement.space, message.seq);
+  if (!snapshot?.indexProved || (checkpoint.head as RegistrationHead & { incarnation?: unknown }).incarnation !== bound.placement.incarnation) {
+    throw new Error("invalid checkpoint head");
+  }
+  const before = pointBefore(bound, checkpoint);
+  const point = pointFor(bound, checkpoint.head, id, message.data, header.toString(), before);
+  const rows = new Map(checkpoint.rows.map(({ attempt, ...row }) => [attempt, row]));
+  const history: RequestLogHistory = { snapshot, points: [before, point], spent, retained, rows };
+  if (!fits(bound, { ...history, spent: 0, retained: 0 }, message.data, header.toString(), event)) throw new Error("checkpoint exceeds the bound");
+  // The body cannot show that rows came from removed entries, that stored results agreed with policy and audit, or that writers were members then.
+  // The writer read those entries and the witness attests these bytes.
+  return history;
 }
 
 export async function readRequestLog(bound: LogBinding): Promise<RequestLogHistory> {
   logTime(bound);
   const info = await inspectRequestLog(bound);
   const { first_seq, last_seq, messages, bytes } = info.state;
-  if (first_seq !== 1 || messages !== last_seq || !finite(last_seq, bound.limits.maxMessages)) throw new ChannelTagStoreUnavailable("incomplete retained history");
-  const history: RequestLogHistory = { points: [], spent: 0, rows: new Map(), snapshot: undefined };
+  if (!finite(first_seq) || !finite(last_seq) || messages < 1 || messages > bound.limits.maxMessages || first_seq > last_seq) {
+    throw new ChannelTagStoreUnavailable("incomplete retained history");
+  }
+  let history: RequestLogHistory | undefined, readableStart = -1;
   try {
-    for (let seq = 1; seq <= last_seq; seq++) {
+    const retained: StoredMsg[] = [];
+    for (let seq = last_seq; seq >= first_seq; seq--) {
       const message = await bound.manager.streams.getMessage(bound.stream, { seq });
       if (!message) throw new Error("missing leader message");
+      retained.unshift(message);
+      const event = decodeLogEvent(message.header?.get(transitionHeader) ?? "");
+      if (event?.kind === "checkpoint" || seq === 1) break;
+    }
+    const first = retained[0];
+    if (!first) throw new Error("retained history start is missing");
+    readableStart = first.seq;
+    const event = decodeLogEvent(first.header?.get(transitionHeader) ?? "");
+    if (event?.kind === "checkpoint") history = startCheckpoint(bound, first, 1,
+      first.data.byteLength + Buffer.byteLength(first.header?.toString() ?? "") + bound.overhead);
+    else {
+      if (first.seq !== 1) throw new Error("retained history has no genesis or checkpoint");
+      history = { points: [], spent: 0, retained: 0, rows: new Map(), snapshot: undefined };
+      decodeMessage(bound, history, first);
+    }
+    for (const message of retained.slice(1)) {
       decodeMessage(bound, history, message);
     }
   } catch (cause) { throw new ChannelTagStoreUnavailable("invalid retained history transition", cause); }
   const latest = await inspectRequestLog(bound);
   logTime(bound);
-  if (latest.state.first_seq !== 1 || latest.state.messages !== messages || latest.state.last_seq !== last_seq
-    || latest.state.bytes !== bytes || history.spent !== bytes
+  if (!history || latest.state.first_seq !== first_seq || latest.state.messages !== messages || latest.state.last_seq !== last_seq
+    || latest.state.bytes !== bytes
+    || first_seq === readableStart && (history.spent !== bytes || history.retained !== messages)
+    || first_seq < readableStart && (messages <= history.retained || bytes <= history.spent || messages > last_seq - first_seq + 1)
     || !bound.proofs.witness.check(history.points, bound.epoch)) throw new ChannelTagStoreUnavailable("checkpoint cannot prove current history through possible suffix");
+  history.spent = bytes;
+  history.retained = messages;
   return history;
 }
 
@@ -223,7 +318,10 @@ export async function appendRequestLog(bound: LogBinding, history: RequestLogHis
     throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
   }
   if ((event.kind === "registration" || event.kind === "control") && !requestRegFits(bound, head)) return "unavailable";
-  if (!fits(bound, { ...history, rows }, point, body, encodedHeader, event.kind === "registration" || event.kind === "genesis")) return "unavailable";
+  if (!fits(bound, { ...history, rows }, body, encodedHeader, event)) {
+    return event.kind === "registration" || event.kind === "control"
+      ? checkpointRequestLog(bound, history, head, event) : "unavailable";
+  }
   logTime(bound);
   const kind = event.kind === "terminal" && history.rows.get(event.ref)?.recovery ? "abort" : event.kind;
   const result = await bound.proofs.authority.accept({ kind, epoch: bound.epoch, at: head.now,
@@ -246,15 +344,130 @@ export async function appendRequestLog(bound: LogBinding, history: RequestLogHis
   return result === "authority" ? "unavailable" : result;
 }
 
-export async function provisionRequestLog(options: RequestLogConnection, head: RegistrationHead, limits: RequestLogLimits) {
+export function registrationRoom(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead, row: Registration): "fits" | "checkpoint" | "full" {
+  const previous = history.snapshot?.head, count = Object.keys(head.registrations).length, event = { kind: "registration" as const, epoch: bound.epoch, ref: row.attempt };
+  if (!previous) throw new Error("ChannelTagTransitionUnproved: registration needs a complete history");
+  const rows = new Map(history.rows), id = `${bound.placement.incarnation}:${"x".repeat(36)}`, prior = history.points.at(-1);
+  let valid = applyLogEvent(rows, previous, head, event, (prior?.seq ?? 0) + 1, id, prior?.id, logDigest(JSON.stringify(head)));
+  if (!valid && previous.capacity !== null && count > previous.capacity) {
+    valid = applyLogEvent(new Map(history.rows), { ...previous, capacity: count }, { ...head, capacity: count }, event,
+      (prior?.seq ?? 0) + 1, id, prior?.id, logDigest(JSON.stringify(head)));
+    if (valid) return "full";
+  }
+  if (!valid) throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
+  if (!requestRegFits(bound, head)) return "full";
+  const body = Buffer.from(JSON.stringify(head)), header = headerFor(bound, id, event, prior).toString();
+  if (fits(bound, { ...history, rows }, body, header, event)) return "fits";
+  return checkpointPlan(bound, history, head, event) ? "checkpoint" : "full";
+}
+
+function newestOpenMarker(history: RequestLogHistory) {
+  const newest = history.points.at(-1)?.seq;
+  return [...history.rows.values()].some(row => {
+    const marker = row.recovery ?? row.marker;
+    return marker?.position === newest && history.snapshot?.head.registrations[row.key]?.terminal === undefined;
+  });
+}
+
+function targetFitsCheckpoint(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead,
+  event: RequestLogEvent, checkpoint: RequestCheckpoint, checkpointPoint: RequestLogPoint,
+  checkpointBody: Uint8Array, checkpointHeader: string,
+) {
+  if (event.kind !== "registration" && event.kind !== "control") return false;
+  const rows = new Map(checkpoint.rows.map(({ attempt, ...row }) => [attempt, row]));
+  const id = `${bound.placement.incarnation}:${"x".repeat(36)}`;
+  const header = headerFor(bound, id, event, checkpointPoint).toString();
+  const body = Buffer.from(JSON.stringify(head));
+  if (!applyLogEvent(rows, checkpoint.head, head, event, checkpointPoint.seq + 1, id, checkpointPoint.id, logDigest(body))) return false;
+  const compact: RequestLogHistory = { snapshot: history.snapshot, points: [pointBefore(bound, checkpoint), checkpointPoint], rows,
+    retained: 1, spent: checkpointBody.byteLength + Buffer.byteLength(checkpointHeader) + bound.overhead };
+  return fits(bound, compact, body, header, event);
+}
+
+function checkpointPlan(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead, target: RequestLogEvent,
+  leaving?: CheckpointLeaving, nonce = randomUUID(),
+) {
+  if (target.kind !== "registration" && target.kind !== "control") return undefined;
+  const previous = history.points.at(-1);
+  if (!previous || !history.snapshot || target.kind === "registration" && !requestRegFits(bound, head)) return undefined;
+  const checkpoint = checkpointFor(history, leaving), event = { kind: "checkpoint" as const, epoch: bound.epoch };
+  const id = `${bound.placement.incarnation}:${nonce}`, body = Buffer.from(encodeCheckpoint(checkpoint));
+  const header = headerFor(bound, id, event, previous, true), encodedHeader = header.toString();
+  const point = pointFor(bound, checkpoint.head, id, body, encodedHeader, previous);
+  const encoded = { subject: bound.subject, seq: point.seq, data: body, header };
+  let decoded: RequestLogHistory;
+  try { decoded = startCheckpoint(bound, encoded, 1, body.byteLength + Buffer.byteLength(encodedHeader) + bound.overhead); }
+  catch { return undefined; }
+  const rows = new Map(checkpoint.rows.map(({ attempt, ...allocation }) => [attempt, allocation]));
+  if (!isDeepStrictEqual(decoded.rows, rows) || !isDeepStrictEqual(decoded.snapshot?.head, checkpoint.head)
+    || !fits(bound, { ...history, rows }, body, encodedHeader, event)
+    || !targetFitsCheckpoint(bound, history, head, target, checkpoint, point, body, encodedHeader)) return undefined;
+  return { checkpoint, event, id, body, header, point };
+}
+
+export function checkpointFits(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead, target: RequestLogEvent,
+  leaving?: CheckpointLeaving,
+) {
+  return checkpointPlan(bound, history, head, target, leaving, "00000000-0000-4000-8000-000000000000") !== undefined;
+}
+
+export async function checkpointRequestLog(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead,
+  target: RequestLogEvent, leaving?: CheckpointLeaving, nonce = randomUUID(),
+): Promise<ChannelTagAppendResult> {
+  const previous = history.points.at(-1);
+  const plan = checkpointPlan(bound, history, head, target, leaving, nonce);
+  if (!previous || !plan) return "unavailable";
+  const { checkpoint, body, header, point } = plan;
+  logTime(bound);
+  const result = await bound.proofs.authority.accept({ kind: "checkpoint", epoch: bound.epoch, at: checkpoint.head.now,
+    floor: liveFloor(checkpoint.head) ?? checkpoint.head.floor, ...(leaving ? { audit: leaving.audit } : {}) }, async (): Promise<ChannelTagAppendResult> => {
+    // A newest open marker needs the next position, so a checkpoint takes it only when that result is proved not to come.
+    if (newestOpenMarker(history) && !bound.proofs.witness.excludes(point.seq, bound.epoch)) return "unavailable";
+    if (!bound.proofs.witness.begin(previous, point)) return "unknown";
+    try {
+      const ack = await bound.manager.jetstream().publish(bound.subject, body, { headers: header, retries: 1 });
+      if (ack.duplicate || ack.stream !== bound.stream || ack.seq !== point.seq) return "unknown";
+      bound.proofs.witness.settle(point, "landed");
+      return "moved";
+    } catch (error) {
+      if (isCasLoss(error) || error instanceof JetStreamApiError && error.code === 10070) {
+        bound.proofs.witness.settle(point, "excluded");
+        return "moved";
+      }
+      return "unknown";
+    }
+  });
+  if (result === "authority") return "unavailable";
+  if (result === "moved" || result === "unavailable") return result;
+  try {
+    const fresh = await readRequestLog(bound);
+    return fresh.points.some(candidate => candidate.seq > previous.seq) ? "moved" : "unknown";
+  } catch { return "unknown"; }
+}
+
+export async function provisionRequestLog(options: RequestLogConnection, head: RegistrationHead, limits: RequestLogLimits,
+  auditMaxBytes: number,
+) {
   const connection = await connectLog(options);
-  if ((head as RegistrationHead & { incarnation?: unknown }).incarnation !== connection.placement.incarnation
-    || head.space !== connection.placement.space || !applyLogEvent(new Map(), undefined, head,
+  const measured = { ...head, audit: { created: measuredAuditCreated, last: 0,
+    digest: "0".repeat(64) } };
+  if (head.audit !== undefined || (head as RegistrationHead & { incarnation?: unknown }).incarnation !== connection.placement.incarnation
+    || head.space !== connection.placement.space || !applyLogEvent(new Map(), undefined, measured,
       { kind: "genesis", epoch: connection.epoch }, 1, connection.placement.incarnation, undefined, "")) {
     throw new ChannelTagStoreUnavailable("invalid first-use genesis");
   }
-  if (!decodeRegistrationHead(Buffer.from(JSON.stringify(head)), head.space, 1)?.indexProved) throw new ChannelTagStoreUnavailable("invalid first-use genesis");
-  boundEnvelope(connection, limits);
+  if (!decodeRegistrationHead(Buffer.from(JSON.stringify(measured)), head.space, 1)?.indexProved) throw new ChannelTagStoreUnavailable("invalid first-use genesis");
+  const capacity = boundEnvelope(connection, limits);
+  const provisional = { ...connection, limits, ...capacity };
+  const nonce = randomUUID(), id = `${connection.placement.incarnation}:${nonce}`;
+  const body = Buffer.from(JSON.stringify(measured)), event = { kind: "genesis" as const, epoch: connection.epoch };
+  const header = headerFor(provisional, id, event).toString();
+  const history: RequestLogHistory = { snapshot: undefined, points: [], rows: new Map(), spent: 0, retained: 0 };
+  // A first use can be claimed only once, so a log that could not go on is refused before that.
+  if (!finite(auditMaxBytes)) throw new ChannelTagStoreUnavailable("invalid audit archive limit");
+  if (!requestRegFits(provisional, measured) || !fits(provisional, history, body, header, event) || !firstUseFits(provisional, measured)) {
+    throw new ChannelTagStoreUnavailable("first-use genesis exceeds the retained reservation");
+  }
   if (!options.proofs.witness.claim(connection.placement)) throw new ChannelTagStoreUnavailable("independent first-use claim unproved");
   try {
     await connection.manager.streams.info(connection.stream);
@@ -264,23 +477,64 @@ export async function provisionRequestLog(options: RequestLogConnection, head: R
       throw new ChannelTagStoreUnavailable("cannot establish first-use placement", error);
     }
   }
+  try {
+    await connection.manager.streams.info(auditCoordinates(connection.placement.space).stream);
+    throw new Error("placement already exists");
+  } catch (error) {
+    if (!(error instanceof JetStreamApiError) || error.code !== JetStreamApiCodes.StreamNotFound) {
+      throw new ChannelTagStoreUnavailable("cannot establish first-use placement", error);
+    }
+  }
+  const audit = await provisionAuditArchive(connection.manager, connection.placement.account, connection.placement.space,
+    connection.placement.incarnation, { maxBytes: auditMaxBytes, maxMessageSize: limits.maxMessageSize });
+  const first = { ...head, audit };
   const info = await connection.manager.streams.add(configFor(connection.placement, limits));
   const bound = bindLog(connection, info, info.created);
   if (info.state.last_seq !== 0 || info.state.messages !== 0 || await appendRequestLog(bound, {
-    snapshot: undefined, points: [], rows: new Map(), spent: 0,
-  }, head, { kind: "genesis", epoch: bound.epoch }) !== "landed") throw new ChannelTagStoreUnavailable("first-use genesis acknowledgement unproved");
+    snapshot: undefined, points: [], rows: new Map(), spent: 0, retained: 0,
+  }, first, { kind: "genesis", epoch: bound.epoch }, nonce) !== "landed") throw new ChannelTagStoreUnavailable("first-use genesis acknowledgement unproved");
   await readRequestLog(bound);
   return info.created;
 }
 
-function requestRegFits(bound: LogBinding, head: RegistrationHead) {
-  // The byte reservation covers retained messages; this bound covers growth of every full-head copy.
+function requestRegForms(bound: FitBinding, head: RegistrationHead) {
+  if (head.now === null) return undefined;
+  // Sizes only. A control may widen these integers, so a head that passes also passes every later control entry.
+  const widest = { ...head, fence: Number.MAX_SAFE_INTEGER, horizon: Number.MAX_SAFE_INTEGER, floor: head.now, lastTime: head.now,
+    ...(head.audit ? { audit: { ...head.audit, last: Number.MAX_SAFE_INTEGER } } : {}) };
   const pending = Object.values(head.registrations).filter(row => row.terminal === undefined && row.stop === undefined).length;
+  // The byte reservation covers retained messages; this bound covers growth of every full-head copy.
   const growth = 128 + pending * (channelTagTerminalGrowth + (tagPolicyRevision(rawTagPolicy(head))?.length ?? 0));
-  const future = Buffer.byteLength(JSON.stringify(head)) + growth;
-  const marker = { kind: "prepare", epoch: Number.MAX_SAFE_INTEGER, ref: "x".repeat(36), terminalId: "x".repeat(36), digest: "x".repeat(64) } as const;
+  const future = Buffer.byteLength(JSON.stringify(widest)) + growth;
+  const marker = { kind: "prepare-save", epoch: Number.MAX_SAFE_INTEGER, ref: "x".repeat(36), terminalId: "x".repeat(36), digest: "x".repeat(64) } as const;
   const id = `${bound.placement.incarnation}:${"x".repeat(36)}`;
-  const header = tagAppendHeaders(bound.stream, id, bound.limits.maxMessages, id);
+  const header = tagAppendHeaders(bound.stream, id, Number.MAX_SAFE_INTEGER, id);
   header.set(transitionHeader, encodeLogEvent(marker));
-  return tagRecordFits(bound.envelope, future, Buffer.byteLength(header.toString()));
+  const largestMarker = { ...marker, position: Number.MAX_SAFE_INTEGER, id };
+  const rows = Object.entries(head.registrations).map(([key, row]) => ({ attempt: row.attempt, key, epoch: Number.MAX_SAFE_INTEGER,
+    slots: row.terminal ? 0 : promisedSlots, marker: largestMarker,
+    recovery: { ...largestMarker, kind: "recovery" as const }, cleanup: true as const }));
+  const before = { position: Number.MAX_SAFE_INTEGER, id, digest: "x".repeat(64),
+    revision: tagPolicyRevision(rawTagPolicy(head)), floor: widest.floor };
+  const checkpoint = encodeCheckpoint({ v: 1, before, rows, head: widest });
+  const checkpointHeader = headerFor(bound, id, { kind: "checkpoint", epoch: Number.MAX_SAFE_INTEGER }, {
+    seq: Number.MAX_SAFE_INTEGER, id,
+  }, true);
+  return { next: { body: future, header: Buffer.byteLength(header.toString()) },
+    checkpoint: { body: Buffer.byteLength(checkpoint) + growth, header: Buffer.byteLength(checkpointHeader.toString()) } };
+}
+
+function requestRegFits(bound: FitBinding, head: RegistrationHead) {
+  const forms = requestRegForms(bound, head);
+  if (!forms) return false;
+  return tagRecordFits(bound.envelope, forms.next.body, forms.next.header)
+    && tagRecordFits(bound.envelope, forms.checkpoint.body, forms.checkpoint.header);
+}
+
+function firstUseFits(bound: FitBinding & Pick<LogBinding, "overhead" | "maxCharge">, head: RegistrationHead) {
+  const forms = requestRegForms(bound, head);
+  if (!forms) return false;
+  const charge = (form: { body: number; header: number }) => form.body + form.header + bound.overhead;
+  return 2 + checkpointSlots <= bound.limits.maxMessages
+    && charge(forms.next) + charge(forms.checkpoint) + checkpointSlots * bound.maxCharge <= bound.limits.maxBytes;
 }

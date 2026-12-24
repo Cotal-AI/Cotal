@@ -141,6 +141,8 @@ export interface ManagedLaunch {
   source: ManagerResumeAgent["launch"]["source"];
   /** The runtime kind this seat was launched on. Absent means the manager's own runtime. */
   runtime?: string;
+  /** Manager-recorded declaration of the exact connector build launched for this lifecycle. */
+  staticManagerInstanceRoutes?: true;
   cwd: string;
   model?: string;
   variant?: string;
@@ -257,6 +259,15 @@ export interface ManagedAgent {
   /** The connector's clause when this seat's startup ended `ready` on a connector whose idle wake
    *  needs a confirmed startup: mesh traffic does not wake the seat. On the spawn reply and the ps row. */
   startupNotice?: string;
+  /** Non-secret connector diagnostics retained from launch or the live seat's status. */
+  startupDiagnostics?: {
+    connectorVersion: string;
+    startupOutcome?: "pending" | "confirmed" | "ready" | "failed" | "exited";
+    promptMatched?: boolean;
+    commandReaderAttached: boolean;
+    harnessVersion?: string;
+    commandReaderReason?: string;
+  };
   /** Preservation and a not-yet-confirmed resume retain broker/auth state if the process exits. */
   suppressCleanup?: boolean;
   /** The TERMINALIZING latch: flipped SYNCHRONOUSLY before the first await on every

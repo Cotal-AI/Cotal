@@ -125,7 +125,7 @@ function accountOf(value: unknown): LogoutAccount {
   return { kind: row.kind };
 }
 
-function spaceOf(value: unknown, spaces: Set<string>): SpaceReview {
+export function spaceOf(value: unknown, spaces: Set<string>): SpaceReview {
   const row = record(value);
   fields(row, "space", "agents");
   if (typeof row.space !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(row.space) || spaces.has(row.space)) invalidReview();
@@ -219,8 +219,8 @@ export function openLogoutQuestion(providerName: string, localOnly: boolean, reo
 
 let endReviewProgress: (() => void) | undefined;
 
-export function renderAccountConfirmation(action: { kind: string; reviewed?: ReviewedLogout } | undefined, busy: boolean, signingIn: boolean): void {
-  const checking = action?.kind === "logout" && !action.reviewed;
+export function renderAccountConfirmation(action: { kind: string; reviewed?: ReviewedLogout; reviews?: unknown } | undefined, busy: boolean, signingIn: boolean): void {
+  const checking = action?.kind === "logout" && !action.reviewed || action?.kind === "disconnect" && !action.reviews;
   const confirm = document.querySelector<HTMLButtonElement>("#account-confirm")!;
   confirm.disabled = busy || signingIn || checking;
   if (checking) confirm.setAttribute("aria-describedby", "action-progress");
@@ -239,7 +239,7 @@ export function renderAccountConfirmation(action: { kind: string; reviewed?: Rev
   }
 }
 
-function agentLabel(agent: { name: string; application: string }): string {
+export function agentLabel(agent: { name: string; application: string }): string {
   return `${shownAgentName(agent.name)} (${applicationName(agent.application)})`;
 }
 

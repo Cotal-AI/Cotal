@@ -46,7 +46,7 @@ async function relayNative($, event) {
   const fields = ['hook_event_name', 'session_id', 'transcript_path', 'cwd', 'source', 'notification_type', 'error', 'agent_id'];
   const frame = {};
   for (const key of fields) if (typeof event[key] === 'string') frame[key] = event[key];
-  const result = await $.process.run([record.argv[0], root + '/dist/monitor.cjs', '--native', '--native-event', JSON.stringify(frame)]);
+  const result = await $.process.run([record.node ?? record.argv[0], root + '/dist/monitor.cjs', '--native', '--native-event', JSON.stringify(frame)]);
   if (result.exitCode !== 0) throw new Error('Cotal native lifecycle binding was not confirmed');
 }
 
@@ -65,7 +65,7 @@ async function receipt($, frame, action, uuid) {
   const session = await $.session.id();
   if (frame.inline.session !== session) throw new Error('Cotal native session changed');
   const result = await $.process.run(
-    [record.argv[0], root + '/dist/monitor.cjs', '--native', '--session', session, '--native-delivery'],
+    [record.node ?? record.argv[0], root + '/dist/monitor.cjs', '--native', '--session', session, '--native-delivery'],
     { stdin: JSON.stringify({ route: frame.route, session, id: frame.id, receipt: frame.inline.receipt, action, ...(uuid ? { uuid } : {}) }), timeoutMs: 3000 },
   );
   if (result.exitCode !== 0) throw new Error('Cotal native receipt was not confirmed');
@@ -199,7 +199,7 @@ async function listen($) {
     if (reader && readerSession === session) return;
     await reader?.return();
     readerSession = session;
-    reader = $.process.spawn({ argv: [record.argv[0], root + '/dist/monitor.cjs', '--native', '--session', session] });
+    reader = $.process.spawn({ argv: [record.node ?? record.argv[0], root + '/dist/monitor.cjs', '--native', '--session', session] });
     let buffer = '';
     for await (const piece of reader) {
       if (piece.stream !== 'stdout') continue;
@@ -324,7 +324,7 @@ export function register(on) {
       try {
         const root = $.plugin.root;
         const record = JSON.parse(await $.fs.read(root + '/dist/cli.json'));
-        const binding = await $.process.run([record.argv[0], root + '/dist/monitor.cjs', '--native', '--native-binding', session]);
+        const binding = await $.process.run([record.node ?? record.argv[0], root + '/dist/monitor.cjs', '--native', '--native-binding', session]);
         if (binding.exitCode !== 0) return { deny: 'Cotal cannot read this conversation’s native command hooks. Check whether your organization permits the Cotal command hooks.' };
         nativeBinding = JSON.parse(binding.stdout);
         if (nativeBinding.session_id !== session) throw new Error('native session mismatch');

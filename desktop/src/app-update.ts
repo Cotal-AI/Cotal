@@ -272,6 +272,11 @@ export function serviceNotConfirmed(receipt: AppUpdateReceipt | undefined): bool
   return receipt?.phase === "installed" && receipt.outcome === SERVICE_NOT_CONFIRMED.outcome && receipt.code === SERVICE_NOT_CONFIRMED.code;
 }
 
+/** Windows setup updated the app and found no background service, so there is none to wait for. */
+export function appOnlyUpdate(receipt: AppUpdateReceipt | undefined): boolean {
+  return receipt?.phase === "installed" && receipt.code === 0 && receipt.outcome === "updated-app-only";
+}
+
 export function continuityLoss(receipt: AppUpdateReceipt | undefined): string | undefined {
   if (receipt?.phase !== "installed" || receipt.outcome !== "updated-with-loss" || receipt.continuity?.state !== "lost") return;
   const lost = receipt.continuity.lost ?? [];
@@ -318,6 +323,9 @@ export function updateStoppedPartway(receipt: AppUpdateReceipt | undefined): boo
   return receipt?.phase === "failed" && /^Setup code 25:/.test(receipt.reason ?? "");
 }
 
+const stoppedPartwaySentence = (target: string): string =>
+  `Cotal ${target} stopped partway through installing, so its background service is off. Install again finishes the update.`;
+
 /** The interrupted-setup card after setup stopped partway: one in-app button, Install again, which
  *  checks for an update if the updater holds none, then downloads, verifies and applies the verified
  *  version it offers (the stopped one or a newer one). While that runs the card shows its progress with
@@ -333,7 +341,7 @@ export function stoppedPartwayRecovery(receipt: AppUpdateReceipt | undefined, up
   const progress = update && ["checking", "downloading", "installing"].includes(update.phase) ? appUpdateSummary(update, true) : "Checking for the update…";
   return {
     title,
-    description: working ? progress : `Cotal ${receipt!.target} stopped partway through installing, so its background service is off. Install again finishes the update.`,
+    description: working ? progress : stoppedPartwaySentence(receipt!.target),
     action: "reinstall", label: "Install again", busy: working,
   };
 }
@@ -343,7 +351,7 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   if (!receipt) return undefined;
   // The helper's own message names processes, which belong in Details, not on this row (rule 0).
   if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because a Cotal command or program is still running from this installation.${rollbackConfirmed(receipt) ? " Nothing changed." : ""} Close it, then choose Try again.`;
-  if (updateStoppedPartway(receipt)) return `Cotal ${receipt.target} stopped partway through installing, so its background service is off. Choose Install again to finish.`;
+  if (updateStoppedPartway(receipt)) return stoppedPartwaySentence(receipt.target);
   if (receipt.phase === "failed" && (receipt.code === 20 || receipt.code === undefined && /^Setup code 20:/.test(receipt.reason ?? ""))) {
     if (receipt.outcome === "agents-unreadable") return "This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.";
     if (receipt.outcome === "agents-not-kept") return `Cotal ${receipt.target} wasn't installed because the update couldn't keep your running agents going. ${automatic === true ? "Cotal installs it by itself once no agent is running and this window is closed." : "Try again once no agent is running."}`;
@@ -438,7 +446,8 @@ export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, statu
   return progress;
 }
 
-export type AutomaticUpdatePreference = boolean | "unreadable" | undefined;
+/** "unreadable" is a read that failed. "unknown" is a read that answered: the saved settings lost the choice, and a new one can be saved. */
+export type AutomaticUpdatePreference = boolean | "unreadable" | "unknown" | undefined;
 
 function linuxPhaseSummary(state: AppUpdate): string {
   switch (state.phase) {

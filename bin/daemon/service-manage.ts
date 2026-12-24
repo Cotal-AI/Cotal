@@ -7,7 +7,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { acquireLockAsync } from "@cotal-ai/core";
 import { submitSystemdUnitRegistration } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure, findMesh, isCommandFailure } from "@cotal-ai/workspace";
@@ -16,6 +16,7 @@ import { openVerified, queryDaemon, readLine, type QueryOptions } from "./client
 import { DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { encode, type DaemonResponse } from "./protocol.js";
 import { applyUninstall, clearPersonStop, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, recordedUnit, restartWindowsInstalled } from "./install.js";
+import { installationRoot } from "./install-identity.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
 import { offlineHostedAgents } from "./manager-unit-offline.js";
@@ -63,7 +64,7 @@ function versionOf(value: unknown): string | null {
 
 function packageVersion(entry: string): string | null {
   try {
-    const manifest = JSON.parse(readFileSync(join(dirname(dirname(entry)), "package.json"), "utf8")) as { name?: unknown; version?: unknown };
+    const manifest = JSON.parse(readFileSync(join(installationRoot(entry), "package.json"), "utf8")) as { name?: unknown; version?: unknown };
     return manifest.name === "cotal-ai" ? versionOf(manifest.version) : null;
   } catch { return null; }
 }

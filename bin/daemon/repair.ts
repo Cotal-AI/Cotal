@@ -14,7 +14,7 @@
  */
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { CommandFailure, homeCotalDir, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
@@ -24,14 +24,16 @@ import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@
 import { canFinishSpaceWithdrawal } from "./account-state.js";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
 import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, planInterruptedRemoval, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeInterruptedServiceChange, resumeSourceEdit, startInstalled } from "./install.js";
+import { installationRoot } from "./install-identity.js";
 import { repairLinuxLifetime } from "./install-linux-repair.js";
-import { pendingServiceSourceEdit } from "./install-source-edit.js";
+import { readSourceEdit, sourceEditKey } from "./install-source-edit.js";
+import { heldMoveSpaces, movesInPlace, planRetainedMove, resumeRetainedServiceMove, type RetainedMoveReview } from "./retained-service-move.js";
 import { pendingNativeInstall } from "./install-native-intent.js";
 import { InvalidServiceReceipt, unitReceiptFile } from "./install-receipt.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
-import type { DaemonStatus, HostedManager } from "./protocol.js";
+import type { DaemonStatus, HostedAgents, HostedManager } from "./protocol.js";
 import { repairLockHeld, withAppMutation } from "./agent-app-admission.js";
 import { StaleCleanupRefusal, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
 import { finishLogoutCleanup, pendingLogoutCleanups, planLogoutCleanupAccess } from "./logout-cleanup.js";
@@ -48,6 +50,8 @@ export type RepairConsent = (typeof REPAIR_CONSENTS)[number];
 export type RepairOutcome = "ok" | "fix" | "needs-you" | "cannot" | "unchecked";
 
 export interface RepairStep {
+  readonly keepsAgents?: true;
+  readonly resumesMove?: true;
   readonly step: RepairStepName;
   readonly outcome: RepairOutcome;
   /** What the step found, in plain words. */
@@ -139,7 +143,11 @@ const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Co
 
 /** What planning reads. `planFrom` turns it into steps without reading anything else. */
 export interface RepairProbe {
+  readonly retainedMove?: RetainedMoveReview;
+  readonly retainedMoveBusy?: string;
   readonly status: DaemonStatus | undefined;
+  /** null means the offline inventory itself could not be read. */
+  readonly offlineAgents?: readonly HostedAgents[] | null;
   /** A service may be running but its status could not be read, so the agents it runs are unknown. */
   readonly statusUnknown: boolean;
   /** An installed update is handing the service over to this version; see `handoverPending`. */
@@ -152,7 +160,7 @@ export interface RepairProbe {
     | { readonly kind: "lifetime"; readonly digest: string }
     | { readonly kind: "socket-in-use"; readonly foreignOwner?: true }
     | { readonly kind: "record"; readonly digest: string }
-    | { readonly kind: "source-edit"; readonly digest: string }
+    | { readonly kind: "source-edit"; readonly digest: string; readonly retained?: true }
     | { readonly kind: "service-removal"; readonly digest: string }
     | { readonly kind: "service-install"; readonly digest: string }
     /** `temporary`: the other copy is under App Translocation or on a read-only volume (`temporaryCopy`). */
@@ -178,10 +186,10 @@ async function readStatus(opts: RepairOptions): Promise<{ readonly status?: Daem
   }
 }
 
-/** The version an installation's `package.json` names, beside its `dist/cotal.js`. */
+/** The version an installation's `package.json` names. */
 function packageVersion(entry: string): string | undefined {
   try {
-    const version = (JSON.parse(readFileSync(join(dirname(dirname(entry)), "package.json"), "utf8")) as { version?: unknown }).version;
+    const version = (JSON.parse(readFileSync(join(installationRoot(entry), "package.json"), "utf8")) as { version?: unknown }).version;
     return typeof version === "string" ? version : undefined;
   } catch { return undefined; }
 }
@@ -217,7 +225,16 @@ export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
   const probe = await readSettledProbe(opts);
   const now = Date.now();
   const disk = opts.daemonHome === undefined ? readDesktopHandover(now) : undefined;
-  return [opts.handover, disk].some(fact => handoverPending(fact, opts.version, probe.status, now)) ? { ...probe, handoverPending: true } : probe;
+  if ([opts.handover, disk].some(fact => handoverPending(fact, opts.version, probe.status, now))) return { ...probe, handoverPending: true };
+  if (opts.repairSpace !== undefined || probe.statusUnknown || probe.changeRunning || ownerStep(probe, opts.version).consent !== "takeover") return probe;
+  if (probe.status) {
+    if (!movesInPlace || probe.service.kind !== "other" || probe.service.missing || probe.service.temporary) return probe;
+    const retainedMove = await planRetainedMove(opts.paths, opts.daemonHome);
+    return retainedMove && "busy" in retainedMove ? { ...probe, retainedMoveBusy: retainedMove.busy } : retainedMove ? { ...probe, retainedMove } : probe;
+  }
+  const { offlineManagerInventory } = await import("./manager-unit-offline.js");
+  const inventory = await offlineManagerInventory(opts.paths, opts.daemonHome ?? homeCotalDir(), true).catch(() => null);
+  return { ...probe, offlineAgents: inventory?.map(row => row.agents) ?? null };
 }
 
 async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
@@ -228,8 +245,8 @@ async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
     return { statusUnknown: true, status: undefined, ...here, service: receipt ? { kind: "lifetime", digest: receipt.unitSha256 } : { kind: "socket-in-use" } };
   }
   if (socketUse) return { status, statusUnknown: unknown, service: { kind: "socket-in-use", ...(socketUse === "foreign-owner" ? { foreignOwner: true } : {}) } };
-  const edit = pendingServiceSourceEdit(opts.paths);
-  if (edit) return { status, statusUnknown: unknown, service: { kind: "source-edit", digest: edit }, ...here };
+  const edit = readSourceEdit(opts.paths.state);
+  if (edit) return { status, statusUnknown: unknown, service: { kind: "source-edit", digest: sourceEditKey(edit), ...(edit.retainedMove ? { retained: true as const } : {}) }, ...here };
   const removal = planInterruptedRemoval(opts.paths, opts.daemonHome);
   if (removal && !status && !unknown) return { status, statusUnknown: false, service: { kind: "service-removal", digest: removal.digest }, ...here };
   const install = pendingNativeInstall(opts.paths);
@@ -275,12 +292,13 @@ export function compareVersions(a: string, b: string): number | undefined {
 /** The service's agents cannot be listed: its status or one of its agent rows could not be read. */
 function agentsUnknown(probe: RepairProbe): boolean {
   if (probe.statusUnknown) return true;
+  if (probe.offlineAgents !== undefined) return probe.offlineAgents === null || probe.offlineAgents.some(row => row.state !== "read");
   if (!probe.status) return false;
   return !probe.status.agents || probe.status.agents.some(row => row.state !== "read");
 }
 
-function runningAgents(status: DaemonStatus | undefined): NonNullable<RepairStep["agents"]> {
-  return (status?.agents ?? []).flatMap(row => row.state === "read"
+function runningAgents(rows: readonly HostedAgents[] | null | undefined): NonNullable<RepairStep["agents"]> {
+  return (rows ?? []).flatMap(row => row.state === "read"
     ? row.agents.filter(agent => agent.state === "running").map(agent => ({ space: row.space, name: agent.name, application: APPLICATIONS[agent.application] ?? agent.application }))
     : []);
 }
@@ -294,7 +312,9 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
   const { status, service } = probe;
   if (service.kind === "lifetime") return { step: "service-owner", outcome: "fix", found: "The running background service lost its local record.", change: "Restore the record without stopping the background service or its agents." };
   if (service.kind === "socket-in-use") return { step: "service-owner", outcome: "cannot", found: service.foreignOwner ? "Another user account owns the background service's place on this computer. Repair leaves it in place." : "A program answers where the background service should run, but Repair cannot verify it. Repair leaves it running." };
-  if (service.kind === "source-edit") return { step: "service-owner", outcome: "fix", found: "A change to the background service did not finish.", change: "Finish the change without stopping the background service." };
+  if (service.kind === "source-edit") return { step: "service-owner", outcome: "fix", found: "A change to the background service did not finish.",
+    ...(service.retained ? { consent: "takeover" as const, keepsAgents: true as const, resumesMove: true as const } : {}),
+    change: service.retained ? "Check which installation runs the background service. Finish or undo the move without stopping agents." : "Finish the change without stopping the background service." };
   if (service.kind === "service-removal") return probe.thisTemporary ? temporaryHere : { step: "service-owner", outcome: "fix", found: "Removal of the background service did not finish.", change: "Finish removing it and set up the background service again." };
   if (service.kind === "service-install") return probe.thisTemporary ? temporaryHere : { step: "service-owner", outcome: "fix", found: "Setup of the background service did not finish.", change: "Finish setting up the background service." };
   if (service.kind === "record") return { step: "service-owner", outcome: "fix", found: "Cotal couldn't read its background service record.", change: "Restore the record without stopping the background service." };
@@ -318,13 +338,15 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
   if (order === undefined) return { step: "service-owner", outcome: "cannot", owner, action: "update", found: "Cotal can't tell which version the other copy is, so it won't replace it with this one. Update this app, then repair again." };
   if (order > 0)
     return { step: "service-owner", outcome: "cannot", owner, action: "update", found: "A newer copy of Cotal runs the background service. Update this app, then repair again." };
-  const agents = runningAgents(status);
+  const agents = runningAgents(status?.agents ?? probe.offlineAgents);
   const unknown = agentsUnknown(probe);
   return {
-    step: "service-owner", outcome: "fix", consent: "takeover", owner, agents, ...(unknown ? { agentsUnknown: true as const } : {}),
+    step: "service-owner", outcome: "fix", consent: "takeover", owner, agents: probe.retainedMove ? [] : agents, ...(unknown && !probe.retainedMove ? { agentsUnknown: true as const } : {}),
+    ...(probe.retainedMove ? { keepsAgents: true as const } : {}),
     found: stranded ? "The background service points at a copy of Cotal that can't run from where it is now."
       : owner.kind === "app" ? "Another copy of the Cotal app runs the background service." : "A command-line install of Cotal runs the background service.",
-    change: unknown ? "Use this app for the background service. Any agents it runs stop."
+    change: probe.retainedMove ? "Use this app for the background service. Running agents keep running."
+      : unknown ? "Use this app for the background service. Any agents it runs stop."
       : agents.length ? `Use this app for the background service. ${agents.length === 1 ? "1 agent stops" : `${agents.length} agents stop`}.` : "Use this app for the background service.",
   };
 }
@@ -479,7 +501,7 @@ function digestRows(steps: readonly RepairStep[]): readonly RepairStep[] {
 function digestOf(steps: readonly RepairStep[], recordDigest?: string): string {
   return createHash("sha256").update(JSON.stringify(digestRows(steps).map(row => {
     const { step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, access } = row;
-    return { step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, access, accessIdentity: cleanupAccess.get(row)?.planned.identity };
+    return { step, outcome, consent, owner, agents, agentsUnknown, keepsAgents: row.keepsAgents, resumesMove: row.resumesMove, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, access, accessIdentity: cleanupAccess.get(row)?.planned.identity };
   }))).update(recordDigest ?? "").digest("hex");
 }
 
@@ -514,19 +536,20 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
     }
     return [step];
   });
-  return steps.length === plan.steps.length && steps.every((step, index) => step === plan.steps[index]) ? plan : { digest: digestOf(steps), steps };
+  return steps.length === plan.steps.length && steps.every((step, index) => step === plan.steps[index]) ? plan : { digest: digestOf(steps, steps.some(step => step.keepsAgents) ? plan.digest : undefined), steps };
 }
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
 export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistrations = false): RepairPlan {
-  if (probe.handoverPending || probe.changeRunning) {
-    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: probe.handoverPending ? HANDOVER_PENDING_WORDS : SERVICE_CHANGE_WORDS };
+  if (probe.handoverPending || probe.changeRunning || probe.retainedMoveBusy) {
+    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: probe.retainedMoveBusy ?? (probe.handoverPending ? HANDOVER_PENDING_WORDS : SERVICE_CHANGE_WORDS) };
     return { digest: digestOf([waiting]), steps: [waiting] };
   }
   const { status } = probe;
   const owner = ownerStep(probe, version);
   if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime" || probe.service.kind === "service-removal" || probe.service.kind === "service-install") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
   if (probe.service.kind === "socket-in-use") return { digest: digestOf([owner]), steps: [owner] };
+  if (probe.retainedMove) return { digest: digestOf([owner], JSON.stringify(probe.retainedMove)), steps: [owner] };
   const reconnect = (status?.reconnectNotSaved ?? []).map((space): RepairStep => ({
     step: "space-reconnect", outcome: "fix", space,
     found: "This space won't reconnect by itself after a restart, because Cotal couldn't save that.", change: "Make this space reconnect after a restart.",
@@ -549,7 +572,7 @@ export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
 
 function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
   const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
-  if (probe.handoverPending || probe.changeRunning) return plan;
+  if (probe.handoverPending || probe.changeRunning || probe.retainedMoveBusy) return plan;
   if (opts.repairSpace === undefined) {
     const home = opts.daemonHome ?? homeCotalDir();
     const pending = pendingLogoutCleanups(home);
@@ -578,6 +601,7 @@ export function failedCopy(error: unknown, step?: RepairStepName): string {
   if (code === "MOVE_ROLLED_BACK") return "This app's service didn't start, so the other copy of Cotal runs the background service again. The agents it ran stopped and don't start again by themselves. Keep using the other copy for now, and update this app before trying again.";
   if (code === "MOVE_RESTORE_FAILED") return "This app's service didn't start, and the other copy's service didn't start again either, so no background service runs on this computer. Choose Repair to set up this app's service.";
   if (code === "MOVE_UNCONFIRMED") return "Repair could not confirm the other copy's service stopped. Choose Repair again to check this computer.";
+  if (code === "HANDOFF_BUSY" || code === "RETAINED_MOVE_RESTORED" || code === "RETAINED_MOVE_UNCONFIRMED" || code === "RETAINED_MOVE_INCOMPLETE") return (error as Error).message;
   if (code === "SPACE_NOT_STARTED") return "A space's agent host didn't start. Details shows what it said. If it names a permission, ask the space owner.";
   if (error instanceof StaleCleanupRefusal) return error.reason === "unfinished" ? "Repair could not finish this step." : "Repair could not remove the old registration.";
   if (step === "stale-registration" && code === "MANAGER_UNAVAILABLE") return "Repair could not remove the old registration.";
@@ -660,6 +684,7 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   }
   if (handoverRefusal(probe)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${HANDOVER_PENDING_WORDS} Nothing was changed.`, { native: { code: "HANDOVER_PENDING" } });
   if (probe.changeRunning) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${SERVICE_CHANGE_WORDS} Nothing was changed.`, { native: { code: "SERVICE_CHANGE_RUNNING" } });
+  if (probe.retainedMoveBusy) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${probe.retainedMoveBusy} Nothing was changed.`, { native: { code: "HANDOFF_BUSY" } });
   const plan = scoped(repairPlanFor(opts, probe));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
@@ -670,7 +695,7 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   // The agent-app admission gate covers every step that changes the service, so no agent-app install,
   // sign-in or pickup runs across a set-up, start, restart, move or space start. The agent-apps step
   // goes through the agent-app routing, which takes the same gate itself, so it runs between them.
-  const done = await runSteps(plan.steps, step => fix(opts, step, probe.service, opts.scope), opts.report, error => { failure = error; },
+  const done = await runSteps(plan.steps, step => fix(opts, step, probe, opts.scope), opts.report, error => { failure = error; },
     run => withAppMutation(opts.paths, run), step => step.step === "agent-apps");
   // The command line reports a failed step as its refusal; the window reads the partial result.
   if (failure !== undefined) opts.onFailure?.(failure);
@@ -699,7 +724,8 @@ export function pickupOutcome(result: AgentAppResult): string {
   throw new Error("the background service did not confirm it picked up your agent apps");
 }
 
-async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["service"], scope?: RepairScope): Promise<string> {
+async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, scope?: RepairScope): Promise<string> {
+  const { service, retainedMove: retain } = probe;
   if (step.step === "sign-out-cleanup") {
     const planned = cleanupAccess.get(step);
     if (step.access && !planned) throw new Error("Cotal couldn't verify the planned file access change.");
@@ -716,6 +742,12 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     return "The running background service's record was restored.";
   }
   if (step.step === "service-owner" && service.kind === "source-edit") {
+    if (service.retained) {
+      const move = await resumeRetainedServiceMove(opts.paths, opts.daemonHome, service.digest);
+      if (!move) throw new Error("The background service move is no longer available.");
+      const result = move.restored ? "The move was undone. The background service runs from the copy it used before." : "The move finished. The background service runs from the copy you chose.";
+      return result + heldMoveSpaces(move.held);
+    }
     await resumeSourceEdit(opts.paths, opts.daemonHome, service.digest);
     return "The background service record was checked after the interrupted change.";
   }
@@ -741,8 +773,16 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     // The new service's startup never takes the admission gate, so waiting for it to answer cannot deadlock.
     const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);
     refuseTemporaryEntry();
-    const moved = await applyMove(opts.paths, opts.daemonHome, { from: identity.installed, version: opts.version }, line => opts.report?.(line));
-    return `This app now runs the background service. ${moved.spaces.length === 1 ? "1 space was" : `${moved.spaces.length} spaces were`} kept.`;
+    if (step.keepsAgents && !retain) throw new CommandFailure("refused", "CONFLICT", "The move could no longer be verified. Review the new plan. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
+    let stopped = !probe.status && !probe.statusUnknown;
+    if (!step.keepsAgents && movesInPlace && service.kind === "other" && !service.missing && !service.temporary) {
+      const current = await planRetainedMove(opts.paths, opts.daemonHome);
+      if (current && "busy" in current && !current.stopped) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${current.busy} Nothing was changed.`, { native: { code: "HANDOFF_BUSY" } });
+      if (current && !("busy" in current)) throw new CommandFailure("refused", "CONFLICT", "Repair can now keep running agents. Review the new plan. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
+      stopped ||= current?.stopped === true;
+    }
+    const moved = await applyMove(opts.paths, opts.daemonHome, { from: identity.installed, version: opts.version, stopped, ...(step.keepsAgents ? { retain } : {}) }, line => opts.report?.(line));
+    return `This app now runs the background service. ${moved.spaces.length === 1 ? "1 space was" : `${moved.spaces.length} spaces were`} kept.${heldMoveSpaces(moved.heldSpaces ?? [])}`;
   }
   if (step.step === "service-owner") {
     await applyInstall(opts.paths, opts.daemonHome);

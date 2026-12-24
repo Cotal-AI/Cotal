@@ -3,6 +3,7 @@
  * launcher reads before any seat exists.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { npmProgram } from "@cotal-ai/connector-core";
 
 /** With these flags `claude` answers control requests over stream-json before any user message
  *  exists, so asking starts no turn and spends no tokens. The rest keep the question from starting
@@ -85,7 +86,7 @@ export async function claudeControl<T>(o: InitializeProbe, read: (ask: AskClaude
         settle({ failed: ended });
       };
       const args = [...PROBE_ARGS, "--settings", JSON.stringify({ ...PROBE_SETTINGS, ...o.settings })];
-      const claude = (child = spawn(o.bin, args, { cwd: o.cwd, env: o.env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true }));
+      const claude = (child = spawn(npmProgram(o.bin, o.env), args, { cwd: o.cwd, env: o.env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true }));
       // The bound also cuts short stopClaude's grace, so the whole read ends within it.
       timer = setTimeout(() => {
         fail(`claude did not list ${o.what} within ${o.boundMs / 1000}s`);

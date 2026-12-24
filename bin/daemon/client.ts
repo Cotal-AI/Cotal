@@ -19,6 +19,7 @@ import { observeLifetimeRecord, processBirth, readLifetimeRecord } from "./lifet
 import { runningTimer } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
 import type { FileAccessResult, FileAccessTarget } from "./logout-entry-permissions.js";
+import { DISCONNECT_REVIEW_UNREADABLE, readServiceDisconnectReview, type ReviewedServiceDisconnect, type ServiceDisconnectReview } from "./protocol.js";
 
 export type LogoutDaemonReply<Result = LogoutResult> =
   | { readonly ok: true; readonly result: Result }
@@ -83,7 +84,8 @@ async function exchangeLogout(opts: Pick<QueryOptions, "paths" | "peerUid" | "pe
     if (reply.id !== id || reply.v !== DAEMON_PROTOCOL_VERSION || "event" in reply) throw new Error("the daemon answered logout with an unexpected frame");
     if ((request.op !== "logout" || (!reply.ok && reply.error.review)) && Buffer.byteLength(line, "utf8") + 1 > MAX_LINE_BYTES) throw new Error("daemon reply exceeds the line limit");
     if (!reply.ok) {
-      return { ok: false, ...reply.error };
+      const { review, ...error } = reply.error;
+      return { ok: false, ...error, ...(review?.kind === "logout-review" ? { review } : {}) };
     }
     return { ok: true, result: reply.result };
   } finally {
@@ -189,16 +191,30 @@ export async function pendingHostedWorkflow(paths: DaemonPaths, hold = false): P
 }
 
 /** Ask the daemon to connect, disconnect or report its own service connection to `space`. */
-export async function serviceViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid"> & { readonly space: string; readonly op: "service-connect" | "service-disconnect" | "service-status" }): Promise<
-  { readonly ok: true; readonly result: ServiceConnectionResult } | { readonly ok: false; readonly code: string; readonly message: string }> {
+type ServiceEndpoint = Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">;
+type ServiceReply<Result> = { readonly ok: true; readonly result: Result } | { readonly ok: false; readonly code: string; readonly message: string; readonly outcome?: string; readonly review?: ServiceDisconnectReview };
+
+export function serviceViaDaemon(opts: ServiceEndpoint & { readonly space: string; readonly op: "service-disconnect-review" }): Promise<ServiceReply<ServiceDisconnectReview>>;
+export function serviceViaDaemon(opts: ServiceEndpoint & { readonly space: string; readonly op: "service-connect" | "service-disconnect" | "service-status"; readonly reviewed?: ReviewedServiceDisconnect }): Promise<ServiceReply<ServiceConnectionResult>>;
+export async function serviceViaDaemon(opts: ServiceEndpoint & { readonly space: string; readonly op: "service-connect" | "service-disconnect" | "service-status" | "service-disconnect-review"; readonly reviewed?: ReviewedServiceDisconnect }): Promise<ServiceReply<ServiceConnectionResult | ServiceDisconnectReview>> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
   try {
-    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id: randomUUID().replaceAll("-", ""), op: opts.op, space: opts.space }));
+    const id = randomUUID().replaceAll("-", "");
+    const request = { v: DAEMON_PROTOCOL_VERSION, id, op: opts.op, space: opts.space } as const;
+    sock.write(encode(opts.op === "service-disconnect" ? { ...request, op: opts.op, reviewed: opts.reviewed } : request));
     // A connect adds cold readiness's token exchange to the register replay, first renewal,
     // broker connection and `ready` (30 s each); allow for all of them.
     const reply = JSON.parse(await readLine(sock, 160_000)) as DaemonResponse;
-    if (!reply.ok) return { ok: false, code: reply.error.code, message: reply.error.message };
-    if ("event" in reply || !("state" in reply.result) || !("space" in reply.result)) return { ok: false, code: "BAD_REPLY", message: "the daemon answered the service request with something else" };
+    if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || "event" in reply) return { ok: false, code: "BAD_REPLY", message: "the daemon answered the service request with something else" };
+    if (!reply.ok) {
+      const { code, message, outcome } = reply.error, review = readServiceDisconnectReview(reply.error.review, opts.space);
+      return { ok: false, code, message, ...(outcome ? { outcome } : {}), ...(review ? { review } : {}) };
+    }
+    if (opts.op === "service-disconnect-review") {
+      const result = readServiceDisconnectReview(reply.result, opts.space);
+      return result ? { ok: true, result } : { ok: false, code: "BAD_REPLY", message: DISCONNECT_REVIEW_UNREADABLE };
+    }
+    if (!("state" in reply.result) || !("space" in reply.result)) return { ok: false, code: "BAD_REPLY", message: "the daemon answered the service request with something else" };
     return { ok: true, result: reply.result as ServiceConnectionResult };
   } finally {
     sock.destroy();
@@ -227,12 +243,21 @@ export function isDaemonConnectBusy(error: unknown, path: string): boolean {
   return native?.code === "EAGAIN" && native.syscall === "connect" && native.address === path;
 }
 
+function connectTimeout(path: string): Error {
+  return Object.assign(new Error(`timed out connecting to ${path}`), { code: "ETIMEDOUT" });
+}
+
+/** The endpoint closed or stayed busy while it was tried. A service that is ending does both, so a wait for its end looks again. */
+export function isEndpointUnsettled(error: unknown): boolean {
+  return ["ECONNRESET", "ETIMEDOUT"].includes((error as NodeJS.ErrnoException).code ?? "");
+}
+
 function connectTo(path: string, timeoutMs: number): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const s = netConnect(path);
     const t = runningTimer(timeoutMs, () => {
       s.destroy();
-      reject(new Error(`timed out connecting to ${path}`));
+      reject(connectTimeout(path));
     });
     s.once("connect", () => {
       t.clear();
@@ -391,7 +416,7 @@ async function openUnixPeer(opts: Pick<QueryOptions, "paths" | "peerUid" | "peer
 }
 
 /** Whether the lifetime lock at `lock` names process `pid` born at `birth`. */
-function isLockOwner(lock: string, pid: number, birth: string | undefined): boolean {
+export function isLockOwner(lock: string, pid: number, birth: string | undefined): boolean {
   const owner = readLifetimeRecord(lock);
   return owner !== undefined && owner.pid === pid && owner.start !== undefined && birth === owner.start;
 }
@@ -427,7 +452,7 @@ async function openPipe(paths: DaemonPaths, timeoutMs: number): Promise<Socket> 
   } catch (e) {
     const err = e as NodeJS.ErrnoException;
     if (err.code === "ENOENT") throw new EndpointRefusal("NOT_RUNNING", `no daemon answers at ${paths.socket}`);
-    if (err.code === "ETIMEDOUT") throw new Error(`timed out connecting to ${paths.socket}`);
+    if (err.code === "ETIMEDOUT") throw connectTimeout(paths.socket);
     // The pipe exists but its DACL does not admit this user: another account's process serves it.
     if (err.code === "EACCES" && err.syscall === "CreateFileW") throw new EndpointRefusal("PEER_UID_MISMATCH", `${paths.socket} is served by a process that does not admit this user; nothing was sent`);
     if (err.syscall !== undefined && IDENTITY_STEPS.has(err.syscall)) throw new EndpointRefusal("PEER_UID_MISMATCH", `could not read the daemon's peer identity: ${err.message}`);

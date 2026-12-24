@@ -15,8 +15,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const stub = join(here, "e2e-stub.mjs");
 // The stub seat gets the endpoint list the way a real connector writes it, so a suite can read the
 // value the session received.
-const envFor = (o: LaunchOpts): Record<string, string> => ({ COTAL_SPACE: o.space, COTAL_SERVERS: String(o.servers ?? servers), COTAL_CREDS: String(o.creds), COTAL_ID: String(o.id), COTAL_NAME: o.name, COTAL_LIFECYCLE_UID: String(o.lifecycleUid), ...aclEnv({ endpoints: o.endpoints }), PATH: process.env.PATH ?? "" });
-registry.register({ kind: "connector", name: "tmux-adopt-stub", requires: ["node"], buildLaunch: (o): LaunchSpec => ({ command: process.execPath, args: [stub, space], env: envFor(o) }) } as Connector);
+const envFor = (o: LaunchOpts): Record<string, string> => ({ COTAL_SPACE: o.space, COTAL_SERVERS: String(o.servers ?? servers), COTAL_CREDS: String(o.creds), COTAL_ID: String(o.id), COTAL_NAME: o.name, COTAL_LIFECYCLE_UID: String(o.lifecycleUid), ...(o.managerInstanceId ? { COTAL_MANAGER_INSTANCE: o.managerInstanceId } : {}), ...aclEnv({ endpoints: o.endpoints }), PATH: process.env.PATH ?? "" });
+registry.register({ kind: "connector", name: "tmux-adopt-stub", staticManagerInstanceRoutes: true, requires: ["node"], buildLaunch: (o): LaunchSpec => ({ command: process.execPath, args: [stub, space], env: envFor(o) }) } as Connector);
 const manager = new Manager({ space, servers, runtime: "tmux", workspaceRoot: root, consolePort: 0 });
 (manager as unknown as { staticLifecycleEvict?: (principal: string) => Promise<EvictionResult> }).staticLifecycleEvict =
   (principal) => evictDeniedPrincipalWithCreds({

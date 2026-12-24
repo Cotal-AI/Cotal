@@ -46,6 +46,7 @@ import { closeLostServiceRegistration, closedProposalReason, DAEMON_REGISTRATION
 import { ACCOUNT_MISMATCH_MESSAGE } from "./connect.js";
 import type { RegisterResult, ServiceConnectionResult, ServiceConnectionState } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
+import { RetainStopBusy } from "./retain-admission.js";
 import { serviceIdentityRepairState, removeServiceRecords } from "./service-records.js";
 import { observeAsyncWrite, observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 
@@ -156,6 +157,7 @@ export interface ServiceConnections {
   disconnect(space: string): Promise<ServiceConnectionResult>;
   status(space: string): ServiceConnectionResult;
   snapshot?(): readonly ServiceConnectionResult[];
+  holdRetainStop?(): () => void;
   /** Connect every space with a recorded intent. Resolves with the spaces that reached `connected`. */
   resume(progress?: (completed: number, total: number) => void): Promise<readonly string[]>;
   /** Cancel retries and close every connection, source and endpoint. Used at daemon shutdown. */
@@ -270,6 +272,8 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
   const live = new Map<string, Live>();
   const unsavedIntent = new Set<string>();
   const queue = new Map<string, Promise<unknown>>();
+  const activeChanges = new Set<Promise<unknown>>();
+  let retainedStop = false;
   const retries = new Map<string, ReturnType<typeof setTimeout>>();
   const disconnecting = new Set<string>();
   const registering = new Map<string, AbortController>();
@@ -291,6 +295,8 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
   const serial = <T>(space: string, op: () => Promise<T>): Promise<T> => {
     const next = (queue.get(space) ?? Promise.resolve()).then(op, op);
     queue.set(space, next.catch(() => {}));
+    activeChanges.add(next);
+    void next.finally(() => activeChanges.delete(next)).catch(() => {});
     return next;
   };
 
@@ -419,6 +425,12 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
    *  timer already queued when disconnect runs cannot restore a forgotten connection. */
   async function connectRemembered(space: string, delay = 1000, fastRetries = 10): Promise<ServiceConnectionResult> {
     if (closed || !hasDaemonConnectIntent(space, home)) return result(space);
+    if (retainedStop) {
+      const timer = setTimeout(() => { retries.delete(space); void serial(space, () => connectRemembered(space, delay, fastRetries)); }, delay);
+      timer.unref();
+      retries.set(space, timer);
+      return result(space);
+    }
     cancelRetry(space);
     const r = await connectOnce(space);
     if (!closed && !disconnecting.has(space) && r.state === "unavailable") {
@@ -433,6 +445,12 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
   }
 
   return {
+    holdRetainStop() {
+      if (activeChanges.size || registering.size || disconnecting.size)
+        throw new RetainStopBusy("changing a space connection");
+      retainedStop = true;
+      return () => { retainedStop = false; };
+    },
     register: (space, repair, again = false) => serial(space, async () => {
       if (closed || disconnecting.has(space)) return { outcome: "refused", space,
         message: "the daemon is stopping or disconnecting this space; no registration request was sent" };

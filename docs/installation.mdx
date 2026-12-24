@@ -184,6 +184,8 @@ Use the original launcher's absolute path to manage its installation and daemon.
 GitHub releases publish x64 Linux desktop packages as `.deb` (`Cotal_<version>_amd64.deb`) and `.rpm` (`Cotal-<version>-1.x86_64.rpm`).
 Both packages require WebKitGTK 4.1 (`libwebkit2gtk-4.1.so.0`) and the Ayatana AppIndicator tray library (`libayatana-appindicator3.so.1`).
 
+From 0.224.7, you download the package only once on systems with APT or DNF5. Installing it also turns on a daily update from Cotal's signed package repository. [Automatic installs](cli-installation.mdx#update) can be turned off in Settings. On other systems, install each new version the same way as the first.
+
 Tested on (`<dir>` is the folder holding the downloaded package):
 
 - **Ubuntu 24.04 (`.deb`):**

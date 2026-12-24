@@ -814,3 +814,33 @@ Each row starts as Revision 11b says (a watch open from a ready read; a space ch
 Each also checks that no `status` request was sent between the hold and its reading.
 
 `rows: 13, wrong: []`. Every other row, cell and count is as Revision 11b says.
+
+## Revision 12: the mark on macOS (written before the change, not run)
+
+On a Mac that never set up the background service, the published 0.226.0 app said "Cotal couldn't finish updating" 62 s after
+an update that had finished. Two things caused it: the bridge gave the mark on Linux only, and the updater's own wait
+(`watch_service` in `updater.rs`) counted every refused read as silence.
+
+- `noServiceShown` asks on macOS too. The rounds are the same. `serviceSource` names what differs: on macOS the file is
+  `~/Library/LaunchAgents/<label>.plist` and the service manager is launchd, asked with `darwinLaunchdJob`. A loaded job is
+  present and an unavailable lookup is unavailable, so neither gives a mark.
+- The order holds on macOS for the same reason as on Linux. Install, uninstall and repair hold `service-repair.lock` while they
+  write the file, the receipt and the job, and a job set up by install leaves the file and the receipt behind.
+- Windows still gives no mark. Its installer reports that it found no service.
+- `seen` in `update_receipt.rs` reads the mark as `NotSetUp`, and `after_read` ends the wait on it with no record. Every other
+  refusal is still silence.
+
+Cell D (`bin/smoke/daemon-desktop-no-service-darwin.smoke.ts`, 7 cells, real launchd, macOS only) uses a daemon home of its own, so
+its label and file belong to no real service:
+
+| Cell | State | Expected |
+| --- | --- | --- |
+| D1 | nothing set up, no LaunchAgents folder | `{ installed: false }`, and the read writes nothing; `name` carries no `detail` |
+| D2 | a receipt | `{ installed: true }` |
+| D3 | the file at install's path, no receipt, launchd does not know the job | no `detail`; without the file `{ installed: false }` |
+| D4 | launchd knows the job, no file at install's path | no `detail`; after `bootout` `{ installed: false }` |
+| D5 | the LaunchAgents folder mode 000 | no `detail`; readable again `{ installed: false }` |
+| D6 | `service-repair.lock` held by a live process | no `detail`; after that process died, its lock file left behind, `{ installed: false }` |
+| D7 | a `service-removal.json` | no `detail`; without it `{ installed: false }` |
+
+Cell B gains the `darwin` platform for its first row: 14 rows, 0 wrong. Cell A does not change.

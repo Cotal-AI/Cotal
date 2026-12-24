@@ -20,6 +20,7 @@ import { canFixOwnedEntryModeOnPlatform, logoutConsentRefusal, readStoppedDaemon
 import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
 import { logTimePrefix, nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, isReviewedLogout, LOGOUT_REVIEW_CHANGED, LOGOUT_REVIEW_MISSING, type AgentRowRequest, type DaemonGenerationState, type DaemonResponse, type LogoutReview, type ReviewedLogout } from "./protocol.js";
+import { DISCONNECT_REVIEW_OLD_SERVICE, DISCONNECT_REVIEW_UNREADABLE, isReviewedServiceDisconnect, readServiceDisconnectReview, type ReviewedServiceDisconnect, type ServiceDisconnectReview } from "./protocol.js";
 import { pickUpOlderService, runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent, type RepairHandover } from "./repair.js";
 import type { ServiceOwner } from "./repair.js";
@@ -52,7 +53,9 @@ export type DesktopRequest =
   | { readonly op: "logout-repair"; readonly idp: string; readonly targets: readonly FileAccessTarget[] }
   | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly reviewed?: ReviewedLogout }
   | { readonly op: "setup"; readonly space: string; readonly idp: string }
-  | { readonly op: "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" | "manager-start"; readonly space: string }
+  | { readonly op: "connect-check" | "register" | "register-again" | "service-connect" | "service-status" | "manager-start"; readonly space: string }
+  | { readonly op: "service-disconnect-review"; readonly space: string }
+  | { readonly op: "service-disconnect"; readonly space: string; readonly reviewed?: ReviewedServiceDisconnect; readonly provider?: string }
   | { readonly op: "repair-plan"; readonly space?: string; readonly handover?: RepairHandover }
   | { readonly op: "repair-apply"; readonly digest: string; readonly consent: readonly RepairConsent[]; readonly space?: string; readonly handover?: RepairHandover }
   | { readonly op: "agent-app-sign-in-cancel"; readonly attempt: string }
@@ -71,6 +74,13 @@ function parseHandover(value: unknown): { handover?: RepairHandover } {
 export function parseDesktopRequest(value: unknown): DesktopRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("request must be an object");
   const o = value as Record<string, unknown>;
+  if (o.op === "service-disconnect" || o.op === "service-disconnect-review") {
+    if (!isDaemonSpaceName(o.space) || Object.keys(o).some(key => key !== "op" && key !== "space" && !(o.op === "service-disconnect" && (key === "reviewed" || key === "provider")))) throw new Error("invalid space removal request");
+    if (o.op === "service-disconnect-review") return { op: o.op, space: o.space };
+    if (o.reviewed !== undefined && !isReviewedServiceDisconnect(o.reviewed)) throw new Error("invalid space removal review");
+    if (o.provider !== undefined && (typeof o.provider !== "string" || o.provider.length > 2048)) throw new Error("invalid disconnect provider");
+    return { op: o.op, space: o.space, ...(o.reviewed !== undefined ? { reviewed: o.reviewed } : {}), ...(o.provider !== undefined ? { provider: normalizeIdpUrl(o.provider) } : {}) };
+  }
   if (o.op === "logout-repair") {
     if (Object.keys(o).length !== 3 || typeof o.idp !== "string" || o.idp.length > 2048 || !isFileAccessTargets(o.targets)) throw new Error("invalid file access repair");
     return { op: o.op, idp: normalizeIdpUrl(o.idp), targets: o.targets };
@@ -106,7 +116,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
       : { op: o.op, name: o.name };
   }
   const simple = ["command-line", "status", "status-watch", "log", "service", "update-latest", "start"].includes(String(o.op));
-  const scoped = ["connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "manager-start"].includes(String(o.op));
+  const scoped = ["connect-check", "register", "register-again", "service-connect", "service-status", "manager-start"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
   const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "install" ? ["op", "acceptsPending"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout-review" ? ["op", "idp", "localOnly"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly", "reviewed"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-sign-in" ? ["op", "name", "elsewhere"] : o.op === "agent-app-setup" ? ["op", "name", "space"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
@@ -155,7 +165,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   if (simple) return { op: o.op as "command-line" | "status" | "status-watch" | "log" | "service" | "update-latest" | "start" };
   if (scoped) {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
-    return { op: o.op as "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" | "manager-start", space: o.space };
+    return { op: o.op as "connect-check" | "register" | "register-again" | "service-connect" | "service-status" | "manager-start", space: o.space };
   }
   if (o.op === "spaces") {
     if (o.refresh !== undefined && typeof o.refresh !== "boolean") throw new Error("invalid refresh");
@@ -226,13 +236,14 @@ function serviceInstallation(target: ReturnType<DesktopBridgeOptions["resolveTar
 
 /**
  * Whether nativeDaemonPresence (install.ts), in its observe mode, finds no service. It takes no lock. Each of its two rounds asks
- * the user manager first and then reads the service's locks, recorded intents, receipt and unit file, so a service that Cotal sets
- * up, or is setting up, before those reads is not missed; a unit only the user manager knows, learned after its last read, is not
- * seen. Linux only; any other answer, a throw included, shows nothing. On a status read with no receipt this asks the user manager
- * up to three times: once for its unit directory (2 s bound), and once per round for the unit's LoadState (3 s bound each).
+ * systemd or launchd first and then reads the service's locks, recorded intents, receipt and unit file, so a service that Cotal sets
+ * up, or is setting up, before those reads is not missed; a unit only the service manager knows, learned after its last read, is not
+ * seen. Linux and macOS only; any other answer, a throw included, shows nothing. On a status read with no receipt this asks systemd
+ * up to three times: once for its unit directory (2 s bound), and once per round for the unit's LoadState (3 s bound each). On macOS
+ * it asks launchd for the job once per round.
  */
 function noServiceShown(target: ReturnType<DesktopBridgeOptions["resolveTarget"]>): boolean {
-  if (process.platform !== "linux") return false;
+  if (process.platform !== "linux" && process.platform !== "darwin") return false;
   try { return nativeDaemonPresence(target.paths, target.home, true) === "absent"; }
   catch { return false; }
 }
@@ -441,7 +452,7 @@ export function sanitizeDesktopLogoutError(
   if (err.code === "REVIEW_REQUIRED" && repair) return { code: err.code, outcome: "refused", message: "Review which files need access restored before making changes.", repair };
   if (err.code === "REVIEW_REQUIRED") return {
     code: err.code, outcome: "refused", message: err.review ? LOGOUT_REVIEW_CHANGED : LOGOUT_REVIEW_MISSING,
-    ...(err.review ? { review: desktopLogoutReviewResult(err.review) } : {}),
+    ...(err.review?.kind === "logout-review" ? { review: desktopLogoutReviewResult(err.review) } : {}),
   };
   const detailRaw = "detail" in err && err.detail && typeof err.detail === "object" ? err.detail as Record<string, unknown> : undefined;
   if (detailRaw?.stateChanged === true && !("fix" in detailRaw) && !("fixFailed" in detailRaw) && !("localOnlyFailed" in detailRaw)) {
@@ -672,6 +683,22 @@ const unsupportedDesktopRequest = (code?: string): boolean => process.platform =
 function desktopReply(reply: DaemonResponse, version: string) {
   if (reply.ok && "result" in reply && "version" in reply.result && "protocol" in reply.result) return { ...reply, event: "result", result: desktopStatus(reply.result as import("./protocol.js").DaemonStatus, version) };
   return !reply.ok && unsupportedDesktopRequest(reply.error.code) ? desktopUnsupported() : { ...reply, event: "result" };
+}
+
+function desktopDisconnectReply({ op, space }: { op: "service-disconnect" | "service-disconnect-review"; space: string }, reply: DaemonResponse, version: string) {
+  if (reply.ok && op === "service-disconnect-review") {
+    const result = readServiceDisconnectReview("result" in reply ? reply.result : undefined, space);
+    return result ? { v: 1, event: "result", ok: true, result }
+      : { v: 1, event: "result", ok: false, error: { code: "BAD_REPLY", outcome: "refused", message: DISCONNECT_REVIEW_UNREADABLE } };
+  }
+  if (!reply.ok && reply.error.code === "REVIEW_REQUIRED") {
+    // Without a complete list the window reads it again before it asks.
+    const { code, message } = reply.error, review = readServiceDisconnectReview(reply.error.review, space);
+    return { v: 1, event: "result", ok: false, error: { code, message, outcome: "refused", ...(review ? { review } : {}) } };
+  }
+  if (!reply.ok && ["UNKNOWN_OP", "UNKNOWN_FIELD"].includes(reply.error.code))
+    return { v: 1, event: "result", ok: false, error: { code: "UNKNOWN_OP", outcome: "refused", message: DISCONNECT_REVIEW_OLD_SERVICE } };
+  return desktopReply(reply, version);
 }
 
 function desktopStatus(status: import("./protocol.js").DaemonStatus, version: string) {
@@ -1048,7 +1075,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit(!result.ok && unsupportedDesktopRequest(result.code) ? desktopUnsupported() : { v: 1, event: "result", ...result });
       return;
     }
-    emit(desktopReply(await exchangeDesktopRequest(client, req), opts.version));
+    const reply = await exchangeDesktopRequest(client, req);
+    emit(req.op === "service-disconnect" || req.op === "service-disconnect-review" ? desktopDisconnectReply(req, reply, opts.version) : desktopReply(reply, opts.version));
   } catch (e) {
     if (e instanceof CommandFailure && e.native && unsupportedDesktopRequest(e.native.code)) { emit(desktopUnsupported()); return; }
     // The app's Disk full screen. A service that is not running yet cannot report it in its status.
@@ -1091,7 +1119,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
         : stoppedService
         ? "The background service is installed but stopped. Choose Start service to start it."
         : "The background service is not running on this computer. Choose Start service to set it up and start it.")
-      : code === "NO_RUNTIME_DIR" ? "The daemon runtime path is unavailable or too long. On Linux, check XDG_RUNTIME_DIR for the intended operating-system user."
+      : code === "NO_RUNTIME_DIR" ? "Cotal can't use the private folder this computer makes for your account when you sign in, so it can't reach its background service."
       : code === "UNSUPPORTED_PLATFORM" ? "This platform does not have the required native daemon support."
       : code === "PEER_UID_MISMATCH" || code === "PEER_NOT_LOCK_OWNER" ? "The local daemon identity could not be verified. The requested change was not sent."
       : code === "DAEMON_LOST" ? "The background service stopped before this could finish, so it did not complete. Try again when the service is running."
@@ -1104,14 +1132,18 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
   }
 }
 
-/** The app's update preferences. A read answers only when every choice is known, so the app never shows a choice the
- *  person did not make; otherwise it fails as an unreadable preference. A set names a refusal in a plain sentence. */
+/** Saved settings a new choice cannot be written over: a read of them fails, so the app offers no choice to save. */
+const FIXED_SETTINGS: ReadonlySet<UpdateChoices["file"]> = new Set(["unreadable", "ambiguous", "unsupported"]);
+
+/** The app's update preferences. A read names a choice the saved settings lost as "unknown", so the app never shows a
+ *  choice the person did not make. It fails when the settings cannot be read at all or a new choice could not be saved
+ *  over them. A set answers with the known choices, or names its refusal in a plain sentence. */
 function updatePolicyFrame(req: Extract<DesktopRequest, { readonly op: "update-policy" }>): unknown {
   const known = (saved: UpdateChoices) => ({ v: 1, ...(saved.auto === "unknown" ? {} : { auto: saved.auto }), ...(saved.notify === "unknown" ? {} : { notify: saved.notify }) });
   if (req.auto === undefined && req.notify === undefined) {
     const saved = readUpdateChoices();
-    if (saved.auto === "unknown" || saved.notify === "unknown") throw new Error("update preferences could not be read");
-    return { v: 1, event: "result", ok: true, result: known(saved) };
+    if (FIXED_SETTINGS.has(saved.file)) throw new Error("update preferences could not be read");
+    return { v: 1, event: "result", ok: true, result: { v: 1, auto: saved.auto, notify: saved.notify } };
   }
   try {
     return { v: 1, event: "result", ok: true, result: known(writeUpdateChoices({ auto: req.auto, notify: req.notify }).saved) };
@@ -1124,10 +1156,11 @@ function updatePolicyFrame(req: Extract<DesktopRequest, { readonly op: "update-p
 
 /** Shared by the app adapter and the ordinary daemon CLI commands. */
 type DesktopExchangeRequest = Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" | "logout-review" } | { readonly space: string }>, { readonly op: "setup" }>;
-type DesktopExchangeResponse = DaemonResponse extends infer Frame ? Frame extends { result: infer Result } ? Omit<Frame, "result"> & { result: Exclude<Result, LogoutReview | FileAccessResult> } : Frame : never;
+type DesktopExchangeResponse = DaemonResponse extends infer Frame ? Frame extends { result: infer Result } ? Omit<Frame, "result"> & { result: Exclude<Result, LogoutReview | FileAccessResult | ServiceDisconnectReview> } : Frame : never;
 
-export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: Exclude<DesktopExchangeRequest, { op: "logout-review" }>, onConversationCleanup?: () => void): Promise<DesktopExchangeResponse>;
-export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: Extract<DesktopExchangeRequest, { op: "logout-review" }>): Promise<DaemonResponse>;
+export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: Exclude<DesktopExchangeRequest, { op: "logout-review" | "service-disconnect-review" }>, onConversationCleanup?: () => void): Promise<DesktopExchangeResponse>;
+export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: Extract<DesktopExchangeRequest, { op: "logout-review" | "service-disconnect-review" }>): Promise<DaemonResponse>;
+export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: DesktopExchangeRequest): Promise<DaemonResponse>;
 export async function exchangeDesktopRequest(
   opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">,
   request: DesktopExchangeRequest,
