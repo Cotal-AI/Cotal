@@ -20,8 +20,8 @@
  * directory the session happens to run in.
  *
  * `cotal_artifact_send` sends a file of that workspace. An agent whose Manager started it in another
- * folder has that folder in `COTAL_SEAT_CWD` and sends from there too, but nothing from a `.cotal` folder
- * in it, which can hold a sign-in. Fetched files still go under the workspace root.
+ * folder has that folder in `COTAL_SEAT_CWD` and sends from there too. Nothing goes from a `.cotal` folder
+ * in either, because it can hold a sign-in, except the attachments saved under the workspace root.
  *
  * A personal app conversation has two folders, which its host names ({@link AttachmentFolders}): it
  * saves under its Cotal home, so its attachments go to `~/.cotal/.cotal/attachments/` and never into the
@@ -29,7 +29,7 @@
  */
 import { constants, realpathSync } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
-import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import {
   AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, assertValidChannel, channelInAllow,
@@ -184,17 +184,20 @@ function isInside(root: string, path: string): boolean {
  *  Cotal home of a personal app conversation. */
 interface SendFolders { workspace: string; seat?: string; home?: string }
 
-/** Refuse a file outside the workspace and the seat's folder. Nothing goes from a `.cotal` folder in the
- *  seat's folder. Nothing in `home` is sent, although the conversation's folder may contain it, except the
- *  attachments it fetched. */
+/** Refuse a file outside the workspace and the seat's folder, and one in a Cotal folder, which can hold a
+ *  sign-in. For an agent a Cotal folder is any `.cotal` folder, except where one above the workspace root only
+ *  holds that root. For a personal app conversation it is `home`. Fetched attachments are always sent. */
 function requireWorkspaceFile({ workspace, seat, home }: SendFolders, path: string): void {
-  if (home !== undefined && isInside(join(home, ".cotal", "attachments"), path)) return;
-  if (!isInside(workspace, path)) {
-    if (seat === undefined) throw new Error("the file must resolve inside your workspace");
-    if (!isInside(seat, path)) throw new Error("the file must resolve inside your workspace or the folder you were started in");
-    if (relative(seat, path).split(sep).includes(".cotal")) throw new Error("the file is in a .cotal folder, which can hold a sign-in for this computer");
+  if (isInside(join(home ?? workspace, ".cotal", "attachments"), path)) return;
+  const inWorkspace = isInside(workspace, path);
+  if (!inWorkspace && (seat === undefined || !isInside(seat, path)))
+    throw new Error(`the file must resolve inside your workspace${seat === undefined ? "" : " or the folder you were started in"}`);
+  if (home !== undefined) {
+    if (isInside(home, path)) throw new Error("the file is in the Cotal home, which holds the sign-in for this computer; only fetched attachments are sent from it");
+    return;
   }
-  if (home !== undefined && isInside(home, path)) throw new Error("the file is in the Cotal home, which holds the sign-in for this computer; only fetched attachments are sent from it");
+  if ((inWorkspace ? relative(dirname(workspace), path) : path).split(sep).includes(".cotal"))
+    throw new Error("the file is in a .cotal folder, which can hold a sign-in for this computer; only fetched attachments are sent from it");
 }
 
 /** The checked file, read through one descriptor that stays open until {@link WorkspaceFile.close}. */
@@ -264,7 +267,7 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
     schema: {
       channel: z.string().min(1).describe("The concrete chat channel to post to. You must be able to post there."),
-      path: z.string().min(1).describe("The file to send, absolute or relative to the folder you work in. It must resolve inside that folder or your workspace."),
+      path: z.string().min(1).describe("The file to send, absolute or relative to the folder you work in. It must resolve inside that folder or your workspace, and not in a `.cotal` folder, except an attachment you fetched."),
       text: z.string().optional().describe("Optional text to include in the channel post."),
       name: z.string().min(1).max(256).optional().describe("The attachment name. Defaults to the file name."),
       mediaType: z.string().min(1).max(256).optional().describe("The attachment media type. Defaults to `application/octet-stream`."),

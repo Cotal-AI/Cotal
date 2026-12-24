@@ -74,8 +74,9 @@ attachment name, or a media type. The reply gives the digest, channel, and chat 
 
 An agent sends files of its workspace, which is the root its manager runs in. An agent that was started
 in another folder, as with `cwd` in [`cotal_spawn`](mcp-tools.mdx#cotal_spawn), also sends files from
-that folder, but nothing from a `.cotal` folder in it. A relative path starts at the folder the agent
-was started in. A path that resolves anywhere else, including through a symlink, is refused.
+that folder. A relative path starts at the folder the agent was started in. A path that resolves
+anywhere else, including through a symlink, is refused. So is a file in a `.cotal` folder, which can
+hold a sign-in. Attachments the agent fetched are the exception.
 
 A chat you connect yourself in Claude Code, Codex or OpenCode sends from the folder it works in. It
 needs `artifacts` in the access you approve for it. Files in the Cotal home, which holds your sign-in,

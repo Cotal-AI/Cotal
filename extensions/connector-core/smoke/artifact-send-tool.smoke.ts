@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -172,41 +172,71 @@ async function checkRefusals(sender: MeshAgent, reader: MeshAgent, workspace: st
     digest: unconfirmed.structured?.digest, size: 4 }], "an omitted text produces only the artifact part and uses the defaults");
 }
 
-/** An agent whose Manager started it in another folder than the workspace root, as with a folder given at spawn. */
-async function seatFolder(sender: MeshAgent, reader: MeshAgent, workspace: string, readerRoot: string): Promise<void> {
-  const folder = join(dir, "checkout"), outside = join(dir, "other.bin");
-  for (const path of [join(folder, "out"), join(folder, ".cotal", "auth")]) mkdirSync(path, { recursive: true });
-  const bytes = Buffer.from([1, 0, 255, 13]);
-  writeFileSync(join(folder, "out", "chart.bin"), bytes);
-  writeFileSync(join(folder, ".cotal", "auth", "session.json"), "sign-in");
-  writeFileSync(join(workspace, "root-only.bin"), Buffer.from([5]));
+/** What an agent may send: files of the workspace root and of the folder its Manager started it in, wherever the
+ *  one lies to the other, and nothing from a `.cotal` folder but the attachments it fetched. */
+async function sendFolders(sender: MeshAgent, reader: MeshAgent, workspace: string, readerRoot: string): Promise<void> {
+  const folder = join(dir, "checkout"), outside = join(dir, "other.bin"), signIn = join(".cotal", "auth", "session.json");
+  const put = (root: string, path: string, bytes: number[]) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), Buffer.from(bytes)); };
+  const chart = join("out", "chart.bin"), inner = join(workspace, "team", "seat");
+  put(folder, chart, [1, 0, 255, 13]);
+  put(workspace, "root-only.bin", [5]);
+  put(inner, "inner.bin", [6]);
+  for (const root of [folder, workspace, inner, dir]) put(root, signIn, [9, 9]);
   writeFileSync(outside, Buffer.from([42]));
-  const send = toolFor(sender, { COTAL_WORKSPACE_ROOT: workspace, COTAL_SEAT_CWD: folder }, "cotal_artifact_send");
   const fetch = toolFor(reader, { COTAL_WORKSPACE_ROOT: readerRoot }, "cotal_artifact_fetch");
+  const sendFrom = (root: string, seat?: string) => toolFor(sender, { COTAL_WORKSPACE_ROOT: root, ...(seat ? { COTAL_SEAT_CWD: seat } : {}) }, "cotal_artifact_send");
   const attached = async () => (await listArtifacts(reader.ep, { channel: seatChannel })).rows.length;
-
-  const sent = await send({ channel: seatChannel, path: "out/chart.bin" });
-  const got = sent.isError ? sent : await fetch({ channel: seatChannel, digest: (sent.structured as { digest: string }).digest });
-  check("an agent sends a file from the folder it was started in, by its path there",
-    !got.isError && readFileSync((got.structured as { path: string }).path).equals(bytes) && await attached() === 1, got.text);
-  const whole = await send({ channel: seatChannel, path: join(folder, "out", "chart.bin") });
-  check("and by its absolute path", !whole.isError, whole.text);
-  const root = await send({ channel: seatChannel, path: join(workspace, "root-only.bin") });
-  check("it still sends a file of the workspace by its absolute path", !root.isError && await attached() === 2, root.text);
-
-  const refused = async (what: string, path: string, why: RegExp) => {
-    const result = await send({ channel: seatChannel, path });
-    check(what, result.isError === true && why.test(result.text) && await attached() === 2, result.text);
+  let count = 0;
+  const sends = async (what: string, send: ReturnType<typeof sendFrom>, path: string, bytes: number[], added = 1) => {
+    const sent = await send({ channel: seatChannel, path });
+    const got = sent.isError ? sent : await fetch({ channel: seatChannel, digest: (sent.structured as { digest: string }).digest });
+    count += added;
+    check(what, !got.isError && readFileSync((got.structured as { path: string }).path).equals(Buffer.from(bytes)) && await attached() === count, got.text);
+    return sent;
   };
-  await refused("a relative path means that folder, not the workspace root", "root-only.bin", /no such file/);
-  await refused("nothing is sent from a .cotal folder in it", join(".cotal", "auth", "session.json"), /\.cotal folder/);
-  await refused("a file outside both is refused", outside, /inside your workspace or the folder you were started in/);
+  const refuses = async (what: string, send: ReturnType<typeof sendFrom>, path: string, why: RegExp) => {
+    const result = await send({ channel: seatChannel, path });
+    check(what, result.isError === true && why.test(result.text) && await attached() === count, result.text);
+  };
+  const elsewhere = /inside your workspace or the folder you were started in/, cotal = /in a \.cotal folder/;
+
+  const apart = sendFrom(workspace, folder);
+  await sends("an agent sends a file from the folder it was started in, by its path there", apart, chart, [1, 0, 255, 13]);
+  await sends("and by its absolute path", apart, join(folder, chart), [1, 0, 255, 13], 0);
+  const own = await sends("it still sends a file of the workspace by its absolute path", apart, join(workspace, "root-only.bin"), [5]);
+  await refuses("a relative path means that folder, not the workspace root", apart, "root-only.bin", /no such file/);
+  await refuses("a file outside both is refused", apart, outside, elsewhere);
+  await refuses("nothing is sent from a .cotal folder in the start folder", apart, signIn, cotal);
+  await refuses("nor from the one in the workspace", apart, join(workspace, signIn), cotal);
+  await refuses("nor from it when no start folder is named", sendFrom(workspace), signIn, cotal);
+  await refuses("nor when the start folder is the workspace", sendFrom(workspace, workspace), signIn, cotal);
+  await sends("a start folder inside the workspace sends its files", sendFrom(workspace, inner), "inner.bin", [6]);
+  await refuses("but nothing from its .cotal folder", sendFrom(workspace, inner), signIn, cotal);
+  await refuses("nor from the workspace's", sendFrom(workspace, inner), join(workspace, signIn), cotal);
+  await sends("a start folder around the workspace sends its files", sendFrom(workspace, dir), "other.bin", [42]);
+  await refuses("but nothing from its .cotal folder", sendFrom(workspace, dir), signIn, cotal);
+  await refuses("nor from the workspace's", sendFrom(workspace, dir), join(workspace, signIn), cotal);
+  await refuses("nothing is sent when the start folder is itself a .cotal folder", sendFrom(workspace, join(folder, ".cotal")), join("auth", "session.json"), cotal);
+  await refuses("nor when the workspace is", sendFrom(join(folder, ".cotal")), join("auth", "session.json"), cotal);
+
+  const saved = await toolFor(sender, { COTAL_WORKSPACE_ROOT: workspace }, "cotal_artifact_fetch")({ channel: seatChannel, digest: (own.structured as { digest: string }).digest });
+  await sends("an attachment it fetched is sent again", apart, (saved.structured as { path: string }).path, [5], 0);
   if (process.platform !== "win32") {
     symlinkSync(outside, join(folder, "outside.bin"));
-    symlinkSync(join(folder, ".cotal", "auth", "session.json"), join(folder, "notes.json"));
-    await refused("so is a link that leads out", "outside.bin", /inside your workspace or the folder you were started in/);
-    await refused("and a link into the .cotal folder", "notes.json", /\.cotal folder/);
+    symlinkSync(join(folder, signIn), join(folder, "notes.json"));
+    symlinkSync(join(workspace, signIn), join(workspace, "notes.json"));
+    symlinkSync(join(workspace, signIn), join(workspace, ".cotal", "attachments", "notes.json"));
+    await refuses("a link that leads out is refused", apart, "outside.bin", elsewhere);
+    await refuses("so is one into the start folder's .cotal folder", apart, "notes.json", cotal);
+    await refuses("and one into the workspace's", sendFrom(workspace), "notes.json", cotal);
+    await refuses("also from among the fetched attachments", apart, join(workspace, ".cotal", "attachments", "notes.json"), cotal);
   }
+  // Below a .cotal folder that only holds the root, as a Cotal home can, the root's own files are sent.
+  const held = join(dir, "person-home", ".cotal", "space");
+  put(held, "made.bin", [7]);
+  put(held, signIn, [9, 9]);
+  await sends("a workspace that lies in a Cotal home sends its files", sendFrom(held), "made.bin", [7]);
+  await refuses("but nothing from its own .cotal folder", sendFrom(held), signIn, cotal);
 }
 
 /** An app conversation's own route: a real MCP client calls the gateway, which runs the tool on the
@@ -292,7 +322,7 @@ try {
   const writer = await startAgent(provisioner, "writer", ["work.files.>"], workspace);
   const reader = await startAgent(provisioner, "reader", [], readerRoot);
   await personalChat(writer, reader);
-  await seatFolder(writer, reader, workspace, readerRoot);
+  await sendFolders(writer, reader, workspace, readerRoot);
   await exercise(writer, reader, workspace, readerRoot);
 } catch (error) {
   check("the artifact send flow ran to completion", false, (error as Error).stack ?? String(error));
