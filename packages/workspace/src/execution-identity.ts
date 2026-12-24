@@ -60,7 +60,7 @@ export function executionIdentity(): ExecutionIdentity | undefined {
   }
   const logical = dirname(dirname(record.logicalEntry)), loaded = dirname(dirname(record.loadedEntry));
   if (record.retainedPnpmRoot !== undefined && typeof record.retainedPnpmRoot !== "string") throw new Error("invalid retained pnpm runtime root");
-  const hosted = (typeof record.hostedManagerHome === "string" && privateRuntime(record.hostedManagerHome, loaded, "app-manager-runtimes", record.retainedPnpmRoot))
+  const hosted = (typeof record.hostedManagerHome === "string" && ["app-manager-runtimes", "daemon-runtimes"].some(store => privateRuntime(record.hostedManagerHome!, loaded, store, record.retainedPnpmRoot)))
     || (typeof record.daemonRuntimeHome === "string" && privateRuntime(record.daemonRuntimeHome, loaded, "daemon-runtimes", record.retainedPnpmRoot));
   if (record.retainedPnpmRoot !== undefined && !hosted) throw new Error("loaded pnpm runtime is outside the owning generation store");
   for (const entry of [record.logicalEntry, record.loadedEntry]) {

@@ -1424,6 +1424,7 @@
     "smoke:daemon-handoff-protocol": "tsx bin/smoke/daemon-handoff-protocol.smoke.ts",
     "smoke:daemon-retain-hold": "tsx bin/smoke/daemon-retain-hold.smoke.ts",
     "smoke:daemon-retain-stop": "tsx bin/smoke/daemon-retain-stop.smoke.ts",
+    "smoke:daemon-runtime-copies": "tsx bin/smoke/daemon-runtime-copies.smoke.ts",
     "smoke:daemon-retain-stop-bounds": "tsx bin/smoke/daemon-retain-stop-bounds.smoke.ts",
     "smoke:daemon-hold-record": "tsx bin/smoke/daemon-hold-record.smoke.ts",
     "smoke:daemon-ack-serving": "tsx bin/smoke/daemon-ack-serving.smoke.ts",
