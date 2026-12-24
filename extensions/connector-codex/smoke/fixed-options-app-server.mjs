@@ -57,9 +57,17 @@ function onMessage(msg) {
     const p = msg.params ?? {};
     if (p.approvalPolicy !== undefined && !["untrusted", "on-request", "never", "granular"].includes(p.approvalPolicy))
       return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `Invalid request: unknown variant \`${p.approvalPolicy}\`` } });
-    if (p.approvalPolicy !== undefined) thread.approval = p.approvalPolicy;
-    if (p.sandboxPolicy?.type !== undefined) thread.sandbox = p.sandboxPolicy.type;
-    const answer = () => { reply(msg.id, {}); report(); };
+    const answer = () => {
+      const refused = logPath && existsSync(`${logPath}.refuse-settings`);
+      journal({ ev: "answer", id: msg.id, answer: refused ? "error" : "result" });
+      if (refused) write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "observed late refusal" } });
+      else {
+        if (p.approvalPolicy !== undefined) thread.approval = p.approvalPolicy;
+        if (p.sandboxPolicy?.type !== undefined) thread.sandbox = p.sandboxPolicy.type;
+        reply(msg.id, {});
+        report();
+      }
+    };
     if (logPath && existsSync(`${logPath}.hold-settings`)) {
       const wait = setInterval(() => {
         if (!existsSync(`${logPath}.hold-settings`)) { clearInterval(wait); answer(); }

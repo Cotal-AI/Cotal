@@ -113,10 +113,10 @@ export function codexOptionDispatcher(host: () => SettingsHost, policy: FixedPol
       if (!s) throw new Error("the Codex thread has not started");
       return { supported: true, options: codexOptions(s, policy) };
     },
-    async setOption(id, value) {
+    async setOption(id, value, lifecycle) {
       const s = host().threadSettings;
       if (!s) throw new OptionRefused("the Codex thread has not started", "unavailable");
-      if (id === "approval-policy" || id === "sandbox") return writeWidening(host(), policy, id, value);
+      if (id === "approval-policy" || id === "sandbox") return writeWidening(host(), policy, id, value, lifecycle);
       if (id !== "collaboration-mode") throw new OptionRefused(`Codex has no setting "${id}"`, "not-found");
       if (typeof value !== "string" || !(CODEX_COLLABORATION_MODES as readonly string[]).includes(value))
         throw new OptionRefused(`"${String(value)}" is not one of Codex's collaboration modes (${CODEX_COLLABORATION_MODES.join(", ")})`, "bad-request");
@@ -136,11 +136,11 @@ const refused = (what: string) => (e: unknown): never => {
 };
 
 /** Write an approval policy or sandbox the launch allows, and keep it for a restarted thread. */
-async function writeWidening(host: SettingsHost, policy: FixedPolicy, id: CodexWideningId, value: unknown): Promise<void> {
+async function writeWidening(host: SettingsHost, policy: FixedPolicy, id: CodexWideningId, value: unknown, lifecycle?: OptionWriteLifecycle): Promise<void> {
   const names = WIDENING[id].names;
   if (typeof value !== "string" || !(value in names)) throw new OptionRefused(`"${String(value)}" is not one of Codex's values for ${id} (${Object.keys(names).join(", ")})`, "bad-request");
   const why = writeRefusal(policy, id, value);
   if (why) throw new OptionRefused(`Codex's ${id} cannot be set to ${value}: ${why}`);
   const fields = settingsWrite(id, value);
-  await host.writeSettings(fields, { id, fields }).catch(refused(`the ${id}`));
+  await host.writeSettings(fields, { id, fields }, lifecycle).catch(refused(`the ${id}`));
 }

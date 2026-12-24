@@ -89,9 +89,10 @@ writeFileSync(BIN, `#!/bin/sh\nexec "${process.execPath}" "${fileURLToPath(new U
 chmodSync(BIN, 0o755);
 const LOG = join(dir, "fake.log.jsonl");
 process.env.FAKE_CODEX_LOG = LOG;
-type Entry = { ev: string; method?: string; params?: Record<string, unknown>; turnId?: string };
+type Entry = { ev: string; method?: string; id?: number; answer?: "result" | "error"; params?: Record<string, unknown>; turnId?: string };
 const journal = (): Entry[] => readFileSync(LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Entry);
 const updates = () => journal().filter((e) => e.ev === "recv" && e.method === "thread/settings/update").map((e) => e.params);
+const answers = () => journal().filter((e) => e.ev === "answer");
 const until = async (f: () => boolean | Promise<boolean>, ms = 5000): Promise<boolean> => {
   for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) if (await f()) return true;
   return f();
@@ -286,6 +287,57 @@ try {
         detach();
       }
     } finally { await driver.stop(); }
+  }
+  for (const outcome of ["result", "error", "none"] as const) {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    const lane = new OptionLane({ runtime: { id: `fixed-options-late-${outcome}`, startedAt: 1 } });
+    let detach: (() => void) | undefined;
+    const holdPath = `${LOG}.hold-settings`;
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      detach = lane.attach(commands.options);
+      writeFileSync(holdPath, "");
+      const before = updates().length;
+      const firstPending = lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
+      await until(() => updates().length === before + 1);
+      const firstId = journal().find((entry) => entry.ev === "recv" && entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "on-request")?.id;
+      const first = await firstPending;
+      let blocked: unknown;
+      try { await commands.dispatch({ target: "command", name: "permissions", args: "approval-policy untrusted" }); }
+      catch (error) { blocked = error; }
+      check(`a set-option write past its bound blocks one same-setting send before ${outcome}`,
+        !first.ok && first.code === "internal" && first.outcome === "unknown"
+        && blocked instanceof CommandRefused && blocked.code === "failed-precondition"
+        && blocked.message === "an earlier write to this option is not settled yet"
+        && updates().length === before + 1, [first, blocked, updates().slice(before)]);
+      if (outcome === "none") {
+        const held = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
+        check("a set-option write with no answer stays unsettled and blocks the setting",
+          held.ok && held.data.supported && held.data.options.find((option) => option.id === "approval-policy")?.unsettled === "on-request"
+          && answers().every((entry) => entry.id !== firstId) && updates().length === before + 1,
+          [held, answers(), updates().slice(before)]);
+        continue;
+      }
+      if (outcome === "error") writeFileSync(`${LOG}.refuse-settings`, "");
+      rmSync(holdPath, { force: true });
+      await until(() => answers().some((entry) => entry.id === firstId));
+      await driver.listSkills();
+      rmSync(`${LOG}.refuse-settings`, { force: true });
+      const after = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
+      const fresh = await lane.setOption("approval-policy", "untrusted", { deadlineMs: 30_000, receivedAt: performance.now() });
+      check(`a set-option late ${outcome} clears only its record and permits one fresh send`,
+        after.ok && after.data.supported
+        && after.data.options.find((option) => option.id === "approval-policy")?.unsettled === undefined
+        && after.data.options.find((option) => option.id === "approval-policy")?.value === (outcome === "result" ? "on-request" : "untrusted")
+        && fresh.ok && updates().length === before + 2, [after, fresh, answers(), updates().slice(before)]);
+    } finally {
+      rmSync(holdPath, { force: true });
+      rmSync(`${LOG}.refuse-settings`, { force: true });
+      detach?.();
+      await driver.stop();
+    }
   }
 
   // Command listing follows the same known alternatives as the options it presents.

@@ -207,9 +207,10 @@ and the next turn uses it. The command waits in the command queue while a turn r
 launch did not allow is refused before the write. The command does not open the TUI's permissions
 panel. After an app-server restart, the host reapplies the setting before the resumed thread runs
 another turn. An unanswered `permissions` or `set-option` write appears as `unsettled` on `options`.
-Another write to that setting is refused until the first write's own late answer arrives. A write to
-the other permission setting can proceed. A permission write Codex does not answer in 10 seconds
-reads `unknown` while its unsettled record remains.
+Another write to that setting is refused until the first write's own definitive late answer arrives.
+A late success clears the mark and shows the written value. A late refusal clears the mark and keeps
+the earlier value. A write to the other permission setting can proceed. A write Codex still has not
+answered after 10 seconds reads `unknown` while its unsettled record remains.
 
 ## Model reporting
 

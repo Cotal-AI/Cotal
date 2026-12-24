@@ -96,7 +96,7 @@ export interface OptionDispatcher {
    *  it sends nothing and rejects with {@link OptionRefused}. Resolves once the harness confirmed
    *  the write; rejects with {@link OptionRefused} when the harness proved it did not apply it, and
    *  with any other error when the outcome is unknown. */
-  setOption?(id: string, value: OptionValue): Promise<void>;
+  setOption?(id: string, value: OptionValue, lifecycle?: OptionWriteLifecycle): Promise<void>;
   /** Called once when the lane opens: the connector calls `changed` after each change to the
    *  settings that a read would show, so the lane moves `seq` and presence. */
   watchOptions?(changed: () => void): void;
@@ -601,7 +601,10 @@ export class OptionLane {
     timer.unref?.();
     let call: Promise<void>;
     try {
-      call = d.setOption!(record.id, record.value);
+      call = d.setOption!(record.id, record.value, {
+        unknown: () => leaveUnknown("the harness did not confirm the write in time"),
+        settled: end,
+      });
     } catch (e) {
       call = Promise.reject(e);
     }
