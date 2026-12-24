@@ -197,7 +197,7 @@ try {
     inputDigest: affinityPair.input.closureDigest, outputDigest: affinityPair.output.closureDigest,
   }] };
   const affinityClosure = singleDocumentClosure(affinityDoc);
-  for (const value of [...affinityTable.artifactValues(), affinityDoc, affinityClosure.manifest])
+  for (const value of [affinityDoc, affinityClosure.manifest])
     await publishContractArtifact(store, contractArtifactCanonicalBytes(value));
   const affinityHostId = newIdentity();
   const affinityHostJwt = await encodeUser("affinity-fixture", fromPublic(affinityHostId.id), fromPublic(auth.account.pub), {
