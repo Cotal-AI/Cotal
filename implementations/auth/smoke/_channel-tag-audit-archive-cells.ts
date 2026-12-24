@@ -5,9 +5,9 @@ import { recoverStagedChannelTagWrite } from "../src/channel-tag-decision.js";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import type { TagGate6Authority } from "../src/channel-tag-staging.js";
 import { assignment, bob, effectFixture, fact, grant, worker } from "./channel-tag-decision-effects.js";
-import { decide, person, pin, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { decide, person, pin, policyModule, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
-import { pathAuthority } from "./channel-tag-decision-staging.js";
+import { emptyGuarantee, mixedInventory, pathAuthority } from "./channel-tag-decision-staging.js";
 import { rule } from "./channel-tag-decision-effects.js";
 import { decodeCheckpoint, encodeCheckpoint, logDigest, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
 import type { RequestLogCut } from "../src/channel-tag-log-proof.js";
@@ -375,6 +375,8 @@ async function gateFinality(broker: HostedAuthFixture, account: HostedAuthAccoun
     assert.equal(await gate.register(other), true, "another attempt under the key stays independent");
   } finally { await f.close(); }
   await restartFinality(broker, account);
+  await inFlightGate(broker, account, "register");
+  await inFlightGate(broker, account, "acquire");
 }
 
 async function restartFinality(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -394,6 +396,55 @@ async function restartFinality(broker: HostedAuthFixture, account: HostedAuthAcc
       placement: "policy-reader", generation: "g1", rights: [] }), false);
     assert.deepEqual(secondTrace, []);
   } finally { await f.close(); }
+}
+
+function deferred() {
+  let release: (() => void) | undefined;
+  const entered = new Promise<void>(resolve => { release = resolve; });
+  let resume: (() => void) | undefined;
+  const waiting = new Promise<void>(resolve => { resume = resolve; });
+  return { entered, waiting, enter: () => release?.(), resume: () => resume?.() };
+}
+
+async function inFlightGate(broker: HostedAuthFixture, account: HostedAuthAccount, phase: "register" | "acquire") {
+  assert(policyModule);
+  const inventory = mixedInventory(), trace: Parameters<typeof pathAuthority>[0] = [], base = pathAuthority(trace, { profiles: [inventory.profile] });
+  const pause = deferred(), gate = { ...base,
+    register: async (...args: Parameters<typeof base.register>) => {
+      if (phase === "register") { pause.enter(); await pause.waiting; }
+      return base.register(...args);
+    },
+    acquire: async (...args: Parameters<typeof base.acquire>) => {
+      if (phase === "acquire") { pause.enter(); await pause.waiting; }
+      return base.acquire(...args);
+    },
+  } satisfies TagGate6Authority;
+  const scenario = { privateSave: true as const, rules: inventory.rules, grants: inventory.grants, profiles: [inventory.profile],
+    childOwner: person.id, guarantee: emptyGuarantee, extraEvidence: { gate6: gate } };
+  const { f } = await effectFixture(broker, account, scenario, { capacity: 1 });
+  try {
+    const original = await f.register(person, "7"), basis = await pin(f), decision = decide(f, original, basis);
+    await pause.entered;
+    const before = await f.read();
+    await f.editHere(head => {
+      assert(head.now !== null);
+      return { ...head, now: head.now + 200 };
+    });
+    const owner = "fixture-successor", store = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector,
+      withExclusiveSelection: run => run(() => owner) });
+    const authority = { ...f.authority, owner, store };
+    const moved = await enterChannelTagWrite(authority, { requester: person, transportId: `${phase}-successor`,
+      raw: Buffer.from(JSON.stringify({ form: "submit", operationId: operationAt(1200, phase === "register" ? 110 : 111),
+        channel: "build", tag: "team:eng", expectedRevision: "7" })) });
+    assert.equal(moved.kind, "registered");
+    pause.resume();
+    const result = await decision;
+    assert.notEqual(result.kind, "stored");
+    const after = await f.read();
+    assert.equal(after.head.registrations[original.key], undefined);
+    assert.equal(trace.some(([step, _control, operation]) => step === "acquire" && operation?.attempt === original.attempt), false);
+    assert((await archiveRecords(f)).some(record => record.save.attempt === original.attempt) || before.head.registrations[original.key]?.terminal === undefined);
+  } finally { pause.resume(); await f.close(); }
 }
 
 async function absentRecovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
