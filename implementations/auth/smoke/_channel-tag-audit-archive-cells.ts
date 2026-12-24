@@ -9,7 +9,7 @@ import { decide, person, pin, revision, type Fixture } from "./_channel-tag-deci
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { pathAuthority } from "./channel-tag-decision-staging.js";
 import { rule } from "./channel-tag-decision-effects.js";
-import { logDigest, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
+import { decodeCheckpoint, encodeCheckpoint, logDigest, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
 import type { RequestLogCut } from "../src/channel-tag-log-proof.js";
 import type { TagAuditRecord } from "../src/channel-tag-audit-archive.js";
 
@@ -341,6 +341,15 @@ async function floorTransitions(broker: HostedAuthFixture, account: HostedAuthAc
     assert.equal((await submit(f, operationAt(1001, 71))).kind, "registered");
     const after = await f.read();
     assert(after.head.floor > before.head.floor, "a removal stores the live floor while its before point keeps the old floor");
+    const checkpointMessage = await f.manager.streams.getMessage(f.stream, { seq: before.position + 1 });
+    assert(checkpointMessage);
+    const checkpoint = checkpointMessage.json<RequestCheckpoint>(), incarnation = f.openOptions.incarnation;
+    assert(decodeCheckpoint(encodeCheckpoint(checkpoint), incarnation));
+    for (const changed of [
+      { ...checkpoint, head: { ...checkpoint.head, floor: checkpoint.before.floor - 1 } },
+      { ...checkpoint, head: { ...checkpoint.head, floor: checkpoint.head.floor + 1 } },
+      { ...checkpoint, head: { ...checkpoint.head, capacity: Object.keys(checkpoint.head.registrations).length - 1 } },
+    ]) assert.equal(decodeCheckpoint(encodeCheckpoint(changed as RequestCheckpoint), incarnation), undefined);
     assert(f.pinnedStore);
     const reread = await f.pinnedStore.read();
     assert(reread);
