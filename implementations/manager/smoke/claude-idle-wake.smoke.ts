@@ -211,7 +211,7 @@ try {
     const busy = entries().filter((entry) => entry.seat === "idle-command-busy");
     assert.equal(busy.filter((entry) => entry.commandWake).length, 2, "busy delivery waits for the next turn instead of interrupting");
 
-    type StatusRow = { name: string; startupNotice?: string; condition?: { source?: string; message?: string }; presenceIdentityVerified?: boolean; startupDiagnostics?: { startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; harnessVersion?: string; connectorVersion: string } };
+    type StatusRow = { name: string; startupNotice?: string; condition?: { source?: string; message?: string }; presenceIdentityVerified?: boolean; startupDiagnostics?: { startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; harnessVersion?: string; connectorVersion: string; commandReaderReason?: string } };
     type Managed = { control?: Parameters<typeof controlWakeStatus>[0]; lifecycleUid: string };
     const managerView = manager as unknown as { agents: Map<string, Managed>; ep: { getRoster: () => unknown[]; presenceView: () => unknown }; list(): StatusRow[] };
     const readerGone = async (name: string): Promise<boolean> => {
