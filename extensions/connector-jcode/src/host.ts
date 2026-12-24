@@ -169,6 +169,8 @@ export async function runJcodeHost(): Promise<void> {
     }
   };
   const relay = relayEndpoint(config.space, config.name);
+  // The file tools run in this process and look these two up. The strip below takes them from Jcode.
+  const { COTAL_WORKSPACE_ROOT, COTAL_SEAT_CWD } = process.env;
 
   // The endpoint is the sole reader of Cotal material. Once it has parsed config/control, neither
   // Jcode itself nor the MCP child can inherit the material pointer or its broker credential; only
@@ -186,7 +188,7 @@ export async function runJcodeHost(): Promise<void> {
   // Bound once drive exists: a model switch that released the session drives what waited for it.
   let switchReleased: (() => void) | undefined;
   const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn), () => switchReleased?.(), cwd) });
-  const relayServer = await startRelay(agent, config, relay);
+  const relayServer = await startRelay(agent, config, relay, { COTAL_WORKSPACE_ROOT, COTAL_SEAT_CWD });
   writeMcpConfig(home, relay, config);
 
   const { events, deltaStream, eventWaitStop, releaseEventFiles } = createJcodeEventPlane({ agent, config, hostState, socketHome, eventsArmed, eventsWorkspaceRoot });

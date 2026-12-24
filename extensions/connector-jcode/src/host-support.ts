@@ -11,7 +11,7 @@ import { hardenPrivate, type PresenceCondition, type PresenceConditionCode } fro
 import { jcodeSeatHome } from "./session-fork.js";
 import { JcodeProjectMcpConfig, PROJECT_MCP_FILES, writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
-import { MeshAgent, briefing, parseToolArgs, cotalToolSpecs, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
+import { GATEWAY_FILE_TOOLS, MeshAgent, briefing, parseToolArgs, cotalToolSpecs, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
 
 const MAX_RELAY_BYTES = 4 * 1024 * 1024;
 
@@ -266,8 +266,13 @@ function constantTokenMatches(presented: unknown, expected: string): boolean {
   return actual.length === wanted.length && timingSafeEqual(actual, wanted);
 }
 
-export async function startRelay(agent: MeshAgent, config: AgentConfig, endpoint: RelayEndpoint): Promise<Server> {
+/** Serve the seat's Cotal tools to its MCP bridge. `folders` are the seat's workspace root and start folder. The
+ *  file tools alone get them, because this process's environment has lost them by the time a tool runs. */
+export async function startRelay(
+  agent: MeshAgent, config: AgentConfig, endpoint: RelayEndpoint, folders: Pick<NodeJS.ProcessEnv, "COTAL_WORKSPACE_ROOT" | "COTAL_SEAT_CWD">,
+): Promise<Server> {
   const specs = new Map(cotalToolSpecs(config, "jcode").map((spec) => [spec.name, spec]));
+  for (const spec of cotalToolSpecs(config, "jcode", folders)) if (GATEWAY_FILE_TOOLS.has(spec.name)) specs.set(spec.name, spec);
   ensureRelayDirectory(endpoint);
   if (process.platform !== "win32" && existsSync(endpoint.path)) rmSync(endpoint.path, { force: true });
   const server = createServer((socket) => {

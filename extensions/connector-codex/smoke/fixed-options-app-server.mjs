@@ -61,6 +61,8 @@ function onMessage(msg) {
     if (p.sandboxPolicy?.type !== undefined) thread.sandbox = p.sandboxPolicy.type;
     reply(msg.id, {});
     report();
+  } else if (msg.method === "skills/list") {
+    reply(msg.id, { data: [{ cwd: msg.params?.cwds?.[0], skills: [], errors: [] }] });
   } else if (msg.method === "turn/start") {
     const turnId = `turn_${++turnSeq}`;
     const text = (msg.params?.input ?? []).map((i) => i?.text ?? "").join("\n");

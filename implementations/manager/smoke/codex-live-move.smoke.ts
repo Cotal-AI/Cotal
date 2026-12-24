@@ -8,8 +8,8 @@
  * (stamped from its own `package.json`, zero test hooks) adopts the seat, proves its retained
  * `.control` record, and drives the automatic live move (`V1` -> `V2`). Subsequent cells test
  * mid-turn `WAITEND` + `STEERME` swap (`V2` -> `V3`), continuity + zero offline presence samples,
- * automatic supervisor latch (`quiesce` -> latched `upgrade-connector` -> `unquiesce` auto-fire to
- * `V4`), activation-time integrity/TOCTOU/downgrade/symlink/manifest refusals, and rollback on
+ * automatic supervisor latch while a native command is in flight (`V3` -> `V4`), activation-time
+ * integrity/TOCTOU/downgrade/symlink/manifest refusals, and rollback on
  * transient worker startup failure (`V5` -> rolled back to live `V4`) with zero new status fields.
  *
  * Fixed labels only: no private path, token or raw reply is printed.
@@ -25,6 +25,7 @@ import { pathToFileURL } from "node:url";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
+  AGENT_ENDPOINT,
   controlCall,
   CotalEndpoint,
   createSpaceAuth,
@@ -34,9 +35,13 @@ import {
   mintCreds,
   mintLifecycleUid,
   newIdentity,
+  parsePrincipalKey,
   provisionAgent,
   setupSpaceStreams,
   type ControlEndpoint,
+  type CommandState,
+  type EndpointReply,
+  type EpPrincipal,
   type Presence,
   type Runtime,
   type RuntimeReference,
@@ -62,6 +67,8 @@ const seatDir = join(root, "seat");
 const setsDir = join(root, "xdg-config", "cotal", "installs", "smoke", "sets");
 const log = join(seatDir, "fake.log.jsonl");
 const endMark = join(seatDir, "end");
+const settingsHold = join(seatDir, "settings-hold");
+const settingsApplied = join(seatDir, "settings-applied");
 const ENTRY_ID = "smoke-live-move";
 
 for (const dir of [
@@ -86,7 +93,7 @@ const WRAPPER = join(repo, "bin", "smoke", "fixtures", "legacy-rig-codex.mjs");
 const CANDIDATE_HOST = join(repo, "implementations", "manager", "smoke", "_codex-live-move-candidate.mjs");
 writeFileSync(join(seatDir, "fake"), FAKE);
 writeFileSync(join(seatDir, "log"), log);
-writeFileSync(join(bin, "codex"), `#!/bin/sh\nexport FAKE_CODEX_ROLLOUT=1\nexec "${process.execPath}" "${WRAPPER}" "${seatDir}" "$@"\n`);
+writeFileSync(join(bin, "codex"), `#!/bin/sh\nexport FAKE_CODEX_ROLLOUT=1\nexport FAKE_CODEX_SETTINGS_HOLD="${settingsHold}"\nexport FAKE_CODEX_SETTINGS_APPLIED="${settingsApplied}"\nexec "${process.execPath}" "${WRAPPER}" "${seatDir}" "$@"\n`);
 chmodSync(join(bin, "codex"), 0o700);
 
 const CURRENT_VERSION = (JSON.parse(readFileSync(join(repo, "extensions", "connector-codex", "package.json"), "utf8")) as { version: string }).version;
@@ -146,7 +153,7 @@ interface StagedSet {
 async function stageSeededSet(
   version: string,
   opts: {
-    workerMode: "checkout" | "bundle" | "failing" | "symlink";
+    workerMode: "bundle" | "failing" | "symlink";
     source?: "seeded" | undefined;
     linkCore?: boolean;
   },
@@ -172,10 +179,7 @@ async function stageSeededSet(
   }
 
   const workerPath = join(distDir, "host-worker.js");
-  if (opts.workerMode === "checkout") {
-    copyFileSync(join(codexDistSrc, "host-worker.js"), workerPath);
-    chmodSync(workerPath, 0o600);
-  } else if (opts.workerMode === "bundle") {
+  if (opts.workerMode === "bundle") {
     await bundleCodexWorkerForVersion(version, workerPath);
   } else if (opts.workerMode === "failing") {
     const body = [
@@ -236,7 +240,7 @@ function stageCandidateManager(version: string): string {
   return join(dir, "dist", "index.js");
 }
 
-const setV1 = await stageSeededSet(V1, { workerMode: "checkout", linkCore: true });
+const setV1 = await stageSeededSet(V1, { workerMode: "bundle", linkCore: true });
 const setV2 = await stageSeededSet(V2, { workerMode: "bundle" });
 const setV3 = await stageSeededSet(V3, { workerMode: "bundle" });
 const setV4 = await stageSeededSet(V4, { workerMode: "bundle" });
@@ -258,6 +262,8 @@ Object.assign(process.env, {
   XDG_CONFIG_HOME: setV1.verDir,
   COTAL_CODEX_TUI: "0",
   FAKE_CODEX_ROLLOUT: "1",
+  FAKE_CODEX_SETTINGS_HOLD: settingsHold,
+  FAKE_CODEX_SETTINGS_APPLIED: settingsApplied,
   PATH: [bin, process.env.PATH ?? ""].join(delimiter),
 });
 
@@ -327,6 +333,35 @@ function countDelivered(marker: string): number {
   return count;
 }
 
+const commandLabel = (state: CommandState): string => "code" in state ? `${state.kind}/${state.code}` : state.kind;
+const commandPrincipal = (row: Presence): EpPrincipal | undefined => {
+  // Static/dev seats use their bare actor id on presence, under DEV_OWNER on principal routes.
+  const principal = parsePrincipalKey(row.card.id) ?? { owner: DEV_OWNER, actor: row.card.id };
+  return principal && row.lifecycleUid && row.runtime
+    ? { ...principal, uid: row.lifecycleUid, runtimeId: row.runtime.id }
+    : undefined;
+};
+
+async function queueCommand(mesh: Mesh, row: Presence, name: string, args: string): Promise<{ id?: string; label: string }> {
+  const principal = commandPrincipal(row);
+  if (!principal) return { label: "unaddressable" };
+  let queued: EndpointReply;
+  try { queued = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command", authority: "owner", args: { target: "command", name, args }, deadlineMs: 15_000 }); }
+  catch (error) { return { label: `threw:${(error as Error).message}` }; }
+  if (!queued.ok) return { label: `${queued.error.code}/${queued.error.outcome ?? "-"}` };
+  const id = (queued.data as { id?: unknown }).id;
+  return typeof id === "string" ? { id, label: "queued" } : { label: "no-id" };
+}
+
+async function commandState(mesh: Mesh, row: Presence, id: string | undefined): Promise<string> {
+  const principal = commandPrincipal(row);
+  if (!principal || !id) return "unaddressable";
+  try {
+    const read = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command-state", authority: "owner", args: { id }, deadlineMs: 15_000 });
+    return read.ok ? commandLabel((read.data as { state: CommandState }).state) : `${read.error.code}/${read.error.outcome ?? "-"}`;
+  } catch (error) { return `threw:${(error as Error).message}`; }
+}
+
 type ToolAnswer = { tool?: string; http?: number; text?: string };
 async function askStandIn(tools: readonly string[]): Promise<ToolAnswer[] | undefined> {
   const answersPath = join(seatDir, "answers.json");
@@ -369,7 +404,7 @@ function controlSecretPath(space: string, name: string, lifecycleUid: string): s
   return agentLifecycleSecretFilePaths(root, space, name, lifecycleUid).control;
 }
 
-type Mesh = { space: string; servers: string; auth: SpaceAuth; peer: CotalEndpoint; close: () => Promise<void> };
+type Mesh = { space: string; servers: string; auth: SpaceAuth; peer: CotalEndpoint; caller: CotalEndpoint; close: () => Promise<void> };
 async function openMesh(): Promise<Mesh> {
   const space = `codex-live-${randomUUID().slice(0, 8)}`;
   const auth = await createSpaceAuth(space);
@@ -400,7 +435,15 @@ async function openMesh(): Promise<Mesh> {
     peer.on("error", () => {});
     await peer.start();
     closers.unshift(() => peer.stop());
-    return { space, servers: broker.servers, auth, peer, close };
+    const callerId = newIdentity(), callerUid = mintLifecycleUid();
+    const caller = new CotalEndpoint({
+      space, servers: broker.servers, creds: await mintCreds(auth, callerId, "agent-caller", { lifecycleUid: callerUid }), lifecycleUid: callerUid,
+      card: { id: callerId.id, name: "owner", kind: "endpoint" }, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+    });
+    caller.on("error", () => {});
+    await caller.start();
+    closers.unshift(() => caller.stop());
+    return { space, servers: broker.servers, auth, peer, caller, close };
   } catch (error) {
     await close();
     throw error;
@@ -541,7 +584,7 @@ try {
   first = new Manager({ space: mesh.space, servers: mesh.servers, runtime: "pty", workspaceRoot: root });
   await first.start();
   internals(first).runtime = custody;
-  const started = await first.startAgent({ name: seat, agent: "codex", events: false });
+  const started = await first.startAgent({ name: seat, agent: "codex", events: false, fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] } });
   const joined = started.ok && (await until(() => rosterRow(mesh, seat)?.status === "idle", 40_000));
   check("control: seat-joined", joined, `startedOk=${started.ok} status=${rosterRow(mesh, seat)?.status ?? "none"}`);
 
@@ -597,7 +640,7 @@ try {
       "adopted-control-endpoint-preserved-and-shredded",
       "mid-turn-swap-completes-same-turn-and-acks-once",
       "cutover-gate-and-queued-messages-preserve-continuity",
-      "latched-swap-auto-fires-after-prompt-or-empty-id",
+      "in-flight-native-command-latches-swap-until-settled",
       "integrity-refuses-tampered-toctou-or-redirected-target",
       "rollback-and-event-driven-retry-no-new-status-fields",
     ]) {
@@ -663,11 +706,15 @@ try {
         notReached("mid-turn-swap-completes-same-turn-and-acks-once", "WAITEND turn did not open");
       } else {
         const midTurnReply = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V3, workerSha256: setV3.workerSha256 }, 25_000);
-        const midTurnAnswers = await askStandIn(["cotal_connection_status"]);
-        const midTurnVer = connectorVersionFrom(midTurnAnswers);
+        const heldVersion = await sendControl(activeControl, { op: "version" });
         await mesh.peer.unicastAttributed(beforeRow.card.id, steerMarker);
         await wait(300);
         writeFileSync(endMark, "");
+        let midTurnVer: { value: string; source: "connector-stamp" | "docs-stamp" } | undefined;
+        await until(async () => {
+          midTurnVer = connectorVersionFrom(await askStandIn(["cotal_connection_status"]));
+          return midTurnVer?.value === V3;
+        }, 20_000);
         await until(() => rosterRow(mesh, seat)?.status === "idle", 15_000);
         await until(async () => (await pendingDmCount(mesh, seat)) === 0, 5_000);
         const pendingAfterTurn = await pendingDmCount(mesh, seat);
@@ -675,12 +722,14 @@ try {
         check(
           "mid-turn-swap-completes-same-turn-and-acks-once",
           midTurnReply?.ok === true &&
+            midTurnReply.latched === true &&
+            heldVersion?.version === V2 &&
             midTurnVer?.value === V3 &&
             countDelivered(waitMarker) === 1 &&
             countDelivered(steerMarker) === 1 &&
             pendingAfterTurn === 0 &&
             samePid3,
-          `replyOk=${midTurnReply?.ok === true} midTurnVer=${midTurnVer?.value ?? "none"} wait=${countDelivered(waitMarker)} steer=${countDelivered(steerMarker)} pending=${pendingAfterTurn} samePid=${samePid3}`,
+          `replyOk=${midTurnReply?.ok === true} latched=${midTurnReply?.latched === true} heldVer=${String(heldVersion?.version ?? "none")} midTurnVer=${midTurnVer?.value ?? "none"} wait=${countDelivered(waitMarker)} steer=${countDelivered(steerMarker)} pending=${pendingAfterTurn} samePid=${samePid3}`,
         );
       }
     }
@@ -716,35 +765,50 @@ try {
       );
     }
 
-    // Cell 5: latched swap (V3 -> V4) holds under active quiesce gate without returning "busy" and auto-fires on unquiesce.
+    // Cell 5: a native command already taken by the endpoint keeps the worker swap latched until its
+    // app-server write settles; the replacement then serves the same command lane.
     if (!activeControl) {
-      notReached("latched-swap-auto-fires-after-prompt-or-empty-id", "no live control endpoint");
+      notReached("in-flight-native-command-latches-swap-until-settled", "no live control endpoint");
     } else {
-      let quiesced: Record<string, unknown> | undefined;
-      await until(async () => {
-        quiesced = await sendControl(activeControl, { op: "quiesce" });
-        return quiesced?.ok === true;
-      }, 10_000);
-      if (quiesced?.ok !== true) {
-        notReached("latched-swap-auto-fires-after-prompt-or-empty-id", `quiesce refused: ${String(quiesced?.reason ?? quiesced?.error ?? "none")}`);
+      const liveRow = rosterRow(mesh, seat);
+      if (!liveRow) {
+        notReached("in-flight-native-command-latches-swap-until-settled", "seat has no live principal row");
       } else {
-        const latchReply = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V4, workerSha256: setV4.workerSha256 }, 25_000);
-        await sendControl(activeControl, { op: "unquiesce" });
+        rmSync(settingsApplied, { force: true });
+        writeFileSync(settingsHold, "hold");
+        const command = await queueCommand(mesh, liveRow, "model", "fake-next low");
+        let beforeSwapState = command.label;
+        const taken = await until(async () => {
+          beforeSwapState = await commandState(mesh, liveRow, command.id);
+          return beforeSwapState === "taken" && existsSync(settingsApplied);
+        }, 15_000);
+        const swapStartedAt = Date.now();
+        const swapReply = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V4, workerSha256: setV4.workerSha256 }, 25_000);
+        const swapElapsedMs = Date.now() - swapStartedAt;
+        const stateBeforeRelease = await commandState(mesh, liveRow, command.id);
+        const heldVersion = await sendControl(activeControl, { op: "version" });
+        rmSync(settingsHold, { force: true });
         let afterLatchVer: string | undefined;
         await until(async () => {
           const v = await sendControl(activeControl, { op: "version" });
           afterLatchVer = typeof v?.version === "string" ? v.version : undefined;
           return afterLatchVer === V4;
         }, 20_000);
+        const current = rosterRow(mesh, seat);
+        const unambiguousCutover = swapReply?.ok === true && afterLatchVer === V4
+          && ((swapReply.latched === true && heldVersion?.version === V3) || (swapReply.latched !== true && heldVersion?.version === V4));
+        const afterCommand = current && unambiguousCutover ? await queueCommand(mesh, current, "model", "fake-model medium") : { label: "not-called" };
+        const afterCommandFinished = current !== undefined && afterCommand.id !== undefined
+          && await until(async () => await commandState(mesh, current, afterCommand.id) === "started", 15_000);
         const samePid5 = appServerInfo()?.pid === beforeProc.pid;
+        const runtimeSelection = `${liveRow.runtime?.id === current?.runtime?.id ? "same" : "changed"}/${current?.prompts !== undefined ? "prompts" : "no-prompts"}`;
         check(
-          "latched-swap-auto-fires-after-prompt-or-empty-id",
-          latchReply?.ok === true &&
-            latchReply.latched === true &&
-            latchReply.reason !== "busy" &&
+          "in-flight-native-command-latches-swap-until-settled",
+          taken && swapReply?.ok === true && swapReply.latched === true && heldVersion?.version === V3 &&
             afterLatchVer === V4 &&
+            afterCommandFinished &&
             samePid5,
-          `replyOk=${latchReply?.ok === true} latched=${latchReply?.latched === true} afterVer=${afterLatchVer ?? "none"} samePid=${samePid5}`,
+          `queued=${command.label}/${command.id ? "id" : "no-id"} beforeSwap=${beforeSwapState} taken=${taken} swapMs=${swapElapsedMs} commandBeforeRelease=${stateBeforeRelease} latched=${swapReply?.latched === true} heldVer=${String(heldVersion?.version ?? "none")} swapOk=${swapReply?.ok === true} afterVer=${afterLatchVer ?? "none"} runtime=${runtimeSelection} afterCommand=${afterCommand.label}/${afterCommandFinished} samePid=${samePid5}`,
         );
       }
     }
@@ -781,6 +845,10 @@ try {
       const rollbackReply = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V5, workerSha256: setV5Fail.workerSha256 }, 25_000);
       const afterRollbackAnswers = await askStandIn(["cotal_connection_status"]);
       const afterRollbackVer = connectorVersionFrom(afterRollbackAnswers);
+      const rollbackRow = rosterRow(mesh, seat);
+      const rollbackCommand = rollbackRow ? await queueCommand(mesh, rollbackRow, "model", "fake-model medium") : { label: "unaddressable" };
+      const rollbackCommandFinished = rollbackRow !== undefined && rollbackCommand.id !== undefined
+        && await until(async () => await commandState(mesh, rollbackRow, rollbackCommand.id) === "started", 15_000);
       const postRollbackMarker = `post-rollback-${randomUUID().slice(0, 8)}`;
       await mesh.peer.unicastAttributed(beforeRow.card.id, postRollbackMarker);
       await until(() => countDelivered(postRollbackMarker) === 1 && rosterRow(mesh, seat)?.status === "idle", 15_000);
@@ -794,12 +862,13 @@ try {
       const samePid7 = appServerInfo()?.pid === beforeProc.pid;
       check(
         "rollback-and-event-driven-retry-no-new-status-fields",
-        rollbackReply?.ok === false &&
-          afterRollbackVer?.value === V4 &&
-          countDelivered(postRollbackMarker) === 1 &&
+          rollbackReply?.ok === false &&
+            afterRollbackVer?.value === V4 &&
+            rollbackCommandFinished &&
+            countDelivered(postRollbackMarker) === 1 &&
           noNewStatusShape &&
           samePid7,
-        `rolledBack=${rollbackReply?.ok === false} activeVer=${afterRollbackVer?.value ?? "none"} delivered=${countDelivered(postRollbackMarker)} managerVer=${status.version ?? "none"} noNewStatusShape=${noNewStatusShape} samePid=${samePid7}`,
+        `rolledBack=${rollbackReply?.ok === false} activeVer=${afterRollbackVer?.value ?? "none"} command=${rollbackCommand.label}/${rollbackCommandFinished} delivered=${countDelivered(postRollbackMarker)} managerVer=${status.version ?? "none"} noNewStatusShape=${noNewStatusShape} samePid=${samePid7}`,
       );
     }
 

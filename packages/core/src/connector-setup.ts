@@ -18,6 +18,10 @@ export interface ConnectorSetupInput {
   /** The argv that runs this Cotal CLI, `[node, ...loaderFlags, entry]` by absolute path, so an asset
    *  the action installs can run the CLI without `cotal` on its PATH. */
   readonly cotal: readonly string[];
+  /** Finds the Node, by absolute path, that runs the integration's own server and helpers for as long as a chat is open, when
+   *  it must not be the one in `cotal`. Only an integration that keeps such a process calls it, before it writes anything. It
+   *  throws when that Node can't be made or trusted: setup then fails, and a refresh is deferred. */
+  readonly chatNode?: () => string | undefined;
   /** Report a setup write for the command's receipt after it succeeds. */
   readonly wrote?: (what: string, path: string) => void;
   /** Prepare an unattended machine host without changing its Desktop or project integration. */

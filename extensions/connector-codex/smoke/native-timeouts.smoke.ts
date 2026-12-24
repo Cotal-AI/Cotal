@@ -36,9 +36,10 @@ writeFileSync(BIN, `#!/bin/sh\nexec "${process.execPath}" "${fileURLToPath(new U
 chmodSync(BIN, 0o755);
 const LOG = join(dir, "fake.log");
 const END = join(dir, "end");
+const SILENT_MARK = join(dir, "silent-model-list");
 const SILENT = ["mcpServerStatus/list", "config/read", "plugin/installed", "skills/list", "thread/read", "thread/list",
   "thread/backgroundTerminals/list", "thread/goal/get", "account/read", "account/rateLimits/read", "hooks/list"];
-Object.assign(process.env, { FAKE_CODEX_LOG: LOG, FAKE_CODEX_END_MARK: END, FAKE_CODEX_SILENT_METHODS: SILENT.join(",") });
+Object.assign(process.env, { FAKE_CODEX_LOG: LOG, FAKE_CODEX_END_MARK: END, FAKE_CODEX_SILENT_METHODS: SILENT.join(","), FAKE_CODEX_SILENT_MARK: SILENT_MARK });
 const entries = () => (existsSync(LOG) ? readFileSync(LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { ev: string; method?: string }) : []);
 const sent = (methods: readonly string[]) => entries().filter((e) => e.ev === "recv" && e.method !== undefined && methods.includes(e.method)).length;
 
@@ -79,6 +80,14 @@ try {
   check("the turn completes", await until(() => completed, 10_000));
   const models = await driver.listModels().then(() => "answered", (e: Error) => e.message);
   check("a later ordinary request answers", models === "answered" || /unhandled: model\/list/.test(models), models);
+
+  const modelStarted = Date.now();
+  writeFileSync(SILENT_MARK, "");
+  const silentModels = await driver.listModels().then(() => "answered", (e: Error) => e.message);
+  const modelElapsed = Date.now() - modelStarted;
+  check("the composer model catalog uses the native 10 second bound without killing the app-server",
+    /model\/list timed out after 10000ms/.test(silentModels) && modelElapsed >= 9_000 && modelElapsed < 20_000 && !closed,
+    { silentModels, modelElapsed, closed });
 
   // The cap: reads sent while earlier ones are still unanswered are refused before anything is sent.
   const before = sent(SILENT);

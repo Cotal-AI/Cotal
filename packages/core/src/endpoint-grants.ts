@@ -17,6 +17,7 @@ import {
   epCallerReplyFilter, epResponderReplyPattern, epResponderIssuedReplyPattern, epClassQueueGroup,
   epPlaneTokens, callerRailTokens, callerTokens, epGoalProgressGrantRow, EP_RAIL_V1,
   EP_PRINCIPAL_ROUTE, EP_PRINCIPAL_REPLY_ROUTE, epPrincipalCallerReplyFilter,
+  parseEpSubject,
 } from "./endpoint-subjects.js";
 import { AGENT_CLUSTER, AGENT_ENDPOINT } from "./agent-endpoint.js";
 import { ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_LIST_COMMAND } from "./artifacts-contract.js";
@@ -391,6 +392,23 @@ export function pinBaselineSelfLifecycleCapabilities(caps: EpCapability[], manag
   return caps.map((cap) => cap.endpoint === BASELINE_LIFECYCLE_ENDPOINT && cap.target?.mode === "self" && isBaselineSelfLifecycleCommand(cap.command)
     ? { ...cap, instanceId, instanceOnly: true }
     : cap);
+}
+
+/** True when request grants route the caller's own turn-pending call only to this Manager
+ *  instance. Parsing through the endpoint subject grammar keeps both request rails aligned with
+ *  the builders that emit them. */
+export function hasPinnedBaselineTurnPendingRoute(rows: readonly string[], managerInstanceId: string): boolean {
+  const instanceId = assertLifecycleToken(managerInstanceId, "managerInstanceId");
+  let hasInstance = false;
+  let hasClass = false;
+  for (const row of rows) {
+    const request = parseEpSubject(row);
+    if (request?.plane !== "request" || request.endpoint !== BASELINE_LIFECYCLE_ENDPOINT ||
+      request.command !== "turn-pending" || request.target?.mode !== "self") continue;
+    if (request.route === "one") hasClass = true;
+    if (request.route === "inst" && request.instanceId === instanceId) hasInstance = true;
+  }
+  return hasInstance && !hasClass;
 }
 
 /** The `artifacts` capability token (A1, draft name): the caller rows for the `artifacts` endpoint,

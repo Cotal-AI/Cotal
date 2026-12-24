@@ -228,6 +228,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
     { fixed: config.fixedOptions, policed: config.modelPolicy },
     () => (tui.attached ? "a Codex TUI is attached to this thread, and a turn it starts would be replaced by the compaction; use /compact in the TUI" : undefined),
     () => tui.attached,
+    (model, variant) => agent.showModelSwitch(model, variant).catch((e: Error) => surface.log(`model command: presence does not show ${model} yet: ${e.message}`)),
   );
   // The mesh endpoint survives app-server replacement. Its steer description may change twice.
   let refreshCommands: (() => void) | undefined;
@@ -333,7 +334,8 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
     },
     hasPendingPrompts: () => prompts.pending === true,
     hasEmptyIdSurfaced: () => turnLoop.hasEmptyIdSurfaced(),
-    hasQueuedCommandsOrQuiesce: () => agent.queuedCommands > 0 || agent.quiesced || quiesceInProgress,
+    hasOutstandingCommandWork: () => turnLoop.hasOutstandingCommandWork(),
+    hasQueuedCommandsOrQuiesce: () => agent.queuedCommands > 0 || turnLoop.isBusy() || agent.quiesced || quiesceInProgress,
     beginSwapDrain: () => turnLoop.beginSwapDrain(),
     cancelSwapDrain: () => turnLoop.cancelSwapDrain(),
     async suspendForHandoff(): Promise<CodexHandoffState> {
@@ -348,6 +350,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
       void agent.start().catch(() => {});
       agentStart = agent.waitUntilConnected(MESH_READY_TIMEOUT_MS);
       await agentStart;
+      await agent.waitUntilAgentEndpoint(MESH_READY_TIMEOUT_MS);
       if (driver.model) await agent.setModel(driver.model, config.variant).catch(() => {});
       if (handoff) await events.reopenFromHandoff(handoff.events);
       await presence.safeStatus(driver.busy ? "working" : "idle");

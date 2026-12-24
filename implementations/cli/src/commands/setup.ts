@@ -65,7 +65,7 @@ import { resolveNatsServer } from "../lib/nats-bin.js";
 import { isOnboarded, markOnboarded } from "../lib/onboard.js";
 import { seedDefaultPersona } from "../lib/default-persona.js";
 import { shellWord } from "../lib/endpoint-errors.js";
-import { applyServiceHiddenApplication, connectorArgv, cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
+import { applyServiceHiddenApplication, connectorPrograms, cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
 import { addExtension, ExtensionAddInterrupted, exitOnInterruptedAdd } from "./ext.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { setupHarnessRemedy, setupProviderAvailable } from "./setup-harness-readiness.js";
@@ -1285,6 +1285,7 @@ async function reconcileOtherConnectorSkills(
 /** Update reports refreshes and throws after the pass; migration stops at the first failure; a deferral is returned. */
 export async function refreshConnectorInstalls(report?: (line: string) => void, selfUpdate = false): Promise<{ lines: string[]; deferred: RefreshDeferral[] }> {
   const lines: string[] = [], failures: string[] = [], deferred: RefreshDeferral[] = [];
+  let programs: ReturnType<typeof connectorPrograms> | undefined;
   const names = [...new Set([...registry.all<Connector>("connector").map((c) => c.name), ...manifestExtensionNames("connector")])].sort();
   for (const name of names) {
     const connectorSkew = nonReleaseCoreSkew({ kind: "connector", name });
@@ -1296,7 +1297,7 @@ export async function refreshConnectorInstalls(report?: (line: string) => void, 
     // distinguish an absent integration from one it cannot update; availability must not hide it.
     const refresh = (await connectorSetupProvider(connector))?.refresh;
     if (!refresh) continue;
-    const input = { cotal: connectorArgv(), skills: connectorSkillsInput(), ...(connector.name === "codex" ? resolvedWindowsCodex() : {}) };
+    const input = { ...(programs ??= connectorPrograms()), skills: connectorSkillsInput(), ...(connector.name === "codex" ? resolvedWindowsCodex() : {}) };
     const started = Date.now();
     console.error(refresh.title);
     let detail: string;

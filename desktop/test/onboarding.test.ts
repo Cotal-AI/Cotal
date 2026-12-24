@@ -2363,14 +2363,14 @@ test("an applied update on a computer with no background service shows as instal
   const pastWait = async (a: Awaited<ReturnType<typeof app>>) => { a.advance(31_000); await a.emit("desktop-open-settings"); };
   const page = (a: Awaited<ReturnType<typeof app>>) => a.doc.body.textContent ?? "";
   const rows: [string, () => Promise<boolean>][] = [
-    ["no_service", async () => {
-      const a = await app({ platform: "linux", appVersion: "0.214.1", installed: true, statusError: "NOT_RUNNING", statusErrorDetail: () => ({ installed: false }), appReceipt: receipt });
+    ...(["linux", "darwin"] as const).map((platform): [string, () => Promise<boolean>] => [`no_service_${platform}`, async () => {
+      const a = await app({ platform, appVersion: "0.214.1", installed: true, statusError: "NOT_RUNNING", statusErrorDetail: () => ({ installed: false }), appReceipt: receipt });
       try {
         const before = a.node("applied-update").textContent === updated && !a.node("applied-update").hidden && !restarting.test(page(a));
         await pastWait(a);
         return before && a.node("applied-update").textContent === updated && !restarting.test(page(a)) && a.node("sidebar-status-word").textContent !== "Working";
       } finally { a.dom.window.close(); }
-    }],
+    }]),
     ...(["installed", "absent"] as const).map((label): [string, () => Promise<boolean>] => [label, async () => {
       const a = await app({ platform: "linux", appVersion: "0.214.1", installed: true, statusError: "NOT_RUNNING",
         statusErrorDetail: () => label === "installed" ? { installed: true } : undefined, appReceipt: receipt });
@@ -2462,7 +2462,7 @@ test("an applied update on a computer with no background service shows as instal
   ];
   const wrong: string[] = [];
   for (const [label, run] of rows) if (!await run()) wrong.push(label);
-  assert.deepEqual({ rows: rows.length, wrong }, { rows: 13, wrong: [] });
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 14, wrong: [] });
 });
 
 test("a continuity loss reports the installed version and no update recovery button", async () => {

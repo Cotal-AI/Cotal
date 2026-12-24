@@ -1,6 +1,7 @@
 name: Desktop release rerun
-# GitHub sometimes has no Mac machine for a job and cancels it before its first step. A version tag's run then ends without
-# its Mac installers. This reruns the failed jobs of that run. A run in which any job failed for another reason is left as it is.
+# GitHub sometimes has no Mac machine for a job and cancels it before its first step, or gives it one that can't fetch the
+# code. A version tag's run then ends without its Mac installers. This reruns the failed jobs of that run. A run in which any
+# job failed for another reason is left as it is.
 on:
   workflow_run:
     workflows: [Desktop apps]
@@ -19,7 +20,7 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Rerun the jobs that got no machine
+      - name: Rerun the jobs that got no working machine
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -28,19 +29,23 @@ jobs:
         run: |
           set -euo pipefail
           run="repos/$GH_REPO/actions/runs/$RUN_ID"
-          # One line for each job that did not succeed: "unserved" for a cancelled Mac job with no machine and no step.
+          # One line for each job that did not succeed: "unserved" for a Mac job that ran nothing of ours. It was cancelled with no
+          # machine and no step, or the only step that failed set the machine up or fetched the code.
           jobs=$(gh api "$run/attempts/$RUN_ATTEMPT/jobs?per_page=100" --paginate -q '.jobs[]
             | select(.conclusion != "success" and .conclusion != "skipped")
-            | (if .conclusion == "cancelled" and (.steps | length) == 0 and (.runner_name // "") == "" and any(.labels[]; startswith("macos-"))
+            | [.steps[] | select(.conclusion == "failure") | .name] as $failed
+            | (if any(.labels[]; startswith("macos-")) and
+                 ((.conclusion == "cancelled" and (.steps | length) == 0 and (.runner_name // "") == "") or
+                  (.conclusion == "failure" and ($failed | length) == 1 and ($failed[0] | . == "Set up job" or startswith("Run actions/checkout@"))))
                then "unserved" else "ended" end) + " " + .name')
           if ! grep -q '^unserved ' <<< "$jobs"; then
-            echo "Every Mac job got a machine, so nothing is rerun."
+            echo "Every Mac job got a working machine, so nothing is rerun."
             exit 0
           fi
           # The release job ends red whenever installers are missing, so it says nothing of its own here.
           other=$(grep -v -e '^unserved ' -e '^ended release$' <<< "$jobs" || true)
           if [ -n "$other" ]; then
-            echo "::warning::A Mac job got no machine, but other jobs failed too, so nothing is rerun: $(sed 's/^ended //' <<< "$other" | paste -sd, -)"
+            echo "::warning::A Mac job got no working machine, but other jobs failed too, so nothing is rerun: $(sed 's/^ended //' <<< "$other" | paste -sd, -)"
             exit 0
           fi
           if [ "$(gh api "$run" -q .run_attempt)" != "$RUN_ATTEMPT" ]; then
@@ -48,4 +53,4 @@ jobs:
             exit 0
           fi
           gh run rerun "$RUN_ID" --failed
-          echo "Attempt $RUN_ATTEMPT had no Mac machine for: $(sed -n 's/^unserved //p' <<< "$jobs" | paste -sd, -). The failed jobs were started again."
+          echo "Attempt $RUN_ATTEMPT had no working Mac machine for: $(sed -n 's/^unserved //p' <<< "$jobs" | paste -sd, -). The failed jobs were started again."

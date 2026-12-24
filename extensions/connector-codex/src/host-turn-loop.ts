@@ -33,6 +33,7 @@ export class CodexTurnLoop {
   private errorRetryTimer: ReturnType<typeof setTimeout> | undefined;
   private errorRetryMs: number;
   private lastTurnWasCommand = false;
+  private commandInFlight = false;
   private readonly failedTurns: Map<string, number>;
 
   constructor(deps: TurnLoopDeps) {
@@ -96,19 +97,28 @@ export class CodexTurnLoop {
 
   private async dispatchQueuedCommand(): Promise<void> {
     this.driving = true;
+    this.commandInFlight = true;
+    let resolveDrive!: () => void;
+    this.driveSettled = new Promise<void>((done) => { resolveDrive = done; });
     this.surfaced = [];
-    this.awaitingTurnEnd = true;
+    let startsTurn = true;
+    const dispatch = this.agent.dispatchNextCommand((value) => { startsTurn = value; });
+    this.awaitingTurnEnd = startsTurn;
     let outcome;
     try {
-      outcome = await this.agent.dispatchNextCommand();
+      outcome = await dispatch;
     } finally {
       this.driving = false;
+      this.commandInFlight = false;
+      resolveDrive();
     }
     if (outcome === "dispatched") {
       this.lastTurnWasCommand = true;
       return;
     }
     this.awaitingTurnEnd = false;
+    if (outcome === "completed") this.lastTurnWasCommand = true;
+    this.surface.onLatchCleared();
     void this.drive();
   }
 
@@ -264,6 +274,7 @@ export class CodexTurnLoop {
   resume(): void { void this.drive(this.pendingPullHint); }
   surfacedIds(): readonly string[] { return this.surfaced; }
   hasEmptyIdSurfaced(): boolean { return this.surfacedEmptyId; }
+  hasOutstandingCommandWork(): boolean { return this.commandInFlight; }
 
   async beginSwapDrain(): Promise<void> {
     this.swapDraining = true;

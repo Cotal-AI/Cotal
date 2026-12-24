@@ -102,6 +102,8 @@ export interface OptionDispatcher {
   watchOptions?(changed: () => void): void;
   /** Why the connector serves no settings now, or undefined while it does. */
   unsupported?(): string | undefined;
+  /** Bind connector-native setting operations to this runtime's FIFO settings lane. */
+  bindExclusive?(run: <T>(fn: () => Promise<T>) => Promise<T>): void;
 }
 
 export interface OptionUnsettledDetail {
@@ -283,6 +285,7 @@ export class OptionLane {
   attach(dispatcher: OptionDispatcher | undefined, onSeq?: (seq: number) => void): () => void {
     this.attached++;
     this.dispatcher = dispatcher;
+    dispatcher?.bindExclusive?.((fn) => this.runExclusive(fn));
     if (onSeq) this.seqListeners.add(onSeq);
     const d = this.dispatcher;
     if (!this.watching || this.watched !== d) {

@@ -49,6 +49,8 @@ interface Fixture {
   toolCalls: Array<Record<string, unknown>>;
   submitted: unknown[];
   appended: unknown[];
+  /** Every program the module started, by the file it named. */
+  programs: ReadonlySet<string>;
   now(): number;
   advance(ms: number): Promise<void>;
   fire(name: string, event?: Record<string, unknown>, core?: unknown): Promise<unknown>;
@@ -102,7 +104,7 @@ const answer = (text: string) => ({ ref: "core", result: { content: [{ type: "te
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 let loaded = 0;
 
-async function fixture(env: Record<string, string>): Promise<Fixture> {
+async function fixture(env: Record<string, string>, chatNode?: string): Promise<Fixture> {
   const handlers: Array<{ event: string; matcher?: Record<string, unknown>; handler: Handler }> = [];
   const toolCalls: Array<Record<string, unknown>> = [];
   const submitted: unknown[] = [];
@@ -129,6 +131,7 @@ async function fixture(env: Record<string, string>): Promise<Fixture> {
   let writeFailsOnce = false;
   let recordFailsOnce = false;
   let reloads = 0;
+  const programs = new Set<string>();
   const never = <T>() => new Promise<T>(() => {});
   const feed = { [Symbol.asyncIterator]() { return this; }, next: () => never<IteratorResult<unknown>>(), return: async () => ({ done: true, value: undefined }) };
   const api = {
@@ -141,14 +144,15 @@ async function fixture(env: Record<string, string>): Promise<Fixture> {
     fs: { async read(path: string) {
       if (path.endsWith("/dist/cli.json")) {
         if (recordFailsOnce) { recordFailsOnce = false; throw new Error("the CLI record could not be read"); }
-        return JSON.stringify({ argv: ["/node", "/cotal"] });
+        return JSON.stringify({ argv: ["/node", "/cotal"], ...(chatNode ? { node: chatNode } : {}) });
       }
-      if (path.endsWith("/.mcp.json")) return JSON.stringify({ mcpServers: { cotal: { command: "/node" } } });
+      if (path.endsWith("/.mcp.json")) return JSON.stringify({ mcpServers: { cotal: { command: chatNode ?? "/node" } } });
       throw new Error(`no such file in the stand-in: ${path}`);
     } },
     process: {
-      spawn() { return feed; },
+      spawn({ argv }: { argv: string[] }) { programs.add(argv[0]!); return feed; },
       async run(argv: string[]) {
+        programs.add(argv[0]!);
         if (argv.includes("--hold-needed")) {
           checks++;
           let reply: boolean | number | "throw" = needed;
@@ -259,7 +263,7 @@ async function fixture(env: Record<string, string>): Promise<Fixture> {
     clock = end;
     for (let n = 0; n < 20; n++) await tick();
   };
-  return { toolCalls, submitted, appended, now: () => clock, advance, fire, bind: () => { bound = true; },
+  return { toolCalls, submitted, appended, programs, now: () => clock, advance, fire, bind: () => { bound = true; },
     need: (answer) => { needed = answer; },
     slowCheck() {
       let settle!: (value: boolean) => void;
@@ -336,6 +340,7 @@ try {
       () => { const t = Number(holds(f)[0]?.timeout); return Number.isFinite(t) && t > 0 && t <= 7_200_000; });
     await cell("  and nothing is submitted or appended to the conversation for it",
       () => f.submitted.length === 0 && f.appended.length === 0);
+    await cell("  on the CLI's Node, as every other helper", () => String(holds(f)[0]?.command).startsWith("'/node' ") && [...f.programs].join() === "/node");
     await f.fire("session.end", { reason: "other" });
   }
   {
@@ -357,6 +362,13 @@ try {
       holds(f).length >= 3 && Array.from({ length: holds(f).length - 1 }, (_, i) => stopped(f, task(i + 1))).every(Boolean));
     await cell("  and never stops the hold that is running now", () => !stopped(f, task(f.granted())));
     await cell("  and nothing is submitted or appended to the conversation across all three", () => f.submitted.length === 0 && f.appended.length === 0);
+    await f.fire("session.end", { reason: "other" });
+  }
+  {
+    const f = await fixture(ORCA, "/chat-node");
+    await connect(f, CONNECTED);
+    await cell("with a separate chat Node, the hold and every other helper run on it",
+      () => String(holds(f)[0]?.command).startsWith("'/chat-node' ") && [...f.programs].join() === "/chat-node");
     await f.fire("session.end", { reason: "other" });
   }
   {
