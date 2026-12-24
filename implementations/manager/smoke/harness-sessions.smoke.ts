@@ -526,6 +526,18 @@ try {
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
   cell("old clients: only the preservation and run-status inputs and the status, ps, inspect, run-status and show-persona outputs change, and new commands are additive",
     drifted.length === 0 && added.join(",") === "agent-apps,harness-sessions,set-limits", { drifted, added });
+  // Shipped revision 66, identical in published 0.224.7 and main a3c8c21f. These pins are the
+  // compatibility boundary revision 67 advances, not this branch's interim unshipped @66 document.
+  const shippedR66 = {
+    ps: "sha256:d5d9fbb35faf16c8f4ff7992dcf7d30bd6b25cd44c41f46985cde237279699b4",
+    inspect: "sha256:a3cda221ec4afbdf90578b619232bd5c4ab4af2872a12df1ad8cd7ef58ab0aa2",
+  } as const;
+  const ps67 = current.get("ps")?.outputDigest;
+  const inspect67 = current.get("inspect")?.outputDigest;
+  cell("revision 67 changes the closed ps and inspect row outputs from shipped revision 66",
+    managerClusterDocument().revision === 67 && typeof ps67 === "string" && typeof inspect67 === "string" &&
+      ps67 !== shippedR66.ps && inspect67 !== shippedR66.inspect,
+    { revision: managerClusterDocument().revision, shippedR66, current: { ps: ps67, inspect: inspect67 } });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
   cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined && launches.at(-1)?.resumeSource === undefined, { legacy, last: launches.at(-1) });
   const legacySeat = await call(launcher, "inspect", { name: "plainer" });
