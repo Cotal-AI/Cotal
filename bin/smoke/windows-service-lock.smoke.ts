@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import type { Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { mkSecretDir, writeSecretFile } from "@cotal-ai/core";
 import { connectPipe, listenPipe, windowsUserSid } from "@cotal-ai/seat";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
@@ -67,6 +70,26 @@ async function pipeFailure() {
       });
     } finally { closeSync(busy.fd); }
   } finally { listener.close(); holder.release(); }
+}
+
+async function uninstallWaitsForTheEnd() {
+  const home = join(root, "ending");
+  const paths = daemonPathsFor(home);
+  const task = serviceFixture(paths, home);
+  const daemon = spawn(process.execPath, [...oldExec, fileURLToPath(new URL("./fixtures/windows-ending-daemon.ts", import.meta.url)), home], { stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+  const ended = once(daemon, "exit");
+  let said = "";
+  daemon.stdout.setEncoding("utf8").on("data", (text: string) => { said += text; });
+  try {
+    await Promise.race([once(daemon.stdout, "data"), ended.then(() => { throw new Error("the ending service did not start"); })]);
+    return await withTaskScheduler(task, async scheduler => {
+      // The stand-in ends by itself, so Task Scheduler has nothing to end.
+      scheduler.instances = 0;
+      const outcome: unknown = await applyUninstall(paths, home).catch(error => error);
+      return { state: outcome instanceof Error ? outcome.message : (outcome as { state?: string }).state, busy: said.includes("busy"), exited: daemon.exitCode, present: scheduler.present,
+        receipt: existsSync(join(paths.state, "service-unit.json")) };
+    });
+  } finally { daemon.kill(); await ended; }
 }
 
 async function serializeWithStop() {
@@ -301,6 +324,8 @@ try {
     result => preservedFailedStart(result, ["/Run", "/DISABLE"]) && result.message.includes("fixture refused the native Run"));
   await cell("an unreadable enablement confirmation rolls back autostart before Run and preserves Stop", () => failedPersonStart("unreadable"),
     result => preservedFailedStart(result, ["/ENABLE", "/DISABLE"], 1) && result.message.includes("fixture could not read the task after enabling it"));
+  await cell("an uninstall waits while the ending service keeps its pipe busy, then removes its files", uninstallWaitsForTheEnd,
+    result => result.state === "removed" && result.busy && result.exited === 0 && !result.present && !result.receipt);
   await cell("s4-3/s5-7: Start, Restart, Uninstall and Move wait for the in-flight Stop lock", serializeWithStop, early => early.length === 0);
   await cell("s5-4: automatic activation does not ask a live daemon to stop or change its task", () => automaticActivation(home),
     result => !result.failed && result.activation !== "pending" && result.activation !== "ready" && result.stopRequests === 0

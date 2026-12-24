@@ -26,7 +26,7 @@ import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartTo
 import { codeSpan, CommandFailure, executionIdentity, homeCotalDir, isCommandFailure, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import { checkDir, daemonUnitName, daemonUserServiceEnv, EndpointRefusal, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "./endpoint.js";
-import { ClosedPeerRefusal, isDaemonConnectBusy, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
+import { ClosedPeerRefusal, isDaemonConnectBusy, isEndpointUnsettled, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
 import { excludeLifetime, processBirth, readLifetimeRecord, type DaemonPeerLifetime } from "./lifetime.js";
 import { darwinLaunchdJob, lockExclusiveNb, windowsUserSid } from "@cotal-ai/seat";
 import { encode, type DaemonResponse } from "./protocol.js";
@@ -1104,7 +1104,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); }
       catch (error) {
         if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") absent = true;
-        else if ((error as NodeJS.ErrnoException).code !== "ECONNRESET" && !(stopCommitted && isStoppingLifetime(error, owner))) throw error;
+        else if (!isEndpointUnsettled(error) && !(stopCommitted && isStoppingLifetime(error, owner))) throw error;
       }
       if (absent && processBirth(owner!.pid) !== owner!.start) break;
       if (Date.now() >= deadline) throw new Error("old daemon death and endpoint absence were not confirmed within 130s");
@@ -1364,7 +1364,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
         if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") absent = true;
         // A Linux probe can connect just before unlink and read the lifetime after release.
         // Reobserve a vanished path, but still require endpoint absence and process exit.
-        else if ((error as NodeJS.ErrnoException).code !== "ECONNRESET"
+        else if (!isEndpointUnsettled(error)
           && !(process.platform === "darwin" && error instanceof ClosedPeerRefusal)
           && !(process.platform === "linux" && socket && error instanceof EndpointRefusal && error.code === "PEER_NOT_LOCK_OWNER" && !existsSync(paths.socket))
           && !(process.platform === "win32" && stopCommitted && isStoppingLifetime(error, owner))) throw error;
