@@ -871,22 +871,35 @@ async function checkpointRoomVariants(broker: HostedAuthFixture, account: Hosted
 }
 
 async function checkpointDecoderTable(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 16, capacity: 8 });
+  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 64, capacity: 8 });
   try {
-    assert(f.pinnedStore);
-    await finishSave(f, 140);
+    assert(policyModule && f.pinnedStore);
+    const done = await f.register(person, "6", "team:eng", operation(140));
+    assert.equal((await decide(f, done, await pin(f))).kind, "stopped");
+    assert.equal((await f.read()).head.policy.revision, "7");
     const first = await f.register(person, "7", "team:eng", operation(141));
-    const second = await f.register(person, "7", "team:eng", operation(142));
-    for (const creator of [first, second]) {
-      await withholdAndDrain(f, "terminal", async () => { await decide(f, creator, await pin(f)); });
-    }
-    await forceCheckpoint(f);
+    const owner = "fixture-successor";
+    const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.writer, withExclusiveSelection: run => run(() => owner) });
+    const live = { ...f, authority: { ...f.authority, owner, store: other, relinquish: () => { f.placementAuthority.forgetOwner(owner); } } };
+    const second = await submitAs(live, "second-owner", operation(142), "7");
+    assert(second.kind === "registered");
+    await withholdAndDrain(f, "save", async () => { assert.equal((await decide(f, first, await pin(f))).kind, "unresolved"); });
+    const basis = await policyModule.pinChannelTagSpace(other);
+    await withholdAndDrain(live, "save", async () => { assert.equal((await decide(live, second, basis)).kind, "unresolved"); });
+    const bound = await openRequestLog({ ...f.openOptions, ...f.writer }), history = await readRequestLog(bound), snapshot = history.snapshot;
+    assert(snapshot);
+    assert.equal(await checkpointRequestLog(bound, history, { ...snapshot.head, fence: snapshot.head.fence + 1 },
+      { kind: "control", epoch: bound.epoch }), "moved");
     const entry = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
     assert(entry);
     const body = entry.json<RequestCheckpoint>(), incarnation = f.openOptions.incarnation;
     assert(decodeCheckpoint(encodeCheckpoint(body), incarnation));
-    const finished = body.head.registrations[first.key], openRow = body.rows[1], newest = body.rows.find(row => row.marker?.position === body.before.position);
-    assert(finished && openRow?.marker && newest?.marker);
+    const finishedRow = body.rows[0], openRow = body.rows[1], newest = body.rows[2];
+    const finished = body.head.registrations[finishedRow?.key ?? ""], openMarker = openRow?.marker, newestMarker = newest?.marker;
+    assert(finishedRow?.marker && finished && openRow && newest && openMarker && newestMarker);
+    assert.equal(openMarker.kind, "prepare-save");
+    assert.equal(newestMarker.kind, "prepare-save");
+    assert.equal(newestMarker.position, body.before.position);
     const mutations = [
       { ...body, before: { ...body.before, revision: null } },
       { ...body, before: { ...body.before, floor: body.before.floor + 1 } },
@@ -897,10 +910,10 @@ async function checkpointDecoderTable(broker: HostedAuthFixture, account: Hosted
         [first.key]: { ...finished, writer: null } } } },
       { ...body, head: { ...body.head, registrations: { ...body.head.registrations,
         [first.key]: { ...finished, extra: true } } } },
-      { ...body, rows: body.rows.map(row => row === openRow ? { ...row, marker: { ...openRow.marker, position: 1 } } : row) },
-      { ...body, rows: body.rows.map(row => row === openRow ? { ...row, marker: { ...openRow.marker, position: newest.marker.position } } : row) },
-      { ...body, rows: body.rows.map(row => row === openRow ? { ...row, marker: { ...openRow.marker, id: newest.marker.id } } : row) },
-      { ...body, rows: body.rows.map(row => row === newest ? { ...row, marker: { ...newest.marker, id: `${incarnation}:${randomUUID()}` } } : row) },
+      { ...body, rows: body.rows.map(row => row === openRow ? { ...row, marker: { ...openMarker, position: 1 } } : row) },
+      { ...body, rows: body.rows.map(row => row === openRow ? { ...row, marker: { ...openMarker, position: finishedRow.marker.position } } : row) },
+      { ...body, rows: body.rows.map(row => row === openRow ? { ...row, marker: { ...openMarker, id: finishedRow.marker.id } } : row) },
+      { ...body, rows: body.rows.map(row => row === newest ? { ...row, marker: { ...newestMarker, id: `${incarnation}:${randomUUID()}` } } : row) },
     ];
     for (const changed of mutations) assert.equal(decodeCheckpoint(encodeCheckpoint(changed as RequestCheckpoint), incarnation), undefined);
   } finally { await f.close(); }
@@ -1270,6 +1283,12 @@ async function checkpointNeverSent(broker: HostedAuthFixture, account: HostedAut
     assert(f.pinnedStore);
     for (let count = 0; count < 6; count++) await appendControl(f.pinnedStore);
     const before = (await f.manager.streams.info(f.stream)).state, nc = f.writer.nc, request = nc.request;
+    const append = f.authority.store.append, answers: ChannelTagAppendResult[] = [];
+    f.authority.store.append = async (snapshot, head) => {
+      const answer = await append(snapshot, head);
+      answers.push(answer);
+      return answer;
+    };
     let withheld = 0;
     nc.request = function(subject, data, options) {
       if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:") && withheld++ === 0) {
@@ -1278,7 +1297,8 @@ async function checkpointNeverSent(broker: HostedAuthFixture, account: HostedAut
       return request.call(this, subject, data, options);
     };
     try { assert.deepEqual(await submitAs(f, "never-sent", operation(151), "9007199254740993"), { kind: "silent" }); }
-    finally { nc.request = request; }
+    finally { nc.request = request; f.authority.store.append = append; }
+    assert.deepEqual(answers, ["unknown"]);
     assert.equal(withheld, 1);
     const after = (await f.manager.streams.info(f.stream)).state;
     assert.deepEqual({ first: after.first_seq, last: after.last_seq, messages: after.messages },
