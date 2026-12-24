@@ -281,11 +281,14 @@ export async function recoverStagedChannelTagWrite(pinned: PinnedChannelTagSpace
     const snapshot = await readCut(store);
     if (!snapshot || !store.historyProved(snapshot)) return "owed";
     const { head } = snapshot;
-    const row = head.registrations[ticket.key];
-    if (!row) {
-      return snapshot.revision > ticket.basis && !Object.values(head.registrations).some(candidate => candidate.attempt === ticket.attempt)
-        && await authority.close(head.space, ticket.key, ticket.attempt) ? "reconciled" : "owed";
+    const found = Object.entries(head.registrations).find(([, candidate]) => candidate.attempt === ticket.attempt);
+    if (!found) {
+      if (snapshot.revision <= ticket.basis) return "owed";
+      try { return await authority.close(head.space, ticket.key, ticket.attempt) === true ? "reconciled" : "owed"; }
+      catch { return "owed"; }
     }
+    const [foundKey, row] = found;
+    if (foundKey !== ticket.key) return "owed";
     if (row.attempt !== ticket.attempt || !row.writer || !isChannelTagTuple(row.input)) return "owed";
     const registered = await authority.intents(head.space, ticket.key, ticket.attempt);
     if (registered === "absent") return "reconciled";

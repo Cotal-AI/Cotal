@@ -4,7 +4,7 @@ import type { ChannelTagDecisionEvidence } from "./channel-tag-gates.js";
 import { isChannelTagName, isChannelTagValue } from "./channel-tag-input.js";
 import { isAgentId, isPersonId, nonempty, recordedTagActor, type AbandonedAppend, type ChannelTagEntryStore, type PersonId, type Registration, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
 import { isRuleId, tagPolicyRevision, type StoredTagTerminal } from "./channel-tag-terminal.js";
-import { appendRequestLog, ChannelTagStoreUnavailable, inspectRequestLog, logTime, openRequestLog, provisionRequestLog, readRequestLog,
+import { appendRequestLog, ChannelTagStoreUnavailable, inspectRequestLog, logTime, openRequestLog, provisionRequestLog, readRequestLog, registrationRoom,
   type RequestLogConnection, type RequestLogHistory } from "./channel-tag-log-broker.js";
 import { logChanges, rawTagPolicy } from "./channel-tag-log-records.js";
 import { ownsPreparedTerminal, publishPreparedTerminal, recoverRequestLog } from "./channel-tag-log-write.js";
@@ -93,36 +93,15 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
       }
       if (!store.historyProved(snapshot)) return "unavailable";
       const changes = logChanges(snapshot.head, head);
-      if (!changes && Object.keys(head.registrations).length === Object.keys(snapshot.head.registrations).length + 1) {
-        const capacity = snapshot.head.capacity;
-        if (typeof capacity === "number" && Number.isSafeInteger(capacity + 1)) {
-          const enlarged = { ...snapshot.head, capacity: capacity + 1 }, candidate = { ...head, capacity: capacity + 1 };
-          const over = logChanges(enlarged, candidate);
-          const change = over?.[0];
-          if (over?.length === 1 && change && !Object.hasOwn(snapshot.head.registrations, change[0])) {
-            const authority = decisionEvidence.gate6;
-            return authority ? removeForRegistration(bound, history, head, change[1], authority) : "unavailable";
-          }
-        }
-        return "unavailable";
-      }
       if (changes?.length === 0) return appendRequestLog(bound, history, head, { kind: "control", epoch: bound.epoch });
       if (changes?.length === 1) {
         const change = changes[0];
         if (!change) throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
         const [key, row] = change;
         if (!Object.hasOwn(snapshot.head.registrations, key)) {
-          const overCapacity = typeof snapshot.head.capacity !== "number"
-            || Object.keys(head.registrations).length > snapshot.head.capacity;
-          if (overCapacity) {
-            const authority = decisionEvidence.gate6;
-            return authority ? removeForRegistration(bound, history, head, row, authority) : "unavailable";
-          }
-          const direct = await appendRequestLog(bound, history, head,
-            { kind: "registration", epoch: bound.epoch, ref: row.attempt }, undefined, row);
-          if (direct !== "unavailable") return direct;
-          const authority = decisionEvidence.gate6;
-          return authority ? removeForRegistration(bound, history, head, row, authority) : "unavailable";
+          const room = registrationRoom(bound, history, head, row), authority = decisionEvidence.gate6;
+          return room === "full" ? authority ? removeForRegistration(bound, history, head, row, authority) : "unavailable"
+            : appendRequestLog(bound, history, head, { kind: "registration", epoch: bound.epoch, ref: row.attempt }, undefined, row);
         }
         if (row.terminal && row.terminal.kind !== "stored") {
           const result = await publishPreparedTerminal(bound, history, head, key, row, false, historyProved);

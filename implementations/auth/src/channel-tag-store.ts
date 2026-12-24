@@ -129,14 +129,7 @@ export function registrationAudit(value: unknown): value is RegistrationAudit {
 
 /** Read the broker's UTC creation text without reducing its nanosecond fraction through `Date`. */
 export function auditCreated(value: unknown): value is string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/.test(value)) return false;
-  const [date, time] = value.split("T"), [year, month, day] = date?.split("-").map(Number) ?? [],
-    [hour, minute, seconds] = time?.slice(0, 8).split(":").map(Number) ?? [];
-  if (year === undefined || year < 1 || month === undefined || month < 1 || month > 12 || day === undefined || day < 1) return false;
-  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0), days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  const maximum = days[month - 1];
-  return maximum !== undefined && day <= maximum && hour !== undefined && hour < 24
-    && minute !== undefined && minute < 60 && seconds !== undefined && seconds < 60;
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/.test(value);
 }
 
 export function decodeRegistrationHead(bytes: Uint8Array, space: string, revision: number): RegistrationSnapshot | undefined {
