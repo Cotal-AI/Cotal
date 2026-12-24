@@ -196,13 +196,14 @@ The app-server has no method that lists or runs Codex's other slash commands or 
 any other `command` name is refused as `not-found`. The `model` entry is a bounded native adapter,
 not text sent to Codex's composer.
 
-The host lists `permissions` when the launch allows at least one permission setting to change. Give
-it one setting and value, such as `approval-policy on-request` or `sandbox read-only`. The connector
-checks the value against the launch's `fixedOptions`, then sends `thread/settings/update` for this
-thread. Codex reports the updated setting to every attached client, and the next turn uses it. The
-command waits in the command queue while a turn runs. A value the launch did not allow is refused
-before the write. The command does not open the TUI's permissions panel. After an app-server
-restart, the host reapplies the setting before the resumed thread runs another turn.
+The host lists `permissions` when the launch allows an approval policy or sandbox value other than
+the one the thread runs. Give it one setting and value, such as `approval-policy on-request` or
+`sandbox read-only`. The connector checks the value against the launch's `fixedOptions`, then sends
+`thread/settings/update` for this thread. Codex reports the updated setting to every attached client,
+and the next turn uses it. The command waits in the command queue while a turn runs. A value the
+launch did not allow is refused before the write. The command does not open the TUI's permissions
+panel. After an app-server restart, the host reapplies the setting before the resumed thread runs
+another turn.
 
 ## Model reporting
 

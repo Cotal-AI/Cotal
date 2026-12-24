@@ -20,7 +20,7 @@ import { AppServerRpcError, CompactRefused, type AppServerDriver, type CodexSkil
 import { listModelChoices } from "./model-choices.js";
 import { switchModel } from "./model-switch.js";
 import { codexNative, type NativeHost } from "./native.js";
-import { codexOptionDispatcher, type SettingsHost } from "./options.js";
+import { codexOptionDispatcher, codexWideningOptions, type SettingsHost } from "./options.js";
 import { APPROVAL_VALUES, SANDBOX_VALUES, settingsWrite, writeRefusal, type CodexWideningId, type FixedPolicy } from "./fixed-options.js";
 import { codexSkillEntries, enabledSkills } from "./skills.js";
 import { codexSteer, type CodexSteerHost } from "./steer.js";
@@ -113,8 +113,9 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
     targets: new Set(["skill", "command"]),
     startsTurn: ({ target, name }) => target !== "command" || (name !== CODEX_MODEL.name && name !== CODEX_PERMISSIONS.name),
     async list(): Promise<CommandEntry[]> {
-      const permissionsWritable = policy.policed === undefined
-        && ((policy.fixed?.["approval-policy"]?.length ?? 0) > 0 || (policy.fixed?.sandbox?.length ?? 0) > 0);
+      const settings = host().threadSettings;
+      const permissionsWritable = policy.policed === undefined && settings !== undefined
+        && codexWideningOptions(settings, policy).some((option) => option.locked === undefined);
       return [CODEX_COMPACT, ...(policy.policed === undefined ? [CODEX_MODEL] : []), ...(permissionsWritable ? [CODEX_PERMISSIONS] : []), ...codexSkillEntries(await host().listSkills())];
     },
     async dispatch({ target, name, args }) {
