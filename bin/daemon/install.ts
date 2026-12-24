@@ -46,7 +46,8 @@ import { removeAllServiceRecords } from "./service-records.js";
 import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
 import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { presenceRounds } from "./install-presence-observe.js";
-import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLocked } from "./install-source-edit.js";
+import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLocked, UNFINISHED_MOVE } from "./install-source-edit.js";
+import type { RetainedMoveReview } from "./retained-service-move.js";
 import { finishServiceRemoval, planInterruptedRemoval as planRemoval, recordServiceRemoval, resumeInterruptedRemoval } from "./install-removal.js";
 import { finishNativeInstall, installNativeSource, pendingNativeInstall, resumeNativeInstall } from "./install-native-intent.js";
 
@@ -252,7 +253,9 @@ function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">, stopPeer?: Dae
   const peerOwnsLock = otherOwner && stopPeer?.pid === held.owner.pid && Boolean(held.owner.start)
     && (process.platform === "linux" ? held.owner.start === stopPeer.birth
       : held.owner.start === processStartToken(stopPeer.pid) && processBirth(stopPeer.pid) === stopPeer.birth);
-  if ((otherOwner && !peerOwnsLock) || readServiceRepair(paths.state) || readSourceEdit(paths.state) || (process.platform === "linux" && readServiceRepair(paths.state, servicePolicyRepairFile(paths.state)))) throw new CommandFailure("refused", "CONFLICT", "the daemon service has an unfinished repair; run `cotal daemon status` to finish it");
+  const sourceEdit = readSourceEdit(paths.state);
+  if (sourceEdit?.retainedMove) throw new CommandFailure("refused", "CONFLICT", UNFINISHED_MOVE, { remedy: "Run `cotal daemon repair` to finish or undo the move." });
+  if ((otherOwner && !peerOwnsLock) || readServiceRepair(paths.state) || sourceEdit || (process.platform === "linux" && readServiceRepair(paths.state, servicePolicyRepairFile(paths.state)))) throw new CommandFailure("refused", "CONFLICT", "the daemon service has an unfinished repair; run `cotal daemon status` to finish it");
   if (startupRecovery === "observe" && process.platform === "linux" && lstatSync(startupRecoveryParkedReceiptFile(paths), { throwIfNoEntry: false })) throw new CommandFailure("refused", "CONFLICT", "the daemon service is recovering an interrupted update; retry once startup recovery finishes");
   if (startupRecovery !== "observe" && !otherOwner && process.platform === "linux") restoreParkedStartupReceipt(paths, startupRecovery);
   return peerOwnsLock;
@@ -1216,6 +1219,7 @@ interface UninstallResult extends UninstallPlan {
 }
 
 export interface MoveResult {
+  readonly heldSpaces?: readonly string[];
   readonly state: "moved";
   readonly unit: string;
   /** The other installation's entry the service ran before the move. */
@@ -1399,7 +1403,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
  * removed and before this one is published leaves no unit; the next Repair finds the service not
  * set up and offers to set it up.
  */
-export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string }, report?: (detail: string) => void): Promise<MoveResult> {
+export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string; retain?: RetainedMoveReview }, report?: (detail: string) => void): Promise<MoveResult> {
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try {
     const before = recordedUnit(paths, daemonHome, nativeRun, false);
@@ -1408,6 +1412,7 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
     const identity = recordedDaemonIdentity(before);
     if (identity.same) throw changed("the background service already belongs to this installation");
     if (identity.installed !== expected.from) throw changed("the background service changed since it was checked");
+    if (expected.retain) return await moveLinuxServiceInPlace(paths, daemonHome, before.receipt, identity.installed, expected.version, expected.retain);
     const previous = { receipt: readFileSync(unitReceiptFile(paths)), source: readFileSync(before.receipt.unitPath), parsed: before.receipt, plan: before.plan, service: before.service };
     let spaces: string[] = [];
     try { const status = await queryDaemon({ paths }); if (status.ok) spaces = (status.result.managers ?? []).filter(manager => manager.state !== "stopped").map(manager => manager.space); }
@@ -1434,6 +1439,21 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
     }
     return { state: "moved", unit, from: identity.installed, spaces };
   } finally { lock?.release(); }
+}
+
+async function moveLinuxServiceInPlace(paths: DaemonPaths, home: string | undefined, receipt: UnitReceipt, from: string, version: string, review: RetainedMoveReview): Promise<MoveResult> {
+  if (process.platform !== "linux") throw new Error("This service cannot move its hosted Managers in place");
+  // Loaded here: the launch check runs this module in a worker, and the move's own imports reach the whole program.
+  const { moveRetainingManagers, retainedMoveRestored } = await import("./retained-service-move.js");
+  const moved = await moveRetainingManagers(paths, home, receipt, () => {
+    const node = linuxServiceNodePath(paths.state);
+    retainLinuxServiceNode(paths.state, node);
+    const rendered = renderDaemonUnit(dirname(receipt.unitPath), home, undefined, node);
+    if (rendered.unit !== receipt.unit || rendered.unitPath !== receipt.unitPath) throw new Error("The new background service definition names a different service.");
+    return rendered.bytes;
+  }, review, version);
+  if (moved.restored) throw retainedMoveRestored(moved.held);
+  return { state: "moved", unit: receipt.unit, from, spaces: moved.spaces, ...(moved.held.length ? { heldSpaces: moved.held } : {}) };
 }
 
 export async function answeringAt(paths: DaemonPaths, version: string | undefined, timeoutMs: number): Promise<void> {

@@ -37,6 +37,7 @@ import { CHOOSE_ACCOUNT, loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { confirmStart, watchStartExit } from "./start-confirmation.js";
 import { holdStopRequests } from "./stop-requests.js";
+import { holdUpdateForRetainStop } from "./retain-admission.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation, runningHeldSentence } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstallFrom, planUninstall, planUninstallCommand, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
@@ -912,6 +913,7 @@ async function serve(args: ParsedArgs): Promise<void> {
   if (runtimeNotice) process.stderr.write(`daemon: ${runtimeNotice}\n`);
   let running;
   let updates: ReturnType<typeof automaticUpdates> | undefined;
+  const retainUpdate = holdUpdateForRetainStop(() => updates);
   let owned = false;
   let ownershipPending = process.env.COTAL_DAEMON_NATIVE_SERVICE === "1";
   let provenance = new AbortController();
@@ -947,6 +949,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     running = await serveDaemon({ paths, updateCheck: async () => { if (!updates) throw new Error("Update controller is starting."); return updates.check(); }, updateStatus: () => updates?.status() ?? { current: binVersion(), automatic: false, failures: 0, lastResult: "starting" }, version: binVersion(), peerUid, stopAllowed,
       ...(nativeWorker && ownerUnit && entry ? { worker: (opts, machineHome, services, notify) => nativeWorker.createWorkerOwner({ opts, machineHome, services, notify, ownerUnit, logicalEntry: entry }) } : {}),
       ...(runtimeNotice ? { runtimeNotice } : {}),
+      ...(!(nativeWorker && ownerUnit && entry) ? { holdRetainStopUpdate: retainUpdate.hold } : {}),
       independentManagerUnits: nativeLaunchd || process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" || nativeLinux,
       ...(process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" ? { admit: () => admitWindowsNativeDaemon(paths, home) } : {}),
       log: (l) => process.stderr.write(`${l}\n`), ...(home !== undefined ? { sessionDir: home } : {}) });
@@ -982,7 +985,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     let recoveryBusy = false;
     if (observedLiveUpdater) {
       recoveryTimer = setInterval(() => {
-        if (closed || recoveryBusy) return;
+        if (closed || recoveryBusy || retainUpdate.held()) return;
         const watched = readUpdateRecoveryState();
         if (isDamagedUpdateRecord(watched)) { clearInterval(recoveryTimer); process.stderr.write(`daemon: ${unverifiedUpdateRecord}\n`); return; }
         const record = watched.kind === "valid" ? watched.record : undefined;
@@ -1033,7 +1036,7 @@ async function serve(args: ParsedArgs): Promise<void> {
         await updates?.close();
         await running.close(retainManagers);
         resolve();
-      }, (line) => process.stderr.write(`${line}\n`), (version, reason, meta) => running.generationPending(version, reason, meta), () => owned, workflowWait);
+      }, (line) => process.stderr.write(`${line}\n`), (version, reason, meta) => running.generationPending(version, reason, meta), () => owned, workflowWait, retainUpdate.held);
     });
     const stop = () => { closed = true; clearInterval(recoveryTimer); provenance.abort(); stopWatching(); void updates!.close().then(() => running.close(nativeLaunchd)).then(resolve, reject); };
     void running.stopped.then(stop, reject);

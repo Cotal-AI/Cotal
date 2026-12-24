@@ -11,6 +11,7 @@ import type { DaemonResponse, RegisterResult, ServiceConnectionResult } from "./
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { ServiceConnections } from "./service.js";
 import type { ObserveWrite } from "./write-observation.js";
+import { RetainStopBusy } from "./retain-admission.js";
 
 export function readWorkerTicket(unit: string, version: string): WorkerLaunchTicket {
   const nonce = process.env.COTAL_DAEMON_WORKER_NONCE;
@@ -128,7 +129,8 @@ export function managerStartAdmissions(send: (frame: WorkerToOwner) => boolean, 
   };
 }
 
-function workerControl(worker: Worker, version: string, startUpdates: () => void, pauseUpdates: () => Promise<void>, setToken: (token: string | undefined) => void, writes: ReadonlySet<Promise<void>>) {
+function workerControl(worker: Worker, version: string, startUpdates: () => void, pauseUpdates: () => Promise<void>, setToken: (token: string | undefined) => void, writes: ReadonlySet<Promise<void>>, holdUpdates?: () => () => void) {
+  let releaseChanges: (() => Promise<void>) | undefined;
   return async (method: string, args: unknown[]) => {
     switch (method) {
       case "preflight": return worker.preflight();
@@ -152,6 +154,32 @@ function workerControl(worker: Worker, version: string, startUpdates: () => void
         setToken(args[0]); worker.resume(); startUpdates(); return;
       }
       case "snapshot": return worker.snapshotStatus(args[0] === true);
+      case "retain-hold-changes": {
+        if (!holdUpdates || releaseChanges) throw new Error("Worker handover admission is unavailable");
+        let releaseUpdates: (() => void) | undefined;
+        try {
+          releaseUpdates = holdUpdates();
+          const release = await worker.holdRetainStopChanges();
+          releaseChanges = async () => { try { await release(); } finally { releaseUpdates!(); } };
+          return { held: true };
+        } catch (error) {
+          releaseUpdates?.();
+          if (error instanceof RetainStopBusy) return { busy: error.activity };
+          throw error;
+        }
+      }
+      case "retain-release-changes": {
+        const release = releaseChanges;
+        releaseChanges = undefined;
+        worker.abortHostedHandoff();
+        await release?.();
+        return;
+      }
+      case "retain-prepare": return worker.prepareHostedHandoff();
+      case "retain-verify": return worker.verifyHeldHandoff();
+      case "retain-hold-seats": return worker.holdHandoffSeats();
+      case "retain-release-seats": return worker.releaseHandoffSeats();
+      case "retain-abort": return worker.abortHostedHandoff();
       case "cancel-login": return worker.cancelLogin(String(args[0]));
       case "cancel-agent-app-sign-in": return worker.cancelAgentAppSignIn(String(args[0]));
       case "seats": return worker.generationSeats();
@@ -167,6 +195,7 @@ function workerControl(worker: Worker, version: string, startUpdates: () => void
 export async function serveWorkerProcess(opts: ServeOptions, home: string, ticket: WorkerLaunchTicket, lifecycle: {
   start: (worker: Worker, activate: (version: string) => Promise<void>, observeDiskFull: ObserveWrite, verifyOwner: () => Promise<boolean>) => void;
   pause: () => Promise<void>;
+  holdRetainStop?: () => () => void;
 }): Promise<void> {
   const path = workerSocketPath(opts.paths.socket);
   const owner = readLifetimeRecord(opts.paths.lock);
@@ -203,7 +232,7 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
         services: proxy.services, diskFull, counters, notifyStatusWatchers: notify, deferWithdrawals: true,
         control: async (space, launch, frame) => await call("manager", [token, space, launch, frame]) as Record<string, unknown>,
       });
-      invoke = workerControl(worker, ticket.version, () => { lifecycle.start(worker!, async version => { await call("replace", [token, version]); }, diskFull.observe, verifyOwner); }, lifecycle.pause, value => { token = value; }, writes);
+      invoke = workerControl(worker, ticket.version, () => { lifecycle.start(worker!, async version => { await call("replace", [token, version]); }, diskFull.observe, verifyOwner); }, lifecycle.pause, value => { token = value; }, writes, lifecycle.holdRetainStop);
       await call("initialized", []);
     };
     const channel = workerChannel(socket, raw => {

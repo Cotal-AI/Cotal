@@ -1816,6 +1816,7 @@
     "smoke:auto-update-cache": "tsx bin/smoke/auto-update-cache.smoke.ts",
     "smoke:auto-update-linux-timeout": "tsx bin/smoke/auto-update-linux-timeout.smoke.ts",
     "smoke:manager-unit-supervisor:live": "pnpm --filter @cotal-ai/seat --filter cotal-ai build && tsx bin/smoke/manager-unit-supervisor-live.smoke.ts",
+    "smoke:daemon-move-keeps-agents": "pnpm --filter @cotal-ai/seat --filter cotal-ai build && tsx bin/smoke/daemon-move-keeps-agents.smoke.ts",
     "smoke:auto-update-windows": "tsx bin/smoke/auto-update-windows.smoke.ts",
     "smoke:auto-update-handoff-timeout": "tsx bin/smoke/auto-update-handoff-timeout.smoke.ts",
     "smoke:windows-service-lock": "tsx bin/smoke/windows-service-lock.smoke.ts",
