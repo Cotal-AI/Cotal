@@ -48,7 +48,7 @@ import {
   type ModelSelection, type RemoteEndpoint, type ServerRequest, type ThreadItem, type TurnStatus,
 } from "./app-server-contract.js";
 import { WRITABLE_TUI_SETTINGS } from "./native-rows.js";
-import { LateReplies, restoreWidening } from "./late-settings.js";
+import { LateReplies } from "./late-settings.js";
 export * from "./app-server-contract.js";
 
 /** Non-secret launch attribution variables a seat's shell needs for `cotal stop --self` and
@@ -308,6 +308,8 @@ export class AppServerDriver extends EventEmitter {
   private chosenMode?: CodexCollaborationMode;
   /** The approval policy and sandbox the owner chose, by option id, sent again to a restarted thread. */
   private readonly chosenWidening = new Map<string, Record<string, unknown>>();
+  /** Permission writes sent without their own definitive answer, by option id. */
+  private readonly pendingWidening = new Map<string, object>();
   /** Why a thread that started on these settings may not run, set by the host from the seat's
    *  launch (fixed-options.ts). Checked on every start, so a restart is held to it too. */
   startGuard?: (settings: CodexThreadSettings) => string | undefined;
@@ -596,22 +598,31 @@ export class AppServerDriver extends EventEmitter {
 
   /** Write one thread permission, keep it for restart, and report a late reply to its lane record. */
   async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[], lifecycle?: OptionWriteLifecycle): Promise<void> {
-    if (!this.threadId) throw new Error("thread not started");
-    const choices = remember === undefined ? [] : Array.isArray(remember) ? remember : [remember], prior = choices.map(({ id }) => [id, this.chosenWidening.get(id)] as const);
-    for (const choice of choices) this.chosenWidening.set(choice.id, choice.fields);
+    if (!this.threadId) {
+      lifecycle?.settled();
+      throw new AppServerNotRunningError();
+    }
+    const choices = remember === undefined ? [] : Array.isArray(remember) ? remember : [remember];
+    const token = {};
+    for (const choice of choices) this.pendingWidening.set(choice.id, token);
+    const settle = (confirmed: boolean): void => {
+      for (const choice of choices) {
+        if (this.pendingWidening.get(choice.id) !== token) continue;
+        this.pendingWidening.delete(choice.id);
+        if (confirmed) this.chosenWidening.set(choice.id, choice.fields);
+      }
+      lifecycle?.settled();
+    };
     try {
       await this.request("thread/settings/update", { threadId: this.threadId, ...fields }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => {
-        if (error) restoreWidening(this.chosenWidening, choices, prior);
-        lifecycle?.settled();
+        settle(!error);
       } });
-      lifecycle?.settled();
+      settle(true);
     } catch (e) {
       if (e instanceof AppServerNotRunningError) {
-        restoreWidening(this.chosenWidening, choices, prior);
-        lifecycle?.settled();
+        settle(false);
       } else if (e instanceof AppServerRpcError) {
-        restoreWidening(this.chosenWidening, choices, prior);
-        lifecycle?.settled();
+        settle(false);
       } else lifecycle?.unknown();
       throw e;
     }
@@ -620,6 +631,8 @@ export class AppServerDriver extends EventEmitter {
   /** Reapply the owner's permission choices before a restarted thread runs. */
   private async reapplyWidening(threadId: string): Promise<void> {
     for (const [id, fields] of this.chosenWidening) {
+      // An unanswered write owns this setting until its own answer or a different runtime.
+      if (this.pendingWidening.has(id)) continue;
       try {
         await this.request("thread/settings/update", { threadId, ...fields });
       } catch (e) {

@@ -48,10 +48,12 @@ function onMessage(msg) {
   if (msg.method === "initialize") {
     reply(msg.id, { userAgent: "fake-fixed" });
     notify("mcpServer/startupStatus/updated", { name: "cotal", status: "ready" });
-  } else if (msg.method === "thread/start") {
+  } else if (msg.method === "thread/start" || msg.method === "thread/resume") {
     const forced = process.env.FAKE_START ? JSON.parse(process.env.FAKE_START) : {};
-    thread.approval = forced.approvalPolicy ?? msg.params?.approvalPolicy ?? "never";
-    thread.sandbox = forced.sandbox ?? KEBAB[msg.params?.sandbox] ?? "workspaceWrite";
+    if (msg.method === "thread/start") {
+      thread.approval = forced.approvalPolicy ?? msg.params?.approvalPolicy ?? "never";
+      thread.sandbox = forced.sandbox ?? KEBAB[msg.params?.sandbox] ?? "workspaceWrite";
+    }
     reply(msg.id, { thread: { id: THREAD }, model: "fake-model", reasoningEffort: null, approvalPolicy: thread.approval, sandbox: { type: thread.sandbox } });
   } else if (msg.method === "thread/settings/update") {
     const p = msg.params ?? {};

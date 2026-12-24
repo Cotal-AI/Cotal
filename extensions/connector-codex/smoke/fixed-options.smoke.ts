@@ -582,6 +582,66 @@ try {
       await driver.stop();
     }
   }
+  for (const timing of ["before-bound", "after-bound"] as const) {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    const lane = new OptionLane({ runtime: { id: `fixed-options-crash-${timing}`, startedAt: 1 } });
+    let detach: (() => void) | undefined;
+    const holdPath = `${LOG}.hold-settings`;
+    try {
+      await driver.start();
+      detach = lane.attach(codexCommands(() => driver, undefined, undefined, policy).options);
+      writeFileSync(holdPath, "");
+      const before = updates().length;
+      const firstPending = lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
+      await until(() => updates().length === before + 1);
+      const first = timing === "after-bound" ? await firstPending : undefined;
+      const closed = new Promise((resolve) => driver.once("closed", resolve));
+      writeFileSync(`${LOG}.crash`, "");
+      await closed;
+      const ended = first ?? await firstPending;
+      rmSync(holdPath, { force: true });
+      await driver.start("t_fixed");
+      await driver.listSkills();
+      const restartWrites = updates().slice(before + 1);
+      const read = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
+      const approval = read.ok && read.data.supported ? read.data.options.find((option) => option.id === "approval-policy") : undefined;
+      check(`a permission write lost ${timing === "before-bound" ? "before" : "after"} its bound stays unsettled and is not replayed after restart`,
+        !ended.ok && ended.code === "internal" && ended.outcome === "unknown"
+        && approval?.unsettled === "on-request" && restartWrites.every((write) => write?.approvalPolicy === undefined),
+        [ended, read, restartWrites]);
+    } finally {
+      rmSync(holdPath, { force: true });
+      detach?.();
+      await driver.stop();
+    }
+  }
+  {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    const lane = new OptionLane({ runtime: { id: "fixed-options-restart-window", startedAt: 1 } });
+    let detach: (() => void) | undefined;
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      detach = lane.attach(commands.options);
+      await driver.stop();
+      const setOption = await lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
+      const permissions = await runCommand(createCommandLane(commands, () => {}), "approval-policy on-request");
+      await driver.start("t_fixed");
+      await driver.listSkills();
+      const after = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
+      const approval = after.ok && after.data.supported ? after.data.options.find((option) => option.id === "approval-policy") : undefined;
+      const fresh = await lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
+      check("permission writes in a restart window are proved unsent and leave no record",
+        !setOption.ok && setOption.code === "unimplemented" && setOption.outcome === "not-executed"
+        && permissions.kind === "refused" && permissions.code === "failed-precondition"
+        && approval?.unsettled === undefined && fresh.ok, [setOption, permissions, after, fresh]);
+    } finally {
+      detach?.();
+      await driver.stop();
+    }
+  }
 } finally {
   clearInterval(keepAlive);
   rmSync(dir, { recursive: true, force: true });
