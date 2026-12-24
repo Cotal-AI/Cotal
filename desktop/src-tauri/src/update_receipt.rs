@@ -42,6 +42,8 @@ pub fn not_confirmed(target: &str) -> ServiceRecord {
 pub enum Seen {
     /// The service answered on the target version.
     Answered,
+    /// The read was refused because no background service is set up on this computer, so there is none to wait for.
+    NotSetUp,
     /// A read was sent and nothing answered: it failed or timed out.
     Silent,
     /// A service answered, on another version. It is still the old one, which may be waiting on purpose for running agents,
@@ -51,6 +53,16 @@ pub enum Seen {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step { ReadAgain, Record, Done }
 
+/// What a status frame showed about the service on `target`. The bridge marks a refusal with `installed: false` only when it
+/// found no service on this computer; any other refusal says nothing about that, so it counts as silence.
+pub fn seen(frame: &serde_json::Value, target: &str) -> Seen {
+    if frame["ok"].as_bool() == Some(true) {
+        return if frame["result"]["version"].as_str() == Some(target) { Seen::Answered } else { Seen::OtherVersion };
+    }
+    let error = &frame["error"];
+    if error["code"].as_str() == Some("NOT_RUNNING") && error["detail"]["installed"].as_bool() == Some(false) { Seen::NotSetUp } else { Seen::Silent }
+}
+
 /// Whether the deadline has come. No usable deadline counts as come, so a start-up with an unusable time reads once and records.
 pub fn deadline_come(now_ms: u64, until_ms: Option<u64>) -> bool {
     until_ms.map_or(true, |until| now_ms >= until)
@@ -59,7 +71,7 @@ pub fn deadline_come(now_ms: u64, until_ms: Option<u64>) -> bool {
 /// What to do after a read. The wait ends at the deadline whatever a single read did.
 pub fn after_read(seen: Seen, now_ms: u64, until_ms: Option<u64>) -> Step {
     match seen {
-        Seen::Answered => Step::Done,
+        Seen::Answered | Seen::NotSetUp => Step::Done,
         _ if !deadline_come(now_ms, until_ms) => Step::ReadAgain,
         Seen::Silent => Step::Record,
         Seen::OtherVersion => Step::Done,
@@ -364,6 +376,26 @@ mod tests {
         assert_eq!(after_read(Seen::OtherVersion, 999, Some(1_000)), Step::ReadAgain);
         assert_eq!(after_read(Seen::OtherVersion, 1_000, Some(1_000)), Step::Done);
         assert_eq!(after_read(Seen::OtherVersion, 0, None), Step::Done);
+    }
+    #[test]
+    fn a_computer_with_no_service_set_up_ends_the_wait_with_no_record() {
+        let refused = |code: &str, detail: serde_json::Value| serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":code,"message":"not running","detail":detail}});
+        assert_eq!(seen(&refused("NOT_RUNNING", serde_json::json!({"installed":false})), "0.198.0"), Seen::NotSetUp);
+        for (now, until) in [(0, Some(1_000)), (9_000, Some(1_000)), (0, None)] {
+            assert_eq!(after_read(Seen::NotSetUp, now, until), Step::Done, "at {now} with {until:?}");
+        }
+        for frame in [
+            refused("NOT_RUNNING", serde_json::json!({"installed":true})),
+            refused("NOT_RUNNING", serde_json::json!({"installed":true,"stopped":"by-you"})),
+            refused("NOT_RUNNING", serde_json::Value::Null),
+            refused("NOT_ANSWERING", serde_json::json!({"installed":false})),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(seen(&frame, "0.198.0"), Seen::Silent, "{frame}");
+        }
+        let answer = serde_json::json!({"ok":true,"result":{"version":"0.198.0"}});
+        assert_eq!(seen(&answer, "0.198.0"), Seen::Answered);
+        assert_eq!(seen(&answer, "0.198.1"), Seen::OtherVersion);
     }
     #[test]
     fn an_unusable_deadline_reads_once_and_records_at_once() {
