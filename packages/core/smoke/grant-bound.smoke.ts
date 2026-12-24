@@ -384,6 +384,12 @@ console.log("capabilities");
   const art = names(over(evidence({ capabilities: ["spawn", "run"] }), { capabilities: ["artifacts"] }));
   ok("artifacts from a spawner without it is refused, even one holding spawn and run", same(art, ["capabilities:artifacts"]), art);
   ok("artifacts from an artifacts holder is within", over(evidence({ capabilities: ["artifacts"] }), { capabilities: ["artifacts"] }).length === 0);
+  ok("artifacts-read from an artifacts holder is within", over(evidence({ capabilities: ["artifacts"] }), { capabilities: ["artifacts-read"] }).length === 0);
+  ok("artifacts-read from an artifacts-read holder is within", over(evidence({ capabilities: ["artifacts-read"] }), { capabilities: ["artifacts-read"] }).length === 0);
+  const wider = names(over(evidence({ capabilities: ["artifacts-read"] }), { capabilities: ["artifacts"] }));
+  ok("artifacts from an artifacts-read holder is refused", same(wider, ["capabilities:artifacts"]), wider);
+  const none = names(over(evidence({ capabilities: ["spawn", "run"] }), { capabilities: ["artifacts-read"] }));
+  ok("artifacts-read from a spawner with neither token is refused", same(none, ["capabilities:artifacts-read"]), none);
 }
 
 console.log("ceiling modes");
@@ -549,6 +555,8 @@ console.log("endpoints");
 console.log("token rule (ledger)");
 ok("spawn is within run", capabilityWithin(["run"], "spawn"));
 ok("run is not within spawn", !capabilityWithin(["spawn"], "run"));
+ok("artifacts-read is within artifacts", capabilityWithin(["artifacts"], "artifacts-read"));
+ok("artifacts is not within artifacts-read", !capabilityWithin(["artifacts-read"], "artifacts"));
 ok("role:<r> needs the same token", capabilityWithin(["role:a"], "role:a") && !capabilityWithin(["role:a"], "role:b"));
 ok("a token the parent lists is within, the ledger's open vocabulary included", capabilityWithin(["supervise"], "supervise"));
 ok("a token the parent does not list is not within", !capabilityWithin(["spawn"], "supervise"));

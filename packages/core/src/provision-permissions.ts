@@ -5,7 +5,7 @@ import { lowerCallForbids } from "./call-forbid.js";
 import { observerPermissions } from "./provision-observer-permissions.js";
 import { spacePrefix, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
 import { LIVENESS_PLANES } from "./liveness.js";
-import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow } from "./endpoint-grants.js";
+import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, artifactsReadCallerCapabilities, mayFetchArtifacts, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow } from "./endpoint-grants.js";
 import { epcStreamName } from "./endpoint-binding.js";
 import { assertGeneration, epCallerReplyFilter, AUTH_ENDPOINT, EP_CMD_RETIRE_LIFECYCLE, type EpCaller } from "./endpoint-subjects.js";
 import { acceptedReadGrant, issuedHorizon } from "./issued-authority.js";
@@ -144,12 +144,13 @@ export function capabilityRole(token: string): string | undefined {
   return ROLE_CAPABILITY.exec(token)?.[1];
 }
 
-/** The `artifacts` capability (A1, draft): the `artifacts` endpoint's request rows, for an agent
- *  minted with this token only, appended without duplicates. The baseline never carries them, so a
+/** The `artifacts` capability (A1, draft): the `artifacts` endpoint's request rows, or with
+ *  `artifacts-read` alone the two that open a file. For an agent minted with one of the tokens only, appended without duplicates. The baseline never carries them, so a
  *  credential without the token is byte-identical to one minted before the endpoint existed. */
 function addArtifactsCapabilityRows(space: string, opts: MintOpts, caller: EpCaller, pub: string[], sub: string[]): void {
-  if (!opts.capabilities?.includes(ARTIFACTS_CAPABILITY)) return;
-  const rows = epCallerGrantRows(space, artifactsCallerCapabilities(), caller);
+  if (!mayFetchArtifacts(opts.capabilities)) return;
+  const all = opts.capabilities!.includes(ARTIFACTS_CAPABILITY);
+  const rows = epCallerGrantRows(space, all ? artifactsCallerCapabilities() : artifactsReadCallerCapabilities(), caller);
   for (const p of rows.pub) if (!pub.includes(p)) pub.push(p);
   for (const s of rows.sub) if (!sub.includes(s)) sub.push(s);
 }

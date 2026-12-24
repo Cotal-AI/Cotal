@@ -176,7 +176,7 @@ const ANNOTATIONS = {
   cotal_artifact_fetch: {
     effect: "saves a file in your workspace",
     availability:
-      "capability-gated: only for personas declaring `capabilities: [artifacts]`, with no open-mode exception, since open mode serves no [artifacts](artifacts.mdx) endpoint. A session started outside a manager has no workspace root, so the tool refuses there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
+      "capability-gated: only for personas declaring `artifacts` or `artifacts-read` in `capabilities`, with no open-mode exception, since open mode serves no [artifacts](artifacts.mdx) endpoint. A session started outside a manager has no workspace root, so the tool refuses there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts` or `artifacts-read`",
     notes:
       "The file lands at `<workspace>/.cotal/attachments/<hex>/<name>`, where `<hex>` is the digest without its `sha256:` prefix and `<name>` is the artifact's name reduced to one safe file name. The workspace is the root the manager launched you in, usually your project folder. For a chat it is the Cotal home, `~/.cotal`. The attachments folder carries its own `.gitignore`, so `git add -A` does not pick up fetched files. Fetching the same artifact again writes the same file. An image of up to 2 MiB comes back as an image in Claude Code, Codex, Jcode and pi; other hosts, and larger images, give only the path.",
   },

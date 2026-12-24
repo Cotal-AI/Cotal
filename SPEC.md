@@ -6714,7 +6714,8 @@ persona names (§13.7). Each part is projected through the agent
 mint at the spawner's own coordinate, the projection of an empty grant is subtracted, and every
 remaining row MUST be covered by the evidence's `permissions` with no overlapping deny. A part
 whose projection adds no row is refused, so a token no agent mint maps is never read as an empty
-grant. `run` carries the whole `spawn` set, so a `run` holder may hand on `spawn`. A role, and a
+grant. `run` carries the whole `spawn` set, so a `run` holder may hand on `spawn`. `artifacts` carries the whole
+`artifacts-read` set, so an `artifacts` holder may hand on `artifacts-read`. A role, and a
 `role:<r>` token, project to the rows that bind the role's task-queue durable and take the requests
 it delivers (§8.1). An agent mint grants those rows for the agent's own role and for each
 `role:<r>` token in its capabilities, so a spawner hands on a role it was given either way. An
@@ -6752,8 +6753,8 @@ behalf, with no caller, is not bounded. A spawn a hosted workflow run makes is b
 admission instead of by the driver's own credential (§14.8). A refusal names each part it refuses
 and happens before any name, credential or durable exists. A user-auth space bounds the same grant
 on its actor ledger, at the managed row's write and at every bearer exchange. There a scope token is
-within when the spawner's scope lists it, or when it is `spawn` and the scope lists `run`, and a
-role needs the spawner's scope to list `role:<r>`. In a policy-enabled space (§15) the bound also
+within when the spawner's scope lists it, when it is `spawn` and the scope lists `run`, or when it is
+`artifacts-read` and the scope lists `artifacts`, and a role needs the spawner's scope to list `role:<r>`. In a policy-enabled space (§15) the bound also
 covers the `tags` and `access` management actions, including those a default persona holds: an
 agent holds either only when its spawner holds it, tested against the spawner's effective access
 with forbids included (§15.3), at the managed row's write and at every exchange. A forbid on an
@@ -9287,7 +9288,7 @@ consumes the value and never passes it to the harness as an argument.
 ### 13.23 The `artifacts` endpoint
 
 **Contract note.** The names in this section are drafts: the endpoint `artifacts`, its eight
-commands, the capability token `artifacts`, the credential profiles `artifact-data` and
+commands, the capability tokens `artifacts` and `artifacts-read`, the credential profiles `artifact-data` and
 `artifact-sweeper`, the three index buckets, the audit event `artifact.unconfirmed-commit`, and, from
 revision 3, the input `accept`, the value `link`, the reply fields `upload`, `link` and `length`, and
 the refusal messages of the direct path. They may change before they are declared stable.
@@ -9325,9 +9326,12 @@ ephemeral and untargeted. The reference serves it from the delivery daemon, only
 space's request account when the space first serves this endpoint, and ends a bind that no request of the
 space has reached within 60 seconds.
 
-**Callers.** An agent holds the request rows for these commands only when minted with the capability
-token `artifacts`; no agent's baseline credential carries them, and no grant is made implicitly. A
-caller without the token is refused by the broker (`permission-denied`, `not-executed`).
+**Callers.** An agent holds request rows for these commands only when minted with a capability token for
+them. `artifacts` adds the rows of all eight commands. `artifacts-read` adds the rows of `fetch-begin`
+and `fetch-chunk`, and no other row of this endpoint. No agent's baseline credential carries any of
+them, and no grant is made implicitly. A request whose row the caller does not hold is refused by the
+broker (`permission-denied`, `not-executed`). Neither token decides which files its holder can open:
+the server checks each fetch against what the caller can read at that moment.
 
 **Caller fence.** Every command first requires that the live read-ACL row for the caller's alias is
 the caller's own lifecycle. Possession and staging are keyed on the caller's lifecycle UID.
@@ -12167,6 +12171,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-23 | **A capability that only opens files (§13.23), additive, draft name.** The token `artifacts-read` adds the request rows of `fetch-begin` and `fetch-chunk` and no other row of the `artifacts` endpoint. An `artifacts` holder may hand it on (§13.15). The token `artifacts`, the commands and the server's check of each fetch are unchanged. |
 | 2026-12-23 | **An artifact as large as the store takes (§13.23), additive.** The `artifacts` cluster advances to revision 4, which bounds `size` and `offset` only as integers of at most 2^53 - 1. On a store that takes bytes directly, the per-artifact limit is the store's own, and the per-lifecycle bound on staged bytes does not apply. A server that holds an upload itself keeps both of its limits. |
 | 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |
 | 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 18. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, first OpenCode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |

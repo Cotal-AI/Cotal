@@ -376,6 +376,16 @@ export function baselineCallerCapabilities(): EpCapability[] {
  *  by default is not decided here. */
 export const ARTIFACTS_CAPABILITY = "artifacts";
 
+/** The part of {@link ARTIFACTS_CAPABILITY} that opens a file: the caller rows for `fetch-begin` and `fetch-chunk`,
+ *  and no row that stores, lists, attaches or shares one. The endpoint checks each fetch against the caller's live
+ *  read rule, so the token opens no file outside what its holder can read. */
+export const ARTIFACTS_READ_CAPABILITY = "artifacts-read";
+
+/** Whether a credential minted with `capabilities` can open a file. */
+export function mayFetchArtifacts(capabilities: readonly string[] | undefined): boolean {
+  return capabilities?.some((c) => c === ARTIFACTS_CAPABILITY || c === ARTIFACTS_READ_CAPABILITY) ?? false;
+}
+
 export { TAGS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE } from "./display-label-commands.js";
 
 /** The `artifacts` capability's rows: one untargeted class-rail request row per served command. The
@@ -383,6 +393,11 @@ export { TAGS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPL
  *  lets the request be sent. */
 export function artifactsCallerCapabilities(): EpCapability[] {
   return ARTIFACTS_COMMANDS.map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
+}
+
+/** The {@link ARTIFACTS_READ_CAPABILITY} rows. */
+export function artifactsReadCallerCapabilities(): EpCapability[] {
+  return ["fetch-begin", "fetch-chunk"].map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
 }
 
 /** The `spawn` capability's addition (Appendix B): the manager endpoint's lifecycle commands.
