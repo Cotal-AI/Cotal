@@ -869,7 +869,15 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
       const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector,
         withExclusiveSelection: run => run(() => owner) });
       const live = { ...f, authority: { ...f.authority, owner, store: other } };
-      assert.deepEqual(await submitAs(live, "dead-end", operation(110), "7"), reply("dead-end", "V"));
+      const liveNc = f.inspector.nc, liveRequest = liveNc.request;
+      let livePublishes = 0;
+      liveNc.request = function(subject, data, options) {
+        if (subject === f.subject) livePublishes++;
+        return liveRequest.call(this, subject, data, options);
+      };
+      try { assert.deepEqual(await submitAs(live, "dead-end", operation(110), "7"), reply("dead-end", "V")); }
+      finally { liveNc.request = liveRequest; }
+      assert.equal(livePublishes, 0);
       const witness = f.placementAuthority.witness;
       f.placementAuthority.beforeAccept = async cut => {
         if (cut.kind !== "checkpoint") return;
