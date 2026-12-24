@@ -15,6 +15,7 @@ import { observeAsyncWrite, observeWrite, type ObserveWrite } from "./write-obse
 import { cleanLinuxUpdate, linuxUpdateReceipt, linuxUpdateTimeout, linuxUpdateUnresolved, startLinuxUpdate } from "./update-linux.js";
 import { UPDATE_HANDOFF_INTERRUPTED, UPDATE_RETRY_SUFFIX } from "./update-handoff-limit.js";
 import { daemonServiceRequirement } from "./guidance.js";
+import { automaticUpdateRetainHold } from "./retain-admission.js";
 
 const unreadableInventory = "Cotal couldn't read its extensions list, so it can't tell whether its connectors are up to date. Run `cotal ext list` to see why.";
 
@@ -216,8 +217,14 @@ function updaterRecovery(): { readonly damaged: boolean; readonly record: Update
   return { damaged: isDamagedUpdateRecord(state), record: state.kind === "valid" ? state.record : undefined };
 }
 
+function scheduleUpdateTick(tick: () => void): NodeJS.Timeout {
+  const timer = setInterval(tick, 30_000);
+  timer.unref();
+  return timer;
+}
+
 /** Schedule only the existing updater. Manager preparation holds its native empty-seat admission fence. */
-export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { status(): DaemonUpdateStatus; check(): Promise<DaemonUpdateStatus>; updating(): boolean; close(): Promise<void> } {
+export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { status(): DaemonUpdateStatus; check(): Promise<DaemonUpdateStatus>; updating(): boolean; holdRetainStop(): () => void; close(): Promise<void> } {
   const desktop = existsSync(fileURLToPath(new URL("../../desktop-runtime.json", import.meta.url)));
   const home = homeCotalDir();
   const file = join(home, "update-attempt.json");
@@ -227,6 +234,8 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
   let linuxPending = process.platform === "linux" && existsSync(linuxUpdateReceipt());
   let linuxUnresolved: string | undefined;
   let child: ChildProcess | undefined, busy: Promise<void> | undefined, closed = false, launchdPending = process.platform === "darwin" && (existsSync(join(homeCotalDir(), "update-launchd.json")) || existsSync(join(homeCotalDir(), "update-launchd-result.json")));
+  const updating = () => child !== undefined || linuxPending || launchdPending || windowsPending;
+  const retainStop = automaticUpdateRetainHold(() => !!busy || updating() || closed || readUpdateRecoveryState().kind !== "none");
   const persist = () => observeWrite(observe, home, () => writeSecretFileAtomic(file, `${JSON.stringify(state)}\n`));
   try { if (!linuxPending && !windowsPending && !launchdPending && !recordDamaged()) { state = observeWrite(observe, home, () => recoverAttempt(file, state, host.report)); persist(); } } catch (error) { host.report(`automatic update record repair will retry: ${String(error)}`); }
   const unresolvedCustody = (result: string): void => { const recorded = unresolvedAttempt(file, result); if (recorded) { state = recorded; persist(); } host.report(result); };
@@ -354,12 +363,11 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       persist(); host.report(state.result);
     } finally { if (!closed) await host.abort(); }
   };
-  const timer = setInterval(() => {
-    if (busy || closed) return;
+  const timer = scheduleUpdateTick(() => {
+    if (busy || closed || retainStop.held()) return;
     busy = tick().catch(error => { host.report(`automatic update: ${String(error)}`); }).finally(() => { busy = undefined; });
-  }, 30_000);
-  timer.unref();
-  return { status, async check() { await check(); return status(); }, updating: () => child !== undefined || linuxPending || launchdPending || windowsPending, async close() {
+  });
+  return { status, async check() { await check(); return status(); }, updating, holdRetainStop: retainStop.hold, async close() {
     closed = true; clearInterval(timer);
     if (child) {
       child.stdout?.destroy(); child.stderr?.destroy(); child.unref();

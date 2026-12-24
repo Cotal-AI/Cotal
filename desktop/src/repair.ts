@@ -3,7 +3,7 @@
 import { forTerminal, type AccessTarget, type Request } from "./model";
 import { accessTargetCopy, readAccessTarget } from "./logout-review";
 
-export interface RepairStepView { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; change?: string; changed?: string; failed?: string; failureReason?: string; detail?: string; consent?: "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration" | "fix-file-access"; access?: AccessTarget; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; finishDisconnect?: true; agentsUnknown?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
+export interface RepairStepView { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; change?: string; changed?: string; failed?: string; failureReason?: string; detail?: string; consent?: "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration" | "fix-file-access"; access?: AccessTarget; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; finishDisconnect?: true; agentsUnknown?: true; keepsAgents?: true; resumesMove?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
 export interface RepairPlanView { digest: string; steps: RepairStepView[] }
 /** What applying returned: each step as applied, and what a new check finds still needs fixing. */
 /** `waiting`: the new check found spaces the background service is still starting. */
@@ -18,7 +18,9 @@ export function consentCopy(plan: RepairPlanView): string {
   const list = (items: readonly string[]) => new Intl.ListFormat("en", { type: "conjunction" }).format(items);
   const parts: string[] = [];
   const takeover = plan.steps.find(step => step.outcome === "fix" && step.consent === "takeover");
-  if (takeover) {
+  if (takeover?.resumesMove) parts.push("Repair checks which installation runs the service and finishes or undoes the move without stopping agents.");
+  else if (takeover?.keepsAgents) parts.push("Use this app for the background service. Running agents keep running.");
+  else if (takeover) {
     const copy = takeover.owner?.kind === "app" ? "another copy of the Cotal app" : "a command-line install of Cotal";
     const count = takeover.agents?.length ?? 0;
     const stops = takeover.agentsUnknown
@@ -49,7 +51,7 @@ export function consentCopy(plan: RepairPlanView): string {
  *  stopped at a step: its apply button is not offered again unchanged. */
 export function applyLabel(plan: RepairPlanView, retried = false): string {
   if (retried || !plan.steps.some(step => step.outcome === "fix")) return signInNeeded(plan) ? "Sign in" : updateNeeded(plan) ? "Check for updates" : reinstallNeeded(plan) ? "Download installer" : moveNeeded(plan) ? "Move to Applications" : "Done";
-  return plan.steps.some(step => step.consent === "takeover" && step.outcome === "fix") ? "Use this app" : "Repair";
+  return plan.steps.some(step => step.consent === "takeover" && step.outcome === "fix" && !step.resumesMove) ? "Use this app" : "Repair";
 }
 
 /** This copy runs from a disk image or App Translocation: moving it to Applications is the fix. */
@@ -104,7 +106,7 @@ function removalFailure(step: RepairStepView): string {
 function approvalOf(step: RepairStepView): string {
   const agents = (step.agents ?? []).map(agent => `${agent.space}/${agent.name}/${agent.application}`).sort();
   const { access } = step;
-  return JSON.stringify([step.step, step.consent ?? "", step.space ?? "", [...(step.spaces ?? [])].sort(), agents, step.agentsUnknown === true, step.owner?.kind ?? "", step.disconnected === true, step.finishDisconnect === true, step.action ?? "", access && [access.path, access.kind, access.from, access.to]]);
+  return JSON.stringify([step.step, step.consent ?? "", step.space ?? "", [...(step.spaces ?? [])].sort(), agents, step.agentsUnknown === true, step.keepsAgents === true, step.resumesMove === true, step.owner?.kind ?? "", step.disconnected === true, step.finishDisconnect === true, step.action ?? "", access && [access.path, access.kind, access.from, access.to]]);
 }
 
 /** A fresh plan may run without asking again only when every change it would make was approved
@@ -113,7 +115,7 @@ export function approvedAlready(fresh: RepairPlanView, approved: RepairPlanView)
   const given = new Set(approved.steps.filter(step => step.outcome === "fix").map(approvalOf));
   const changes = fresh.steps.filter(step => step.outcome === "fix");
   // What the window shows of a file access step does not say which sign-out or which file it is for. The digest does.
-  if (fresh.digest !== approved.digest && changes.some(step => step.consent === "fix-file-access")) return false;
+  if (fresh.digest !== approved.digest && changes.some(step => step.consent === "fix-file-access" || step.keepsAgents)) return false;
   return changes.length > 0 && changes.every(step => given.has(approvalOf(step)));
 }
 

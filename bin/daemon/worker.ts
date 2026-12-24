@@ -3,6 +3,7 @@ import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { createDiskFullState } from "./disk-state.js";
 import { DAEMON_WORKER_PROTOCOLS, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
+import { retainAdmission, RetainStopBusy } from "./retain-admission.js";
 import type { AgentAppApproval, ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator } from "./login.js";
 import { connectCheck } from "./connect.js";
@@ -194,7 +195,7 @@ type WorkerRequestDependencies = {
 function identityRequests({ machineHome, services, counters, notifyStatusWatchers, login, managers, reconciler, account }: WorkerRequestDependencies) {
   let loginActive = false;
   let logoutActive = false;
-  return (req: IdentityRequest, { write, replyTask, loginStarted, loginFinished }: WorkerConnection, refuse: (id: string, code: "LOGIN_IN_PROGRESS", message: string) => Promise<void>): void => {
+  return (req: IdentityRequest, { write, replyTask, background, loginStarted, loginFinished }: WorkerConnection, refuse: (id: string, code: "LOGIN_IN_PROGRESS", message: string) => Promise<void>): void => {
     if (req.op === "login-cancel") {
       replyTask(login.cancel(req.attempt).then((result) => {
         counters.cancelsAnswered++;
@@ -266,6 +267,7 @@ function identityRequests({ machineHome, services, counters, notifyStatusWatcher
     }
     loginActive = true;
     void started.settled.finally(() => { loginActive = false; }).catch(() => {});
+    background?.(started.settled);
     counters.loginsStarted++;
     loginStarted(started.attempt);
   };
@@ -517,7 +519,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     }));
   }
 
-  async function close(retainManagers: () => boolean): Promise<void> {
+  async function close(retainManagers: () => boolean, _committedHandover?: boolean): Promise<void> {
     await attached;
     const managersClosed = managers.close(retainManagers);
     // The owner cancels service work before awaiting the account, then login's stock fence settles.
@@ -526,8 +528,19 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     await managersClosed;
   }
 
+  const admission = retainAdmission();
+  const dispatch = workerRequests({ opts, machineHome, services, diskFull, counters, notifyStatusWatchers, login, managers,
+    reconciler, account, status, snapshotStatus, observeRequest, resumed: () => resumed, signIns });
   return {
     start, close, settled: () => resumed, status, snapshotStatus,
+    async holdRetainStopChanges() {
+      admission.hold();
+      if (managers.connectorWriteBusy()) { admission.release(); throw new RetainStopBusy("repairing connectors"); }
+      if (account.retainStopBusy()) { admission.release(); throw new RetainStopBusy("syncing account spaces"); }
+      try { await account.pause(); }
+      catch (error) { admission.release(); account.resume(); throw error; }
+      return async () => { account.resume(); admission.release(); };
+    },
     async preflight() {
       attached ??= managers.attachUnits();
       await attached;
@@ -541,8 +554,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     },
     resume() { managers.abortHandoff(); account.resume(); },
     releaseHandoff: managers.abortHandoff,
-    handle: workerRequests({ opts, machineHome, services, diskFull, counters, notifyStatusWatchers, login, managers,
-      reconciler, account, status, snapshotStatus, observeRequest, resumed: () => resumed, signIns }),
+    handle: (request: WorkerRequest, connection: WorkerConnection) => admission.track(request, connection, dispatch),
     cancelLogin: login.cancel,
     cancelAgentAppSignIn: signIns.cancel,
     holdServiceAdmission: async (owner: string, isClosed: () => boolean) => {

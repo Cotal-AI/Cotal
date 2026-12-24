@@ -14,6 +14,8 @@ export type WorkerRequest = Exclude<DaemonRequest, { op: "daemon-stop" | "daemon
 export interface WorkerConnection {
   readonly write: (frame: DaemonResponse) => Promise<void>;
   readonly replyTask: (task: Promise<unknown>) => void;
+  /** Admission tracks streams to settlement; the connection does not drain them as replies. */
+  readonly background?: (task: Promise<unknown>) => void;
   readonly loginStarted: (attempt: string) => void;
   readonly loginFinished: (attempt: string) => void;
   readonly restartOwner: () => string;

@@ -407,7 +407,7 @@ async function openUnixPeer(opts: Pick<QueryOptions, "paths" | "peerUid" | "peer
 }
 
 /** Whether the lifetime lock at `lock` names process `pid` born at `birth`. */
-function isLockOwner(lock: string, pid: number, birth: string | undefined): boolean {
+export function isLockOwner(lock: string, pid: number, birth: string | undefined): boolean {
   const owner = readLifetimeRecord(lock);
   return owner !== undefined && owner.pid === pid && owner.start !== undefined && birth === owner.start;
 }

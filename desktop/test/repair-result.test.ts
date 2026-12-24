@@ -1,11 +1,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { approvedAlready, consents, readPlan, readResult, resultScreen, type RepairPlanView, type RepairStepView } from "../src/repair.ts";
+import { approvedAlready, consentCopy, consents, readPlan, readResult, resultScreen, type RepairPlanView, type RepairStepView } from "../src/repair.ts";
 
 /** The screen after Repair: one line for what was fixed, then one row per step and space that still
  *  needs the person, each with its one button. Done steps and steps that needed no change aren't listed. */
 const stale = (space: string): RepairStepView => ({ step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space, found: `An old copy of this computer's agent host is still registered in ${space}.`, change: "Remove the old registration and start the agent host again." });
 const ok = (step: string): RepairStepView => ({ step, outcome: "ok", found: `${step} is fine.` });
+
+test("Repair does not reuse an approval between keeping agents, stopping them, and recovering a move", () => {
+  const step = { step: "service-owner", outcome: "fix", found: "Another install runs the service.", consent: "takeover", agents: [] };
+  const plan = (row: typeof step & { keepsAgents?: true; resumesMove?: true }, digit: string) => readPlan({ digest: digit.repeat(64), steps: [row] }, "linux");
+  const stop = plan(step, "a"), keep = plan({ ...step, keepsAgents: true }, "b");
+  const recovery = plan({ ...step, keepsAgents: true, resumesMove: true }, "c");
+  assert.equal(consentCopy(keep), "Use this app for the background service. Running agents keep running.");
+  assert.equal(approvedAlready(stop, keep), false);
+  assert.equal(approvedAlready(keep, stop), false);
+  assert.equal(approvedAlready(recovery, keep), false);
+  assert.equal(approvedAlready({ ...keep, digest: "d".repeat(64) }, keep), false);
+});
 
 test("Repair asks again when the cleanup access change differs, and keeps an unchanged approval", () => {
   const access = { path: "daemon", kind: "folder", from: "0000", to: "0500" };

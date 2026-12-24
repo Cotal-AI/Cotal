@@ -362,8 +362,11 @@ async function runCell(label: Cell, registry: string) {
       await install(versions[1]);
       if (manager === "pnpm") {
         // pnpm can move the CLI to a new physical global-store path; Repair rebinds the installed unit.
-        const plan = (await cotal<{ digest: string; steps: { step: string; consent?: string }[] }>("repair"))!;
-        assert.equal(plan.steps.find(step => step.step === "service-owner")?.consent, "takeover");
+        const plan = (await cotal<{ digest: string; steps: { step: string; consent?: string; keepsAgents?: true }[] }>("repair"))!;
+        const takeover = plan.steps.find(step => step.step === "service-owner");
+        assert.equal(takeover?.consent, "takeover");
+        // This unit has a systemd override, so the plan must be the one that can run: it stops the Manager and says so.
+        assert.equal(takeover?.keepsAgents, undefined, "a service with a systemd override can't be moved in place");
         await cotal("repair", ["--apply", plan.digest, "--yes"]);
       } else {
         await systemctl(["restart", unit]);
