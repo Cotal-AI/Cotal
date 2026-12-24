@@ -104,7 +104,8 @@ function checkpointAllocation(value: unknown, head: RegistrationHead, seen: Set<
   if (row.cleanup && !row.recovery) return undefined;
   if ((registration.stop !== undefined || registration.decision !== undefined) && !terminal || row.cleanup && !terminal) return undefined;
   for (const native of [row.marker, row.recovery]) {
-    if (!native || native.position < 2 || positions.has(native.position) || ids.has(native.id)
+    if (!native) continue;
+    if (native.position < 2 || positions.has(native.position) || ids.has(native.id)
       || (native.position === before.position) !== (native.id === before.id)) return undefined;
     positions.add(native.position);
     ids.add(native.id);
