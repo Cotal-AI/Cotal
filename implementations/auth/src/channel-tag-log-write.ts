@@ -127,7 +127,7 @@ export async function removeForRegistration(bound: LogBinding, history: RequestL
   const target = targetAfter(leaving);
   if (!leaving.length || !target || !checkpointFits(bound, history, target,
     { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, leavingPlan)) return "unavailable";
-  return checkpointRequestLog(bound, history, target, { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, leavingPlan);
+  return checkpointRequestLog(bound, history, target, { kind: "registration", epoch: bound.epoch, ref: registration.attempt }, undefined, leavingPlan);
 }
 
 async function recoverRow(bound: LogBinding, history: RequestLogHistory, key: string, row: Registration,

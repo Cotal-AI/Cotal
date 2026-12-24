@@ -415,7 +415,7 @@ export function checkpointFits(bound: LogBinding, history: RequestLogHistory, he
 }
 
 export async function checkpointRequestLog(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead,
-  target: RequestLogEvent, leaving?: CheckpointLeaving, nonce = randomUUID(),
+  target: RequestLogEvent, nonce = randomUUID(), leaving?: CheckpointLeaving,
 ): Promise<ChannelTagAppendResult> {
   const previous = history.points.at(-1);
   const plan = checkpointPlan(bound, history, head, target, leaving, nonce);
