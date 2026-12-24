@@ -46,11 +46,31 @@ function readFailure(error: ReadError, stderr: string, reader: string, remedy: s
   return new ApplicationPathProbeError("failed", `the account's application PATH could not be read: ${reader} ${detail}${code}${output ? `; its last error output was "${output}"` : ""}; no service was changed`, remedy, detail);
 }
 
+function missingShellPath(error: ReadError, stderr: string, command: string, reader: string): ApplicationPathProbeError {
+  const shell = basename(command);
+  const next = `Check that your login shell starts successfully, then choose Check again. If a startup file for ${shell} starts another program, make the shell you want your login shell with chsh, or start the program only in a terminal, for example [ -t 1 ] && exec tmux.`;
+  if (error.code !== 0) return readFailure(error, stderr, reader, next);
+  const output = lastErrorOutput(stderr);
+  return new ApplicationPathProbeError("failed", `The ${shell} shell exited without returning its PATH. A startup file may have started another program instead${output ? `; its last error output was "${output}"` : ""}; no service was changed`, next);
+}
+
+/** Preserve the login PATH's order and append only entries it does not already contain. */
+function appendTerminalPath(login: string, terminal: string): string {
+  const entries = login.split(posix.delimiter);
+  const seen = new Set(entries);
+  for (const entry of terminal.split(posix.delimiter)) {
+    if (seen.has(entry)) continue;
+    entries.push(entry);
+    seen.add(entry);
+  }
+  return entries.join(posix.delimiter);
+}
+
 /** Run a PATH reader with no terminal. Its input is empty (or `input`), so a startup file that waits for a key reads end of file.
  *  On POSIX it leads its own process group. When the reader exits, the group is killed, so a job its startup files left
  *  behind neither holds the output open nor outlives the read. The deadline is a hard limit: a timeout settles at once,
  *  even while something outside the group still holds the output. */
-const run = (command: string, args: string[], reader: string, remedy: string, timeoutRemedy = remedy, input?: string, timeoutMs = 30_000) => new Promise<string>((resolve, reject) => {
+const run = (command: string, args: string[], reader: string, remedy: string, timeoutRemedy = remedy, input?: string, timeoutMs = 30_000, marker?: string) => new Promise<string>((resolve, reject) => {
   const posixGroup = process.platform !== "win32";
   const child = spawn(command, args, { stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], detached: posixGroup, windowsHide: true });
   let stdout = "", stderr = "", bytes = 0, settled = false;
@@ -62,6 +82,8 @@ const run = (command: string, args: string[], reader: string, remedy: string, ti
     clearTimeout(timer); clearTimeout(drain);
     child.stdout!.destroy(); child.stderr!.destroy();
     if (stopped === "timeout") reject(new ApplicationPathProbeError("timeout", `reading the account's application PATH timed out after ${timeoutMs / 1000} seconds; no service was changed`, timeoutRemedy));
+    else if (!stopped && marker && exit && typeof exit.code !== "string" && stdout.split(marker).length !== 3)
+      reject(missingShellPath(exit, stderr, command, reader));
     else if (stopped || exit?.code !== 0) reject(readFailure(stopped ? { code: stopped } : exit ?? {}, stderr, reader, remedy));
     else resolve(stdout);
   };
@@ -88,6 +110,7 @@ const run = (command: string, args: string[], reader: string, remedy: string, ti
 interface DiscoveredApplicationPath {
   readonly path: string;
   readonly omittedRelativeEntries: readonly string[];
+  readonly terminalPathNote?: string;
 }
 
 /** Append the per-user installer folders of this OS's connectors after the caller's PATH when missing. */
@@ -119,7 +142,7 @@ export async function windowsApplicationPath(timeoutMs?: number, requireAccountE
   return pinnedPath(`${value};${dirname(process.execPath)}`, win32);
 }
 
-/** Discover the desktop application PATH and any relative entries left out of it. No renderer-supplied executable, argument, shell or environment is accepted. */
+/** Discover the desktop application PATH from the account's own shell, requiring the login read even when the terminal supplies extra entries. */
 export async function discoverDesktopApplicationPath(timeoutMs?: number, requireAccountEntries = false, interactive = true): Promise<DiscoveredApplicationPath> {
   if (process.platform === "win32") return { path: await windowsApplicationPath(timeoutMs, requireAccountEntries), omittedRelativeEntries: [] };
   if (process.platform !== "linux" && process.platform !== "darwin") throw new CommandFailure("refused", "UNSUPPORTED", "this OS has no desktop application discovery");
@@ -133,9 +156,17 @@ export async function discoverDesktopApplicationPath(timeoutMs?: number, require
   // nushell before 0.111 refuses `-ilc` as "flag missing string argument".
   const csh = ["tcsh", "csh"].includes(basename(shell));
   const args = csh ? ["-l"] : ["-l", ...(interactive ? ["-i"] : []), "-c", print];
-  const output = await run(shell, args, `the login shell ${shell}`, "check that your login shell starts successfully, then choose Check again", undefined, csh ? `${print}\n` : undefined, timeoutMs);
-  const parts = output.split(marker);
-  if (parts.length !== 3) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the login shell returned no bounded application PATH; no service was changed");
-  if (requireAccountEntries) requireAbsoluteAccountEntries(parts[1]!, posix);
-  return filterDesktopApplicationPath(parts[1]!, dirname(process.execPath));
+  const remedy = "check that your login shell starts successfully, then choose Check again";
+  const login = run(shell, args, `the login shell ${shell}`, remedy, undefined, csh ? `${print}\n` : undefined, timeoutMs, marker);
+  const terminal = interactive && process.platform === "linux" && basename(shell) === "bash"
+    ? run(shell, ["-i", "-c", print], "interactive Bash", remedy, undefined, undefined, timeoutMs, marker)
+    : undefined;
+  const [loginRead, terminalRead] = await Promise.allSettled([login, terminal]);
+  if (loginRead.status === "rejected") throw loginRead.reason;
+  const loginPath = loginRead.value.split(marker)[1]!;
+  if (requireAccountEntries) requireAbsoluteAccountEntries(loginPath, posix);
+  const terminalPath = terminalRead.status === "fulfilled" ? terminalRead.value?.split(marker)[1] : undefined;
+  const discovered = filterDesktopApplicationPath(terminalPath === undefined ? loginPath : appendTerminalPath(loginPath, terminalPath), dirname(process.execPath));
+  return terminalRead.status === "rejected" ? { ...discovered,
+    terminalPathNote: "Cotal couldn't read the folders your .bashrc adds, so some apps may not be found. Check that file and try again." } : discovered;
 }

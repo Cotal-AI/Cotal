@@ -241,6 +241,14 @@
  *  at 0abfda39. Its paired trial keeps curl in place and installs normally.
  *      COUNT spawn_enoent_curl error=DEPENDENCY_UNAVAILABLE shell_left=0 survived=1 control=installed
  *  Each spawn cell adds one check, bringing the Linux total from 271 to 276.
+ *  Three Linux cells hold Claude Code's sign-in open through the running service, and shorten only its 10-minute limit, to
+ *  5 seconds. The stand-in prints the short address Claude Code 2.1.357 prints. In each, the app gets that address.
+ *  T1: nobody finishes it. The reply says so, and the login is gone. COUNT
+ *      sign_in_unfinished page_offered=1 reply=OPERATION_FAILED:TIMED_OUT says="The sign-in wasn’t finished within 10 minutes, so Cotal stopped it."
+ *  T2: the login ends by itself with exit code 3. The reply stays the general one. COUNT
+ *      sign_in_failed_itself page_offered=1 reply=OPERATION_FAILED:undefined says="The agent app operation could not finish."
+ *  T3: it is finished in time. COUNT sign_in_finished page_offered=1 reply=signed-in says=undefined
+ *  They add one check each, and the exact short address and its near misses add 16, bringing the Linux total from 276 to 295.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
@@ -252,7 +260,7 @@ import { once } from "node:events";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { extensionsManifestPath, saveExtensionsManifest } from "@cotal-ai/workspace";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { CLAUDE_PROVIDER_KEYS } from "../../extensions/connector-claude-code/src/provider-keys.js";
@@ -265,6 +273,7 @@ import { installedVersion, statusReading } from "../daemon/agent-app-status.js";
 import { agentAppRequest, daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
 import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
+import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "../daemon/worker-protocol.js";
 import { userServiceFixture } from "./_user-service-fixture.js";
 
 if (process.platform === "win32") skipSuite("daemon-desktop-agent-apps: the recording curl and login-shell PATH are POSIX; Windows runs the real installers in the setup proof");
@@ -591,9 +600,9 @@ async function waitFor<T>(read: () => T | Promise<T>, what: string, signal?: Abo
   throw new Error(`timed out waiting for ${what}`);
 }
 
-function launchService(target: Isolated, servicePath = target.env.PATH) {
+function launchService(target: Isolated, servicePath = target.env.PATH, extra: NodeJS.ProcessEnv = {}) {
   const child = spawn(node, [cli, "daemon", "serve"], {
-    env: smokeTelemetryEnv({ ...target.env, PATH: servicePath, COTAL_DAEMON_NATIVE_SERVICE: "1" }),
+    env: smokeTelemetryEnv({ ...target.env, ...extra, PATH: servicePath, COTAL_DAEMON_NATIVE_SERVICE: "1" }),
     cwd: target.dir, stdio: ["ignore", "ignore", "ignore"],
   });
   const exited = once(child, "exit");
@@ -647,6 +656,19 @@ case "$1 $2" in
 esac
 `;
 
+/** The address Claude Code 2.1.357 prints, with a made-up value: one value with no name. */
+const CLAUDE_SHORT_LINK = `https://claude.ai/oauth/authorize?z-${"aB3_-".repeat(8)}xyz`;
+
+/** The same stand-in as `claude`, which prints that address and, once `$HOME/.fail-<name>` appears, exits 3. */
+const HELD_CLAUDE = `#!/bin/sh
+case "$1 $2" in
+  "--version ") echo "9.8.7 (Claude Code)";;
+  "auth status") if [ -f "$HOME/.signed-in" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; else echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; fi;;
+  "auth login") name=$(cat "$HOME/.next-login"); printf '%s\\n' "$$" > "$HOME/.pid-$name"; echo "If the browser didn't open, visit:"; echo "${CLAUDE_SHORT_LINK}"
+    while [ ! -e "$HOME/.release-$name" ]; do [ ! -e "$HOME/.fail-$name" ] || exit 3; sleep 0.1; done; touch "$HOME/.signed-in"; exit 0;;
+esac
+`;
+
 /** Whether a stand-in login's recorded pid is still a process whose environment names this HOME, read from /proc as Cell 7
  *  reads it, so a reused pid passes only if its process also names this HOME. */
 function loginAlive(home: string, pid: number): boolean {
@@ -654,7 +676,7 @@ function loginAlive(home: string, pid: number): boolean {
 }
 
 /** One service sign-in through the bridge, held by the stand-in until its release file appears. */
-function heldSignIn(target: Isolated, name: string) {
+function heldSignIn(target: Isolated, name: string, app = "codex") {
   writeFileSync(join(target.home, ".next-login"), name);
   let attempt: string | undefined;
   let settled = false;
@@ -672,7 +694,7 @@ function heldSignIn(target: Isolated, name: string) {
       settled = true;
       try { resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame)); } catch (error) { reject(error); }
     });
-    child.stdin.end(`${JSON.stringify({ op: "agent-app-sign-in", name: "codex" })}\n`);
+    child.stdin.end(`${JSON.stringify({ op: "agent-app-sign-in", name: app })}\n`);
   });
   const pidFile = join(target.home, `.pid-${name}`);
   return {
@@ -1331,6 +1353,44 @@ async function signInCancelCells() {
       check(reply.result?.outcome === "not-found" && reply.result.attempt === never && heldAlive === 1 && control.result?.outcome === "cancelled" && controlLeft === 0,
         `C7: ${JSON.stringify({ reply, control })}`);
     }
+  } finally { await running.stop(); }
+}
+
+/** T1, T2 and T3 in the header: a sign-in nobody finishes, through the shipped service with only its time limit shortened. */
+async function signInTimeLimitCells() {
+  const target = isolated("sign-in-limit");
+  recordService(target);
+  const native = fakeSystemd(target);
+  mkdirSync(join(target.home, ".local", "bin"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(target.home, ".local", "bin", "claude"), HELD_CLAUDE, { mode: 0o700 });
+  const clock = join(target.dir, "short-limit.mjs");
+  writeFileSync(clock, `const timers = globalThis.setTimeout;\nglobalThis.setTimeout = Object.assign((run, ms, ...rest) => timers(run, ms === ${AGENT_APP_SIGN_IN_TIMEOUT_MS} ? 5000 : ms, ...rest), timers);\n`, { mode: 0o600 });
+  const running = launchService(target, target.env.PATH, { NODE_OPTIONS: `--import=${pathToFileURL(clock).href}` });
+  const say = (cell: string, frames: Frame[]) => {
+    const end = resultOf(frames);
+    const page = progressOf(frames, "claude").includes(CLAUDE_SHORT_LINK) ? 1 : 0;
+    const reply = end.ok ? (end.result!.app as App).state : `${end.error?.code}:${nativeCode(end)}`;
+    console.log(`  COUNT ${cell} page_offered=${page} reply=${reply} says=${JSON.stringify(end.error?.message)}`);
+    return { page, reply, message: end.error?.message };
+  };
+  try {
+    native.setState("active");
+    await waitFor(() => running.status().catch(() => undefined), "the service endpoint");
+    const left = heldSignIn(target, "t1", "claude");
+    const { pid } = await left.started();
+    const unfinished = say("sign_in_unfinished", await left.frames);
+    check(unfinished.page === 1 && unfinished.reply === "OPERATION_FAILED:TIMED_OUT" && unfinished.message === "The sign-in wasn’t finished within 10 minutes, so Cotal stopped it."
+      && !loginAlive(target.home, pid), `T1: ${JSON.stringify(unfinished)}`);
+    const failing = heldSignIn(target, "t2", "claude");
+    await failing.started();
+    writeFileSync(join(target.home, ".fail-t2"), "");
+    const failed = say("sign_in_failed_itself", await failing.frames);
+    check(failed.reply === "OPERATION_FAILED:undefined" && failed.message === "The agent app operation could not finish.", `T2: ${JSON.stringify(failed)}`);
+    const finishing = heldSignIn(target, "t3", "claude");
+    await finishing.started();
+    finishing.release();
+    const finished = say("sign_in_finished", await finishing.frames);
+    check(finished.page === 1 && finished.reply === "signed-in", `T3: ${JSON.stringify(finished)}`);
   } finally { await running.stop(); }
 }
 
@@ -2102,6 +2162,14 @@ async function standardCells() {
   for (const line of [`${approval.href}&access_token=private`, `${approval.href}&code=pasteback`, `${approval.href}&state=duplicate`, "https://auth.openai.com/auth/callback?code=pasteback", "raw non-JWT secret"]) {
     check(daemonAppApproval("codex", line) === undefined, "credential or callback output never becomes daemon progress");
   }
+  const short = CLAUDE_SHORT_LINK;
+  check(daemonAppApproval("claude", `  ${short}`) === short, "Claude Code's short sign-in address survives the service hop");
+  check(daemonAppApproval("codex", short) === undefined, "Claude Code's short address is no Codex sign-in page");
+  for (const line of [short.slice(0, -1), `${short}a`, short.replace("z-", ""), `${short.slice(0, -1)}.`, `${short}=`, `${short}&state=b`, `${short}&code=pasteback`, `${short}#pasteback`,
+    short.replace("claude.ai", "claude.com"), short.replace("claude.ai", "claude.ai.example.com"), short.replace("claude.ai", "user@claude.ai"), short.replace("claude.ai", "claude.ai:8443"),
+    short.replace("/oauth/authorize", "/oauth/code/callback"), short.replace("https:", "http:")]) {
+    check(daemonAppApproval("claude", line) === undefined, `only the exact short address is a sign-in page: ${line}`);
+  }
   const target = isolated("main");
   // Cell 1: every seeded connector's application is listed; none is installed on this PATH.
   {
@@ -2203,6 +2271,7 @@ async function standardCells() {
   if (process.platform === "linux") {
     await routingCells(target);
     await signInCancelCells();
+    await signInTimeLimitCells();
     await signInCancelAfterTimeLimit();
     await ownExitFirst();
     await ownExitVersion();
@@ -2247,6 +2316,7 @@ async function routingCells(target: Isolated) {
     // Keep the lifetime acquired before exposing the endpoint, as the real daemon does.
     const ops: string[] = [];
     let dropMutation = false;
+    let busySignIn: { code: string; message: string; detail?: { cause: string } } | undefined;
     let refusal: { code: string; message: string } | undefined;
     let cancelAnswer = false;
     // C3: when set, the stand-in's sign-in sends one progress frame with this line before its result, with the attempt if given.
@@ -2270,6 +2340,7 @@ async function routingCells(target: Isolated) {
           ops.push(op);
           assert.equal(wire.appVersion, "0.183.1", "agent app operations use the compatible service's version");
           if (dropMutation && op === "agent-app-sign-in") { peer.destroy(); return; }
+          if (busySignIn && op === "agent-app-sign-in") { peer.write(`${JSON.stringify({ id, v, ok: false, error: busySignIn })}\n`); return; }
           if (refusal) {
             assert.equal(Object.keys(wire)[2], "appVersion");
             assert.equal(typeof wire.appVersion, "string");
@@ -2341,6 +2412,14 @@ async function routingCells(target: Isolated) {
       check(relayedLine === 1 && relayed === 0 && newer.length === 1 && controlRelayed === 1 && unknown.ok === false && unknown.error?.code === "UNKNOWN_OP" && answered.ok === true
         && (answered.result as { outcome?: string; attempt?: string }).outcome === "cancelled" && (answered.result as { attempt?: string }).attempt === attempt,
         `C3: ${JSON.stringify({ older, newer, unknown, answered })}`);
+      const wait = "Wait for the current change to finish, then try again.";
+      busySignIn = { code: "LIFECYCLE_BLOCKED", message: wait, detail: { cause: "APP_CHANGE_RUNNING" } };
+      const busy = resultOf(await request(target, { op: "agent-app-sign-in", name: "claude" }));
+      check(!busy.ok && busy.error?.code === "LIFECYCLE_BLOCKED" && busy.error.message === wait && busy.error.native === undefined,
+        `a service busy with another app change asks the person to wait: ${JSON.stringify(busy)}`);
+      busySignIn = { code: "LIFECYCLE_BLOCKED", message: "The background service could not be confirmed. Nothing was changed." };
+      const unconfirmed = resultOf(await request(target, { op: "agent-app-sign-in", name: "claude" }));
+      check(!unconfirmed.ok && unconfirmed.error?.native?.code === "APP_UNRECORDED_SERVICE", `a service that can't be confirmed keeps its own refusal: ${JSON.stringify(unconfirmed)}`);
     } finally {
       await new Promise<void>(resolve => daemon.close(() => resolve()));
       lifetime.release();

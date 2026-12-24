@@ -1,6 +1,6 @@
 import { drainAndClose } from "@cotal-ai/core";
 import { rmSync } from "node:fs";
-import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialerFor, DeprovisionError, addDeprovisionAccounting, type DeprovisionResourceAccounting, mintCreds, type IssuedStore, mintLifecycleUid, managedRetirementOpId, newIdentity, principalKey, provisionAgent, grantOverreach, withIssuerSession, issuedPermitsPattern, epPrincipalServeGrantRows } from "@cotal-ai/core";
+import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialerFor, DeprovisionError, addDeprovisionAccounting, type DeprovisionResourceAccounting, mintCreds, type IssuedStore, mintLifecycleUid, managedRetirementOpId, newIdentity, principalKey, provisionAgent, grantOverreach, withIssuerSession, issuedPermitsPattern, epPrincipalServeGrantRows, epRequestGrantRows } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, heldSeatRecordRemedies, materializeSecretToFile } from "@cotal-ai/workspace";
 import type { RuntimeReference } from "@cotal-ai/core";
 import { makeManagerEndpointEvictionEvidence } from "./endpoint-evict.js";
@@ -20,6 +20,7 @@ import type { Manager, ManagedAgent } from "./manager.js";
 import type { TeardownTarget, RetirementHold } from "./retirement.js";
 import type { EvictionResult } from "@cotal-ai/core";
 import { foreignEventChannels } from "./seat-launch.js";
+import { issuedWithPluginChannels, readChannelMode } from "./plugin-channel-mode.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -285,7 +286,10 @@ export class ManagedStaticLifecycle {
       throw new EpEnvelopeError("unimplemented", "chat-session-open admits static chat sessions only, and this manager is not a static-auth manager", undefined, "not-executed");
     const input = readChatOpenInput(raw);
     if ("error" in input) throw new EpEnvelopeError("bad-request", input.error, undefined, "not-executed");
-    const lists = chatOpenLists(input);
+    const channelMode = await readChannelMode(this.config.space, this.config.servers, this.auth);
+    if ("refusal" in channelMode)
+      throw new EpEnvelopeError("unavailable", `chat-session-open: ${channelMode.refusal}`, undefined, "not-executed");
+    const lists = chatOpenLists(input, channelMode.enabled);
     if ("error" in lists) throw new EpEnvelopeError("bad-request", lists.error, undefined, "not-executed");
     const alias = drawChatAlias();
     const identity = newIdentity();
@@ -312,7 +316,7 @@ export class ManagedStaticLifecycle {
         activateStaticLifecycle(t, { owner: DEV_OWNER, alias, actor: identity.id, lifecycleUid, managerInstance: this.config.managerLifecycleUid, ownerInstanceId: this.managerInstanceId }),
       );
       const creds = await this.deps.withProvisioner((prov) =>
-        provisionAgent(prov, this.auth!, identity, { subscribe: lists.subscribe, allowSubscribe: lists.allowSubscribe, allowPublish: lists.allowPublish, lifecycleUid, expiresAt: exp }),
+        provisionAgent(prov, this.auth!, identity, { subscribe: lists.subscribe, allowSubscribe: lists.allowSubscribe, allowPublish: lists.allowPublish, lifecycleUid, expiresAt: exp, pluginChannelsEnabled: channelMode.enabled }),
       );
       // The same credential id the issuance path derives, so a re-sent identical credential maps to
       // the same row.
@@ -523,13 +527,31 @@ export class ManagedStaticLifecycle {
     const caller = { owner: DEV_OWNER, actor: a.id, uid: a.lifecycleUid, generation: issued.generation };
     const { evidence } = await withIssuerSession({ servers: this.config.servers ?? DEFAULT_SERVER, space, auth: this.auth!, tls: false }, (s) =>
       s.store.resolve({ space, ...caller }, s.sourceIsLive));
+    // The generation's own shape, never the space's current mode (SPEC 13.15).
+    const pluginChannelsEnabled = issuedWithPluginChannels(space, evidence.permissions);
     const endpoints = lowerPersonaEndpoints(a.launch.endpoints);
     const reads = this.parts.seatLaunch.managedStaticInstanceReads(a.launch.capabilities);
-    if (reads.length && !grantOverreach(space, caller, evidence.permissions, { endpoints: reads }).length)
+    if (reads.length && !grantOverreach(space, caller, evidence.permissions, { endpoints: reads }, pluginChannelsEnabled).length)
       endpoints.push(...reads);
     // A seat issued before static seats served their `agent` endpoint holds no serve row, and its
     // renewal adds none (SPEC 13.15).
     const principalServe = issuedPermitsPattern(evidence.permissions.subscribe, epPrincipalServeGrantRows(space, caller).sub[0]!);
+    const selfRoute = epRequestGrantRows(space, {
+      endpoint: "manager", command: "turn-pending", target: { mode: "self" },
+      instanceId: this.managerInstanceId, instanceOnly: true,
+    }, caller)[0]!;
+    const classSelfRoute = epRequestGrantRows(space, {
+      endpoint: "manager", command: "turn-pending", target: { mode: "self" },
+    }, caller)[0]!;
+    // The Manager-controlled launch record is the affirmative proof for a new-capable seat. For
+    // retained records from before that field existed, preserve a prior pinned ceiling if one was
+    // already issued; unknown plus class-only stays class-only.
+    const managerInstanceId = a.launch.staticManagerInstanceRoutes === true ||
+      (a.launch.staticManagerInstanceRoutes === undefined &&
+        issuedPermitsPattern(evidence.permissions.publish, selfRoute) &&
+        !issuedPermitsPattern(evidence.permissions.publish, classSelfRoute))
+      ? this.managerInstanceId
+      : undefined;
     const creds = await this.deps.withIssuer((i) =>
       mintCreds(this.auth!, { id: a.id, seed: a.seed! }, "agent", {
         eventPayloads: this.config.eventPayloadsWithheld ? false : a.launch.eventPayloads,
@@ -538,10 +560,12 @@ export class ManagedStaticLifecycle {
         role: a.role,
         capabilities: a.launch.capabilities,
         ...(endpoints.length ? { endpointCapabilities: endpoints } : {}),
+        ...(managerInstanceId ? { managerInstanceId } : {}),
         lifecycleUid: a.lifecycleUid,
         principalServe,
         expiresAt: exp,
         issued,
+        pluginChannelsEnabled,
         issuance: this.parts.brokerTransport.issuanceSeam(i, "renew", a, exp),
       }),
     );

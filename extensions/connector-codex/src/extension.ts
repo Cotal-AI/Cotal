@@ -9,7 +9,8 @@
  * and without one it prints an activity feed. Self-registers on import; the manager resolves it
  * by agent type "codex".
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
@@ -17,6 +18,7 @@ import { registry, writeLaunchArtifact, type CommandCatalog, type CommandListOpt
 import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { askAppServer } from "./app-server-once.js";
 import { approvedCodexForkLaunch } from "./approved-fork.js";
+import { codexProgram } from "./codex-program.js";
 import { CODEX_FORK_FILE_ENV, FORK_FILE_NAME, CODEX_FORK_REVISION_ENV } from "./fork-bundle.js";
 import { captureCodexSavedSession, listCodexSavedSessions } from "./saved-sessions.js";
 import type { CodexSkill } from "./app-server.js";
@@ -73,15 +75,15 @@ const TIER_CONFLICT =
 /** The file a launch runs: the operator pin, then the path boot resolved, then the bare name. The
  *  pin is read here because discoveryEnv strips every COTAL_* key, which is what keeps a catalog
  *  probe from looking like a managed seat. A later PATH change cannot pick a different file. */
-function codexBin(resolved: Readonly<Record<string, string>> | undefined): string {
-  return process.env.COTAL_CODEX_BIN?.trim() || resolved?.codex || "codex";
+function codexBin(resolved: Readonly<Record<string, string>> | undefined, env: NodeJS.ProcessEnv): string {
+  return codexProgram(process.env.COTAL_CODEX_BIN?.trim() || resolved?.codex || "codex", env);
 }
 
 /** Query the model catalog over a short-lived `codex app-server` (`model/list` — there is no
  *  `codex models` subcommand). Times out rather than hanging the manager's selector UI. */
 async function listCodexModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
-  const bin = codexBin(opts.resolvedBinaries);
-  const result = ((await askAppServer({ bin, env: discoveryEnv(opts.resolvedPath), method: "model/list", params: {}, boundMs: 10_000 })) ?? {}) as { data?: CodexModelEntry[] };
+  const env = discoveryEnv(opts.resolvedPath);
+  const result = ((await askAppServer({ bin: codexBin(opts.resolvedBinaries, env), env, method: "model/list", params: {}, boundMs: 10_000 })) ?? {}) as { data?: CodexModelEntry[] };
   const models = (result.data ?? []).filter((m) => !m.hidden && (m.model || m.id)).map(codexModelInfo);
   return { source: "codex app-server model/list", models };
 }
@@ -137,11 +139,12 @@ async function codexSkillCatalog(opts: CommandListOpts): Promise<CommandCatalog>
   try {
     const params = { cwds: [opts.cwd], forceReload: true };
     const env = { ...launchEnv({ providerKeys: CODEX_ENV_KEYS, envAllow: opts.envAllow, path: opts.resolvedPath }), CODEX_HOME: home };
-    const r = (await askAppServer({ bin: codexBin(opts.resolvedBinaries), env, cwd: opts.cwd, method: "skills/list", params, boundMs: 10_000 })) as { data?: { skills?: CodexSkill[] }[] } | undefined;
+    const r = (await askAppServer({ bin: codexBin(opts.resolvedBinaries, env), env, cwd: opts.cwd, method: "skills/list", params, boundMs: 10_000 })) as { data?: { skills?: CodexSkill[] }[] } | undefined;
     if (!Array.isArray(r?.data)) throw new Error("skills/list answered with no data list");
     return { supported: true, commands: codexSkillEntries(r.data.flatMap((entry) => entry.skills ?? [])) };
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    // Windows can report a folder in use for a moment after the last program in it ended.
+    await rm(home, { recursive: true, force: true, maxRetries: 5 });
   }
 }
 
@@ -163,6 +166,7 @@ function refuseUnsupported(opts: LaunchOpts): void {
 export const codexConnector: Connector = {
   kind: "connector",
   name: "codex",
+  staticManagerInstanceRoutes: true,
   setup: { kind: "connector-setup", name: "codex" },
   supportsFreshStart: true,
   supportsSessionContinuation: true,
@@ -177,7 +181,8 @@ export const codexConnector: Connector = {
       linux: { script: "https://chatgpt.com/codex/install.sh", shell: "sh", env: { CODEX_NON_INTERACTIVE: "1" }, binDir: "~/.local/bin" },
       win32: { script: "https://chatgpt.com/codex/install.ps1", env: { CODEX_NON_INTERACTIVE: "1" }, binDir: "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin" },
     },
-    signIn: { status: ["codex", "login", "status"], login: ["codex", "login"] },
+    signIn: { status: ["codex", "login", "status"], login: ["codex", "login"],
+      elsewhere: { kind: "device-code", argv: ["codex", "app-server", "--listen", "stdio://"] } },
     update: {
       darwin: { kind: "installer" }, linux: { kind: "installer" }, win32: { kind: "installer" },
     },
@@ -240,6 +245,7 @@ export const codexConnector: Connector = {
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
+    if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
     if (opts.backfillFloor !== undefined) env.COTAL_BACKFILL_FLOOR = String(opts.backfillFloor);
     if (opts.acceptedToken) env.COTAL_ACCEPTED_TOKEN = opts.acceptedToken;
     // The auto-submitted first turn. A prompt with no text in it cannot be submitted, so refuse the
@@ -294,6 +300,8 @@ export const codexConnector: Connector = {
     }
     // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
     if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
+    // The folder this seat was started in: the send tool also takes files from there.
+    if (opts.cwd) env.COTAL_SEAT_CWD = opts.cwd;
 
     // An agent file carries identity (read in-session via COTAL_AGENT_FILE) plus persona (the
     // host injects it as thread developerInstructions).

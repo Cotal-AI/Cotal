@@ -6,7 +6,7 @@ umask 022
 usage() {
   printf 'Usage: %s <new-output-directory> <package.deb|package.rpm>...\n' "$0" >&2
   printf 'Set COTAL_LINUX_REPO_SIGNING_FINGERPRINT to the full OpenPGP fingerprint in GNUPGHOME.\n' >&2
-  printf 'To keep RPM packages a bucket already holds, set COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS to their directory and\n' >&2
+  printf 'To keep signed RPM packages a release already holds, set COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS to their directory and\n' >&2
   printf 'COTAL_LINUX_REPOSITORY_PINNED_KEY to the pinned public key, both or neither.\n' >&2
   exit 2
 }
@@ -43,13 +43,14 @@ keys=$(mktemp -d)
 trap 'rm -rf -- "$stage" "$keys"' EXIT
 chmod 755 "$stage"
 
+# Each package goes in the folder of its release tag. The site redirects that folder to the release (linux-repository-site.sh).
 add_deb() {
   local file=$1 name arch
   name=$(dpkg-deb -f "$file" Package)
   arch=$(dpkg-deb -f "$file" Architecture)
   [[ $name == cotal ]] || fail "Unexpected Debian package: $name"
   case $arch in amd64|arm64) ;; *) fail "Unsupported Debian package architecture: $arch" ;; esac
-  add_package "$file" "apt/pool/$arch"
+  add_package "$file" "apt/pool/$arch/v$(dpkg-deb -f "$file" Version)" "${file##*/}"
 }
 
 add_rpm() {
@@ -58,14 +59,16 @@ add_rpm() {
   arch=$(rpm -qp --queryformat '%{ARCH}' "$file")
   [[ $name == cotal ]] || fail "Unexpected RPM package: $name"
   case $arch in x86_64|aarch64) ;; *) fail "Unsupported RPM package architecture: $arch" ;; esac
-  add_package "$file" "rpm/$arch"
-  dest="$stage/rpm/$arch/${file##*/}"
+  dest="rpm/$arch/packages/v$(rpm -qp --queryformat '%{VERSION}' "$file")"
+  name=$(basename -- "$file" .rpm).signed.rpm
+  add_package "$file" "$dest" "$name"
+  dest="$stage/$dest/$name"
   rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name ${fingerprint}!" --resign "$dest"
   keep_published "$dest"
 }
 
-# Signing stamps a new signature time, so a rebuilt package differs from the one an interrupted publication already put in
-# the bucket, which never replaces an object. The published package is kept when it is the same package signed by the
+# Signing stamps a new signature time, so a rebuilt package differs from the one an interrupted publication already put on
+# the release, which never replaces a file. The published package is kept when it is the same package signed by the
 # pinned key, and it enters the stage before the metadata is generated, so the metadata lists its bytes.
 keep_published() {
   local fresh=$1 kept name=${1##*/} kept_digests fresh_digests
@@ -87,7 +90,7 @@ keep_published() {
 
 add_package() {
   local file=$1 dir="$stage/$2" dest
-  dest="$dir/${file##*/}"
+  dest="$dir/$3"
   mkdir -p -- "$dir"
   [[ ! -e $dest ]] || fail "Duplicate repository package: ${file##*/}"
   install -m 644 -- "$file" "$dest"

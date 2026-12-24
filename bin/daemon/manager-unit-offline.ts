@@ -10,14 +10,14 @@ import { managerCleanupFile } from "./manager-cleanup.js";
 import { removeServiceRecords } from "./service-records.js";
 import { supportsIndependentManagers } from "./manager-host-platform.js";
 
-async function withUnits<T>(paths: DaemonPaths, daemonHome: string | undefined, use: (space: string, unit: NonNullable<Awaited<ReturnType<typeof findManagerUnit>>>) => Promise<T>, reap = false): Promise<T[]> {
+async function withUnits<T>(paths: DaemonPaths, daemonHome: string | undefined, use: (space: string, unit: NonNullable<Awaited<ReturnType<typeof findManagerUnit>>>) => Promise<T>, reap = false, spaces?: ReadonlySet<string>): Promise<T[]> {
   if (!supportsIndependentManagers) return [];
   const home = daemonHome ?? homeCotalDir();
   const dir = join(home, "daemon");
   if (!lstatSync(dir, { throwIfNoEntry: false })) return [];
   const rows = await Promise.all(readdirSync(dir, { withFileTypes: true }).map(async entry => {
     const space = entry.isDirectory() ? spaceFromSegment(entry.name) : undefined;
-    if (!space) return [];
+    if (!space || (spaces && !spaces.has(space))) return [];
     const unit = await findManagerUnit(home, space, paths, reap);
     if (!unit) return [];
     try { await unit.verifyNative(); return [await use(space, unit)]; }
@@ -30,10 +30,25 @@ export function offlineHostedAgents(paths: DaemonPaths, home?: string): Promise<
   return withUnits(paths, home, async (space, unit) => ({ space, state: "read", observedAt: new Date().toISOString(), agents: await readHostedAgents(unit) }));
 }
 
-export function offlineManagerInventory(paths: DaemonPaths, home: string) {
+export function offlineManagerPids(paths: DaemonPaths, home: string): Promise<number[]> {
+  return withUnits(paths, home, async (_space, unit) => unit.pid);
+}
+
+export function offlineManagerOccurrences(paths: DaemonPaths, home: string, spaces?: ReadonlySet<string>) {
+  return withUnits(paths, home, async (space, unit) => ({ space, ...unit.occurrence }), false, spaces);
+}
+
+export function offlineManagerInventory(paths: DaemonPaths, home: string, allowUnknownAgents = false) {
   return withUnits(paths, home, async (space, unit) => {
     const target = await unit.withdrawalTarget();
-    const agents: HostedAgents = { space, state: "read", observedAt: new Date().toISOString(), agents: await readHostedAgents(unit) };
+    const observedAt = new Date().toISOString();
+    const agents = await readHostedAgents(unit).then(
+      (agents): HostedAgents => ({ space, state: "read", observedAt, agents }),
+      (error): HostedAgents => {
+        if (!allowUnknownAgents) throw error;
+        return { space, state: "unreadable", observedAt, message: "Could not read agents for this space." };
+      },
+    );
     return { space, target, agents };
   });
 }

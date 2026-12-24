@@ -168,7 +168,7 @@ if (process.platform !== "win32") {
           assert(ready && child.exitCode === null && child.signalCode === null);
           const file = join(project, "private-service.json");
           writeFileSync(file, JSON.stringify({ schemaVersion: 1, space: selected,
-            launch: { type: "process", executable: process.execPath, args: ["-e", "setTimeout(() => {}, 600000)"], cwd: project },
+            launch: { type: "process", executable: "/bin/sleep", args: ["600"], cwd: project },
             readiness: { type: "process", timeoutMs: 10_000 } }));
           const added = await probe("service", "add", "independent", "--space", selected, "--file", file, "--json");
           assert.equal(added.code, 0, "the fixture records its own independent service");

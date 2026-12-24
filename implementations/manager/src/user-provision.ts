@@ -19,6 +19,7 @@ import type { Manager } from "./manager.js";
 import { bearerEntryArgv, localUserAgentScope } from "./preserved-resume.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+import type { ChannelMode } from "./plugin-channel-mode.js";
 
 type EnrollManagedAgent = (args: {
   requestId?: string;
@@ -34,6 +35,8 @@ export type ManagedEnrollment = Awaited<ReturnType<EnrollManagedAgent>>;
  *  hosted arm. */
 export interface ProvisionUserAgentOpts {
   eventPayloads?: boolean;
+  /** The snapshot this spawn's checks used; the local arm's durables take it too. */
+  channelMode: ChannelMode;
   spawner?: string;
   specOwner?: string;
   subscribe?: string[];
@@ -192,6 +195,7 @@ export class UserProvision {
           subscribe: opts.subscribe,
           allowSubscribe: opts.allowSubscribe,
           role: opts.role,
+          pluginChannelsEnabled: opts.channelMode.enabled,
         }),
       );
       // The store holds the source of truth; the bearer re-exec (`--token-file`) and the launch's

@@ -12,6 +12,8 @@ interface ServiceTask {
 }
 
 interface SchedulerState {
+  /** False once the task is deleted. */
+  present: boolean;
   enabled: boolean;
   instances: number;
   mutations: string[];
@@ -25,7 +27,7 @@ interface SchedulerState {
 export async function withTaskScheduler<T>(task: ServiceTask, run: (state: SchedulerState) => T | Promise<T>, updater?: string): Promise<T> {
   const originalSpawn = childProcess.spawnSync;
   const originalExec = childProcess.execFileSync;
-  const state: SchedulerState = { enabled: true, instances: 1, mutations: [], failedReads: 0 };
+  const state: SchedulerState = { present: true, enabled: true, instances: 1, mutations: [], failedReads: 0 };
   let updaterPresent = true;
   const ok = (stdout = "") => ({ status: 0, stdout, stderr: "", signal: null, pid: 1, output: [] });
   const refused = (stderr: string) => ({ ...ok(), status: 1, stderr });
@@ -39,6 +41,7 @@ export async function withTaskScheduler<T>(task: ServiceTask, run: (state: Sched
           state.failedReads++;
           return refused("fixture could not read the task after enabling it");
         }
+        if (!state.present) return ok(JSON.stringify({ present: false }));
         return ok(JSON.stringify({ present: true, enabled: state.enabled, instances: state.instances,
           state: state.instances ? "Running" : state.enabled ? "Ready" : "Disabled",
           actions: 1, execute: task.execute, arguments: task.arguments, workingDirectory: task.workingDirectory,
@@ -57,6 +60,7 @@ export async function withTaskScheduler<T>(task: ServiceTask, run: (state: Sched
           state.instances = 1;
           state.onRun?.();
         }
+        else if (action === "/Delete") state.present = false;
         else if (action === "/End") throw new Error("fixture kept the old lifetime alive at Task Scheduler End");
         else assert.fail("unexpected daemon task mutation");
         return ok();

@@ -86,10 +86,10 @@ if (process.platform === "linux") {
     : [];
   const run = (verb: string, extra: string[] = []) => {
     const result = spawnSync(process.execPath, [daemon, "daemon", verb, "--daemon-home", home, "--json", ...extra], {
-      cwd: root, env, encoding: "utf8", timeout: 30_000,
+      cwd: root, env, encoding: "utf8", timeout: 60_000,
     });
-    const doc = result.stdout ? JSON.parse(result.stdout) as { result?: { state?: string }; error?: { message?: string; remedy?: string } } : undefined;
-    return { status: result.status, doc, stderr: result.stderr, error: result.error?.message };
+    const doc = result.stdout ? JSON.parse(result.stdout) as { result?: { state?: string }; error?: { message?: string; remedy?: string; cause?: { code?: string; detail?: { autostart?: string } } } } : undefined;
+    return { status: result.status, doc, stderr: result.stderr, error: result.error?.message, text: `${result.stdout}${result.stderr}` };
   };
   const before = operations().length;
   const dry = run("stop", ["--dry-run"]);
@@ -161,6 +161,33 @@ if (process.platform === "linux") {
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), failStop: false })}\n`);
   const units = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean).map((line) => (JSON.parse(line) as { unit?: string }).unit).filter((unit): unit is string => !!unit) : [];
   const saved = JSON.parse(readFileSync(contextFile, "utf8")) as { units?: string[]; unitFileState?: string };
+  const settled = JSON.parse(readFileSync(contextFile, "utf8")) as Record<string, unknown>;
+  const toolOutput = "tool-output-marker";
+  for (const [when, fault, cause, autostart, left, sent] of [
+    ["the disable request fails", { failDisable: true }, "STOP_DISABLE_FAILED", "unknown", "enabled", ["disable"]],
+    ["the disable request lands and then times out", { hangAt: "disable" }, "STOP_DISABLE_FAILED", "unknown", "disabled", ["disable"]],
+    ["the read after it fails", { failAutostartRead: true }, "STOP_DISABLE_UNCONFIRMED", "unknown", "disabled", ["disable", "autostart-read"]],
+    ["the read after it dies", { dieAt: "autostart-read" }, "STOP_DISABLE_UNCONFIRMED", "unknown", "disabled", ["disable", "autostart-read"]],
+    ["the read after it gives an unknown state", { ignoreDisable: true, unitFileState: toolOutput }, "STOP_DISABLE_UNCONFIRMED", "unknown", toolOutput, ["disable", "autostart-read"]],
+    ["automatic start stays on", { ignoreDisable: true }, "STOP_DISABLE_UNCONFIRMED", "on", "enabled", ["disable", "autostart-read"]],
+    ["the stop request fails", { failStop: true }, "STOP_END_UNCONFIRMED", "off", "disabled", ["disable", "autostart-read", "stop"]],
+    ["the stop request dies", { dieAt: "stop" }, "STOP_END_UNCONFIRMED", "off", "disabled", ["disable", "autostart-read", "stop"]],
+  ] as const) {
+    writeFileSync(contextFile, `${JSON.stringify({ ...settled, unitFileState: "enabled", toolOutput, ...fault })}\n`);
+    const from = operations().length;
+    const failed = run("stop", ["--yes"]);
+    const steps = operations().slice(from).filter((op) => op !== "directory-read");
+    const state = (JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string }).unitFileState;
+    check(`when ${when}, the stop reports ${cause} with automatic start ${autostart}, sends nothing more and shows no command or tool output`, failed.status === 3 && failed.doc?.error?.cause?.code === cause
+      && failed.doc.error.cause.detail?.autostart === autostart && !/systemctl|--user/.test(failed.doc.error.message ?? "systemctl") && !failed.text.includes(toolOutput) && JSON.stringify(steps) === JSON.stringify(sent) && state === left && !existsSync(marker), { status: failed.status, error: failed.doc?.error, steps, state });
+  }
+  writeFileSync(contextFile, `${JSON.stringify({ ...settled, unitFileState: "enabled" })}\n`);
+  writeFileSync(unitPath, `${unitBytes}# changed\n`);
+  const beforeChanged = operations().length;
+  const changedFile = run("stop", ["--yes"]);
+  check("a changed service file refuses the stop before any step, without a step name", changedFile.status === 2 && changedFile.doc?.error !== undefined && changedFile.doc.error.cause === undefined && !operations().slice(beforeChanged).some((op) => op === "disable" || op === "stop"), { status: changedFile.status, error: changedFile.doc?.error });
+  writeFileSync(unitPath, unitBytes);
+  writeFileSync(contextFile, `${JSON.stringify(settled)}\n`);
   check("the fixture recorded one service", saved.units?.length === 1 && saved.units[0] === unitName && saved.unitFileState === "disabled" && units.every((unit) => unit === unitName), saved);
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "enabled" })}\n`);
   const marked = run("stop", ["--yes"]);

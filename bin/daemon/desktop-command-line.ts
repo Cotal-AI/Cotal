@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, constants, existsSync, linkSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import type { DaemonPaths } from "./endpoint.js";
@@ -143,53 +143,62 @@ export function adoptInstallerCommands(home: string, appCommand: string, service
  */
 export function adoptLauncher(launcher: string, appCommand: string, service: ServiceObservation): CommandLineResult {
   const found = readInstallerLauncher(launcher);
-  if (found === undefined) return process.platform === "darwin" ? { state: "app" } : fallbackToKeptLauncher(launcher, appCommand);
-  return replaceLauncher(launcher, found, service, (staged, kept) => {
-    if (process.platform === "darwin") {
-      writeFileSync(staged, `#!/bin/sh\n# Cotal app command\nexec ${shellLiteral(appCommand)} "$@"\n`, { flag: "wx", mode: 0o755 });
-    } else writeFileSync(staged, appCommandWithFallback(appCommand, kept), { flag: "wx", mode: 0o755 });
-  });
+  if (found === undefined) return fallbackToKeptLauncher(launcher, appCommand);
+  return replaceLauncher(launcher, found, service, (staged, kept) =>
+    writeFileSync(staged, appCommandWithFallback(appCommand, kept), { flag: "wx", mode: 0o755 }));
 }
 
 const shellLiteral = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
-/** The Linux launcher: the app's command while the app is installed, otherwise the launcher it replaced. */
+/** The app's command while the app is installed, otherwise the launcher it replaced. */
 function appCommandWithFallback(appCommand: string, kept: string): string {
   return `#!/bin/sh\n# Cotal app command\n# Runs the app's command while the app is installed, and the launcher it replaced otherwise.\n` +
     `if [ -x ${shellLiteral(appCommand)} ]; then exec ${shellLiteral(appCommand)} "$@"; fi\nexec ${shellLiteral(kept)} "$@"\n`;
 }
 
 /**
- * A launcher an earlier release moved onto the app is a symlink to the app's command, with the replaced
- * launcher kept beside it. The kept name was not recorded, so it is accepted only when exactly one kept
- * installer launcher is there; anything else is left as it is.
+ * An earlier release used a symlink on Linux or a plain wrapper on macOS. Heal only the exact old
+ * launcher for this app when there is one recognizable kept installer launcher beside it.
  */
 function fallbackToKeptLauncher(launcher: string, appCommand: string): CommandLineResult {
-  const link = lstatSync(launcher, { throwIfNoEntry: false });
-  if (!link?.isSymbolicLink() || readlinkSync(launcher) !== appCommand) return { state: "app" };
-  const dir = dirname(launcher);
-  const kept = readdirSync(dir).filter(name => /^\.cotal-before-app\.\d+\.[0-9a-f]{12}$/.test(name)).map(name => join(dir, name))
+  const old = `#!/bin/sh\n# Cotal app command\nexec ${shellLiteral(appCommand)} "$@"\n`;
+  const matches = (stat: Stats) => stat.isSymbolicLink() ? readlinkSync(launcher) === appCommand : exactLauncher(launcher, stat, old);
+  const stat = lstatSync(launcher, { throwIfNoEntry: false });
+  if (!stat || !matches(stat)) return { state: "app" };
+  const kept = keptLaunchers(dirname(launcher))
     .filter(file => { try { return readInstallerLauncher(file) !== undefined; } catch { return false; } });
   if (kept.length !== 1) return { state: "app" };
-  const staged = join(dir, `.cotal-app.${process.pid}.${randomBytes(6).toString("hex")}`);
-  writeFileSync(staged, appCommandWithFallback(appCommand, kept[0]!), { flag: "wx", mode: 0o755 });
+  return updateForwarder(launcher, stat, matches, kept[0]!, appCommandWithFallback(appCommand, kept[0]!), 0o755);
+}
+
+function keptLaunchers(dir: string): string[] {
+  return readdirSync(dir).filter(name => /^\.cotal-before-app\.\d+\.[0-9a-f]{12}$/.test(name)).map(name => join(dir, name));
+}
+
+function exactLauncher(launcher: string, stat: Stats, text: string): boolean {
+  return stat.isFile() && stat.size === Buffer.byteLength(text) && readFileSync(launcher).equals(Buffer.from(text));
+}
+
+function updateForwarder(launcher: string, stat: Stats, matches: (now: Stats) => boolean, kept: string, text: string, mode?: number): CommandLineResult {
+  const staged = join(dirname(launcher), `.cotal-app.${process.pid}.${randomBytes(6).toString("hex")}`);
+  writeFileSync(staged, text, { flag: "wx", mode });
   try {
     const now = lstatSync(launcher, { throwIfNoEntry: false });
-    if (!now?.isSymbolicLink() || now.ino !== link.ino || now.dev !== link.dev || readlinkSync(launcher) !== appCommand) {
+    if (!now || now.ino !== stat.ino || now.dev !== stat.dev || !matches(now)) {
       throw new Error(`${launcher} changed while Cotal was moving it onto the app; nothing was replaced`);
     }
     renameSync(staged, launcher);
   } catch (error) { rmSync(staged, { force: true }); throw error; }
-  return { state: "moved", launcher, kept: kept[0]! };
+  return { state: "moved", launcher, kept };
 }
 
-function replaceLauncher(launcher: string, found: { root: string; stat: Stats }, service: ServiceObservation, stage: (file: string, kept: string) => void): CommandLineResult {
+function replaceLauncher(launcher: string, found: { root: string; stat: Stats }, service: ServiceObservation, stage: (file: string, kept: string) => void, extension = ""): CommandLineResult {
   if (service !== undefined && "busy" in service) return { state: "service-busy", launcher };
   if (service !== undefined && inside(service.entry, found.root)) return { state: "service-runs-from-copy", launcher };
   const suffix = `${process.pid}.${randomBytes(6).toString("hex")}`;
   const staged = join(dirname(launcher), `.cotal-app.${suffix}`);
   // The replaced launcher is kept beside it, edits and all, so nothing the person wrote is lost.
-  const kept = join(dirname(launcher), `.cotal-before-app.${suffix}`);
+  const kept = join(dirname(launcher), `.cotal-before-app.${suffix}${extension}`);
   stage(staged, kept);
   let linked = false;
   try {
@@ -209,8 +218,7 @@ const windowsShims = ["cotal.cmd", "cotal.ps1", "cotal"] as const;
 type WindowsShim = typeof windowsShims[number];
 
 /** npm creates all three shims with these headers and a relative command targeting its own prefix. */
-function npmShim(dir: string, name: WindowsShim): { root: string; stat: Stats } | undefined {
-  const launcher = join(dir, name);
+function npmShim(dir: string, name: WindowsShim, launcher = join(dir, name)): { root: string; stat: Stats } | undefined {
   const stat = lstatSync(launcher, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.size > 64 * 1024) return undefined;
   const text = readFileSync(launcher, "utf8").replaceAll("\r\n", "\n");
@@ -230,14 +238,77 @@ function npmShim(dir: string, name: WindowsShim): { root: string; stat: Stats } 
   return { root, stat };
 }
 
-function windowsForwarder(name: WindowsShim, node: string, entry: string): string {
-  if (name === "cotal.cmd") return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${node}" "${entry}" %*\r\nexit /b %errorlevel%\r\n`;
+function windowsForwarder(name: WindowsShim, node: string, entry: string, kept?: string): string {
+  if (name === "cotal.cmd") return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n` +
+    (kept ? `if not exist "${node}" goto kept\r\n` : "") + `"${node}" "${entry}" %*\r\nexit /b %errorlevel%\r\n` +
+    (kept ? `:kept\r\n"%~dp0${basename(kept)}" %*\r\n` : "");
   if (name === "cotal.ps1") {
     const quote = (path: string) => `'${path.replaceAll("'", "''")}'`;
     const invoke = `& ${quote(node)} ${quote(entry)} @args`;
-    return `if ($MyInvocation.ExpectingInput) { $input | ${invoke} } else { ${invoke} }\r\nexit $LASTEXITCODE\r\n`;
+    const withInput = (command: string) => `if ($MyInvocation.ExpectingInput) { $input | ${command} } else { ${command} }`;
+    if (!kept) return `${withInput(invoke)}\r\nexit $LASTEXITCODE\r\n`;
+    const fallback = `& (Join-Path $PSScriptRoot ${quote(basename(kept))}) @args`;
+    return `if (Test-Path -LiteralPath ${quote(node)} -PathType Leaf) {\r\n  ${withInput(invoke)}\r\n` +
+      `} else {\r\n  ${withInput(fallback)}\r\n}\r\nexit $LASTEXITCODE\r\n`;
   }
-  return `#!/bin/sh\nexec ${shellLiteral(node.replaceAll("\\", "/"))} ${shellLiteral(entry.replaceAll("\\", "/"))} "$@"\n`;
+  const shellPath = (file: string) => shellLiteral(file.replaceAll("\\", "/"));
+  const invoke = `exec ${shellPath(node)} ${shellPath(entry)} "$@"`;
+  return kept ? `#!/bin/sh\nif [ -f ${shellPath(node)} ]; then ${invoke}; fi\nexec ${shellPath(kept)} "$@"\n` : `#!/bin/sh\n${invoke}\n`;
+}
+
+function healWindowsForwarder(dir: string, name: WindowsShim, node: string, entry: string): CommandLineResult {
+  const launcher = join(dir, name);
+  const old = windowsForwarder(name, node, entry);
+  const matches = (stat: Stats) => exactLauncher(launcher, stat, old);
+  const stat = lstatSync(launcher, { throwIfNoEntry: false });
+  if (!stat || !matches(stat)) return { state: "app" };
+  let candidates: { file: string; stat: Stats }[];
+  try {
+    candidates = keptLaunchers(dir).flatMap(file => {
+      const found = npmShim(dir, name, file);
+      return found ? [{ file, stat: found.stat }] : [];
+    });
+  } catch { return { state: "app" }; }
+  if (candidates.length !== 1) return { state: "app" };
+  const original = candidates[0]!;
+  const extension = extname(name);
+  if (!extension) {
+    return updateForwarder(launcher, stat, matches, original.file, windowsForwarder(name, node, entry, original.file));
+  }
+  // Keep the original until the new forwarder is installed. Each attempt owns its runnable
+  // name, so rolling back a failed attempt cannot delete another attempt's fallback.
+  const kept = join(dir, `.cotal-before-app.${process.pid}.${randomBytes(6).toString("hex")}${extension}`);
+  linkSync(original.file, kept);
+  let result: CommandLineResult;
+  try {
+    const linked = lstatSync(kept);
+    if (linked.ino !== original.stat.ino || linked.dev !== original.stat.dev || !npmShim(dir, name, kept)) {
+      throw new Error(`${original.file} changed while Cotal was restoring the kept launcher; nothing was replaced`);
+    }
+    result = updateForwarder(launcher, stat, matches, kept, windowsForwarder(name, node, entry, kept));
+  } catch (error) { rmSync(kept, { force: true }); throw error; }
+  const now = lstatSync(original.file, { throwIfNoEntry: false });
+  if (now?.ino === original.stat.ino && now.dev === original.stat.dev) rmSync(original.file, { force: true });
+  return result;
+}
+
+/** Adopt npm's Windows shims in the folders the terminal searches. */
+export function adoptWindowsInstallerCommands(folders: readonly string[], node: string, entry: string, service: ServiceObservation): { launchers: readonly CommandLineResult[] } {
+  if (/[\r\n%]/.test(node) || /[\r\n%]/.test(entry)) throw new Error("This app's folder cannot be written safely into a Windows command launcher.");
+  const dirs = new Map<string, string>();
+  for (const dir of folders) {
+    const real = lstatSync(dir, { throwIfNoEntry: false }) && realpathSync.native(dir);
+    if (real && statSync(real).isDirectory()) dirs.set(real.toLowerCase(), real);
+  }
+  const launchers = [...dirs.values()].flatMap(dir => windowsShims.map(name => {
+    const launcher = join(dir, name);
+    return { dir, name, launcher, found: npmShim(dir, name) };
+  }));
+  const results = launchers.map(({ dir, name, launcher, found }) => found
+    ? replaceLauncher(launcher, found, service,
+      (staged, kept) => writeFileSync(staged, windowsForwarder(name, node, entry, kept), { flag: "wx" }), extname(name))
+    : healWindowsForwarder(dir, name, node, entry));
+  return { launchers: results.filter(result => result.state !== "app") };
 }
 
 /** Repoint owned launchers only when this app and both native observations are usable. */
@@ -253,17 +324,5 @@ export async function adoptNativeInstallerCommands(home: string, paths: () => Pi
   const service = observeService(paths(), true);
   if (!windows) return adoptInstallerCommands(home, app, service, path);
 
-  const node = join(resources, "node.exe"), entry = join(resources, "runtime", "dist", "cotal.js");
-  if (/[\r\n%]/.test(node) || /[\r\n%]/.test(entry)) throw new Error("This app's folder cannot be written safely into a Windows command launcher.");
-  const dirs = new Map<string, string>();
-  for (const dir of path.split(";")) {
-    const real = lstatSync(dir, { throwIfNoEntry: false }) && realpathSync.native(dir);
-    if (real && statSync(real).isDirectory()) dirs.set(real.toLowerCase(), real);
-  }
-  const candidates = [...dirs.values()].flatMap(dir => windowsShims.flatMap(name => {
-    const found = npmShim(dir, name);
-    return found ? [{ name, launcher: join(dir, name), found }] : [];
-  }));
-  return { launchers: candidates.map(({ name, launcher, found }) => replaceLauncher(launcher, found, service,
-    staged => writeFileSync(staged, windowsForwarder(name, node, entry), { flag: "wx" }))) };
+  return adoptWindowsInstallerCommands(path.split(";"), join(resources, "node.exe"), join(resources, "runtime", "dist", "cotal.js"), service);
 }

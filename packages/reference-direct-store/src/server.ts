@@ -111,8 +111,12 @@ export class ReferenceObjectServer {
 
   /** Write an object if `key` is new. The meta file lands last, so a half-written object reads absent. */
   create(key: string, bytes: Buffer, meta: Omit<ObjectMeta, "sha256" | "size" | "etag" | "lastModifiedMs">): ObjectMeta | "exists" {
+    return existsSync(this.paths(key).meta) ? "exists" : this.write(key, bytes, meta);
+  }
+
+  /** Write an object, in the place of the one at `key` if there is one. */
+  write(key: string, bytes: Buffer, meta: Omit<ObjectMeta, "sha256" | "size" | "etag" | "lastModifiedMs">): ObjectMeta {
     const p = this.paths(key);
-    if (existsSync(p.meta)) return "exists";
     mkdirSync(dirname(p.data), { recursive: true });
     const full: ObjectMeta = {
       ...meta, sha256: createHash("sha256").update(bytes).digest("hex"), size: bytes.length,
@@ -142,9 +146,9 @@ export class ReferenceObjectServer {
     rmSync(p.data, { force: true });
   }
 
-  /** Every key under `prefix`, with its modification time. */
-  list(prefix: string): { key: string; lastModifiedMs: number }[] {
-    const out: { key: string; lastModifiedMs: number }[] = [];
+  /** Every key under `prefix`, with its size and modification time. */
+  list(prefix: string): { key: string; size: number; lastModifiedMs: number }[] {
+    const out: { key: string; size: number; lastModifiedMs: number }[] = [];
     const base = join(this.root, "objects");
     const walk = (dir: string, rel: string): void => {
       if (!existsSync(dir)) return;
@@ -153,7 +157,7 @@ export class ReferenceObjectServer {
         if (e.isDirectory()) walk(join(dir, e.name), r);
         else if (e.name.endsWith(".meta.json")) {
           const key = r.slice(0, -".meta.json".length);
-          if (key.startsWith(prefix)) out.push({ key, lastModifiedMs: statSync(join(dir, e.name)).mtimeMs });
+          if (key.startsWith(prefix)) out.push({ key, size: statSync(this.paths(key).data).size, lastModifiedMs: statSync(join(dir, e.name)).mtimeMs });
         }
       }
     };
