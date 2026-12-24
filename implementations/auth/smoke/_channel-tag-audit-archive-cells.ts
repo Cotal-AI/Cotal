@@ -4,7 +4,7 @@ import { enterChannelTagWrite } from "../src/channel-tag-entry.js";
 import { recoverStagedChannelTagWrite } from "../src/channel-tag-decision.js";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import type { TagGate6Authority } from "../src/channel-tag-staging.js";
-import { effectFixture } from "./channel-tag-decision-effects.js";
+import { assignment, bob, effectFixture, fact, grant, worker } from "./channel-tag-decision-effects.js";
 import { decide, person, pin, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { pathAuthority } from "./channel-tag-decision-staging.js";
@@ -142,13 +142,22 @@ async function repeatedRemoval(broker: HostedAuthFixture, account: HostedAuthAcc
 }
 
 async function outOfOrder(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const scenario = { ...neutralSave, rules: [rule("01", { tags: ["o21", "o22", "missing"] })] };
+  const firstTag = "project:eng", neutralTags = ["o21", "o22", "o23", "missing"];
+  const scenario = { ...neutralSave, workerOwner: bob.id,
+    assignments: [assignment(worker, firstTag, bob, bob.id)], grants: [grant("owner", fact(person)), grant("peer-cap", fact(bob))],
+    rules: [rule("01", { tags: [{ kind: "value-join", category: "project" }], author: bob, trustedOwners: [person.id, bob.id] }),
+      rule("02", { tags: neutralTags })] };
   const { f } = await effectFixture(broker, account, scenario, { capacity: 3, maxRetainedMessages: 18 });
   try {
-    const first = await submit(f, operationAt(1000, 20));
+    const first = await submit(f, operationAt(1000, 20), "7", firstTag);
     assert.equal(first.kind, "registered");
+    assert.equal((await decide(f, first, await pin(f))).kind, "stored");
+    const firstRow = (await f.read()).head.registrations[first.key], firstTerminal = firstRow?.terminal;
+    assert(firstTerminal?.kind === "stored");
+    assert.deepEqual(firstTerminal.work, { gains: [fact(worker)], losses: [], controls: [], native: [], charges: { member: null, outside: null } });
     for (let index = 21; index <= 22; index++) {
-      const original = await submit(f, operationAt(1000, index), "7", `o${index}`);
+      const current = await f.read(), policyRevision = (current.head.policy as { revision: string }).revision;
+      const original = await submit(f, operationAt(1000, index), policyRevision, `o${index}`);
       assert.equal(original.kind, "registered");
       assert.equal((await decide(f, original, await pin(f))).kind, "stored");
     }
@@ -156,7 +165,7 @@ async function outOfOrder(broker: HostedAuthFixture, account: HostedAuthAccount)
     const next = await submit(f, operationAt(1001, 23));
     assert.equal(next.kind, "registered");
     const head = (await f.read()).head;
-    assert(head.registrations[first.key], "an earlier unfinished registration may stay while later finished rows leave");
+    assert.deepEqual(head.registrations[first.key], firstRow, "the real-work registration stays unchanged");
     assert.equal(head.audit?.last, 2, "later audit numbers are copied into adjacent archive positions");
   } finally { await f.close(); }
 }
@@ -258,6 +267,26 @@ async function gateFinality(broker: HostedAuthFixture, account: HostedAuthAccoun
     assert.equal(await gate.register(operation), false, "register cannot return after close");
     const other = { ...operation, attempt: operationAt(1001, 52) };
     assert.equal(await gate.register(other), true, "another attempt under the key stays independent");
+  } finally { await f.close(); }
+  await restartFinality(broker, account);
+}
+
+async function restartFinality(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  type State = NonNullable<Parameters<typeof pathAuthority>[1]["state"]>;
+  const state: State = { installed: new Map(), closed: new Set() }, firstTrace: Parameters<typeof pathAuthority>[0] = [];
+  const firstGate = pathAuthority(firstTrace, { state }), { f } = await effectFixture(broker, account,
+    { ...neutralSave, extraEvidence: { gate6: firstGate } }, { capacity: 1 });
+  try {
+    const original = await submit(f, operationAt(1000, 55));
+    assert.equal(original.kind, "registered");
+    await expire(f, 1200);
+    assert.equal((await submit(f, operationAt(1200, 56))).kind, "registered");
+    const operation = { space: account.space, key: original.key, attempt: original.attempt, owner: f.authority.owner, fence: 0 };
+    const secondTrace: Parameters<typeof pathAuthority>[0] = [], restarted = pathAuthority(secondTrace, { state });
+    assert.equal(await restarted.register(operation, []), false);
+    assert.equal(await restarted.acquire(operation, { kind: "hold", profile: null, lineage: null,
+      placement: "policy-reader", generation: "g1", rights: [] }), false);
+    assert.deepEqual(secondTrace, []);
   } finally { await f.close(); }
 }
 

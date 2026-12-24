@@ -65,9 +65,9 @@ type Trace = readonly [string, Control?, Operation?];
 // STAND-IN: the fixture models intent, ownership, application, and retirement, with foreign or
 // unexplained closures distinct from this operation's. It exposes no decision outcome.
 export function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string; changed?: string; profiles?: readonly TagProfile[];
-  beforeRetire?: (fence: number) => Promise<void> } = {}) {
-  const installed = new Map<string, Operation>();
-  const closed = new Set<string>();
+  beforeRetire?: (fence: number) => Promise<void>; state?: { installed: Map<string, Operation>; closed: Set<string> } } = {}) {
+  const state = options.state ?? { installed: new Map<string, Operation>(), closed: new Set<string>() };
+  const { installed, closed } = state;
   let recorded: { operation: Operation; intents: readonly Control[] } | undefined;
   return {
     generations: () => { trace.push(["generations"]); return { authority: "a1", sources: "s1", effect: "e1" }; },
