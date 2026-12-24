@@ -1,0 +1,61 @@
+name: Check the released desktop apps (trial)
+on:
+  push:
+    branches: ['lane/probe-released-apps']
+permissions:
+  contents: read
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: for v in 0.227.0 0.228.0; do gh release download "v$v" -R "$GITHUB_REPOSITORY" -p "Cotal_${v}_amd64.deb"; done
+      - run: bash released-linux.sh 0.227.0 0.228.0
+  windows-update:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - run: gh release download v0.227.0 -R "$env:GITHUB_REPOSITORY" -p Cotal_0.227.0_x64-setup.exe -D app
+      - run: node released-update.mjs "$PWD/app/Cotal_0.227.0_x64-setup.exe" 0.227.0 0.228.0
+  windows-chat:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - run: foreach($v in '0.226.0','0.227.0','0.228.0'){ gh release download "v$v" -R "$env:GITHUB_REPOSITORY" -p "Cotal_${v}_x64-setup.exe" -D "$env:RUNNER_TEMP/installers"; if($LASTEXITCODE -ne 0){ throw $v } }
+        shell: pwsh
+      - run: node released-chat.mjs 0.226.0 0.227.0 0.228.0
+  mac-app:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - run: gh release download v0.227.0 -R "$GITHUB_REPOSITORY" -p Cotal_0.227.0_aarch64.app.tar.gz -D app
+      - run: node released-mac.mjs 0.227.0 0.228.0 "$PWD/app/Cotal_0.227.0_aarch64.app.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: released-mac
+          path: ${{ runner.temp }}/mac-no-service-result/
+          retention-days: 7

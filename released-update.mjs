@@ -1,0 +1,27 @@
+// Trial, not for merge: the published app with its background service, updated by the user's command to the newest release.
+import { execFile, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+const [setup, from, target] = process.argv.slice(2);
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !["NODE_OPTIONS", "NODE_PATH", "PSModulePath"].includes(key))); env.DO_NOT_TRACK = "1";
+const root = join(process.env.LOCALAPPDATA, "Cotal"), node = join(root, "node.exe"), cli = join(root, "runtime", "dist", "cotal.js");
+const say = (name, value) => console.log(`PROBE ${name}: ${JSON.stringify(value)}`); let bad = 0;
+const check = (name, ok, detail) => { console.log(`${ok ? "PASS" : "FAIL"} ${name}${ok ? "" : `: ${JSON.stringify(detail)}`}`); if (!ok) bad++; };
+const version = () => { try { return JSON.parse(readFileSync(join(cli, "..", "..", "package.json"), "utf8")).version; } catch (error) { return error.code; } };
+const cotal = args => new Promise(resolve => { const began = Date.now(); execFile(node, [cli, ...args], { env, windowsHide: true, timeout: 900_000, maxBuffer: 1 << 24 }, (error, stdout, stderr) => resolve({ exit: error ? error.code ?? null : 0, seconds: Math.round((Date.now() - began) / 1000), stdout: stdout.trim().slice(-1200), stderr: stderr.trim().slice(-1200) })); });
+const service = async () => { const { stdout } = await cotal(["daemon", "status", "--json"]); try { const reply = JSON.parse(stdout); return reply.result?.version ?? reply.error?.cause?.code ?? reply.error?.message; } catch { return stdout.slice(0, 200); } };
+const until = async wanted => { let seen; for (const end = Date.now() + 240_000; Date.now() < end; await delay(2000)) if ((seen = await service()) === wanted) break; return seen; };
+say("setup", { exit: spawnSync(setup, ["/S"], { env, stdio: "inherit", timeout: 420_000 }).status });
+check(`the published ${from} is installed`, version() === from, version());
+const installed = await cotal(["daemon", "install"]); say("daemon install", installed);
+let seen = await until(from); check(`its background service runs ${from}`, seen === from, seen);
+const updated = await cotal(["update", "--self"]); say("update --self", updated);
+for (const end = Date.now() + 420_000; Date.now() < end && version() !== target; await delay(2000));
+check(`the app is ${target} after the command`, version() === target, version());
+seen = await until(target); check(`the background service runs ${target}`, seen === target, seen);
+await delay(60_000);
+const again = await cotal(["update", "--self"]); say("update --self again", again);
+check("a second command changes nothing and succeeds", again.exit === 0 && version() === target, again);
+seen = await until(target); check("the service still answers", seen === target, seen);
+process.exit(bad ? 1 : 0);
