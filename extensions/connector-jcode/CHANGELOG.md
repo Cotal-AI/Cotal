@@ -1,5 +1,13 @@
 # @cotal-ai/connector-jcode
 
+## 0.226.0
+
+### Patch Changes
+
+- b559c93: Static managed seats on connector builds that declare support now send self lifecycle and workflow-turn calls directly to the Manager that launched them.
+  
+  New credentials replace the six baseline self class routes with exact instance routes, while old class-only credentials retain their existing behavior.
+
 ## 0.225.0
 
 No changes in this release.
