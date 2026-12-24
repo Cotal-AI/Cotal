@@ -255,6 +255,34 @@ async function provisionalCopies(broker: HostedAuthFixture, account: HostedAuthA
   } finally { await f.close(); }
 }
 
+async function closeOutcomes(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const attempts = new Map<string, number>(), calls: string[] = [];
+  const gate = { ...finalGate(), close: async (_space: string, _key: string, attempt: string) => {
+    calls.push(attempt);
+    const order = attempts.get(attempt);
+    if (order === 1) return false;
+    if (order === 2) return undefined as unknown as boolean;
+    if (order === 3) throw new Error("close failed");
+    return true;
+  } } satisfies TagGate6Authority;
+  const { f } = await effectFixture(broker, account, { ...neutralSave, extraEvidence: { gate6: gate } }, { capacity: 4 });
+  try {
+    const opened = [];
+    for (let index = 1; index <= 4; index++) {
+      const row = await submit(f, operationAt(1000, 100 + index));
+      assert.equal(row.kind, "registered"); attempts.set(row.attempt, index); opened.push(row);
+    }
+    await expire(f, 1200);
+    assert.equal((await submit(f, operationAt(1200, 105))).kind, "registered");
+    const head = (await f.read()).head;
+    assert.deepEqual(opened.slice(0, 3).map(row => head.registrations[row.key]?.attempt), opened.slice(0, 3).map(row => row.attempt));
+    const fourth = opened[3];
+    assert(fourth);
+    assert.equal(head.registrations[fourth.key], undefined);
+    assert.deepEqual(new Set(calls), new Set(opened.map(row => row.attempt)));
+  } finally { await f.close(); }
+}
+
 async function lostCopy(broker: HostedAuthFixture, account: HostedAuthAccount, lands: boolean) {
   const tag = lands ? "lost-landed" : "lost-absent", scenario = { ...neutralSave, rules: [rule("01", { tags: [tag, "missing"] })] };
   const { f } = await effectFixture(broker, account, scenario, { capacity: 1 });
@@ -327,6 +355,7 @@ async function whoStays(broker: HostedAuthFixture, account: HostedAuthAccount) {
     assert.equal(await auditMessages(f), 0, "registrations without a result are removed without invented audit records");
   } finally { await f.close(); }
   await provisionalCopies(broker, account);
+  await closeOutcomes(broker, account);
   await lostCopy(broker, account, true);
   await lostCopy(broker, account, false);
   await eligibilityTable(broker, account);
