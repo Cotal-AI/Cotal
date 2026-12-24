@@ -196,6 +196,39 @@ async function promisedCapacity(broker: HostedAuthFixture, account: HostedAuthAc
   } finally { await f.close(); }
 }
 
+async function provisionalCopies(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  let first = true, refused: string | undefined;
+  const closed: string[] = [], gate = { ...finalGate(closed), close: async (_space: string, _key: string, attempt: string) => {
+    closed.push(attempt);
+    if (first && attempt === refused) { first = false; return false; }
+    return true;
+  } } satisfies TagGate6Authority;
+  const scenario = { ...neutralSave, rules: [rule("01", { tags: ["p1", "p2", "p3", "missing"] })], extraEvidence: { gate6: gate } };
+  const { f } = await effectFixture(broker, account, scenario, { capacity: 3, maxRetainedMessages: 32 });
+  try {
+    const saved = [];
+    for (let index = 1; index <= 3; index++) {
+      const current = await f.read(), revision = (current.head.policy as { revision: string }).revision;
+      const original = await submit(f, operationAt(1000, 80 + index), revision, `p${index}`);
+      assert.equal(original.kind, "registered"); assert.equal((await decide(f, original, await pin(f))).kind, "stored"); saved.push(original);
+    }
+    const firstSaved = saved[0];
+    assert(firstSaved);
+    refused = firstSaved.attempt;
+    await expire(f, 1200);
+    const before = await f.read(), cuts = captureCuts(f);
+    f.placementAuthority.archiveHeld = false;
+    assert.notEqual((await submit(f, operationAt(1200, 84), "10", "team:first")).kind, "registered");
+    assert.deepEqual(await f.read(), before);
+    assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, before.position);
+    assert.deepEqual((await archiveRecords(f)).map(record => record.audit.seq), [2, 3]);
+    f.placementAuthority.archiveHeld = true;
+    assert.equal((await submit(f, operationAt(1200, 85), "10", "team:second")).kind, "registered");
+    assert.deepEqual((await archiveRecords(f)).map(record => record.audit.seq), [2, 3, 1]);
+    assert.deepEqual(cuts.filter(({ cut }) => cut.kind === "checkpoint" && cut.audit).map(({ cut }) => cut.audit?.last), [3, 3]);
+  } finally { await f.close(); }
+}
+
 async function whoStays(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const gate = finalGate();
   const { f } = await effectFixture(broker, account, { ...neutralSave, extraEvidence: { gate6: gate } }, { capacity: 2 });
@@ -210,6 +243,7 @@ async function whoStays(broker: HostedAuthFixture, account: HostedAuthAccount) {
     assert(!Object.values(head.registrations).some(row => row.attempt === equal.attempt || row.attempt === leaves.attempt));
     assert.equal(await auditMessages(f), 0, "registrations without a result are removed without invented audit records");
   } finally { await f.close(); }
+  await provisionalCopies(broker, account);
 }
 
 async function gateFinality(broker: HostedAuthFixture, account: HostedAuthAccount) {
