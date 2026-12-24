@@ -845,6 +845,10 @@ try {
       const rollbackReply = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V5, workerSha256: setV5Fail.workerSha256 }, 25_000);
       const afterRollbackAnswers = await askStandIn(["cotal_connection_status"]);
       const afterRollbackVer = connectorVersionFrom(afterRollbackAnswers);
+      const rollbackRow = rosterRow(mesh, seat);
+      const rollbackCommand = rollbackRow ? await queueCommand(mesh, rollbackRow, "model", "fake-model medium") : { label: "unaddressable" };
+      const rollbackCommandFinished = rollbackRow !== undefined && rollbackCommand.id !== undefined
+        && await until(async () => await commandState(mesh, rollbackRow, rollbackCommand.id) === "started", 15_000);
       const postRollbackMarker = `post-rollback-${randomUUID().slice(0, 8)}`;
       await mesh.peer.unicastAttributed(beforeRow.card.id, postRollbackMarker);
       await until(() => countDelivered(postRollbackMarker) === 1 && rosterRow(mesh, seat)?.status === "idle", 15_000);
@@ -858,12 +862,13 @@ try {
       const samePid7 = appServerInfo()?.pid === beforeProc.pid;
       check(
         "rollback-and-event-driven-retry-no-new-status-fields",
-        rollbackReply?.ok === false &&
-          afterRollbackVer?.value === V4 &&
-          countDelivered(postRollbackMarker) === 1 &&
+          rollbackReply?.ok === false &&
+            afterRollbackVer?.value === V4 &&
+            rollbackCommandFinished &&
+            countDelivered(postRollbackMarker) === 1 &&
           noNewStatusShape &&
           samePid7,
-        `rolledBack=${rollbackReply?.ok === false} activeVer=${afterRollbackVer?.value ?? "none"} delivered=${countDelivered(postRollbackMarker)} managerVer=${status.version ?? "none"} noNewStatusShape=${noNewStatusShape} samePid=${samePid7}`,
+        `rolledBack=${rollbackReply?.ok === false} activeVer=${afterRollbackVer?.value ?? "none"} command=${rollbackCommand.label}/${rollbackCommandFinished} delivered=${countDelivered(postRollbackMarker)} managerVer=${status.version ?? "none"} noNewStatusShape=${noNewStatusShape} samePid=${samePid7}`,
       );
     }
 
