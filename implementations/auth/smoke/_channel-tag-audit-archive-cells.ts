@@ -8,6 +8,7 @@ import { effectFixture } from "./channel-tag-decision-effects.js";
 import { decide, person, pin, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { pathAuthority } from "./channel-tag-decision-staging.js";
+import { rule } from "./channel-tag-decision-effects.js";
 
 const operationAt = (at: number, index: number) => {
   const stamp = at.toString(16).padStart(12, "0");
@@ -37,20 +38,22 @@ async function archiveAndHeadAttempts(f: Fixture) {
 }
 
 async function repeatedRemoval(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const { f } = await effectFixture(broker, account, neutralSave, { capacity: 2, maxRetainedMessages: 14 });
+  const tags = Array.from({ length: 10 }, (_, index) => `e${index + 1}`), scenario = { ...neutralSave,
+    rules: [rule("01", { tags: [...tags, "missing"] })] };
+  const { f } = await effectFixture(broker, account, scenario, { capacity: 3, maxRetainedMessages: 18 });
   try {
     const attempts: string[] = [];
     let removals = 0, priorLast = 0;
-    for (let index = 1; index <= 8; index++) {
+    for (let index = 1; index <= 10; index++) {
       const before = await f.read(), now = before.head.now;
       assert(now !== null);
       const id = operationAt(now, index);
       const policyRevision = (before.head.policy as { revision: string }).revision;
-      const original = await submit(f, id, policyRevision, `team:e${index}`);
+      const original = await submit(f, id, policyRevision, `e${index}`);
       assert.equal(original.kind, "registered");
       attempts.push(original.attempt);
       assert.equal((await decide(f, original, await pin(f))).kind, "stored");
-      if (index % 2 === 0 && index < 8) await expire(f, now + 1);
+      if (index % 3 === 0 && index < 10) await expire(f, now + 200);
       const audit = (await f.read()).head.audit;
       assert(audit);
       const last = audit.last;
@@ -63,26 +66,28 @@ async function repeatedRemoval(broker: HostedAuthFixture, account: HostedAuthAcc
     assert(removals >= 3, "at least three accepted removals advanced the archive");
   } finally { await f.close(); }
 
-  const { f: control } = await effectFixture(broker, account, neutralSave, { capacity: 16, maxRetainedMessages: 64 });
+  const { f: control } = await effectFixture(broker, account, scenario, { capacity: 32, maxRetainedMessages: 64 });
   try {
-    for (let index = 1; index <= 8; index++) {
+    for (let index = 1; index <= 10; index++) {
       const before = await control.read(), policyRevision = (before.head.policy as { revision: string }).revision;
       assert(before.head.now !== null);
-      const original = await submit(control, operationAt(before.head.now, index), policyRevision, `team:c${index}`);
+      const original = await submit(control, operationAt(before.head.now, index), policyRevision, `e${index}`);
       assert.equal(original.kind, "registered");
       assert.equal((await decide(control, original, await pin(control))).kind, "stored");
+      if (index % 3 === 0 && index < 10) await expire(control, before.head.now + 200);
     }
     assert.equal(await auditMessages(control), 0, "roomy capacity performs no removal");
   } finally { await control.close(); }
 }
 
 async function outOfOrder(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const { f } = await effectFixture(broker, account, neutralSave, { capacity: 3, maxRetainedMessages: 18 });
+  const scenario = { ...neutralSave, rules: [rule("01", { tags: ["o21", "o22", "missing"] })] };
+  const { f } = await effectFixture(broker, account, scenario, { capacity: 3, maxRetainedMessages: 18 });
   try {
     const first = await submit(f, operationAt(1000, 20));
     assert.equal(first.kind, "registered");
     for (let index = 21; index <= 22; index++) {
-      const original = await submit(f, operationAt(1000, index), "7", `team:o${index}`);
+      const original = await submit(f, operationAt(1000, index), "7", `o${index}`);
       assert.equal(original.kind, "registered");
       assert.equal((await decide(f, original, await pin(f))).kind, "stored");
     }
@@ -197,12 +202,12 @@ async function floorTransitions(broker: HostedAuthFixture, account: HostedAuthAc
 
 export function auditArchiveCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
   return [
-    ["A01 finished registrations leave over repeated removals", () => repeatedRemoval(broker, account)],
-    ["A02 removal order does not require adjacent audit numbers", () => outOfOrder(broker, account)],
-    ["A03 promised capacity is released only by an accepted removal", () => promisedCapacity(broker, account)],
-    ["A04 only eligible registrations leave", () => whoStays(broker, account)],
-    ["A05 closing one attempt is final and isolated", () => gateFinality(broker, account)],
-    ["A06 recovery reconciles only a proved absent registration", () => absentRecovery(broker, account)],
-    ["A13 removal checkpoints bind the old and live floors", () => floorTransitions(broker, account)],
+    ["finished registrations leave over repeated removals", () => repeatedRemoval(broker, account)],
+    ["removal order does not require adjacent audit numbers", () => outOfOrder(broker, account)],
+    ["promised capacity is released only by an accepted removal", () => promisedCapacity(broker, account)],
+    ["only eligible registrations leave", () => whoStays(broker, account)],
+    ["closing one attempt is final and isolated", () => gateFinality(broker, account)],
+    ["recovery reconciles only a proved absent registration", () => absentRecovery(broker, account)],
+    ["removal checkpoints bind the old and live floors", () => floorTransitions(broker, account)],
   ] as const;
 }
