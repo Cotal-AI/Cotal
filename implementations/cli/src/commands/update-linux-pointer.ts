@@ -2,8 +2,8 @@
  * The system updater's last-installed pointer as `cotal update` reads it, split the way the desktop window's reader splits it
  * (`desktop/src-tauri/src/linux_update_record.rs`): a pointer naming one run, absent, broken (present but not one exact pointer: not
  * a regular file, a symbolic link, more than 4096 bytes, or bytes that are not the one form the worker writes), or unreadable (any
- * other failure to open or read it). Of these, broken is a reason the worker pauses on, as its own read of the file is; unreadable
- * says nothing either way, since the worker reads as root. A run file goes through the same bounded read, and is its text only when
+ * other failure to open or read it). The pointer is evidence of what the run changed. The worker reports the current install pause.
+ * A run file goes through the same bounded read, and is its text only when
  * the read gives the whole file.
  */
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";

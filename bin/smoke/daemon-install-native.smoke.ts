@@ -55,7 +55,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { CommandFailure, spaceSegment } from "@cotal-ai/workspace";
 import { mkSecretDir } from "@cotal-ai/core";
 import type { DaemonPaths } from "../daemon/endpoint.js";
-import { assertScheduledEntry, reconcileInstalledSystemdOomPolicy, repairMissingInstalledProgram, renderDaemonUnit, planUninstall, refreshedDaemonPath, type NativeResult, type NativeRun, type UnitReceipt } from "../daemon/install.js";
+import { assertScheduledEntry, installationOwner, reconcileInstalledSystemdOomPolicy, repairMissingInstalledProgram, renderDaemonUnit, planUninstall, refreshedDaemonPath, type NativeResult, type NativeRun, type UnitReceipt } from "../daemon/install.js";
+import { recordedServiceProgram } from "../daemon/install-identity.js";
 import { serviceApplicationPath } from "../daemon/desktop-path.js";
 import { upgradedSystemdOomPolicy } from "../daemon/install-linux-repair.js";
 import { nativeRun } from "../daemon/install-native-run.js";
@@ -486,6 +487,30 @@ try {
     let enableFailure = "";
     try { failedService.start(receipt, true); } catch (error) { enableFailure = error instanceof CommandFailure ? error.message : String(error); }
     check("a macOS enable that fails does not start the job and leaves it disabled", enableFailure.includes("enable failed") && !failedEnable.calls.some((call) => call.args[0] === "kickstart" || call.args[0] === "bootstrap") && failedService.isEnabled?.(receipt) === false, { enableFailure, calls: failedEnable.calls.map((call) => call.args[0]) });
+    const toolOutput = "tool-output-marker";
+    for (const [when, step, state, cause, autostart, steps] of [
+      ["the disable request", "disable", "enabled", "STOP_DISABLE_FAILED", "unknown", "print disable"],
+      ["the read after it", "print-disabled", "disabled", "STOP_DISABLE_UNCONFIRMED", "unknown", "print disable print print-disabled"],
+      ["the unload", "bootout", "disabled", "STOP_END_UNCONFIRMED", "off", "print disable print print-disabled print bootout"],
+      ["a disable without effect", "", "enabled", "STOP_DISABLE_UNCONFIRMED", "on", "print disable print print-disabled"],
+      ["a read with an unknown state", "", toolOutput, "STOP_DISABLE_UNCONFIRMED", "unknown", "print disable print print-disabled"],
+    ] as const) for (const reply of step ? ["fails", "times out"] : ["is answered"]) {
+      const native = recorder((call) => {
+        if (call.args[0] === step && reply === "times out") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `launchctl timed out after 30 s; ${toolOutput}`);
+        if (call.args[0] === step) return { status: 5, detail: toolOutput };
+        return call.args[0] === "print-disabled" ? { stdout: `disabled services = {\n\t"${label}" => ${state}\n}\n` } : {};
+      });
+      let failure: unknown;
+      try { await launchAgentService(native.run, () => originalJob).stop(receipt); } catch (error) { failure = error; }
+      const sent = native.calls.map((call) => call.args[0]).join(" ");
+      check(`macOS stop: ${when} ${reply}: ${cause}, automatic start ${autostart}, nothing more sent, no command or tool output`, failure instanceof CommandFailure && failure.outcome === "unknown" && failure.code === "OPERATION_UNKNOWN"
+        && failure.native?.code === cause && JSON.stringify(failure.native.detail) === JSON.stringify({ autostart }) && !failure.message.includes("launchctl") && !failure.message.includes(toolOutput) && sent === steps, { failure, sent });
+    }
+    const foreign = recorder(() => ({}));
+    let foreignStop: unknown;
+    try { await launchAgentService(foreign.run, () => ({ state: "loaded", job: { label, program: "/foreign", programArguments: loadedArgv } })).stop(receipt); } catch (error) { foreignStop = error; }
+    check("a macOS stop refuses a foreign job before any step, without a step name", foreignStop instanceof CommandFailure && foreignStop.outcome === "refused" && foreignStop.code === "CONFLICT" && foreignStop.native === undefined
+      && foreign.calls.map((call) => call.args[0]).join(" ") === "print", { foreignStop, calls: foreign.calls });
     printStatus = 113;
 
     const failing = recorder((c) => c.args[0] === "bootstrap" ? { status: 5, detail: "Bootstrap failed: 5: Input/output error" } : { status: c.args[0] === "print" ? 113 : 0 });
@@ -854,6 +879,13 @@ try {
     check("% refuses", code(() => windowsArgument("%APPDATA%")) === "UNSUPPORTED");
     check("a double quote refuses", code(() => windowsArgument('a"b')) === "UNSUPPORTED");
     check("a relative executable refuses", code(() => renderScheduledTask({ sid, argv: ["node.exe"], workingDirectory: "C:\\" })) === "UNSUPPORTED");
+    const app = join(root, "win-app"), launcher = join(app, "cotal-desktop.exe");
+    mkdirSync(join(app, "runtime"), { recursive: true });
+    writeFileSync(join(app, "runtime", "desktop-runtime.json"), "{}");
+    const started = recordedServiceProgram(renderScheduledTask({ sid, argv: [launcher, "--daemon"], workingDirectory: "C:\\" }).bytes, "scheduled-task").entry;
+    check("a task that starts the app's launcher belongs to the app", started === launcher && installationOwner(started).kind === "app", { started });
+    check("so does the entry inside its runtime", installationOwner(join(app, "runtime", "dist", "cotal.js")).kind === "app");
+    check("guard: a command-line copy stays one", installationOwner(join(root, "win-cli", "dist", "cotal.js")).kind === "cli");
   }
 
   console.log("N4 scheduled-task lifecycle");

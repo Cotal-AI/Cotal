@@ -81,6 +81,8 @@ accepts("an idle interrupt answer", { id: ID, op: "interrupt", outcome: "idle" }
 accepts("an error answer", { id: ID, op: "error", reason: "the mod could not list commands" });
 accepts("a prompt submitted answer", { id: ID, op: "prompt", outcome: "submitted" });
 accepts("a prompt refused answer", { id: ID, op: "prompt", outcome: "refused", reason: "a Stop stands" });
+accepts("a wake submitted answer", { id: ID, op: "wake", outcome: "submitted" });
+accepts("a wake refused answer", { id: ID, op: "wake", outcome: "refused", reason: "the session stopped" });
 accepts("a steer queued answer", { id: ID, op: "steer", outcome: "queued" });
 accepts("a steer refused answer", { id: ID, op: "steer", outcome: "refused", reason: "no turn is running" });
 accepts("a settle appended answer, naming the row Claude Code stored", { id: ID, op: "settle", outcome: "appended", row: "0f9a3c2e-5b7d-4e1a-9c3b-2d4e6f8a1b3c" });
@@ -153,6 +155,7 @@ refuses("an error answer with no reason", { id: ID, op: "error" });
 refuses("a prompt submitted answer with a reason", { id: ID, op: "prompt", outcome: "submitted", reason: "extra" });
 refuses("a prompt refused answer with no reason", { id: ID, op: "prompt", outcome: "refused" });
 refuses("a prompt answer with a run outcome", { id: ID, op: "prompt", outcome: "started" });
+refuses("a wake submitted answer with a reason", { id: ID, op: "wake", outcome: "submitted", reason: "extra" });
 refuses("a steer queued answer with a reason", { id: ID, op: "steer", outcome: "queued", reason: "extra" });
 refuses("a steer refused answer with no reason", { id: ID, op: "steer", outcome: "refused" });
 refuses("a steer answer with a prompt outcome", { id: ID, op: "steer", outcome: "submitted" });
@@ -196,6 +199,6 @@ refuses("a policy answer with no session", { id: ID, op: "policy", effective: {}
 refuses("a rename started answer whose session is not a session id", { id: ID, op: "rename", outcome: "started", session: "sdk-session" });
 refuses("a rename answer carrying the title back", { id: ID, op: "rename", outcome: "started", session: SESSION, title: "x" });
 
-check("ran 43 accepted and 87 refused frames", accepted === 43 && refused === 87, { accepted, refused });
+check("ran 45 accepted and 88 refused frames", accepted === 45 && refused === 88, { accepted, refused });
 console.log(`command-frames.smoke: ${accepted} accepted, ${refused} refused`);
 finish();

@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
@@ -6,7 +6,7 @@ import { executionInventory, executionSha256, protectedExecutionEntry } from "..
 import { protectExecutionCopy } from "../execution-copy-modes.js";
 import { checkDir, ensureDir } from "./endpoint.js";
 import { retainedManagerNode } from "./manager-runtime-node.js";
-import { copyPnpmRuntime, pnpmRuntimeRoot, readPnpmRuntime } from "./pnpm-runtime.js";
+import { cloneTree, copyPnpmRuntime, pnpmRuntimeRoot, readPnpmRuntime } from "./pnpm-runtime.js";
 
 function nodeRuntimeSource(installedCli: boolean): string {
   const node = process.execPath;
@@ -66,10 +66,10 @@ function retainAppRuntime(home: string, source: string, storeName = "app-manager
       if (process.platform === "win32") mkSecretDir(staging);
       const runtime = join(staging, "runtime");
       if (pnpmRoot && pnpm) copyPnpmRuntime(pnpmRoot, runtime, pnpm.instances);
-      else cpSync(source, runtime, { recursive: true, verbatimSymlinks: true });
+      else cloneTree(source, runtime);
       protectExecutionCopy(runtime, false);
       const node = retainedManagerNode(staging);
-      copyFileSync(nodeSource, node);
+      copyFileSync(nodeSource, node, constants.COPYFILE_FICLONE);
       chmodSync(node, 0o700);
       verify(staging);
       if ((pnpmRoot ? readPnpmRuntime(pnpmRoot, source).inventory : inventory(source, true)) !== expected)
@@ -98,7 +98,8 @@ function reusePnpmRuntime(root: string, source: string): string {
 
 function retainCliRuntime(home: string, source: string, logicalEntry: string, daemonRuntimeNode?: string, retainedPnpmRoot?: string): string {
   const pnpmRoot = retainedPnpmRoot ?? pnpmRuntimeRoot(source);
-  const store = daemonRuntimeNode ? "daemon-runtimes" : "app-manager-runtimes";
+  // A Linux service and its Managers run the same version from the same copy.
+  const store = daemonRuntimeNode || process.platform === "linux" ? "daemon-runtimes" : "app-manager-runtimes";
   // The native owner already prepared the initial worker's store. Reverify the private
   // tree against its content address without rediscovering or copying the same closure.
   const retained = retainedPnpmRoot && dirname(dirname(retainedPnpmRoot)) === join(home, "daemon", store)

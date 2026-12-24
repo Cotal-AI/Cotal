@@ -19,5 +19,8 @@ async function cli(args:string[]){const child=spawn(process.execPath,[fileURLToP
 try{
  const json=JSON.parse(await cli(["--json"]));assert.deepEqual(json.result.update,{...update,restartEvidence:{prepared:false,managers:[]}});
  const human=await cli(["--plain"]);for(const text of ["Updates","Latest seen","2.0.0","<config path> is writable by every local account","Automatic updates"])assert.ok(human.includes(text),human);
+ assert.match(human,/Automatic updates\W+on\b/);
+ Object.assign(update,{automatic:false});assert.match(await cli(["--plain"]),/Automatic updates\W+off\b/);
+ Object.assign(update,{channel:"desktop"});assert.match(await cli(["--plain"]),/Automatic updates\W+set in Cotal Desktop/);
  emitSentinel({ passed: counted.cells(), failed: 0 });
 }finally{await daemon.close();}

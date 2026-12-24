@@ -189,7 +189,7 @@ async function saveAcceptance(broker: HostedAuthFixture, account: HostedAuthAcco
     const tag = `${"a".repeat(64)}:${"b".repeat(64)}`;
     const { f } = await effectFixture(broker, account, variant === "capacity" ? {
       ...neutralSave, rules: [{ id: "01", record: neutralSave.rules[0].record.replace("team:eng", tag) }],
-    } : neutralSave, variant === "capacity" ? { maxHeadBytes: 4800 } : undefined);
+    } : neutralSave, variant === "capacity" ? { maxHeadBytes: 6002 } : undefined);
     try {
       const original = await f.register(person, "7", variant === "capacity" ? tag : undefined);
       const before = await f.read();
@@ -373,7 +373,7 @@ async function saveRetention(broker: HostedAuthFixture, account: HostedAuthAccou
     assert.deepEqual(await f.call(person, "observe", "original", operationId, "7"), { kind: "reply", reply: { v: 1, id: "original", ok: true,
       data: { mutation: "stored", enforcement: "not-required", replacement: "not-required" } } });
     assert.deepEqual(await f.read(), after);
-    assert.deepEqual((await f.manager.streams.list().next()).map(info => info.config.name), [f.stream]);
+    assert.deepEqual((await f.manager.streams.list().next()).map(info => info.config.name), [f.auditStream, f.stream].sort());
   } finally { await f.close(); }
 }
 
@@ -434,7 +434,7 @@ async function retainedExclusion(broker: HostedAuthFixture, account: HostedAuthA
     assert.equal(await pinnedChannelTagAuthority(firstBasis)?.inspectSaveAttempt?.(ticket), "excluded");
     assert.deepEqual(await f.call(person, "observe", "original-excluded", operationId, "7"), reply("original-excluded", "U"));
     assert.deepEqual(await f.read(), after);
-    assert.deepEqual((await f.manager.streams.list().next()).map(info => info.config.name), [f.stream]);
+    assert.deepEqual((await f.manager.streams.list().next()).map(info => info.config.name), [f.auditStream, f.stream].sort());
   } finally { await f.close(); }
 }
 

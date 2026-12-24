@@ -107,6 +107,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:seed-child:live": standing("takes a source pack, a target pack and a new private root as arguments"),
   "smoke:retained-reads:live": standing("takes three normal packed closures and a new private root as arguments"),
   "smoke:manager-unit-supervisor:live": standing("starts a throwaway systemd user service and real transient hosted Manager units, and needs a systemd user manager on cgroup v2 and python3, which no CI job provides"),
+  "smoke:daemon-move-keeps-agents": standing("uses two packaged installations and the default daemon unit in a disposable systemd user session, which no CI job provides"),
   "smoke:auto-update-linux-timeout": standing("starts real transient systemd user units and needs --real-systemd in a disposable account with a systemd user manager"),
   "smoke:auto-update-refusal-supervisors": standing("starts a real transient systemd user unit on Linux and a real launchd job in the gui domain on macOS, and skips the arm of the other platform"),
   "smoke:service-legacy-unit-start": standing("packs three releases, installs and updates them from loopback registries, seeds real connector sets from the npm registry and needs a machine to itself; ran 1205 s alone, beyond any CI shard's room; its store arm is gated as smoke:service-private-store"),

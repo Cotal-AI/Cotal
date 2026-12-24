@@ -280,6 +280,7 @@ export class PreservedResume {
       identity,
       launch: {
         connector: a.agent,
+        ...(a.launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),
         runtime: a.handle.kind,
         cwd: a.launch.cwd,
         source: a.launch.source,
@@ -698,8 +699,10 @@ export class PreservedResume {
    * during whole-inventory preflight, immediately before each individual spawn, and at commit. */
   async validateRetainedAuthority(
     entry: ManagerResumeAgent,
+    purpose: "relaunch" | "adopt-running" = "relaunch",
   ): Promise<Pick<PreparedResume, "id" | "creds" | "userAuth">> {
-    const referenceError = this.inventoryReferenceError(entry);
+    // Live adoption's caller has already checked retained integrity. Relaunches require both halves.
+    const referenceError = purpose === "adopt-running" ? undefined : this.inventoryReferenceError(entry);
     if (referenceError) throw new Error(`retained agent ${entry.name}: ${referenceError}`);
     // THE OWN-CHANNEL RULE, ON THE RESUME DOOR, and it belongs here rather than beside the launch
     // because BOTH resume paths funnel through this function and neither may skip it.
@@ -1075,6 +1078,7 @@ export class PreservedResume {
           lifecycleUid: entry.identity.lifecycleUid,
           backfillFloor: entry.backfillFloor,
           acceptedToken: entry.identity.mode === "static" ? entry.identity.issued?.acceptedToken : undefined,
+          ...(entry.identity.mode === "static" && entry.launch.staticManagerInstanceRoutes === true ? { managerInstanceId: this.managerInstanceId } : {}),
           configPath: entry.launch.source.configPath,
           model: entry.launch.model,
           variant: entry.launch.variant,
@@ -1202,6 +1206,7 @@ export class PreservedResume {
         control: prepared.spec.control,
         launch: {
           runtime: entry.launch.runtime,
+          ...(entry.launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),
           source: entry.launch.source,
           cwd: entry.launch.cwd,
           model: entry.launch.model,

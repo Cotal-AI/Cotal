@@ -10,6 +10,14 @@
  */
 import { randomBytes } from "node:crypto";
 import type { CancelResult } from "./protocol.js";
+import type { WorkerConnection } from "./worker-protocol.js";
+
+export function watchSignInDisconnect(disconnect: WorkerConnection["disconnect"], cancel: () => Promise<unknown>): (() => void) | undefined {
+  if (!disconnect) return;
+  const onClose = () => { void cancel().catch(() => {}); };
+  if (disconnect.closed()) { onClose(); return; }
+  return disconnect.watch(onClose);
+}
 
 /** How many settled attempts this worker remembers, so a late cancel it answers still gets a truthful answer. */
 const REMEMBERED = 16;

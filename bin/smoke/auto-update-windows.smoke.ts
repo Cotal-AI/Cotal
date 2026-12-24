@@ -64,7 +64,7 @@ async function registrySelection({ desktop, packageRoot, updaterRoot, path, vers
   else assert.match(cached.error, /cannot run "npm": not found on PATH/);
   if (desktop) {
     assert.equal(status.automatic, false);
-    assert.equal(status.lastResult, "update the desktop app with its signed platform installer");
+    assert.equal(status.lastResult, "Cotal Desktop updates this service");
     assert.ok(attempt.next > Date.now() + 23 * 3600_000);
   } else if (!version) {
     assert.equal(attempt.result, cached.error);

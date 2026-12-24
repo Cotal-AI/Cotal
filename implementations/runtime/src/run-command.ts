@@ -806,6 +806,8 @@ export function managerRefusal(command: string, space: string, args: Record<stri
   // A reply too large for the broker changed nothing; the local read takes no reply.
   if (command === "run-status" && err?.code === "resource-exhausted")
     return new CommandFailure("refused", "UNSUPPORTED", message, { ...options, remedy: `read the run from its project folder with ${localJournal(args)}` });
+  if (command === "run-ps" && err?.code === "resource-exhausted" && values.page !== true)
+    return new CommandFailure("refused", "UNSUPPORTED", message, { ...options, remedy: runPageRemedy(values, "the whole list does not fit in one reply, and it only grows") });
   if (command === "run-status" || command === "run-ps") return new CommandFailure("failed", "OPERATION_FAILED", message, options);
   return new CommandFailure("unknown", "OPERATION_UNKNOWN", message, { ...options, remedy: UNCONFIRMED_REMEDY });
 }
@@ -1129,12 +1131,12 @@ function retryFlag(flag: string, value: string | undefined): string {
 /** A page of the same list. `<instance>` is one `cotal ps` names, from contract revision 29 on.
  *  `--creds` stays a placeholder, a credentialled server is left out, and `--plain` is not printed:
  *  a page is JSON and refuses it. */
-function runPageRemedy(values: RunValues): string {
+function runPageRemedy(values: RunValues, why = "a list that misses its budget may miss it again"): string {
   const privateServer = values.server !== undefined && brokerAddressForDisplay(values.server) !== oneLine(values.server);
   const shown: RunValues = { ...values, ...(values.creds !== undefined ? { creds: "<file>" } : {}), ...(privateServer ? { server: undefined } : {}) };
   const flags = (["space", "server", "creds", "endpoint"] as const).map((flag) => retryFlag(flag, shown[flag])).join("");
   const output = values.json ? " --json" : "";
-  return `a list that misses its budget may miss it again; ${codeSpan(`cotal run --page --on <instance>${flags}${output}`)} reads one page. <instance> is one \`cotal ps\` names, and a page needs a manager at contract revision 29 or later`;
+  return `${why}; ${codeSpan(`cotal run --page --on <instance>${flags}${output}`)} reads one page. <instance> is one \`cotal ps\` names, and a page needs a manager at contract revision 29 or later`;
 }
 
 /** A step key the run has no open request at, answered with the open keys whose step name it matches,

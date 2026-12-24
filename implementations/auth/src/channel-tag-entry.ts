@@ -238,7 +238,7 @@ async function create(authority: EntryAuthority, request: Scope, writer: Standin
     if (existing) return observe(authority, snapshot, request, writer, coordinate, existing, input);
     const capacity = head.capacity;
     if (typeof capacity !== "number" || !Number.isSafeInteger(capacity) || capacity < 0
-      || Object.keys(head.registrations).length >= capacity) {
+      || !authority.store.preparedTerminals && Object.keys(head.registrations).length >= capacity) {
       return handoff(authority, request, phase, () => "V");
     }
     const ceiling = authority.registrationCeiling(writer, snapshot);

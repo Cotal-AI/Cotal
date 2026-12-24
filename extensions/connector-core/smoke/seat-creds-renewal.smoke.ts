@@ -102,9 +102,12 @@ try {
     COTAL_SERVERS: servers,
     COTAL_CREDS: credsPath,
     COTAL_LIFECYCLE_UID: lifecycleUid,
+    COTAL_MANAGER_INSTANCE: mintLifecycleUid(),
   });
   check("connector config preserves a managed creds file as a source", typeof config.creds === "function", typeof config.creds);
   check("connector config fixes card.id from the first credential read", config.id === identity.id, config.id);
+  check("a credential issued before static Manager instance routes stays class-only through configFromEnv",
+    config.staticManagerInstancePinned === undefined, config.staticManagerInstancePinned);
 
   agent = new MeshAgent(config);
   agent.on("error", () => {});
