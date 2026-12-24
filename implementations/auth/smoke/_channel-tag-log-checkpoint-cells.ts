@@ -15,6 +15,7 @@ import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture 
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { eventHeader } from "./_channel-tag-saved-request.js";
 import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
+import { measuredAuditCreated } from "../src/channel-tag-audit-archive.js";
 
 type FixtureRequest = Fixture["writer"]["nc"]["request"];
 
@@ -140,7 +141,8 @@ async function firstUse(f: Fixture, name: string, limits: RequestLogLimits) {
   const head = { ...(await f.read()).head, space, incarnation };
   const options = { ...f.openOptions, ...f.writer, space, incarnation, proofs: { authority, witness: authority.witness } };
   return { authority, head, options, stream: `KV_cotal_tag_operations_${space}`,
-    provision: () => provisionChannelTagPolicyStore(options, head, limits) };
+    auditStream: `KV_cotal_tag_audit_${space}`,
+    provision: () => provisionChannelTagPolicyStore(options, head, limits, 48 * 1024 * 1024) };
 }
 
 async function withholdAndDrain(f: Fixture, terminal: "save" | "terminal", run: () => Promise<unknown>) {
@@ -479,11 +481,12 @@ async function roomBound(broker: HostedAuthFixture, account: HostedAuthAccount) 
         await assert.rejects(use.provision);
         assert.equal(use.authority.witness.snapshot().claimed, undefined);
         await assert.rejects(() => firstFixture.manager.streams.info(use.stream), /stream not found/i);
+        await assert.rejects(() => firstFixture.manager.streams.info(use.auditStream), /stream not found/i);
       } else {
         try {
           await use.provision();
           assert.equal((await firstFixture.manager.streams.info(use.stream)).state.messages, 1);
-        } finally { await firstFixture.manager.streams.delete(use.stream); }
+        } finally { await Promise.all([use.stream, use.auditStream].map(stream => firstFixture.manager.streams.delete(stream))); }
       }
     }
   } finally { await firstFixture.close(); }
@@ -644,8 +647,8 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
 
 async function measuredFullByteLimit(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const measured = await measureRegistrationCharges(broker, account);
-  // The margin covers longer decimal positions after repeated checkpoints.
-  return { maxHeadBytes: 8192, maxRetainedMessages: 64, maxRetainedBytes: measured.k + measured.r + 7 * measured.m + 64 };
+  // The measured head reserves the longest archive and log positions.
+  return { maxHeadBytes: 8192, maxRetainedMessages: 64, maxRetainedBytes: measured.k + measured.r + 7 * measured.m };
 }
 
 async function assertFullRefusals(blocked: Fixture) {
@@ -1380,7 +1383,9 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
     const id = `${literalFixture.openOptions.incarnation}:${x(36)}`;
     const mark = { kind: "prepare-save", epoch: largest, ref: x(36), terminalId: x(36), digest: x(64), position: largest, id } as const;
     assert(registered.head.now !== null);
-    const widest = { ...registered.head, fence: largest, horizon: largest, floor: registered.head.now, lastTime: registered.head.now };
+    assert(registered.head.audit);
+    const widest = { ...registered.head, fence: largest, horizon: largest, floor: registered.head.now, lastTime: registered.head.now,
+      audit: { ...registered.head.audit, last: largest } };
     const body = JSON.stringify({ v: 1, before: { position: largest, id, digest: x(64), revision: "9007199254740993", floor: widest.floor },
       rows: [{ attempt: x(36), key: entry[0], epoch: largest, slots: 4, marker: mark,
         recovery: { ...mark, kind: "recovery" }, cleanup: true }], head: widest });
@@ -1452,13 +1457,14 @@ async function firstHeadSize(broker: HostedAuthFixture, account: HostedAuthAccou
         await assert.rejects(use.provision);
         assert.equal(use.authority.witness.snapshot().claimed, undefined);
         await assert.rejects(() => base.manager.streams.info(use.stream), /stream not found/i);
+        await assert.rejects(() => base.manager.streams.info(use.auditStream), /stream not found/i);
       } else {
         try {
           const created = await use.provision();
           assert(policyModule);
           const store = await policyModule.openChannelTagPolicyStore({ ...use.options, created });
           await appendControl(store);
-        } finally { await base.manager.streams.delete(use.stream); }
+        } finally { await Promise.all([use.stream, use.auditStream].map(stream => base.manager.streams.delete(stream))); }
       }
     }
   } finally { await base.close(); }
@@ -1480,12 +1486,13 @@ async function firstHeadRoom(broker: HostedAuthFixture, account: HostedAuthAccou
           await assert.rejects(use.provision);
           assert.equal(use.authority.witness.snapshot().claimed, undefined);
           await assert.rejects(() => base.manager.streams.info(use.stream), /stream not found/i);
+          await assert.rejects(() => base.manager.streams.info(use.auditStream), /stream not found/i);
         } else {
           try { assert(await use.provision()); }
-          finally { await base.manager.streams.delete(use.stream); }
+          finally { await Promise.all([use.stream, use.auditStream].map(stream => base.manager.streams.delete(stream))); }
         }
       }
-    } finally { await base.manager.streams.delete(roomy.stream); }
+    } finally { await Promise.all([roomy.stream, roomy.auditStream].map(stream => base.manager.streams.delete(stream))); }
   } finally { await base.close(); }
 }
 
@@ -1498,7 +1505,8 @@ function firstUseFormCharges(use: Awaited<ReturnType<typeof firstUse>>, maxMessa
   const nextHeader = ["NATS/1.0", `Nats-Expected-Stream: ${use.stream}`, `Nats-Expected-Last-Subject-Sequence: ${largest}`,
     `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, `Cotal-Tag-Transition: ${marker}`, "", ""].join("\r\n");
   assert(use.head.now !== null);
-  const widest = { ...use.head, fence: largest, horizon: largest, floor: use.head.now, lastTime: use.head.now };
+  const widest = { ...use.head, fence: largest, horizon: largest, floor: use.head.now, lastTime: use.head.now,
+    audit: { created: measuredAuditCreated, last: largest, digest: x(64) } };
   const before = { position: largest, id, digest: x(64), revision: "9007199254740993", floor: widest.floor };
   const checkpoint = JSON.stringify({ v: 1, before, rows: [], head: widest });
   const checkpointHeader = ["NATS/1.0", `Nats-Expected-Stream: ${use.stream}`, `Nats-Expected-Last-Subject-Sequence: ${largest}`,
@@ -1523,7 +1531,7 @@ async function measuredFirstUse(base: Fixture, name: string) {
     const forms = firstUseFormCharges(probe, exact, genesis);
     assert.equal(forms.m, forms.k);
     return { exact, forms };
-  } finally { await base.manager.streams.delete(probe.stream); }
+  } finally { await Promise.all([probe.stream, probe.auditStream].map(stream => base.manager.streams.delete(stream))); }
 }
 
 async function firstHeadControls(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -1539,6 +1547,7 @@ async function firstHeadControls(broker: HostedAuthFixture, account: HostedAuthA
           await assert.rejects(use.provision);
           assert.equal(use.authority.witness.snapshot().claimed, undefined);
           await assert.rejects(() => base.manager.streams.info(use.stream), /stream not found/i);
+          await assert.rejects(() => base.manager.streams.info(use.auditStream), /stream not found/i);
           continue;
         }
         const useCreated = await use.provision();
@@ -1555,7 +1564,7 @@ async function firstHeadControls(broker: HostedAuthFixture, account: HostedAuthA
           if (message?.header?.get(eventHeader)?.startsWith("checkpoint:")) checkpoints.add(first_seq);
         }
         assert.equal((await second.read())?.head.fence, use.head.fence + controls);
-      } finally { if (made) await base.manager.streams.delete(use.stream); }
+      } finally { if (made) await Promise.all([use.stream, use.auditStream].map(stream => base.manager.streams.delete(stream))); }
     }
   } finally { await base.close(); }
 }
@@ -1579,6 +1588,7 @@ async function controlDigit(broker: HostedAuthFixture, account: HostedAuthAccoun
     await assert.rejects(old.provision);
     assert.equal(old.authority.witness.snapshot().claimed, undefined);
     await assert.rejects(() => base.manager.streams.info(old.stream), /stream not found/i);
+    await assert.rejects(() => base.manager.streams.info(old.auditStream), /stream not found/i);
     for (const roomy of [true, false]) {
       const use = await firstUse(base, roomy ? "d2" : "d3", { maxMessages: roomy ? 64 : 12,
         maxBytes: 48 * 1024 * 1024, maxMessageSize: exact });
@@ -1589,7 +1599,7 @@ async function controlDigit(broker: HostedAuthFixture, account: HostedAuthAccoun
         await advance(writer, roomy);
         assert.equal((await second.read())?.head.fence, roomy ? 10 : 12);
         assert.equal((await firstRetained({ ...base, stream: use.stream } as Fixture)).kind, roomy ? "genesis" : "checkpoint");
-      } finally { await base.manager.streams.delete(use.stream); }
+      } finally { await Promise.all([use.stream, use.auditStream].map(stream => base.manager.streams.delete(stream))); }
     }
   } finally { await base.close(); }
   for (const roomy of [true, false]) {
@@ -1745,11 +1755,13 @@ async function savedDigitContinues(f: Fixture, key: string, revision: string | u
 
 function savedDigitLimit(head: FixtureHead, stream: string) {
   assert(head.now !== null);
+  assert(head.audit);
   const largest = 9007199254740991, x = (length: number) => "x".repeat(length);
   const registrations = Object.entries(head.registrations);
   assert.equal(registrations.length, 1);
   assert.equal(registrations.filter(([, row]) => row.terminal === undefined && row.stop === undefined).length, 0);
-  const widest = { ...head, fence: largest, horizon: largest, floor: head.now, lastTime: head.now };
+  const widest = { ...head, fence: largest, horizon: largest, floor: head.now, lastTime: head.now,
+    audit: { ...head.audit, last: largest } };
   const id = `${head.incarnation}:${x(36)}`, key = registrations[0]![0];
   const marker = { kind: "prepare-save", epoch: largest, ref: x(36), terminalId: x(36), digest: x(64), position: largest, id } as const;
   const body = JSON.stringify({ v: 1, before: { position: largest, id, digest: x(64), revision: "10", floor: widest.floor },

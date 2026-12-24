@@ -115,7 +115,7 @@ async function checkedFormGeneration(broker: HostedAuthFixture, account: HostedA
       assert.deepEqual(f.projections, []);
       assert.equal(f.releases(), 1);
       assert.equal(f.terminalSends(), 1);
-      assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
+      assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.auditStream, f.stream].sort());
       assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, selected.position);
     });
   }

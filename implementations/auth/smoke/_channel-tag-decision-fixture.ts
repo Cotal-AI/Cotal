@@ -95,7 +95,7 @@ async function seedFixtureHead(manager: JetStreamManager, js: JetStreamClient, s
   const head: FixtureHead = { v: 1, policyVersion: 1, incarnation, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: seed?.capacity ?? 8,
     members: { [memberKey]: "interval-1" }, agents: { [agent.lifecycle]: agentLink }, registrations: {}, fence: 0, policy: { ...policy, ...seed?.policy },
   };
-  if (policyModule) return { created: await policyModule.provisionChannelTagPolicyStore(connection, head, limitsFor(seed)) };
+  if (policyModule) return { created: await policyModule.provisionChannelTagPolicyStore(connection, head, limitsFor(seed), auditLimitFor(seed)) };
   const info = await manager.streams.add({ name: stream, subjects: [subject], storage: StorageType.File,
     retention: RetentionPolicy.Limits, discard: DiscardPolicy.New, max_msgs_per_subject: 16,
     max_msg_size: seed?.maxHeadBytes ?? 512 * 1024, deny_delete: true, deny_purge: true,
@@ -135,7 +135,8 @@ export const defaultEvidence: ChannelTagDecisionEvidence = {
   baseSupport: () => defaultBase,
 };
 type Seed = { policy?: PolicySeed; capacity?: number; maxHeadBytes?: number; maxRetainedMessages?: number; maxRetainedBytes?: number;
-  evidence?: Partial<ChannelTagDecisionEvidence>; base?: Partial<Base>; privateSave?: true; duplicateWindow?: number };
+  evidence?: Partial<ChannelTagDecisionEvidence>; base?: Partial<Base>; privateSave?: true; duplicateWindow?: number; maxAuditBytes?: number };
+export const auditLimitFor = (seed?: Seed) => seed?.maxAuditBytes ?? 48 * 1024 * 1024;
 export function limitsFor(seed?: Seed) {
   return { maxMessages: seed?.maxRetainedMessages ?? 64, maxBytes: seed?.maxRetainedBytes ?? 48 * 1024 * 1024,
     maxMessageSize: seed?.maxHeadBytes ?? 512 * 1024, duplicateWindow: seed?.duplicateWindow };
@@ -147,6 +148,7 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
   const manager = await jetstreamManager(inspector.nc);
   const bucket = `cotal_tag_operations_${account.space}`;
   const stream = `KV_${bucket}`, subject = `$KV.${bucket}.entry.v1`;
+  const auditStream = `KV_cotal_tag_audit_${account.space}`;
   const incarnation = randomUUID();
   const js = jetstream(inspector.nc);
   const kv = await new Kvm(writer.nc).open(bucket);
@@ -237,12 +239,12 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
     return result;
   };
   const close = async () => {
-    try { await manager.streams.delete(stream).catch((cause: unknown) => {
+    try { await Promise.all([stream, auditStream].map(name => manager.streams.delete(name).catch((cause: unknown) => {
       if (!(cause instanceof Error) || !/stream not found/i.test(cause.message)) throw cause;
-    }); }
+    }))); }
     finally { await Promise.all([writer.nc.close(), inspector.nc.close()]); }
   };
-  return { authority, pinnedStore, openOptions, writer, inspector, placementAuthority, manager, js, stream, subject, read, register, editFixtureHead, call, ordered, close,
+  return { authority, pinnedStore, openOptions, writer, inspector, placementAuthority, manager, js, stream, auditStream, subject, read, register, editFixtureHead, call, ordered, close,
     projections, relinquished, releases: () => releases, withholdHistory: () => { history = false; }, routeTo: (requester: Requester | null) => { safe = requester; },
     loseOwner: () => { selectionOwner = null; placementAuthority.forgetOwner(owner); }, abandoned, editPolicyHere, editHere,
     editPolicy: (patch: PolicySeed) => ordered(() => editPolicyHere(patch)),

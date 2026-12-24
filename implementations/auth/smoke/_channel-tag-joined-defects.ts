@@ -175,13 +175,15 @@ async function genesisPreflight(broker: HostedAuthFixture, account: HostedAuthAc
     const seed = { ...before.head, space, incarnation };
     const stream = `KV_cotal_tag_operations_${space}`, subject = `$KV.cotal_tag_operations_${space}.entry.v1`;
     for (const unreadable of [{ ...seed, v: 2 }, { ...seed, members: [] }, { ...seed, agents: [] }]) {
-      await assert.rejects(() => policyModule!.provisionChannelTagPolicyStore(init, unreadable as unknown as typeof seed, limits), /invalid first-use genesis/);
+      await assert.rejects(() => policyModule!.provisionChannelTagPolicyStore(init, unreadable as unknown as typeof seed, limits, 48 * 1024 * 1024), /invalid first-use genesis/);
       await assert.rejects(() => f.manager.streams.info(stream), /stream not found/i);
+      await assert.rejects(() => f.manager.streams.info(`KV_cotal_tag_audit_${space}`), /stream not found/i);
     }
-    await policyModule.provisionChannelTagPolicyStore(init, seed, limits);
+    await policyModule.provisionChannelTagPolicyStore(init, seed, limits, 48 * 1024 * 1024);
     const genesis = await f.manager.streams.getMessage(stream, { last_by_subj: subject });
-    assert.deepEqual({ position: genesis?.seq, head: genesis?.json() }, { position: 1, head: seed });
+    assert.deepEqual({ position: genesis?.seq, head: genesis?.json() }, { position: 1, head: { ...seed, audit: genesis?.json().audit } });
     await f.manager.streams.delete(stream);
+    await f.manager.streams.delete(`KV_cotal_tag_audit_${space}`);
   } finally { await f.close(); }
 }
 

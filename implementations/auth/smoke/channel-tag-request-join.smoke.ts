@@ -62,7 +62,7 @@ async function regOnly(broker: HostedAuthFixture, account: HostedAuthAccount) {
       [another]: { ...row, operationId: anotherId, terminal },
     } }), /ChannelTagTransitionUnproved/);
     assert.deepEqual(await f.read(), after);
-    assert.deepEqual((await f.manager.streams.list().next()).map(info => info.config.name), [f.stream]);
+    assert.deepEqual((await f.manager.streams.list().next()).map(info => info.config.name), [f.auditStream, f.stream].sort());
   } finally { await f.close(); }
 }
 
@@ -463,7 +463,7 @@ async function firstUse(broker: HostedAuthFixture, account: HostedAuthAccount) {
     const provision = policyModule.provisionChannelTagPolicyStore;
     assert.equal(typeof provision, "function", "the request log has an explicit independent provisioning entry");
     const limits = { maxMessages: 64, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 };
-    const attempts = await Promise.allSettled([f.writer, f.inspector].map(async connection => provision({ ...options, ...connection }, before.head, limits)));
+    const attempts = await Promise.allSettled([f.writer, f.inspector].map(async connection => provision({ ...options, ...connection }, before.head, limits, 48 * 1024 * 1024)));
     for (const attempt of attempts) {
       assert.equal(attempt.status, "rejected");
       assert.match(String(attempt.reason), /first.use/i);
@@ -476,21 +476,23 @@ async function firstUse(broker: HostedAuthFixture, account: HostedAuthAccount) {
     const init = { ...options, space, incarnation, proofs };
     const seed = { ...before.head, space, incarnation };
     const stream = `KV_cotal_tag_operations_${space}`, subject = `$KV.cotal_tag_operations_${space}.entry.v1`;
-    const race = await Promise.allSettled([f.writer, f.inspector].map(async connection => provision({ ...init, ...connection }, seed, limits)));
+    const race = await Promise.allSettled([f.writer, f.inspector].map(async connection => provision({ ...init, ...connection }, seed, limits, 48 * 1024 * 1024)));
     assert.equal(race.filter(result => result.status === "fulfilled").length, 1);
     for (const result of race) if (result.status === "rejected") assert.match(String(result.reason), /first.use/);
     const genesis = await f.manager.streams.getMessage(stream, { last_by_subj: subject });
-    assert.deepEqual({ position: genesis?.seq, head: genesis?.json() }, { position: 1, head: seed });
+    assert.deepEqual({ position: genesis?.seq, head: genesis?.json() }, { position: 1, head: { ...seed, audit: genesis?.json().audit } });
     await f.manager.streams.delete(stream);
+    await f.manager.streams.delete(`KV_cotal_tag_audit_${space}`);
     const interrupted = new RequestFixtureAuthority(limits);
     interrupted.beforeAccept = async cut => { if (cut.kind === "genesis") throw new Error("interrupted before genesis dispatch"); };
     const otherSpace = `${space}-interrupted`, otherStream = `KV_cotal_tag_operations_${otherSpace}`;
     const incomplete = { ...init, space: otherSpace, proofs: { authority: interrupted, witness: interrupted.witness } };
     const otherSeed = { ...seed, space: otherSpace };
-    await assert.rejects(() => provision({ ...incomplete, ...f.writer }, otherSeed, limits), /interrupted before genesis dispatch/);
+    await assert.rejects(() => provision({ ...incomplete, ...f.writer }, otherSeed, limits, 48 * 1024 * 1024), /interrupted before genesis dispatch/);
     assert.equal((await f.manager.streams.info(otherStream)).state.messages, 0);
     await f.manager.streams.delete(otherStream);
-    await assert.rejects(() => provision({ ...incomplete, ...f.inspector }, otherSeed, limits), /first.use/);
+    await f.manager.streams.delete(`KV_cotal_tag_audit_${otherSpace}`);
+    await assert.rejects(() => provision({ ...incomplete, ...f.inspector }, otherSeed, limits, 48 * 1024 * 1024), /first.use/);
     await assert.rejects(() => f.manager.streams.info(otherStream), /stream not found/i);
     assert.deepEqual(await f.read(), before);
   } finally { await f.close(); }

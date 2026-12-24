@@ -11,6 +11,7 @@ import { ownsPreparedTerminal, publishPreparedTerminal, recoverRequestLog } from
 import { tagSaveHead } from "./channel-tag-save-records.js";
 import type { RequestLogLimits } from "./channel-tag-log-proof.js";
 import type { TagPrerequisiteGenerations } from "./channel-tag-staging.js";
+import { removeForRegistration } from "./channel-tag-log-write.js";
 
 export { ChannelTagStoreUnavailable } from "./channel-tag-log-broker.js";
 
@@ -39,8 +40,10 @@ type PrivateBinding = Pick<PolicyStoreOptions, "withExclusiveSelection" | "decis
 const stores = new WeakMap<ChannelTagEntryStore, PrivateBinding>();
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
-export function provisionChannelTagPolicyStore(options: RequestLogConnection, seed: RegistrationHead, limits: RequestLogLimits): Promise<string> {
-  return provisionRequestLog(options, seed, limits);
+export function provisionChannelTagPolicyStore(options: RequestLogConnection, seed: RegistrationHead, limits: RequestLogLimits,
+  auditMaxBytes: number,
+): Promise<string> {
+  return provisionRequestLog(options, seed, limits, auditMaxBytes);
 }
 
 /** Bind on one broker-attributed connection. Provisioning is outside this reader. */
@@ -90,11 +93,36 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
       }
       if (!store.historyProved(snapshot)) return "unavailable";
       const changes = logChanges(snapshot.head, head);
+      if (!changes && Object.keys(head.registrations).length === Object.keys(snapshot.head.registrations).length + 1) {
+        const capacity = snapshot.head.capacity;
+        if (typeof capacity === "number" && Number.isSafeInteger(capacity + 1)) {
+          const enlarged = { ...snapshot.head, capacity: capacity + 1 }, candidate = { ...head, capacity: capacity + 1 };
+          const over = logChanges(enlarged, candidate);
+          const change = over?.[0];
+          if (over?.length === 1 && change && !Object.hasOwn(snapshot.head.registrations, change[0])) {
+            const authority = decisionEvidence.gate6;
+            return authority ? removeForRegistration(bound, history, head, change[1], authority) : "unavailable";
+          }
+        }
+        return "unavailable";
+      }
       if (changes?.length === 0) return appendRequestLog(bound, history, head, { kind: "control", epoch: bound.epoch });
       if (changes?.length === 1) {
-        const [key, row] = changes[0]!;
+        const change = changes[0];
+        if (!change) throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
+        const [key, row] = change;
         if (!Object.hasOwn(snapshot.head.registrations, key)) {
-          return appendRequestLog(bound, history, head, { kind: "registration", epoch: bound.epoch, ref: row.attempt }, undefined, row);
+          const overCapacity = typeof snapshot.head.capacity !== "number"
+            || Object.keys(head.registrations).length > snapshot.head.capacity;
+          if (overCapacity) {
+            const authority = decisionEvidence.gate6;
+            return authority ? removeForRegistration(bound, history, head, row, authority) : "unavailable";
+          }
+          const direct = await appendRequestLog(bound, history, head,
+            { kind: "registration", epoch: bound.epoch, ref: row.attempt }, undefined, row);
+          if (direct !== "unavailable") return direct;
+          const authority = decisionEvidence.gate6;
+          return authority ? removeForRegistration(bound, history, head, row, authority) : "unavailable";
         }
         if (row.terminal && row.terminal.kind !== "stored") {
           const result = await publishPreparedTerminal(bound, history, head, key, row, false, historyProved);
