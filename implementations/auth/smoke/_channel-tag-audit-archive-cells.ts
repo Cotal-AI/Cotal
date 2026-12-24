@@ -182,9 +182,10 @@ function finalGate(closedTrace?: string[]) {
 }
 
 async function promisedCapacity(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  for (const maxRetainedMessages of [14, 64]) {
+  for (const limits of [{ maxRetainedMessages: 14 }, { maxRetainedMessages: 64, maxHeadBytes: 16_384,
+    maxRetainedBytes: 14 * (16_384 + Buffer.byteLength(`$KV.cotal_tag_operations_${account.space}.entry.v1`) + 34) }]) {
     const closed: string[] = [], gate = finalGate(closed);
-    const { f } = await effectFixture(broker, account, { ...neutralSave, extraEvidence: { gate6: gate } }, { capacity: 2, maxRetainedMessages });
+    const { f } = await effectFixture(broker, account, { ...neutralSave, extraEvidence: { gate6: gate } }, { capacity: 8, ...limits });
     try {
       const first = await submit(f, operationAt(1000, 30)), second = await submit(f, operationAt(1000, 31));
       assert.equal(first.kind, "registered");
@@ -206,6 +207,19 @@ async function promisedCapacity(broker: HostedAuthFixture, account: HostedAuthAc
     assert.equal((await f.read()).position, before.position);
     assert.deepEqual(closed, [], "a registration exactly at the floor is not closed or copied");
   } finally { await f.close(); }
+
+  const tooLargeClosed: string[] = [], tooLargeGate = finalGate(tooLargeClosed), { f: tooLarge } = await effectFixture(broker, account,
+    { ...neutralSave, extraEvidence: { gate6: tooLargeGate } }, { capacity: 8, maxHeadBytes: 5313, maxRetainedMessages: 64 });
+  try {
+    const first = await submit(tooLarge, operationAt(1000, 36)), second = await submit(tooLarge, operationAt(1000, 37));
+    assert.equal(first.kind, "registered"); assert.equal(second.kind, "registered");
+    await expire(tooLarge, 1100);
+    const before = await tooLarge.read(), answer = await tooLarge.call(person, "submit", "too-large", operationAt(1100, 38), "9".repeat(5000));
+    assert.notEqual(answer.kind, "registered");
+    assert.deepEqual(await tooLarge.read(), before);
+    assert.deepEqual(tooLargeClosed, []);
+    assert.equal(await auditMessages(tooLarge), 0);
+  } finally { await tooLarge.close(); }
 }
 
 async function provisionalCopies(broker: HostedAuthFixture, account: HostedAuthAccount) {
