@@ -414,6 +414,33 @@ async function absentRecovery(broker: HostedAuthFixture, account: HostedAuthAcco
     assert.deepEqual(closed, [original.attempt]);
   } finally { await f.close(); }
 
+  const { f: withheld } = await effectFixture(broker, account, neutralSave, { capacity: 8 });
+  try {
+    const request = withheld.writer.nc.request;
+    let dropped = false;
+    withheld.writer.nc.request = function(subject, data, options) {
+      if (!dropped && subject === withheld.subject && options?.headers?.get("Cotal-Tag-Transition")?.startsWith("registration:")) {
+        dropped = true;
+        throw new Error("registration withheld");
+      }
+      return request.call(this, subject, data, options);
+    };
+    const before = await withheld.read(), first = await withheld.call(person, "submit", "withheld", operationAt(1000, 67));
+    withheld.writer.nc.request = request;
+    assert.equal(dropped, true); assert.deepEqual(first, { kind: "silent" });
+    assert.equal((await withheld.read()).position, before.position);
+    assert.equal(withheld.abandoned.length, 1);
+    const ticket = withheld.abandoned[0]; assert(ticket);
+    const time = withheld.placementAuthority.read(); assert(time);
+    withheld.placementAuthority.witness.certifyDrained(before.position + 1, time.epoch);
+    const owner = "fixture-successor", other = { ...withheld, authority: { ...withheld.authority, owner } };
+    const second = await submit(other, operationAt(1000, 67));
+    assert.equal(second.kind, "registered");
+    const secondBefore = await withheld.read(), basis = await pin(withheld); assert(basis);
+    assert.equal(await recoverStagedChannelTagWrite(basis, ticket), "reconciled");
+    assert.deepEqual((await withheld.read()).head.registrations[second.key], secondBefore.head.registrations[second.key]);
+  } finally { await withheld.close(); }
+
   for (const mode of ["false", "throw"] as const) {
     let allow = false;
     const attempts: string[] = [], retryGate = { ...finalGate(), close: async (_space: string, _key: string, attempt: string) => {
