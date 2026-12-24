@@ -16,15 +16,19 @@ import type { UnitReceipt } from "./install.js";
 import { readSourceEdit, resumeSourceEditLocked, sourceEditFile, sourceEditKey, writeRetainedSourceEdit, type RetainedManagerIdentity, type SourceEdit } from "./install-source-edit.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { offlineManagerOccurrences } from "./manager-unit-offline.js";
-import { linuxManagerAlive } from "./manager-host-linux.js";
+import { platformManagerHost } from "./manager-host-platform.js";
 import { SEAT_HOLD_UNCONFIRMED } from "./manager-adoption.js";
 import { encode, type DaemonStatus } from "./protocol.js";
+import { assertRecordedLaunchAgent, launchAgentPid, loadLaunchAgent, unloadLaunchAgent } from "./retained-service-darwin.js";
 import { assertServiceRepairPair, repairReplies, repairReplyResult, sourceDigest } from "./service-repair.js";
 
 const UNKNOWN_WORDS = "The background service was switched to this app, but it hasn't answered yet. Cotal didn't stop your agents. Run Repair again in a moment.";
 export type RetainedMoveReview = { readonly pid: number; readonly birth: string; readonly version: string; readonly managers: readonly RetainedManagerIdentity[]; readonly receiptKey: string };
 type MoveIntent = SourceEdit & { readonly retainedMove: NonNullable<SourceEdit["retainedMove"]> };
 type SettledMove = { spaces: string[]; held: string[]; restored: boolean };
+const darwin = process.platform === "darwin";
+/** Repair can move the service without its Managers where each has its own unit and the definition can be replaced under a hold. */
+export const movesInPlace = darwin || process.platform === "linux";
 
 export function heldMoveSpaces(spaces: readonly string[]): string {
   return spaces.length ? ` ${spaces.join(", ")} ${spaces.length === 1 ? "doesn't" : "don't"} take new agents yet.` : "";
@@ -62,7 +66,7 @@ async function openRetainedStop(paths: DaemonPaths) {
     return repairReplyResult(JSON.parse(await answer), id, "daemon-retain-stop");
   }
   return {
-    commit: (onSent: () => void) => request(true, onSent),
+    commit: (onSent?: () => void) => request(true, onSent),
     async hold() {
       const deadline = performance.now() + 3000;
       for (;;) {
@@ -103,7 +107,7 @@ async function reviewManagers(paths: DaemonPaths, home: string | undefined, stat
  */
 function recordedService(receipt: UnitReceipt, review: RetainedMoveReview) {
   const source = localSource(receipt.unitPath);
-  const native = observeSystemdRepairUnit(nativeRun, receipt, source, undefined, "lifetime");
+  const native = darwin ? { pid: launchAgentPid(receipt), invocation: review.birth } : observeSystemdRepairUnit(nativeRun, receipt, source, undefined, "lifetime");
   if (native.pid !== review.pid || processBirth(review.pid) !== review.birth || receipt.unitSha256 !== sourceDigest(source)) throw changed();
   return { source, native };
 }
@@ -141,7 +145,7 @@ function writePair(paths: DaemonPaths, intent: SourceEdit, next: boolean, expect
   if (source !== before) writeSecretFileAtomic(receipt.unitPath, source);
   assertSystemdSource(receipt.unitPath, receipt.unitSha256);
   if (current.unitSha256 !== receipt.unitSha256) writeReceipt(paths, receipt);
-  reloadRecoveredSystemdSource(receipt);
+  if (!darwin) reloadRecoveredSystemdSource(receipt);
 }
 
 /** A rolling daemon's process has exec'd into its protected, content-addressed launcher. */
@@ -177,9 +181,11 @@ function verifiedMoveOwner(paths: DaemonPaths, home: string | undefined, intent:
   const owner = readLifetimeRecord(paths.lock);
   if (!receipt || !owner?.start || owner.pid !== status.pid || status.version !== (restored ? move.oldVersion : move.nextVersion)) return false;
   if (receipt.unitSha256 !== sourceDigest(source) || processBirth(owner.pid) !== owner.start) return false;
-  assertLinuxRecordedUnit(paths, home, receipt);
+  if (darwin) assertRecordedLaunchAgent(home, receipt); else assertLinuxRecordedUnit(paths, home, receipt);
   assertServiceRepairPair(intent, receipt, localSource(receipt.unitPath));
   if (!restored && owner.pid === move.oldPid && owner.start === move.oldBirth) return false;
+  // launchd keeps the command it loaded, so its process from the recorded plist is the running program.
+  if (darwin) return launchAgentPid(receipt) === owner.pid && processBirth(owner.pid) === owner.start && isLockOwner(paths.lock, owner.pid, owner.start);
   // Reload can reset ExecStart's last executed PID. MainPID, the verified endpoint,
   // and the live executable/launcher independently identify the running program.
   const native = observeSystemdRepairUnit(nativeRun, receipt, source, undefined, "lifetime");
@@ -188,7 +194,7 @@ function verifiedMoveOwner(paths: DaemonPaths, home: string | undefined, intent:
 }
 
 async function adoptedManagers(paths: DaemonPaths, home: string | undefined, status: DaemonStatus, expected: readonly RetainedManagerIdentity[]) {
-  const survivors = () => expected.filter(linuxManagerAlive);
+  const survivors = () => expected.filter(row => platformManagerHost.alive({ pid: row.pid, birth: row.birth, launch: "" }));
   const survivingSpaces = new Set(survivors().map(row => row.space));
   const units = survivingSpaces.size ? await offlineManagerOccurrences(paths, home ?? homeCotalDir(), survivingSpaces) : [];
   const live = survivors();
@@ -218,12 +224,13 @@ async function observeMove(paths: DaemonPaths, home: string | undefined, intent:
   } while (Date.now() < deadline);
 }
 
-function restoreWithoutOwner(paths: DaemonPaths, intent: MoveIntent): MoveIntent | undefined {
+async function restoreWithoutOwner(paths: DaemonPaths, intent: MoveIntent): Promise<MoveIntent | undefined> {
   let exclusion;
   try { exclusion = excludeLifetime(paths.lock, false); }
   catch (error) { if (error instanceof EndpointRefusal && error.code === "LOCK_HELD") return; throw error; }
   try {
     const rollback = withPhase(paths, intent, "restoring");
+    if (darwin && !await unloadLaunchAgent(intent.receipt)) return;
     writePair(paths, rollback, false);
     return rollback;
   }
@@ -256,15 +263,16 @@ async function settleRetainedMove(paths: DaemonPaths, home: string | undefined, 
 
 async function restoreMoveWithoutOwner(paths: DaemonPaths, home: string | undefined, intent: MoveIntent, restored: boolean) {
   let rollback;
-  try { rollback = restoreWithoutOwner(paths, intent); } catch { throw incomplete(); }
+  try { rollback = await restoreWithoutOwner(paths, intent); } catch { throw incomplete(); }
   if (!rollback) throw restored ? incomplete() : unknown();
-  try { startRestoredFailedUnit(paths, home, rollback.receipt, rollback.previousSource); }
+  try { if (darwin) await loadLaunchAgent(rollback.receipt); else startRestoredFailedUnit(paths, home, rollback.receipt, rollback.previousSource); }
   catch { /* A pending start may already have taken over; observe rather than starting again. */ }
   return settleRetainedMove(paths, home, rollback, false);
 }
 
 export async function moveRetainingManagers(paths: DaemonPaths, home: string | undefined, receipt: UnitReceipt, nextSource: () => string,
   expected: RetainedMoveReview, version: string) {
+  if (!movesInPlace) throw new Error("This service cannot move its hosted Managers in place");
   // Prepared before the hold: a definition this installation can't make fails with its own reason.
   const next = nextSource();
   const connection = await openRetainedStop(paths).catch(() => { throw changed(); });
@@ -281,12 +289,24 @@ export async function moveRetainingManagers(paths: DaemonPaths, home: string | u
     writeRetainedSourceEdit(paths, prepared);
     intent = prepared;
     writePair(paths, intent, true);
-    const loadedNext = observeSystemdRepairUnit(nativeRun, receipt, intent.nextSource, undefined, "lifetime");
-    if (loadedNext.pid !== native.pid || loadedNext.invocation !== native.invocation) throw changed();
+    if (!darwin) {
+      const loadedNext = observeSystemdRepairUnit(nativeRun, receipt, intent.nextSource, undefined, "lifetime");
+      if (loadedNext.pid !== native.pid || loadedNext.invocation !== native.invocation) throw changed();
+    }
     intent = withPhase(paths, intent, "commit-pending");
-    await connection.commit(() => { commitSent = true; });
-    commitAcknowledged = true;
-    intent = withPhase(paths, intent, "committed");
+    if (darwin) {
+      // The committed hold lasts while this connection is open, so launchd stops a service that still takes no changes.
+      await connection.commit();
+      commitSent = true;
+      commitAcknowledged = await unloadLaunchAgent(receipt, { pid: review.pid, birth: review.birth });
+    } else {
+      await connection.commit(() => { commitSent = true; });
+      commitAcknowledged = true;
+    }
+    if (commitAcknowledged) {
+      intent = withPhase(paths, intent, "committed");
+      if (darwin) await loadLaunchAgent(receipt);
+    }
   } catch (error) {
     const refused = error instanceof CommandFailure && typeof error.native?.detail === "string";
     if (!intent && error instanceof CommandFailure && refused && error.native?.code === "HANDOFF_BUSY") throw busy(error);
@@ -310,18 +330,21 @@ async function recoverRetainedMove(paths: DaemonPaths, home: string | undefined,
   const saved = readSourceEdit(paths.state);
   if (!saved?.retainedMove || sourceEditKey(saved) !== expected) throw changed();
   const intent = { ...saved, retainedMove: saved.retainedMove };
-  if (intent.receipt.daemonHome !== home || (intent.receipt.mechanism ?? "systemd-user") !== "systemd-user") throw changed();
+  if (intent.receipt.daemonHome !== home || (intent.receipt.mechanism ?? "systemd-user") !== (darwin ? "launchd-agent" : "systemd-user")) throw changed();
   const source = localSource(intent.receipt.unitPath);
   const receipt = readReceipt(paths);
   if (!receipt) throw changed();
   assertServiceRepairPair(intent, receipt, source);
-  assertLinuxRecordedUnit(paths, home, { ...receipt, unitSha256: sourceDigest(source) });
+  const onDisk = { ...receipt, unitSha256: sourceDigest(source) };
+  if (darwin) assertRecordedLaunchAgent(home, onDisk); else assertLinuxRecordedUnit(paths, home, onDisk);
   const rollback = intent.retainedMove.phase === "committed" ? undefined : await restoreOriginalOwner(paths, intent);
   if (rollback) return settleRetainedMove(paths, home, rollback, false);
   // An interrupted write can leave either definition on disk. Repair its matching receipt
   // before observing that definition's owner. Only a lifetime exclusion permits changing sides.
   try { writePair(paths, intent, source === intent.nextSource, source); }
   catch { return restoreMoveWithoutOwner(paths, home, intent, source === intent.previousSource); }
+  // An interruption between unloading and loading leaves no job. systemd restarts by itself; launchd needs the load.
+  if (darwin) await loadLaunchAgent(onDisk).catch(() => { /* Observing decides, and restores the previous definition if nothing answers. */ });
   return settleRetainedMove(paths, home, intent, true, source === intent.previousSource);
 }
 

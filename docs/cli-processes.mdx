@@ -1847,8 +1847,8 @@ The daemon replies with a `status` event carrying the request `id` and the statu
 Manager state, hosted agent inventory, update status or pending generation changes. The stream
 ends when the connection closes.
 
-A Windows setup or a Linux service handover can stop the service and keep its hosted Managers running
-for the next service to adopt. The client sends `daemon-retain-stop` on one connection. That request checks that
+A Windows setup, or a service move on Linux or macOS, can stop the service and keep its hosted Managers
+running for the next service to adopt. The client sends `daemon-retain-stop` on one connection. That request checks that
 every hosted Manager is a separate unit the next service can adopt, and holds that handoff on the
 connection for up to 120 seconds. The service first confirms that the native service launched it.
 If that confirmation and the check together take more than 60 seconds, the request is refused saying
@@ -1860,18 +1860,23 @@ the service keeps running. A refusal leaves the
 service running: `HANDOFF_UNAVAILABLE` when the Managers cannot be kept or, on Windows, another
 connection holds the handoff, `HANDOFF_NOT_HELD` for a commit on a connection without a hold, and `HANDOFF_CHANGED`
 when the second check fails. Closing the connection releases the hold. Like `daemon-stop`, it is
-refused by a daemon without a verified native launch. It is not available on macOS.
-On Linux, if the service is already making a change, it answers `HANDOFF_BUSY` and names the work to
+refused by a daemon without a verified native launch.
+On macOS the commit does not close the service, because launchd starts a service that ends by itself again from its old
+definition. The commit checks the handoff again and then keeps the hold until the connection closes, with no time limit.
+The requester unloads the LaunchAgent while that connection is open, and the service closes with the Managers left
+running. A commit after the hold ran out is refused with `HANDOFF_NOT_HELD`, and the LaunchAgent stays loaded.
+On Linux and macOS, if the service is already making a change, it answers `HANDOFF_BUSY` and names the work to
 wait for. A held handover prevents new changes from being accepted. Busy is a reason to retry, not to stop the service.
 The rolling Linux service supports this request through its serving worker. The requester holds the agent-app
 change lock during takeover so another app cannot start a change. Linux Managers started by an older release
 must restart before they can report the supervisor evidence this handover requires.
 
-Linux Repair offers to keep running agents only after a successful hold that covers every hosted
-Manager, and only when the loaded systemd unit matches the recorded definition. Its consent identifies this
+On Linux and macOS, Repair offers to keep running agents only after a successful hold that covers every hosted
+Manager, and only when the loaded systemd unit or LaunchAgent matches the recorded definition. Its consent identifies this
 option separately from a move that stops agents, which is what a unit with a systemd override gets. Repair holds
 the service again, publishes the unit and receipt in place, reloads the user manager and commits on
-the same connection. It verifies the answering lock owner's installation even when the installations
+the same connection. On macOS it publishes the LaunchAgent and receipt, commits, unloads the old job, waits until launchd has
+no such job and the old process has ended, then loads the new definition. It verifies the answering lock owner's installation even when the installations
 have the same version, and waits up to 20 seconds for every kept Manager to accept new agents again. If the replacement does not answer, Repair restores the previous pair only
 after obtaining lifetime exclusion. An unanswered move can be checked again through Repair without
 issuing a stop. The existing source-edit record lets Repair finish checking or undo an interrupted move.

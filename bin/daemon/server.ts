@@ -96,7 +96,7 @@ export interface ServeOptions {
   /** Native startup admission, checked under the lifetime lock before publishing an endpoint. */
   readonly admit?: () => void;
   readonly independentManagerUnits?: boolean;
-  /** Test hook: the platform `daemon-retain-stop` answers for. Defaults to this process's; only Windows runs the op. */
+  /** Test hook: the platform `daemon-retain-stop` answers for. Defaults to this process's. */
   readonly retainPlatform?: string;
   readonly holdRetainStopUpdate?: () => () => void;
   readonly runtimeNotice?: string;
@@ -563,6 +563,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const stopDiskFullRecheck = diskFull.startRecheck();
 
   const close = (retainManagers = false): Promise<void> => {
+    if (retainManagers) retainStop.closing();
     if (!retainManagers && !retainedClose && !retainedStopCommitted) explicitShutdown = true;
     closed ??= (async () => {
       stopDiskFullRecheck();

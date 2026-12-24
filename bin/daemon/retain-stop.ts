@@ -5,6 +5,9 @@
  * connection only, re-verifies the held handoff and closes the service with the Managers retained. One
  * connection holds at a time. Every refusal leaves the service running, and nothing falls back to a plain
  * close: a requester that cannot keep the Managers is told so and decides itself.
+ *
+ * On macOS the requester ends the service, by unloading its LaunchAgent. The commit there re-verifies the handoff
+ * and then keeps it for as long as the connection is open.
  */
 import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import type { DaemonResponse, DaemonStatus } from "./protocol.js";
@@ -14,7 +17,8 @@ import { RetainStopBusy } from "./retain-admission.js";
  * How long a held handoff waits for its commit. The setup helper's steps between the hold and the commit
  * (the process census, the state write and disabling the task) are each bounded by its 30 s task timeout,
  * so 90 s at worst, plus margin. A closed connection releases the hold at once, so this bounds only a
- * requester that is stuck but still connected.
+ * requester that is stuck but still connected. It never bounds a committed hold on macOS: a requester that was
+ * delayed there could otherwise unload a service that takes changes again.
  */
 export const RETAIN_HOLD_MS = 120_000;
 
@@ -41,7 +45,7 @@ interface Deps {
   holdSeats: (() => Promise<void>) | undefined;
   /** Gives back the seat holds; a hold a Manager does not confirm ending is asked again by the service. */
   releaseSeats: (() => Promise<void>) | undefined;
-  /** Linux must exclude daemon work as well as Manager seat starts. */
+  /** Linux and macOS must exclude daemon work as well as Manager seat starts. */
   holdChanges?(): Promise<() => Promise<void>>;
   abort(): void;
   committing?(): void;
@@ -54,7 +58,7 @@ interface Deps {
   holdMs?: number;
   commitBoundMs?: number;
   probeBoundMs?: number;
-  /** The platform the service runs on; defaults to this process's. Only Windows setup keeps agents through an update. */
+  /** The platform the service runs on; defaults to this process's. */
   platform?: string;
 }
 
@@ -76,6 +80,8 @@ export function createRetainStop(deps: Deps) {
   const holdMs = deps.holdMs ?? RETAIN_HOLD_MS;
   const commitBoundMs = deps.commitBoundMs ?? RETAIN_COMMIT_BOUND_MS;
   const probeBoundMs = deps.probeBoundMs ?? RETAIN_PROBE_BOUND_MS;
+  const platform = deps.platform ?? process.platform;
+  const repair = platform !== "win32";
   let holder: object | undefined;
   let probing = false;
   let committed = false;
@@ -104,7 +110,13 @@ export function createRetainStop(deps: Deps) {
     probing = true;
     void giveBack().catch(error => deps.log(`daemon: retaining stop could not release admission: ${String(error)}`)).finally(() => { probing = false; });
   };
+  /** A check that held nothing gives admission back before another may start. */
+  const endCheck = async () => { const changes = releaseChanges; releaseChanges = undefined; await changes?.(); probing = false; };
+  // The retained close owns the fence from here; the connection closing with it must not release it.
+  const keep = () => { committed = true; deps.committing?.(); holder = undefined; clearTimeout(expiry); };
   return {
+    /** The service closes with its Managers retained. A held handover is then committed: closing its connection gives nothing back. */
+    closing(): void { if (holder) keep(); },
     /** The op's handling for one connection; `closed` must be called when that connection closes. */
     connection(key: object, observe: () => Promise<Observation>, gone: () => boolean, write: (frame: DaemonResponse) => Promise<void>) {
       const refuse = (id: string, code: Code, message: string) => {
@@ -117,9 +129,7 @@ export function createRetainStop(deps: Deps) {
         let answered = false;
         let stage: "provenance" | "check" = "provenance";
         const work = async (): Promise<Refusal | "held" | undefined> => {
-          const platform = deps.platform ?? process.platform;
-          if (platform !== "win32" && platform !== "linux") return ["HANDOFF_UNAVAILABLE", "this stop runs only on Linux and Windows; it was not stopped"];
-          if (platform === "linux" && !deps.holdChanges) return ["HANDOFF_UNAVAILABLE", "this service cannot hold changes; it was not stopped"];
+          if (repair && !deps.holdChanges) return ["HANDOFF_UNAVAILABLE", "this service cannot hold changes; it was not stopped"];
           const observation = await observe();
           // Answered at the bound while the read ran: the check never starts.
           if (answered || gone()) return undefined;
@@ -130,32 +140,28 @@ export function createRetainStop(deps: Deps) {
           if (!deps.verify) return ["HANDOFF_UNAVAILABLE", "this service cannot re-verify a held handoff; it was not stopped"];
           const holdSeats = deps.holdSeats;
           if (!holdSeats || !deps.releaseSeats) return ["HANDOFF_UNAVAILABLE", "this service cannot hold its hosted Managers' new seats; it was not stopped"];
-          if (probing) return [platform === "linux" ? "HANDOFF_BUSY" : "HANDOFF_UNAVAILABLE", "an earlier check has not finished; it was not stopped"];
-          if (committed || holder) return [platform === "linux" ? "HANDOFF_BUSY" : "HANDOFF_UNAVAILABLE", "another request holds this service's handoff; it was not stopped"];
+          if (probing) return [repair ? "HANDOFF_BUSY" : "HANDOFF_UNAVAILABLE", "an earlier check has not finished; it was not stopped"];
+          if (committed || holder) return [repair ? "HANDOFF_BUSY" : "HANDOFF_UNAVAILABLE", "another request holds this service's handoff; it was not stopped"];
           probing = true;
           stage = "check";
           let held: boolean;
           try {
-            if (platform === "linux") releaseChanges = await deps.holdChanges!();
+            if (repair) releaseChanges = await deps.holdChanges!();
             held = !answered && !gone() && await deps.prepare();
           }
           catch (error) {
-            const changes = releaseChanges; releaseChanges = undefined;
-            await changes?.();
-            probing = false;
+            await endCheck();
             return answered ? undefined : error instanceof RetainStopBusy ? ["HANDOFF_BUSY", error.message] : ["HANDOFF_UNAVAILABLE", `${error instanceof Error ? error.message : String(error)}; it was not stopped`];
           }
           // A late or orphaned `true` is given back here, once, by the check that took the fence.
           if (!held || answered || gone()) {
             if (held) deps.abort();
-            const changes = releaseChanges; releaseChanges = undefined;
-            await changes?.();
-            probing = false;
+            await endCheck();
             return answered || gone() ? undefined : ["HANDOFF_UNAVAILABLE", "this service cannot keep all of its hosted Managers running; it was not stopped"];
           }
           try {
             await holdSeats();
-            if (platform === "linux" && !await deps.verify!()) throw new Error("the hosted Managers changed while their seats were held");
+            if (repair && !await deps.verify!()) throw new Error("the hosted Managers changed while their seats were held");
           }
           catch (error) {
             try { await giveBack(); } finally { probing = false; }
@@ -201,13 +207,11 @@ export function createRetainStop(deps: Deps) {
           return refuse(id, "HANDOFF_CHANGED", `the check of the hosted Managers did not finish in ${seconds(commitBoundMs)}; it was not stopped`);
         }
         if (!outcome) { release(); return refuse(id, "HANDOFF_CHANGED", `${reason}; it was not stopped`); }
-        // The retained close owns the fence from here; the connection closing with it must not release it.
-        committed = true;
-        deps.committing?.();
-        holder = undefined;
-        clearTimeout(expiry);
+        // launchd starts a service that ends by itself again from the old definition, so there the requester unloads it.
+        const unloaded = platform === "darwin";
+        if (unloaded) clearTimeout(expiry); else keep();
         await write({ v: DAEMON_PROTOCOL_VERSION, id, ok: true, result: deps.status() });
-        await deps.close();
+        if (!unloaded) await deps.close();
       };
       return {
         handle(req: { id: string; commit?: boolean }): void {

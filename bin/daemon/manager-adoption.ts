@@ -86,7 +86,7 @@ export async function verifyHostedHandoff(live: Map<string, Live>, blocked: Map<
 
 /** A guarded, acknowledged abort runs after the Manager's supervisor-change handler. */
 async function releaseAdoptedMoveHold(paths: DaemonPaths, space: string, l: Live, instance: string, abort: Adoption["abortMoveHold"]): Promise<void> {
-  if (process.platform !== "linux" || !(l.child instanceof ManagerUnit)) return;
+  if (process.platform === "win32" || !(l.child instanceof ManagerUnit)) return;
   const child = l.child;
   const { unit, pid, birth } = child.occurrence;
   let move;

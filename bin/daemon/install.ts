@@ -1412,7 +1412,7 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
     const identity = recordedDaemonIdentity(before);
     if (identity.same) throw changed("the background service already belongs to this installation");
     if (identity.installed !== expected.from) throw changed("the background service changed since it was checked");
-    if (expected.retain) return await moveLinuxServiceInPlace(paths, daemonHome, before.receipt, identity.installed, expected.version, expected.retain);
+    if (expected.retain) return await moveServiceInPlace(paths, daemonHome, before.receipt, identity.installed, expected.version, expected.retain);
     const previous = { receipt: readFileSync(unitReceiptFile(paths)), source: readFileSync(before.receipt.unitPath), parsed: before.receipt, plan: before.plan, service: before.service };
     let spaces: string[] = [];
     try { const status = await queryDaemon({ paths }); if (status.ok) spaces = (status.result.managers ?? []).filter(manager => manager.state !== "stopped").map(manager => manager.space); }
@@ -1441,11 +1441,11 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
   } finally { lock?.release(); }
 }
 
-async function moveLinuxServiceInPlace(paths: DaemonPaths, home: string | undefined, receipt: UnitReceipt, from: string, version: string, review: RetainedMoveReview): Promise<MoveResult> {
-  if (process.platform !== "linux") throw new Error("This service cannot move its hosted Managers in place");
+async function moveServiceInPlace(paths: DaemonPaths, home: string | undefined, receipt: UnitReceipt, from: string, version: string, review: RetainedMoveReview): Promise<MoveResult> {
   // Loaded here: the launch check runs this module in a worker, and the move's own imports reach the whole program.
   const { moveRetainingManagers, retainedMoveRestored } = await import("./retained-service-move.js");
   const moved = await moveRetainingManagers(paths, home, receipt, () => {
+    if (process.platform === "darwin") return renderLaunchAgent({ label: receipt.unit, argv: daemonServeArgv(home), searchPath: serviceApplicationPath(), workingDirectory: homedir(), logPath: join(paths.state, "daemon.log") }).text;
     const node = linuxServiceNodePath(paths.state);
     retainLinuxServiceNode(paths.state, node);
     const rendered = renderDaemonUnit(dirname(receipt.unitPath), home, undefined, node);
