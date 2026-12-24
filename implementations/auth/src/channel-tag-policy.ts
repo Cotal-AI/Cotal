@@ -7,11 +7,10 @@ import { isRuleId, tagPolicyRevision, type StoredTagTerminal } from "./channel-t
 import { appendRequestLog, ChannelTagStoreUnavailable, inspectRequestLog, logTime, openRequestLog, provisionRequestLog, readRequestLog, registrationRoom,
   type RequestLogConnection, type RequestLogHistory } from "./channel-tag-log-broker.js";
 import { logChanges, rawTagPolicy } from "./channel-tag-log-records.js";
-import { ownsPreparedTerminal, publishPreparedTerminal, recoverRequestLog } from "./channel-tag-log-write.js";
+import { ownsPreparedTerminal, publishPreparedTerminal, recoverRequestLog, removeForRegistration } from "./channel-tag-log-write.js";
 import { tagSaveHead } from "./channel-tag-save-records.js";
 import type { RequestLogLimits } from "./channel-tag-log-proof.js";
 import type { TagPrerequisiteGenerations } from "./channel-tag-staging.js";
-import { removeForRegistration } from "./channel-tag-log-write.js";
 
 export { ChannelTagStoreUnavailable } from "./channel-tag-log-broker.js";
 
@@ -95,9 +94,7 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
       const changes = logChanges(snapshot.head, head);
       if (changes?.length === 0) return appendRequestLog(bound, history, head, { kind: "control", epoch: bound.epoch });
       if (changes?.length === 1) {
-        const change = changes[0];
-        if (!change) throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
-        const [key, row] = change;
+        const [key, row] = changes[0]!;
         if (!Object.hasOwn(snapshot.head.registrations, key)) {
           const room = registrationRoom(bound, history, head, row), authority = decisionEvidence.gate6;
           return room === "full" ? authority ? removeForRegistration(bound, history, head, row, authority) : "unavailable"

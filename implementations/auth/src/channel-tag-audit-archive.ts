@@ -1,9 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import { DiscardPolicy, PersistMode, PubHeaders, RetentionPolicy, StorageType, type JetStreamManager, type StreamInfo } from "@nats-io/jetstream";
 import { headers } from "@nats-io/transport-node";
-import { recordedTagActor, auditCreated, type Registration, type RegistrationAudit } from "./channel-tag-store.js";
-import type { TagActor } from "./channel-tag-match.js";
-import type { TagAssignment } from "./tag-store-records.js";
+import { recordedTagActor, auditCreated, isPersonId, type Registration, type RegistrationAudit } from "./channel-tag-store.js";
+import type { TagSave } from "./channel-tag-save-records.js";
 import { closedFields } from "./tag-store-records.js";
 import { isTagAttemptId } from "./tag-store-broker.js";
 import { logDigest } from "./channel-tag-log-records.js";
@@ -11,9 +10,7 @@ import { logDigest } from "./channel-tag-log-records.js";
 const incarnationMetadata = "cotal_tag_incarnation";
 export type AuditArchiveLimits = Readonly<{ maxBytes: number; maxMessageSize: number }>;
 export type AuditSave = Readonly<{ attempt: string; position: number; id: string; digest: string }>;
-export type PublicTagAudit = Readonly<{ v: 1; seq: number; op: "write"; writer: TagActor; at: number;
-  before: TagAssignment | null; after: TagAssignment }>;
-export type TagAuditRecord = Readonly<{ v: 1; previous: string; save: AuditSave; audit: PublicTagAudit }>;
+export type TagAuditRecord = Readonly<{ v: 1; previous: string; save: AuditSave; audit: TagSave["audit"] }>;
 
 export function auditCoordinates(space: string) {
   const bucket = `cotal_tag_audit_${space}`;
@@ -42,24 +39,29 @@ export const initialAuditDigest = (account: string, space: string, incarnation: 
   logDigest(JSON.stringify([account, space, incarnation, created]));
 
 export function auditRecord(previous: string, row: Registration, position: number, id: string, digest: string,
-  audit?: PublicTagAudit,
 ): TagAuditRecord | undefined {
   const terminal = row.terminal;
-  if (terminal?.kind !== "stored" || !audit) return undefined;
-  return { v: 1, previous, save: { attempt: row.attempt, position, id, digest }, audit };
+  if (terminal?.kind !== "stored") return undefined;
+  return { v: 1, previous, save: { attempt: row.attempt, position, id, digest }, audit: terminal.audit };
 }
 
 export const encodeAuditRecord = (record: TagAuditRecord) => JSON.stringify(record);
-const auditDigest = (record: TagAuditRecord) => logDigest(encodeAuditRecord(record));
+export const auditRecordDigest = (record: TagAuditRecord) => logDigest(encodeAuditRecord(record));
 
 function validAudit(value: unknown): value is TagAuditRecord["audit"] {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const audit = value as Partial<TagAuditRecord["audit"]>;
-  const assignment = (item: unknown) => item === null || !!item && typeof item === "object" && !Array.isArray(item)
-    && closedFields(item, "v", "object", "tag", "writerOwner", "addedBy", "addedAt");
+  const assignment = (item: unknown, nullable: boolean) => nullable && item === null || !!item && typeof item === "object" && !Array.isArray(item)
+    && closedFields(item, "object", "owner", "tag", "record") && !!(item as { object?: unknown }).object
+    && typeof (item as { object?: unknown }).object === "object" && !Array.isArray((item as { object?: unknown }).object)
+    && closedFields((item as { object: object }).object, "kind", "id")
+    && (item as { object: { kind?: unknown; id?: unknown } }).object.kind === "channel"
+    && typeof (item as { object: { id?: unknown } }).object.id === "string"
+    && isPersonId((item as { owner?: unknown }).owner) && typeof (item as { tag?: unknown }).tag === "string"
+    && typeof (item as { record?: unknown }).record === "string";
   return closedFields(value, "v", "seq", "op", "writer", "at", "before", "after") && audit.v === 1
     && Number.isSafeInteger(audit.seq) && (audit.seq ?? 0) > 0 && audit.op === "write" && recordedTagActor(audit.writer) !== undefined
-    && Number.isSafeInteger(audit.at) && (audit.at ?? -1) >= 0 && assignment(audit.before) && assignment(audit.after);
+    && Number.isSafeInteger(audit.at) && (audit.at ?? -1) >= 0 && assignment(audit.before, true) && assignment(audit.after, false);
 }
 
 export function decodeAuditRecord(bytes: Uint8Array): TagAuditRecord | undefined {
@@ -99,7 +101,6 @@ export async function provisionAuditArchive(manager: JetStreamManager, account: 
 }
 
 export type AuditArchiveHistory = Readonly<{ records: readonly TagAuditRecord[]; digests: readonly string[]; info: StreamInfo }>;
-export const auditRecordDigest = auditDigest;
 export async function readAuditArchive(manager: JetStreamManager, account: string, space: string, incarnation: string,
   expected: RegistrationAudit, maxMessageSize: number,
 ): Promise<AuditArchiveHistory | undefined> {
@@ -107,7 +108,7 @@ export async function readAuditArchive(manager: JetStreamManager, account: strin
   let info: StreamInfo;
   try { info = await manager.streams.info(stream); } catch { return undefined; }
   const created = normalizeAuditCreated(info.created);
-  // Empty state is all zero; otherwise first is 1, messages equals last, and every position is chain-checked below. Optional deletion fields are not proof.
+  // Nothing was ever stored when messages and last are 0; otherwise first is 1, messages equals last, and every position is read and checked against the chain. Optional deletion fields are not the proof.
   if (created !== expected.created || !validConfig(info, space, incarnation, maxMessageSize)
     || info.state.messages !== info.state.last_seq || info.state.messages > 0 && info.state.first_seq !== 1) return undefined;
   const records: TagAuditRecord[] = [], digests: string[] = [], subjects = new Set<number>();
@@ -118,7 +119,7 @@ export async function readAuditArchive(manager: JetStreamManager, account: strin
       const auditNumber = message ? Number(message.subject.slice(prefix.length)) : undefined;
       if (!message || auditNumber === undefined || !Number.isSafeInteger(auditNumber) || auditNumber < 1 || subjects.has(auditNumber)
         || message.subject !== `${prefix}${auditNumber}` || !record || record.audit.seq !== auditNumber || record.previous !== previous) return undefined;
-      previous = auditDigest(record);
+      previous = auditRecordDigest(record);
       records.push(record); digests.push(previous); subjects.add(auditNumber);
     }
   } catch { return undefined; }
@@ -130,21 +131,23 @@ export async function readAuditArchive(manager: JetStreamManager, account: strin
 async function exactRecord(manager: JetStreamManager, stream: string, subject: string, position: number, body: Uint8Array) {
   try {
     const message = await manager.streams.getMessage(stream, { seq: position });
-    return message ? message.subject === subject && Buffer.from(message.data).equals(body) : undefined;
-  } catch { return undefined; }
+    return { read: true as const, found: message ? message.subject === subject && Buffer.from(message.data).equals(body) : undefined };
+  } catch { return { read: false as const, found: undefined }; }
 }
 
 export async function putAuditRecord(manager: JetStreamManager, space: string, incarnation: string, position: number, record: TagAuditRecord) {
   const { stream, prefix } = auditCoordinates(space), subject = `${prefix}${record.audit.seq}`, body = Buffer.from(encodeAuditRecord(record));
-  const found = await exactRecord(manager, stream, subject, position, body);
-  if (found !== undefined) return found;
+  let result = await exactRecord(manager, stream, subject, position, body);
+  if (!result.read) return false;
+  if (result.found !== undefined) return result.found;
   const h = headers();
   h.set(PubHeaders.ExpectedStreamHdr, stream); h.set(PubHeaders.ExpectedLastSeqHdr, String(position - 1));
   h.set(PubHeaders.MsgIdHdr, `${incarnation}:${record.save.id}`);
   try { await manager.jetstream().publish(subject, body, { headers: h, retries: 1 }); } catch { /* read decides whether the copy landed */ }
-  let read = await exactRecord(manager, stream, subject, position, body);
-  if (read !== undefined) return read;
+  result = await exactRecord(manager, stream, subject, position, body);
+  if (!result.read) return false;
+  if (result.found !== undefined) return result.found;
   try { await manager.jetstream().publish(subject, body, { headers: h, retries: 1 }); } catch { /* final read decides */ }
-  read = await exactRecord(manager, stream, subject, position, body);
-  return read === true;
+  result = await exactRecord(manager, stream, subject, position, body);
+  return result.read && result.found === true;
 }
