@@ -1,5 +1,6 @@
 /**
- * What `cotal daemon status` tells a person to do on macOS when no background service answers.
+ * What `cotal daemon status` tells a person to do on macOS when no background service answers, and on Linux when the
+ * service runs without its private copy of the runtime.
  *
  * The next step is chosen from two files in the daemon's own state folder: the service record and the
  * marker of a stop the person made. Those cells call the shipped choice with real files and run on
@@ -9,13 +10,15 @@
  * Run: pnpm smoke:daemon-status-hint
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
+import { shellPath } from "@cotal-ai/workspace";
 import { EndpointRefusal } from "../daemon/endpoint.js";
 import { daemonCommandCopy } from "../daemon/guidance.js";
+import { linkedRuntimeNotice, refusedRuntimeCopy } from "../daemon/runtime-layout.js";
 import { stoppedMacDaemonFailure } from "../daemon/stopped-mac-daemon.js";
 
 const { check, finish } = createSuite();
@@ -50,6 +53,20 @@ try {
   check("a record of another service system isn't taken for a LaunchAgent", read().remedy === none.remedy, read());
 
   for (const shown of [none, recorded, stopped]) check("no hint names the foreground command", !shown.remedy.includes("daemon serve"), shown.remedy);
+
+  if (process.platform !== "win32") {
+    const folder = join(root, "it's open", "@scope"), reason = `unprotected execution entry: ${folder}`, plain = `${linkedRuntimeNotice} Private runtime copy refused: `;
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    for (const mode of [0o777, 0o775]) {
+      chmodSync(folder, mode);
+      const notice = refusedRuntimeCopy(reason);
+      check(`a refused folder with mode ${mode.toString(8)} comes with the command that fixes it`,
+        notice === `${plain}${reason}. Other accounts can write to it. Run \`chmod go-w ${shellPath(folder)}\`. The service makes its private copy the next time it starts.`, notice);
+    }
+    const fixed = spawnSync("/bin/sh", ["-c", `chmod go-w ${shellPath(folder)}`], { encoding: "utf8" });
+    check("after that command the folder is not blamed any more", fixed.status === 0 && refusedRuntimeCopy(reason) === plain + reason, { status: fixed.status, stderr: fixed.stderr, notice: refusedRuntimeCopy(reason) });
+    check("another reason is shown as it is", refusedRuntimeCopy("unrecognized virtual store layout.") === `${plain}unrecognized virtual store layout.`);
+  }
 
   if (process.platform === "darwin") {
     const cotal = join(root, "cotal"), user = join(root, "user"), empty = join(root, "empty");

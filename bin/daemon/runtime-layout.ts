@@ -1,10 +1,18 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { executionIdentity } from "@cotal-ai/workspace";
+import { codeSpan, executionIdentity, shellPath } from "@cotal-ai/workspace";
 import { pnpmRuntimeRoot } from "./pnpm-runtime.js";
 
 export const linkedRuntimeNotice = "This installation keeps its dependencies outside the Cotal package. The background service runs without the rolling worker, so an update restarts the service and its hosted Managers.";
+
+/** Why the service has no private copy of its runtime. When other accounts can write to the refused path, the notice says how to fix it. */
+export function refusedRuntimeCopy(reason: string): string {
+  const notice = `${linkedRuntimeNotice} Private runtime copy refused: ${reason}`;
+  const path = /^unprotected execution entry: (\/.+)$/.exec(reason)?.[1];
+  if (!path || ((lstatSync(path, { throwIfNoEntry: false })?.mode ?? 0) & 0o022) === 0) return notice;
+  return `${notice}. Other accounts can write to it. Run ${codeSpan(`chmod go-w ${shellPath(path)}`)}. The service makes its private copy the next time it starts.`;
+}
 
 export function linkedLinuxRuntime(): "pnpm" | "unsupported" | undefined {
   if (process.platform !== "linux") return;
