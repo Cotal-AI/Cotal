@@ -858,16 +858,16 @@ async function nativeRuntimeMode(paths: DaemonPaths, home: string | undefined) {
   if (!nativeLinux) return { nativeLinux, workerEligible: false };
   // A repair may already have published the source/receipt pair but still be proving startup.
   verifyStartingLinuxServiceNode(paths.state, () => recordedUnit(paths, home, undefined, false, true).receipt, () => daemonServeArgv(home));
-  const { linkedRuntimeNotice, linkedLinuxRuntime } = await import("./runtime-layout.js");
+  const { linkedRuntimeNotice, linkedLinuxRuntime, refusedRuntimeCopy } = await import("./runtime-layout.js");
   const entry = logicalExecutionEntry();
   const linked = linkedLinuxRuntime();
   let runtimeNotice = linked ? linkedRuntimeNotice : undefined;
   if (entry && linked !== "unsupported" && readReceipt(paths)) {
     notifySystemdStartup("Preparing the Linux daemon owner runtime");
-    const reason = await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2), linked === "pnpm");
-    runtimeNotice = reason ? `${linkedRuntimeNotice} Private runtime copy refused: ${reason}` : undefined;
+    const refused = await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2), linked === "pnpm");
+    runtimeNotice = refused ? refusedRuntimeCopy(refused.message) : undefined;
   } else if (linked === "unsupported") {
-    runtimeNotice = `${linkedRuntimeNotice} Private runtime copy refused: unrecognized virtual store layout.`;
+    runtimeNotice = refusedRuntimeCopy("unrecognized virtual store layout.");
   }
   return { nativeLinux, runtimeNotice, entry, workerEligible: entry !== undefined && runtimeNotice === undefined };
 }

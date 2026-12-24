@@ -1,5 +1,6 @@
 /**
- * What `cotal daemon status` tells a person to do on macOS when no background service answers.
+ * What `cotal daemon status` tells a person to do on macOS when no background service answers, and on Linux when the
+ * service runs without its private copy of the runtime.
  *
  * The next step is chosen from two files in the daemon's own state folder: the service record and the
  * marker of a stop the person made. Those cells call the shipped choice with real files and run on
@@ -9,13 +10,14 @@
  * Run: pnpm smoke:daemon-status-hint
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { EndpointRefusal } from "../daemon/endpoint.js";
 import { daemonCommandCopy } from "../daemon/guidance.js";
+import { linkedRuntimeNotice, refusedRuntimeCopy } from "../daemon/runtime-layout.js";
 import { stoppedMacDaemonFailure } from "../daemon/stopped-mac-daemon.js";
 
 const { check, finish } = createSuite();
@@ -50,6 +52,34 @@ try {
   check("a record of another service system isn't taken for a LaunchAgent", read().remedy === none.remedy, read());
 
   for (const shown of [none, recorded, stopped]) check("no hint names the foreground command", !shown.remedy.includes("daemon serve"), shown.remedy);
+
+  if (process.platform !== "win32") {
+    const folder = join(root, "it's open", "@scope"), refused = (path: string) => `unprotected execution entry: ${path}`, plain = `${linkedRuntimeNotice} Private runtime copy refused: `;
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    for (const mode of [0o777, 0o775]) {
+      chmodSync(folder, mode);
+      const notice = refusedRuntimeCopy(refused(folder));
+      const command = /\. Other accounts can write to it\. Run `([^`]+)`\. The service makes its private copy the next time it starts\.$/.exec(notice)?.[1];
+      check(`a refused folder with mode ${mode.toString(8)} comes with a command`, notice.startsWith(plain + refused(folder)) && command !== undefined, notice);
+      const ran = spawnSync("/bin/sh", ["-c", command ?? "exit 1"], { encoding: "utf8" });
+      check("running that command takes write access from others and changes nothing else", ran.status === 0 && (lstatSync(folder).mode & 0o777) === (mode & 0o755), { status: ran.status, stderr: ran.stderr, mode: lstatSync(folder).mode.toString(8) });
+      check("the notice then has no command", refusedRuntimeCopy(refused(folder)) === plain + refused(folder), refusedRuntimeCopy(refused(folder)));
+    }
+    // The notice shows one space for two. Beside the open folder, that shorter name is a link to a third folder.
+    const spaced = join(root, "two  spaces"), link = join(root, "two spaces"), file = join(root, "file"), long = join(root, ...Array<string>(5).fill("n".repeat(120)));
+    for (const dir of [spaced, long]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o777); }
+    symlinkSync(folder, link);
+    writeFileSync(file, "");
+    for (const [what, error, shown] of [
+      ["a path shown with one space for two", refused(spaced), refused(link)],
+      ["a path that was cut off", refused(long), refused(long).slice(0, 500)],
+      ["a link", refused(link), refused(link)],
+      ["a path that does not exist", refused(join(root, "missing")), refused(join(root, "missing"))],
+      ["a path that can't be read", refused(join(file, "below")), refused(join(file, "below"))],
+      ["another reason", "unrecognized virtual store layout.", "unrecognized virtual store layout."],
+      ...(process.getuid!() === 0 ? [] : [["a folder of another account", refused("/tmp"), refused("/tmp")]]),
+    ] as [string, string, string][]) check(`${what} is named without a command`, refusedRuntimeCopy(error) === plain + shown, refusedRuntimeCopy(error));
+  }
 
   if (process.platform === "darwin") {
     const cotal = join(root, "cotal"), user = join(root, "user"), empty = join(root, "empty");

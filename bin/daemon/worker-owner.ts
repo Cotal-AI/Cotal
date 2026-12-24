@@ -11,7 +11,6 @@ import { processBirth } from "./lifetime.js";
 import { executionIdentity } from "@cotal-ai/workspace";
 import { selectExecutionProgram } from "../cotal.js";
 import { linuxDaemonWorkerHost } from "./manager-host-linux.js";
-import { safeDiagnostic } from "./manager-unit-log.js";
 import { relayManagerControl } from "./manager-unit.js";
 import { workerChannel, workerCalls } from "./worker-channel.js";
 import { controls, recover, type Recovery, type RecoveryHost } from "./worker-recovery.js";
@@ -208,7 +207,7 @@ async function retainDaemonRuntime(home: string, logicalEntry: string, sourceEnt
   });
 }
 
-export async function pinDaemonOwner(paths: DaemonPaths, home: string, args: string[], linked = false): Promise<string | undefined> {
+export async function pinDaemonOwner(paths: DaemonPaths, home: string, args: string[], linked = false): Promise<Error | undefined> {
   const identity = executionIdentity();
   if (!identity || identity.daemonRuntimeHome) return;
   ensureStateDir(paths);
@@ -216,7 +215,7 @@ export async function pinDaemonOwner(paths: DaemonPaths, home: string, args: str
     if (!linked) throw error;
     return error instanceof Error ? error : new Error(String(error));
   });
-  if (entry instanceof Error) return safeDiagnostic(entry.message).replace(/\s+/g, " ").trim().slice(0, 500) || "unknown retention error";
+  if (entry instanceof Error) return entry;
   const node = join(dirname(entry), "cotal-node");
   execCurrentProcess([node, ...process.execArgv, entry, ...args]);
 }

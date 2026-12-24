@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -164,6 +164,24 @@ async function runCell(label: Cell, registry: string) {
     assert.equal(status.hostedHandoff, true, `${manager} uses a rolling worker`);
     return status.pid;
   }
+  /** pnpm can leave an installed folder open to every account. The status names the command that fixes it. */
+  async function openFolder() {
+    const argv = recordedSystemdArgv(readFileSync(source, "utf8"));
+    const folder = join(dirname(dirname(dirname(realpathSync(argv[argv.indexOf("daemon") - 1]!)))), "@cotal-ai");
+    const mode = lstatSync(folder).mode & 0o777;
+    assert.ok(lstatSync(folder).isDirectory() && (mode & 0o022) === 0, `expected a protected dependency folder, got mode ${mode.toString(8)}`);
+    chmodSync(folder, 0o777);
+    await systemctl(["restart", unit]);
+    const open = (await cotal<DaemonStatus>("status"))!;
+    assert.ok(open.runtimeNotice?.includes(`unprotected execution entry: ${folder}. Other accounts can write to it.`), `the status names the open folder: ${open.runtimeNotice}`);
+    const { stdout } = await exec(cli, ["daemon", "status", "--daemon-home", daemonHome], { cwd: root, env, timeout: 60_000 });
+    const command = /Run\s+`(chmod [^`]+)`/.exec(stdout)?.[1];
+    assert.ok(command, `the status shows the command: ${stdout}`);
+    await exec("/bin/sh", ["-c", command]);
+    assert.equal(lstatSync(folder).mode & 0o777, 0o755);
+    await systemctl(["restart", unit]);
+    console.log(`PASS ${label}: the status named the folder others can write to, and its command brought the rolling worker back`);
+  }
   console.log(`${label}: owns planned unit ${unit} for ${daemonHome}`);
   assert.equal(await nativeState(), "not-found", "fixture service name is unused");
   assert.ok(!existsSync(source) && !existsSync(override), "fixture service source is unused");
@@ -179,6 +197,7 @@ async function runCell(label: Cell, registry: string) {
     writeFileSync(join(override, "fixture.conf"), `[Service]\n${isolated.map(([key, value]) => `Environment=${JSON.stringify(`${key}=${value}`)}`).join("\n")}\n`);
     const installed = await cotal<{ unit: string }>("install", [], true);
     if (installed) assert.equal(installed.unit, unit);
+    if (label === "pnpm") await openFolder();
     const ownerBefore = await status(versions[0]);
     await withInstalledServiceSpace(`fx7404-${label}`, daemonHome, root, superviseOnly ? ["supervise"] : ["supervise", "spawn"], async name => {
       space = name;
