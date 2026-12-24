@@ -122,6 +122,19 @@ delayed call can't write back a channel that a completed `narrowed` took away. A
 yet, a closed one is written first, so a call that stops halfway leaves the agent without channels until
 it is provisioned again. A live-only agent has no record, and `provisionAgent` takes no `currentReads`.
 
+A removed channel stays out only while your host keeps two conditions. Cotal checks neither of them:
+
+- **Every writer of the agent's read record follows the committed grant.** Each process that provisions the
+  same lifecycle passes `currentReads`, or can't run while the edit is made. One that doesn't, such as an
+  older version of your host during a rolling update, writes its own list over a narrowed record. So does a
+  call that began before the edit and finishes after it.
+- **A restore is reconciled before anything serves.** The restored record and the restored grant can come
+  from different moments, with no edit marked as pending. Call `narrowGrantedReads` for each living agent
+  before a delivery daemon or your host serves the space again.
+
+Cotal's own commands don't call `narrowGrantedReads` and pass no `currentReads`. A host that does neither
+writes the same records as before.
+
 Both keep plugin channels apart from chat wildcards. In a space whose plugin route is off, pass
 `pluginChannelsEnabled: false`.
 
