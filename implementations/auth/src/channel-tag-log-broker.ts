@@ -140,7 +140,11 @@ export async function inspectRequestLog(bound: LogBinding) {
   return info;
 }
 
-function headerFor(bound: LogBinding, id: string, event: RequestLogEvent, previous?: RequestLogPoint, rollup = false) {
+type HeaderBinding = Pick<LogBinding, "stream">;
+type FitBinding = Pick<LogBinding, "placement" | "stream" | "created" | "config" | "envelope" | "limits">;
+type RoomBinding = Pick<LogBinding, "envelope" | "limits" | "maxCharge" | "overhead">;
+
+function headerFor(bound: HeaderBinding, id: string, event: RequestLogEvent, previous?: RequestLogPoint, rollup = false) {
   const header = tagAppendHeaders(bound.stream, id, previous?.seq ?? 0, previous?.id);
   header.set(transitionHeader, encodeLogEvent(event));
   if (rollup) header.set("Nats-Rollup", "sub");
@@ -169,7 +173,7 @@ function reservedSlots(history: RequestLogHistory, event: RequestLogEvent) {
   return owed;
 }
 
-function fits(bound: LogBinding, history: RequestLogHistory, body: Uint8Array, header: string, event: RequestLogEvent) {
+function fits(bound: RoomBinding, history: RequestLogHistory, body: Uint8Array, header: string, event: RequestLogEvent) {
   const slots = reservedSlots(history, event);
   const charge = body.byteLength + Buffer.byteLength(header) + bound.overhead;
   return tagRecordFits(bound.envelope, body.byteLength, Buffer.byteLength(header))
@@ -194,7 +198,7 @@ function decodeMessage(bound: LogBinding, history: RequestLogHistory, message: S
   const point = pointFor(bound, head, id, message.data, header.toString(), previous);
   if (event.kind === "external" && !bound.proofs.witness.external(point, message.data)) throw new Error("unproved external fixture transition");
   if (!applyLogEvent(history.rows, history.snapshot?.head, head, event, message.seq, id, previous?.id, logDigest(message.data))
-    || (event.kind === "registration" || event.kind === "control" || event.kind === "external" || event.kind === "save") && !requestRegFits(bound, head)
+    || (event.kind === "genesis" || event.kind === "registration" || event.kind === "control" || event.kind === "external" || event.kind === "save") && !requestRegFits(bound, head)
     || !fits(bound, history, message.data, header.toString(), event)) {
     throw new Error("invalid typed transition or reservation");
   }
@@ -240,7 +244,8 @@ function startCheckpoint(bound: LogBinding, message: Pick<StoredMsg, "subject" |
   const point = pointFor(bound, checkpoint.head, id, message.data, header.toString(), before);
   const rows = new Map(checkpoint.rows.map(({ attempt, ...row }) => [attempt, row]));
   const history: RequestLogHistory = { snapshot, points: [before, point], spent, retained, rows };
-  // The checkpoint body cannot show that its rows came from the removed entries. The writer compares them before publish and the witness attests these bytes.
+  if (!fits(bound, { ...history, spent: 0, retained: 0 }, message.data, header.toString(), event)) throw new Error("checkpoint exceeds the bound");
+  // The witness proves that rows came from removed entries, stored results agreed with policy and audit, and writers were members when accepted.
   return history;
 }
 
@@ -279,7 +284,9 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
   const latest = await inspectRequestLog(bound);
   logTime(bound);
   if (!history || latest.state.first_seq !== first_seq || latest.state.messages !== messages || latest.state.last_seq !== last_seq
-    || latest.state.bytes !== bytes || first_seq === readableStart && (history.spent !== bytes || history.retained !== messages)
+    || latest.state.bytes !== bytes
+    || first_seq === readableStart && (history.spent !== bytes || history.retained !== messages)
+    || first_seq < readableStart && (messages <= history.retained || bytes <= history.spent || messages > last_seq - first_seq + 1)
     || !bound.proofs.witness.check(history.points, bound.epoch)) throw new ChannelTagStoreUnavailable("checkpoint cannot prove current history through possible suffix");
   history.spent = bytes;
   history.retained = messages;
@@ -402,7 +409,14 @@ export async function provisionRequestLog(options: RequestLogConnection, head: R
     throw new ChannelTagStoreUnavailable("invalid first-use genesis");
   }
   if (!decodeRegistrationHead(Buffer.from(JSON.stringify(head)), head.space, 1)?.indexProved) throw new ChannelTagStoreUnavailable("invalid first-use genesis");
-  boundEnvelope(connection, limits);
+  const capacity = boundEnvelope(connection, limits);
+  const provisional = { ...connection, limits, created: "", config: "", ...capacity };
+  const body = Buffer.from(JSON.stringify(head)), event = { kind: "genesis" as const, epoch: connection.epoch };
+  const header = headerFor(provisional, connection.placement.incarnation, event).toString();
+  const history: RequestLogHistory = { snapshot: undefined, points: [], rows: new Map(), spent: 0, retained: 0 };
+  if (!requestRegFits(provisional, head) || !fits(provisional, history, body, header, event)) {
+    throw new ChannelTagStoreUnavailable("first-use genesis exceeds the retained reservation");
+  }
   if (!options.proofs.witness.claim(connection.placement)) throw new ChannelTagStoreUnavailable("independent first-use claim unproved");
   try {
     await connection.manager.streams.info(connection.stream);
@@ -421,7 +435,7 @@ export async function provisionRequestLog(options: RequestLogConnection, head: R
   return info.created;
 }
 
-function requestRegFits(bound: LogBinding, head: RegistrationHead) {
+function requestRegFits(bound: FitBinding, head: RegistrationHead) {
   // The byte reservation covers retained messages; this bound covers growth of every full-head copy.
   const pending = Object.values(head.registrations).filter(row => row.terminal === undefined && row.stop === undefined).length;
   const growth = 128 + pending * (channelTagTerminalGrowth + (tagPolicyRevision(rawTagPolicy(head))?.length ?? 0));

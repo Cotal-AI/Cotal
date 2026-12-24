@@ -8,7 +8,7 @@ import { tagPolicyRevision, type ChannelTagTerminal } from "./channel-tag-termin
 
 const ownMarkers = new WeakMap<LogBinding, { attempt: string; markerId: string }>();
 
-/** True only when this binding prepared the attempt's marker and its allocation holds the matching non-recovery terminal. */
+/** True only when this binding prepared the attempt's marker and the head holds its matching non-recovery terminal. */
 export function ownsPreparedTerminal(bound: LogBinding, history: RequestLogHistory, attempt: string): boolean {
   const own = ownMarkers.get(bound), allocation = history.rows.get(attempt), marker = allocation?.marker, prefix = `${bound.placement.incarnation}:`;
   const terminal = allocation && history.snapshot?.head.registrations[allocation.key]?.terminal;

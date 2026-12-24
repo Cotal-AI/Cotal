@@ -10,7 +10,7 @@ export const transitionHeader = "Cotal-Tag-Transition";
 export const promisedSlots = 4;
 // Every admission leaves one shared berth for a monotone floor/fence control.
 export const commonControlSlots = 1;
-// The next checkpoint and one more after a checkpoint whose removal did not happen. Two failures require an operator to clear the log.
+// The next checkpoint and one more after a checkpoint whose removal did not happen. Two failures can fill the log until an operator clears it.
 export const checkpointSlots = 2;
 export const logDigest = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 export const rawTagPolicy = (head: RegistrationHead): unknown => (head as RegistrationHead & { policy?: unknown }).policy;
@@ -69,7 +69,24 @@ function checkpointMarker(value: unknown, attempt: string, incarnation: string, 
     && typeof marker.id === "string" && marker.id.startsWith(`${incarnation}:`) && isTagAttemptId(marker.id.slice(incarnation.length + 1));
 }
 
-function checkpointAllocation(value: unknown, head: RegistrationHead, seen: Set<string>, incarnation: string, before: number) {
+function validHeadShape(head: RegistrationHead) {
+  const capacity = head.capacity;
+  return (head as RegistrationHead & { policyVersion?: unknown }).policyVersion === 1 && liveFloor(head) !== undefined
+    && typeof capacity === "number" && Number.isSafeInteger(capacity) && capacity >= Object.keys(head.registrations).length;
+}
+
+function validRegistrationShape(key: string, row: Registration, terminalAllowed: boolean) {
+  const stamp = operationStamp(row.operationId), fields = ["v", "operationId", "writer", "input", "ceiling", "selectedAt", "attempt", "owner", "fence"];
+  const exact = terminalAllowed && row.terminal !== undefined ? [...fields, "terminal"] : fields;
+  return Object.keys(row).length === exact.length && exact.every(field => Object.hasOwn(row, field))
+    && row.v === 1 && isTagAttemptId(row.attempt) && nonempty(row.owner) && boundedTagReference(row.ceiling)
+    && isChannelTagTuple(row.input) && !!row.writer && key === registrationKey(row.writer, row.operationId)
+    && stamp !== undefined && stamp <= row.selectedAt;
+}
+
+function checkpointAllocation(value: unknown, head: RegistrationHead, seen: Set<string>, incarnation: string, before: RequestCheckpoint["before"],
+  positions: Set<number>, ids: Set<string>,
+) {
   if (!value || typeof value !== "object" || Array.isArray(value)
     || !exactKeys(value, ["attempt", "key", "epoch", "slots"], ["marker", "recovery", "cleanup"])) return undefined;
   const row = value as RequestCheckpoint["rows"][number];
@@ -82,15 +99,21 @@ function checkpointAllocation(value: unknown, head: RegistrationHead, seen: Set<
     || row.recovery !== undefined && !checkpointMarker(row.recovery, row.attempt, incarnation, true)) return undefined;
   const marker = row.recovery ?? row.marker, terminal = registration.terminal;
   if (row.recovery && row.marker && row.recovery.position <= row.marker.position) return undefined;
-  if (row.marker && row.marker.position > before || row.recovery && row.recovery.position > before) return undefined;
+  if (row.marker && row.marker.position > before.position || row.recovery && row.recovery.position > before.position) return undefined;
   if (row.marker && row.marker.epoch !== row.epoch || row.recovery && row.recovery.epoch < row.epoch) return undefined;
   if (row.cleanup && !row.recovery) return undefined;
   if ((registration.stop !== undefined || registration.decision !== undefined) && !terminal || row.cleanup && !terminal) return undefined;
+  for (const native of [row.marker, row.recovery]) {
+    if (!native || native.position < 2 || positions.has(native.position) || ids.has(native.id)
+      || (native.position === before.position) !== (native.id === before.id)) return undefined;
+    positions.add(native.position);
+    ids.add(native.id);
+  }
   if (terminal) {
     const snapshot = { head, revision: Number.MAX_SAFE_INTEGER, indexProved: true };
     const verified = verifiedTagTerminal(registration, snapshot);
     if (!marker || !verified || verified === "unknown" || terminal.predecessor !== marker.position
-      || marker.position >= before
+      || marker.position >= before.position
       || (terminal.kind === "stored") !== (marker.kind === "prepare-save")
       || row.slots !== (row.recovery && !row.cleanup ? 1 : 0)) return undefined;
     if (row.recovery && terminal.kind === "stored") return undefined;
@@ -118,9 +141,12 @@ export function decodeCheckpoint(text: string, incarnation: string): RequestChec
     || !/^[a-f0-9]{64}$/.test(before.digest) || before.revision !== null && typeof before.revision !== "string"
     || !Number.isSafeInteger(before.floor) || before.floor < 0 || !Array.isArray(checkpoint.rows)
     || !checkpoint.head || typeof checkpoint.head !== "object" || Array.isArray(checkpoint.head)
-    || !checkpoint.head.registrations || typeof checkpoint.head.registrations !== "object" || Array.isArray(checkpoint.head.registrations)) return undefined;
-  const seen = new Set<string>();
-  const rows = checkpoint.rows.map(row => checkpointAllocation(row, checkpoint.head, seen, incarnation, before.position));
+    || !checkpoint.head.registrations || typeof checkpoint.head.registrations !== "object" || Array.isArray(checkpoint.head.registrations)
+    || before.revision !== tagPolicyRevision(rawTagPolicy(checkpoint.head)) || before.floor !== checkpoint.head.floor
+    || !validHeadShape(checkpoint.head)
+    || Object.entries(checkpoint.head.registrations).some(([key, row]) => !validRegistrationShape(key, row, true))) return undefined;
+  const seen = new Set<string>(), positions = new Set<number>(), ids = new Set<string>();
+  const rows = checkpoint.rows.map(row => checkpointAllocation(row, checkpoint.head, seen, incarnation, before, positions, ids));
   if (rows.some(row => row === undefined) || Object.values(checkpoint.head.registrations).some(row => !seen.has(row.attempt))) return undefined;
   return encodeCheckpoint(checkpoint) === text ? checkpoint : undefined;
 }
@@ -153,13 +179,10 @@ function exactPolicyHead(previous: RegistrationHead, next: RegistrationHead, fie
 
 function validateReg(previous: RegistrationHead, next: RegistrationHead, key: string, row: Registration) {
   const floor = liveFloor(previous), stamp = operationStamp(row.operationId);
-  return !Object.hasOwn(previous.registrations, key) && isTagAttemptId(row.attempt) && nonempty(row.owner)
-    && boundedTagReference(row.ceiling) && isChannelTagTuple(row.input) && row.writer && exactStanding(previous, row)
-    && key === registrationKey(row.writer, row.operationId) && row.selectedAt === previous.now && row.fence === previous.fence
+  return !Object.hasOwn(previous.registrations, key) && validRegistrationShape(key, row, false) && row.writer && exactStanding(previous, row)
+    && row.selectedAt === previous.now && row.fence === previous.fence
     && floor !== undefined && stamp !== undefined && stamp >= floor && stamp <= row.selectedAt
     && Number.isSafeInteger(previous.capacity) && Object.keys(next.registrations).length <= previous.capacity!
-    && Object.keys(row).length === 9 && ["v", "operationId", "writer", "input", "ceiling", "selectedAt", "attempt", "owner", "fence"]
-      .every(field => Object.hasOwn(row, field)) && row.v === 1
     && exactPolicyHead(previous, next, { registrations: { ...previous.registrations, [key]: row } });
 }
 
@@ -241,7 +264,7 @@ function applyRowEvent(rows: Map<string, RequestAllocation>, previous: Registrat
 export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: RegistrationHead | undefined, next: RegistrationHead,
   event: RequestLogEvent, position: number, id: string, previousId: string | undefined, digest: string) {
   if (event.kind === "genesis") return !previous && position === 1 && next.registrations && Object.keys(next.registrations).length === 0
-    && (next as RegistrationHead & { policyVersion?: unknown }).policyVersion === 1 && liveFloor(next) !== undefined
+    && validHeadShape(next)
     && !Object.hasOwn(next, "owners") && !Object.hasOwn(next, "cut")
     && next.fence === 0 && next.auditSeq === undefined && Number.isSafeInteger(next.capacity) && next.capacity! >= 0;
   if (!previous || !previousId || event.kind === "checkpoint") return false;
