@@ -38,12 +38,13 @@ import { createCommandLane, servedCommands } from "../../connector-core/dist/age
 import { createSentStore } from "../../connector-core/dist/sent-store.js";
 import { SteerLane } from "../../connector-core/dist/steer-lane.js";
 import { createModelLane } from "../../connector-core/dist/agent-model.js";
+import { PLUGIN_RELOAD_SUCCESS } from "../dist/index.js";
 import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
 import { steerMessageId } from "../src/agui-map.js";
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
 
-const EXPECTED_CELLS = 97;
+const EXPECTED_CELLS = 108;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "cmd-disp-"));
 process.env.TMPDIR = scratch;
@@ -64,8 +65,11 @@ async function until(cond: () => boolean, ms = 5_000): Promise<boolean> {
 type Request = Record<string, unknown> & { id: string; op: string; route: string };
 
 /** The real reader as this process's child; `next` is the next request it printed. */
-function startReader(claude: string) {
-  const child = spawn(process.execPath, [READER, "read", "--claude", claude], { env, stdio: ["ignore", "pipe", "ignore"] });
+const SESSION = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+function startReader(claude: string, session: string | null = SESSION) {
+  const args = [READER, "read", "--claude", claude, ...(session === null ? [] : ["--session", session])];
+  const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "ignore"] });
   children.add(child);
   const lines: Request[] = [];
   createInterface({ input: child.stdout! }).on("line", (l) => lines.push(JSON.parse(l) as Request));
@@ -81,6 +85,19 @@ function answer(req: Request, frame: Record<string, unknown>): Promise<number | 
     child.on("close", (code) => resolve(code));
     child.stdin!.on("error", () => {});
     child.stdin!.end(JSON.stringify({ id: req.id, ...frame }));
+  });
+}
+
+/** One reload control frame through the shipped helper. */
+function reloadControl(req: Request, command: "reload-arm" | "reload-handoff", frame: Record<string, unknown>): Promise<{ code: number | null; stdout: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [READER, command, req.route], { env, stdio: ["pipe", "pipe", "ignore"] });
+    children.add(child);
+    let stdout = "";
+    child.stdout!.setEncoding("utf8").on("data", (piece: string) => { stdout += piece; });
+    child.on("close", (code) => resolve({ code, stdout }));
+    child.stdin!.on("error", () => {});
+    child.stdin!.end(JSON.stringify(frame));
   });
 }
 
@@ -261,6 +278,77 @@ async function running(): Promise<void> {
   check("a /compact with no answer in its own bound reads unknown, naming that bound",
     unanswered.state?.kind === "unknown" && /did not say how \/compact ended within 1\.2 s\. .* a long compaction may still run/.test(unanswered.state.message), unanswered.state);
   if (waiting) await answer(waiting, { op: "run", outcome: "started" });
+}
+
+async function reloading(): Promise<void> {
+  const { run } = laneOver(dispatcher);
+  const before = { digest: "0a1b2c3d", count: 8 };
+  reader!.child.kill("SIGTERM");
+  await until(() => feed.unsupported() !== undefined);
+  reader = startReader("2.1.330", null);
+  await until(() => feed.unsupported() === undefined);
+  const ordinary = await run("context", "all", (req) => answer(req, { op: "run", outcome: "started" }));
+  check("a same-version old hello still serves ordinary commands", ordinary.state?.kind === "started", ordinary.state);
+  const legacy = await run("reload-plugins", "", async (req) => {
+    const result = await reloadControl(req, "reload-arm", { op: "reload-arm", id: req.id, session: SESSION,
+      command: "reload-plugins", args: "", before });
+    check("a hello without a session cannot arm reload", result.code === 0 && result.stdout === "refused\n", result);
+    await answer(req, { op: "run", outcome: "refused", reason: "Restart this Claude Code session before running /reload-plugins remotely." });
+  });
+  check("an old hello still serves ordinary commands but reload is refused before its engine run", legacy.state?.kind === "refused" &&
+    legacy.state.message === "Restart this Claude Code session before running /reload-plugins remotely.", legacy.state);
+  reader.child.kill("SIGTERM");
+  await until(() => feed.unsupported() !== undefined);
+  reader = startReader("2.1.330");
+  await until(() => feed.unsupported() === undefined);
+  const changed = dispatcher.dispatch({ target: "command", name: "reload-plugins", args: "" });
+  const changedReq = (await reader.next())!;
+  {
+    const req = changedReq;
+    const armed = await reloadControl(req, "reload-arm", { op: "reload-arm", id: req.id, session: SESSION,
+      command: "reload-plugins", args: "", before });
+    check("a session-bearing reader arms its one pending reload", armed.code === 0 && armed.stdout === "armed\n", armed);
+    const handed = await reloadControl(req, "reload-handoff", { op: "reload-handoff", id: req.id, session: SESSION,
+      command: "reload-plugins", args: "", before, outcome: "applied", after: { digest: "1a2b3c4d", count: 9 }, changed: true });
+    check("a changed post-reload list resolves before the replacement hello", handed.code === 0 && handed.stdout === "taken\n", handed);
+  }
+  check("attached success equals the structured plugin-reload success output", JSON.stringify(await changed) ===
+    JSON.stringify({ output: PLUGIN_RELOAD_SUCCESS }), await changed);
+
+  const same = dispatcher.dispatch({ target: "command", name: "reload-plugins", args: "" });
+  const sameReq = (await reader.next())!;
+  {
+    const req = sameReq;
+    await reloadControl(req, "reload-arm", { op: "reload-arm", id: req.id, session: SESSION,
+      command: "reload-plugins", args: "", before });
+    await reloadControl(req, "reload-handoff", { op: "reload-handoff", id: req.id, session: SESSION,
+      command: "reload-plugins", args: "", before, outcome: "applied", after: before, changed: false });
+  }
+  check("a proven unchanged list uses the same successful reload output", JSON.stringify(await same) ===
+    JSON.stringify({ output: PLUGIN_RELOAD_SUCCESS }), await same);
+  const duplicate = await reloadControl(sameReq, "reload-handoff", { op: "reload-handoff", id: sameReq.id, session: SESSION,
+    command: "reload-plugins", args: "", before, outcome: "applied", after: before, changed: false });
+  check("a duplicate reload handoff is unknown and cannot resolve twice", duplicate.code === 0 && duplicate.stdout === "unknown\n", duplicate);
+
+  const otherSession = "1f8fad5b-d9cb-469f-a165-70867728950e";
+  const cross = settled(dispatcher.dispatch({ target: "command", name: "reload-plugins", args: "" }));
+  const crossReq = (await reader.next())!;
+  await reloadControl(crossReq, "reload-arm", { op: "reload-arm", id: crossReq.id, session: SESSION,
+    command: "reload-plugins", args: "", before });
+  const mismatched = await reloadControl(crossReq, "reload-handoff", { op: "reload-handoff", id: crossReq.id, session: otherSession,
+    command: "reload-plugins", args: "", before, outcome: "applied", after: before, changed: false });
+  check("a cross-session reload handoff is mismatched and cannot claim success", mismatched.code === 0 && mismatched.stdout === "mismatch\n", mismatched);
+  await answer(crossReq, { op: "error", reason: "cross-session handoff refused" });
+  await cross;
+
+  const uncertain = settled(dispatcher.dispatch({ target: "command", name: "reload-plugins", args: "" }));
+  const uncertainReq = (await reader.next())!;
+  await reloadControl(uncertainReq, "reload-arm", { op: "reload-arm", id: uncertainReq.id, session: SESSION,
+    command: "reload-plugins", args: "", before });
+  await reloadControl(uncertainReq, "reload-handoff", { op: "reload-handoff", id: uncertainReq.id, session: SESSION,
+    command: "reload-plugins", args: "", before, outcome: "uncertain" });
+  check("an uncertain post-reload read uses the required reason", refusal(await uncertain).includes(
+    "Claude Code started reloading its plugins, but Cotal could not confirm the result. Check the session."), await uncertain);
 }
 
 /** Queue one turn and take it, with `mod` answering the prompt request the reader printed. */
@@ -637,11 +725,14 @@ async function queueing(): Promise<void> {
   turns.idle();
   check("the turn's end takes the next command", seat.taken.join() === "a,b");
   seat.settle.shift()!("failed");
-  seat.queue.push("c");
+  seat.queue.push("reload-plugins");
   seat.status = "waiting";
   seat.emit("command");
   await wait(50);
   check("a seat waiting on a dialog takes no command", seat.taken.join() === "a,b");
+  seat.status = "idle";
+  seat.emit("command");
+  check("a queued reload follows the same idle-only queue and is taken once", seat.taken.join() === "a,b,reload-plugins", seat.taken);
 }
 
 const cfg: AgentConfig = {
@@ -680,6 +771,7 @@ try {
   await watching();
   await listing();
   await running();
+  await reloading();
   await turning();
   await steering();
   await settling();

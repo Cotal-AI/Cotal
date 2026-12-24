@@ -12,9 +12,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 import {
-  MAX_LINE_BYTES, MAX_REQUEST_BYTES, parseModFrame, type CommandAsk, type CommandRequest, type ModAnswer, type ModCompaction, type ModDelta, type ModHello, type StreamRequest,
+  MAX_LINE_BYTES, MAX_REQUEST_BYTES, parseModFrame, type CommandAsk, type CommandRequest, type ModAnswer, type ModCompaction, type ModDelta, type ModHello,
+  type ModReloadArm, type ModReloadHandoff, type ReloadInventory, type StreamRequest,
 } from "./command-frames.js";
 import { CLAUDE_FLOOR_TEXT as FLOOR_TEXT, claudeReleaseRefusal } from "./claude-release.js";
+import { PLUGIN_RELOAD_SUCCESS } from "./plugin-reload-output.js";
 
 const NO_READER =
   `the command mod is not running in this Claude Code session; it needs Claude Code ${FLOOR_TEXT} or later with mods on ` +
@@ -111,9 +113,9 @@ type Refusal = { state: "refused"; reason: string; versionMismatch: boolean };
 type Reader =
   | { state: "absent" }
   | Refusal
-  | { state: "ready"; socket: Socket; claude: string };
+  | { state: "ready"; socket: Socket; claude: string; session?: string };
 
-interface Pending { op: CommandAsk["op"]; resolve(answer: ModAnswer): void; reject(error: Error): void }
+interface Pending { ask: CommandAsk; reader: Socket; session?: string; reload?: ReloadInventory; resolve(answer: ModAnswer): void; reject(error: Error): void }
 
 interface StreamSink {
   deltas?: (deltas: ModDelta[]) => void;
@@ -184,7 +186,7 @@ class CommandSocket implements CommandFeed {
     // The reader drops a longer line, and its connection with it.
     if (Buffer.byteLength(line, "utf8") > MAX_REQUEST_BYTES) return Promise.reject(new Error(`the ${ask.op} request is over ${MAX_REQUEST_BYTES} bytes`));
     return new Promise((resolve, reject) => {
-      this.pending.set(frame.id, { op: ask.op, resolve, reject });
+      this.pending.set(frame.id, { ask: structuredClone(ask), reader: reader.socket, session: reader.session, resolve, reject });
       reader.socket.write(`${line}\n`);
     });
   };
@@ -237,6 +239,8 @@ class CommandSocket implements CommandFeed {
       try {
         const frame = parseModFrame(line);
         if (frame.op === "hello") this.hello(s, frame);
+        else if (frame.op === "reload-arm") this.armReload(s, frame);
+        else if (frame.op === "reload-handoff") this.finishReload(s, frame);
         else this.answer(s, frame);
       } catch (e) {
         this.drop(s, (e as Error).message);
@@ -266,9 +270,40 @@ class CommandSocket implements CommandFeed {
       s.end(`${JSON.stringify({ op: "refused", reason: refusal.reason })}\n`);
       return;
     }
-    this.setReader({ state: "ready", socket: s, claude: frame.claude });
+    this.setReader({ state: "ready", socket: s, claude: frame.claude, ...(frame.session ? { session: frame.session } : {}) });
     s.write('{"op":"ready"}\n');
     this.askStream();
+  }
+
+  /** Confirm that this reader can finish one reload before it is allowed to start it. */
+  private armReload(s: Socket, frame: ModReloadArm): void {
+    const waiting = this.pending.get(frame.id);
+    const reader = this.reader;
+    const eligible = reader.state === "ready" && reader.session === frame.session && waiting?.reader === reader.socket &&
+      waiting.session === frame.session && waiting.ask.op === "run" && waiting.ask.command === frame.command && waiting.ask.args === frame.args;
+    if (!eligible) return void s.end("refused\n");
+    waiting.reload = { ...frame.before };
+    s.end("armed\n");
+  }
+
+  /** Resolve the reload before the fresh reader's hello retires the reader that started it. */
+  private finishReload(s: Socket, frame: ModReloadHandoff): void {
+    const waiting = this.pending.get(frame.id);
+    const reader = this.reader;
+    const same = reader.state === "ready" && reader.session === frame.session && waiting?.reader === reader.socket &&
+      waiting.session === frame.session && waiting.ask.op === "run" && waiting.ask.command === frame.command && waiting.ask.args === frame.args &&
+      waiting.reload?.digest === frame.before.digest && waiting.reload.count === frame.before.count;
+    if (!waiting) return void s.end("unknown\n");
+    if (!same) return void s.end("mismatch\n");
+    if (frame.outcome === "applied" && frame.changed !==
+        (frame.after!.digest !== frame.before.digest || frame.after!.count !== frame.before.count)) return void s.end("mismatch\n");
+    this.pending.delete(frame.id);
+    if (frame.outcome === "applied") {
+      waiting.resolve({ id: frame.id, op: "run", outcome: "started", output: PLUGIN_RELOAD_SUCCESS });
+    } else {
+      waiting.resolve({ id: frame.id, op: "error", reason: "Claude Code started reloading its plugins, but Cotal could not confirm the result. Check the session." });
+    }
+    s.end("taken\n");
   }
 
   private heardNoMore(): void {
@@ -306,7 +341,7 @@ class CommandSocket implements CommandFeed {
     }
     const waiting = this.pending.get(frame.id);
     if (!waiting) return this.drop(s, `an answer to unknown request ${frame.id}`);
-    if (frame.op !== waiting.op && frame.op !== "error") return this.drop(s, `a ${frame.op} answer to a ${waiting.op} request`);
+    if (frame.op !== waiting.ask.op && frame.op !== "error") return this.drop(s, `a ${frame.op} answer to a ${waiting.ask.op} request`);
     this.pending.delete(frame.id);
     waiting.resolve(frame);
     s.end("ok\n");

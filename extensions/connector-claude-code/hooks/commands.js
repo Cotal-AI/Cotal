@@ -7,6 +7,10 @@ import { stopStream, streamTo } from './stream.js';
 const ALLOW = 'allow';
 const PANEL = 'refuse-panel';
 const SETTINGS = 'refuse-writes-settings';
+const RELOAD = 'reload-plugins';
+const RELOAD_STATE = { plugin: 'cotal', key: 'reload' };
+const RELOAD_STALE_MS = 5 * 60 * 1000;
+const RELOAD_UNCERTAIN = 'Claude Code started reloading its plugins, but Cotal could not confirm the result. Check the session.';
 
 // A command the person, a plugin or an MCP server added runs as if typed at the seat.
 const OPEN_SOURCES = new Set(['user', 'plugin', 'mcp']);
@@ -21,6 +25,7 @@ const BUILTINS = new Map(Object.entries({
   'code-review': ALLOW,
   simplify: ALLOW,
   verify: ALLOW,
+  'reload-plugins': ALLOW,
   // Opens a panel, and the run does not end until someone at the seat closes it.
   usage: PANEL,
   status: PANEL,
@@ -179,11 +184,21 @@ async function list($) {
 
 // Only a name Claude lists runs. Claude itself also resolves aliases and plugin suffixes, and either
 // could reach a refused built-in under another name.
-async function run($, { command: name, args }) {
-  const commands = await $.command.list();
+async function run($, request, node) {
+  const { command: name, args } = request;
+  let commands;
+  try {
+    commands = await $.command.list();
+  } catch (error) {
+    if (name === RELOAD) return { op: 'run', outcome: 'refused', reason: 'Claude Code could not read its command list before reloading plugins.' };
+    throw error;
+  }
   if (!commands.some((entry) => entry.name === name)) return { op: 'run', outcome: 'not-found', reason: `no command named /${name} in this session` };
+  if (name === RELOAD && args !== '') return { op: 'run', outcome: 'refused', reason: 'This Claude Code command takes no arguments.' };
   const reason = refusal(commands, name);
   if (reason) return { op: 'run', outcome: 'refused', reason };
+  if (name === RELOAD && commands.length > MAX_COMMANDS) return { op: 'run', outcome: 'refused', reason: `Claude Code listed more than ${MAX_COMMANDS} commands, so Cotal cannot confirm plugin reload.` };
+  if (name === RELOAD) return reloadPlugins($, commands, request, node);
   // One /compact waits at a time. A second one runs and answers with no word on how it ended.
   const watch = name === 'compact' && compaction === undefined ? watchCompaction() : undefined;
   let ran;
@@ -201,6 +216,67 @@ async function run($, { command: name, args }) {
   // A command that opens a panel or starts a turn prints nothing, and its answer carries no output.
   const printed = typeof ran?.text === 'string' && ran.text !== '' ? clip(ran.text, MAX_OUTPUT) : undefined;
   return { op: 'run', outcome: 'started', ...(printed !== undefined ? { output: printed } : {}) };
+}
+
+/** The native list proof kept across a reload: only identity fields, never command text. */
+function inventory(commands) {
+  const rows = commands.map(({ name, source, plugin }) => [name, source ?? null, plugin ?? null]);
+  return { digest: digest(JSON.stringify(rows)), count: rows.length };
+}
+
+async function reloadRecord($) {
+  return (await $.state.get(RELOAD_STATE)).value?.pending;
+}
+
+async function clearReload($, expected) {
+  const current = await reloadRecord($);
+  if (current?.id === expected.id && current.session === expected.session && current.phase === expected.phase &&
+      (expected.claim === undefined || current.claim === expected.claim)) await $.state.set(RELOAD_STATE, {});
+}
+
+async function reloadHelper($, node, command, route, frame) {
+  const result = await $.process.run([node, $.plugin.root + '/dist/command-reader.cjs', command, route], { stdin: JSON.stringify(frame) });
+  return result.exitCode === 0 ? result.stdout.trim() : '';
+}
+
+async function reloadPlugins($, commands, request, node) {
+  const session = await $.session.id();
+  const at = await $.clock.now();
+  const pending = {
+    v: 1, phase: 'running', session, id: request.id, route: request.route,
+    command: RELOAD, args: '', before: inventory(commands), at,
+  };
+  const armed = await reloadHelper($, node, 'reload-arm', request.route, {
+    op: 'reload-arm', id: request.id, session, command: RELOAD, args: '', before: pending.before,
+  }).catch(() => '');
+  if (armed !== 'armed') return { op: 'run', outcome: 'refused', reason: 'Restart this Claude Code session before running /reload-plugins remotely.' };
+  try {
+    await $.state.set(RELOAD_STATE, { pending });
+    if (JSON.stringify(await reloadRecord($)) !== JSON.stringify(pending)) throw new Error('state did not read back');
+  } catch {
+    return { op: 'run', outcome: 'refused', reason: 'Claude Code could not prepare a safe plugin reload. Restart this session before running /reload-plugins remotely.' };
+  }
+  try {
+    await $.command.run({ command: RELOAD, args: '' });
+  } catch (error) {
+    await clearReload($, pending).catch(() => {});
+    return rejected('run', messageOf(error));
+  }
+  await $.clock.sleep(5_000);
+  let after;
+  try {
+    after = await reloadRecord($);
+  } catch {
+    // A live state-service failure stays uncertain; the plugin test kit cannot make `$.state.get` reject.
+    await clearReload($, pending).catch(() => {});
+    return { op: 'error', reason: RELOAD_UNCERTAIN };
+  }
+  // The fresh module owns the answer once it has changed or cleared the record. Keeping this old
+  // call open avoids a duplicate answer after the reload replaced its reader.
+  const same = after?.id === pending.id && after.session === pending.session && after.at === pending.at;
+  if (after === undefined || !same || after.phase === 'handoff') return new Promise(() => {});
+  await clearReload($, pending).catch(() => {});
+  return { op: 'error', reason: RELOAD_UNCERTAIN };
 }
 
 function watchCompaction() {
@@ -520,14 +596,14 @@ async function rename($, { title }) {
   return { op: 'rename', outcome: 'started', session: await $.session.id() };
 }
 
-async function answerFor($, request) {
+async function answerFor($, request, node) {
   try {
     if (request.op === 'rename') return await rename($, request);
     if (request.op === 'policy') return await policy($);
     if (request.op === 'checkpoints') return await checkpoints($);
     if (request.op === 'rewind') return await rewind($, request);
     if (request.op === 'list') return await list($);
-    if (request.op === 'run') return await run($, request);
+    if (request.op === 'run') return await run($, request, node);
     if (request.op === 'interrupt') return await interrupt($, request);
     if (request.op === 'prompt') return await prompt($, request);
     if (request.op === 'steer') return await steer($, request);
@@ -545,21 +621,55 @@ async function serve($, line, node) {
   const request = JSON.parse(line);
   if (request.op === 'stream') return streamTo(request, node);
   if (request.op === 'unstream') return stopStream(request);
-  const answer = await answerFor($, request);
+  const answer = await answerFor($, request, node);
   if (answer.reason !== undefined) answer.reason = clip(answer.reason, MAX_REASON);
   await $.process.run([node, $.plugin.root + '/dist/command-reader.cjs', 'answer', request.route], {
     stdin: JSON.stringify({ id: request.id, ...answer }),
   });
 }
 
+/** Finish the one reload request a previous copy left across this module's reload. */
+async function recoverReload($, node, session) {
+  const found = await reloadRecord($).catch(() => undefined);
+  if (!found || found.session !== session) return;
+  const now = await $.clock.now();
+  if (found.phase === 'running' && now - found.at > RELOAD_STALE_MS) {
+    await clearReload($, found).catch(() => {});
+    return;
+  }
+  let outcome = 'uncertain';
+  let after;
+  let changed;
+  const claim = `${now}-${Math.random().toString(36).slice(2)}`;
+  if (found.phase === 'running' && now >= found.at) {
+    try {
+      after = inventory(await $.command.list());
+      changed = after.digest !== found.before.digest || after.count !== found.before.count;
+      outcome = 'applied';
+    } catch { /* an unreadable post-reload list is uncertain */ }
+  }
+  const held = { ...found, phase: 'handoff', claim, ...(after ? { after, changed } : {}) };
+  try {
+    await $.state.set(RELOAD_STATE, { pending: held });
+    if ((await reloadRecord($))?.claim !== claim) return;
+  } catch { return; }
+  await reloadHelper($, node, 'reload-handoff', found.route, {
+    op: 'reload-handoff', id: found.id, session, command: RELOAD, args: '', outcome,
+    before: found.before, ...(after ? { after, changed } : {}),
+  }).catch(() => '');
+  await clearReload($, held).catch(() => {});
+}
+
 // Runs outside every hook: `$.command.run` rejects inside a hook the turn or the session's start
 // waits on. Each request is served on its own, so an interrupt is not held behind a queued run.
 async function listen($) {
   const { version } = await $.session.version();
+  const session = await $.session.id();
   // Setup binds the MCP server to its Node executable; a graphical host need not have node on PATH.
   const node = JSON.parse(await $.fs.read($.plugin.root + '/.mcp.json')).mcpServers.cotal.command;
   if (typeof node !== 'string' || !node) throw new Error('Missing Cotal MCP server executable');
-  const reader = $.process.spawn({ argv: [node, $.plugin.root + '/dist/command-reader.cjs', 'read', '--claude', version] });
+  await recoverReload($, node, session);
+  const reader = $.process.spawn({ argv: [node, $.plugin.root + '/dist/command-reader.cjs', 'read', '--claude', version, '--session', session] });
   let buffer = '';
   for await (const piece of reader) {
     if (piece.stream !== 'stdout') continue;

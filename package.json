@@ -527,6 +527,7 @@
     "smoke:claude-command-socket": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/command-socket.smoke.ts",
     "smoke:claude-command-seat": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/command-seat.smoke.ts",
     "smoke:claude-command-awaiting": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/command-awaiting.smoke.ts",
+    "smoke:claude-command-reload-attached:live": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/command-reload-attached-live.smoke.ts",
     "smoke:claude-command-dispatcher": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/command-dispatcher.smoke.ts",
     "smoke:claude-interactive-native": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/interactive-native.smoke.ts",
     "smoke:claude-structured-turn-now": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/structured-turn-now.smoke.ts",

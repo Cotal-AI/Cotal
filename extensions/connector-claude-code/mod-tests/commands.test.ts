@@ -12,7 +12,7 @@ type Stub = { deny: string } | undefined
 const ROUTE = '/tmp/cotal-claude-cmd-1000/4242-4343.sock'
 
 // The rows the policy must hold. Each is its own cell, so removing a row reddens exactly one.
-const ALLOWED = ['context', 'compact', 'init', 'security-review', 'code-review', 'simplify', 'verify']
+const ALLOWED = ['context', 'compact', 'init', 'security-review', 'code-review', 'simplify', 'verify', 'reload-plugins']
 const PANELS = ['usage', 'status', 'help', 'release-notes', 'diff', 'resume', 'rewind', 'hooks', 'tasks', 'mcp', 'plugin']
 const SETTINGS = ['model', 'config', 'effort', 'theme', 'fast', 'autocompact', 'output-style', 'tui', 'statusline', 'permissions', 'update-config', 'fewer-permission-prompts']
 
@@ -32,7 +32,7 @@ const LIST: Entry[] = [
 
 interface Options {
   env?: Record<string, string>
-  list?: Entry[]
+  list?: Entry[] | (() => Entry[])
   abort?: (turnId: string) => Stub
   messages?: SessionMessage[] | (() => SessionMessage[])
   stop?: (taskId: string) => Stub
@@ -60,14 +60,19 @@ interface Options {
   engine?: Record<string, unknown>
   /** A hook keeps the conversation on a rewind, with this reason. */
   loadSkip?: string
+  /** The command helper's reply, including the feed's reload negotiation. */
+  helperReply?: (frame: Frame) => string
+  /** Session state present before the mod starts. */
+  state?: Record<string, unknown>
 }
 
 // Stands in for Claude Code under the mod and for the seat server beyond its reader and helper.
 function seat(on: On, options: Options = {}) {
   const record = { reader: [] as string[][], helper: [] as string[][], runs: [] as string[][], aborts: [] as string[], stops: [] as string[], prompts: [] as unknown[], steps: [] as unknown[][],
-    rows: [] as unknown[], uuids: [] as unknown[], ends: 0, logs: [] as string[], loads: [] as unknown[] }
+    rows: [] as unknown[], uuids: [] as unknown[], ends: 0, logs: [] as string[], loads: [] as unknown[], helperFrames: [] as Frame[] }
   const lines: string[] = []
   const answers = new Map<string, (frame: Frame) => void>()
+  const state = new Map(Object.entries(options.state ?? {}))
   let wake = () => {}
   mock.env(on, options.env ?? { COTAL_NAME: 'seat-a' })
   on('fs.read', (_, e) => e.path.endsWith('/.mcp.json')
@@ -98,6 +103,11 @@ function seat(on: On, options: Options = {}) {
   on('session.start', () => ({ cwd: '/work' }))
   on('session.version', () => ({ value: { version: options.version ?? '2.1.330' } }))
   on('state.get', { plugin: 'engine' }, ($, e) => ({ value: { value: options.engine?.[e.key], version: options.engine ? 1 : 0 } }))
+  on('state.get', { plugin: 'cotal' }, ($, e) => ({ value: { value: state.get(e.key), version: state.has(e.key) ? 1 : 0 } }))
+  on('state.set', { plugin: 'cotal' }, ($, e) => {
+    state.set(e.key, structuredClone(e.value))
+    return { value: undefined }
+  })
   on('process.spawn', async function* ($, e) {
     if (e.argv.includes('--native')) await new Promise<void>(() => {})
     record.reader.push([...e.argv])
@@ -111,10 +121,11 @@ function seat(on: On, options: Options = {}) {
     if (e.argv.includes('--native')) return { value: { exitCode: 0, stdout: JSON.stringify({ session_id: options.nativeBinding }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     record.helper.push([...e.argv])
     const frame = JSON.parse(e.init?.stdin ?? '{}') as Frame
-    answers.get(String(frame.id))?.(frame)
-    return { value: { exitCode: 0, stdout: 'ok\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    record.helperFrames.push(frame)
+    if (frame.op !== 'reload-arm' && frame.op !== 'reload-handoff') answers.get(String(frame.id))?.(frame)
+    return { value: { exitCode: 0, stdout: options.helperReply?.(frame) ?? 'ok\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('command.list', () => ({ value: options.list ?? LIST }))
+  on('command.list', () => ({ value: typeof options.list === 'function' ? options.list() : options.list ?? LIST }))
   on('settings.read', ($, e) => ({ value: e.source === undefined ? options.settings?.merged ?? {} : options.settings?.sources?.[e.source] ?? {} }))
   on('command.describe', ($, e) => ({ description: e.description, argumentHint: e.argumentHint, isHidden: e.isHidden }))
   on('command.run', async ($, e) => {
@@ -176,7 +187,7 @@ function seat(on: On, options: Options = {}) {
     lines.push(`${JSON.stringify({ ...request, id, route: ROUTE })}\n`)
     wake()
   })
-  return { ask, record }
+  return { ask, record, state }
 }
 
 const start = ($: Engine) => $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
@@ -205,6 +216,7 @@ const completes = ($: Engine) => (turnId: string): Stub => {
 
 describe('policy', () => {
   for (const name of ALLOWED) {
+    if (name === 'reload-plugins') continue
     test(`allow row: /${name} runs`, async ($, on) => {
       // /compact answers once Claude Code says how its compaction ended (the `compact` cells below).
       const compact = name === 'compact'
@@ -242,6 +254,14 @@ describe('policy', () => {
     })
     expect(record.runs).toHaveLength(0)
   })
+  test('/clear is refused with the generic built-in words', async ($, on) => {
+    const { ask, record } = seat(on, { list: [...LIST, builtin('clear')] })
+    await start($)
+    expect(await ask({ op: 'run', command: 'clear', args: '' })).toEqual({
+      id: 'r1', op: 'run', outcome: 'refused', reason: '/clear is a Claude Code command that does not run remotely',
+    })
+    expect(record.runs).toHaveLength(0)
+  })
   test('a command that prints text answers started with what it printed', async ($, on) => {
     const { ask, record } = seat(on, { output: 'Context: 24k of 200k tokens' })
     await start($)
@@ -269,6 +289,154 @@ describe('policy', () => {
     expect(await ask({ op: 'list' })).toEqual({ id: 'r1', op: 'list', commands: [] })
     expect((await ask({ op: 'run', command: 'diff', args: '' })).outcome).toBe('refused')
     expect(record.runs).toHaveLength(0)
+  })
+})
+
+describe('plugin reload', () => {
+  test('an old reader cannot arm a reload, so the engine is not called', async ($, on) => {
+    mock.clock(on)
+    const { ask, record, state } = seat(on, { helperReply: (frame) => frame.op === 'reload-arm' ? 'refused\n' : 'ok\n' })
+    await start($)
+    expect(await ask({ op: 'run', command: 'reload-plugins', args: '' })).toEqual({
+      id: 'r1', op: 'run', outcome: 'refused', reason: 'Restart this Claude Code session before running /reload-plugins remotely.',
+    })
+    expect(record.runs).toHaveLength(0)
+    expect(state.has('reload')).toBe(false)
+  })
+
+  test('a failed pre-run list read refuses reload before the engine call', async ($, on) => {
+    const { ask, record } = seat(on, { list: () => { throw new Error('list failed') } })
+    await start($)
+    expect(await ask({ op: 'run', command: 'reload-plugins', args: '' })).toEqual({
+      id: 'r1', op: 'run', outcome: 'refused', reason: 'Claude Code could not read its command list before reloading plugins.',
+    })
+    expect(record.runs).toHaveLength(0)
+  })
+
+  test('reload arguments are refused before the handoff is armed', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    expect(await ask({ op: 'run', command: 'reload-plugins', args: 'now' })).toEqual({
+      id: 'r1', op: 'run', outcome: 'refused', reason: 'This Claude Code command takes no arguments.',
+    })
+    expect(record.helperFrames.filter((frame) => frame.op === 'reload-arm' || frame.op === 'reload-handoff')).toHaveLength(0)
+    expect(record.runs).toHaveLength(0)
+  })
+
+  test('reload arguments on an absent command are not-found before the argument refusal', async ($, on) => {
+    const { ask, record } = seat(on, { list: LIST.filter((entry) => entry.name !== 'reload-plugins') })
+    await start($)
+    expect(await ask({ op: 'run', command: 'reload-plugins', args: 'now' })).toEqual({
+      id: 'r1', op: 'run', outcome: 'not-found', reason: 'no command named /reload-plugins in this session',
+    })
+    expect(record.helperFrames.filter((frame) => frame.op === 'reload-arm' || frame.op === 'reload-handoff')).toHaveLength(0)
+    expect(record.runs).toHaveLength(0)
+  })
+
+  test('a list beyond the handoff bound refuses reload before arming', async ($, on) => {
+    const list = [builtin('reload-plugins'), ...Array.from({ length: 2048 }, (_, i) => ({ ...builtin(`c${i}`), source: 'user' as const }))]
+    const { ask, record } = seat(on, { list })
+    await start($)
+    expect(await ask({ op: 'run', command: 'reload-plugins', args: '' })).toEqual({
+      id: 'r1', op: 'run', outcome: 'refused', reason: 'Claude Code listed more than 2048 commands, so Cotal cannot confirm plugin reload.',
+    })
+    expect(record.helperFrames.filter((frame) => frame.op === 'reload-arm' || frame.op === 'reload-handoff')).toHaveLength(0)
+    expect(record.runs).toHaveLength(0)
+  })
+
+  test('a writable state and an armed handoff let the engine start reload once', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record } = seat(on, { helperReply: (frame) => frame.op === 'reload-arm' ? 'armed\n' : 'ok\n' })
+    await start($)
+    let answer: Frame | undefined
+    void ask({ op: 'run', command: 'reload-plugins', args: '' }).then((frame) => { answer = frame })
+    for (let i = 0; i < 10 && record.runs.length === 0; i++) await real(1)
+    expect(record.runs).toEqual([['reload-plugins', '']])
+    expect(answer).toBeUndefined()
+    await clock.advance(5_000)
+  })
+
+  test('the old run stays silent after the fresh module clears its record', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record, state } = seat(on, { helperReply: (frame) => frame.op === 'reload-arm' ? 'armed\n' : 'taken\n' })
+    await start($)
+    let answer: Frame | undefined
+    void ask({ op: 'run', command: 'reload-plugins', args: '' }).then((frame) => { answer = frame })
+    for (let i = 0; i < 10 && record.runs.length === 0; i++) await real(1)
+    state.set('reload', {})
+    await clock.advance(5_000)
+    await clock.settle()
+    expect(answer).toBeUndefined()
+    expect(record.helperFrames).toHaveLength(1)
+  })
+
+  test('the old run stays silent when a newer reload owns the state', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record, state } = seat(on, { helperReply: (frame) => frame.op === 'reload-arm' ? 'armed\n' : 'taken\n' })
+    await start($)
+    let answer: Frame | undefined
+    void ask({ op: 'run', command: 'reload-plugins', args: '' }).then((frame) => { answer = frame })
+    for (let i = 0; i < 10 && record.runs.length === 0; i++) await real(1)
+    state.set('reload', { pending: { ...(state.get('reload') as { pending: Record<string, unknown> }).pending, id: 'newer', at: 2 } })
+    await clock.advance(5_000)
+    await clock.settle()
+    expect(answer).toBeUndefined()
+    expect(record.helperFrames).toHaveLength(1)
+  })
+
+  test('the old run stays silent when the fresh module owns the handoff', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record, state } = seat(on, { helperReply: (frame) => frame.op === 'reload-arm' ? 'armed\n' : 'taken\n' })
+    await start($)
+    let answer: Frame | undefined
+    void ask({ op: 'run', command: 'reload-plugins', args: '' }).then((frame) => { answer = frame })
+    for (let i = 0; i < 10 && record.runs.length === 0; i++) await real(1)
+    const pending = (state.get('reload') as { pending: Record<string, unknown> }).pending
+    state.set('reload', { pending: { ...pending, phase: 'handoff', claim: 'fresh' } })
+    await clock.advance(5_000)
+    await clock.settle()
+    expect(answer).toBeUndefined()
+    expect(record.helperFrames).toHaveLength(1)
+  })
+
+  test('the fresh module proves an unchanged list and hands off that result', async ($, on) => {
+    mock.clock(on)
+    const list = [builtin('reload-plugins')]
+    const beforeRows = JSON.stringify(list.map(({ name, source }) => [name, source, null]))
+    let h = 0x811c9dc5
+    for (const byte of new TextEncoder().encode(beforeRows)) h = Math.imul(h ^ byte, 0x01000193) >>> 0
+    const pending = { v: 1, phase: 'running', session: 'sdk-session', id: 'r1', route: ROUTE,
+      command: 'reload-plugins', args: '', before: { digest: h.toString(16).padStart(8, '0'), count: 1 }, at: 0 }
+    const { record } = seat(on, { list, state: { reload: { pending } }, helperReply: () => 'taken\n' })
+    await start($)
+    for (let i = 0; i < 10 && record.helper.length === 0; i++) await real(1)
+    expect(record.helper[0]?.[2]).toBe('reload-handoff')
+    expect(record.helperFrames[0]).toEqual({ op: 'reload-handoff', id: 'r1', session: 'sdk-session', command: 'reload-plugins', args: '',
+      outcome: 'applied', before: pending.before, after: pending.before, changed: false })
+    expect(record.runs).toHaveLength(0)
+  })
+
+  test('a failed post-reload list read hands off uncertain, never success', async ($, on) => {
+    mock.clock(on)
+    const pending = { v: 1, phase: 'running', session: 'sdk-session', id: 'r1', route: ROUTE,
+      command: 'reload-plugins', args: '', before: { digest: '0a1b2c3d', count: 1 }, at: 0 }
+    const { record } = seat(on, { list: () => { throw new Error('list failed') }, state: { reload: { pending } }, helperReply: () => 'taken\n' })
+    await start($)
+    for (let i = 0; i < 10 && record.helperFrames.length === 0; i++) await real(1)
+    expect(record.helperFrames[0]).toEqual({ op: 'reload-handoff', id: 'r1', session: 'sdk-session', command: 'reload-plugins', args: '',
+      outcome: 'uncertain', before: pending.before })
+  })
+
+  test('a running reload record older than five minutes is cleared without handoff', async ($, on) => {
+    const clock = mock.clock(on)
+    const pending = { v: 1, phase: 'running', session: 'sdk-session', id: 'r1', route: ROUTE,
+      command: 'reload-plugins', args: '', before: { digest: '0a1b2c3d', count: 1 }, at: 0 }
+    const { record, state } = seat(on, { state: { reload: { pending } } })
+    await clock.advance(300_001)
+    await start($)
+    await clock.settle()
+    expect(state.get('reload')).toEqual({})
+    expect(record.helper).toHaveLength(0)
   })
 })
 
@@ -1205,7 +1373,7 @@ describe('reader and helper', () => {
       await ask({ op: 'list' })
       const script = record.reader[0]?.[1] ?? ''
       expect(script.endsWith('/dist/command-reader.cjs')).toBe(true)
-      expect(record.reader).toEqual([['node', script, 'read', '--claude', '2.1.330']])
+      expect(record.reader).toEqual([['node', script, 'read', '--claude', '2.1.330', '--session', 'sdk-session']])
       expect(record.helper).toEqual([['node', script, 'answer', ROUTE]])
     })
   }

@@ -53,6 +53,8 @@ function listOfBytes(bytes: number): string {
 }
 
 const hello = { op: "hello", mod: "0.175.3", claude: "2.1.330" };
+const SESSION = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const reload = { id: ID, session: SESSION, command: "reload-plugins", args: "", before: { digest: "0a1b2c3d", count: 8 } };
 const started = { id: ID, op: "run", outcome: "started" };
 const refusedRun = { id: ID, op: "run", outcome: "refused", reason: "opens a panel" };
 const list = { id: ID, op: "list", commands: [{ name: "deploy", description: "Ship it", argumentHint: "<env>" }] };
@@ -60,6 +62,10 @@ const command = (fields: Record<string, unknown>) => ({ id: ID, op: "list", comm
 
 console.log("accepted frames");
 accepts("a hello", hello);
+accepts("a hello with its native session", { ...hello, session: SESSION });
+accepts("a reload arm", { op: "reload-arm", ...reload });
+accepts("an applied reload handoff whose list changed", { op: "reload-handoff", ...reload, outcome: "applied", after: { digest: "1a2b3c4d", count: 9 }, changed: true });
+accepts("an uncertain reload handoff", { op: "reload-handoff", ...reload, outcome: "uncertain" });
 accepts("a hello from a prerelease Claude Code", { ...hello, claude: "2.1.331-rc.1+build.7" });
 accepts("a hello whose versions are 64 characters", { op: "hello", mod: "1".repeat(64), claude: "2".repeat(64) });
 accepts("a list answer with no commands", { id: ID2, op: "list", commands: [] });
@@ -90,7 +96,6 @@ accepts("a usage answer with tokens and dollars", { id: ID, op: "usage", window:
 accepts("a usage answer with the window alone", { id: ID, op: "usage", window: 200000 });
 accepts("a model answer with an effort", { id: ID, op: "model", model: "opus", effort: "low" });
 accepts("a model answer with no effort and a 256-character id", { id: ID, op: "model", model: "m".repeat(256) });
-const SESSION = "0f8fad5b-d9cb-469f-a165-70867728950e";
 accepts("an idle state answer", { id: ID, op: "state", running: false, turns: 0, session: SESSION });
 accepts("a running state answer", { id: ID, op: "state", running: true, turns: 12, session: SESSION });
 const policy = { id: ID, op: "policy", session: SESSION, effective: { autoMemoryEnabled: false, autoUpdatesChannel: "stable" },
@@ -116,7 +121,10 @@ refuses("a frame with no op", { mod: hello.mod, claude: hello.claude });
 refuses("an op the mod does not send", { op: "ready" });
 refuses("an op that names an Object prototype member", { ...hello, op: "toString" });
 refuses("a line one byte over 1 MiB", listOfBytes(MAX_LINE_BYTES + 1));
-refuses("a hello with an unknown field", { ...hello, session: "s1" });
+refuses("a hello with an invalid session", { ...hello, session: "s1" });
+refuses("a reload arm with an unknown command", { op: "reload-arm", ...reload, command: "compact" });
+refuses("an applied reload handoff without an after inventory", { op: "reload-handoff", ...reload, outcome: "applied", changed: false });
+refuses("an uncertain reload handoff with an after inventory", { op: "reload-handoff", ...reload, outcome: "uncertain", after: reload.before, changed: false });
 refuses("a hello with no mod", { op: "hello", claude: hello.claude });
 refuses("a hello whose mod has a space", { ...hello, mod: "0.175 3" });
 refuses("a hello whose claude version is 65 characters", { ...hello, claude: "2".repeat(65) });
@@ -196,6 +204,6 @@ refuses("a policy answer with no session", { id: ID, op: "policy", effective: {}
 refuses("a rename started answer whose session is not a session id", { id: ID, op: "rename", outcome: "started", session: "sdk-session" });
 refuses("a rename answer carrying the title back", { id: ID, op: "rename", outcome: "started", session: SESSION, title: "x" });
 
-check("ran 43 accepted and 87 refused frames", accepted === 43 && refused === 87, { accepted, refused });
+check("ran 47 accepted and 90 refused frames", accepted === 47 && refused === 90, { accepted, refused });
 console.log(`command-frames.smoke: ${accepted} accepted, ${refused} refused`);
 finish();

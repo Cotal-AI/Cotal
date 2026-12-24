@@ -2,10 +2,13 @@
  * The command mod's helper process, bundled to `dist/command-reader.cjs`. The mod starts it as a
  * child of Claude Code, so `process.ppid` is the pid that names the session's command sockets.
  *
- * `read --claude <version>` connects to every command socket of the session, says hello, and prints
- * each request on stdout with `route`, the socket it came from. It runs until Claude Code exits.
+ * `read --claude <version> --session <id>` connects to every command socket of the session, says
+ * hello, and prints each request on stdout with `route`, the socket it came from. It runs until
+ * Claude Code exits.
  * `answer <route>` sends the answer frame on stdin to `route`, which must be one of those sockets,
  * and exits 0 once the server has resolved the request with it.
+ * `reload-arm` and `reload-handoff` exchange their frame before and after the one native plugin
+ * reload. The fresh reader starts only after the handoff has answered.
  */
 import { createConnection, type Socket } from "node:net";
 import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
@@ -61,8 +64,8 @@ function relay(route: string, line: string, refused: Set<string>, s: Socket): vo
   process.stdout.write(`${JSON.stringify({ ...frame, route })}\n`);
 }
 
-function read(claude: number, version: string): void {
-  const hello = JSON.stringify({ op: "hello", mod: CONNECTOR_VERSION, claude: version });
+function read(claude: number, version: string, session?: string): void {
+  const hello = JSON.stringify({ op: "hello", mod: CONNECTOR_VERSION, claude: version, ...(session ? { session } : {}) });
   parseModFrame(hello);
   const reading = new Set<string>();
   const refused = new Set<string>();
@@ -120,6 +123,17 @@ async function answer(claude: number, route: string): Promise<void> {
   if ((await exchange(route, line)) !== "ok\n") throw new Error("the server did not take the answer");
 }
 
+/** Send one reload control frame and print the feed's bounded status for the command mod. */
+async function reload(claude: number, route: string, expected: "reload-arm" | "reload-handoff"): Promise<void> {
+  if (!commandSockets(claude).includes(route)) throw new Error(`${route} is not a command socket of this Claude Code session`);
+  const line = await stdinLine();
+  if (parseModFrame(line).op !== expected) throw new Error(`the frame is not ${expected}`);
+  const reply = await exchange(route, line);
+  const allowed = expected === "reload-arm" ? ["armed\n", "refused\n"] : ["taken\n", "unknown\n", "mismatch\n"];
+  if (!allowed.includes(reply)) throw new Error("the server did not take the reload control frame");
+  process.stdout.write(reply);
+}
+
 function fail(e: unknown): void {
   process.stderr.write(`[cotal-command-reader] ${(e as Error).message}\n`);
   process.exitCode = 1;
@@ -130,8 +144,12 @@ function main(): void {
   try {
     if (process.platform === "win32") throw new Error(WINDOWS_UNSUPPORTED);
     if (command === "read" && rest.length === 2 && rest[0] === "--claude") return read(process.ppid, rest[1]!);
+    if (command === "read" && rest.length === 4 && rest[0] === "--claude" && rest[2] === "--session")
+      return read(process.ppid, rest[1]!, rest[3]!);
     if (command === "answer" && rest.length === 1) return void answer(process.ppid, rest[0]!).catch(fail);
-    throw new Error("usage: command-reader.cjs read --claude <version> | answer <route>");
+    if ((command === "reload-arm" || command === "reload-handoff") && rest.length === 1)
+      return void reload(process.ppid, rest[0]!, command).catch(fail);
+    throw new Error("usage: command-reader.cjs read --claude <version> [--session <id>] | answer|reload-arm|reload-handoff <route>");
   } catch (e) {
     fail(e);
   }

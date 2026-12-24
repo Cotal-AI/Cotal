@@ -932,7 +932,10 @@ A seat and a plain Claude Code session run
 `hooks/commands.js`. The mod needs Claude Code 2.1.330 or later with mods on. The session's MCP
 server serves a command socket for its Claude Code process, in a private directory under the
 system temp directory. The mod starts a reader that connects to it and says hello with its
-connector version and Claude Code's version, and each answer goes back through a one-shot helper. Interactive sessions start the reader at startup. A noninteractive SDK conversation starts it when `cotal_connect` binds that native session. An unconnected one-shot run does not start it.
+connector version, Claude Code's version and the native session. Each answer goes back through a
+one-shot helper. Interactive sessions start the reader at startup. A noninteractive SDK conversation
+starts it when `cotal_connect` binds that native session. An unconnected one-shot run does not start
+it.
 
 The list is Claude Code's own `/` list, without the entries it hides and the commands that do not
 run remotely. Claude does not say which entries are skills, and it runs a skill the same way as a
@@ -945,13 +948,24 @@ Claude itself resolves aliases, which could reach a refused command under anothe
 such as `/cost` ends `refused` with `not-found`. Commands that a person, a plugin or an MCP server
 added run. Claude Code's own commands run only when they print text or start a model turn without a
 panel or a settings write: `/context`, `/compact`, `/init`, `/security-review`, `/code-review`,
-`/simplify` and `/verify`. Any other built-in ends `refused` with `failed-precondition` and a reason:
+`/simplify`, `/verify` and `/reload-plugins`. Any other built-in ends `refused` with
+`failed-precondition` and a reason:
 
 | Built-in | Why it does not run remotely |
 | --- | --- |
 | `/usage`, `/status`, `/help`, `/release-notes`, `/diff`, `/resume`, `/rewind`, `/hooks`, `/tasks`, `/mcp`, `/plugin` | It opens a panel, and the run does not end until someone at the seat closes it. |
 | `/model`, `/config`, `/effort`, `/theme`, `/fast`, `/autocompact`, `/output-style`, `/tui`, `/statusline`, `/permissions`, `/update-config`, `/fewer-permission-prompts` | It changes the Claude Code settings of the person at the seat. |
 | any other | It is a Claude Code command that does not run remotely. |
+
+`/reload-plugins` runs only when the current reader can preserve its one reply across the reload.
+Before Claude starts it, the mod records the request in the native session state and the command
+socket confirms that it can accept the handoff. A reader without that capability refuses the command
+and says to restart the session. After the reload, the new mod reads Claude's command list and
+compares it with the list from before the run. Whether the list changed or stayed the same, success
+outputs `Claude Code reloaded its active plugins.` The attached path never emits the structured
+session's held or reload-errors output because the attached engine reports neither result. If the
+reload started but Cotal cannot confirm that read, the command is `unknown` and tells the person to
+check the session. Cotal never starts the reload a second time.
 
 The connector starts a queued command only while the seat runs no turn and waits on no dialog, as its
 presence shows. A command reads `started` once Claude started it: a prompt command or a skill once
