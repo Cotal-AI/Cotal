@@ -1,5 +1,13 @@
 # @cotal-ai/workspace
 
+## 0.225.0
+
+### Patch Changes
+
+- cb082b4: Automatic updates can repair a damaged extensions list when Cotal can leave the connector files used by running agents untouched. Cotal keeps the damaged list and tells you to add any lost third-party extensions again.
+- @cotal-ai/core@0.225.0
+  - @cotal-ai/owner-session@0.225.0
+
 ## 0.224.7
 
 ### Patch Changes
