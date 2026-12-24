@@ -77,8 +77,7 @@ export interface CodexWorkerHandle {
   onAppServerRestarted(threadId: string, gen: number): Promise<void>;
   hasPendingPrompts(): boolean;
   hasEmptyIdSurfaced(): boolean;
-  /** Added after worker API v1 shipped; absent on a worker an older supervisor already loaded. */
-  hasOutstandingCommandWork?(): boolean;
+  hasOutstandingCommandWork(): boolean;
   hasQueuedCommandsOrQuiesce(): boolean;
   beginSwapDrain(): Promise<void>;
   cancelSwapDrain(): void;

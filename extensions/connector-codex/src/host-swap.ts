@@ -42,8 +42,7 @@ export function createCodexSwapCoordinator(deps: SwapCoordinatorDeps) {
     await failedNew?.abortSwap().catch(() => {});
     staged.cleanup();
     const restored = oldLoaded.mod.createCodexWorker(deps.surface, handoff);
-    try { await restored.startFromHandoff(); }
-    catch (error) { await restored.abortSwap().catch(() => {}); throw error; }
+    await restored.startFromHandoff();
     deps.commitWorker(restored, oldLoaded);
     deps.surface.mcp.setDelegate(restored.mcpDelegate());
     restored.resumeAfterSwap();
@@ -133,10 +132,6 @@ export function createCodexSwapCoordinator(deps: SwapCoordinatorDeps) {
           targetVersion: req.targetVersion,
           workerSha256: req.workerSha256,
         });
-        // The latest successfully staged request replaces an older latched one. Otherwise B can
-        // install, then A's deferred callback can downgrade B with a digest validated against A's base.
-        latched?.staged.cleanup();
-        latched = undefined;
         return executeCutover(req.targetVersion, req.workerSha256, staged);
       });
     },
