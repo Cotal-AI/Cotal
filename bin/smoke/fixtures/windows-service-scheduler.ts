@@ -19,6 +19,8 @@ interface SchedulerState {
   mutations: string[];
   failRun?: boolean;
   onRun?: () => void;
+  /** What Task Scheduler does at End. Without it, End fails the cell. */
+  end?: () => void;
   failReadAfterEnable?: boolean;
   failedReads: number;
 }
@@ -61,10 +63,12 @@ export async function withTaskScheduler<T>(task: ServiceTask, run: (state: Sched
           state.onRun?.();
         }
         else if (action === "/Delete") state.present = false;
+        else if (action === "/End" && state.end) state.end();
         else if (action === "/End") throw new Error("fixture kept the old lifetime alive at Task Scheduler End");
         else assert.fail("unexpected daemon task mutation");
         return ok();
       }
+      case "taskkill.exe": return Reflect.apply(originalSpawn, childProcess, [file, args, options]);
       default: assert.fail("unexpected native service tool");
     }
   }) as unknown as typeof childProcess.spawnSync;
