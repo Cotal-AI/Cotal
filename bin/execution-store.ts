@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants, cpSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, copyFileSync, cpSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { claimGlobalNpmUpdateLock, readUpdateRecovery, resolveOnPath } from "@cotal-ai/workspace";
 import { inspectLock, processStartToken } from "@cotal-ai/core";
@@ -60,6 +60,35 @@ export function writableExecutionStore(installed: string, shared: boolean): stri
   return store;
 }
 
+/** The package folder of the generation this installation selects, or undefined when no readable one is selected. */
+function selectedGeneration(installedRoot: string, store: string): string | undefined {
+  try {
+    const { generation } = executionRecord(executionDescriptorPath(installedRoot)) as ExecutionDescriptor;
+    if (!/^[a-f0-9]{32}$/.test(generation.id)) return undefined;
+    const container = join(store, generation.id), root = join(container, "cotal-ai");
+    for (const path of [container, root]) {
+      if (!lstatSync(path).isDirectory()) return undefined;
+      protectedExecutionEntry(path);
+    }
+    return root;
+  } catch { return undefined; }
+}
+
+/** Whether a copy of `source` at `target` can share its disk blocks. Leaves nothing at `target`. */
+function clonesFiles(source: string, target: string): boolean {
+  try { copyFileSync(source, target, constants.COPYFILE_FICLONE_FORCE); return true; }
+  catch { return false; }
+  finally { rmSync(target, { force: true }); }
+}
+
+/** Whether two paths are regular files with the same bytes. */
+function sameFile(source: string, kept: string): boolean {
+  try {
+    const next = lstatSync(source), old = lstatSync(kept);
+    return next.isFile() && old.isFile() && next.size === old.size && readFileSync(source).equals(readFileSync(kept));
+  } catch { return false; }
+}
+
 /** Prepare one complete, caller-verified package. Does not change the active artifact or run npm. */
 export function retainExecutionGeneration(installedRoot: string, verifiedSource: string): RetainedExecutionGeneration {
   if (existsSync(join(installedRoot, "desktop-runtime.json")) || existsSync(join(verifiedSource, "desktop-runtime.json")))
@@ -82,7 +111,17 @@ export function retainExecutionGeneration(installedRoot: string, verifiedSource:
   const staging = mkdtempSync(join(store, ".preparing-"));
   try {
     const root = join(staging, "cotal-ai");
-    cpSync(verifiedSource, root, { recursive: true, dereference: false, verbatimSymlinks: true });
+    // Most files of a release are those of the selected one. Cloned from there, they take no disk space of their own, and the
+    // two stay separate files: a write to one never reaches the other.
+    const selected = selectedGeneration(installedRoot, store);
+    const clone = selected && clonesFiles(join(selected, "package.json"), join(staging, "clone")) && ((from: string, to: string): boolean => {
+      const kept = join(selected, relative(verifiedSource, from));
+      if (!sameFile(from, kept)) return true;
+      copyFileSync(kept, to, constants.COPYFILE_FICLONE);
+      chmodSync(to, lstatSync(from).mode & 0o7777);
+      return false;
+    });
+    cpSync(verifiedSource, root, { recursive: true, dereference: false, verbatimSymlinks: true, ...(clone ? { filter: clone } : {}) });
     protectExecutionCopy(root, shared);
     if (JSON.stringify(before) !== JSON.stringify(executionInventory(root)) ||
         JSON.stringify(before) !== JSON.stringify(executionInventory(verifiedSource))) throw new Error("verified execution source changed during retention");
