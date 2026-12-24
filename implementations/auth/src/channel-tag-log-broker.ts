@@ -426,7 +426,7 @@ export async function provisionRequestLog(options: RequestLogConnection, head: R
 ) {
   const connection = await connectLog(options);
   const measured = { ...head, audit: { created: measuredAuditCreated, last: 0,
-    digest: "x".repeat(64) } };
+    digest: "0".repeat(64) } };
   if (head.audit !== undefined || (head as RegistrationHead & { incarnation?: unknown }).incarnation !== connection.placement.incarnation
     || head.space !== connection.placement.space || !applyLogEvent(new Map(), undefined, measured,
       { kind: "genesis", epoch: connection.epoch }, 1, connection.placement.incarnation, undefined, "")) {

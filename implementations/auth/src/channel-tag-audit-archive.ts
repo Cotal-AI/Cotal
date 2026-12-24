@@ -61,7 +61,9 @@ function validConfig(info: StreamInfo, space: string, incarnation: string, maxMe
   const c = info.config, expected = archiveConfig(space, incarnation, { maxBytes: c.max_bytes, maxMessageSize });
   const mismatch = Object.entries(expected).find(([key, value]) => key !== "max_bytes" && key !== "metadata"
     && !isDeepStrictEqual(c[key as keyof typeof c], value) && !(value === false && c[key as keyof typeof c] === undefined));
-  return !mismatch && Object.keys(c.metadata ?? {}).length === 1 && finite(c.max_bytes) && c.metadata?.[incarnationMetadata] === incarnation
+  const metadata = c.metadata ?? {};
+  return !mismatch && finite(c.max_bytes) && metadata[incarnationMetadata] === incarnation
+    && Object.entries(metadata).every(([key, value]) => key === incarnationMetadata || key.startsWith("_nats.") && typeof value === "string")
     && !c.allow_msg_ttl && !c.allow_msg_schedules && !c.allow_msg_counter && !c.allow_atomic && !c.allow_batched
     && !c.no_ack && !c.sealed && !c.mirror && !c.sources?.length && !c.subject_transform && !c.republish
     && (!c.first_seq || c.first_seq === 1) && (!c.persist_mode || c.persist_mode === PersistMode.Default);
@@ -103,8 +105,7 @@ export async function readAuditArchive(manager: JetStreamManager, account: strin
   try { info = await manager.streams.info(stream); } catch { return undefined; }
   const created = normalizeAuditCreated(info.created);
   if (created !== expected.created || !validConfig(info, space, incarnation, maxMessageSize)
-    || info.state.messages !== info.state.last_seq || info.state.first_seq !== (info.state.messages ? 1 : 0)
-    || info.state.num_deleted !== 0 || info.state.deleted?.length) return undefined;
+    || info.state.messages !== info.state.last_seq || info.state.first_seq !== (info.state.messages ? 1 : 0)) return undefined;
   const records: TagAuditRecord[] = [], auditNumbers: number[] = [], digests: string[] = [];
   let previous = initialAuditDigest(account, space, incarnation, created);
   if (!Number.isSafeInteger(info.state.last_seq) || !Number.isSafeInteger(info.state.messages) || !Number.isSafeInteger(info.state.bytes)) return undefined;
