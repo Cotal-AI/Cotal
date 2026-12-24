@@ -134,7 +134,10 @@ export class ArtifactObjects implements ArtifactStoreSpace {
 
   /** The commit record of `digest` as far as it is proven to be the current one. A direct get can be answered by a
    *  replica that is behind, and this connection can't ask the leader for the record itself. The leader does say
-   *  whether anything is there, and how many replicas can answer. */
+   *  whether anything is there, and how many replicas can answer. The replica count is read after the record, so
+   *  this takes for granted that nobody lowers it between those two reads. With more than one replica the answer
+   *  for a stored record is always `unknown`, and the sweep keeps a repeated upload's blocks on disk until the
+   *  digest itself is removed. */
   private async provenRecord(digest: string): Promise<{ uploadId?: string } | "absent" | "unknown"> {
     const stored = await this.stored(digest);
     if (stored === "unreadable") return "unknown";
