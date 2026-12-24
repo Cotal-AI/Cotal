@@ -22,8 +22,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { LAUNCH_MATERIAL_ENV, readLaunchMaterial, widenRefusal, type FixedOptions, type LaunchOpts } from "@cotal-ai/core";
-import { CommandRefused, configFromEnv, OptionLane, OptionRefused } from "@cotal-ai/connector-core";
+import { CommandRefused, configFromEnv, OPTION_RECORDS_MAX, OptionLane, OptionRefused } from "@cotal-ai/connector-core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
+import { createCommandLane, type CommandLane } from "../../connector-core/dist/agent-commands.js";
 import { AppServerDriver } from "../src/app-server.js";
 import { codexConnector } from "../src/extension.js";
 import { guardWidening, startRefusal, type FixedPolicy } from "../src/fixed-options.js";
@@ -96,6 +97,17 @@ const answers = () => journal().filter((e) => e.ev === "answer");
 const until = async (f: () => boolean | Promise<boolean>, ms = 5000): Promise<boolean> => {
   for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) if (await f()) return true;
   return f();
+};
+const commandCtx = (args: Record<string, unknown>) => ({
+  request: { args }, principal: { owner: "owner", actor: "codex" },
+  caller: { owner: "owner", actor: "operator", uid: "fixed-options" },
+}) as never;
+const runCommand = async (lane: CommandLane, args: string) => {
+  const command = lane.handlers.find((handler) => handler.command === "command")!;
+  const state = lane.handlers.find((handler) => handler.command === "command-state")!;
+  const { id } = await command.handler(commandCtx({ target: "command", name: "permissions", args })) as { id: string };
+  await lane.dispatchNext();
+  return (await state.handler(commandCtx({ id })) as { state: { kind: string; code?: string; message?: string } }).state;
 };
 const ASKING = { approvalPolicy: "untrusted", sandbox: "read-only" };
 const DEFAULTS = { approvalPolicy: "never", sandbox: "workspace-write" };
@@ -338,6 +350,70 @@ try {
     } finally {
       rmSync(holdPath, { force: true });
       rmSync(`${LOG}.refuse-settings`, { force: true });
+      detach?.();
+      await driver.stop();
+    }
+  }
+  {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    const lane = new OptionLane({ runtime: { id: "fixed-options-command-refusals", startedAt: 1 } });
+    let detach: (() => void) | undefined;
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      detach = lane.attach(commands.options);
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let entered!: () => void;
+      const active = new Promise<void>((resolve) => { entered = resolve; });
+      const blocker = lane.runExclusive(async () => { entered(); await held; });
+      await active;
+      for (let index = 0; index < OPTION_RECORDS_MAX; index += 1)
+        void lane.setOption(`held-${index}`, `value-${index}`, { deadlineMs: 30_000, receivedAt: performance.now() });
+      const beforeLimit = updates().length;
+      const limitState = await runCommand(createCommandLane(commands, () => {}), "approval-policy on-request");
+      check("a taken permissions command refused at the record limit is failed-precondition before a send",
+        limitState.kind === "refused" && limitState.code === "failed-precondition"
+        && limitState.message === `this agent holds ${OPTION_RECORDS_MAX} writes not yet settled` && updates().length === beforeLimit,
+        [limitState, updates().slice(beforeLimit)]);
+      release();
+      await blocker;
+    } finally {
+      detach?.();
+      await driver.stop();
+    }
+  }
+  {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    const lane = new OptionLane({ runtime: { id: "fixed-options-command-detach", startedAt: 1 } });
+    let detach: (() => void) | undefined;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      detach = lane.attach(commands.options);
+      let entered!: () => void;
+      const active = new Promise<void>((resolve) => { entered = resolve; });
+      const blocker = lane.runExclusive(async () => { entered(); await held; });
+      await active;
+      const commandLane = createCommandLane(commands, () => {});
+      const result = runCommand(commandLane, "approval-policy on-request");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const beforeDetach = updates().length;
+      detach();
+      detach = undefined;
+      const detachedState = await result;
+      check("a taken permissions command detached while reserved is failed-precondition before a send",
+        detachedState.kind === "refused" && detachedState.code === "failed-precondition"
+        && detachedState.message === "this agent is stopping" && updates().length === beforeDetach,
+        [detachedState, updates().slice(beforeDetach)]);
+      release();
+      await blocker;
+    } finally {
+      release();
       detach?.();
       await driver.stop();
     }

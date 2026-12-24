@@ -14,7 +14,7 @@
  * seat's app-server reports about its MCP servers, plugins and skills, sessions, tasks, account and
  * hooks (see native.ts).
  */
-import { CommandRefused, OptionRefused, trackedWriteRefusal, type CommandDispatcher, type OptionWriteLifecycle } from "@cotal-ai/connector-core";
+import { CommandRefused, OptionRefused, trackedWriteNotExecuted, type CommandDispatcher, type OptionWriteLifecycle } from "@cotal-ai/connector-core";
 import type { CommandEntry } from "@cotal-ai/core";
 import { AppServerRpcError, CompactRefused, type AppServerDriver, type CodexSkill } from "./app-server.js";
 import { listModelChoices } from "./model-choices.js";
@@ -145,7 +145,7 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
             set = await options.trackedWrite(setting, value, (lifecycle) => setPermissions(host(), setting, value, lifecycle));
           } catch (error) {
             if (error instanceof OptionRefused) throw new CommandRefused("failed-precondition", error.message);
-            if (trackedWriteRefusal(error)) throw new CommandRefused("failed-precondition", error.message);
+            if (trackedWriteNotExecuted(error)) throw new CommandRefused("failed-precondition", error.message);
             throw error;
           }
           return { turn: false, output: `Codex now uses ${set}.` };

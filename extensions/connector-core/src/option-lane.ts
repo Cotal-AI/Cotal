@@ -114,10 +114,9 @@ export interface OptionWriteLifecycle {
   settled(): void;
 }
 
-/** Whether a native tracked write met the same-setting unsettled guard. */
-export function trackedWriteRefusal(error: unknown): error is EpEnvelopeError {
-  return error instanceof EpEnvelopeError && error.code === "failed-precondition" && error.outcome === "not-executed"
-    && error.message === "an earlier write to this option is not settled yet";
+/** Whether a connector-native write was refused before it could be sent. */
+export function trackedWriteNotExecuted(error: unknown): error is EpEnvelopeError {
+  return error instanceof EpEnvelopeError && error.outcome === "not-executed";
 }
 
 export interface OptionUnsettledDetail {
