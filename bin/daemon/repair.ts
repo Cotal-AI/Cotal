@@ -26,7 +26,7 @@ import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./tempor
 import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, planInterruptedRemoval, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeInterruptedServiceChange, resumeSourceEdit, startInstalled } from "./install.js";
 import { repairLinuxLifetime } from "./install-linux-repair.js";
 import { readSourceEdit, sourceEditKey } from "./install-source-edit.js";
-import { heldMoveSpaces, planRetainedMove, resumeRetainedServiceMove, type RetainedMoveReview } from "./retained-service-move.js";
+import { heldMoveSpaces, movesInPlace, planRetainedMove, resumeRetainedServiceMove, type RetainedMoveReview } from "./retained-service-move.js";
 import { pendingNativeInstall } from "./install-native-intent.js";
 import { InvalidServiceReceipt, unitReceiptFile } from "./install-receipt.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
@@ -227,7 +227,7 @@ export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
   if ([opts.handover, disk].some(fact => handoverPending(fact, opts.version, probe.status, now))) return { ...probe, handoverPending: true };
   if (opts.repairSpace !== undefined || probe.statusUnknown || probe.changeRunning || ownerStep(probe, opts.version).consent !== "takeover") return probe;
   if (probe.status) {
-    if (process.platform !== "linux" || probe.service.kind !== "other" || probe.service.missing || probe.service.temporary) return probe;
+    if (!movesInPlace || probe.service.kind !== "other" || probe.service.missing || probe.service.temporary) return probe;
     const retainedMove = await planRetainedMove(opts.paths, opts.daemonHome);
     return retainedMove && "busy" in retainedMove ? { ...probe, retainedMoveBusy: retainedMove.busy } : retainedMove ? { ...probe, retainedMove } : probe;
   }
@@ -772,7 +772,7 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);
     refuseTemporaryEntry();
     if (step.keepsAgents && !retain) throw new CommandFailure("refused", "CONFLICT", "The move could no longer be verified. Review the new plan. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
-    if (!step.keepsAgents && process.platform === "linux" && service.kind === "other" && !service.missing && !service.temporary) {
+    if (!step.keepsAgents && movesInPlace && service.kind === "other" && !service.missing && !service.temporary) {
       const current = await planRetainedMove(opts.paths, opts.daemonHome);
       if (current && "busy" in current) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${current.busy} Nothing was changed.`, { native: { code: "HANDOFF_BUSY" } });
       if (current) throw new CommandFailure("refused", "CONFLICT", "Repair can now keep running agents. Review the new plan. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });

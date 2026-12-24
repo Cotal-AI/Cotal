@@ -29,13 +29,16 @@ export interface RetainedSourceMove {
 }
 export interface SourceEdit extends ServiceRepairPair { readonly v: 1; readonly retainedMove?: RetainedSourceMove }
 
+/** Kernel start ticks on Linux, seconds and microseconds on macOS. */
+const BIRTH = /^\d+(?:\.\d{6})?$/;
+
 function validRetainedMove(value: RetainedSourceMove): boolean {
-  return Number.isSafeInteger(value.oldPid) && value.oldPid > 0 && typeof value.oldBirth === "string" && /^\d+$/.test(value.oldBirth)
+  return Number.isSafeInteger(value.oldPid) && value.oldPid > 0 && typeof value.oldBirth === "string" && BIRTH.test(value.oldBirth)
     && typeof value.oldVersion === "string" && typeof value.nextVersion === "string"
     && ["publishing", "commit-pending", "committed", "restoring"].includes(value.phase)
     && Array.isArray(value.managers) && value.managers.length <= 256 && new Set(value.managers.map(row => row?.space)).size === value.managers.length
-    && value.managers.every(row => row && typeof row.space === "string" && /^cotal-manager-[a-f0-9-]+\.service$/.test(row.unit)
-      && Number.isSafeInteger(row.pid) && row.pid > 0 && typeof row.birth === "string" && /^\d+$/.test(row.birth)
+    && value.managers.every(row => row && typeof row.space === "string" && /^(?:cotal-manager-[a-f0-9-]+\.service|ai\.cotal\.manager\.[a-f0-9]{64})$/.test(row.unit)
+      && Number.isSafeInteger(row.pid) && row.pid > 0 && typeof row.birth === "string" && BIRTH.test(row.birth)
       && typeof row.instance === "string" && row.instance.length > 0);
 }
 
@@ -44,7 +47,7 @@ export function readSourceEdit(state: string, platform = process.platform): Sour
   const bytes = readLocalRecordSource(sourceEditFile(state), 256 * 1024, true);
   if (!bytes) return undefined;
   const edit = JSON.parse(bytes.toString("utf8")) as SourceEdit;
-  if (!edit || edit.v !== 1 || !validServiceRepairPair(edit) || (edit.retainedMove !== undefined && (platform !== "linux" || !edit.retainedMove || !validRetainedMove(edit.retainedMove))))
+  if (!edit || edit.v !== 1 || !validServiceRepairPair(edit) || (edit.retainedMove !== undefined && (!edit.retainedMove || !validRetainedMove(edit.retainedMove))))
     throw new CommandFailure("refused", "CONFLICT", "The unfinished background service change could not be verified. Nothing was changed.");
   return edit;
 }

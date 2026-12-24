@@ -57,7 +57,7 @@ function service(opts: { prepare: () => Promise<boolean>; verify?: () => Promise
       close: () => { gone = true; connection.closed(); },
     };
   };
-  return { calls, open, count: (name: string) => calls.filter(call => call === name).length };
+  return { calls, open, closing: () => op.closing(), count: (name: string) => calls.filter(call => call === name).length };
 }
 
 const reply = (frames: Frame[], id: string) => frames.find(frame => frame.id === id);
@@ -264,8 +264,28 @@ for (const [op, words] of [["login-start", "signing in"], ["register", "register
   a.probe("p");
   await pause(50);
   const answer = reply(a.frames, "p");
-  check("P1: macOS refuses HANDOFF_UNAVAILABLE before checking the Managers",
-    answer?.ok === false && answer.error?.code === "HANDOFF_UNAVAILABLE" && /Linux and Windows/.test(answer.error.message) && s.count("prepare") === 0, { answer, calls: s.calls });
+  check("P1: macOS refuses HANDOFF_UNAVAILABLE before checking the Managers when the service can't hold changes",
+    answer?.ok === false && answer.error?.code === "HANDOFF_UNAVAILABLE" && /cannot hold changes/.test(answer.error.message) && s.count("prepare") === 0, { answer, calls: s.calls });
+}
+
+for (const stopped of [true, false]) {
+  let changes = "free";
+  const s = service({ prepare: async () => true, limits: { platform: "darwin", holdChanges: async () => { changes = "held"; return async () => { changes = "free"; }; } } });
+  const a = s.open();
+  a.probe("p");
+  await pause(50);
+  a.commit("c");
+  await pause(50);
+  const commit = reply(a.frames, "c");
+  check(`P2: macOS holds changes and seats, and refuses a commit request without ending the hold (${stopped ? "then stopped by launchd" : "then the requester leaves"})`,
+    reply(a.frames, "p")?.ok === true && changes === "held" && commit?.ok === false && commit.error?.code === "HANDOFF_UNAVAILABLE" && s.count("close") === 0 && s.count("release-seats") === 0, { frames: a.frames, calls: s.calls, changes });
+  if (stopped) s.closing();
+  a.close();
+  await pause(50);
+  if (stopped) check("P3: a stop that keeps the Managers commits the hold, so the closing connection gives no seat back",
+    s.count("release-seats") === 0 && s.count("abort") === 0 && changes === "held", { calls: s.calls, changes });
+  else check("P3 control: without a stop, the closing connection gives everything back",
+    s.count("release-seats") === 1 && s.count("abort") === 1 && changes === "free", { calls: s.calls, changes });
 }
 
 finish();

@@ -563,6 +563,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const stopDiskFullRecheck = diskFull.startRecheck();
 
   const close = (retainManagers = false): Promise<void> => {
+    if (retainManagers) retainStop.closing();
     if (!retainManagers && !retainedClose && !retainedStopCommitted) explicitShutdown = true;
     closed ??= (async () => {
       stopDiskFullRecheck();
