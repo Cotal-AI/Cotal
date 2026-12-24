@@ -59,6 +59,10 @@ function stopManagedWake(stopReport: (() => void) | undefined, stopWatch: (() =>
   stopWatch?.();
 }
 
+function reportManagedChannelActive(managed: ReturnType<typeof managedWake>): void {
+  managed.report();
+}
+
 export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: ClaudeHandoffState): ClaudeWorkerHandle {
   const { env, config, warn } = surface;
   let channelActive = handoff ? handoff.negotiated.claudeChannel : surface.negotiated.claudeChannel;
@@ -67,8 +71,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   let feed: CommandFeed | undefined;
   let plane: ClaudeEventPlane | undefined;
   let swapDraining = false;
-  let commandReaderWatchStop: (() => void) | undefined;
-  let stopWakeReport: (() => void) | undefined;
+  let commandReaderWatchStop: (() => void) | undefined, stopWakeReport: (() => void) | undefined;
 
   const claude = createClaudeHandle({
     env,
@@ -167,8 +170,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     setChannelActive: (active: boolean) => {
       channelActive = active;
       wake?.setChannelActive(active);
-      managed.report();
-      return channelActive;
+      reportManagedChannelActive(managed); return channelActive;
     },
     hasActiveLatch: () => agent.queuedCommands > 0 || agent.quiesced || agent.inboxPreview().some((i) => i.id === ""),
     async beginSwapDrain(): Promise<void> { swapDraining = true; },

@@ -214,6 +214,12 @@ export class SeatStart {
     return { ok: false, error };
   }
 
+  private idleWakeRefusal(connector: ExecutionConnector, managed: ManagedAgent, startup: StartupOutcome, launchedAt: number, readinessTimeoutMs: number, hooks?: SpawnHooks): Promise<ControlReply | undefined> | undefined {
+    return connector.idleWakeNeedsConfirmed === undefined
+      ? this.recordIdleWake(managed, startup, launchedAt, readinessTimeoutMs, hooks)
+      : undefined;
+  }
+
   // The SeatLaunch methods startActive calls, under their SeatLaunch names.
   private checkSpawnCwd(...args: Parameters<SeatLaunch["checkSpawnCwd"]>): ReturnType<SeatLaunch["checkSpawnCwd"]> { return this.launch.checkSpawnCwd(...args); }
   private harnessUnavailableError(...args: Parameters<SeatLaunch["harnessUnavailableError"]>): ReturnType<SeatLaunch["harnessUnavailableError"]> { return this.launch.harnessUnavailableError(...args); }
@@ -1259,10 +1265,7 @@ export class SeatStart {
           return { ok: false, error };
         }
       }
-      // The legacy declaration reports the unavailable idle wake but preserves the successful launch.
-      // A connector with another path can instead require that the ready launch prove that path.
-      const idleWakeRequirement = connector.idleWakeNeedsConfirmed ?? connector.idleWakeProofRequired;
-      if (!onceTask && idleWakeRequirement !== undefined && runtime.reportsStartupOutcome) {
+      if (!onceTask && (connector.idleWakeNeedsConfirmed ?? connector.idleWakeProofRequired) !== undefined && runtime.reportsStartupOutcome) {
         const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
         if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
         if (startup === "failed" || startup === "exited") {
@@ -1276,10 +1279,7 @@ export class SeatStart {
           managed.startupNotice = connector.idleWakeNeedsConfirmed;
           console.error(`! ${name}: ${connector.idleWakeNeedsConfirmed}`);
         }
-        if (connector.idleWakeNeedsConfirmed === undefined) {
-          const wakeRefusal = await this.recordIdleWake(managed, startup, launchedAt, readinessTimeoutMs, hooks);
-          if (wakeRefusal) return wakeRefusal;
-        }
+        const idleWakeProof = this.idleWakeRefusal(connector, managed, startup, launchedAt, readinessTimeoutMs, hooks), wakeRefusal = idleWakeProof && await idleWakeProof; if (wakeRefusal) return wakeRefusal;
       }
       if (managed.launch.carried) {
         const refused = await this.sessionRecovery.refuseCarriedFork(managed, readinessTimeoutMs);
