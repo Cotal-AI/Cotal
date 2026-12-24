@@ -348,7 +348,7 @@ export class AppServerDriver extends EventEmitter {
    *  terminal for a turn we have not claimed is AMBIGUOUS — it may be the turn that request is
    *  about to name, whose notifications overtook its response. JSON-RPC does not order a
    *  notification after the response to a request in flight, so this cannot be assumed away. */
-  private readonly pendingStarts = new Set<number>();
+  private readonly pendingStarts = new Set<number>(), late = new Map<number, (error: boolean) => void>();
   /** The compaction this host asked for, until its turn is known. Codex runs a compaction as a turn
    *  of its own, but `thread/compact/start` answers `{}` without that turn's id (codex-cli 0.173.0),
    *  so the turn is claimed by what Codex reports in it: its `contextCompaction` item, which names
@@ -670,19 +670,17 @@ export class AppServerDriver extends EventEmitter {
     this.emit("settingsChanged");
   }
 
-  /** Write the thread's approval policy or sandbox, `fields` as `thread/settings/update` takes them
-   *  (fixed-options.ts). Resolves when Codex answers the write; `thread/settings/updated` then
-   *  reports it. `remember` keeps it to send again to a restarted thread, as the owner's choice. */
+  /** Write one thread permission and keep the owner's choice for a restarted app-server. */
   async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[]): Promise<void> {
     if (!this.threadId) throw new Error("thread not started");
     const choices = remember === undefined ? [] : Array.isArray(remember) ? remember : [remember], prior = choices.map(({ id }) => [id, this.chosenWidening.get(id)] as const);
     for (const choice of choices) this.chosenWidening.set(choice.id, choice.fields);
-    try { await this.request("thread/settings/update", { threadId: this.threadId, ...fields }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false }); }
-    catch (e) { if (e instanceof AppServerRpcError) for (const [id, value] of prior) value === undefined ? this.chosenWidening.delete(id) : this.chosenWidening.set(id, value); throw e; }
+    try { await this.request("thread/settings/update", { threadId: this.threadId, ...fields }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => error && this.restoreWidening(choices, prior) }); }
+    catch (e) { if (e instanceof AppServerRpcError) this.restoreWidening(choices, prior); throw e; }
   }
+  private restoreWidening(choices: readonly { id: string; fields: Record<string, unknown> }[], prior: readonly (readonly [string, Record<string, unknown> | undefined])[]): void { for (const [i, choice] of choices.entries()) if (this.chosenWidening.get(choice.id) === choice.fields) { const value = prior[i]![1]; value === undefined ? this.chosenWidening.delete(choice.id) : this.chosenWidening.set(choice.id, value); } }
 
-  /** A restarted app-server starts its thread on the launch's approval policy and sandbox, so the
-   *  owner's allowed choices are sent again before the thread runs a turn. */
+  /** Reapply the owner's permission choices before a restarted thread runs. */
   private async reapplyWidening(threadId: string): Promise<void> {
     for (const [id, fields] of this.chosenWidening) {
       try {
@@ -719,6 +717,7 @@ export class AppServerDriver extends EventEmitter {
       p.reject(new Error(`app-server gone (${p.method})`));
     }
     this.pending.clear();
+    this.late.clear();
     this.liveTurns.clear();
     this.ownedTurns.clear();
     // Held terminals die with the thread that produced them: the host resets its own delivery
@@ -753,7 +752,7 @@ export class AppServerDriver extends EventEmitter {
     const gen = ++this.generation;
     this.terminal = false;
     this.finalized = false;
-    this.threadId = undefined;
+    this.threadId = undefined; this.late.clear();
     this.threadBuild = undefined;
     this.serverBuild = undefined;
     this.threadProvider = undefined;
@@ -956,7 +955,7 @@ export class AppServerDriver extends EventEmitter {
       browse?.signal.throwIfAborted();
       if (!this.isCurrent(gen)) throw new Error("the Codex app-server changed");
       const params = { includeHidden: !browse, ...(modelProvider ? { modelProvider } : {}), ...(cursor ? { cursor } : {}), ...(browse ? { limit: 32 } : {}) };
-      const page = (await (browse ? this.nativeRequest("model/list", params) : this.request("model/list", params))) as
+      const page = (await (browse ? this.nativeRequest("model/list", params) : this.request("model/list", params, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false }))) as
         { data?: CodexModel[]; nextCursor?: string | null } | undefined;
       if (!Array.isArray(page?.data) || (browse && page.data.length > 32)) throw new Error("invalid Codex model page");
       models.push(...page.data);
@@ -975,9 +974,9 @@ export class AppServerDriver extends EventEmitter {
     await this.applyModel(this.threadId, selection);
   }
   private async applyModel(threadId: string, { model, effort }: ModelSelection): Promise<void> {
-    const prior = this.selection; this.selection = { model, effort };
-    try { await this.request("thread/settings/update", { threadId, model, effort }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false }); }
-    catch (e) { if (e instanceof AppServerRpcError) this.selection = prior; throw e; }
+    const prior = this.selection, chosen = { model, effort }; this.selection = chosen;
+    try { await this.request("thread/settings/update", { threadId, model, effort }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => { if (error && this.selection === chosen) this.selection = prior; } }); }
+    catch (e) { if (e instanceof AppServerRpcError && this.selection === chosen) this.selection = prior; throw e; }
     this.startedModel = model;
     if (this.settings) this.settings = { ...this.settings, model, effort };
   }
@@ -1024,9 +1023,7 @@ export class AppServerDriver extends EventEmitter {
     }
   }
 
-  /** A restarted app-server starts its thread on the launch config, so the owner's switch is applied
-   *  again before the thread runs a turn. A thread that cannot take it fails the start, because it
-   *  would otherwise run a model the agent's card does not show. */
+  /** Reapply the owner's model before a restarted thread runs. */
   private async reapplyModel(threadId: string): Promise<void> {
     const selection = this.selection;
     if (!selection) return;
@@ -1260,10 +1257,8 @@ export class AppServerDriver extends EventEmitter {
 
   private consecutiveTimeouts = 0;
 
-  /** Send one request. `timeoutMs` is its deadline, {@link REQUEST_TIMEOUT_MS} by default. A request
-   *  that `counts` (the default) and times out adds to the consecutive timeouts that kill a child
-   *  that stopped answering; one that does not count only rejects. */
-  private request(method: string, params?: Record<string, unknown>, o: { timeoutMs?: number; counts?: boolean } = {}): Promise<unknown> {
+  /** Send one request; counted timeouts contribute to the unresponsive-child limit. */
+  private request(method: string, params?: Record<string, unknown>, o: { timeoutMs?: number; counts?: boolean; late?: (error: boolean) => void } = {}): Promise<unknown> {
     const id = this.nextId++;
     const timeoutMs = o.timeoutMs ?? REQUEST_TIMEOUT_MS;
     return new Promise<unknown>((resolve, reject) => {
@@ -1272,6 +1267,7 @@ export class AppServerDriver extends EventEmitter {
       if (method === "turn/start") this.pendingStarts.add(id);
       if (method === COMPACT) this.compactClaim = { since: new Set() };
       const timer = setTimeout(() => {
+        if (o.late) this.late.set(id, o.late);
         this.pending.delete(id);
         if (this.pendingStarts.delete(id)) this.releaseBuffered(); // a start that never answers can hold nothing
         if (o.counts === false) return reject(new Error(`${method} timed out after ${timeoutMs}ms`));
@@ -1321,7 +1317,11 @@ export class AppServerDriver extends EventEmitter {
     // Response to one of our requests (id, no method).
     if (msg.id !== undefined && msg.method === undefined) {
       const p = this.pending.get(msg.id as number);
-      if (!p) return; // unknown/expired id — a late reply after its timeout already rejected
+      if (!p) {
+        const late = this.late.get(msg.id as number);
+        if (late) { this.late.delete(msg.id as number); late(msg.error !== undefined); }
+        return;
+      }
       this.pending.delete(msg.id as number);
       clearTimeout(p.timer);
       this.consecutiveTimeouts = 0; // the child is alive and answering

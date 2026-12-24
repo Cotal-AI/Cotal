@@ -96,6 +96,8 @@ export class CodexTurnLoop {
 
   private async dispatchQueuedCommand(): Promise<void> {
     this.driving = true;
+    let resolveDrive!: () => void;
+    this.driveSettled = new Promise<void>((done) => { resolveDrive = done; });
     this.surfaced = [];
     this.awaitingTurnEnd = this.agent.nextCommandStartsTurn;
     let outcome;
@@ -103,6 +105,7 @@ export class CodexTurnLoop {
       outcome = await this.agent.dispatchNextCommand();
     } finally {
       this.driving = false;
+      resolveDrive();
     }
     if (outcome === "dispatched") {
       this.lastTurnWasCommand = true;
@@ -110,6 +113,7 @@ export class CodexTurnLoop {
     }
     this.awaitingTurnEnd = false;
     if (outcome === "completed") this.lastTurnWasCommand = true;
+    this.surface.onLatchCleared();
     void this.drive();
   }
 

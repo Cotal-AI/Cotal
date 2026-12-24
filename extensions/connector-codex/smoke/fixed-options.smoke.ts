@@ -190,11 +190,17 @@ try {
       await driver.start();
       const commands = codexCommands(() => driver, undefined, undefined, policy);
       const listed = await commands.list();
-      const before = updates().length;
-      const changed = await commands.dispatch({ target: "command", name: "permissions", args: "approval-policy on-request" });
-      check("permissions is advertised and changes the one setting fixedOptions names",
-        listed.some((entry) => entry.name === "permissions") && changed?.turn === false
-        && isDeepStrictEqual(updates().slice(before), [{ threadId: "t_fixed", approvalPolicy: "on-request" }]), { listed, updates: updates().slice(before) });
+      check("permissions is advertised when one fixedOptions setting is writable", listed.some((entry) => entry.name === "permissions"), listed);
+    } finally { await driver.stop(); }
+  }
+  {
+    const policy = { fixed: {} } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    try {
+      await driver.start();
+      const listed = await codexCommands(() => driver, undefined, undefined, policy).list();
+      check("permissions is not advertised when fixedOptions allows no permission setting, while model remains writable",
+        listed.some((entry) => entry.name === "model") && listed.every((entry) => entry.name !== "permissions"), listed);
     } finally { await driver.stop(); }
   }
 

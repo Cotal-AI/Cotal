@@ -186,6 +186,8 @@ the settings write. The driver keeps the selection for an app-server restart. Th
 it with the `ai.cotal.model-set` marker that a Manager relaunch reads. Model and permission commands
 share the settings lane with `options`, `set-option` and `set-model`, so their reads and writes run in
 arrival order. A native settings write waits at most 10 seconds for Codex.
+If the reply is lost, the command reads `unknown`; the driver keeps the requested state and reconciles
+a later error reply before applying that state to a restarted app-server.
 
 The app-server has no method that lists or runs Codex's other slash commands or custom prompts, so
 any other `command` name is refused as `not-found`. The `model` entry is a bounded native adapter,

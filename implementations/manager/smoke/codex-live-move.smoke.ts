@@ -8,8 +8,8 @@
  * (stamped from its own `package.json`, zero test hooks) adopts the seat, proves its retained
  * `.control` record, and drives the automatic live move (`V1` -> `V2`). Subsequent cells test
  * mid-turn `WAITEND` + `STEERME` swap (`V2` -> `V3`), continuity + zero offline presence samples,
- * automatic supervisor latch (`quiesce` -> latched `upgrade-connector` -> `unquiesce` auto-fire to
- * `V4`), activation-time integrity/TOCTOU/downgrade/symlink/manifest refusals, and rollback on
+ * automatic supervisor latch while a native command is in flight (`V3` -> `V4`), activation-time
+ * integrity/TOCTOU/downgrade/symlink/manifest refusals, and rollback on
  * transient worker startup failure (`V5` -> rolled back to live `V4`) with zero new status fields.
  *
  * Fixed labels only: no private path, token or raw reply is printed.
@@ -25,6 +25,7 @@ import { pathToFileURL } from "node:url";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
+  AGENT_ENDPOINT,
   controlCall,
   CotalEndpoint,
   createSpaceAuth,
@@ -37,6 +38,8 @@ import {
   provisionAgent,
   setupSpaceStreams,
   type ControlEndpoint,
+  type CommandState,
+  type EpPrincipal,
   type Presence,
   type Runtime,
   type RuntimeReference,
@@ -62,6 +65,8 @@ const seatDir = join(root, "seat");
 const setsDir = join(root, "xdg-config", "cotal", "installs", "smoke", "sets");
 const log = join(seatDir, "fake.log.jsonl");
 const endMark = join(seatDir, "end");
+const settingsHold = join(seatDir, "settings-hold");
+const settingsApplied = join(seatDir, "settings-applied");
 const ENTRY_ID = "smoke-live-move";
 
 for (const dir of [
@@ -236,7 +241,7 @@ function stageCandidateManager(version: string): string {
   return join(dir, "dist", "index.js");
 }
 
-const setV1 = await stageSeededSet(V1, { workerMode: "checkout", linkCore: true });
+const setV1 = await stageSeededSet(V1, { workerMode: "bundle", linkCore: true });
 const setV2 = await stageSeededSet(V2, { workerMode: "bundle" });
 const setV3 = await stageSeededSet(V3, { workerMode: "bundle" });
 const setV4 = await stageSeededSet(V4, { workerMode: "bundle" });
@@ -258,6 +263,8 @@ Object.assign(process.env, {
   XDG_CONFIG_HOME: setV1.verDir,
   COTAL_CODEX_TUI: "0",
   FAKE_CODEX_ROLLOUT: "1",
+  FAKE_CODEX_SETTINGS_HOLD: settingsHold,
+  FAKE_CODEX_SETTINGS_APPLIED: settingsApplied,
   PATH: [bin, process.env.PATH ?? ""].join(delimiter),
 });
 
@@ -325,6 +332,31 @@ function countDelivered(marker: string): number {
     count++;
   }
   return count;
+}
+
+const commandLabel = (state: CommandState): string => "code" in state ? `${state.kind}/${state.code}` : state.kind;
+const commandPrincipal = (row: Presence): EpPrincipal | undefined => row.card.owner && row.card.actor && row.lifecycleUid && row.runtime
+  ? { owner: row.card.owner, actor: row.card.actor, uid: row.lifecycleUid, runtimeId: row.runtime.id }
+  : undefined;
+
+async function queueCommand(mesh: Mesh, row: Presence, name: string, args: string): Promise<{ id?: string; label: string }> {
+  const principal = commandPrincipal(row);
+  if (!principal) return { label: "unaddressable" };
+  let queued;
+  try { queued = await mesh.peer.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command", authority: "owner", args: { target: "command", name, args }, deadlineMs: 15_000 }); }
+  catch (error) { return { label: `threw:${(error as Error).message}` }; }
+  if (!queued.ok) return { label: `${queued.error.code}/${queued.error.outcome ?? "-"}` };
+  const id = (queued.data as { id?: unknown }).id;
+  return typeof id === "string" ? { id, label: "queued" } : { label: "no-id" };
+}
+
+async function commandState(mesh: Mesh, row: Presence, id: string | undefined): Promise<string> {
+  const principal = commandPrincipal(row);
+  if (!principal || !id) return "unaddressable";
+  try {
+    const read = await mesh.peer.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command-state", authority: "owner", args: { id }, deadlineMs: 15_000 });
+    return read.ok ? commandLabel((read.data as { state: CommandState }).state) : `${read.error.code}/${read.error.outcome ?? "-"}`;
+  } catch (error) { return `threw:${(error as Error).message}`; }
 }
 
 type ToolAnswer = { tool?: string; http?: number; text?: string };
@@ -541,7 +573,7 @@ try {
   first = new Manager({ space: mesh.space, servers: mesh.servers, runtime: "pty", workspaceRoot: root });
   await first.start();
   internals(first).runtime = custody;
-  const started = await first.startAgent({ name: seat, agent: "codex", events: false });
+  const started = await first.startAgent({ name: seat, agent: "codex", events: false, fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] } });
   const joined = started.ok && (await until(() => rosterRow(mesh, seat)?.status === "idle", 40_000));
   check("control: seat-joined", joined, `startedOk=${started.ok} status=${rosterRow(mesh, seat)?.status ?? "none"}`);
 
@@ -597,7 +629,7 @@ try {
       "adopted-control-endpoint-preserved-and-shredded",
       "mid-turn-swap-completes-same-turn-and-acks-once",
       "cutover-gate-and-queued-messages-preserve-continuity",
-      "latched-swap-auto-fires-after-prompt-or-empty-id",
+      "in-flight-native-command-latches-swap-until-settled",
       "integrity-refuses-tampered-toctou-or-redirected-target",
       "rollback-and-event-driven-retry-no-new-status-fields",
     ]) {
@@ -716,20 +748,26 @@ try {
       );
     }
 
-    // Cell 5: latched swap (V3 -> V4) holds under active quiesce gate without returning "busy" and auto-fires on unquiesce.
+    // Cell 5: a native command already taken by the endpoint keeps the worker swap latched until its
+    // app-server write settles; the replacement then serves the same command lane.
     if (!activeControl) {
-      notReached("latched-swap-auto-fires-after-prompt-or-empty-id", "no live control endpoint");
+      notReached("in-flight-native-command-latches-swap-until-settled", "no live control endpoint");
     } else {
-      let quiesced: Record<string, unknown> | undefined;
-      await until(async () => {
-        quiesced = await sendControl(activeControl, { op: "quiesce" });
-        return quiesced?.ok === true;
-      }, 10_000);
-      if (quiesced?.ok !== true) {
-        notReached("latched-swap-auto-fires-after-prompt-or-empty-id", `quiesce refused: ${String(quiesced?.reason ?? quiesced?.error ?? "none")}`);
+      const liveRow = rosterRow(mesh, seat);
+      if (!liveRow) {
+        notReached("in-flight-native-command-latches-swap-until-settled", "seat has no live principal row");
       } else {
+        rmSync(settingsApplied, { force: true });
+        writeFileSync(settingsHold, "hold");
+        const command = await queueCommand(mesh, liveRow, "model", "fake-next low");
+        const taken = await until(async () => await commandState(mesh, liveRow, command.id) === "taken" && existsSync(settingsApplied), 15_000);
         const latchReply = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V4, workerSha256: setV4.workerSha256 }, 25_000);
-        await sendControl(activeControl, { op: "unquiesce" });
+        const heldVersion = await sendControl(activeControl, { op: "version" });
+        rmSync(settingsHold, { force: true });
+        const commandFinished = await until(async () => {
+          const current = rosterRow(mesh, seat);
+          return !!current && await commandState(mesh, current, command.id) === "started";
+        }, 15_000);
         let afterLatchVer: string | undefined;
         await until(async () => {
           const v = await sendControl(activeControl, { op: "version" });
@@ -738,13 +776,14 @@ try {
         }, 20_000);
         const samePid5 = appServerInfo()?.pid === beforeProc.pid;
         check(
-          "latched-swap-auto-fires-after-prompt-or-empty-id",
-          latchReply?.ok === true &&
+          "in-flight-native-command-latches-swap-until-settled",
+          taken && commandFinished && latchReply?.ok === true &&
             latchReply.latched === true &&
             latchReply.reason !== "busy" &&
+            heldVersion?.version === V3 &&
             afterLatchVer === V4 &&
             samePid5,
-          `replyOk=${latchReply?.ok === true} latched=${latchReply?.latched === true} afterVer=${afterLatchVer ?? "none"} samePid=${samePid5}`,
+          `taken=${taken} commandFinished=${commandFinished} replyOk=${latchReply?.ok === true} latched=${latchReply?.latched === true} heldVer=${String(heldVersion?.version ?? "none")} afterVer=${afterLatchVer ?? "none"} samePid=${samePid5}`,
         );
       }
     }

@@ -65,7 +65,7 @@ const model = (name, efforts, effort) => ({
   id: name, model: name, displayName: name, description: "", hidden: false, isDefault: name === "fake-model",
   supportedReasoningEfforts: efforts.map((e) => ({ reasoningEffort: e, description: e })), defaultReasoningEffort: effort,
 });
-const MODELS = [[model("fake-model", ["low", "medium", "high"], "medium")], [model("fake-next", ["low", "high"], "high"), model("fake-refused", ["low"], "low")]];
+const MODELS = [[model("fake-model", ["low", "medium", "high"], "medium")], [model("fake-next", ["low", "high"], "high"), model("fake-refused", ["low"], "low"), model("fake-late", ["low"], "low")]];
 const thread = { model: "fake-model", effort: null, mode: "default", approval: "never", sandbox: "workspaceWrite" };
 const MODES = new Set(["plan", "code", "custom", "default", "execute", "pair_programming"]);
 const settingsNow = () => ({
@@ -99,11 +99,20 @@ function updateSettings(msg) {
   if (effort !== undefined) thread.effort = effort;
   if (approvalPolicy !== undefined) thread.approval = approvalPolicy;
   if (sandboxPolicy?.type !== undefined) thread.sandbox = sandboxPolicy.type;
-  reply(msg.id, {});
-  notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() });
+  if (LATE_PERMISSION && existsSync(LATE_PERMISSION)) { rmSync(LATE_PERMISSION, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
+  if (LATE_MODEL && existsSync(LATE_MODEL)) { rmSync(LATE_MODEL, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
+  const answer = () => { reply(msg.id, {}); notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() }); };
+  if (HOLD_SETTINGS && existsSync(HOLD_SETTINGS)) {
+    const held = setInterval(() => { if (!existsSync(HOLD_SETTINGS)) { clearInterval(held); answer(); } }, 25);
+    held.unref(); return;
+  }
+  answer();
 }
 
 const CRASH = logPath ? `${logPath}.crash` : undefined;
+const HOLD_SETTINGS = logPath ? `${logPath}.hold-settings` : undefined;
+const LATE_MODEL = logPath ? `${logPath}.late-model` : undefined;
+const LATE_PERMISSION = logPath ? `${logPath}.late-permission` : undefined;
 if (CRASH) setInterval(() => {
   if (!existsSync(CRASH)) return;
   rmSync(CRASH, { force: true });
