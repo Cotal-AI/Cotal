@@ -1291,6 +1291,22 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
     const middle = Math.floor((high + low) / 2);
     if ((await attempt(middle)).result.kind === "registered") high = middle; else low = middle;
   }
+  const literalFixture = await fixture(broker, account, { maxHeadBytes: 16_384, maxRetainedMessages: 12 });
+  try {
+    const original = await literalFixture.register(person, expectedRevision, "team:eng", operation(100));
+    const registered = await literalFixture.read(), entry = Object.entries(registered.head.registrations)[0];
+    assert(entry && entry[1].attempt === original.attempt);
+    const x = (length: number) => "x".repeat(length), largest = 9007199254740991;
+    const id = `${literalFixture.openOptions.incarnation}:${x(36)}`;
+    const mark = { kind: "prepare-save", epoch: largest, ref: x(36), terminalId: x(36), digest: x(64), position: largest, id } as const;
+    const body = JSON.stringify({ v: 1, before: { position: largest, id, digest: x(64), revision: "9007199254740993", floor: registered.head.floor },
+      rows: [{ attempt: x(36), key: entry[0], epoch: largest, slots: 4, marker: mark,
+        recovery: { ...mark, kind: "recovery" }, cleanup: true }], head: registered.head });
+    const header = ["NATS/1.0", `Nats-Expected-Stream: ${literalFixture.stream}`, `Nats-Expected-Last-Subject-Sequence: ${largest}`,
+      `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, `Cotal-Tag-Transition: checkpoint:${largest}`,
+      "Nats-Rollup: sub", "", ""].join("\r\n");
+    assert.equal(high, Buffer.byteLength(body) + 128 + 1024 + "9007199254740993".length + Buffer.byteLength(header));
+  } finally { await literalFixture.close(); }
   const below = await attempt(low);
   assert.deepEqual(below.result, reply("size", "V"));
   assert.equal(below.publishes, 0);
@@ -1336,6 +1352,37 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
     assert.deepEqual(second.snapshot?.head, (await f.pinnedStore.read())?.head);
     assert.deepEqual([...second.rows], [...(await readRequestLog(await openRequestLog({ ...f.openOptions, ...f.writer }))).rows]);
   } finally { await f.close(); }
+  await firstHeadSize(broker, account);
+}
+
+async function firstHeadSize(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const base = await fixture(broker, account);
+  try {
+    const probe = await firstUse(base, "s0", { maxMessages: 12, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 });
+    const id = `${probe.options.incarnation}:${"x".repeat(36)}`;
+    const body = JSON.stringify({ v: 1, before: { position: 9007199254740991, id, digest: "x".repeat(64), revision: "9007199254740993",
+      floor: probe.head.floor }, rows: [], head: probe.head });
+    const header = ["NATS/1.0", `Nats-Expected-Stream: ${probe.stream}`, "Nats-Expected-Last-Subject-Sequence: 9007199254740991",
+      `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, "Cotal-Tag-Transition: checkpoint:9007199254740991",
+      "Nats-Rollup: sub", "", ""].join("\r\n");
+    const exact = Buffer.byteLength(body) + 128 + Buffer.byteLength(header);
+    for (const delta of [-1, 0]) {
+      const limits = { maxMessages: 12, maxBytes: 48 * 1024 * 1024, maxMessageSize: exact + delta };
+      const use = await firstUse(base, delta ? "s1" : "s2", limits);
+      if (delta) {
+        await assert.rejects(use.provision);
+        assert.equal(use.authority.witness.snapshot().claimed, undefined);
+        await assert.rejects(() => base.manager.streams.info(use.stream), /stream not found/i);
+      } else {
+        try {
+          const created = await use.provision();
+          assert(policyModule);
+          const store = await policyModule.openChannelTagPolicyStore({ ...use.options, created });
+          await appendControl(store);
+        } finally { await base.manager.streams.delete(use.stream); }
+      }
+    }
+  } finally { await base.close(); }
 }
 
 export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
