@@ -1,0 +1,76 @@
+name: Stop always stops (trial)
+on:
+  push:
+    branches: ['lane/probe-stop-windows']
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
+      - run: |
+          mkdir -p overlay/bin overlay/cli
+          (cd bin/dist && find . -name '*.js' | cpio -pdm "$GITHUB_WORKSPACE/overlay/bin")
+          (cd implementations/cli/dist && find . -name '*.js' | cpio -pdm "$GITHUB_WORKSPACE/overlay/cli")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: overlay
+          path: overlay
+  live:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: overlay
+          path: overlay
+      - name: A user service manager and a private Node
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for _ in $(seq 1 30); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 1; done
+          printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus\n' "$XDG_RUNTIME_DIR" "$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+      - name: A private Node
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cp -R "$(dirname "$(dirname "$(node -p process.execPath)")")" ~/node-own
+          chmod -R go-w ~/node-own
+          chmod go-w ~
+          echo "$HOME/node-own/bin" >> "$GITHUB_PATH"
+      - name: The published CLI
+        shell: bash
+        run: |
+          umask 077
+          npm install -g cotal-ai@0.228.0 --allow-scripts=cotal-ai || npm install -g cotal-ai@0.228.0
+          cotal --version
+      - shell: bash
+        run: |
+          umask 077
+          node probe-stop-live.mjs 0.228.0 "$PWD/overlay"
