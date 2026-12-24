@@ -444,7 +444,7 @@ jobs:
       - name: Build
         run: pnpm build
       # --keep-going runs every suite in the list and exits 20 if any failed, instead of stopping
-      # at the first. This job's partition is one shard of nine suites on three operating
+      # at the first. This job's partition is one shard of eight suites on three operating
       # systems, and a red here costs a whole CI round per suite without it: on 2026-12-20 both
       # Windows and macOS stopped at the second suite and reported "NEVER RAN — 6 of 8", so two
       # fixes bought one more suite of visibility per platform and left six still unmeasured. The
