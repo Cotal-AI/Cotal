@@ -428,13 +428,13 @@ async function inFlightGate(broker: HostedAuthFixture, account: HostedAuthAccoun
     const before = await f.read();
     await f.editHere(head => {
       assert(head.now !== null);
-      return { ...head, now: head.now + 200 };
+      return { ...head, now: head.now + 100 };
     });
     const owner = "fixture-successor", store = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector,
       withExclusiveSelection: run => run(() => owner) });
     const authority = { ...f.authority, owner, store };
     const moved = await enterChannelTagWrite(authority, { requester: person, transportId: `${phase}-successor`,
-      raw: Buffer.from(JSON.stringify({ form: "submit", operationId: operationAt(1200, phase === "register" ? 110 : 111),
+      raw: Buffer.from(JSON.stringify({ form: "submit", operationId: operationAt(1100, phase === "register" ? 110 : 111),
         channel: "build", tag: "team:eng", expectedRevision: "7" })) });
     assert.equal(moved.kind, "registered");
     pause.resume();
@@ -444,6 +444,24 @@ async function inFlightGate(broker: HostedAuthFixture, account: HostedAuthAccoun
     assert.equal(after.head.registrations[original.key], undefined);
     assert.equal(trace.some(([step, _control, operation]) => step === "acquire" && operation?.attempt === original.attempt), false);
     assert((await archiveRecords(f)).some(record => record.save.attempt === original.attempt) || before.head.registrations[original.key]?.terminal === undefined);
+
+    const controlTrace: Parameters<typeof pathAuthority>[0] = [], controlBase = pathAuthority(controlTrace, { profiles: [inventory.profile] });
+    const controlPause = deferred(), controlGate = { ...controlBase,
+      register: async (...args: Parameters<typeof controlBase.register>) => {
+        if (phase === "register") { controlPause.enter(); await controlPause.waiting; }
+        return controlBase.register(...args);
+      },
+      acquire: async (...args: Parameters<typeof controlBase.acquire>) => {
+        if (phase === "acquire") { controlPause.enter(); await controlPause.waiting; }
+        return controlBase.acquire(...args);
+      },
+    } satisfies TagGate6Authority;
+    const { f: control } = await effectFixture(broker, account, { ...scenario, extraEvidence: { gate6: controlGate } }, { capacity: 1 });
+    try {
+      const row = await control.register(person, "7"), controlDecision = decide(control, row, await pin(control));
+      await controlPause.entered; controlPause.resume();
+      assert.equal((await controlDecision).kind, "stored");
+    } finally { controlPause.resume(); await control.close(); }
   } finally { pause.resume(); await f.close(); }
 }
 
@@ -467,6 +485,7 @@ async function absentRecovery(broker: HostedAuthFixture, account: HostedAuthAcco
 
   const { f: withheld } = await effectFixture(broker, account, neutralSave, { capacity: 8 });
   try {
+    assert(policyModule);
     const request = withheld.writer.nc.request;
     let dropped = false;
     withheld.writer.nc.request = function(subject, data, options) {
@@ -484,9 +503,13 @@ async function absentRecovery(broker: HostedAuthFixture, account: HostedAuthAcco
     const ticket = withheld.abandoned[0]; assert(ticket);
     const time = withheld.placementAuthority.read(); assert(time);
     withheld.placementAuthority.witness.certifyDrained(before.position + 1, time.epoch);
-    const owner = "fixture-successor", other = { ...withheld, authority: { ...withheld.authority, owner } };
+    const owner = "fixture-successor", secondStore = await policyModule.openChannelTagPolicyStore({ ...withheld.openOptions, ...withheld.inspector,
+      withExclusiveSelection: run => run(() => owner) });
+    const other = { ...withheld, authority: { ...withheld.authority, owner, store: secondStore } };
     const second = await submit(other, operationAt(1000, 67));
     assert.equal(second.kind, "registered");
+    const secondBasis = await policyModule.pinChannelTagSpace(secondStore), decided = await decide(other, second, secondBasis);
+    assert.equal(decided.kind, "stored");
     const secondBefore = await withheld.read(), basis = await pin(withheld); assert(basis);
     assert.equal(await recoverStagedChannelTagWrite(basis, ticket), "reconciled");
     assert.deepEqual((await withheld.read()).head.registrations[second.key], secondBefore.head.registrations[second.key]);
