@@ -223,13 +223,15 @@ async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | un
   if (!e) return "empty";
   taken(e);
   try {
+    let completed = false;
     if ("turn" in e.job) await dispatcher!.turn!({ ...e.job.turn, id: e.id });
     else {
       const out = await dispatcher!.dispatch(e.job.command);
       if (out && typeof out.output === "string" && out.output !== "") answered(e, out.output);
+      completed = out?.turn === false;
     }
     end(e, { kind: "started" });
-    return out?.turn === false ? "completed" : "dispatched";
+    return completed ? "completed" : "dispatched";
   } catch (err) {
     const message = String((err as Error)?.message ?? err);
     end(e, err instanceof CommandRefused
