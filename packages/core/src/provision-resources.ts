@@ -1,4 +1,4 @@
-import { assertValidChannel, resolveReadAcl, principalKey, assertLifecycleToken } from "./subjects.js";
+import { assertValidChannel, intersectReadLists, resolveReadAcl, principalKey, assertLifecycleToken } from "./subjects.js";
 import { type Identity } from "./identity.js";
 import type { MintOpts, SpaceAuth } from "./provision-jwt.js";
 import { mintCreds, principalOf } from "./provision-jwt.js";
@@ -19,9 +19,13 @@ export interface ProvisionOpts extends MintOpts {
    *  is not written here — the agent self-joins its durable channels via the daemon's `ctl.delivery` op at
    *  connect. */
   durableMembership?: boolean;
-  /** Reads the read list of the agent's committed grant, for an agent on a bearer whose grant can be
-   *  edited while it is provisioned. The read ACL is then recorded as what `allowSubscribe` and that
-   *  list share. See {@link reissueAcl}. */
+}
+
+/** What {@link provisionAgentDurables} takes for an agent on a bearer. */
+export interface ProvisionDurablesOpts extends ProvisionOpts {
+  /** Reads the read list of the agent's committed grant, which can be edited while the agent is
+   *  provisioned. The read ACL is then recorded as what `allowSubscribe` and that list share. See
+   *  {@link reissueAcl}. {@link provisionAgent} refuses it: a static credential carries its own list. */
   currentReads?: () => Promise<readonly string[]>;
 }
 
@@ -70,6 +74,8 @@ export async function provisionAgent(
 ): Promise<string> {
   // Before anything is provisioned, and before the copy below reads accessors and drops inherited properties.
   refuseRemovedMintOptions(opts);
+  if ((opts as ProvisionDurablesOpts).currentReads !== undefined)
+    throw new Error("provisionAgent: currentReads is for an agent on a bearer; a static credential carries its own read list");
   if (!opts.lifecycleUid)
     throw new Error("provisionAgent: a lifecycleUid is required - the agent's broker footprint is lifecycle-keyed (SPEC 13.1); mint one with mintLifecycleUid() and persist it with the agent");
   const pr = principalOf(identity, opts.principal, opts.lifecycleUid);
@@ -86,11 +92,12 @@ export async function provisionAgent(
  *  ensure the role TASK queue. The static
  *  path ({@link provisionAgent}) follows it with a mint; the USER-MODE spawn path runs it alone —
  *  a user agent's credential is its bearer (callout-minted per connect), never a static cred.
- *  Returns the resolved read ACL so both callers scope from the same computed set. */
+ *  Returns the resolved read ACL so both callers scope from the same computed set. With `currentReads`
+ *  that is the list the record got, which can be shorter than the one asked for. */
 export async function provisionAgentDurables(
   provisioner: DurableProvisioner,
   pr: { owner: string; actor: string; lifecycleUid: string },
-  opts: ProvisionOpts = {},
+  opts: ProvisionDurablesOpts = {},
 ): Promise<string[]> {
   refuseRemovedMintOptions(opts); // before anything is provisioned
   const uid = assertLifecycleToken(pr.lifecycleUid); // hard cut: every provisioned footprint is lifecycle-keyed (SPEC 13.1)
@@ -120,9 +127,16 @@ export async function provisionAgentDurables(
   // from commitAcl so an ordinary registry writer cannot raise the ceiling by passing a flag
   // (SPEC §9.6). Not crypto-bound to the JWT bytes — process discipline that this call stays next
   // to the mint.
+  const { currentReads } = opts;
+  let recorded: string[] | undefined;
   if (opts.durableMembership !== false) {
-    await provisioner.reissueAcl(principalKey(pr.owner, pr.actor).key, uid, allowSubscribe, opts.currentReads);
+    await provisioner.reissueAcl(principalKey(pr.owner, pr.actor).key, uid, allowSubscribe, currentReads && (async () => {
+      const current = await currentReads();
+      recorded = intersectReadLists(allowSubscribe, current); // the accepted write follows the last read
+      return current;
+    }));
+    if (currentReads && !recorded) throw new Error("provisionAgentDurables: this provisioner did not read the committed grant (currentReads)");
   }
   for (const role of taskRoles(opts.role, opts.capabilities)) await provisioner.provisionTaskQueue(role);
-  return allowSubscribe;
+  return recorded ?? allowSubscribe;
 }

@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { exportJWK, generateKeyPair } from "jose";
 import {
   ARTIFACT_CHUNK_MAX, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, EpEnvelopeError, confirmAttach, fetchArtifact, fetchArtifactTo, listArtifacts,
-  mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, principalKey, provisionAgentDurables, putArtifact, setupSpaceStreams,
+  mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, principalKey, provisionAgent, provisionAgentDurables, putArtifact, setupSpaceStreams,
 } from "@cotal-ai/core";
 import {
   DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey,
@@ -26,7 +26,7 @@ import { deriveOwnerForIdpSubject, findManagedActor, grantActor, grantManagedAct
 import { startDeliveryService, type DeliveryServiceHandle } from "../../delivery/src/index.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 
-const EXPECTED_CELLS = 28;
+const EXPECTED_CELLS = 32;
 const { check, finish, passed, failed } = createSuite();
 /** "ok" with the right content, or the exact refusal. Anything else, a timeout too, is neither. */
 const outcome = async (p: Promise<boolean>): Promise<string> => p.then((right) => right ? "ok" : "wrong content", (e: Error) =>
@@ -91,7 +91,7 @@ try {
   const target = (g: Agent) => ({ owner, actor: g.actor, lifecycleUid: g.uid });
   const narrow = (g: Agent) => provisioner!.narrowGrantedReads(target(g), () => committed(g));
   const recorded = async (g: Agent) => JSON.stringify(await provisioner!.aclForOwner(principalKey(owner, g.actor).key, g.uid));
-  const provision = (g: Agent, read: string[], durableMembership = true) =>
+  const provision = (g: Agent, read: string[], durableMembership = true): Promise<string[]> =>
     provisionAgentDurables(provisioner!, target(g), { subscribe: [], allowSubscribe: read, durableMembership, currentReads: async () => (await committed(g)).allowSubscribe });
   const enroll = async (actor: string, read: string[], durableMembership = true): Promise<Agent> => {
     const g = { actor, uid: mintLifecycleUid(), ...newActorToken() };
@@ -160,6 +160,16 @@ try {
   is("given back: narrowing does not open it again", await opens(ep), refused("fetch-begin"));
   await provision(worker, [channel, other]);
   is("provisioning does", await opens(ep), "ok");
+
+  grant(worker, [other]);
+  is("provisioning that asks for more than the grant returns what it recorded", `${await provision(worker, [channel, other])}, record ${await recorded(worker)}`, `${other}, record ${JSON.stringify([other])}`);
+  is("and the file is closed again", await opens(ep), refused("fetch-begin"));
+  const ignoring = { provisionDmInbox: async () => {}, provisionDlvInbox: async () => {}, commitAcl: async () => {}, reissueAcl: async () => {}, provisionTaskQueue: async () => {} };
+  const unread = await outcome(provisionAgentDurables(ignoring, target(worker), { allowSubscribe: [other], currentReads: async () => [other] }).then(() => true));
+  is("a provisioner that does not read the grant is refused", unread, "Error: provisionAgentDurables: this provisioner did not read the committed grant (currentReads)");
+  const fixed = { lifecycleUid: mintLifecycleUid(), allowSubscribe: [other], currentReads: async () => [other] };
+  is("a static credential takes no grant reader", await outcome(provisionAgent(ignoring, a.auth, newIdentity(), fixed).then(() => true)),
+    "Error: provisionAgent: currentReads is for an agent on a bearer; a static credential carries its own read list");
 
   // ---- one edit that takes, gives and splits a wildcard ----
   const wide = await enroll("wide", ["work.>"]);
