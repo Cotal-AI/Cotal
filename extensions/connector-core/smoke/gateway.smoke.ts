@@ -45,7 +45,9 @@ import { MeshAgent } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import { formatInjection } from "../src/control.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { ApprovalRequired, GATEWAY_ENDPOINT_TOOLS, GATEWAY_INSTRUCTIONS, GATEWAY_TOOLS, NameTaken, WAIT_REPORT_NOW, handleGatewayRequest, registerCotalGatewayTools, serveGatewayStdio, type GatewayConnection, type GatewayHost } from "../src/gateway.js";
+import { ApprovalRequired, GATEWAY_ENDPOINT_TOOLS, GATEWAY_INSTRUCTIONS, GATEWAY_READ_TOOLS, GATEWAY_TOOLS, NameTaken, WAIT_REPORT_NOW, handleGatewayRequest, registerCotalGatewayTools, serveGatewayStdio, type GatewayConnection, type GatewayHost } from "../src/gateway.js";
+import { isCotalPayloadExcludedTool } from "../src/event-payload-policy.js";
+import { checkGatewayReads, readToolOfferings } from "./_gateway-reads.js";
 import { DOCS_VERSION } from "../src/docs.js";
 import { REPLY_ETIQUETTE } from "../src/briefing.js";
 import { pickFreePort } from "./_free-port.js";
@@ -83,6 +85,7 @@ const configFor = (name: string): AgentConfig => {
   space: name.startsWith("overview_") ? "gatewayoverview" : space,
   name,
   ...(name === "overview_reader" ? { role: "overview_review" } : {}),
+  ...(name === "read_preview" ? { role: "read_preview_role" } : {}),
   servers: name.startsWith("severed") ? severedServers : servers,
   subscribe: [channel],
   allowSubscribe: [channel],
@@ -161,8 +164,11 @@ const host: GatewayHost = {
       throw new Error(`${name} did not connect`);
     }
     const tools = name === "http_manager_allowed" || name === "http_endpoint_restricted" ? managerTools
-      : name === "http_endpoint_allowed" ? endpointTools : undefined;
-    const conn = { id: randomUUID(), agent, config, ...(outcomes.has(name) ? { outcome: outcomes.get(name) } : {}), ...(tools ? { tools } : {}) };
+      : name === "http_endpoint_allowed" ? endpointTools : name.startsWith("read_auth_") ? managerTools
+        : name === "read_denied" ? GATEWAY_READ_TOOLS : undefined;
+    // The smoke uses the open broker for live inbox traffic and a stand-in for authenticated services.
+    const dispatchConfig = name.startsWith("read_auth_") ? { ...config, creds: "fixture", capabilities: name === "read_auth_allowed" ? ["run"] : [] } : config;
+    const conn = { id: randomUUID(), agent, config: dispatchConfig, ...(outcomes.has(name) ? { outcome: outcomes.get(name) } : {}), ...(tools ? { tools } : {}) };
     live.set(conn.id, { account, conn });
     return conn;
   },
@@ -210,7 +216,8 @@ const http = createServer(async (req, res) => {
     req, res, body: req.method === "POST" ? await readBody(req) : undefined,
     waitSeconds: WAIT, approvalHoldSeconds: 3, approvalResume: true, selection,
     ...(req.url === "/mcp-space" ? { space: true } : {}),
-    ...(req.url === "/mcp-manager" ? { tools: managerTools } : req.url === "/mcp-endpoints" ? { tools: endpointTools } : partialTools[req.url ?? ""] ? { tools: partialTools[req.url ?? ""] } : {}), ...(auth ? { auth } : {}),
+    ...(req.url === "/mcp-manager" ? { tools: managerTools } : req.url === "/mcp-endpoints" ? { tools: endpointTools } : partialTools[req.url ?? ""] ? { tools: partialTools[req.url ?? ""] } : {}),
+    ...readToolOfferings(req.url, managerTools), ...(auth ? { auth } : {}),
   });
 });
 const httpPort = await new Promise<number>((resolve) => http.listen(0, "127.0.0.1", () => resolve((http.address() as { port: number }).port)));
@@ -735,6 +742,9 @@ try {
 
   await overviewTools(a, b);
   await hostedOverviewTools(a);
+  await checkGatewayReads({ call, check, clientAt: (path, token = "tok-a") => clientFor(token, new URL(path, url)), live, sender: observer, sleep });
+  check("opt-in read results are excluded from the event payload rail", [...GATEWAY_READ_TOOLS].every((name) =>
+    isCotalPayloadExcludedTool(name) && isCotalPayloadExcludedTool(`mcp__cotal__${name}`)));
   opened.length = 0;
 
   // ---- the handler ----

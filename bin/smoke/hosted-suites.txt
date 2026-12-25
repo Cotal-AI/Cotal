@@ -29,6 +29,7 @@ smoke:user-home-census
 smoke:flag-inventory
 smoke:file-size
 smoke:function-length
+smoke:comment-history
 smoke:logic-port-boundary
 
 # A clean machine. `post-publish-install-probe` and `seat-installed-dist` pack a release and need the
