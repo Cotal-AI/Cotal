@@ -316,7 +316,6 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
       refreshCommands?.();
       if (!agentStart) { void agent.start().catch(() => {}); agentStart = agent.waitUntilConnected(MESH_READY_TIMEOUT_MS); }
       await agentStart;
-      await agent.waitUntilAgentEndpoint(MESH_READY_TIMEOUT_MS);
       if (driver.model) await agent.setModel(driver.model, config.variant).catch(() => {});
     },
     async publishIdle(): Promise<void> { await presence.safeStatus("idle"); },

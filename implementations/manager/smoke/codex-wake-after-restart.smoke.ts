@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { AGENT_ENDPOINT, CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams, type AgentHandle, type Runtime, type SpaceAuth } from "@cotal-ai/core";
+import { AGENT_ENDPOINT, CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams, type AgentHandle, type ControlReply, type EndpointReply, type Runtime, type SpaceAuth } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
@@ -90,7 +90,7 @@ const markedTurns = (launch: { recv: Row[] } | undefined, marker: string) => (la
   .filter((r) => (r.method === "turn/start" || r.method === "turn/steer") && (r.params?.input ?? []).some((i) => i.text?.includes(marker)))
   .map((r) => r.params?.threadId);
 
-type Mesh = { space: string; servers: string; auth: SpaceAuth; peer: CotalEndpoint; close: () => Promise<void> };
+type Mesh = { space: string; servers: string; auth: SpaceAuth; peer: CotalEndpoint; caller: CotalEndpoint; close: () => Promise<void> };
 async function openMesh(): Promise<Mesh> {
   const space = `codex-wake-${randomUUID().slice(0, 8)}`;
   const auth = await createSpaceAuth(space);
@@ -112,7 +112,16 @@ async function openMesh(): Promise<Mesh> {
     peer.on("error", () => {});
     await peer.start();
     closers.unshift(() => peer.stop());
-    return { space, servers: broker.servers, auth, peer, close };
+    const callerId = newIdentity(), callerUid = mintLifecycleUid();
+    const caller = new CotalEndpoint({
+      space, servers: broker.servers, creds: await mintCreds(auth, callerId, "agent-caller", { lifecycleUid: callerUid }), lifecycleUid: callerUid,
+      card: { id: callerId.id, name: "owner", kind: "endpoint" }, channels: [], consume: false,
+      registerPresence: false, watchPresence: false, watchChannels: false,
+    });
+    caller.on("error", () => {});
+    await caller.start();
+    closers.unshift(() => caller.stop());
+    return { space, servers: broker.servers, auth, peer, caller, close };
   } catch (error) {
     await close();
     throw error;
@@ -155,7 +164,7 @@ const newManager = (mesh: Mesh) => new Manager({ space: mesh.space, servers: mes
 const privateManager = (manager: Manager) => manager as unknown as {
   runtime: Runtime;
   agents: Map<string, { handle: AgentHandle }>;
-  opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<{ ok: boolean }>;
+  opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<ControlReply>;
 };
 const enableTestSupervise = (manager: Manager): void => {
   const internals = privateManager(manager);
@@ -183,13 +192,23 @@ async function permissionCommand(mesh: Mesh, seat: string, value: string): Promi
   const row = rosterRow(mesh, seat);
   const principal = row?.runtime && row.lifecycleUid ? { owner: DEV_OWNER, actor: row.card.id, uid: row.lifecycleUid, runtimeId: row.runtime.id } : undefined;
   if (!principal) return "unaddressable";
-  const queued = await mesh.peer.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command", authority: "owner",
-    args: { target: "command", name: "permissions", args: `approval-policy ${value}` }, deadlineMs: 15_000 }).catch(() => undefined);
+  let queued: EndpointReply | undefined;
+  for (const end = Date.now() + 20_000; Date.now() < end; await wait(50)) {
+    try {
+      queued = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command", authority: "owner",
+        args: { target: "command", name: "permissions", args: `approval-policy ${value}` }, deadlineMs: 15_000 });
+    } catch (error) { return `threw:${(error as Error).message}`; }
+    if (queued.ok || queued.error.code !== "unavailable" || queued.error.outcome !== "not-executed") break;
+  }
+  if (!queued) return "endpoint-not-ready";
   const id = queued?.ok ? (queued.data as { id?: unknown }).id : undefined;
   if (typeof id !== "string") return queued?.ok ? "no-id" : `${queued?.error.code ?? "threw"}`;
   for (const end = Date.now() + 20_000; Date.now() < end; await wait(50)) {
-    const read = await mesh.peer.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command-state", authority: "owner", args: { id }, deadlineMs: 15_000 }).catch(() => undefined);
-    if (!read?.ok) return `${read?.error.code ?? "threw"}`;
+    let read: EndpointReply;
+    try {
+      read = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command-state", authority: "owner", args: { id }, deadlineMs: 15_000 });
+    } catch (error) { return `threw:${(error as Error).message}`; }
+    if (!read.ok) return `${read.error.code}/${read.error.outcome ?? "-"}`;
     const state = read.data as { state: { kind: string; code?: string } };
     if (state.state.kind !== "queued" && state.state.kind !== "taken") return state.state.code ? `${state.state.kind}/${state.state.code}` : state.state.kind;
   }
@@ -347,15 +366,17 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
       { stopOk: stopped?.ok ?? false, code: stopped?.code ?? (stopped?.ok ? "ok" : "none") });
     let restart: Awaited<ReturnType<Manager["startAgent"]>> | undefined;
     if (stopAccepted === true) {
-      for (const end = Date.now() + 40_000; Date.now() < end; await wait(100)) {
-        restart = await manager.startAgent({ name: seat, agent: "codex", events: false,
-          fixedOptions: { "approval-policy": ["never", "on-request"] },
-          ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) });
-        if (restart.ok) break;
-      }
+      await beforeHandle?.waitForExit?.();
+      await until(() => !privateManager(manager).agents.has(seat), 40_000);
+      restart = await manager.startAgent({ name: seat, agent: "codex", events: false,
+        fixedOptions: { "approval-policy": ["never", "on-request"] },
+        ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) });
     }
     const relaunched = restart?.ok === true
-      && await until(() => rosterRow(mesh, seat)?.status === "idle" && rosterRow(mesh, seat)?.runtime?.id !== beforeRuntime, 40_000);
+      && await until(() => {
+        const row = rosterRow(mesh, seat), runtimeId = row?.runtime?.id;
+        return row?.status === "idle" && beforeRuntime !== undefined && runtimeId !== undefined && runtimeId !== beforeRuntime;
+      }, 40_000);
     const freshRow = rosterRow(mesh, seat);
     const freshMarker = `FRESH_${seat}`;
     if (freshRow) await mesh.peer.unicastAttributed(freshRow.card.id, freshMarker);

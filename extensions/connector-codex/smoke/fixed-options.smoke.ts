@@ -373,6 +373,7 @@ try {
       writeFileSync(outcome === "unapplied" ? `${LOG}.refuse-settings` : `${LOG}.ambiguous-settings`, "");
       const before = updates().length;
       const state = await runCommand(createCommandLane(commands, () => {}), "approval-policy on-request");
+      await driver.listSkills();
       const after = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
       const approval = after.ok && after.data.supported ? after.data.options.find((option) => option.id === "approval-policy") : undefined;
       check(`a permissions command answered after ${outcome === "unapplied" ? "no application" : "application"} stays unknown and unsettled`,
