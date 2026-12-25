@@ -11,7 +11,7 @@
  *  - corrupt manifest → `--reset` quarantines + rebuilds; connectors still on disk → `--repair` rebuilds
  *  - truncated authority never resurrects a removed connector (backup union)
  *  - operator-installed official entry reconciled to running generation on upgrade; semver fail-loud
- *  - a forged `COTAL_EXT_SEEDING` gets no seed-child treatment
+ *  - `COTAL_EXT_SEEDING`, which older releases set for their seed child, has no effect on an add
  *  - stale pending children recover, while live or unprovable identities block
  *  - concurrent first boots do not collide or falsely report "interrupted"
  *  - the binary invoked through a bin SYMLINK (how every global install runs) still resolves its
@@ -170,7 +170,7 @@ try {
     const passed = unit.passed + result.results.reduce((sum, row) => sum + row.cells, 0);
     // Manifest repair, partial-tear repair, and store cleanup test permissions only as non-root.
     const permissionChecks = process.getuid && process.getuid() !== 0 ? 6 : 0;
-    const expected = (process.platform === "win32" ? 139 : process.platform === "linux" ? 268 : 262) + permissionChecks;
+    const expected = (process.platform === "win32" ? 138 : process.platform === "linux" ? 284 : 269) + permissionChecks;
     if (passed !== expected) throw new Error(`seed smoke: expected ${expected} checks, observed ${passed}`);
     console.log(`seed smoke: ${passed} passed, 0 failed`);
     emitSentinel({ passed, failed: 0 });

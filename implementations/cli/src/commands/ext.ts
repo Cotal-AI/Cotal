@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve, relative, sep } from "node:path";
 import { registry, type Command, type Connector, type Extension, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import { CommandFailure, RESERVED_CONNECTOR_NAMES, beginExtensionNpmMutation, bindExtensionPeers, cacheExtensionServiceMetadata, cacheServicePreset, cacheCommand, cacheConnector, cacheExtension, cacheLocalProcess, cmdSpawnSpec, extensionLocalProcesses, extensionPackageDir, extensionProvides, extensionsDir, extensionsManifestPath, importExtensionEntry, installedExtensionPackage, loadExtensionsManifest, loadMeshes, localProcessPath, parsePid, probeLiveness, providedWords, jsonFlag, plainFlag, presentationOf, provenance, saveExtensionsManifest, seededCommandsMismatch, writeResult, type InstalledExtension, type InstalledExtensionPackage, type LocalProcess, type LocalProcessContext, type Presentation, type Report, type ServicePreset } from "@cotal-ai/workspace";
@@ -16,14 +16,13 @@ import { readUpdatePending } from "../lib/update-pending.js";
 import { offlineRemovalNeedsCache } from "../lib/extension-remove-cache.js";
 import { leaveOutUnusedPrograms } from "../lib/unused-programs.js";
 import { assertSeedRemovalIdle, runSeed } from "../seed/reconcile.js";
-import { assertStageVerifier, createExtensionScratch, stageExtensions } from "../lib/extension-stage.js";
-import { connectorConfigDir, connectorInventoryOrigin, copyConnectorTree, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, startUpdatePart, withConnectorWrite } from "@cotal-ai/workspace";
+import { assertStageVerifier, refuseLinkedExtensions, stageExtensions } from "../lib/extension-stage.js";
+import { connectorConfigDir, connectorInventoryOrigin, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, startUpdatePart, withConnectorWrite } from "@cotal-ai/workspace";
 import { extensionInventoryNote } from "../lib/version.js";
 import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, ExtensionLoadError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
 import { displayCmd, displayRemedy, selfArgv } from "../lib/self-exec.js";
-import { spawnSync } from "node:child_process";
-import { isAuthenticSeedChild, markSeedChildLive, clearChildMarker } from "../seed/lock.js";
-import { cliVersion, seedStoreDir } from "../seed/paths.js";
+import type { InterruptSignal } from "../lib/interrupt-notice.js";
+import { cliVersion } from "../seed/paths.js";
 import { localDiagnostic } from "../telemetry.js";
 import { archiveDigests, archiveMatchesIntegrity, releaseArchiveMetadata } from "../lib/release-archive.js";
 import { runNpm, runNpmAsync, STRICT_SEMVER } from "./update-process.js";
@@ -109,11 +108,15 @@ export async function ext(args: ParsedArgs): Promise<void> {
       throw new Error("internal update extension replay requires its parent to own the extension update pass");
     return addExtension(rest[1], rest[0], true).catch(exitOnInterruptedAdd);
   }
-  if (sub === "__stage-verify" && rest.length === 6) {
-    const [pkg, spec, ownerConfig, nonce, parent, source] = rest as [string, string, string, string, string, string];
+  if (sub === "__stage-verify" && rest.length >= 6 && rest.length % 2 === 0) {
+    const [pkg, spec, ownerConfig, nonce, parent, source, ...more] = rest as [string, string, string, string, string, string, ...string[]];
     assertStageVerifier(Number(parent), ownerConfig, nonce);
-    const lines = await verifyCandidate(pkg, spec, extensionsDir(), loadExtensionsManifest().extensions, source === "seeded", false, console.error);
-    for (const line of lines) console.log(line);
+    for (const packages = [pkg, spec, ...more]; packages.length;) {
+      const [name, from] = packages.splice(0, 2) as [string, string];
+      // The parent links every package again after this, and is the one that names an absent package.
+      const lines = await verifyCandidate(name, from, extensionsDir(), loadExtensionsManifest().extensions, source === "seeded", () => {});
+      for (const line of lines) console.log(line);
+    }
     return;
   }
   if (sub === "remove") return remove(rest[0]!);
@@ -170,7 +173,8 @@ async function runExtensionNpm(npm: ReturnType<typeof npmInvocation>, prefix: st
         try { process.kill(-pid, signal); } catch { /* npm's process group may have already exited */ }
       };
       const onInt = () => forward("SIGINT"), onTerm = () => forward("SIGTERM");
-      process.on("SIGINT", onInt); process.on("SIGTERM", onTerm);
+      // Ahead of the running command's own handler, which can exit at once and would leave npm behind.
+      process.prependListener("SIGINT", onInt); process.prependListener("SIGTERM", onTerm);
       stopForwarding = () => { process.off("SIGINT", onInt); process.off("SIGTERM", onTerm); };
     }
     let spawnError = "";
@@ -225,25 +229,25 @@ interface ExtensionNpmResult { status: number | null; output: string; scrub?: (t
  * directory is gone has no links to keep. `note` reports it with the command that reinstalls it and
  * the one that drops its entry, and the entry stays in the manifest. The reinstall command names a
  * third-party package's spec as a placeholder, because a recorded spec can be a URL that carries a
- * credential. */
-function linkExtensionPeers(recorded: readonly InstalledExtension[], operationPkg: string, note: (line: string) => void, candidate = false, operationMetadata?: InstalledExtensionPackage): void {
+ * credential. `live` is the installed prefix a stage is going to replace, which a note names instead. */
+function linkExtensionPeers(recorded: readonly InstalledExtension[], operationPkg: string, note: (line: string) => void,
+  { candidate = false, operationMetadata, live, quiet = false }: { candidate?: boolean; operationMetadata?: InstalledExtensionPackage; live?: string; quiet?: boolean } = {}): void {
   const onAbsent = (owner: string): void => {
     // Only a recorded package is skipped: the binder never skips the operation's own.
     const entry = recorded.find((e) => e.pkg === owner)!;
     const reinstall = entry.source === "seeded" ? "cotal ext seed --repair" : "cotal ext add <original-spec>";
-    note(c.yellow(`! ${owner} is in the extensions manifest but not installed at ${extensionPackageDir(owner)}, so its shared peers were not linked`) +
+    note(c.yellow(`! ${owner} is in the extensions manifest but not installed at ${live === undefined ? extensionPackageDir(owner) : join(live, "node_modules", owner)}, so its shared peers were not linked`) +
       c.dim(` - \`${reinstall}\` reinstalls it, or \`cotal ext remove ${shellWord(owner)}\` drops the entry`));
   };
   const owners = [...recorded.map((entry) => entry.pkg), ...(candidate ? [operationPkg] : [])];
   for (const link of bindExtensionPeers(owners, operationPkg, { force: true, onAbsent, operationMetadata }))
-    provenance.wrote(`${link.peer} link (${link.owner} → this CLI's copy)`, link.destination);
+    if (!quiet) provenance.wrote(`${link.peer} link (${link.owner} → this CLI's copy)`, link.destination);
 }
 
 /** `cotal ext add <spec>`: install one extension into the operator prefix and record what it provides.
  *  `announce` takes the closing `✓ added` line; `cotal setup` sends it to stderr when stdout carries
  *  a result. A signal during the add rolls it back and throws {@link ExtensionAddInterrupted}. */
 export async function addExtension(spec: string, expectedPkg?: string, borrowMutation = false, announce: (line: string) => void = console.log): Promise<void> {
-  // A seed child writes its parent's working copy; any other add writes its own, published at the end.
   return withConnectorWrite(() => addExtensionOnCopy(spec, expectedPkg, borrowMutation, announce));
 }
 
@@ -258,20 +262,10 @@ async function addExtensionOnCopy(spec: string, expectedPkg: string | undefined,
   const pkg = packageNameFromSpec(resolved, isPath);
   if (expectedPkg !== undefined && pkg !== expectedPkg)
     throw new Error(`recorded extension ${expectedPkg} now resolves to ${pkg} from spec "${spec}" - refusing to install a different package`);
-  // A seed child runs UNDER the reconcile's mutation lock (its parent already holds it for the whole
-  // run); claiming again would deadlock against the parent's live PID. It skips the claim, records a
-  // liveness marker (so a post-crash repair won't race it), and stamps its entry `source:"seeded"`.
-  // Authenticated: only an `ext add` whose marker matches the LIVE reconcile lock AND whose spec is a
-  // staged official-connector path qualifies — a forged `COTAL_EXT_SEEDING` can't skip the lock.
-  const seeding = isAuthenticSeedChild() && isPath && resolved.startsWith(seedStoreDir() + sep);
-  const releaseMutation = seeding
-    ? () => {}
-    : claimExtensionMutation(borrowMutation ? { borrowUpdateParent: process.ppid } : {});
-  // Upgrade the parent's pending marker to a live one carrying this child's PID, as the first act — so
-  // a repair after a parent SIGKILL sees the exact orphan identity and refuses to race it.
-  if (seeding) markSeedChildLive(process.env.COTAL_EXT_SEEDING as string, Number(process.env.COTAL_EXT_SEEDING_PARENT));
+  const releaseMutation = claimExtensionMutation(borrowMutation ? { borrowUpdateParent: process.ppid } : {});
   try {
-    if (seeding || expectedPkg !== undefined) {
+    if (expectedPkg !== undefined) {
+      refuseLinkedExtensions();
       mkdirSync(dir, { recursive: true, mode: 0o755 });
       if (!existsSync(join(dir, "package.json"))) {
         // `wx`: a dangling link at the name passes the check above, and must not be followed.
@@ -279,17 +273,13 @@ async function addExtensionOnCopy(spec: string, expectedPkg: string | undefined,
         provenance.wrote("extensions prefix", join(dir, "package.json"));
       }
     }
-    if (seeding) await addTransaction(pkg, resolved, expectedPkg, true, announce);
-    else {
-      // Official registry releases can be pinned out of lockstep and reconciled by update.
-      const selector = resolved.slice(pkg.length + 1);
-      const officialRelease = !isPath && pkg.startsWith("@cotal-ai/") && /^[a-z0-9._~^*<>=|+ -]*$/i.test(selector)
-        && !/\.(?:tgz|tar(?:\.gz)?)$/i.test(selector);
-      await installExtensionSet([{ pkg, spec: resolved }], announce, { checkCorePeer: expectedPkg === undefined && !officialRelease,
-        ...(isPath ? { localOperand: spec } : {}), verifyOfflineReleases: borrowMutation });
-    }
+    // Official registry releases can be pinned out of lockstep and reconciled by update.
+    const selector = resolved.slice(pkg.length + 1);
+    const officialRelease = !isPath && pkg.startsWith("@cotal-ai/") && /^[a-z0-9._~^*<>=|+ -]*$/i.test(selector)
+      && !/\.(?:tgz|tar(?:\.gz)?)$/i.test(selector);
+    await installExtensionSet([{ pkg, spec: resolved }], announce, { checkCorePeer: expectedPkg === undefined && !officialRelease,
+      ...(isPath ? { localOperand: spec } : {}), verifyOfflineReleases: borrowMutation });
   } finally {
-    if (seeding) clearChildMarker();
     releaseMutation();
   }
 }
@@ -429,11 +419,34 @@ function dropForeignLockEntries(lock: { packages?: Record<string, { extraneous?:
   }
 }
 
+/** Why an installed package without its entry file is refused. For a package added from a local path (`operand`), it
+ *  also names the commands that check the package and add it again. */
+function missingEntryReason(pkg: string, entry: string, operand: string | undefined): string {
+  const path = codeSpan(`./${oneLine(entry.split(sep).join("/"))}`);
+  const message = `the installed npm package ${oneLine(pkg)} is missing its entry ${path}.`;
+  if (operand === undefined) return message;
+  const word = oneLine(operand) !== operand ? undefined : process.platform === "win32" ? windowsShellWord(operand) : shellWord(operand);
+  const pack = codeSpan(`npm pack --dry-run ${word ?? "<local-path>"}`);
+  const retry = codeSpan(`${displayCmd()} ext add ${word ?? "<local-path>"}`);
+  return `${message} Check the package with ${pack}, then include the entry in \`files\` or generate it before rerunning ${retry}.`;
+}
+
+interface ExtensionSetOptions {
+  readonly isolate?: boolean;
+  readonly localOperand?: string;
+  readonly offline?: true;
+  readonly checkCorePeer?: boolean;
+  readonly automatic?: true;
+  readonly verifyOfflineReleases?: boolean;
+  /** A connector seed: npm runs in its own process group on Linux, and the steps are printed only if one fails. */
+  readonly seeding?: true;
+}
+
 /** Install a verified set off-line from readers, then promote its complete prefix once. Caller owns writer. */
 export async function installExtensionSet(
   requests: readonly ExtensionInstallRequest[],
   announce: (line: string) => void = console.error,
-  opts?: { isolate?: boolean; localOperand?: string; offline?: true; checkCorePeer?: boolean; automatic?: true; verifyOfflineReleases?: boolean },
+  opts?: ExtensionSetOptions,
 ): Promise<void> {
   if (!requests.length) return;
   // Inside an add, remove or seed this joins that write's copy; called alone (offline update) it writes its own.
@@ -443,7 +456,7 @@ export async function installExtensionSet(
 async function installExtensionSetOnCopy(
   requests: readonly ExtensionInstallRequest[],
   announce: (line: string) => void,
-  opts?: { isolate?: boolean; localOperand?: string; offline?: true; checkCorePeer?: boolean; automatic?: true; verifyOfflineReleases?: boolean },
+  opts?: ExtensionSetOptions,
 ): Promise<void> {
   const ownerConfig = connectorConfigDir();
   const owner = inspectLock(join(ownerConfig, ".extensions.lock"));
@@ -453,8 +466,8 @@ async function installExtensionSetOnCopy(
   const closing: string[] = [];
   let endVerify = (): void => {};
   const originalConfig = process.env.XDG_CONFIG_HOME;
-  let interrupted = false;
-  const interrupt = (): void => { interrupted = true; };
+  let interrupted: InterruptSignal | undefined;
+  const interrupt = (signal: InterruptSignal): void => { interrupted ??= signal; };
   process.on("SIGINT", interrupt); process.on("SIGTERM", interrupt);
   try {
     // npm reads installed package paths physically. Use that spelling for its prefix and local file specs.
@@ -495,14 +508,14 @@ async function installExtensionSetOnCopy(
     }
     const mutationPath = extensionNpmMutationPath();
     const { offline, archives } = await cachedUpdateArchives(stage.config, requests, opts?.offline === true, opts?.verifyOfflineReleases === true)
-      .finally(() => { if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg); });
+      .finally(() => { if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg, interrupted); });
     const specs = requests.map(({ pkg, spec }) => archives.get(pkg)?.path ?? (isPathSpec(spec) ? realpathSync(spec) : spec));
     // npm's own update notifier can query the registry even in offline mode.
     const registryFlags = offline ? cacheOnly : opts?.automatic ? ["--update-notifier=false"] : [];
-    const result = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", ...registryFlags, ...specs], npmPrefix);
+    const result = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", ...registryFlags, ...specs], npmPrefix, opts?.seeding === true);
     const pendingMutation = existsSync(mutationPath);
     if (pendingMutation) stage.retain();
-    if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg);
+    if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg, interrupted);
     if (result.status !== 0) {
       const localFailure = opts?.localOperand === undefined ? undefined : localTarballFailure(result.output, npmPrefix, requests[0]!, opts.localOperand);
       const stopped = result.status !== null && !pendingMutation;
@@ -532,36 +545,33 @@ async function installExtensionSetOnCopy(
       if (opts?.checkCorePeer) assertExtensionCorePeer(request.pkg, meta.peerDependencies?.["@cotal-ai/core"]);
       const dir = extensionPackageDir(request.pkg);
       const entry = resolveExtensionEntry(dir, meta);
-      if (!existsSync(entry)) {
-        const path = codeSpan(`./${oneLine(relative(dir, entry).split(sep).join("/"))}`);
-        const message = `the installed npm package ${oneLine(request.pkg)} is missing its entry ${path}.`;
-        const operand = opts?.localOperand;
-        if (operand === undefined) throw new Error(message);
-        const word = oneLine(operand) !== operand ? undefined : process.platform === "win32" ? windowsShellWord(operand) : shellWord(operand);
-        const pack = codeSpan(`npm pack --dry-run ${word ?? "<local-path>"}`);
-        const retry = codeSpan(`${displayCmd()} ext add ${word ?? "<local-path>"}`);
-        throw new Error(`${message} Check the package with ${pack}, then include the entry in \`files\` or generate it before rerunning ${retry}.`);
-      }
+      if (!existsSync(entry)) throw new Error(missingEntryReason(request.pkg, relative(dir, entry), opts?.localOperand));
     }
     const invocation = requests.length > 1 || opts?.isolate ? selfArgv() : undefined;
     endVerify = startUpdatePart("reconcile-verify");
-    for (const request of requests) {
+    // The shipped built-ins share one process. Every other package is imported in its own.
+    const builtIns = requests.filter((request) => request.source === "seeded");
+    const groups = invocation === undefined ? requests.map((request) => [request])
+      : [...(builtIns.length ? [builtIns] : []), ...requests.filter((request) => request.source !== "seeded").map((request) => [request])];
+    for (const [first, ...more] of groups as [ExtensionInstallRequest, ...ExtensionInstallRequest[]][]) {
       if (!invocation) {
-        closing.push(...await verifyCandidate(request.pkg, request.spec, stage.prefix, loadExtensionsManifest().extensions, request.source === "seeded", false, console.error));
+        closing.push(...await verifyCandidate(first.pkg, first.spec, stage.prefix, loadExtensionsManifest().extensions, first.source === "seeded", console.error));
         continue;
       }
       const [file, ...argv] = invocation;
-      const child = spawnSync(file!, [...argv, "ext", "__stage-verify", request.pkg, request.spec, ownerConfig, owner.owner.nonce, String(process.pid), request.source ?? "operator"], {
+      const child = spawnSync(file!, [...argv, "ext", "__stage-verify", first.pkg, first.spec, ownerConfig, owner.owner.nonce, String(process.pid), first.source ?? "operator",
+        ...more.flatMap(({ pkg, spec }) => [pkg, spec])], {
         encoding: "utf8", env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, windowsHide: true,
       });
-      if (child.stderr) process.stderr.write(child.stderr);
-      if (child.status !== 0) throw new Error(`extension set verification failed for ${request.pkg}: ${child.stderr || child.error?.message || child.status}`);
+      if (child.stderr && opts?.seeding !== true) process.stderr.write(child.stderr);
+      if (child.status !== 0) throw new Error(opts?.seeding ? verifierFailure(child) :
+        `extension set verification failed for ${[first, ...more].map(({ pkg }) => pkg).join(", ")}: ${child.stderr || child.error?.message || child.status}`);
       if (child.stdout) closing.push(child.stdout.trimEnd());
     }
     endVerify();
     // The verifiers wrote one complete inventory inside the stage. Rebind every retained package,
     // including packages not changed by this pass, just as each former individual add did.
-    linkExtensionPeers(loadExtensionsManifest().extensions, requests[0]!.pkg, console.error);
+    linkExtensionPeers(loadExtensionsManifest().extensions, requests[0]!.pkg, console.error, { live: join(ownerConfig, "extensions"), quiet: opts?.seeding === true });
     for (const name of ["package.json", "package-lock.json"]) {
       const path = join(stage.prefix, name);
       if (!existsSync(path)) continue;
@@ -579,7 +589,9 @@ async function installExtensionSetOnCopy(
     saveExtensionsManifest({ extensions: ordered });
     if (originalConfig === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = originalConfig;
-    if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg);
+    // A verifier blocks the event loop, so a signal that arrived meanwhile is dispatched only here.
+    for (let turn = 0; turn < 2; turn++) await new Promise((resolve) => setImmediate(resolve));
+    if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg, interrupted);
     stage.promote();
     for (const line of closing) announce(line);
   } finally {
@@ -591,11 +603,25 @@ async function installExtensionSetOnCopy(
   }
 }
 
-/** An `ext add` stopped by SIGINT or SIGTERM. `addExtension` throws it once the prefix and manifest
- *  are back as they were and its lock is released. */
+/** Why a seed's verifier failed. It writes its progress and then its `✗` failure to stderr: the progress is
+ *  relayed as progress and the failure is the reason. A verifier that printed no failure is described by its
+ *  last lines, or by how it ended. */
+function verifierFailure(r: SpawnSyncReturns<string>): string {
+  const plain = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
+  const lines = `${r.stderr ?? ""}`.trimEnd().split("\n");
+  const at = lines.findLastIndex((line) => plain(line).startsWith("✗ "));
+  if (at < 0) {
+    const tail = lines.slice(-8).join("\n").trim();
+    return tail || (r.error?.message ?? (r.signal ? `the connector verifier ended on ${r.signal}` : `the connector verifier exited with status ${r.status}`));
+  }
+  if (at > 0) process.stderr.write(`${lines.slice(0, at).join("\n")}\n`);
+  return plain(lines.slice(at).join("\n")).slice(2);
+}
+
+/** An extension install stopped by SIGINT or SIGTERM, thrown once the prefix and manifest are back as they were. */
 export class ExtensionAddInterrupted extends Error {
   override readonly name = "ExtensionAddInterrupted";
-  constructor(readonly pkg: string) {
+  constructor(readonly pkg: string, readonly signal: InterruptSignal) {
     super(`adding ${pkg} was interrupted, so the extensions are as they were before it`);
   }
 }
@@ -607,141 +633,10 @@ export function exitOnInterruptedAdd(e: unknown): void {
   process.exitCode = 130;
 }
 
-/** Node's native `cpSync` (seen on 22.23 and 24.22) will not copy a symlink onto a symlink the
- *  destination already has, whatever `force` says: it throws EEXIST naming the parent directory. A
- *  staged add often carries a `.bin` link the prefix already holds, so remove each destination link
- *  the promotion is about to replace. */
-function unlinkReplacedLinks(src: string, dest: string): void {
-  for (const entry of readdirSync(src, { withFileTypes: true })) {
-    const target = join(dest, entry.name);
-    const existing = lstatSync(target, { throwIfNoEntry: false });
-    if (entry.isSymbolicLink() && existing?.isSymbolicLink()) unlinkSync(target);
-    else if (entry.isDirectory() && existing?.isDirectory()) unlinkReplacedLinks(join(src, entry.name), target);
-  }
-}
-
-/** One add as a transaction over the prefix and its manifest: a failed or interrupted add leaves both
- *  as they were, and the add is announced only once it has committed. */
-async function addTransaction(pkg: string, resolved: string, expectedPkg: string | undefined, seeding: boolean, announce: (line: string) => void): Promise<void> {
-  const liveDir = extensionsDir();
-  // Validate/read workstation state before npm can mutate the prefix; this snapshot also drives the
-  // final replacement entry so the manifest and installed tree commit as one logical transaction.
-  const manifest = loadExtensionsManifest();
-  // npm installs in-place and may replace the package plus shared dependency/lock state before we
-  // can validate it. A failed update must restore the previously working prefix byte-for-byte.
-  const updating = manifest.extensions.some((entry) => entry.pkg === pkg) || existsSync(extensionPackageDir(pkg));
-  const staging = !seeding && expectedPkg === undefined && !updating && !existsSync(extensionPackageDir(pkg));
-  const rollbackRoot = updating ? createExtensionScratch(dirname(liveDir), "rollback") : undefined;
-  const stageRoot = staging ? createExtensionScratch(dirname(liveDir), "stage") : undefined;
-  const rollbackDir = rollbackRoot ? join(rollbackRoot, "extensions") : undefined;
-  const stageDir = stageRoot ? join(stageRoot, "cotal", "extensions") : undefined;
-  if (stageDir) {
-    mkdirSync(stageDir, { recursive: true, mode: 0o755 });
-    writeFileSync(join(stageDir, "package.json"), `${JSON.stringify({ name: "cotal-extensions", private: true }, null, 2)}\n`);
-  }
-  if (rollbackDir) {
-    // Snapshot beside the prefix (same filesystem), preserving npm's relative symlinks verbatim.
-    // npm mutates the live tree; rollback removes it and atomically renames this snapshot back.
-    try { copyConnectorTree(liveDir, rollbackDir); }
-    catch (error) {
-      if (process.platform === "win32") try { rmSync(rollbackRoot!, { recursive: true, force: true }); }
-      catch { /* Preserve the original snapshot failure. */ }
-      throw error;
-    }
-    // npm otherwise treats a same-spec/same-version re-add as already current, even when the
-    // installed files are stale or damaged. Remove only the disposable copy's package so install
-    // must materialize it again; the untouched snapshot remains the rollback source.
-    rmSync(extensionPackageDir(pkg), { recursive: true, force: true });
-  }
-
-  const configHome = process.env.XDG_CONFIG_HOME;
-  let interrupted = false;
-  const interrupt = (): void => {
-    interrupted = true;
-  };
-  process.once("SIGINT", interrupt);
-  process.once("SIGTERM", interrupt);
-  let added: string[];
-  try {
-    // The existing writer lock remains held while workspace helpers resolve into the stage.
-    if (stageRoot) process.env.XDG_CONFIG_HOME = stageRoot;
-    try {
-      added = await installCandidate(pkg, resolved, stageDir ?? liveDir, manifest.extensions, seeding, stageDir !== undefined, announce);
-    } finally {
-      if (configHome === undefined) delete process.env.XDG_CONFIG_HOME;
-      else process.env.XDG_CONFIG_HOME = configHome;
-    }
-    if (interrupted) throw new ExtensionAddInterrupted(pkg);
-    if (stageDir) {
-      // npm records local specs relative to its prefix. Preserve their meaning after promotion.
-      type NpmMetadata = { dependencies?: Record<string, string>; packages?: Record<string, { dependencies?: Record<string, string> }> };
-      const metadata = (file: string, base = stageDir): NpmMetadata => JSON.parse(readFileSync(file, "utf8"), (_key, value: unknown) =>
-        typeof value === "string" && value.startsWith("file:") ? "file:" + resolve(base, value.slice(5)) : value);
-      const livePackage = metadata(join(liveDir, "package.json"), liveDir);
-      const stagedPackage = metadata(join(stageDir, "package.json"));
-      const dependencies = { ...livePackage.dependencies, ...stagedPackage.dependencies };
-      const lockPath = join(liveDir, "package-lock.json");
-      const liveLock = existsSync(lockPath) ? metadata(lockPath, liveDir) : {};
-      const stagedLock = metadata(join(stageDir, "package-lock.json"));
-      unlinkReplacedLinks(join(stageDir, "node_modules"), join(liveDir, "node_modules"));
-      copyConnectorTree(join(stageDir, "node_modules"), join(liveDir, "node_modules"));
-      writeFileSync(join(liveDir, "package.json"), JSON.stringify({ ...livePackage, dependencies }, null, 2) + "\n");
-      writeFileSync(lockPath, JSON.stringify({ ...liveLock, ...stagedLock,
-        packages: { ...liveLock.packages, ...stagedLock.packages, "": { ...stagedLock.packages?.[""], dependencies } },
-      }, null, 2) + "\n");
-      copyFileSync(join(stageDir, "extensions.json"), extensionsManifestPath());
-      rmSync(stageRoot!, { recursive: true, force: true });
-    }
-  } catch (e) {
-    // Nothing has committed: put the prefix back the way the add found it.
-    // A retained npm marker means the prefix may still have a writer. Do not roll it back underneath it.
-    if (existsSync(extensionNpmMutationPath())) throw e;
-    if (rollbackDir) {
-      rmSync(liveDir, { recursive: true, force: true });
-      renameSync(rollbackDir, liveDir);
-      rmSync(rollbackRoot!, { recursive: true, force: true });
-    } else if (stageRoot) {
-      rmSync(stageRoot, { recursive: true, force: true });
-    } else {
-      await npm(["remove", "--no-audit", "--no-fund", "--install-links", pkg], liveDir, seeding);
-      linkExtensionPeers(manifest.extensions, pkg, announce);
-    }
-    throw interrupted ? new ExtensionAddInterrupted(pkg) : e;
-  } finally {
-    process.removeListener("SIGINT", interrupt);
-    process.removeListener("SIGTERM", interrupt);
-  }
-  for (const line of added) announce(line);
-  if (!rollbackRoot) return;
-  // The add has committed, so a snapshot that cannot be removed is left over, not a failed add.
-  try {
-    rmSync(rollbackRoot, { recursive: true, force: true });
-  } catch (e) {
-    console.error(c.yellow(`! could not remove the previous copy of the extensions at ${rollbackRoot} (${(e as Error).message}); remove it by hand`));
-  }
-}
-
-/** Installs `resolved` into the prefix at `dir`, checks what it registers against the `recorded`
- *  extensions and records it in that prefix's manifest. `staged`: `dir` is a fresh stage, which holds
- *  no other extension. `note` takes warnings as they happen; the returned lines announce the add, for
- *  the caller to print once it has committed. */
-async function installCandidate(pkg: string, resolved: string, dir: string, recorded: readonly InstalledExtension[], seeding: boolean, staged: boolean, note: (line: string) => void): Promise<string[]> {
-  console.error(c.dim(`installing ${resolved} into ${dir} …`));
-  // --install-links: a file:/path spec is COPIED into the prefix, not symlinked — a symlink's
-  // realpath would escape the prefix and Node could no longer resolve the linked core from it.
-  // Match the batch install: npm reads the tree by its physical path. A linked prefix can leave
-  // lock entries pointing back to this copy after the next connector write replaces it.
-  const spec = isPathSpec(resolved) ? realpathSync(resolved) : resolved;
-  const r = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", spec], realpathSync(dir), seeding);
-  if (r.status !== 0) {
-    const reason = (await import("./update-release.js")).npmRegistryFailure(r.output);
-    fail(pkg, `npm install failed: ${npmInstallFailure(r.output, r.scrub, reason)}`);
-  }
-
-  return verifyCandidate(pkg, resolved, dir, recorded, seeding, staged, note);
-}
-
-async function verifyCandidate(pkg: string, resolved: string, dir: string, recorded: readonly InstalledExtension[], seeding: boolean, staged: boolean, note: (line: string) => void): Promise<string[]> {
+/** Check what npm installed for `pkg` in the prefix at `dir`, import it, compare what it registers with the
+ *  `recorded` extensions and record it in that prefix's manifest. `note` takes warnings as they happen.
+ *  The returned lines announce the add, for the caller to print once it has committed. */
+async function verifyCandidate(pkg: string, resolved: string, dir: string, recorded: readonly InstalledExtension[], seeding: boolean, note: (line: string) => void): Promise<string[]> {
   // The spec's package must now be a prefix dependency — anything else is a failed install.
   let deps: Record<string, string>;
   try {
@@ -768,7 +663,7 @@ async function verifyCandidate(pkg: string, resolved: string, dir: string, recor
   // npm mutates the shared prefix, so restore every package's private shared-peer links, not only
   // the candidate's. All extensions resolve the exact same host package instances.
   try {
-    linkExtensionPeers(staged ? [] : recorded.filter((entry) => entry.pkg !== pkg), pkg, note, true, pkgMeta);
+    linkExtensionPeers(recorded.filter((entry) => entry.pkg !== pkg), pkg, note, { candidate: true, operationMetadata: pkgMeta });
   } catch (e) {
     fail(pkg, (e as Error).message);
   }

@@ -1347,7 +1347,7 @@ other one has finished.
 ### Connector seeding [#built-in-connectors-are-seeded-extensions]
 
 The first-party agent connectors (`claude`, `opencode`, `codex`, `hermes`, `jcode`, `pi`) are not compiled into
-the binary. They are seeded on first run through the **same** `ext add` path a third party uses, and
+the binary. They are seeded on first run through the same install code as `ext add`, all of them in one npm run, and
 appear in `cotal ext list` like any other extension. So you can remove one you do not want
 (`cotal ext remove @cotal-ai/connector-hermes`), and a deliberately-removed connector STAYS removed
 across upgrades. `cotal ext add <your-package>` adds a third-party connector the same way. The web
@@ -1362,7 +1362,10 @@ cached when it is added. Account catalog refresh with `sync` also skips connecto
 A bare read and a read subcommand skip that seed prelude; a subcommand
 without the declaration still seeds. After an upgrade, a read that would load a
 built-in still at another version names the package and its version with `cotal ext seed` instead
-of loading it. Each seeded connector's `✓ added` line goes to stderr, so the command that triggered
+of loading it. A seed replaces the built-in connectors together, and only when every one it
+installs passed its checks. Optional Cotal extensions are refreshed after that, in a step of their own. The
+`extensions` folder has to be a real folder: an install refuses one that is a symbolic link.
+Each seeded connector's `✓ added` line goes to stderr, so the command that triggered
 the seed keeps stdout to itself:
 
 | Flag | Meaning |
@@ -1421,15 +1424,15 @@ repair moves the damaged file aside and rebuilds the built-in inventory. Add any
 recorded in that file again with `cotal ext add`. If the account lacks read access, repair and reset
 leave the manifest in place. Restore access before retrying.
 
-A seed that fails names the connector and the reason, such as npm missing from PATH. Until
+A seed that fails names the reason, such as npm missing from PATH, and the connector whose check failed. Until
 `cotal ext seed --repair` finishes it, each command that seeds refuses. The refusal says whether
 the last seed failed, and why, or was interrupted.
 Setup can resume an interrupted first installation once it identifies the staged add and confirms
 that no installer is active or ambiguous.
 
-If `cotal ext seed` receives SIGTERM during an install, it waits for that install to finish,
-starts no further installs, and exits 143. Run `cotal ext seed` again to finish after a verified
-install. If the install could not be verified, run `cotal ext seed --repair` instead.
+If `cotal ext seed` receives SIGINT or SIGTERM while it installs the built-ins, it leaves the installed
+ones as they were and exits 130 or 143. On Linux it also stops npm. On other systems it waits for npm to
+end. Run the command it names to finish.
 
 When a newer `cotal` advances the operator-global seed store to its generation, it prints one
 migration line naming the old and new generations, the exact CLI entry that wrote the store, the
