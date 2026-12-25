@@ -39,8 +39,8 @@
     {
       "name": "a losing race arm's divergence is discarded by the winner scan (the defect)",
       "file": "packages/lang/src/perform.ts",
-      "find": "        (r.reason instanceof RunHeld || r.reason instanceof JournalAppendRejected || r.reason instanceof RunDivergence),",
-      "replace": "        (r.reason instanceof RunHeld || r.reason instanceof JournalAppendRejected),",
+      "find": "      (r.reason instanceof RunHeld || r.reason instanceof JournalAppendRejected || r.reason instanceof RunDivergence),",
+      "replace": "      (r.reason instanceof RunHeld || r.reason instanceof JournalAppendRejected),",
       "expectRed": "(4) a divergence in a losing race arm surfaces as RunDivergence",
       "completionMarker": "ok (3) and no effect after the catch runs against the journal it diverged from",
       "cell": "(4) a divergence in a losing race arm surfaces as RunDivergence",
@@ -49,8 +49,8 @@
     {
       "name": "a divergence in a parallel arm cancels its sibling (the round-2 defect)",
       "file": "packages/lang/src/perform.ts",
-      "find": "        if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {\n          await Promise.allSettled(running);\n          throw e;\n        }",
-      "replace": "        if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || isStackExhaustion(e)) {\n          await Promise.allSettled(running);\n          throw e;\n        }",
+      "find": "        if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {\n          const settled = await Promise.allSettled(running);\n          if (e instanceof RunReleased) throwIfRunCannotGoOn(settled);\n          throw e;\n        }",
+      "replace": "        if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || isStackExhaustion(e)) {\n          const settled = await Promise.allSettled(running);\n          if (e instanceof RunReleased) throwIfRunCannotGoOn(settled);\n          throw e;\n        }",
       "expectRed": "(6) and the sibling arm's entry settles ok, not cancelled",
       "completionMarker": "ok (6) a divergence in one arm of a both-begun parallel still surfaces as RunDivergence",
       "cell": "(6) and the sibling arm's entry settles ok, not cancelled",
@@ -59,8 +59,8 @@
     {
       "name": "a divergence in a fanOut branch cancels its sibling (the round-2 defect)",
       "file": "packages/lang/src/perform.ts",
-      "find": "      if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {\n        await Promise.allSettled(launched);\n        throw e;\n      }",
-      "replace": "      if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || isStackExhaustion(e)) {\n        await Promise.allSettled(launched);\n        throw e;\n      }",
+      "find": "      if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {\n        const settled = await Promise.allSettled(launched);\n        if (e instanceof RunReleased) throwIfRunCannotGoOn(settled);\n        throw e;\n      }",
+      "replace": "      if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || isStackExhaustion(e)) {\n        const settled = await Promise.allSettled(launched);\n        if (e instanceof RunReleased) throwIfRunCannotGoOn(settled);\n        throw e;\n      }",
       "expectRed": "(7) and the sibling branch's entry settles ok, not cancelled",
       "completionMarker": "ok (7) a divergence in one branch of a both-begun fanOut still surfaces as RunDivergence",
       "cell": "(7) and the sibling branch's entry settles ok, not cancelled",

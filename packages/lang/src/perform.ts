@@ -1036,6 +1036,19 @@ function throwIfStackExhausted(settled: readonly PromiseSettledResult<unknown>[]
   if (exhausted !== undefined) throw exhausted.reason as Error;
 }
 
+/** Surface what ends the run before a scope settles or hands on a release: a held run, a refused
+ *  append, a divergence or an exhausted stack in any branch (§7.6, §9.2). A scope recorded over one
+ *  of these is a fact a resume replays, so the step it hides would never be reached again. */
+function throwIfRunCannotGoOn(settled: readonly PromiseSettledResult<unknown>[]): void {
+  throwIfStackExhausted(settled);
+  const ended = settled.find(
+    (r): r is PromiseRejectedResult =>
+      r.status === "rejected" &&
+      (r.reason instanceof RunHeld || r.reason instanceof JournalAppendRejected || r.reason instanceof RunDivergence),
+  );
+  if (ended !== undefined) throw ended.reason as Error;
+}
+
 export async function runScope(
   host: EffectHost,
   scopeKind: ScopeKind,
@@ -1125,14 +1138,15 @@ export async function runScope(
         // that wrote this journal, so cancelling a sibling would record a consequence of the
         // disagreement on a run the program has no standing to speak for.
         if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {
-          await Promise.allSettled(running);
+          const settled = await Promise.allSettled(running);
+          if (e instanceof RunReleased) throwIfRunCannotGoOn(settled);
           throw e;
         }
         // The first rejection cancels the rest, then rethrows. The intent travels WITH the
         // failure, because a rejecting branch cancels its siblings and can crash before they
         // hear it, so a failed scope owes its losers exactly as a winning one does.
         for (const f of frames) f.signal.cancel("a sibling branch failed");
-        throwIfStackExhausted(await Promise.allSettled(running));
+        throwIfRunCannotGoOn(await Promise.allSettled(running));
         frame.clock.join(frames.map((f) => f.clock));
         const losers = branches.filter((k) => k !== failed);
         throw new ScopeFailed(e, { branches, cancel: { losers, issued: false } });
@@ -1247,12 +1261,7 @@ export async function runScope(
     // because the winner scan's `find` below would otherwise drop the losing arm's rejection on
     // the floor and hand the program a value recorded by a run this source no longer is. Measured
     // before this line: a losing arm's divergence, a pure sibling winning, and the run COMPLETED.
-    const refusedAppend = settled.find(
-      (r): r is PromiseRejectedResult =>
-        r.status === "rejected" &&
-        (r.reason instanceof RunHeld || r.reason instanceof JournalAppendRejected || r.reason instanceof RunDivergence),
-    );
-    if (refusedAppend !== undefined) throw refusedAppend.reason as Error;
+    throwIfRunCannotGoOn(settled);
 
     let winnerAt = -1;
     let winnerIndex = -1;
@@ -1360,11 +1369,12 @@ export async function runScope(
       // The same host-side rule as `parallel`: a release, a held run, a refused append, or a
       // divergence cancels nothing.
       if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {
-        await Promise.allSettled(launched);
+        const settled = await Promise.allSettled(launched);
+        if (e instanceof RunReleased) throwIfRunCannotGoOn(settled);
         throw e;
       }
       for (const f of frames) f.signal.cancel("a sibling branch failed");
-      throwIfStackExhausted(await Promise.allSettled(launched));
+      throwIfRunCannotGoOn(await Promise.allSettled(launched));
       frame.clock.join(frames.map((f) => f.clock));
       const losers = branchKeys.filter((k) => k !== failed);
       throw new ScopeFailed(e, { branches: branchKeys, cancel: { losers, issued: false } });

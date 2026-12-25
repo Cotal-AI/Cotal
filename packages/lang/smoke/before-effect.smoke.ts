@@ -1,7 +1,8 @@
 /**
  * `beforeEffect`: a host policy that sees the kind of the next live effect and can release the run
  * before it. The same table runs on the walker (language version 1) and in the engine's worker
- * thread (version 2), where the question crosses the bridge to the host. The shipped driver over a
+ * thread (version 2), where the question crosses the bridge to the host. It also checks that a branch
+ * that was released or that failed hides no refused row and no divergence. The shipped driver over a
  * broker is covered by implementations/runtime/smoke/before-effect.smoke.ts.
  * Broker-free. Build @cotal-ai/lang first. Run: pnpm smoke:lang-before-effect
  */
@@ -34,7 +35,9 @@ interface Outcome {
   readonly logged: string[];
   readonly pins: RunPins;
 }
-interface Drive { readonly source: string; readonly runId: string; readonly policy?: Policy; readonly pins?: RunPins; readonly entries?: readonly JournalEntry[]; readonly effectCeiling?: number }
+interface Drive { readonly source: string; readonly runId: string; readonly policy?: Policy; readonly pins?: RunPins; readonly entries?: readonly JournalEntry[]; readonly effectCeiling?: number;
+  /** The step whose settled row the store refuses, late enough for another branch to end first. */
+  readonly refuse?: string }
 
 const rowOf = (e: JournalEntry) => `${e.scope}/${e.kind}/${e.name}/${e.occurrence}`;
 
@@ -45,7 +48,14 @@ async function drive(version: "1" | "2", d: Drive): Promise<Outcome> {
   const logged: string[] = [];
   const onLog = (line: { readonly values: readonly unknown[] }): void => { logged.push(String(line.values[0])); };
   const durable = new Map((d.entries ?? []).map((e) => [rowOf(e), e]));
-  const store = { append: async (e: JournalEntry) => { appends.push(e); durable.set(rowOf(e), e); } };
+  const store = { append: async (e: JournalEntry) => {
+    if (e.state === "settled" && e.name === d.refuse) {
+      await new Promise((r) => setTimeout(r, 50));
+      throw new Error("the store refused the row");
+    }
+    appends.push(e);
+    durable.set(rowOf(e), e);
+  } };
   const handler = new Proxy(new SimHandler({}), {
     get(target, key) {
       const value = Reflect.get(target, key) as unknown;
@@ -78,6 +88,14 @@ try { await spawn("ops", { name: "worker" }); } catch (e) { log("caught"); await
 `;
 const names = (o: Outcome) => o.appends.map((e) => `${e.kind}:${e.name}:${e.state}`).join(" ");
 const PREFIX = "sleep:rest:pending sleep:rest:settled";
+
+/** One scope named `s` with the branches `a` and `b`. */
+const SCOPES: Record<string, (a: string, b: string) => string> = {
+  parallel: (a, b) => `await parallel({ a: async () => { ${a} }, b: async () => { ${b} } }, { name: "s" });`,
+  fanOut: (a, b) => `await fanOut(["a", "b"], async (x) => { if (x === "a") { ${a} } else { ${b} } }, { name: "s", key: (x) => x });`,
+  race: (a, b) => `await race({ a: async () => { ${a} }, b: async () => { ${b} } }, { name: "s" });`,
+};
+const nap = (name: string, length = "1s") => `await sleep("${length}", { name: "${name}" });`;
 
 for (const version of ["1", "2"] as const) {
   const v = `version ${version}`;
@@ -121,6 +139,25 @@ for (const version of ["1", "2"] as const) {
   });
   check(`${v}: a refusal in one branch leaves an effect another branch was already allowed`,
     both.error?.name === "RunReleased" && names(both) === "parallel:p:pending sleep:a:pending sleep:a:settled" && both.appends.at(-1)?.status === "ok" && both.dispatched.join() === "sleep", [both.error, names(both), both.appends.at(-1)?.status, both.dispatched]);
+  for (const [scope, source] of Object.entries(SCOPES)) {
+    const id = `${scope}-${version}`, noSpawn: Policy = (kind) => kind === "spawn" ? "budget spent" : undefined;
+    const released = await drive(version, { source: source(nap("a0") + 'await spawn("ops", { name: "a1" });', nap("b0")), runId: `row-${id}`, policy: noSpawn, refuse: "b0" });
+    check(`${v}: a row the store refuses in one branch of a ${scope} ends the run although another branch was released`, released.error?.name === "JournalAppendRejected", released.error);
+    const failed = await drive(version, { source: `try { ${source(nap("a0") + 'throw { code: "broke", message: "a broke" };', nap("b0"))} } catch (e) { ${nap("after")} }`, runId: `failed-${id}`, refuse: "b0" });
+    check(`${v}: a refused row ends the run although another branch of the ${scope} failed, and the scope is not recorded`,
+      failed.error?.name === "JournalAppendRejected" && failed.entries.find((e) => e.name === "s")?.state === "pending" && !failed.entries.some((e) => e.name === "after"), [failed.error, names(failed)]);
+    // The recorded run stops in b after its second sleep. The edited program changes that sleep, and a ends first.
+    const spawnLast = nap("b1") + 'await spawn("ops", { name: "b2" });';
+    const recorded = await drive(version, { source: source(nap("a0", "1h"), nap("b0") + spawnLast), runId: `edited-${id}`, policy: noSpawn });
+    for (const [how, a] of [["was released", 'await spawn("ops", { name: "a1" });'], ["failed", 'throw { code: "broke", message: "a broke" };']] as const) {
+      const edited = await drive(version, {
+        source: `try { ${source(a, nap("b0") + spawnLast.replace("1s", "9s"))} } catch (e) { ${nap("after")} }`, runId: `edited-${id}`, pins: recorded.pins, policy: noSpawn,
+        entries: recorded.entries.filter((e) => e.name !== "a0"),
+      });
+      check(`${v}: a branch of a ${scope} that differs from its record ends the run as a divergence although another branch ${how}`,
+        edited.error?.name === "RunDivergence" && !edited.entries.some((e) => e.name === "after"), [recorded.error, names(recorded), edited.error, names(edited)]);
+    }
+  }
   const empty = await drive(version, { source: GUARDED, runId: `empty-${version}`, policy: () => "" });
   check(`${v}: an empty reason is a reason too, and stays empty`, empty.error?.name === "RunReleased" && empty.error.message.endsWith("next effect: "), empty.error);
 }
