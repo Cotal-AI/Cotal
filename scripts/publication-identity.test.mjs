@@ -214,8 +214,15 @@ cp.execFileSync = (file, args) => {
       if (args.at(-1) === olderVersion) throw new Error("not an ancestor");
       return "";
     }
+    if (args[0] === "ls-tree" && args[1] === "-r") return "bin/package.json\\nimplementations/browser-use/package.json";
     if (args[0] === "ls-tree") return args[2] === source ? ".changeset/supervised-pty-recovery.md" : "";
-    if (args[0] === "show") return JSON.stringify({ version: "0.128.3" });
+    if (args[0] === "show") {
+      const path = args[1].slice(args[1].indexOf(":") + 1);
+      if (path === ".changeset/config.json") return JSON.stringify({ fixed: [["cotal-ai", "@cotal-ai/browser-use"]] });
+      if (path === "pnpm-workspace.yaml") return "packages:\\n  - bin\\n  - 'implementations/*'\\n";
+      if (path === "implementations/browser-use/package.json") return JSON.stringify({ name: "@cotal-ai/browser-use", version: "0.128.3" });
+      return JSON.stringify({ name: "cotal-ai", version: "0.128.3" });
+    }
   }
   if (file === "gh") {
     if (args[0] === "run" && args[1] === "list") return JSON.stringify([{ databaseId: 123, status: "completed", conclusion: "success" }]);
@@ -226,6 +233,12 @@ cp.execFileSync = (file, args) => {
   throw new Error("UNEXPECTED_FIXTURE_COMMAND " + file + " " + JSON.stringify(args));
 };
 syncBuiltinESMExports();
+globalThis.fetch = async (url) => {
+  appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ file: "fetch", args: [String(url)] }) + "\\n");
+  const name = decodeURIComponent(String(url).split("/").slice(3).join("/"));
+  if (mode === "no-record" && name === "@cotal-ai/browser-use") return { status: 404, json: async () => ({}) };
+  return { status: 200, json: async () => ({ name, versions: { "0.1.0": {} } }) };
+};
 `);
   try {
     const result = spawnSync(process.execPath, ["--import", preload, fileURLToPath(new URL("./release-cut.mjs", import.meta.url)), "4e5be110931a6e208a024a83eb43a2c9d1770cf3"], {
@@ -248,6 +261,15 @@ for (const mode of ["stale", "during-preparation", "before-merge", "wrong-base"]
     assert.equal(merges.length, 0, "source mismatch must never reach the merge boundary");
   });
 }
+
+test("release cut refuses a package with no npm record before it waits for or merges the version PR", () => {
+  const { output, calls, merges } = releaseCutFixture("no-record");
+  assert.match(output, /^command \d\d:\d\d:\d\dZ\nrefused: no npm record for @cotal-ai\/browser-use; nothing was merged\n1\. A package owner publishes the first version once: npm publish --access=public\n2\. The owner adds the trusted publisher/);
+  assert.equal(merges.length, 0);
+  assert(calls.some(({ file, args }) => file === "fetch" && args[0] === "https://registry.npmjs.org/%40cotal-ai%2Fbrowser-use"));
+  assert(!calls.some(({ file, args }) => file === "gh" || (file === "git" && args.includes("changeset-release/main"))), "nothing about the version PR is asked once a record is missing");
+  assert.doesNotMatch(output, /^ready /m);
+});
 
 for (const mode of ["matching", "older-preparation"]) {
   test(`release cut retains ${mode} preparation without changing its source or clock`, () => {
