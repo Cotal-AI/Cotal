@@ -716,6 +716,15 @@ try {
     check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
     if (observeF1) {
       const approvalBefore = opt(await optionsNow(), "approval-policy")?.value;
+      const waitStarted = Date.now();
+      const diedEntries = () => fakeEntries() as Array<FakeEntry & { at?: unknown }>;
+      await until(() => diedEntries().filter((entry) => entry.ev === "died" && typeof entry.at === "number" && Date.now() - entry.at < 121_000).length <= 2, 180_000);
+      const markAt = Date.now();
+      const deaths = diedEntries().filter((entry): entry is FakeEntry & { at: number } => entry.ev === "died" && typeof entry.at === "number");
+      const diedBefore = deaths.length;
+      const youngestThreeAgesMs = deaths.slice(-3).reverse().map((entry) => markAt - entry.at);
+      const waitedMs = markAt - waitStarted;
+      const hostAt = hostOut.join("").length;
       writeFileSync(`${fakeLog}.hold-mcp-ready`, "");
       writeFileSync(`${fakeLog}.hold-permission-write`, "");
       const releaseReady = setTimeout(() => rmSync(`${fakeLog}.hold-mcp-ready`, { force: true }), 12_000);
@@ -758,9 +767,10 @@ try {
         ...(entry.params?.approvalPolicy !== undefined ? { approval: String(entry.params.approvalPolicy) } : {}),
         ...(entry.params?.sandboxPolicy !== undefined ? { sandbox: String((entry.params.sandboxPolicy as { type?: unknown }).type ?? "none") } : {}) }));
       const approvalWrites = fakeEntries().slice(at).filter((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy !== undefined);
+      const hostLines = hostOut.join("").slice(hostAt).split("\n").filter((line) => line.includes("crashes in") || line.includes("restarting it"));
       console.log(`OBS F1 ${JSON.stringify({ approvalBefore: String(approvalBefore ?? "none"), approvalWrites: approvalWrites.length,
         neverWrites: approvalWrites.filter((entry) => entry.params?.approvalPolicy === "never").length,
-        resumed, traceBeforeLift, traceFinal, replacementLive, writeSent,
+        diedBefore, youngestThreeAgesMs, waitedMs, hostLines, resumed, traceBeforeLift, traceFinal, replacementLive, writeSent,
         optionsDuring: optionsDuring ? verdict(optionsDuring) : "not-called", writeDuring: writeAnswer ? verdict(writeAnswer) : "not-called",
         writeDuringHeldText: writeAnswer?.ok === true && !writeAnswer.value.ok ? writeAnswer.value.error.message.includes("this Codex runtime is held because a permission write has no definitive answer") : false,
         options: concurrentOptions ? verdict(concurrentOptions) : "not-called", otherWrite: otherWrite ? verdict(otherWrite) : "not-called",
