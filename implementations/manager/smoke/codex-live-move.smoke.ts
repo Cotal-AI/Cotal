@@ -20,7 +20,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -70,6 +70,9 @@ const endMark = join(seatDir, "end");
 const settingsHold = join(seatDir, "settings-hold");
 const settingsApplied = join(seatDir, "settings-applied");
 const ENTRY_ID = "smoke-live-move";
+const olderHostRoot = process.env.COTAL_SMOKE_CODEX_OLDER_HOST;
+const observeOlderHost = process.env.COTAL_OBSERVE_OLDER_HOST === "1";
+if (observeOlderHost && !olderHostRoot) throw new Error("COTAL_OBSERVE_OLDER_HOST requires COTAL_SMOKE_CODEX_OLDER_HOST");
 
 for (const dir of [
   home,
@@ -97,11 +100,14 @@ writeFileSync(join(bin, "codex"), `#!/bin/sh\nexport FAKE_CODEX_ROLLOUT=1\nexpor
 chmodSync(join(bin, "codex"), 0o700);
 
 const CURRENT_VERSION = (JSON.parse(readFileSync(join(repo, "extensions", "connector-codex", "package.json"), "utf8")) as { version: string }).version;
+const olderHostVersion = olderHostRoot
+  ? (JSON.parse(readFileSync(join(olderHostRoot, "package.json"), "utf8")) as { version: string }).version
+  : undefined;
 const bumpPatch = (base: string, delta: number): string => {
   const parts = base.split(".").map(Number);
   return `${parts[0]}.${parts[1]}.${(parts[2] ?? 0) + delta}`;
 };
-const V1 = CURRENT_VERSION;
+const V1 = olderHostVersion ?? CURRENT_VERSION;
 const V2 = bumpPatch(V1, 1);
 const V3 = bumpPatch(V1, 2);
 const V4 = bumpPatch(V1, 3);
@@ -232,6 +238,32 @@ async function stageSeededSet(
   return { verDir, setRoot, pkgDir, workerPath, workerSha256 };
 }
 
+function stagePublishedSet(packageRoot: string, version: string): StagedSet {
+  const sourceDist = join(packageRoot, "dist");
+  const sourceCore = join(dirname(packageRoot), "core");
+  for (const required of ["host.js", "host-worker.js", "index.js"]) {
+    if (!existsSync(join(sourceDist, required))) throw new Error(`published Codex connector is missing dist/${required}`);
+  }
+  if (!existsSync(join(sourceCore, "package.json"))) throw new Error("published Codex connector has no sibling @cotal-ai/core package");
+  const verDir = join(setsDir, version);
+  const setRoot = join(verDir, "cotal");
+  const extDir = join(setRoot, "extensions");
+  const scopeDir = join(extDir, "node_modules", "@cotal-ai");
+  const pkgDir = join(scopeDir, "connector-codex");
+  mkdirSync(pkgDir, { recursive: true, mode: 0o700 });
+  cpSync(sourceDist, join(pkgDir, "dist"), { recursive: true });
+  copyFileSync(join(packageRoot, "package.json"), join(pkgDir, "package.json"));
+  symlinkSync(sourceCore, join(scopeDir, "core"));
+  writeFileSync(join(extDir, "extensions.json"), JSON.stringify({ extensions: [{
+    pkg: "@cotal-ai/connector-codex", version, source: "seeded", commands: [],
+    provides: [{ kind: "connector", name: "codex" }],
+  }] }), { mode: 0o600 });
+  writeFileSync(join(verDir, "selection.json"), JSON.stringify({ version, entry: ENTRY_ID }), { mode: 0o600 });
+  const workerPath = join(pkgDir, "dist", "host-worker.js");
+  const workerSha256 = createHash("sha256").update(readFileSync(workerPath)).digest("hex");
+  return { verDir, setRoot, pkgDir, workerPath, workerSha256 };
+}
+
 function stageCandidateManager(version: string): string {
   const dir = join(root, "candidate-manager");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -242,7 +274,9 @@ function stageCandidateManager(version: string): string {
   return join(dir, "dist", "index.js");
 }
 
-const setV1 = await stageSeededSet(V1, { workerMode: "bundle", linkCore: true });
+const setV1 = olderHostRoot
+  ? stagePublishedSet(olderHostRoot, V1)
+  : await stageSeededSet(V1, { workerMode: "bundle", linkCore: true });
 const setV2 = await stageSeededSet(V2, { workerMode: "bundle" });
 const setV3 = await stageSeededSet(V3, { workerMode: "bundle" });
 const setV4 = await stageSeededSet(V4, { workerMode: "bundle" });
@@ -615,17 +649,34 @@ try {
   }
   check("control: initial-message-taken", countDelivered(warmupMarker) === 1, `delivered=${countDelivered(warmupMarker)}`);
 
-  // Release custody from V1 Manager and start the real V2 CandidateManager in its own Node process.
-  await first.stop();
-  first = undefined;
-  second = await startCandidateManagerProcess({
-    entry: candidateManagerEntry,
-    space: mesh.space,
-    servers: mesh.servers,
-    workspaceRoot: root,
-    seat,
-    xdgConfigHome: setV2.verDir,
-  });
+  if (olderHostRoot) {
+    const beforeVersion = beforeControlVer;
+    let afterVersion: Record<string, unknown> | undefined;
+    const swap = originalControl
+      ? await sendControl(originalControl, { op: "upgrade-connector", targetVersion: V2, workerSha256: setV2.workerSha256 }, 25_000)
+      : undefined;
+    await until(async () => {
+      afterVersion = originalControl ? await sendControl(originalControl, { op: "version" }) : undefined;
+      return afterVersion?.version === V2 && rosterRow(mesh, seat)?.status === "idle";
+    }, 20_000);
+    const facts = { swap, beforeVersion, afterVersion, status: rosterRow(mesh, seat)?.status ?? "none" };
+    if (observeOlderHost) console.log(`OBS G1 ${JSON.stringify(facts)}`);
+    else check("published-older-host-upgrades-to-current-worker",
+      swap?.ok === true && swap.version === V2 && beforeVersion?.version === V1
+      && afterVersion?.version === V2 && facts.status === "idle", JSON.stringify(facts));
+    console.log("OLDER HOST MODE: cells 1-8 NOT RUN");
+  } else {
+    // Release custody from V1 Manager and start the real V2 CandidateManager in its own Node process.
+    await first.stop();
+    first = undefined;
+    second = await startCandidateManagerProcess({
+      entry: candidateManagerEntry,
+      space: mesh.space,
+      servers: mesh.servers,
+      workspaceRoot: root,
+      seat,
+      xdgConfigHome: setV2.verDir,
+    });
   const afterAdoptProc = appServerInfo();
   const afterAdoptRow = rosterRow(mesh, seat);
   const samePid = beforeProc !== undefined && afterAdoptProc?.pid === beforeProc.pid;
@@ -915,6 +966,7 @@ try {
     second = undefined;
     custodyRef = undefined;
     if (existsSync(secretFile)) check("retired-control-secret-removed", false);
+  }
   }
 } catch (error) {
   check("unexpected-error", false, error instanceof Error ? error.message : String(error));
