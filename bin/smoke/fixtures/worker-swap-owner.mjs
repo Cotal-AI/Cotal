@@ -11,6 +11,7 @@ const { createWorkerOwner } = await load("worker-owner");
 const running = await serveDaemon({
   paths: daemonPaths({ XDG_RUNTIME_DIR: config.runtime }, config.home), sessionDir: config.home, version: config.versions.from,
   independentManagerUnits: true, log: line => appendFileSync(config.ownerLog, `${line}\n`),
+  ...(config.scenario === "retain-stop" ? { stopAllowed: async () => ({ state: "owned" }) } : {}),
   worker: (opts, machineHome, services, notify) => createWorkerOwner({
     opts, machineHome, services, notify, ownerUnit: config.ownerUnit, logicalEntry: config.entry,
   }),

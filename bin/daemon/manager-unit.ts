@@ -92,6 +92,7 @@ export class ManagerUnit extends EventEmitter {
 
   get pid(): number { return this.id.pid; }
   get version(): string { return this.ticket.version; }
+  get occurrence(): { unit: string; pid: number; birth: string } { return { unit: this.where.unit, pid: this.id.pid, birth: this.id.birth }; }
   get stdout(): undefined { return undefined; }
   get stderr(): undefined { return undefined; }
 
@@ -133,6 +134,20 @@ export class ManagerUnit extends EventEmitter {
     }
     await this.host.stop(this.where, this.id, invocation, this.ticket);
     if (this.host.alive(this.id)) throw new Error("The hosted Manager unit did not confirm exit");
+  }
+
+  /** Stop this Manager because a person stopped the service. One that is still running after `graceMs`, or whose ordinary stop failed,
+   *  is ended through its system. Each step first has the system confirm that this is the recorded Manager; one it does not confirm is
+   *  left alone, and this rejects. It settles only when nothing it started is still working on the Manager. */
+  async stopOrEnd(graceMs: number): Promise<void> {
+    let forced: Promise<unknown> | undefined;
+    const timer = setTimeout(() => { forced = this.signal("SIGKILL").catch(() => undefined); }, graceMs);
+    const failure = await this.stopUnit().then(() => undefined, (error: unknown) => ({ error }));
+    clearTimeout(timer);
+    await forced;
+    if (!failure || !await this.signal("SIGKILL")) return;
+    for (let attempt = 0; attempt < 50 && this.host.alive(this.id); attempt++) await pause(100);
+    if (this.host.alive(this.id)) throw failure.error;
   }
 
   async observations(): Promise<Frame[]> {
@@ -260,7 +275,9 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
   const gate = supervisorGate(host, paths.state === home ? home : undefined, attested ? pins : undefined);
   const openedAt = new Map<import("node:net").Socket, ReturnType<typeof gate.opened>>();
   // Visible to the daemon through hello: a unit with no binding serves reads and refuses every state change.
-  if (attested) void gate.unpinned.then(reason => { if (reason) observations.set("manager-supervisor", { kind: "manager-supervisor", state: "unpinned", reason }); });
+  if (attested) void gate.unpinned.then(reason => {
+    observations.set("manager-supervisor", reason ? { kind: "manager-supervisor", state: "unpinned", reason } : { kind: "manager-supervisor", state: "pinned" });
+  });
   const answer = (socket: import("node:net").Socket, frame: object) => socket.end(`${JSON.stringify(frame)}\n`);
   const closeListener = await host.listen(where, (socket, readPeer) => {
     if (sockets.size >= 64) { socket.destroy(); return; }

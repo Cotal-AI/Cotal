@@ -34,7 +34,8 @@ export interface DesktopUpdateHost {
   launch(file: string): Launched;
   /** The start token of a process, or undefined once it has ended. */
   ownerStart(pid: number): string | undefined;
-  serviceVersion(): Promise<string | undefined>;
+  /** The version the background service runs, null when none is set up, or undefined when it does not answer. */
+  serviceVersion(): Promise<string | null | undefined>;
   limits: { start: number; run: number; service: number; poll: number };
 }
 
@@ -59,6 +60,13 @@ function launchApp(file: string, args: readonly string[] = ["--update"]): Launch
   return { exit: () => ended, release() { child.stderr!.destroy(); child.unref(); } };
 }
 
+/** The start token of a running process. Windows still answers for an ended one while another process holds it, so ask first whether it runs. */
+function runningStart(pid: number): string | undefined {
+  try { process.kill(pid, 0); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return undefined; }
+  return recoveryProcessStartToken(pid);
+}
+
 export function desktopUpdateHost(root: string, overrides: Partial<DesktopUpdateHost> & { out: (line: string) => void }): DesktopUpdateHost {
   const platform = overrides.platform ?? process.platform;
   return {
@@ -69,7 +77,7 @@ export function desktopUpdateHost(root: string, overrides: Partial<DesktopUpdate
     now: Date.now,
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
     launch: launchApp,
-    ownerStart: pid => recoveryProcessStartToken(pid),
+    ownerStart: runningStart,
     serviceVersion: async () => undefined,
     limits: { start: 60_000, run: 30 * 60_000, service: 120_000, poll: 250 },
     ...overrides,
@@ -145,6 +153,7 @@ async function confirmService(h: DesktopUpdateHost, target: string | undefined):
   const deadline = h.now() + h.limits.service;
   for (;;) {
     const seen = await h.serviceVersion();
+    if (seen === null) return h.out(`Updated Cotal to ${target}. No background service is set up.`);
     if (seen === target) break;
     if (h.now() >= deadline) throw unconfirmed(`Cotal ${target} is installed, but the background service ${seen ? `still runs ${seen}` : "did not answer"}; the update is not confirmed`,
       "run `cotal daemon status`; a service that waits for running agents switches to the new version when they stop");

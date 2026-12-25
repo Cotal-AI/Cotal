@@ -871,7 +871,9 @@ await cell("an incomplete list is a failure, and only an explicit null is a list
       assert.ok(!refused.ok && refused.code === "REVIEW_REQUIRED" && !("review" in refused), label);
     }
     f.hooks.damage = review => ({ ...review, agents: null });
-    const unknown = { kind: "service-disconnect-review", space: disconnectSpace, agents: null };
+    const { custody } = (await askBridge(f, ask)).result;
+    assert.match(custody, /^[0-9a-f]{64}$/);
+    const unknown = { kind: "service-disconnect-review", space: disconnectSpace, agents: null, custody };
     assert.deepEqual((await askBridge(f, ask)).result, unknown);
     assert.deepEqual(await serviceViaDaemon({ paths: f.paths, ...ask }), { ok: true, result: unknown });
     assert.deepEqual((await askBridge(f, remove)).error.review, unknown);
@@ -888,7 +890,9 @@ await cell("the window bridge sends a fresh refusal without process fields", asy
   await fixture(usual, async f => {
     const bridge = (body: Record<string, unknown>) => askBridge(f, body);
     const shown = await bridge({ op: "service-disconnect-review", space: disconnectSpace });
-    assert.deepEqual(shown.result, { kind: "service-disconnect-review", space: disconnectSpace, agents: [{ id: "life-1", name: "helper", application: "claude" }] });
+    const { custody, ...review } = shown.result;
+    assert.match(custody, /^[0-9a-f]{64}$/);
+    assert.deepEqual(review, { kind: "service-disconnect-review", space: disconnectSpace, agents: [{ id: "life-1", name: "helper", application: "claude" }] });
     f.spaces.set(disconnectSpace, [agent("life-2")]);
     const request = { op: "service-disconnect", space: disconnectSpace, reviewed: { agents: ["life-1"] } };
     const refused = await bridge(request);

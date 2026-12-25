@@ -1,4 +1,4 @@
-import { assertValidChannel, resolveReadAcl, principalKey, assertLifecycleToken } from "./subjects.js";
+import { assertSubscribeWithin, assertValidChannel, intersectReadLists, resolveReadAcl, principalKey, assertLifecycleToken } from "./subjects.js";
 import { type Identity } from "./identity.js";
 import type { MintOpts, SpaceAuth } from "./provision-jwt.js";
 import { mintCreds, principalOf } from "./provision-jwt.js";
@@ -19,6 +19,16 @@ export interface ProvisionOpts extends MintOpts {
    *  is not written here — the agent self-joins its durable channels via the daemon's `ctl.delivery` op at
    *  connect. */
   durableMembership?: boolean;
+}
+
+/** What {@link provisionAgentDurables} takes for an agent on a bearer. */
+export interface ProvisionDurablesOpts extends ProvisionOpts {
+  /** Reads the read list of the agent's committed grant, which can be edited while the agent is
+   *  provisioned. The read ACL is then recorded as what `allowSubscribe` and that list share, and a
+   *  channel in `subscribe` that is not in it is refused. See {@link reissueAcl}. In a space whose plugin
+   *  route is off, pass `pluginChannelsEnabled: false` ({@link intersectReadLists}). {@link provisionAgent}
+   *  refuses this option: a static credential carries its own list. */
+  currentReads?: () => Promise<readonly string[]>;
 }
 
 /** The privileged onboarding ops a launcher needs at spawn — implemented by a connected, permissive
@@ -45,9 +55,10 @@ export interface DurableProvisioner {
   commitAcl(principal: string, lifecycleUid: string, allowSubscribe: string[]): Promise<void>;
   /**
    * Raise the mint-time ceiling. Only the provisioning path that also remints the JWT.
-   * Process discipline, not crypto binding — see {@link reissueAcl}.
+   * Process discipline, not crypto binding — see {@link reissueAcl}. With `currentReads` it MUST return
+   * the read list its accepted write recorded.
    */
-  reissueAcl(principal: string, lifecycleUid: string, allowSubscribe: string[]): Promise<void>;
+  reissueAcl(principal: string, lifecycleUid: string, allowSubscribe: string[], currentReads?: () => Promise<readonly string[]>, pluginChannelsEnabled?: boolean): Promise<readonly string[] | void>;
   provisionTaskQueue(role: string): Promise<void>;
 }
 
@@ -66,6 +77,8 @@ export async function provisionAgent(
 ): Promise<string> {
   // Before anything is provisioned, and before the copy below reads accessors and drops inherited properties.
   refuseRemovedMintOptions(opts);
+  if ((opts as ProvisionDurablesOpts).currentReads !== undefined)
+    throw new Error("provisionAgent: currentReads is for an agent on a bearer; a static credential carries its own read list");
   if (!opts.lifecycleUid)
     throw new Error("provisionAgent: a lifecycleUid is required - the agent's broker footprint is lifecycle-keyed (SPEC 13.1); mint one with mintLifecycleUid() and persist it with the agent");
   const pr = principalOf(identity, opts.principal, opts.lifecycleUid);
@@ -82,11 +95,14 @@ export async function provisionAgent(
  *  ensure the role TASK queue. The static
  *  path ({@link provisionAgent}) follows it with a mint; the USER-MODE spawn path runs it alone —
  *  a user agent's credential is its bearer (callout-minted per connect), never a static cred.
- *  Returns the resolved read ACL so both callers scope from the same computed set. */
+ *  Returns the resolved read ACL so both callers scope from the same computed set. With `currentReads`
+ *  that is the list this call recorded, which can be shorter than the one asked for, and the record is
+ *  written before the DELIVER durable, so an agent whose grant has no channel gets none. For a live-only
+ *  agent (`durableMembership: false`), which has no record, it is what the request and the grant share. */
 export async function provisionAgentDurables(
   provisioner: DurableProvisioner,
   pr: { owner: string; actor: string; lifecycleUid: string },
-  opts: ProvisionOpts = {},
+  opts: ProvisionDurablesOpts = {},
 ): Promise<string[]> {
   refuseRemovedMintOptions(opts); // before anything is provisioned
   const uid = assertLifecycleToken(pr.lifecycleUid); // hard cut: every provisioned footprint is lifecycle-keyed (SPEC 13.1)
@@ -98,8 +114,22 @@ export async function provisionAgentDurables(
   // Re-assert the load-time invariant at the trust boundary (defense in depth): the pre-created
   // live filter (subscribe) must sit within the read ACL (allowSubscribe), or the provisioner
   // would hand the agent live delivery it isn't permitted to read.
-  const allowSubscribe = resolveReadAcl(subscribe, opts.allowSubscribe, opts.pluginChannelsEnabled);
+  const requested = resolveReadAcl(subscribe, opts.allowSubscribe, opts.pluginChannelsEnabled);
+  const { currentReads, pluginChannelsEnabled } = opts;
+  const principal = principalKey(pr.owner, pr.actor).key;
+  let allowSubscribe = requested;
+  if (currentReads) {
+    // Refused before anything is provisioned when the grant already lacks a boot channel.
+    allowSubscribe = intersectReadLists(requested, await currentReads(), pluginChannelsEnabled);
+    assertSubscribeWithin(subscribe, allowSubscribe, pluginChannelsEnabled);
+  }
   await provisioner.provisionDmInbox(pr.owner, pr.actor, uid);
+  if (currentReads && opts.durableMembership !== false) {
+    const recorded = await provisioner.reissueAcl(principal, uid, requested, currentReads, pluginChannelsEnabled);
+    if (!Array.isArray(recorded)) throw new Error("provisionAgentDurables: this provisioner does not return the read list it recorded, so it takes no currentReads");
+    allowSubscribe = [...recorded];
+    assertSubscribeWithin(subscribe, allowSubscribe, pluginChannelsEnabled); // edited meanwhile: the record has the edit
+  }
   // The Plane-3 backstop carries channel copies only. A channel-less lifecycle has no authorized
   // DLV copy and therefore gets no consumer. Re-granting from [] to nonempty calls the unchanged
   // provisioner path, whose DeliverPolicy.All consumer reads every copy written since the re-grant.
@@ -112,13 +142,12 @@ export async function provisionAgentDurables(
   // live-only launcher, e.g. `cotal spawn --live-only`) opts out of the ACL row → the daemon never
   // authorizes a durable backstop for it, so it stays live-only.
   // ACL is keyed by the lifecycle-scoped dot-form <owner>.<actor>.<uid> (per-incarnation read authority).
-  // reissueAcl — rides THIS mint: allowSubscribe was just baked into the user JWT above. Separate
+  // reissueAcl — rides THIS mint: the static path bakes the returned list into the credential right after,
+  // and a bearer's credential is minted from the committed grant at each connect. Separate
   // from commitAcl so an ordinary registry writer cannot raise the ceiling by passing a flag
   // (SPEC §9.6). Not crypto-bound to the JWT bytes — process discipline that this call stays next
   // to the mint.
-  if (opts.durableMembership !== false) {
-    await provisioner.reissueAcl(principalKey(pr.owner, pr.actor).key, uid, allowSubscribe);
-  }
+  if (!currentReads && opts.durableMembership !== false) await provisioner.reissueAcl(principal, uid, allowSubscribe);
   for (const role of taskRoles(opts.role, opts.capabilities)) await provisioner.provisionTaskQueue(role);
   return allowSubscribe;
 }

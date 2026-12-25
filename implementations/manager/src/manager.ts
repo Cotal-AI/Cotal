@@ -356,6 +356,7 @@ export type FreeSlotCause =
   | "supervise-crash-loop"
   | "supervise-recovery-failed"
   | "session-bind-failed"
+  | "idle-wake-unavailable"
   | "resume-session-rebind-failed"
   | "carried-fork-refused"
   | "resume-custody-unrecorded"
@@ -397,7 +398,7 @@ export interface ManagerResumeAgent {
   role?: string;
   identity: ManagerResumeIdentity;
   launch: {
-    connector: string;
+    connector: string; staticManagerInstanceRoutes?: true;
     runtime: string;
     cwd: string;
     source:

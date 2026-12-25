@@ -3,6 +3,7 @@ import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { createDiskFullState } from "./disk-state.js";
 import { DAEMON_WORKER_PROTOCOLS, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
+import { retainAdmission, RetainStopBusy } from "./retain-admission.js";
 import type { AgentAppApproval, ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator } from "./login.js";
 import { connectCheck } from "./connect.js";
@@ -17,7 +18,7 @@ import { HostedWorkflowsActive } from "./manager-children.js";
 import { daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
 import { updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { writeDirectory } from "./write-observation.js";
-import { serviceDisconnectReview, ServiceDisconnectReviewRequired, serviceRequest } from "./service-request.js";
+import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
 import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
 import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
@@ -26,7 +27,7 @@ import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { logoutConsentRefusal, readDaemonLogoutReview, repairLogoutAccess, runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { APP_CHANGE_RUNNING, AppChangeRunning, withAppMutation } from "./agent-app-admission.js";
-import { createSignInAttempts } from "./agent-app-sign-in-attempts.js";
+import { createSignInAttempts, watchSignInDisconnect } from "./agent-app-sign-in-attempts.js";
 import { ElsewhereSignInFailure } from "./agent-app-sign-in-elsewhere.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
 import type { ManagerControl } from "./manager-unit.js";
@@ -52,6 +53,7 @@ function inferGenerationMeta(waiting: string, meta?: DaemonGenerationMeta): Daem
 type ManagerResult = DaemonStatus | HostedManager | ServiceConnectionResult | { argv: string[] };
 export function managerResultError(op: string, error: unknown, log: (message: string) => void) {
   if (error instanceof ServiceDisconnectReviewRequired) return { code: "REVIEW_REQUIRED" as const, outcome: "refused" as const, message: error.message, review: error.review };
+  if (error instanceof ServiceDisconnectAccountChanged) return { code: "DISCONNECT_ACCOUNT_CHANGED" as const, outcome: "refused" as const, message: error.message };
   if (isDiskFull(error)) return diskFullRefusal(op);
   const clean = (value: string) => value.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 1000);
   const cause = clean(String(error instanceof Error ? error.message : error));
@@ -86,9 +88,10 @@ function managerUnavailable(op: string, cause: string) {
 }
 
 async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, managers, signIns }: WorkerRequestDependencies,
-  write: (frame: DaemonResponse) => Promise<void>): Promise<void> {
+  { write, disconnect }: WorkerConnection): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
   const attempt = req.op === "agent-app-sign-in" ? signIns.begin() : undefined;
+  const stopWatching = attempt && watchSignInDisconnect(disconnect, () => signIns.cancel(attempt.attempt));
   const elsewhere = req.op === "agent-app-sign-in" && req.elsewhere;
   try {
     if (req.appVersion !== opts.version) {
@@ -105,7 +108,8 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       if (owner !== true && !(typeof owner === "object" && owner.state === "owned")) {
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service could not be confirmed. Nothing was changed.");
       }
-      // The first progress frame of a sign-in names its attempt, before the provider's login starts.
+      // The first progress frame of a sign-in names its attempt. On this computer it goes out before the provider's login
+      // starts; for another device it waits for the provider's first approval.
       let named = attempt === undefined;
       const progress = (line: string) => {
         void write({ ...base, ok: true, event: "agent-app-progress", line, ...(named ? {} : { attempt: attempt!.attempt }) });
@@ -153,7 +157,7 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       return;
     }
     await write({ ...base, ok: false, error: { code: "OPERATION_FAILED", message: "The agent app operation could not finish." } });
-  } finally { attempt?.settled(); }
+  } finally { stopWatching?.(); attempt?.settled(); }
 }
 
 async function cancelAgentAppSignIn(req: { id: string; appVersion: string; attempt: string }, opts: ServeOptions, write: (frame: DaemonResponse) => Promise<void>,
@@ -191,7 +195,7 @@ type WorkerRequestDependencies = {
 function identityRequests({ machineHome, services, counters, notifyStatusWatchers, login, managers, reconciler, account }: WorkerRequestDependencies) {
   let loginActive = false;
   let logoutActive = false;
-  return (req: IdentityRequest, { write, replyTask, loginStarted, loginFinished }: WorkerConnection, refuse: (id: string, code: "LOGIN_IN_PROGRESS", message: string) => Promise<void>): void => {
+  return (req: IdentityRequest, { write, replyTask, background, loginStarted, loginFinished }: WorkerConnection, refuse: (id: string, code: "LOGIN_IN_PROGRESS", message: string) => Promise<void>): void => {
     if (req.op === "login-cancel") {
       replyTask(login.cancel(req.attempt).then((result) => {
         counters.cancelsAnswered++;
@@ -263,6 +267,7 @@ function identityRequests({ machineHome, services, counters, notifyStatusWatcher
     }
     loginActive = true;
     void started.settled.finally(() => { loginActive = false; }).catch(() => {});
+    background?.(started.settled);
     counters.loginsStarted++;
     loginStarted(started.attempt);
   };
@@ -302,7 +307,7 @@ function serviceRequests({ machineHome, services, diskFull, counters, notifyStat
       return;
     }
     if (req.op === "service-disconnect-review") {
-      replyTask(serviceDisconnectReview(req.space, managers).then(result => write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result })));
+      replyTask(serviceDisconnectReview(req.space, managers, reconciler).then(result => write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result })));
       return;
     }
     if (req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-status") {
@@ -347,7 +352,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
     };
     if (req.op === "agent-app-versions") { replyTask(readAppVersions(req, deps, connection)); return; }
     if (req.op === "agent-app-sign-in-cancel") { replyTask(cancelAgentAppSignIn(req, opts, write, signIns)); return; }
-    if ("appVersion" in req) { replyTask(answerAgentApp(req, deps, write)); return; }
+    if ("appVersion" in req) { replyTask(answerAgentApp(req, deps, connection)); return; }
     const managerResult = (run: () => ManagerResult | undefined | Promise<ManagerResult | undefined>) => {
       replyTask(Promise.resolve().then(run).then((result) => {
         if (result === undefined) return;
@@ -514,7 +519,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     }));
   }
 
-  async function close(retainManagers: () => boolean): Promise<void> {
+  async function close(retainManagers: () => boolean, _committedHandover?: boolean): Promise<void> {
     await attached;
     const managersClosed = managers.close(retainManagers);
     // The owner cancels service work before awaiting the account, then login's stock fence settles.
@@ -523,8 +528,19 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     await managersClosed;
   }
 
+  const admission = retainAdmission();
+  const dispatch = workerRequests({ opts, machineHome, services, diskFull, counters, notifyStatusWatchers, login, managers,
+    reconciler, account, status, snapshotStatus, observeRequest, resumed: () => resumed, signIns });
   return {
     start, close, settled: () => resumed, status, snapshotStatus,
+    async holdRetainStopChanges() {
+      admission.hold();
+      if (managers.connectorWriteBusy()) { admission.release(); throw new RetainStopBusy("repairing connectors"); }
+      if (account.retainStopBusy()) { admission.release(); throw new RetainStopBusy("syncing account spaces"); }
+      try { await account.pause(); }
+      catch (error) { admission.release(); account.resume(); throw error; }
+      return async () => { account.resume(); admission.release(); };
+    },
     async preflight() {
       attached ??= managers.attachUnits();
       await attached;
@@ -538,8 +554,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     },
     resume() { managers.abortHandoff(); account.resume(); },
     releaseHandoff: managers.abortHandoff,
-    handle: workerRequests({ opts, machineHome, services, diskFull, counters, notifyStatusWatchers, login, managers,
-      reconciler, account, status, snapshotStatus, observeRequest, resumed: () => resumed, signIns }),
+    handle: (request: WorkerRequest, connection: WorkerConnection) => admission.track(request, connection, dispatch),
     cancelLogin: login.cancel,
     cancelAgentAppSignIn: signIns.cancel,
     holdServiceAdmission: async (owner: string, isClosed: () => boolean) => {

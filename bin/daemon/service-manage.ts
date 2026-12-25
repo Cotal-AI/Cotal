@@ -7,7 +7,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { acquireLockAsync } from "@cotal-ai/core";
 import { submitSystemdUnitRegistration } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure, findMesh, isCommandFailure } from "@cotal-ai/workspace";
@@ -16,6 +16,7 @@ import { openVerified, queryDaemon, readLine, type QueryOptions } from "./client
 import { DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { encode, type DaemonResponse } from "./protocol.js";
 import { applyUninstall, clearPersonStop, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, recordedUnit, restartWindowsInstalled } from "./install.js";
+import { installationRoot } from "./install-identity.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
 import { offlineHostedAgents } from "./manager-unit-offline.js";
@@ -46,13 +47,13 @@ export interface ServicePortrait {
 
 type Peer = Pick<QueryOptions, "peerUid" | "peerPid">;
 type Confirmed = { readonly confirm?: boolean; readonly agents?: readonly string[] };
-type HoldAction = { verb: "restart" | "remove" | "stop"; runningVersion: string | null };
 type StatusBody = {
   readonly version?: unknown;
   readonly managers?: readonly { readonly state?: unknown; readonly space?: unknown }[];
   readonly agents?: readonly { readonly space?: unknown; readonly state?: unknown; readonly agents?: readonly { readonly name?: unknown; readonly state?: unknown; readonly lifecycleUid?: unknown }[] }[];
 };
-type Listed = { state: "needs-confirm"; agents: readonly string[]; lines: readonly ServiceLine[] };
+/** `unread` when the running agents could not be read, so the question says that instead of naming them. */
+type Listed = { state: "needs-confirm"; agents: readonly string[]; lines: readonly ServiceLine[]; unread?: true };
 type Identity = { same: boolean; installedEntry: string };
 
 const ABSENT: ServicePortrait = { availability: "absent", version: null, kind: null, own: false, identityKnown: true, agents: [], lines: [] };
@@ -63,7 +64,7 @@ function versionOf(value: unknown): string | null {
 
 function packageVersion(entry: string): string | null {
   try {
-    const manifest = JSON.parse(readFileSync(join(dirname(dirname(entry)), "package.json"), "utf8")) as { name?: unknown; version?: unknown };
+    const manifest = JSON.parse(readFileSync(join(installationRoot(entry), "package.json"), "utf8")) as { name?: unknown; version?: unknown };
     return manifest.name === "cotal-ai" ? versionOf(manifest.version) : null;
   } catch { return null; }
 }
@@ -136,24 +137,28 @@ export async function runningAgentNames(paths: DaemonPaths, opts: Peer, home?: s
   }
 }
 
-/** Hold the replying daemon and its Managers through the native action. An old daemon that
- * cannot hold admission cannot authorize a window operation. */
-export async function holdServiceAgents(paths: DaemonPaths, opts: Peer, home?: string, action?: HoldAction): Promise<{ lines: ServiceLine[]; running: boolean; release(): void }> {
-  const release = tryServiceAdmission(paths);
-  if (!release) throw serviceBusy();
-  try { return await readHeldServiceAgents(paths, opts, home, release, action); }
-  catch (error) { release(); throw error; }
+/** Whether a running service's own list proves that no agent runs on it: every agent host it knows is stopped or has its agents read,
+ *  and none of them runs. A list that is missing or incomplete proves nothing. */
+export function provesNoAgents({ managers, agents }: StatusBody): boolean {
+  if (!Array.isArray(managers) || !Array.isArray(agents)) return false;
+  const read = new Set(agents.filter(row => row.state === "read" && Array.isArray(row.agents) && row.agents.every((agent: { readonly state?: unknown }) => agent.state !== "running")).map(row => row.space));
+  return agents.every(row => read.has(row.space)) && managers.every(manager => manager.state === "stopped" || manager.state === "answering" && read.has(manager.space));
 }
 
-async function readHeldServiceAgents(paths: DaemonPaths, opts: Peer, home: string | undefined, release: () => void, action?: HoldAction) {
+/** Keep new agents out while a confirmed Restart or Remove runs. A service that cannot hold them back, an old one or one that does
+ *  not answer, is still restarted or removed: the person already said yes. */
+export async function holdServiceAgents(paths: DaemonPaths, opts: Peer): Promise<{ running: boolean; status?: StatusBody; release(): void } | undefined> {
+  const release = tryServiceAdmission(paths);
+  if (!release) return undefined;
+  try { return await askServiceHold(paths, opts, release); }
+  catch { release(); return undefined; }
+}
+
+async function askServiceHold(paths: DaemonPaths, opts: Peer, release: () => void): Promise<{ running: boolean; status?: StatusBody; release(): void }> {
   let socket: Awaited<ReturnType<typeof openVerified>>;
   try { socket = await openVerified({ paths, ...opts }); }
   catch (error) {
-    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") {
-      const lines = listedAgents({ agents: await offlineHostedAgents(paths, home) });
-      if (lines === null) throw serviceBusy();
-      return { lines, running: false, release };
-    }
+    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return { running: false, release };
     throw error;
   }
   try {
@@ -161,33 +166,13 @@ async function readHeldServiceAgents(paths: DaemonPaths, opts: Peer, home: strin
     socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "service-hold-admission" }));
     const response = JSON.parse(await readLine(socket, 30_000)) as DaemonResponse;
     socket.on("error", () => {});
-    if (response.v !== DAEMON_PROTOCOL_VERSION || response.id !== id) throw serviceBusy();
-    if (action && response.ok === false && response.error?.code === "UNKNOWN_OP") {
-      const version = action.runningVersion ? ` (${action.runningVersion})` : "";
-      const restriction = action.verb === "stop" ? "stop" : `${action.verb} without stopping its agents`;
-      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `The background service is on an older version${version} that this app can't ${restriction}. Nothing was changed, and its agents keep running.`, { native: { code: "RESTART_ADMISSION_UNSUPPORTED" } });
-    }
-    if (!response.ok || !("result" in response) || !("agents" in response.result) || !Array.isArray(response.result.agents)) throw serviceBusy();
-    const lines = listedAgents(response.result as StatusBody);
-    if (lines === null) throw serviceBusy();
-    return { lines, running: true, release: () => { socket.destroy(); release(); } };
-  } catch (error) {
-    socket.destroy();
-    if (error instanceof CommandFailure && error.native?.code === "RESTART_ADMISSION_UNSUPPORTED") throw error;
-    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Cotal couldn't check which agents would stop, so the background service wasn't changed.", { native: { code: "AGENTS_UNREADABLE" }, cause: error });
-  }
+    if (response.v !== DAEMON_PROTOCOL_VERSION || response.id !== id || !response.ok || "event" in response) throw serviceBusy();
+    return { running: true, status: response.result as StatusBody, release: () => { socket.destroy(); release(); } };
+  } catch (error) { socket.destroy(); throw error; }
 }
 
-function sameIds(live: readonly ServiceLine[], expected: readonly string[]): boolean {
-  return live.length === expected.length && live.every((line, index) => line.id === expected[index]);
-}
-
-function listed(lines: readonly ServiceLine[]): Listed {
-  return { state: "needs-confirm", agents: lines.map(line => line.label), lines: [...lines] };
-}
-
-function unread(verb: "restarted" | "removed"): CommandFailure {
-  return new CommandFailure("refused", "TARGET_UNAVAILABLE", `The running agents could not be read, so the background service was not ${verb}.`, { native: { code: "AGENTS_UNREADABLE" } });
+function listed(lines: readonly ServiceLine[] | null): Listed {
+  return { state: "needs-confirm", agents: lines?.map(line => line.label) ?? [], lines: [...lines ?? []], ...(lines ? {} : { unread: true as const }) };
 }
 
 function identityUnread(): CommandFailure {
@@ -237,7 +222,7 @@ async function readServicePortrait(paths: DaemonPaths, home: string | undefined,
       && (error.code === "NOT_RUNNING" || (error.code === "PEER_NOT_LOCK_OWNER" && process.platform !== "linux"));
     if (stopped) {
       const lines = (await runningAgentNames(paths, opts, home))?.lines;
-      return { portrait: portraitOf(identity, lines === undefined ? "unknown" : "stopped", installed, lines ?? null), runningVersion: null };
+      return { portrait: portraitOf(identity, "stopped", installed, lines ?? null), runningVersion: null };
     }
     return { portrait: portraitOf(identity, "unknown", installed, null), runningVersion: null };
   }
@@ -409,7 +394,7 @@ async function restartNative(paths: DaemonPaths, home: string | undefined, runni
 
 async function withServiceLock<T>(paths: DaemonPaths, run: () => Promise<T>): Promise<T> {
   const lockPath = join(paths.state, "service-repair.lock");
-  const lock = await acquireLockAsync(lockPath);
+  const lock = await acquireLockAsync(lockPath, { waitMs: 10_000 }).catch(() => { throw serviceBusy(); });
   let handed = false;
   try {
     return await run();
@@ -425,25 +410,19 @@ async function withServiceLock<T>(paths: DaemonPaths, run: () => Promise<T>): Pr
   }
 }
 
-/** Stop the recorded service and start it again. A running list is named first and is not restarted until those same ids are confirmed. */
+/** Stop the recorded service and start it again. Without `confirm` it names what stops and changes nothing. */
 export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<Listed | { state: "restarted"; unit: string }> {
-  const { portrait, runningVersion } = await readServicePortrait(paths, home, opts);
+  const { portrait } = await readServicePortrait(paths, home, opts);
   if (portrait.busy) throw serviceBusy();
   if (portrait.availability === "absent") throw new CommandFailure("refused", "TARGET_NOT_FOUND", "No background service is set up.", { native: { code: "SERVICE_ABSENT" } });
   if (!portrait.identityKnown) throw identityUnread();
   if (!portrait.own) throw keptRestart();
-  if (portrait.availability === "unknown" || portrait.lines === null) throw unread("restarted");
-  const lines = portrait.lines;
-  if (req.confirm !== true || !sameIds(lines, req.agents ?? [])) return listed(lines);
-  return withAppMutation(paths, () => withServiceLock(paths, () => restartLocked(paths, home, opts, req.agents ?? [], runningVersion)));
-}
-
-async function restartLocked(paths: DaemonPaths, home: string | undefined, opts: Peer, expected: readonly string[], runningVersion: string | null): Promise<Listed | { state: "restarted"; unit: string }> {
-  const held = await holdServiceAgents(paths, opts, home, { verb: "restart", runningVersion });
-  try {
-    if (!sameIds(held.lines, expected)) return listed(held.lines);
-    return await restartChecked(paths, home, held.running);
-  } finally { held.release(); }
+  if (req.confirm !== true) return listed(portrait.lines);
+  return withServiceLock(paths, async () => {
+    const held = await holdServiceAgents(paths, opts);
+    try { return await restartChecked(paths, home, held?.running ?? portrait.availability !== "stopped"); }
+    finally { held?.release(); }
+  });
 }
 
 async function restartChecked(paths: DaemonPaths, home: string | undefined, running: boolean): Promise<{ state: "restarted"; unit: string }> {
@@ -475,21 +454,17 @@ async function removeForInstaller(paths: DaemonPaths, home: string | undefined):
 }
 
 /** Remove this installation's service after the window has shown what stops and what stays. */
-async function removeDesktopService(agents: readonly string[], paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed" | "needs-confirm"; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
-  const { portrait, runningVersion } = await readServicePortrait(paths, home, opts);
+async function removeDesktopService(paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed"; unit?: string }> {
+  const { portrait } = await readServicePortrait(paths, home, opts);
   if (portrait.busy) throw serviceBusy();
   if (portrait.availability === "absent") return { state: "absent" };
   if (!portrait.identityKnown) throw identityUnread();
   if (!portrait.own) return { state: "kept" };
-  if (portrait.availability === "unknown" || portrait.lines === null) throw unread("removed");
-  if (!sameIds(portrait.lines, agents)) return listed(portrait.lines);
-  return withAppMutation(paths, () => withServiceLock(paths, async () => {
-    const held = await holdServiceAgents(paths, opts, home, { verb: "remove", runningVersion });
-    try {
-      if (!sameIds(held.lines, agents)) return listed(held.lines);
-      return await removeChecked(paths, home, opts);
-    } finally { held.release(); }
-  }));
+  return withServiceLock(paths, async () => {
+    const held = await holdServiceAgents(paths, opts);
+    try { return await removeChecked(paths, home, opts); }
+    finally { held?.release(); }
+  });
 }
 
 async function removeChecked(paths: DaemonPaths, home: string | undefined, opts: Peer) {
@@ -521,10 +496,9 @@ export async function manageDesktopService(req: { readonly op: "service" } | ({ 
       const { portrait } = await readServicePortrait(paths, home, opts);
       if (!portrait.own) return { state: "kept" };
       const lines = portrait.lines;
-      if (!lines || portrait.availability !== "running" && portrait.availability !== "stopped") throw unread("removed");
-      if (lines.length || heldNeedsConfirmation(await heldAgentsForDisplay(home))) return listed(lines);
-      return removeDesktopService([], paths, home, opts);
+      if (!lines || lines.length || heldNeedsConfirmation(await heldAgentsForDisplay(home))) return listed(lines);
+      return removeDesktopService(paths, home, opts);
     }
   }
-  return req.confirm === true && req.agents ? removeDesktopService(req.agents, paths, home, opts) : removeForInstaller(paths, home);
+  return req.confirm === true ? removeDesktopService(paths, home, opts) : removeForInstaller(paths, home);
 }

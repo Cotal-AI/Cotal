@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +18,10 @@ const [packages, output, mode = 'baseline', offlineOperation] = process.argv.sli
 assert(packages && output);
 assert.equal(process.platform, 'darwin');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
-assert(['baseline', 'retained', '0.192.0', '0.193.1'].includes(mode));
+assert(['baseline', 'retained', 'move', 'move-equal', 'move-late', 'move-restore', 'move-killed', '0.192.0', '0.193.1'].includes(mode));
+// Repair from a second installation moves the occupied service to that copy.
+const moves = mode.startsWith('move');
+const retains = mode === 'retained' || moves;
 assert(!offlineOperation || mode === 'retained' && ['stop', 'remove', 'sign-out'].includes(offlineOperation));
 const published = /^\d/.test(mode);
 const home = homedir();
@@ -42,7 +45,7 @@ const report = { calls: [], source: A, target: B, mode, ...(offlineOperation ? {
 const exec = promisify(execFile);
 async function run(file, args) {
   const startedAt = Date.now();
-  const shown = args[0] === entry ? args.slice(1) : args;
+  const shown = args[0] === entry || args[0] === second ? args.slice(1) : args;
   console.log('RUN', file, JSON.stringify(shown));
   const result = await exec(file, args, { cwd: project, env, timeout: 420_000, maxBuffer: 8 * 1024 ** 2 })
     .then(({ stdout, stderr }) => ({ code: 0, stdout, stderr }), error => ({ code: error.code, stdout: error.stdout, stderr: error.stderr }));
@@ -51,7 +54,9 @@ async function run(file, args) {
   console.log('END', JSON.stringify(shown), row.code, `${row.elapsedMs}ms`);
   return row;
 }
-const cli = (...args) => run(process.execPath, [entry, ...args]);
+const second = join(root, 'second/lib/node_modules/cotal-ai/dist/cotal.js');
+let active = entry;
+const cli = (...args) => run(process.execPath, [active, ...args]);
 function ok(row) {
   assert.equal(row.code, 0, JSON.stringify(row));
   return row.stdout;
@@ -202,7 +207,7 @@ endpoint.on('message',(message,delivery)=>{
   void endpoint.unicast(message.from.id,process.pid+':'+text,{replyTo:message.id}).then(()=>delivery.ack());
 });
 await endpoint.start();
-writeFileSync(${JSON.stringify(join(root, 'seat-ready.json'))},JSON.stringify({pid:process.pid}),{mode:0o600});
+if(e.COTAL_NAME==='hosted_update_worker')writeFileSync(${JSON.stringify(join(root, 'seat-ready.json'))},JSON.stringify({pid:process.pid}),{mode:0o600});
 const work=setInterval(()=>{
   if(existsSync(${JSON.stringify(join(root, 'task-completed'))})){
     clearInterval(work);
@@ -228,7 +233,7 @@ async function capture(space, instance, reader) {
   assert(lease, 'Manager must hold its broker lease');
   assert.equal(lease.info.instanceId, instance);
   assert.equal(lease.info.pid, manager.pid);
-  const launch = mode === 'retained' ? managerJob(space, manager.pid) : undefined;
+  const launch = retains ? managerJob(space, manager.pid) : undefined;
   return { service: { ...identity(service.pid), version: service.version }, manager: { ...identity(manager.pid), instance, ...(launch ? { launch } : {}) },
     seat: { ...identity(seats[0].pid), id: seats[0].id, lifecycleUid: seats[0].lifecycleUid },
     lease: { holder: lease.info.holder, instance: lease.info.instanceId, revision: lease.revision, created: lease.created } };
@@ -287,8 +292,11 @@ async function observeUpdate(reader, peer, before, runUpdate) {
   assert(samples.length >= 2, 'requires observations throughout the update window');
   const events = readFileSync(join(root, 'seat-events.log'), 'utf8').trimEnd().split('\n');
   (report.seatTransport ??= []).push(events);
-  assert.deepEqual(events.filter(line => line.startsWith('start ')), [`start ${before.seat.pid}`]);
-  if (mode === 'retained') {
+  const starts = events.filter(line => line.startsWith('start '));
+  assert.equal(starts[0], `start ${before.seat.pid}`);
+  // The agent that proves the hold ran out is the only other one.
+  assert.equal(starts.length, mode === 'move-late' ? 2 : 1);
+  if (retains) {
     const cut = samples.findIndex(row => row.serviceAlive === false);
     assert(cut > 0, 'must sample the native service transition');
     const first = samples[cut - 1].sentAt;
@@ -370,6 +378,125 @@ async function rejectStalePid(space, snapshot, other) {
   return waitForReplacement(snapshot.service, space, snapshot.service.version);
 }
 
+/** Only the second copy is changed: its service can't start, its Repair dies once the old job is unloaded, or its Repair stops for a while after its hold. */
+function breakSecond() {
+  const source = readFileSync(second, 'utf8');
+  const at = source.indexOf('\n') + 1;
+  const restore = "if (process.argv.includes('serve') && process.ppid === 1) process.exit(71);";
+  const killed = `import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+if (process.env.TEST_KILL_BEFORE_LOAD === '1') {
+  const real = childProcess.spawnSync;
+  childProcess.spawnSync = (file, args, ...rest) => { if (args?.[0] === 'bootstrap') process.kill(process.pid, 'SIGKILL'); return real(file, args, ...rest); };
+  syncBuiltinESMExports();
+}`;
+  const paused = `import heldFiles from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+if (process.env.TEST_PAUSE_AFTER_HOLD) {
+  const gate = process.env.TEST_PAUSE_AFTER_HOLD, real = heldFiles.renameSync, idle = new Int32Array(new SharedArrayBuffer(4));
+  let first = true;
+  heldFiles.renameSync = (from, to) => {
+    real(from, to);
+    if (!first || !String(to).endsWith('service-source-edit.json')) return;
+    first = false;
+    heldFiles.writeFileSync(gate, '');
+    while (heldFiles.existsSync(gate)) Atomics.wait(idle, 0, 0, 100);
+  };
+  syncBuiltinESMExports();
+}`;
+  writeFileSync(second, source.slice(0, at) + { 'move-restore': restore, 'move-killed': killed, 'move-late': paused }[mode] + '\n' + source.slice(at));
+}
+
+/** Repair stops after its hold and before it publishes: first past the hold's 120 seconds, then for a moment. Returns the second Repair. */
+async function moveLate({ apply, review, plan, plist, oldPlist, record }) {
+  const gate = env.TEST_PAUSE_AFTER_HOLD = join(root, 'repair-held');
+  const paused = async (reviewed, meanwhile) => {
+    const repair = apply(reviewed);
+    await until(() => existsSync(gate), Boolean);
+    await meanwhile(Date.now());
+    rmSync(gate);
+    return repair;
+  };
+  const spawn = () => cli('spawn', '--agent', 'hosted-proof', '--on', instance, '--name', 'hosted_late_worker', '--detach', '--no-events', '--space', space, '--json');
+  let held, refusedAtMs, admittedAtMs;
+  const late = await paused(plan, async heldAt => {
+    held = await spawn();
+    await delay(Math.max(0, heldAt + 105_000 - Date.now()));
+    admittedAtMs = await until(async () => {
+      const row = await spawn(), at = Date.now() - heldAt;
+      if (row.code === 0) return at;
+      refusedAtMs = at;
+      return 0;
+    }, Boolean, 120_000);
+  });
+  const { pid, start } = report.before.service;
+  report.late = { held: held.code, heldAnswer: held.stdout + held.stderr, refusedAtMs, admittedAtMs, repair: late, service: { pid, start, now: processStartTime(pid) } };
+  console.log('LATE REPAIR', JSON.stringify(report.late));
+  assert.notEqual(held.code, 0, 'the held Manager takes no new agent');
+  assert(admittedAtMs > 100_000, 'the Manager takes a new agent only once the hold has run out');
+  assert.equal(processStartTime(pid), start, 'a Repair whose hold ran out must not stop the service');
+  assert.notEqual(late.code, 0);
+  assert.match(late.stdout + late.stderr, /PLAN_CHANGED/);
+  assert.equal(readFileSync(plist, 'utf8'), oldPlist);
+  assert(!existsSync(record), 'the refused move leaves no record');
+  ok(await cli('stop', 'hosted_late_worker', '--space', space, '--on', instance, '--json'));
+  return paused(await review(), () => delay(5000));
+}
+
+async function moveService() {
+  const service = 'ai.cotal.daemon', record = join(cotalHome, 'daemon/service-source-edit.json');
+  const plist = join(home, 'Library/LaunchAgents', `${service}.plist`), receipt = join(cotalHome, 'daemon/service-unit.json');
+  const oldPlist = readFileSync(plist, 'utf8');
+  ok(await run('npm', ['install', '-g', '--prefix', join(root, 'second'), '--ignore-scripts', '--no-audit', '--no-fund', join(packages, `cotal-ai-${mode === 'move-equal' ? A : B}.tgz`)]));
+  if (!['move', 'move-equal'].includes(mode)) breakSecond();
+  active = second;
+  const review = async () => { const plan = result(await cli('daemon', 'repair', '--json')); console.log('REPAIR PLAN', JSON.stringify(plan)); return plan; };
+  const apply = plan => cli('daemon', 'repair', '--apply', plan.digest, '--yes', '--json');
+  const plan = await review();
+  const step = plan.steps.find(row => row.step === 'service-owner');
+  assert.equal(step.consent, 'takeover');
+  assert.equal(step.keepsAgents, true, 'Repair must offer to keep the running agent');
+  assert.equal(step.change, 'Use this app for the background service. Running agents keep running.');
+  report.move = await observeUpdate(reader, peer, report.before, async () => {
+    if (mode === 'move-killed') {
+      env.TEST_KILL_BEFORE_LOAD = '1';
+      const cut = await apply(plan);
+      delete env.TEST_KILL_BEFORE_LOAD;
+      assert.notEqual(cut.code, 0);
+      assert.equal(darwinLaunchdJob(service).state, 'absent', 'Repair died before it loaded the new job');
+      assert.equal(JSON.parse(readFileSync(record, 'utf8')).retainedMove.phase, 'committed');
+      assert.equal(processStartTime(report.before.manager.pid), report.before.manager.start);
+      assert.equal(processStartTime(report.before.seat.pid), report.before.seat.start);
+      const recovery = await review();
+      assert.equal(recovery.steps[0].resumesMove, true);
+      return apply(recovery);
+    }
+    if (mode === 'move-late') return moveLate({ apply, review, plan, plist, oldPlist, record });
+    return apply(plan);
+  });
+  console.log('REPAIR', JSON.stringify(report.move));
+  const restored = mode === 'move-restore';
+  if (restored) assert.match(report.move.stdout + report.move.stderr, /RETAINED_MOVE_RESTORED/);
+  else ok(report.move);
+  if (restored) active = entry;
+  report.after = await capture(space, instance, reader);
+  console.log('OCCUPIED AFTER', JSON.stringify(report.after));
+  assertContinued(report.before, report.after);
+  assert.notEqual(report.after.service.start, report.before.service.start);
+  assert.equal(report.after.service.version, restored || mode === 'move-equal' ? A : B);
+  const loaded = darwinLaunchdJob(service).job.programArguments;
+  assert.equal(loaded.some(arg => arg.startsWith(join(root, 'second'))), !restored, 'launchd runs the intended copy');
+  const newPlist = readFileSync(plist, 'utf8');
+  assert.equal(newPlist === oldPlist, restored);
+  assert.equal(json(receipt).unitSha256, createHash('sha256').update(newPlist).digest('hex'));
+  assert(!existsSync(record), 'the move record is settled');
+  // The kept Manager takes new agents again.
+  const added = result(await cli('spawn', '--agent', 'hosted-proof', '--on', instance, '--name', 'hosted_second_worker', '--detach', '--no-events', '--space', space, '--json'));
+  console.log('NEW AGENT', JSON.stringify(added));
+  assert.equal(result(await cli('ps', '--on', instance, '--space', space, '--json')).items.length, 2);
+  ok(await cli('stop', 'hosted_second_worker', '--space', space, '--on', instance, '--json'));
+}
+
 const npm = await registry();
 const restoreRegistry = configureCandidateRegistry(home, npm.url);
 env.npm_config_registry = npm.url;
@@ -417,7 +544,14 @@ try {
     report.scheduler = await until(() => json(attempt), row => row.result !== 'fixture due');
     console.log('OCCUPIED SCHEDULER', JSON.stringify(report.scheduler));
   };
-  if (mode === 'retained') {
+  if (moves) {
+    await moveService();
+    assert(leaseEvents.every(row => row.operation === 'PUT' && row.lease.holder === report.before.lease.holder));
+    await closeLeaseWatch();
+    closeLeaseWatch = undefined;
+    report.verdict = `${mode}: Repair kept the Manager, its seat and the mesh lease`;
+    console.log('GREEN', report.verdict);
+  } else if (mode === 'retained') {
     await observeUpdate(reader, peer, report.before, async () => {
       await startScheduler();
       assert.equal(report.scheduler.result, `updating to ${B}`);

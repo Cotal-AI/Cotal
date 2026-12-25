@@ -15,6 +15,7 @@
 //                20 s after it began, then fires SessionStart 12 s after that launch, as a host slow to
 //                start and slow to open its session can: past the 30 s readiness budget, inside 15 s of
 //                the launch, and so inside 15 s of the join that follows it;
+//   idle-no-channel-* starts at once without showing the channel prompt and ignores channel notifications;
 //   any other    starts at once and, on each `claude/channel` notification, writes a user row to its
 //                transcript, fires UserPromptSubmit and Stop, and logs what the hook handed it. Once the
 //                suite writes `switch-<name>` it switches to a new session, as `/clear` does: a
@@ -24,9 +25,12 @@
 // it was written.
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 
 const args = process.argv.slice(2);
 const flag = (name) => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
@@ -36,6 +40,7 @@ log({ argv: args });
 const config = flag("--mcp-config");
 const server = JSON.parse(config.startsWith("{") ? config : readFileSync(config, "utf8")).mcpServers.cotal;
 const name = process.env.COTAL_NAME ?? "";
+log({ readerGatePresent: name === "idle-command-late-no-channel" && existsSync(join(process.cwd(), `attach-reader-${name}`)) });
 const resumed = flag("--resume");
 const launched = resumed ? basename(resumed, ".jsonl") : flag("--session-id") ?? randomUUID();
 // A stray seat runs under a session its launch did not name, as a misrouted start would.
@@ -45,10 +50,16 @@ let transcript = resumed ?? transcriptOf(sessionId);
 const picks = name.startsWith("picker-");
 // The suite, not a clock, says when a held seat starts its session.
 const held = name === "late-start" || picks;
+const channelsOff = name.includes("no-channel");
+const commandReader = name.startsWith("idle-command-");
+const commandReaderHeld = name === "idle-command-late-no-channel" || name === "idle-command-pending-unproved-no-channel";
+const readerGo = join(process.cwd(), `attach-reader-${name}`);
 
-process.stdout.write("WARNING: Loading development channels\r\n");
-if (process.stdin.isTTY) process.stdin.setRawMode(true);
-await new Promise((resolve) => process.stdin.on("data", (chunk) => { if (String(chunk).includes("\r")) resolve(); }));
+if (!channelsOff) {
+  process.stdout.write("WARNING: Loading development channels\r\n");
+  if (process.stdin.isTTY) process.stdin.setRawMode(true);
+  await new Promise((resolve) => process.stdin.on("data", (chunk) => { if (String(chunk).includes("\r")) resolve(); }));
+}
 process.stdout.write(picks ? "Resume Session\r\n" : "? for shortcuts\r\n");
 
 const hook = (event) => {
@@ -57,9 +68,9 @@ const hook = (event) => {
   });
   log({ hook: event.hook_event_name, reply: run.stdout });
 };
-const row = (text) => {
+const row = (text, origin) => {
   mkdirSync(dirname(transcript), { recursive: true, mode: 0o700 });
-  appendFileSync(transcript, `${JSON.stringify({ type: "user", sessionId, cwd: process.cwd(), message: { role: "user", content: text } })}\n`, { mode: 0o600 });
+  appendFileSync(transcript, `${JSON.stringify({ type: "user", sessionId, cwd: process.cwd(), ...(origin ? { origin } : {}), message: { role: "user", content: text } })}\n`, { mode: 0o600 });
 };
 
 const lateJoin = name.startsWith("late-join-") && resumed;
@@ -70,33 +81,79 @@ const send = (message) => mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ..
 let started = false;
 const turns = [];
 let turning = false;
-const turn = () => {
+let turnCount = 0;
+let dispatchCommandWake = () => {};
+let commandReaderSocket;
+const turn = async () => {
   if (turning || !started || !turns.length) return;
   turning = true;
-  const text = turns.shift();
-  row(text);
+  const { text, origin } = turns.shift();
+  turnCount++;
+  row(text, origin);
   hook({ hook_event_name: "UserPromptSubmit", prompt: text });
+  if (name === "idle-command-busy" && turnCount === 1) await new Promise((resolve) => setTimeout(resolve, 1_000));
   hook({ hook_event_name: "Stop" });
   turning = false;
-  turn();
+  dispatchCommandWake();
+  void turn();
 };
 createInterface({ input: mcp.stdout }).on("line", (line) => {
   let message;
   try { message = JSON.parse(line); } catch { return; }
   if (message.method === "notifications/claude/channel") {
     log({ channel: message.params });
-    turns.push(String(message.params?.content ?? "channel"));
-    turn();
+    if (channelsOff) return;
+    turns.push({ text: String(message.params?.content ?? "channel") });
+    void turn();
   }
 });
 send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: { experimental: { "claude/channel": {} } }, clientInfo: { name: "scripted-claude", version: "0" } } });
 send({ method: "notifications/initialized" });
 
+if (commandReader) {
+  const commandDir = join(tmpdir(), `cotal-claude-cmd-${process.getuid()}`);
+  const claudeVersion = name === "idle-command-old-no-channel" ? "2.1.329" : "2.1.330";
+  const modVersion = name === "idle-command-mismatch-no-channel" ? "0.0.0-mismatch" : CONNECTOR_VERSION;
+  const commandWakes = [];
+  const answer = (route, frame) => {
+    const socket = createConnection(route, () => socket.write(`${JSON.stringify(frame)}\n`));
+    socket.on("error", () => {});
+  };
+  dispatchCommandWake = () => {
+    if (turning || !commandWakes.length) return;
+    const { route, request } = commandWakes.shift();
+    const submit = () => {
+      log({ commandWake: true });
+      answer(route, { id: request.id, op: "wake", outcome: "submitted" });
+      turns.push({ text: request.text, origin: { kind: "plugin", name: "cotal", asUser: false } });
+      void turn();
+    };
+    if (name === "idle-command-delayed") setTimeout(submit, 1_000);
+    else submit();
+  };
+  const attachReader = () => {
+    if (!existsSync(commandDir)) return false;
+    const entry = readdirSync(commandDir).find((file) => file.startsWith(`${process.pid}-`) && file.endsWith(".sock"));
+    if (!entry) return false;
+    const route = join(commandDir, entry);
+    const reader = commandReaderSocket = createConnection(route, () => reader.write(`${JSON.stringify({ op: "hello", mod: modVersion, claude: claudeVersion })}\n`));
+    createInterface({ input: reader }).on("line", (line) => {
+      const request = JSON.parse(line);
+      if (request.op !== "wake") return;
+      commandWakes.push({ route, request });
+      dispatchCommandWake();
+    });
+    reader.on("error", () => {});
+    return true;
+  };
+  const scan = setInterval(() => { if ((!commandReaderHeld || existsSync(readerGo)) && attachReader()) clearInterval(scan); }, 100);
+}
+
 const start = () => {
   hook({ hook_event_name: "SessionStart", source: resumed ? "resume" : "startup" });
   started = true;
   process.stdout.write(picks ? "? for shortcuts\r\nsession started\r\n" : "session started\r\n");
-  turn();
+   void turn();
 };
 const go = join(process.cwd(), `go-${name}`);
 const stuck = name === "never-start" || (name.startsWith("stuck-resume-") && resumed);
@@ -112,8 +169,15 @@ const switching = setInterval(() => {
   transcript = transcriptOf(sessionId);
   hook({ hook_event_name: "SessionStart", source: "clear" });
 }, 100);
+const dropping = setInterval(() => {
+  if (!commandReaderSocket || !existsSync(join(process.cwd(), `drop-reader-${name}`))) return;
+  commandReaderSocket.destroy();
+  commandReaderSocket = undefined;
+  log({ commandReaderDropped: true });
+  clearInterval(dropping);
+}, 100);
 const keep = setInterval(() => {}, 1 << 30);
-const bye = () => { clearInterval(timer); clearInterval(switching); clearInterval(keep); mcp.kill("SIGTERM"); process.exit(0); };
+const bye = () => { clearInterval(timer); clearInterval(switching); clearInterval(dropping); clearInterval(keep); mcp.kill("SIGTERM"); process.exit(0); };
 process.on("SIGTERM", bye);
 process.on("SIGHUP", bye);
 mcp.on("exit", bye);

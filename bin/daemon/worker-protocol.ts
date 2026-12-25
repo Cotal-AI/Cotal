@@ -1,17 +1,21 @@
 import { dirname, join } from "node:path";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, type DaemonRequest, type DaemonResponse, type DaemonStatus, type ServiceConnectionResult } from "./protocol.js";
 
-export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1, 2, 3, 4];
-export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1, 2, 3, 4];
+export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1, 2, 3, 4, 5, 6];
+export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1, 2, 3, 4, 5, 6];
 export const MANAGER_START_ADMISSION_PROTOCOL = 2;
 export const LOGOUT_REVIEW_PROTOCOL = 3;
 export const SERVICE_DISCONNECT_REVIEW_PROTOCOL = 4;
+export const REQUEST_DISCONNECT_PROTOCOL = 5;
+export const ACCOUNT_DISCONNECT_PROTOCOL = 6;
 
 export type WorkerRequest = Exclude<DaemonRequest, { op: "daemon-stop" | "daemon-retain-stop" | "service-hold-admission" | "restore-lifetime" | "status-watch" | "daemon-handoff" | "ack" }>;
 
 export interface WorkerConnection {
   readonly write: (frame: DaemonResponse) => Promise<void>;
   readonly replyTask: (task: Promise<unknown>) => void;
+  /** Admission tracks streams to settlement; the connection does not drain them as replies. */
+  readonly background?: (task: Promise<unknown>) => void;
   readonly loginStarted: (attempt: string) => void;
   readonly loginFinished: (attempt: string) => void;
   readonly restartOwner: () => string;
@@ -47,6 +51,7 @@ export type OwnerToWorker =
   | { kind: "service-state"; version: number; services: readonly ServiceConnectionResult[] }
   | { kind: "reject"; error: string }
   | { kind: "manager-start-admission"; version: number; id: number; granted: boolean }
+  | { kind: "request-disconnected"; version: number; id: number }
   | { kind: "request"; version: number; id: number; request: WorkerRequest; restartOwner?: string };
 
 export function workerProtocolVersions(value: unknown): readonly number[] {

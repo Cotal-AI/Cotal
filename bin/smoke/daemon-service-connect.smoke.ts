@@ -163,6 +163,7 @@ const upgradeFixture = process.env.COTAL_DAEMON_UPGRADE_FIXTURE;
 const retiredAppRuntime = process.env.COTAL_DAEMON_RETIRED_APP_RUNTIME;
 const upgrading = ["--upgrade-repro", "--update-repro", "--setup-upgrade-repro"].some((flag) => process.argv.includes(flag));
 const retainHostedRepro = process.argv.includes("--retain-hosted-repro");
+const repairMoveArm = process.argv.find(arg => arg.startsWith("--repair-move-arm="))?.split("=")[1];
 const retainedLateIdentity = process.argv.includes("--retained-late-identity");
 const retainedSelfUpdate = process.argv.includes("--retained-self-update");
 const retainedIncompatibleWorker = process.argv.includes("--retained-incompatible-worker");
@@ -212,7 +213,7 @@ const retainedIdleMove = process.argv.includes("--retained-idle-move") || idleMo
 if (retainedIdleMove) assert.ok(retainHostedRepro && upgrading, "the idle move cells require the occupied installed-upgrade cell");
 const realUserRuntime = `/run/user/${process.getuid!()}`;
 const realUserBus = `unix:path=${realUserRuntime}/bus`;
-const realFixtureUnit = retainedAutoUpdate ? "cotal-daemon.service" : `cotal-handoff-smoke-${process.pid}.service`;
+const realFixtureUnit = retainedAutoUpdate || repairMoveArm ? "cotal-daemon.service" : `cotal-handoff-smoke-${process.pid}.service`;
 if (realManagerUnits) assert.ok(retainHostedRepro && upgrading, "real user units require the occupied installed-upgrade cell");
 const manualAdmissionEmpty = process.argv.includes("--manual-admission-empty-repro");
 const restoreWait = process.argv.includes("--round-three-rollback-private");
@@ -376,6 +377,7 @@ async function exerciseRestoreWait(opts: {
   }
 }
 async function cell(title: string, body: () => Promise<void>): Promise<void> {
+  if (repairMoveArm && !/^(C1 |C2 |D0 |H1 )/.test(title)) return;
   if (process.argv.includes("--service-identity-recovery") && !title.startsWith("C1 ")) return;
   if (process.argv.includes("--renewal-resume-only") && !/^(C1 |C2 |C15 |C6d |C14 |C8 |C11 |C10 )/.test(title)) return;
   if (process.argv.includes("--renewal-only") && !/^(C1 |C2 |C15 |C12 |C10 )/.test(title)) return;
@@ -485,8 +487,8 @@ class MemoryStore implements SecretStore /* the auth services' stores; the daemo
 // ---------- owned sandbox ----------
 const root = mkdtempSync(join(scratchParent, process.argv.includes("--account-intent") ? "dcomp-" : process.argv.includes("--account-only") || process.argv.includes("--signin-parity") ? "dacct-" : "cdr-"));
 chmodSync(root, 0o700);
-const home = join(root, claudeCurrentUpdate ? "home with spaces" : "home"), participant = join(root, "participant"), rtDir = join(root, "rt"), jsDir = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}a2b2-js-`));
-for (const d of [home, participant, rtDir]) mkdirSync(d, { mode: 0o700 });
+const home = join(root, claudeCurrentUpdate ? "home with spaces" : "home"), participant = join(root, "participant"), rtDir = repairMoveArm ? realUserRuntime : join(root, "rt"), jsDir = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}a2b2-js-`));
+for (const d of [home, participant, ...(repairMoveArm ? [] : [rtDir])]) mkdirSync(d, { mode: 0o700 });
 process.env.COTAL_HOME = home;
 Object.assign(process.env, smokeTelemetryOff);
 {
@@ -559,6 +561,7 @@ let deviceCodeRequests = 0;
 let deviceFailure: "denied" | "expired" | "unreachable" | undefined;
 let deviceTokenGate: (() => Promise<void>) | undefined;
 let catalogUnavailable = false;
+let repairCatalogGate: (() => Promise<void>) | undefined;
 let catalogAuthorityDown = false;
 let refuseReplacementManager = false;
 let standingRenewals = 0;
@@ -657,6 +660,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     res.setHeader("etag", JSON.stringify(accountRevision));
     res.end(JSON.stringify({ v: 1, machineId, revision: accountRevision, account: process.argv.includes("--account-custody-repro") ? { ...(snapshot.account as object), idpUrl: `http://${req.headers.host}/api/auth`, ...custodySubject(req.headers.host) } : snapshot.account, spaces, bindingRevisions: Object.fromEntries(spaces.map(row => [row.id, accountBindingRevision])), ...(accountRepairPlan ? { repair: { request: "plan", revision: 1 } } : {}) })); return;
   }
+  if (req.url === "/catalog" && repairCatalogGate) await repairCatalogGate();
   if (req.url === "/catalog" && catalogUnavailable) { res.writeHead(503); return void res.end("{}"); }
   if (req.url === "/catalog" && catalog) return void res.end(JSON.stringify(process.argv.includes("--account-custody-repro") ? { ...(catalog as object), account: { ...(catalog as { account: object }).account, idpUrl: `http://${req.headers.host}/api/auth`, ...custodySubject(req.headers.host) } } : catalog));
   const accountTarget = [...accountTargets].find(([space]) => req.url?.startsWith(`/account-space/${space}/`));
@@ -2693,7 +2697,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
     });
 
     await cell("H1 shipped setup hosts an answering Manager independently of machine approval", async () => {
-      if (!lostHomeSeat) seedUnitReceipt(join(repo, "bin/dist/cotal.js"), true);
+      if (!lostHomeSeat && !repairMoveArm) seedUnitReceipt(join(repo, "bin/dist/cotal.js"), true);
       await d.close();
       // D0 already activated this interactive actor. Extend its grant without replacing its lifecycle.
       const cliLifecycle = grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: fixture.cliUid, scope: ["supervise", "spawn", "run", "role:default"], allowSubscribe: [">"], allowPublish: [">"] }).lifecycleUid!;
@@ -3022,7 +3026,7 @@ process.stdin.once('data', () => {
           writeFileSync(gate, `const fs = require('node:fs'); const net = require('node:net'); const original = net.Socket.prototype.write; if (process.argv.includes('update') && process.argv.includes('--self')) net.Socket.prototype.write = function(chunk, ...args) { if (String(chunk).includes('managers-prepare-restart') && (${!restoreWait && !process.argv.includes("--rollback-busy-repro")} || (fs.existsSync(${JSON.stringify(join(home, "update-recovery.json"))}) && JSON.parse(fs.readFileSync(${JSON.stringify(join(home, "update-recovery.json"))}, 'utf8'))?.phase === 'restoring'))) { fs.writeFileSync(${JSON.stringify(join(root, "updater-entered"))}, 'ready'); const end = Date.now() + 60000; while (!fs.existsSync(${JSON.stringify(join(root, "updater-release"))})) { if (Date.now() > end) throw new Error('fixture updater gate timed out'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); } } return original.call(this, chunk, ...args); };`);
           Object.assign(env, { NODE_OPTIONS: `--require=${gate}` });
         }
-        seedUnitReceipt(cliEntry, true);
+        if (!repairMoveArm) seedUnitReceipt(cliEntry, true);
       }
        const connectorUpgrade = process.argv.includes("--upgrade-connectors-repro");
        const installedExtensionRoot = () => {
@@ -3265,7 +3269,9 @@ process.stdin.once('data', () => {
         `, { mode: 0o600 });
         env.NODE_OPTIONS = `--import=${hook}`;
       }
-      let child = await startDaemon();
+      const moveFixture = repairMoveArm ? await import("./fixtures/daemon-move-keeps-agents.js").then(({ startRepairMoveFixture }) =>
+        startRepairMoveFixture({ arm: repairMoveArm, cliNode, cliEntry, root, env, paths, fixture: upgradeFixture!, nativeEnv: realNativeEnv })) : undefined;
+      let child = moveFixture?.child ?? await startDaemon();
       if (lostHomeNative) lostHomeNative.running(child.pid!);
       let interferenceAt: number | undefined;
       let replaceManualManagerIdentity: (() => void) | undefined;
@@ -7428,6 +7434,23 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                  } });
                return;
              }
+            if (moveFixture) {
+              await moveFixture.exercise({ manager, before: { pid: before.pid, version: before.version }, previous, seat, space: ON, check,
+                reply: text => retainedSeatReply(caller, previous.id, `retain-hosted:${text}`),
+                async newSeat() {
+                  const name = "move_seat";
+                  const launched = await call("start", { name, agent: "daemon-smoke", events: false, persona: { prompt: "Check seat admission after Repair.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
+                  assert.ok(launched.ok, launched.error);
+                  assert.ok((await call("stop", { name })).ok);
+                },
+                beginBusy() {
+                  const gate = updateRequestGate();
+                  repairCatalogGate = gate.wait;
+                  return { entered: gate.entered, work: ask(paths.socket, { op: "spaces", refresh: true }), release() { repairCatalogGate = undefined; gate.release(); } };
+                },
+              });
+              return;
+            }
             if (retainedServiceConnection) {
               const { decided } = await approve(host, ON, fixture.owner);
               assert.equal(decided.state, "approved");
@@ -8329,21 +8352,21 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             writeFileSync(join(home, "update-attempt.json"), JSON.stringify({ version: "0.151.3", failures: 0, result: "fixture due", next: 0 }));
             await sleep(35_000);
             const status = await cli("status");
-            check("DU desktop runtime reports newer release without automatic attempt", status.doc.result?.update?.channel === "desktop" && status.doc.result.update.latest === "0.151.3" && status.doc.result.update.automatic === false && status.doc.result.update.failures === 0 && status.doc.result.update.lastResult.includes("desktop app"), status);
+            check("DU desktop runtime reports newer release without automatic attempt", status.doc.result?.update?.channel === "desktop" && status.doc.result.update.latest === "0.151.3" && status.doc.result.update.automatic === false && status.doc.result.update.failures === 0 && status.doc.result.update.lastResult === "Cotal Desktop updates this service", status);
             check("DU desktop runtime never truncates updater log", readFileSync(join(home, "update-attempt.log"), "utf8") === "desktop fixture retained log\n");
             const preference = spawn(process.execPath, [cliEntry, "update", "--auto", "on"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
             let preferenceOutput = "";
             preference.stdout.on("data", chunk => preferenceOutput += chunk);
             preference.stderr.on("data", chunk => preferenceOutput += chunk);
             const preferenceCode = await new Promise(resolve => preference.once("exit", resolve));
-            check("DU desktop auto on explains app installer and exits successfully", preferenceCode === 0 && preferenceOutput.includes("have no effect here") && preferenceOutput.includes("signed platform installer"), preferenceOutput);
+            check("DU desktop auto on points to the app's Settings and exits successfully", preferenceCode === 0 && preferenceOutput.includes("in the app's Settings"), preferenceOutput);
             const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
             const terminal = spawn("script", ["-qec", `${quote(process.execPath)} ${quote(cliEntry)} --version`, "/dev/null"], { cwd: root, env: { ...env, CI: "", CONTINUOUS_INTEGRATION: "", BUILD_NUMBER: "", COTAL_NO_UPDATE_CHECK: "" }, stdio: ["ignore", "pipe", "pipe"] });
             let terminalOutput = "";
             terminal.stdout.on("data", chunk => terminalOutput += chunk);
             terminal.stderr.on("data", chunk => terminalOutput += chunk);
             const terminalCode = await new Promise(resolve => terminal.once("exit", resolve));
-            check("DU real terminal notice directs desktop app installer", terminalCode === 0 && terminalOutput.includes("update available") && terminalOutput.includes("signed platform installer") && !terminalOutput.includes("Run cotal update --self"), terminalOutput);
+            check("DU real terminal notice names the update command", terminalCode === 0 && terminalOutput.includes("update available") && terminalOutput.includes("Run `cotal update --self`."), terminalOutput);
             return;
           }
           if (process.argv.includes("--auto-update-repro")) {
@@ -8942,7 +8965,8 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
       } finally {
         if (retainedReadOnlyInstall) chmodSync(join(globalPrefix, "lib/node_modules"), 0o755);
         recordingRestart = false;
-        if (realManagerUnits) await stopRealDaemon();
+        if (moveFixture) await moveFixture.close();
+        else if (realManagerUnits) await stopRealDaemon();
         else await killAndAwaitExit(child, "SIGTERM");
         npmRegistry?.close();
         upgradeControl?.close();

@@ -43,10 +43,12 @@ function codexHome(): string {
 
 const pluginCache = () => join(codexHome(), "plugins", "cache", MARKETPLACE, PLUGIN);
 
-/** The files the plugin holds beyond the built assets, bound to the Node runtime running setup:
- *  Codex starts a plugin server with a minimal PATH. */
-function pluginFiles(cotal: readonly string[], version: string): Record<string, string> {
-  const node = cotal[0];
+/** What the plugin's files name: the CLI, and the Node that runs the plugin's server when it isn't the CLI's. */
+interface Programs { readonly cotal: ConnectorSetupInput["cotal"]; readonly node?: string }
+
+/** The files the plugin holds beyond the built assets, bound to one Node by absolute path: Codex starts
+ *  a plugin server with a minimal PATH. */
+function pluginFiles({ cotal, node = cotal[0] }: Programs, version: string): Record<string, string> {
   if (!node) throw new Error("the Cotal CLI record has no Node executable");
   return {
     ".codex-plugin/plugin.json": `${JSON.stringify({
@@ -85,11 +87,11 @@ function snapshotFile(path: string): Buffer | undefined {
 }
 
 /** Write the marketplace and the plugin, replacing an earlier copy whole. */
-function materializeCodexPlugin(cotal: readonly string[], version: string, wrote?: ConnectorSetupInput["wrote"]): string[] {
+function materializeCodexPlugin(programs: Programs, version: string, wrote?: ConnectorSetupInput["wrote"]): string[] {
   const market = codexMarketplaceDir();
   const plugins = join(market, "plugins");
   mkdirSync(plugins, { recursive: true });
-  const files = pluginFiles(cotal, version);
+  const files = pluginFiles(programs, version);
   const dest = join(plugins, PLUGIN);
   const paths = [...ASSETS, ...Object.keys(files)];
   const before = wrote ? paths.map((path) => snapshotFile(join(dest, path))) : [];
@@ -120,8 +122,8 @@ function materializeCodexPlugin(cotal: readonly string[], version: string, wrote
 }
 
 /** Codex can still list an installed version with missing or damaged plugin files. */
-function cachedPluginMatches(dir: string, cotal: readonly string[], version: string): boolean {
-  return Object.entries(pluginFiles(cotal, version)).every(([path, text]) =>
+function cachedPluginMatches(dir: string, programs: Programs, version: string): boolean {
+  return Object.entries(pluginFiles(programs, version)).every(([path, text]) =>
     snapshotFile(join(dir, path))?.equals(Buffer.from(text))) &&
     ASSETS.every(path => snapshotFile(join(dir, path))?.equals(readFileSync(join(PACKAGE_ROOT, path))));
 }
@@ -340,15 +342,16 @@ type SetupTarget = ReturnType<typeof resolveSetupCodex> & { readonly profile?: s
 
 /** Install into the selected profile and verify it with the caller's filtered listing. */
 export function installPersonalCodex(
-  { cotal, wrote, resolvedPath }: ConnectorSetupInput,
+  { cotal, chatNode, wrote, resolvedPath }: ConnectorSetupInput,
   target: SetupTarget,
   readVersion?: () => Promise<string | undefined>,
 ): Promise<string> {
   return withLock("cotal setup", async () => {
     const home = target.profile ?? codexHome();
     assertWritableConfig(home);
-    const version = pluginVersion(pluginFiles(cotal, ""));
-    const paths = materializeCodexPlugin(cotal, version, wrote);
+    const programs = { cotal, node: chatNode?.() };
+    const version = pluginVersion(pluginFiles(programs, ""));
+    const paths = materializeCodexPlugin(programs, version, wrote);
     const codex = runSetupCommand.bind(undefined, target.path, target.profile, resolvedPath);
     await install(codex, home, version, paths, wrote);
     const observed = readVersion ? await readVersion() : installedPlugin(await codex(...COTAL_PLUGIN_LIST))?.version;
@@ -422,7 +425,7 @@ export const codexSetupProvider: ConnectorSetupProvider = {
     title: "Refresh the Codex plugin",
     explain: "Rewrites the Cotal plugin that Codex conversations load for this release.",
     context: [DOCS_URL],
-    run({ cotal, resolvedBinaries, resolvedPath }: ConnectorSetupInput) {
+    run({ cotal, chatNode, resolvedBinaries, resolvedPath }: ConnectorSetupInput) {
       if (!hasCachedPlugin()) return "not installed";
       let codex: Codex;
       try { codex = runCodex.bind(undefined, resolveSetupCodex(resolvedBinaries?.codex, resolvedPath).path, resolvedPath); }
@@ -445,13 +448,14 @@ export const codexSetupProvider: ConnectorSetupProvider = {
       return withLock("cotal update", () => {
         const installed = readInstalledForRefresh(codex, true);
         if (typeof installed === "string") return installed;
-        const version = pluginVersion(pluginFiles(cotal, ""));
+        const programs = { cotal, node: chatNode?.() };
+        const version = pluginVersion(pluginFiles(programs, ""));
         const cache = pluginCache();
-        const needsRefresh = installed.version !== version || !cachedPluginMatches(join(cache, version), cotal, version);
+        const needsRefresh = installed.version !== version || !cachedPluginMatches(join(cache, version), programs, version);
         if (needsRefresh && isConfigProtected(cache)) {
           return `Codex plugin refresh deferred because ${cache} is read-only. ${PLUGIN}@${MARKETPLACE} remains at ${installed.version}. Make that directory writable, then run \`cotal update\`.`;
         }
-        materializeCodexPlugin(cotal, version);
+        materializeCodexPlugin(programs, version);
         const marketplace = configuredMarketplace(codex);
         const desired = codexMarketplaceDir();
         const needsRegistration = marketplaceRegistrationStale(marketplace);
