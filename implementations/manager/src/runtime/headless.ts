@@ -62,32 +62,55 @@ const NO_TERMINAL: Pick<AgentHandle, "interrupt" | "attach"> = {
 };
 
 /** Windows sends no signal a controller could answer, so a stop gives it the grace after the Manager's
- *  own request on its control socket, then ends every process it started. A stop is over only once
- *  each of them is proven gone, as for a terminal seat. */
+ *  own request on its control socket, then ends every process it started. A controller that ends by
+ *  itself can leave some of them behind, and they get the same grace and the same end. Either way the
+ *  exit is reported only once each of them is proven gone. */
 function windowsHandle(name: string, child: ChildProcessByStdio<null, Readable, Readable>): AgentHandle {
   const diagnostic = new ConnectorDiagnosticReader();
   let exit: ReturnType<NonNullable<AgentHandle["exitInfo"]>>;
   const seatStop = new WindowsSeatStop(() => child.pid ?? 0);
   const waiting = new Set<{ resolve(): void; reject(error: unknown): void }>();
+  /** The attempt that is under way, or the last one where a stop was asked for. */
   let proof: Promise<void> | undefined;
   let proven = false;
+  let stopAsked = false;
   const settle = (failed?: { error: unknown }): void => {
     for (const waiter of waiting) { waiting.delete(waiter); if (failed) waiter.reject(failed.error); else waiter.resolve(); }
   };
+  let gone!: () => void;
+  const reported = new Promise<void>((resolve) => { gone = resolve; });
   const ended = (code?: number | null, words = diagnostic.read()): void => {
     if (exit !== undefined) return;
     exit = { code: code ?? undefined, ...(words ? { diagnostic: words } : {}) };
-    if (!proof) { seatStop.close(); settle(); }
+    gone();
   };
-  const gone = new Promise<void>((resolve) => {
-    child.once("exit", (code) => {
-      seatStop.onProcessExit();
-      resolve();
-      // A process the controller left behind can hold its output open.
-      setTimeout(() => ended(code), OUTPUT_GRACE_MS).unref();
+  const prove = (graceMs: number): Promise<void> => {
+    const next = seatStop.stop(graceMs, 9_000, () => reported);
+    if (next === proof) return next;
+    proof = next;
+    void next.then(() => { proven = true; settle(); }, (error: unknown) => {
+      if (proof !== next) return;
+      // Nobody asked for this end, so nobody tries again: the exit is told, and whoever waits for its proof starts another attempt.
+      if (!stopAsked) proof = undefined;
+      settle({ error });
     });
-    child.once("close", (code) => { resolve(); ended(code); });
-    child.once("error", () => { seatStop.onProcessExit(); resolve(); ended(undefined, "The headless connector controller could not start."); });
+    return next;
+  };
+  child.once("exit", (code) => {
+    seatStop.onProcessExit();
+    // A process the controller left behind can hold its output open.
+    setTimeout(() => ended(code), OUTPUT_GRACE_MS).unref();
+    prove(GRACE_MS);
+  });
+  child.once("close", (code) => { if (child.pid !== undefined) ended(code); });
+  child.once("error", () => {
+    if (child.pid !== undefined) return;
+    // Nothing started, so there is nothing to prove.
+    proven = true;
+    seatStop.onProcessExit();
+    seatStop.close();
+    ended(undefined, "The headless connector controller could not start.");
+    settle();
   });
   for (const pipe of [child.stdout, child.stderr]) {
     pipe.setEncoding("utf8");
@@ -95,19 +118,18 @@ function windowsHandle(name: string, child: ChildProcessByStdio<null, Readable, 
   }
   return {
     name, kind: "pty", headless: true, pid: child.pid,
-    status: () => exit === undefined || (proof && !proven) ? "running" : "exited",
+    status: () => exit === undefined || (proof !== undefined && !proven) ? "running" : "exited",
     exitInfo: () => exit,
     startupOutcome: () => "pending",
     waitForExit: () => {
-      if (proven || (exit !== undefined && !proof)) return Promise.resolve();
-      return proof ?? new Promise<void>((resolve, reject) => { waiting.add({ resolve, reject }); });
+      if (proven) return Promise.resolve();
+      if (proof) return proof;
+      return exit === undefined ? new Promise<void>((resolve, reject) => { waiting.add({ resolve, reject }); }) : prove(GRACE_MS);
     },
     stop: (opts) => {
-      if (proven || (exit !== undefined && !proof)) return;
-      const next = seatStop.stop(opts?.graceful === false ? 0 : GRACE_MS, 9_000, () => gone);
-      if (next === proof) return;
-      proof = next;
-      void next.then(() => { proven = true; settle(); }, (error: unknown) => { if (proof === next) settle({ error }); });
+      if (proven) return;
+      stopAsked = true;
+      prove(opts?.graceful === false ? 0 : GRACE_MS);
     },
     ...NO_TERMINAL,
   };

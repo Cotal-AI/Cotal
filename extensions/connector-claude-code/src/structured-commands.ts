@@ -24,24 +24,31 @@ export function structuredCommands(value: unknown): CommandEntry[] {
 
 export class StructuredOptions implements OptionDispatcher {
   private changed?: () => void;
-  private known?: ClaudePermissionMode;
+  /** The mode of the last read, only to tell when it moved. No answer is made from it. */
+  private last?: ClaudePermissionMode;
 
   constructor(private readonly ask: AskClaude, private readonly fixed: FixedOptions | undefined) {}
 
-  get permissionMode(): ClaudePermissionMode | undefined { return this.known; }
-
   watchOptions(changed: () => void): void { this.changed = changed; }
 
-  observe(value: unknown): void {
-    const next = readMode(value);
-    if (this.known !== next) {
-      this.known = next;
+  /** Take the mode an `initialize` reply names, or undefined where there is none. */
+  observe(value: unknown): ClaudePermissionMode | undefined {
+    const mode = readMode(value);
+    if (this.last !== mode) {
+      this.last = mode;
       this.changed?.();
     }
+    return mode;
+  }
+
+  /** The mode Claude Code is in now, or undefined when it does not say. It answers `initialize` again at any time, also during a turn. */
+  async permissionMode(): Promise<ClaudePermissionMode | undefined> {
+    const reply = await this.ask({ subtype: "initialize" }).catch(() => undefined);
+    return this.observe(reply?.current_permission_mode);
   }
 
   async options() {
-    const mode = this.known;
+    const mode = await this.permissionMode();
     if (!mode) return { supported: false as const };
     const allowed = this.fixed?.[PERMISSION_MODE_ID] ?? [mode];
     return { supported: true as const, options: [{
@@ -54,18 +61,17 @@ export class StructuredOptions implements OptionDispatcher {
   async setOption(id: string, value: OptionValue): Promise<void> {
     if (id !== PERMISSION_MODE_ID) throw new OptionRefused("Claude Code does not serve that option.", "not-found");
     const mode = readMode(value);
-    if (!this.known || !mode || !this.fixed?.[PERMISSION_MODE_ID]?.includes(mode)) {
+    if (!mode || !this.fixed?.[PERMISSION_MODE_ID]?.includes(mode)) {
       throw new OptionRefused("The launch does not allow that Claude Code permission mode.");
     }
+    if (!await this.permissionMode()) throw new OptionRefused("Claude Code does not say which permission mode it is in, so it was not changed.", "unavailable");
     try { await this.ask({ subtype: "set_permission_mode", mode }); }
     catch (error) {
       if (error instanceof ClaudeControlRefused) throw new OptionRefused("Claude Code refused the permission mode.");
       this.observe(undefined);
       throw error;
     }
-    const observed = readMode((await this.ask({ subtype: "initialize" })).current_permission_mode);
-    this.observe(observed);
-    if (observed !== mode) throw new Error("Claude Code did not confirm the permission mode it applied.");
+    if (await this.permissionMode() !== mode) throw new Error("Claude Code did not confirm the permission mode it applied.");
   }
 }
 

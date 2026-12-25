@@ -8,7 +8,7 @@ import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { resolveHostExe } from "./once-exit.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { STRUCTURED_FLOOR, structuredArgs, structuredVersionRefusal } from "./structured-transport.js";
-import { folderTrust } from "./structured-trust.js";
+import { claudeProfile, folderTrust } from "./structured-trust.js";
 import { claudeNamingLaunchEnv } from "./naming.js";
 import { reopenArgs } from "./session-reopen.js";
 import { pinSession } from "./session-state.js";
@@ -91,6 +91,9 @@ function permission(opts: LaunchOpts): Pick<StructuredLaunchPlan, "permissionMod
 
 /** A launch without a terminal can't ask or record trust. Require the person's own answer in Claude Code for this folder. */
 function requireTrust(cwd: string, env: Record<string, string>): void {
+  if (claudeProfile(env) === undefined) {
+    throw new Error("Set CLAUDE_CONFIG_DIR to a full path before launching a structured Claude Code seat. Claude Code looks for any other path in the seat's own folder, so Cotal cannot tell which of your settings it would use.");
+  }
   const { state, answeredAt } = folderTrust(cwd, env);
   if (state === "trusted") return;
   if (answeredAt?.accepted) {
@@ -121,7 +124,7 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   if (opts.variant !== undefined && !CLAUDE_EFFORT_LEVELS.includes(opts.variant)) throw new Error("Claude Code does not support that effort level.");
   if (opts.model?.startsWith("-")) throw new Error("Claude Code model ids cannot begin with a hyphen.");
   const qualified = qualifiedBinary(opts, nativeEnv);
-  if (!("bin" in qualified)) throw new Error(`Structured Claude Code requires Claude Code ${STRUCTURED_FLOOR} or later on the direct Linux runtime: ${qualified.refusal}.`);
+  if (!("bin" in qualified)) throw new Error(`Structured Claude Code requires Claude Code ${STRUCTURED_FLOOR} or a later 2.1 release on the direct Linux runtime: ${qualified.refusal}.`);
   const { bin } = qualified;
   requireTrust(opts.cwd, nativeEnv);
   const { permissionMode, permissionFallback } = permission(opts);

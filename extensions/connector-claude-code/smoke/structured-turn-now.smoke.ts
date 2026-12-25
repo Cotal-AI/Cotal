@@ -8,15 +8,19 @@
  * frame arrives, ahead of an older queued turn. A turn that ended before the stop is not stopped, and
  * the interrupt names no later turn. A stop Claude refuses leaves the words queued behind the running
  * turn, and they start when it ends. With no turn running nothing is stopped. The launch's first message
- * is sent once the seat has joined, ahead of waiting mail. A run's turn and a once task are handed over
- * at most once, marked taken when Claude replays them, given back when it never does, and end `blocked`
- * with Claude's words when the turn fails.
+ * is sent once the seat has joined, ahead of waiting mail. A once task is handed over at most once, marked
+ * taken when Claude replays it, given back when it never does, and its end carries Claude's words when the
+ * turn fails.
+ *
+ * On a real mesh agent, whose endpoint and Manager are scripted: a run turn that ended or passed its deadline
+ * before the seat could send it is not sent, one that came meanwhile is, and the end of a turn is yielded for
+ * the run turns it carried and for no other.
  *
  * Run: pnpm smoke:claude-structured-turn-now
  */
 import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
-import type { AgentConfig, CommandDispatch, InboxItem, MeshAgent } from "@cotal-ai/connector-core";
+import { MeshAgent, type AgentConfig, type CommandDispatch, type InboxItem } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 // The built lane, so its `CommandRefused` is the class the seat throws.
 import { createCommandLane, servedCommands, type CommandLane } from "../../connector-core/dist/agent-commands.js";
@@ -101,7 +105,7 @@ function inboxRig() {
   return { claude, held };
 }
 
-/** A seat with a run's turn waiting, a first message, and what the seat tells the mesh about both. */
+/** A seat with a once task waiting, a first message, and what the seat tells the mesh about both. */
 function turnRig(o: { first?: string; goal?: string; permit?: boolean; joined?: Promise<void> }) {
   const claude = new FakeClaude();
   const bus = new EventEmitter();
@@ -113,7 +117,7 @@ function turnRig(o: { first?: string; goal?: string; permit?: boolean; joined?: 
     queuedCommands: 0,
     waitUntilConnected: () => o.joined ?? Promise.resolve(),
     pendingWake: () => waiting ? 1 : 0,
-    peekPendingTurns: () => waiting ? { text: `run turn ${waiting}`, goalIds: [waiting], once: true } : undefined,
+    peekPendingTurns: () => waiting ? { text: `task ${waiting}`, goalIds: [waiting], once: true } : undefined,
     claimTurns: (ids: string[]) => { said.push(`claim ${ids.join()}`); if (o.permit === false) { waiting = undefined; return false; } return true; },
     commitSurfacedTurns: (ids: string[]) => { said.push(`taken ${ids.join()}`); waiting = undefined; },
     releaseTurns: (ids: string[]) => { said.push(`given back ${ids.join()}`); waiting = undefined; },
@@ -127,6 +131,45 @@ function turnRig(o: { first?: string; goal?: string; permit?: boolean; joined?: 
   claude.seat = seat;
   seat.open({ commands: [], models: [] }, o.first);
   return { claude, seat, said, fatals: () => fatal };
+}
+
+type RunTurn = { goalId: string; payload: string; acceptedAt: number; deadlineAt: number };
+const runTurn = (goalId: string, context: string, forMs = 300_000): RunTurn =>
+  ({ goalId, payload: JSON.stringify({ run: "r1", step: "/turn#0", context, noticeIds: [] }), acceptedAt: Date.now(), deadlineAt: Date.now() + forMs });
+
+/** The seat on a real mesh agent. `pending` is what the Manager answers the next pull with, `yields` what it was
+ *  told, `mail` is settled when the inbox answers a look, and `idle` when the end of a turn is on record. */
+function meshRig() {
+  const claude = new FakeClaude();
+  const agent = new MeshAgent({ space: "smoke", name: "seat", servers: "nats://127.0.0.1:1", kind: "agent", tls: false,
+    managerInstanceId: "m".repeat(26), subscribe: [], allowSubscribe: [], allowPublish: [] });
+  const plane = { pending: [] as RunTurn[], yields: [] as string[], mail: Promise.resolve(), idle: Promise.resolve(), waiting: 0 };
+  const inside = agent as unknown as { ep: unknown; _connected: boolean; pollTurns(): Promise<void> };
+  inside.ep = {
+    principal: { owner: "local", actor: "seat" },
+    setStatus: async (status: string) => { if (status === "idle") await plane.idle; },
+    setActivity: async () => {}, setCondition: async () => {},
+    invokeService: async (_endpoint: string, command: string, args: { goalId: string; status: string; note?: string }) => {
+      if (command === "turn-pending") return { reply: { ok: true, data: { turns: [...plane.pending], notices: true } } };
+      if (command !== "turn-yield") return { reply: { ok: false, error: { message: `not scripted: ${command}` } } };
+      plane.yields.push(`${args.goalId} ${args.status}${args.note ? `: ${args.note}` : ""}`);
+      plane.pending = plane.pending.filter((t) => t.goalId !== args.goalId);
+      return { reply: { ok: true, data: { goalId: args.goalId, state: "succeeded" } } };
+    },
+  };
+  inside._connected = true;
+  const take = agent.takeChosen.bind(agent), wake = agent.pendingWake.bind(agent);
+  agent.takeChosen = async (...args) => { await plane.mail; return take(...args); };
+  agent.pendingWake = () => plane.waiting + wake();
+  const prompts = { request() {}, cancel() {}, observed() {}, finish() {} } as unknown as StructuredPrompts;
+  const seat = new StructuredSeat(agent, claude.transport, prompts, THREAD, undefined, () => { throw new Error("fatal"); }, () => {}, () => {});
+  claude.seat = seat;
+  seat.open({ commands: [], models: [] });
+  return { claude, agent, plane, pull: () => inside.pollTurns() };
+}
+function held(): { until: Promise<void>; end: () => void } {
+  let end!: () => void;
+  return { until: new Promise<void>((resolve) => { end = resolve; }), end };
 }
 
 const handler = (lane: CommandLane, command: string) => lane.handlers.find((h) => h.command === command)!.handler;
@@ -165,27 +208,27 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
   check("the first message waits until the seat has joined", claude.users().length === 0, claude.users());
   join();
   await flush();
-  check("the first message is sent alone, ahead of a waiting run turn", claude.users().join() === "begin here" && said.length === 0, { users: claude.users(), said });
+  check("the first message is sent alone, ahead of a waiting once task", claude.users().join() === "begin here" && said.length === 0, { users: claude.users(), said });
   claude.replay();
   claude.result();
   await flush();
-  check("the waiting run turn follows it, and the first message is not sent again", claude.users().join() === "begin here,run turn g1", claude.users());
+  check("the waiting once task follows it, and the first message is not sent again", claude.users().join() === "begin here,task g1", claude.users());
   claude.replay();
   claude.result();
   await flush();
 }
 
-// ── a run's turn and a once task ──
+// ── a once task ──
 {
   const { claude, said } = turnRig({ goal: "g2" });
   await flush();
-  check("a run's turn wakes the seat, and its permit is taken before it is sent", claude.users().join() === "run turn g2" && said.join() === "claim g2", { users: claude.users(), said });
+  check("a once task wakes the seat, and its permit is taken before it is sent", claude.users().join() === "task g2" && said.join() === "claim g2", { users: claude.users(), said });
   claude.replay();
   await flush();
   check("it counts as taken only once Claude has it", said.join() === "claim g2,taken g2,working", said);
   claude.result();
   await flush();
-  check("a turn that ended well goes idle with no failure", said.at(-1) === "idle", said);
+  check("a turn that ended well is written idle with no failure", said.at(-1) === "idle", said);
 }
 {
   const { claude, said } = turnRig({ goal: "g3" });
@@ -193,7 +236,7 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
   claude.replay();
   claude.result("success", { is_error: true, result: " Credit balance is too low " });
   await flush();
-  check("a turn that failed ends with Claude's own words", said.at(-1) === "idle: Credit balance is too low", said);
+  check("a turn that failed is written idle with Claude's own words", said.at(-1) === "idle: Credit balance is too low", said);
 }
 {
   const { claude, seat, said } = turnRig({ goal: "g4" });
@@ -205,7 +248,7 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
   claude.result("error_during_execution");
   await stopping;
   await flush();
-  check("a turn the person stopped is not called done", said.at(-1) === "idle: The turn was stopped.", said);
+  check("a turn the person stopped is written idle with that reason", said.at(-1) === "idle: The turn was stopped.", said);
 }
 {
   const { claude, said } = turnRig({ goal: "g5", permit: false });
@@ -218,6 +261,102 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
   seat.close();
   await flush();
   check("a task Claude never took is given back when the seat ends", said.join() === "claim g6,given back g6" && fatals() <= 1, { said, fatals: fatals() });
+}
+
+// ── run turns on a real mesh agent ──
+for (const [why, left, wait] of [["ended", [] as RunTurn[], 0], ["passed its deadline", undefined, 400]] as const) {
+  const { claude, plane, pull } = meshRig();
+  const mail = held();
+  plane.mail = mail.until;
+  plane.pending = [runTurn("g10", "work nobody waits for", wait ? 200 : undefined)];
+  await pull();
+  await flush();
+  check(`a run turn is not sent while the inbox has not answered (${why})`, claude.users().length === 0, claude.users());
+  if (left) { plane.pending = [...left]; await pull(); }
+  await new Promise((resolve) => setTimeout(resolve, wait));
+  mail.end();
+  await flush();
+  check(`a run turn that ${why} during that wait is not sent afterwards`, claude.users().length === 0, claude.users());
+}
+{
+  const { claude, agent, plane, pull } = meshRig();
+  const mail = held();
+  plane.mail = mail.until;
+  plane.waiting = 1;
+  agent.emit("incoming");
+  await flush();
+  plane.pending = [runTurn("g11", "work that came meanwhile")];
+  await pull();
+  plane.waiting = 0;
+  mail.end();
+  await flush();
+  check("a run turn that came while the seat waited for mail that is gone starts without another wake", claude.users()[0]?.includes("work that came meanwhile") === true, claude.users());
+  claude.replay();
+  await flush();
+  claude.result();
+  await flush();
+}
+{
+  const { claude, plane, pull } = meshRig();
+  plane.pending = [runTurn("g12", "first work")];
+  await pull();
+  await flush();
+  claude.replay();
+  await flush();
+  const record = held();
+  plane.idle = record.until;
+  plane.pending = [...plane.pending, runTurn("g13", "second work")];
+  await pull();
+  claude.result();
+  await flush();
+  // Were the second one sent by now, Claude would take it here.
+  claude.replay();
+  await flush();
+  record.end();
+  plane.idle = Promise.resolve();
+  await flush();
+  check("the end of a turn is yielded for the run turn it carried and for no other", plane.yields.join() === "g12 done", plane.yields);
+  check("the next run turn starts once that end is on record", claude.users().length === 2 && claude.users()[1]!.includes("second work"), claude.users());
+  claude.replay();
+  await flush();
+  claude.result("success", { is_error: true, result: "Credit balance is too low" });
+  await flush();
+  check("and ends with its own outcome", plane.yields.join() === "g12 done,g13 blocked: Credit balance is too low", plane.yields);
+}
+
+// ── mail that comes while the seat already looks ──
+{
+  const claude = new FakeClaude();
+  const bus = new EventEmitter();
+  const answer = held();
+  const item = { id: "dm-2", recvKey: "dm-2", ts: Date.now(), fromId: "peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text: "came during the look" } as InboxItem;
+  let looks = 0, waiting = 1;
+  const agent = Object.assign(bus, {
+    config: { reasoningEvents: false } as AgentConfig,
+    queuedCommands: 0,
+    pendingWake: () => waiting,
+    peekPendingTurns: () => undefined,
+    takeChosen: async (_scope: string, choose: (items: InboxItem[]) => readonly InboxItem[]) => {
+      if (looks++) return [...choose([item])];
+      await answer.until;
+      return [];
+    },
+    holdInFlight: () => { waiting = 0; return true; },
+    releaseInFlight: () => {}, drainInboxDeliveries: () => {}, reportSentRun: () => {}, setStatus: async () => {},
+  }) as unknown as MeshAgent;
+  const prompts = { request() {}, cancel() {}, observed() {}, finish() {} } as unknown as StructuredPrompts;
+  const seat = new StructuredSeat(agent, claude.transport, prompts, THREAD, undefined, () => { throw new Error("fatal"); }, () => {}, () => {});
+  claude.seat = seat;
+  seat.open({ commands: [], models: [] });
+  await flush();
+  bus.emit("incoming");
+  answer.end();
+  await flush();
+  check("a message that came during a look that found nothing starts a turn", claude.users()[0]?.includes("came during the look") === true, { users: claude.users(), looks });
+  claude.replay();
+  await flush();
+  claude.result();
+  await flush();
 }
 
 // ── a running turn is stopped, and the words start next, ahead of an older queued turn ──

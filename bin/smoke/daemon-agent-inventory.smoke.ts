@@ -53,7 +53,7 @@ async function agentWithoutTerminal() {
     const [row] = await hostedAgentInventory(home, false, undefined, live, new Map());
     check("the list says which agent has no terminal", row?.state === "read" && row.agents.map(a => a.terminal).join() === ",false");
     const actions = hostedAgentActions(home, live), { argv } = await actions.terminalAgent("mixed", agent.lifecycleUid!);
-    check("an agent with a terminal still opens", argv.slice(2).join(" ") === "attach Writer --on this-computer --space mixed");
+    check("an agent with a terminal gets the command that opens it", argv.slice(2).join(" ") === "attach Writer --on this-computer --space mixed");
     await assert.rejects(actions.terminalAgent("mixed", quiet.lifecycleUid!), { code: "UNSUPPORTED", message: "Quiet runs without a terminal, so there is none to open. Work with it in the dashboard." });
     check("an agent without a terminal is refused in words, with no command to run", true);
   } finally { child.kill(); await exit; }

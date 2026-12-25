@@ -8,7 +8,7 @@ import { claudeCheckpointRow, claudeHistoryRow } from "../src/structured-history
 import { structuredNative } from "../src/structured-native.js";
 import { structuredExtensions } from "../src/structured-extensions.js";
 import { structuredTasks } from "../src/structured-tasks.js";
-import { structuredModelChoices } from "../src/structured-commands.js";
+import { StructuredOptions, structuredModelChoices } from "../src/structured-commands.js";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 
 const counted = countedAssert(nodeAssert);
@@ -72,6 +72,37 @@ const changed = await native.read({ kind: "mcp", limit: 20 });
 assert.notEqual(changed.snapshot, first.snapshot);
 assert.deepEqual(changed.items.map((row) => row.id), inventory.map((row) => row.id));
 assert.ok(changed.items.some((row) => "connection" in row && row.connection === "connecting"));
+
+// The permission mode is asked for each time. One that cannot be read is unknown, never the last one, and is not written over.
+{
+  let mode = "default", answers = true, breaks = false;
+  const sent: string[] = [];
+  const options = new StructuredOptions(async (request) => {
+    sent.push(request.subtype);
+    if (request.subtype === "set_permission_mode") { mode = String(request.mode); answers = !breaks; return { mode }; }
+    if (!answers) throw new Error("Claude Code did not answer.");
+    return { current_permission_mode: mode };
+  }, { "permission-mode": ["default", "acceptEdits", "plan"] });
+  options.observe("default");
+  const shown = async (): Promise<unknown> => { const read = await options.options(); return read.supported ? read.options[0]!.value : "unknown"; };
+  const write = (value: string): Promise<string> => options.setOption("permission-mode", value).then(() => "confirmed", (error: Error) => error.message);
+  const seen: Record<string, unknown> = { atStart: await shown() };
+  mode = "plan";
+  seen.movedInClaude = await shown();
+  seen.written = [await write("default"), await shown()];
+  breaks = true;
+  seen.notConfirmed = [await write("acceptEdits"), await shown()];
+  const before = sent.length;
+  seen.unreadable = [await write("default"), sent.slice(before).includes("set_permission_mode")];
+  answers = true;
+  seen.readableAgain = await shown();
+  assert.deepEqual(seen, {
+    atStart: "default", movedInClaude: "plan", written: ["confirmed", "default"],
+    notConfirmed: ["Claude Code did not confirm the permission mode it applied.", "unknown"],
+    unreadable: ["Claude Code does not say which permission mode it is in, so it was not changed.", false],
+    readableAgain: "acceptEdits",
+  });
+}
 
 const settings = await native.read({ kind: "settings", limit: 20 });
 assert.deepEqual(settings.items.map((row) => "setting" in row && row.setting), ["permission-mode", "effort"]);

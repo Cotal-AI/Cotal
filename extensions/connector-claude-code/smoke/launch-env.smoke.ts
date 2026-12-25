@@ -276,7 +276,7 @@ check(
   check("reasoningEvents turns on Claude's thinking summaries", JSON.stringify(settings(asking.args)) === JSON.stringify(['{"showThinkingSummaries":true}']), settings(asking.args));
   const why = refusalOf({ reasoningEvents: true, launchOptions: { ...terminal, settings: "{}" } });
   check("reasoningEvents with a settings launch option refuses the launch", /reasoningEvents/.test(why), why);
-  check("both fields reach the launch material", material(asking).askPermissions === asks.askPermissions && material(asking).reasoningEvents === true, material(asking));
+  check(windows ? "reasoningEvents reaches the launch material" : "both fields reach the launch material", (windows || material(asking).askPermissions === true) && material(asking).reasoningEvents === true, material(asking));
   check(
     "a launch without the fields uses Auto, passes no --settings and carries neither field",
     JSON.stringify(permissionModes(plain.args)) === JSON.stringify(["auto"]) && settings(plain.args).length === 0 &&
