@@ -16,6 +16,10 @@
       "types": "./dist/vitals.d.ts",
       "import": "./dist/vitals.js"
     },
+    "./service-adapter": {
+      "types": "./dist/service-adapter.d.ts",
+      "import": "./dist/service-adapter.js"
+    },
     "./remote-authority": {
       "types": "./dist/remote-authority.d.ts",
       "import": "./dist/remote-authority.js"

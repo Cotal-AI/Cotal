@@ -7,7 +7,7 @@
  */
 import { deprecatedDaemonEntry, deprecatedDaemonEntrySummary, jsonFlag, warnDeprecatedDaemonEntry } from "@cotal-ai/workspace";
 import { feedbackIntakePreset, feedbackIntakeProcess, runNativeFeedbackIntake, validateNativeIntakeArguments } from "./feedback-intake-service.js";
-import { registry, type Command } from "@cotal-ai/core";
+import { registry, type Command, type Extension } from "@cotal-ai/core";
 import { DELIVERY_CREDS_KIND, deliveryCredsKey, openDeliveryLane, runDelivery, startDeliveryService, type DeliveryLane, type DeliveryLaneOptions, type DeliveryLog, type DeliveryNativeConnection, type DeliveryServiceHandle } from "./delivery.js";
 import { assertUninjectedCredsSharesCwdRoot, reloadStoreIdentityFromCredsPath, reloadStoreIdentityOf } from "./delivery-creds.js";
 import { runFeedbackIntake } from "./feedback-intake.js";
@@ -104,7 +104,11 @@ const nativeIntake: Command = {
 const commands = deliveryCommands.map((command): Command => command === intake ? { ...command, hidden: true, summary: deprecatedDaemonEntrySummary("feedback-intake", command.summary) } : command);
 const daemonDeliver = deliveryCommands.find((command) => command.name === "__daemon-deliver")!;
 const deliver = deprecatedDaemonEntry("deliver", daemonDeliver, (args) => args.positionals[0] === "pending" ? "deliver pending" : "deliver");
-registry.register(...commands, deliver, nativeIntake, feedbackIntakePreset, feedbackIntakeProcess, nativeDeliveryCommand, deliveryPreset, deliveryService);
+// The binary can load `service-adapter.ts` first and this module later. The entries registered then are these same
+// objects and stay as they are. One batch holds the others named here, so a name that is taken leaves none of
+// those behind. The artifact store registers itself when its module loads, before this batch.
+const registered = new Set<Extension>(registry.all());
+registry.register(...[...commands, deliver, nativeIntake, feedbackIntakePreset, feedbackIntakeProcess, nativeDeliveryCommand, deliveryPreset, deliveryService].filter((entry) => !registered.has(entry)));
 
 export { assertUninjectedCredsSharesCwdRoot, DELIVERY_CREDS_KIND, deliveryCredsKey, openDeliveryLane, reloadStoreIdentityFromCredsPath, reloadStoreIdentityOf, runDelivery, startDeliveryService, type DeliveryLane, type DeliveryLaneOptions, type DeliveryLog, type DeliveryNativeConnection, type DeliveryServiceHandle };
 export { deliveryLaneSettings, parseDeliveryHostManifest, runDeliveryHost, type DeliveryLaneSettings } from "./delivery-host.js";

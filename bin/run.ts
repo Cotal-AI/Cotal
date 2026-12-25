@@ -68,6 +68,20 @@ registry.provide({ provides: commands("run", "r"), load: async () => {
   await import("@cotal-ai/auth/provider");
 } });
 
+// The commands an agent or a script repeats. Each reads or writes one space through the auth
+// provider. Its refusals say which daemons the space has, so it also needs the process rows of all
+// three daemon packages, which import the module that runs a daemon only when it runs. `runCli` completes
+// the surface before it overlays an extension's command whose name a built-in may hold.
+const repeated = ["who", "ps", "send", "history", "h", "whoami", "stop", "input"];
+registry.provide({ provides: commands(...repeated), load: async () => {
+  await import("@cotal-ai/cli/repeated");
+  await import("@cotal-ai/manager/service-adapter");
+  await import("@cotal-ai/delivery/service-adapter");
+  await import("@cotal-ai/auth/provider");
+  await import("@cotal-ai/auth/service-adapter");
+  await surfaces.aguiRender();
+} });
+
 // `ext` starts with the base surface only, which holds its own command. `runCli` completes the surface
 // before anything but a bare `ext seed` reads the registry, so `ext add` still refuses a name a built-in holds.
 registry.provide({ provides: commands("ext", "x"), load: importing("cli") });
@@ -76,7 +90,7 @@ registry.provide({ provides: commands("ext", "x"), load: importing("cli") });
 // provider declares imports that provider's surfaces; any other word imports them all.
 const { commandWord, completeFileWrites, runCli, stdoutError } = await import("@cotal-ai/cli/dispatch");
 const argv = process.argv.slice(2);
-const lazyExt = ["ext", "x"].includes(commandWord(argv) ?? "");
+const completes = ["ext", "x", ...repeated].includes(commandWord(argv) ?? "");
 const { readFileSync } = await import("node:fs");
 const currentVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
 const { installUpdateNotice } = await import("./update-notice.js");
@@ -95,7 +109,7 @@ const desktopBridge = argv.length === 2 && argv[0] === "daemon" && argv[1] === "
 // The bundled reference must open even when the extension inventory needs repair.
 await runCli(registry, argv, {
   extensions: !desktopBridge && commandWord(argv) !== "docs",
-  ...(lazyExt ? { completeSurface: importing(...(Object.keys(surfaces) as Surface[]).filter((name) => name !== "cli")) } : {}),
+  ...(completes ? { completeSurface: importing(...(Object.keys(surfaces) as Surface[])) } : {}),
   async prepare(word, help) {
     // Keep the recovery message available even when a command surface cannot load.
     if (word !== undefined && !help) installUpdateNotice(argv, currentVersion);
