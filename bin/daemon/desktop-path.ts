@@ -2,14 +2,19 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir, userInfo } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, posix, win32 } from "node:path";
-import { CommandFailure } from "@cotal-ai/workspace";
+import { basename, delimiter, dirname, isAbsolute, posix, win32 } from "node:path";
+import { CommandFailure, windowsAccountPath } from "@cotal-ai/workspace";
 import { serviceAgentAppBinDirs } from "./desktop-agent-apps.js";
-import { windowsPowerShellModules } from "./windows-powershell-modules.js";
+
+type PathGrammar = Pick<typeof posix, "delimiter" | "isAbsolute">;
+
+/** Windows' PATH. Node calls `\\apps` absolute too, but it names a folder on whichever drive the process happens to run on.
+ *  A full path starts with its drive or with a share. */
+export const WINDOWS_PATH: PathGrammar = { delimiter: win32.delimiter, isAbsolute: (entry) => /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/]+[^\\/])/i.test(entry) };
 
 /** The invocation's own `PATH`, pinned absolute. A relative or empty entry would resolve against
  *  whichever directory the unit happens to start in, so it refuses instead. */
-export function pinnedPath(value = process.env.PATH ?? "", grammar: Pick<typeof posix, "delimiter" | "isAbsolute"> = { delimiter, isAbsolute }): string {
+export function pinnedPath(value = process.env.PATH ?? "", grammar: PathGrammar = process.platform === "win32" ? WINDOWS_PATH : { delimiter, isAbsolute }): string {
   const entries = value.split(grammar.delimiter).filter((entry) => entry !== "");
   if (!entries.length || entries.some((entry) => !grammar.isAbsolute(entry))) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit needs an absolute, pinned PATH; a relative or empty entry was not inherited");
   return entries.join(grammar.delimiter);
@@ -32,7 +37,7 @@ export class ApplicationPathProbeError extends CommandFailure {
   }
 }
 
-function requireAbsoluteAccountEntries(raw: string, grammar: typeof posix | typeof win32): void {
+function requireAbsoluteAccountEntries(raw: string, grammar: PathGrammar): void {
   if (!raw.split(grammar.delimiter).some(entry => grammar.isAbsolute(entry)))
     throw new ApplicationPathProbeError("empty", "the account returned no absolute application PATH entries; no service was changed");
 }
@@ -110,7 +115,8 @@ const run = (command: string, args: string[], reader: string, remedy: string, ti
 interface DiscoveredApplicationPath {
   readonly path: string;
   readonly omittedRelativeEntries: readonly string[];
-  readonly terminalPathNote?: string;
+  /** A sentence for the person about folders that are not in `path`. */
+  readonly pathNote?: string;
 }
 
 /** Append the per-user installer folders of this OS's connectors after the caller's PATH when missing. */
@@ -120,31 +126,39 @@ export function serviceApplicationPath(value = process.env.PATH ?? "", os: "darw
   return pinnedPath([...new Set([...caller, ...appended])].join(posix.delimiter), posix);
 }
 
-/** Keep only absolute POSIX entries for the desktop service and name any relative entries left out, in order and without duplicates. */
-export function filterDesktopApplicationPath(raw: string, nodeDir: string): DiscoveredApplicationPath {
-  const entries = `${raw}${posix.delimiter}${nodeDir}`.split(posix.delimiter).filter((entry) => entry !== "");
+/** Keep only absolute entries for the desktop service and name any relative entries left out, in order and without duplicates. */
+export function filterDesktopApplicationPath(raw: string, nodeDir: string, grammar: PathGrammar = posix): DiscoveredApplicationPath {
+  const entries = `${raw}${grammar.delimiter}${nodeDir}`.split(grammar.delimiter).filter((entry) => entry !== "");
   const kept: string[] = [];
   const omitted: string[] = [];
   for (const entry of entries) {
-    if (posix.isAbsolute(entry)) kept.push(entry);
+    if (grammar.isAbsolute(entry)) kept.push(entry);
     else if (!omitted.includes(entry)) omitted.push(entry);
   }
-  return { path: pinnedPath(kept.join(posix.delimiter), posix), omittedRelativeEntries: omitted };
+  return { path: pinnedPath(kept.join(grammar.delimiter), grammar), omittedRelativeEntries: omitted };
 }
 
-/** Windows tasks do not pin PATH. Read the current machine and user values on each native start. */
-export async function windowsApplicationPath(timeoutMs?: number, requireAccountEntries = false): Promise<string> {
-  const root = process.env.SystemRoot ?? process.env.SYSTEMROOT;
-  if (!root || !win32.isAbsolute(root)) throw new CommandFailure("refused", "UNSUPPORTED", "the Windows system directory is unavailable; no application PATH was guessed");
-  const script = windowsPowerShellModules() + "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $p = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) | Where-Object { $_ }; [Console]::Write([Environment]::ExpandEnvironmentVariables(($p -join ';')))";
-  const value = await run(join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], "PowerShell", "choose Try again, or run `cotal daemon install` in a terminal for diagnostics", "wait a moment and choose Try again", undefined, timeoutMs);
-  if (requireAccountEntries) requireAbsoluteAccountEntries(value, win32);
-  return pinnedPath(`${value};${dirname(process.execPath)}`, win32);
+/** Windows tasks do not pin PATH. Read the current machine and user values on each native start, where Windows stores them: a
+ *  PowerShell started to ask for them needs seconds the first time, longer than a Manager can wait for its agent apps.
+ *  `requireAccountEntries` refuses a PATH without a single full path. Setup and the service's own start do not ask for that: the
+ *  service has to run so the person can see and fix the rest, and then finds only what is in Cotal's own folder. What was left
+ *  out is counted and not repeated, because an entry can hold anything. */
+export function windowsApplicationPath(requireAccountEntries = false, read = windowsAccountPath, nodeDir = dirname(process.execPath)): DiscoveredApplicationPath {
+  let stored: ReturnType<typeof read>;
+  try { stored = read(); }
+  catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new ApplicationPathProbeError("failed", `the account's application PATH could not be read: ${detail}; no service was changed`, "choose Try again, or run `cotal daemon install` in a terminal for diagnostics", detail);
+  }
+  const value = [stored.machine, stored.user].filter(Boolean).join(win32.delimiter);
+  if (requireAccountEntries) requireAbsoluteAccountEntries(value, WINDOWS_PATH);
+  const { path, omittedRelativeEntries: { length } } = filterDesktopApplicationPath(value, nodeDir, WINDOWS_PATH);
+  return { path, omittedRelativeEntries: [], ...(length ? { pathNote: `Cotal left out ${length === 1 ? "one entry of your PATH that is not a full path" : `${length} entries of your PATH that are not full paths`}, so some apps may not be found.` } : {}) };
 }
 
 /** Discover the desktop application PATH from the account's own shell, requiring the login read even when the terminal supplies extra entries. */
 export async function discoverDesktopApplicationPath(timeoutMs?: number, requireAccountEntries = false, interactive = true): Promise<DiscoveredApplicationPath> {
-  if (process.platform === "win32") return { path: await windowsApplicationPath(timeoutMs, requireAccountEntries), omittedRelativeEntries: [] };
+  if (process.platform === "win32") return windowsApplicationPath(requireAccountEntries);
   if (process.platform !== "linux" && process.platform !== "darwin") throw new CommandFailure("refused", "UNSUPPORTED", "this OS has no desktop application discovery");
   const shell = userInfo().shell;
   if (!shell || !posix.isAbsolute(shell)) throw new CommandFailure("refused", "UNSUPPORTED", "the account has no absolute login shell; no application PATH was guessed");
@@ -168,5 +182,5 @@ export async function discoverDesktopApplicationPath(timeoutMs?: number, require
   const terminalPath = terminalRead.status === "fulfilled" ? terminalRead.value?.split(marker)[1] : undefined;
   const discovered = filterDesktopApplicationPath(terminalPath === undefined ? loginPath : appendTerminalPath(loginPath, terminalPath), dirname(process.execPath));
   return terminalRead.status === "rejected" ? { ...discovered,
-    terminalPathNote: "Cotal couldn't read the folders your .bashrc adds, so some apps may not be found. Check that file and try again." } : discovered;
+    pathNote: "Cotal couldn't read the folders your .bashrc adds, so some apps may not be found. Check that file and try again." } : discovered;
 }

@@ -639,20 +639,21 @@ export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: stri
 }
 
 /** Validate a present service receipt from persistent state without runtime discovery. Return false only when absent. */
-export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[], mode?: "observe"): boolean {
+export function preflightInstalledDaemon(...of: Parameters<typeof installedDaemon>): boolean { return installedDaemon(...of) !== undefined; }
+
+/** The same, with what it read: the service on record, or undefined only when there is none. */
+export function installedDaemon(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[], mode?: "observe"): ReturnType<typeof installedDaemonIdentity> | undefined {
   try { lstatSync(unitReceiptFile(paths)); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    if (process.platform !== "linux" || !existsSync(startupRecoveryParkedReceiptFile(paths))) return false;
+    if (process.platform !== "linux" || !existsSync(startupRecoveryParkedReceiptFile(paths))) return undefined;
     const startupReconcileChild = process.env.COTAL_UPDATE_PARENT === String(process.ppid) && readUpdateRecovery()?.phase === "restoring";
     assertNoServiceRepair(paths, undefined, mode ?? startupReconcileChild);
-    if (!lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return false;
+    if (!lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return undefined;
   }
-  if (expectedArgv) {
-    const { receipt, plan } = recordedUnit(paths, daemonHome, nativeRun, false, mode);
-    recordedSourceIdentity(receipt, plan.mechanism, () => [...expectedArgv]);
-  } else installedDaemonIdentity(paths, daemonHome, undefined, mode);
-  return true;
+  if (!expectedArgv) return installedDaemonIdentity(paths, daemonHome, undefined, mode);
+  const { receipt, plan } = recordedUnit(paths, daemonHome, nativeRun, false, mode);
+  return { ...recordedSourceIdentity(receipt, plan.mechanism, () => [...expectedArgv]), receiptKey: `${receipt.installedAt}:${receipt.unitSha256}` };
 }
 
 /**

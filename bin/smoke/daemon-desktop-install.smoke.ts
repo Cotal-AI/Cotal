@@ -391,43 +391,26 @@ for (const shellCase of shellCases) {
 }
 console.log(`install PATH refusal names the shell's failure without service effects (${shellCases.length} cases)`);
 
-// A Windows non-timeout PATH read refusal never mentions a login shell, and a Windows timeout advises waiting and retrying.
-const winRoot = join(root, "win-system-root");
-const winPsDir = join(winRoot, "System32", "WindowsPowerShell", "v1.0");
-mkdirSync(winPsDir, { recursive: true, mode: 0o700 });
-writeFileSync(join(winPsDir, "powershell.exe"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-const prevSystemRoot = process.env.SystemRoot;
-process.env.SystemRoot = winRoot;
-try {
-  await assert.rejects(
-    () => windowsApplicationPath(),
-    (err: { code?: string; message?: string; remedy?: string }) => {
-      assert.equal(err.code, "DEPENDENCY_UNAVAILABLE");
-      assert.equal(err.message, "the account's application PATH could not be read: PowerShell exited with status 1; no service was changed");
-      assert.equal(err.remedy, "choose Try again, or run `cotal daemon install` in a terminal for diagnostics");
-      assert.ok(!String(err.remedy).includes("login shell"), "Windows remedy must not mention a login shell");
-      return true;
-    },
-  );
-  writeFileSync(join(winPsDir, "powershell.exe"), "#!/bin/sh\ntrap 'exit 143' TERM\nsleep 35 >/dev/null 2>&1 &\nwait\n", { mode: 0o700 });
-  const winSlowStart = Date.now();
-  await assert.rejects(
-    () => windowsApplicationPath(),
-    (err: { code?: string; message?: string; remedy?: string }) => {
-      const winSlowElapsed = Date.now() - winSlowStart;
-      assert.ok(winSlowElapsed >= 29_000, `expected 30 s Windows PATH read bound, got ${winSlowElapsed} ms`);
-      assert.equal(err.code, "DEPENDENCY_UNAVAILABLE");
-      assert.equal(err.message, "reading the account's application PATH timed out after 30 seconds; no service was changed");
-      assert.equal(err.remedy, "wait a moment and choose Try again");
-      assert.ok(!String(err.remedy).includes("login shell"), "Windows timeout remedy must not mention a login shell");
-      return true;
-    },
-  );
-} finally {
-  if (prevSystemRoot === undefined) delete process.env.SystemRoot;
-  else process.env.SystemRoot = prevSystemRoot;
-}
-console.log("windowsApplicationPath non-timeout and timeout refusals omit login-shell wording");
+// Windows keeps the PATH itself, so nothing is started to ask for it. A refusal says what Windows answered and never mentions a login shell.
+assert.throws(() => windowsApplicationPath(false, () => { throw new Error("RegGetValueW(Path) failed (Windows error 5)"); }), (err: { code?: string; message?: string; remedy?: string }) => {
+  assert.equal(err.code, "DEPENDENCY_UNAVAILABLE");
+  assert.equal(err.message, "the account's application PATH could not be read: RegGetValueW(Path) failed (Windows error 5); no service was changed");
+  assert.equal(err.remedy, "choose Try again, or run `cotal daemon install` in a terminal for diagnostics");
+  return true;
+});
+// An entry that is not a full path is left out and counted, never repeated. It does not hide every app on the computer.
+const own = "C:\\Program Files\\Cotal\\runtime";
+const storedPath = (machine: string | undefined, user?: string, require = true) => windowsApplicationPath(require, () => ({ machine, user }), own);
+assert.deepEqual(storedPath("C:\\Windows\\system32;%JAVA_HOME%\\bin", ".;C:\\Users\\José\\.local\\bin;"),
+  { path: `C:\\Windows\\system32;C:\\Users\\José\\.local\\bin;${own}`, omittedRelativeEntries: [], pathNote: "Cotal left out 2 entries of your PATH that are not full paths, so some apps may not be found." });
+assert.deepEqual(storedPath("C:\\Windows\\system32"), { path: `C:\\Windows\\system32;${own}`, omittedRelativeEntries: [] });
+// Node calls a folder without its drive absolute, but which folder it is depends on the drive the process runs on.
+assert.deepEqual(storedPath("d:/tools;\\apps;/apps;D:tools;\\\\server\\tools;\\\\server;C:"),
+  { path: `d:/tools;\\\\server\\tools;${own}`, omittedRelativeEntries: [], pathNote: "Cotal left out 5 entries of your PATH that are not full paths, so some apps may not be found." });
+// Without a single full path the look for agent apps (manager-entry.ts) refuses. Setup and the service's own start (daemon-native.ts) go on with Cotal's folder alone, so the person can see what is wrong.
+for (const unusable of [undefined, "", "%JAVA_HOME%\\bin;\\apps"]) assert.throws(() => storedPath(unusable), /returned no absolute application PATH entries/);
+assert.deepEqual(storedPath("%JAVA_HOME%\\bin", undefined, false), { path: own, omittedRelativeEntries: [], pathNote: "Cotal left out one entry of your PATH that is not a full path, so some apps may not be found." });
+console.log("the stored Windows PATH: a refusal names the cause, and one unusable entry hides nothing else");
 
 // A slow POSIX PATH read that exceeds the 30-second bound reports a timeout and keeps the POSIX login-shell remedy.
 const slowShell = isolated("slow-shell");
