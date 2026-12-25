@@ -53,8 +53,15 @@ function onMessage(msg) {
     if (msg.method === "thread/start") {
       thread.approval = forced.approvalPolicy ?? msg.params?.approvalPolicy ?? "never";
       thread.sandbox = forced.sandbox ?? KEBAB[msg.params?.sandbox] ?? "workspaceWrite";
+    } else {
+      thread.approval = msg.params?.approvalPolicy ?? "untrusted";
+      thread.sandbox = KEBAB[msg.params?.sandbox] ?? "readOnly";
     }
-    reply(msg.id, { thread: { id: THREAD }, model: "fake-model", reasoningEffort: null, approvalPolicy: thread.approval, sandbox: { type: thread.sandbox } });
+    const answer = () => reply(msg.id, { thread: { id: THREAD }, model: "fake-model", reasoningEffort: null, approvalPolicy: thread.approval, sandbox: { type: thread.sandbox } });
+    if (msg.method === "thread/resume" && logPath && existsSync(`${logPath}.hold-resume`)) {
+      const wait = setInterval(() => { if (!existsSync(`${logPath}.hold-resume`)) { clearInterval(wait); answer(); } }, 25);
+      wait.unref();
+    } else answer();
   } else if (msg.method === "thread/settings/update") {
     const p = msg.params ?? {};
     if (p.approvalPolicy !== undefined && !["untrusted", "on-request", "never", "granular"].includes(p.approvalPolicy))

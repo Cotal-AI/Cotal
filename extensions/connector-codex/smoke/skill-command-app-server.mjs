@@ -88,6 +88,16 @@ function listModels(msg) {
 
 function updateSettings(msg) {
   const { model: name, effort, collaborationMode: cm, approvalPolicy, sandboxPolicy } = msg.params ?? {};
+  if ((approvalPolicy !== undefined || sandboxPolicy !== undefined) && DIE_PERMISSION && existsSync(DIE_PERMISSION)) {
+    rmSync(DIE_PERMISSION, { force: true });
+    journal({ ev: "diedPermission", params: msg.params });
+    process.exit(3);
+  }
+  if ((approvalPolicy !== undefined || sandboxPolicy !== undefined) && DIE_PERMISSION_AFTER_BOUND && existsSync(DIE_PERMISSION_AFTER_BOUND)) {
+    rmSync(DIE_PERMISSION_AFTER_BOUND, { force: true });
+    const late = setTimeout(() => { journal({ ev: "diedPermissionAfterBound", params: msg.params }); process.exit(3); }, 10_500);
+    late.unref(); return;
+  }
   if (name === "fake-refused") return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `invalid thread settings override: ${name} is not available here` } });
   if (cm) {
     if (!MODES.has(cm.mode)) return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `Invalid request: unknown variant \`${cm.mode}\`` } });
@@ -119,6 +129,8 @@ const HOLD_SETTINGS = logPath ? `${logPath}.hold-settings` : undefined;
 const LATE_MODEL = logPath ? `${logPath}.late-model` : undefined;
 const LATE_PERMISSION = logPath ? `${logPath}.late-permission` : undefined;
 const LATE_PERMISSION_ERROR = logPath ? `${logPath}.late-permission-error` : undefined;
+const DIE_PERMISSION = logPath ? `${logPath}.die-permission` : undefined;
+const DIE_PERMISSION_AFTER_BOUND = logPath ? `${logPath}.die-permission-after-bound` : undefined;
 if (CRASH) setInterval(() => {
   if (!existsSync(CRASH)) return;
   rmSync(CRASH, { force: true });

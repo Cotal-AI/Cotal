@@ -18,7 +18,7 @@
 // websocket at all, they are fetched over the loopback HTTP endpoint named in its own
 // `-c mcp_servers.cotal.url` with the bearer token from its env. That is what makes the
 // smoke exercise the same path a TUI-initiated turn takes.
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -275,6 +275,18 @@ const listedModel = (name, effort = "high") => ({
 });
 
 function updateSettings(id, params) {
+  const diePermission = process.env.FAKE_CODEX_DIE_PERMISSION;
+  const diePermissionAfterBound = process.env.FAKE_CODEX_DIE_PERMISSION_AFTER_BOUND;
+  if ((params?.approvalPolicy !== undefined || params?.sandboxPolicy !== undefined) && diePermission && existsSync(diePermission)) {
+    rmSync(diePermission, { force: true });
+    journal({ ev: "diedPermission", params });
+    process.exit(3);
+  }
+  if ((params?.approvalPolicy !== undefined || params?.sandboxPolicy !== undefined) && diePermissionAfterBound && existsSync(diePermissionAfterBound)) {
+    rmSync(diePermissionAfterBound, { force: true });
+    const late = setTimeout(() => { journal({ ev: "diedPermissionAfterBound", params }); process.exit(3); }, 10_500);
+    late.unref(); return;
+  }
   if (SETTINGS_APPLIED) writeFileSync(SETTINGS_APPLIED, JSON.stringify(params ?? {}));
   const answer = () => {
     reply(id, {});

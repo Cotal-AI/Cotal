@@ -296,7 +296,13 @@ export async function runCodexHost(): Promise<void> {
     if (!establishedThread && openingThread && findRollout(codexHome, openingThread)) establishedThread = openingThread;
     tui.stop();
     ready = false;
+    const unansweredSettings = driver.unansweredPermissionSettings;
+    const permissionRecoveryHeld = driver.hasUnansweredPermissionWrite;
     activeWorker.onAppServerClosed(code);
+    if (permissionRecoveryHeld) {
+      out.log(`app-server exited (${code}) with an unanswered permission write for ${unansweredSettings.join(" and ")} — this runtime requires a deliberate stop and relaunch`);
+      return;
+    }
     const now = Date.now();
     restartAt = restartAt.filter((t) => now - t < RESTART_WINDOW_MS);
     restartAt.push(now);

@@ -740,6 +740,82 @@ try {
     check("after the turn ends, the queued permissions command sends its native update and reads started",
       await settle(queuedPermissions.id) === "started" && same(updates().at(-1), { threadId: "t_skills", approvalPolicy: "never" }),
       updates().at(-1));
+    const holdRuntimeWrites = updates().length;
+    const holdRuntimeTurns = fakeTurns().length;
+    const holdRuntimeChildren = fakeEntries().filter((entry) => entry.ev === "argv").length;
+    writeFileSync(`${fakeLog}.die-permission-after-bound`, "");
+    const heldRuntime = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    const heldPresence = await until(() => {
+      const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
+      return row?.status === "waiting" && row.condition?.source === "permission-write-unresolved" ? row : undefined;
+    }, 20_000);
+    await sleep(11_000);
+    const heldAfterTimeout = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
+    const heldOptions = await call("options");
+    const heldCommand = await call("command", { target: "command", name: "permissions", args: "approval-policy never" });
+    await webEp.reconnect();
+    const heldAfterReconnect = await until(() => {
+      const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
+      return row?.condition?.source === "permission-write-unresolved" ? row : undefined;
+    }, 10_000);
+    check("a real host holds this runtime after an unanswered permission write kills the app-server",
+      heldRuntime.label === "unknown/internal" && heldPresence !== undefined
+      && heldAfterTimeout?.condition?.code === "failed" && heldAfterReconnect !== undefined
+      && heldPresence?.options === undefined
+      && verdict(heldOptions) === "unimplemented/not-executed" && verdict(heldCommand) === "unimplemented/not-executed"
+      && updates().length === holdRuntimeWrites + 1 && fakeTurns().length === holdRuntimeTurns
+      && fakeEntries().filter((entry) => entry.ev === "argv").length === holdRuntimeChildren,
+      [heldRuntime, heldPresence, heldAfterTimeout, verdict(heldOptions), verdict(heldCommand), updates().slice(holdRuntimeWrites)]);
+    check("the post-timeout child loss also holds before any replacement child, turn or replay",
+      fakeEntries().some((entry) => entry.ev === "diedPermissionAfterBound")
+      && fakeEntries().filter((entry) => entry.ev === "argv").length === holdRuntimeChildren
+      && fakeTurns().length === holdRuntimeTurns && updates().length === holdRuntimeWrites + 1,
+      fakeEntries().slice(-8));
+    check("the recovery-required presence discloses no permission value",
+      !JSON.stringify(heldPresence?.condition).includes("never") && !JSON.stringify(heldPresence?.condition).includes("on-request"), heldPresence?.condition);
+    const heldUid = cody!.uid;
+    const child = host!;
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    child.kill("SIGTERM");
+    await Promise.race([exited, sleep(5_000)]);
+    if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; }
+    const relaunchedUid = mintLifecycleUid();
+    const relaunchedWho = { ...W.cody, uid: relaunchedUid };
+    ledger.set(relaunchedUid, relaunchedWho);
+    await provisionAgentDurables(provisioner, { owner: A, actor: "cody", lifecycleUid: relaunchedUid }, { durableMembership: false });
+    writeFileSync(bearerFile, await bearer(relaunchedWho), { mode: 0o600 });
+    const relaunchedEnv = hostEnv(bearerFile, sentinelFile);
+    const relaunchedMaterial = writeLaunchMaterial({
+      servers, userAuth: { owner: A, actor: "cody", sentinelCredsPath: sentinelFile,
+        bearerCmd: [process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile] },
+      fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] },
+    });
+    Object.assign(relaunchedEnv, { COTAL_LAUNCH_MATERIAL: relaunchedMaterial, COTAL_LIFECYCLE_UID: relaunchedUid });
+    host = spawn(tsx, [join(repo, "extensions/connector-codex/src/host-main.ts")], { cwd: work, env: relaunchedEnv, stdio: ["ignore", "pipe", "pipe"] });
+    host.stdout?.on("data", (c) => hostOut.push(String(c)));
+    host.stderr?.on("data", (c) => hostOut.push(String(c)));
+    cody = undefined;
+    const relaunched = await until(() => webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid && p.status === "idle"), 20_000);
+    if (relaunched?.runtime) cody = { owner: A, actor: "cody", uid: relaunchedUid, runtimeId: relaunched.runtime.id };
+    const relaunchedOptions = cody ? await call("options") : undefined;
+    check("a deliberate stop and relaunch starts a fresh runtime without the held mark",
+      heldUid !== relaunchedUid && cody !== undefined && relaunchedOptions !== undefined && verdict(relaunchedOptions) === "ok", relaunchedOptions && verdict(relaunchedOptions));
+    check("a fresh runtime is the existing ordinary-continuation and supervise recovery boundary",
+      heldUid !== relaunchedUid && relaunched?.condition?.source !== "permission-write-unresolved", relaunched);
+    const earlyWrites = updates().length;
+    const earlyTurns = fakeTurns().length;
+    const earlyChildren = fakeEntries().filter((entry) => entry.ev === "argv").length;
+    writeFileSync(`${fakeLog}.die-permission`, "");
+    const earlyHeld = await run({ target: "command", name: "permissions", args: "approval-policy never" });
+    const earlyPresence = await until(() => {
+      const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid);
+      return row?.condition?.source === "permission-write-unresolved" ? row : undefined;
+    }, 20_000);
+    check("a real host also holds before the write timeout without a replacement child, turn or replay",
+      earlyHeld.label === "unknown/internal" && earlyPresence !== undefined
+      && updates().length === earlyWrites + 1 && fakeTurns().length === earlyTurns
+      && fakeEntries().filter((entry) => entry.ev === "argv").length === earlyChildren,
+      [earlyHeld, earlyPresence, updates().slice(earlyWrites)]);
     // A write Codex never answers (unknown, unsettled) is the option lane's, covered with a fake
     // dispatcher in smoke:option-lane.
 

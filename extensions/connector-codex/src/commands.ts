@@ -67,7 +67,7 @@ async function setPermissions(host: ThreadHost, setting: CodexWideningId, value:
   try {
     await host.writeSettings(fields, { id: setting, fields }, lifecycle);
   } catch (e) {
-    if (e instanceof AppServerNotRunningError) throw new OptionRefused("the Codex app-server is not running", "unimplemented");
+    if (e instanceof AppServerNotRunningError) throw new OptionRefused(`the Codex ${host.thread ? "app-server is not running" : "thread is not ready"}`, "unimplemented");
     if (e instanceof AppServerRpcError) throw new CommandRefused("failed-precondition", `Codex refused the permissions: ${e.message}`);
     throw e;
   }
@@ -110,11 +110,12 @@ async function started<T>(start: () => Promise<T>): Promise<T> {
  *  names why Compact is refused now, such as a Codex TUI attached to the thread, which can start a
  *  turn between the idle check and the request, and Codex's compaction would replace that turn.
  *  `tuiAttached` says whether a Codex TUI is attached to the thread, which shows its `[tui]` settings. */
-export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }, compactBlocked: () => string | undefined = () => undefined, tuiAttached: () => boolean = () => false, modelChanged: (model: string, variant?: string) => Promise<void> = async () => {}): CommandDispatcher {
+export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }, compactBlocked: () => string | undefined = () => undefined, tuiAttached: () => boolean = () => false, modelChanged: (model: string, variant?: string) => Promise<void> = async () => {}, unavailable: () => string | undefined = () => undefined): CommandDispatcher {
   const skills = async (): Promise<Map<string, CodexSkill>> => enabledSkills(await host().listSkills());
-  const options = codexOptionDispatcher(host, policy);
+  const options = codexOptionDispatcher(host, policy, unavailable);
   const nativeCommand = <T>(fn: () => Promise<T>): Promise<T> => options.exclusive(fn);
   return {
+    unsupported: unavailable,
     targets: new Set(["skill", "command"]),
     startsTurn: ({ target, name }) => target !== "command" || (name !== CODEX_MODEL.name && name !== CODEX_PERMISSIONS.name),
     async list(): Promise<CommandEntry[]> {

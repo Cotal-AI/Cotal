@@ -337,6 +337,16 @@ export class AppServerDriver extends EventEmitter {
     return this.generation;
   }
 
+  /** Whether a permission write sent by this runtime has no definitive answer of its own. */
+  get hasUnansweredPermissionWrite(): boolean {
+    return this.pendingWidening.size > 0;
+  }
+
+  /** The settings with an unanswered permission write, without their owner-only values. */
+  get unansweredPermissionSettings(): readonly string[] {
+    return [...this.pendingWidening.keys()];
+  }
+
   /**
    * Does `gen` still name the LIVE app-server? Every await in the host's launch/restart tails is
    * a point where the child can die and the crash rail can bring up a replacement. A tail that

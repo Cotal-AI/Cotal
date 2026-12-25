@@ -229,6 +229,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
     () => (tui.attached ? "a Codex TUI is attached to this thread, and a turn it starts would be replaced by the compaction; use /compact in the TUI" : undefined),
     () => tui.attached,
     (model, variant) => agent.showModelSwitch(model, variant).catch((e: Error) => surface.log(`model command: presence does not show ${model} yet: ${e.message}`)),
+    () => driver.hasUnansweredPermissionWrite && !surface.isReady() ? "this Codex runtime is held because a permission write has no definitive answer" : undefined,
   );
   // The mesh endpoint survives app-server replacement. Its steer description may change twice.
   let refreshCommands: (() => void) | undefined;
@@ -326,7 +327,13 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
       refreshCommands?.();
       turnLoop.resetForCrash();
       events.abandonForCrash();
-      void presence.safeStatus("waiting", "restarting codex");
+      if (driver.hasUnansweredPermissionWrite) {
+        void (async () => {
+          await presence.safeStatus("waiting", "permission recovery required");
+          await presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
+            message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
+        })();
+      } else void presence.safeStatus("waiting", "restarting codex");
     },
     async onAppServerRestarted(_threadId: string, gen: number): Promise<void> {
       await presence.safeStatus("idle");

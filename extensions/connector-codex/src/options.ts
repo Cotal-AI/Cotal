@@ -19,6 +19,7 @@ import { currentValue, settingsWrite, writeRefusal, type CodexWideningId, type F
 
 /** The driver as the settings need it. */
 export interface SettingsHost {
+  readonly thread: string | undefined;
   readonly threadSettings: CodexThreadSettings | undefined;
   setCollaborationMode(mode: CodexCollaborationMode): Promise<void>;
   writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[], lifecycle?: OptionWriteLifecycle): Promise<void>;
@@ -95,10 +96,11 @@ export function codexOptions(s: CodexThreadSettings, policy: FixedPolicy = { fix
 
 /** `host` is read at each call, because the driver is built after the agent that owns the dispatcher.
  *  `policy` is what the seat's launch allows, read once from its launch material. */
-export function codexOptionDispatcher(host: () => SettingsHost, policy: FixedPolicy = { fixed: undefined }): CodexOptionDispatcher {
+export function codexOptionDispatcher(host: () => SettingsHost, policy: FixedPolicy = { fixed: undefined }, unavailable: () => string | undefined = () => undefined): CodexOptionDispatcher {
   let exclusive = <T>(fn: () => Promise<T>): Promise<T> => fn();
   let trackedWrite: (<T>(id: string, value: string, fn: (lifecycle: OptionWriteLifecycle) => Promise<T>) => Promise<T>) | undefined;
   return {
+    unsupported: unavailable,
     bindExclusive(run) { exclusive = run; },
     bindTrackedWrite(run) { trackedWrite = run; },
     exclusive: (fn) => exclusive(fn),
@@ -143,5 +145,9 @@ async function writeWidening(host: SettingsHost, policy: FixedPolicy, id: CodexW
   const why = writeRefusal(policy, id, value);
   if (why) throw new OptionRefused(`Codex's ${id} cannot be set to ${value}: ${why}`);
   const fields = settingsWrite(id, value);
-  await host.writeSettings(fields, { id, fields }, lifecycle).catch(refused(`the ${id}`));
+  try { await host.writeSettings(fields, { id, fields }, lifecycle); }
+  catch (error) {
+    if (error instanceof AppServerNotRunningError) throw new OptionRefused(`the Codex ${host.thread ? "app-server is not running" : "thread is not ready"}`, "unimplemented");
+    refused(`the ${id}`)(error);
+  }
 }

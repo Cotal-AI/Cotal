@@ -625,19 +625,32 @@ try {
       await driver.start();
       const commands = codexCommands(() => driver, undefined, undefined, policy);
       detach = lane.attach(commands.options);
-      await driver.stop();
+      writeFileSync(`${LOG}.hold-resume`, "");
+      const beforeResume = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/resume").length;
+      const closed = new Promise((resolve) => driver.once("closed", resolve));
+      writeFileSync(`${LOG}.crash`, "");
+      await closed;
+      const restarting = driver.start("t_fixed");
+      void restarting.catch(() => {});
+      const resumeReceived = await until(() => journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/resume").length === beforeResume + 1);
+      const beforeAttempt = updates().length;
       const setOption = await lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
       const permissions = await runCommand(createCommandLane(commands, () => {}), "approval-policy on-request");
-      await driver.start("t_fixed");
+      const noSend = updates().length === beforeAttempt;
+      rmSync(`${LOG}.hold-resume`, { force: true });
+      await restarting;
       await driver.listSkills();
       const after = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
       const approval = after.ok && after.data.supported ? after.data.options.find((option) => option.id === "approval-policy") : undefined;
       const fresh = await lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
       check("permission writes in a restart window are proved unsent and leave no record",
-        !setOption.ok && setOption.code === "unimplemented" && setOption.outcome === "not-executed"
+        resumeReceived && noSend && !setOption.ok && setOption.code === "unimplemented" && setOption.outcome === "not-executed"
+        && setOption.message === "the harness refused the write: the Codex thread is not ready"
         && permissions.kind === "refused" && permissions.code === "failed-precondition"
+        && permissions.message === "the Codex thread is not ready"
         && approval?.unsettled === undefined && fresh.ok, [setOption, permissions, after, fresh]);
     } finally {
+      rmSync(`${LOG}.hold-resume`, { force: true });
       detach?.();
       await driver.stop();
     }
