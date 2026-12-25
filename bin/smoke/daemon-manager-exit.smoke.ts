@@ -25,6 +25,7 @@ const script = `
     process.exit(23);
   });
   process.on('SIGTERM', () => {
+    if (process.argv[2] === 'stubborn') return;
     if (process.argv[2] === 'deadline') console.error('shutting down');
     process.exit(0);
   });
@@ -89,6 +90,21 @@ try {
       if (manager.connected) await manager.stopUnit();
       await findManagerUnit(root, space, paths);
     }
+  }
+  const stubborn = linuxManagerHost.location(root, "stubborn", paths);
+  mkdirSync(dirname(stubborn.file), { recursive: true, mode: 0o700 });
+  const ignoring = await launchManagerUnit(root, "stubborn", paths, version, process.execPath, [fixture, "stubborn"], root, process.env);
+  try {
+    const began = performance.now();
+    await ignoring.stopOrEnd(2000);
+    const seconds = Math.round((performance.now() - began) / 100) / 10;
+    assert.equal(linuxManagerHost.alive({ ...ignoring.occurrence, launch: "" }), false);
+    // Left alone, the service manager waits 90 seconds before it ends a unit that ignores it.
+    assert.ok(seconds >= 2 && seconds < 30, `${seconds} seconds`);
+    console.log(`stubborn: ended after ${seconds} seconds`);
+  } finally {
+    ignoring.release();
+    await findManagerUnit(root, "stubborn", paths);
   }
   assert.deepEqual(failures, []);
 } finally {
