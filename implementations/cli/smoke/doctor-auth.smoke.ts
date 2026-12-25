@@ -371,6 +371,19 @@ try {
     });
     await several("a stopped open stack");
     unlinkSync(stackJournalPath(root));
+    // A record from before registrations had an origin is a registration like any other.
+    recordMesh({ space: beside, server: "nats://127.0.0.1:9", root, mode: "open", ts });
+    await several("an open registration with no recorded origin");
+    // With several open spaces, a damaged trust record still comes first: the list would leave its space out.
+    recordMesh({ space: "open-third", server: "nats://127.0.0.1:9", root, mode: "open", ts, origin: "manual" });
+    const unreadable = spaceAccountPath(authDir(root), "unreadable");
+    writeFileSync(unreadable, "{", { mode: 0o600 });
+    const damagedTrust = await refusal({}, ["auth"]);
+    assert.equal(damagedTrust.code, "SCHEMA_INVALID", "damaged trust refuses before the choice of a space");
+    assert.ok(damagedTrust.message.includes(unreadable), "and names the file");
+    unlinkSync(unreadable);
+    assert.deepEqual((await refusal({}, ["auth"])).target, { root, space: null, candidates: [SPACE, beside, "open-third"] }, "control: without it the three spaces are named");
+    for (const space of [beside, "open-third"]) removeMesh(space);
 
     // Legacy export records have no provisioning field. New records preserve it for both
     // same-key and fresh-key repairs without adding provisioning to legacy files.

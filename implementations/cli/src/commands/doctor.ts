@@ -156,8 +156,9 @@ export function validateDoctorArguments(args: ParsedArgs): void {
 /** Without `--space` the check needs the one space this root holds: in its signing trust, an open registration or
  *  the stack journal of an open space. Several are a target the caller picks, not an inventory that failed validation. */
 function refuseSeveralSpaces(root: string, values: FlagValues<typeof doctorFlags>): void {
-  let trusted: string[] = [];
-  try { const inventory = accountInventory(authDir(root)); if (!inventory.corrupt.length) trusted = inventory.spaces; } catch { /* refused where the trust is read */ }
+  let trusted: string[];
+  // Trust that cannot be read is refused where it is read. The spaces counted here would leave some out.
+  try { const inventory = accountInventory(authDir(root)); if (inventory.corrupt.length) return; trusted = inventory.spaces; } catch { return; }
   const stack = readStackJournal(root)?.journal;
   const open = meshesForRoot(root).filter((entry) => entry.mode === "open").map((entry) => entry.space);
   const spaces = [...new Set([...trusted, ...open, ...(stack?.mode === "open" ? [stack.space] : [])])];
