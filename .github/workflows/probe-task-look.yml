@@ -1,0 +1,139 @@
+name: A quicker look at the Windows task (trial)
+on:
+  push:
+    branches: ['lane/probe-task-look']
+permissions:
+  contents: read
+  actions: read
+env:
+  DO_NOT_TRACK: '1'
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: pnpm install --frozen-lockfile
+      - name: Build the native helpers and the packages
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+          node packages/seat/scripts/build-native.mjs --host
+          if errorlevel 1 exit /b 1
+          call pnpm --workspace-concurrency=1 --filter cotal-ai... build
+          if errorlevel 1 exit /b 1
+      - run: pnpm --filter cotal-ai seeded-connectors
+      - run: pnpm --dir desktop prepare:runtime
+      - run: pnpm --dir desktop exec tauri build --bundles nsis
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: after
+          path: desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+  suites:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build the native helpers and the packages
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+          node packages/seat/scripts/build-native.mjs --host
+          if errorlevel 1 exit /b 1
+          call pnpm --workspace-concurrency=1 --filter cotal-ai... build
+          if errorlevel 1 exit /b 1
+      - run: pnpm --filter cotal-ai seeded-connectors
+      - name: nats-server
+        shell: pwsh
+        run: |
+          $Name = "nats-server-v2.12.12-windows-amd64"; $Zip = Join-Path $env:RUNNER_TEMP "$Name.zip"
+          Invoke-WebRequest -Uri "https://github.com/nats-io/nats-server/releases/download/v2.12.12/$Name.zip" -OutFile $Zip
+          if ((Get-FileHash $Zip -Algorithm SHA256).Hash -ne "66e2ab6250083794321905e1f79db4f4ea53465d84ba0760e9b00d022133050e") { throw "checksum" }
+          Expand-Archive -Path $Zip -DestinationPath $env:RUNNER_TEMP -Force
+          "$env:RUNNER_TEMP\$Name" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: The service suites on Windows
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($s in 'windows-powershell-modules.test.ts', 'daemon-ownership-imports.smoke.ts', 'daemon-ownership-win32.smoke.ts', 'daemon-install-native.smoke.ts', 'daemon-install-entry.smoke.ts', 'daemon-owned-uninstall.smoke.ts') {
+            pnpm exec tsx "bin/smoke/$s" *> out.log
+            if ($LASTEXITCODE -eq 0) { Write-Host "ok   $s $(Get-Content out.log -Tail 1)" } else { Write-Host "BAD  $s"; Get-Content out.log -Tail 60; $bad = 1 }
+          }
+          $env:COTAL_TEST_REAL_SERVICE = '1'
+          node bin/smoke/daemon-install-real.smoke.mjs *> out.log
+          if ($LASTEXITCODE -eq 0) { Write-Host "ok   daemon-install-real $(Get-Content out.log -Tail 1)" } else { Write-Host "BAD  daemon-install-real"; Get-Content out.log -Tail 80; $bad = 1 }
+          exit $bad
+  before:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: after
+          run-id: 51710305529
+          github-token: ${{ github.token }}
+          path: setup
+      - name: The app as it was
+        shell: pwsh
+        run: |
+          $setups = @(Get-ChildItem -Recurse -LiteralPath setup -Filter '*-setup.exe')
+          $process = Start-Process -FilePath $setups[0].FullName -ArgumentList '/S' -PassThru
+          if (!$process.WaitForExit(600000)) { throw 'the setup program did not finish' }
+          node probe-list.mjs
+  after:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: after
+          path: setup
+      - name: The app with this change
+        shell: pwsh
+        run: |
+          $setups = @(Get-ChildItem -Recurse -LiteralPath setup -Filter '*-setup.exe')
+          $process = Start-Process -FilePath $setups[0].FullName -ArgumentList '/S' -PassThru
+          if (!$process.WaitForExit(600000)) { throw 'the setup program did not finish' }
+          node probe-list.mjs
