@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, executionIdentity, extensionProvides, hasCurrentConnectorSelection, installationWriter, installedExtensionVersion, isReleaseExtension, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, recordUpdateActivation, updateActivationBlocked } from "@cotal-ai/workspace";
+import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, executionIdentity, extensionProvides, hasCurrentConnectorSelection, installationWriter, installedExtensionVersion, isReleaseExtension, isWorkflowUpdateWait, linuxUpdateActivationFenced, loadExtensionsManifest, logicalExecutionEntry, readUpdateRecovery, recordUpdateActivation, recoveryDisposition, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { fileURLToPath } from "node:url";
 import { ManagerStartupError } from "./manager-start-failure.js";
@@ -40,8 +40,19 @@ export function deferredWindowsManagerStart(installed: string, home?: string): {
   };
 }
 
+/** Refuse connector work while an update is unfinished. A running update ends by itself. One that stopped
+ *  stays until the command that finishes it runs. */
+function assertUpdateFinished(): void {
+  if (!updateActivationBlocked()) return;
+  const record = readUpdateRecovery();
+  const decision = record && !linuxUpdateActivationFenced(record) ? recoveryDisposition(record) : undefined;
+  if (!decision || decision.action === "active")
+    throw new ManagerStartupError("update-pending", "an update is in progress, retry in a minute", "The background service tries again by itself when the update ends.");
+  throw new ManagerStartupError("update-pending", `the last Cotal update stopped before it finished. ${decision.instruction}`, decision.instruction);
+}
+
 export async function reconcileHostedConnectors(version: string): Promise<void> {
-  if (updateActivationBlocked()) throw new ManagerStartupError("update-pending", "an update is in progress, retry in a minute");
+  assertUpdateFinished();
   const installed = installedGenerationVersion();
   if (installed !== version) throw new ReplacedDaemonGeneration(version, installed);
   try {
@@ -96,7 +107,7 @@ async function reconcileInstalledGeneration(): Promise<void> {
 /** Repair this home's connector setup with the daemon's own installed CLI: the same repair
  *  `cotal ext seed --repair` runs, with no terminal. Any failure names the CLI's own last line. */
 export async function repairInstalledConnectors(version: string): Promise<void> {
-  if (updateActivationBlocked()) throw new Error("an update is in progress, retry in a minute");
+  assertUpdateFinished();
   const installed = installedGenerationVersion();
   if (installed !== version) throw new ReplacedDaemonGeneration(version, installed);
   await runInstalledSeed(["--repair"], "connector repair failed");
