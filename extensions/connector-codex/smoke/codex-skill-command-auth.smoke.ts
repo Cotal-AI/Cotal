@@ -730,7 +730,7 @@ try {
       let writeDuring: Promise<Awaited<ReturnType<typeof call>>> | undefined;
       let writeSent = false;
       let concurrentOptions: Awaited<ReturnType<typeof call>> | undefined;
-      let otherWrite: Awaited<ReturnType<typeof call>> | undefined;
+      let otherWrite: Promise<Awaited<ReturnType<typeof call>>> | undefined;
       if (resumed) {
         optionsDuring = await call("options");
         writeDuring = call("set-option", { id: "approval-policy", value: "never" });
@@ -742,7 +742,6 @@ try {
       const heldReason = (answer: Awaited<ReturnType<typeof call>> | undefined) => answer?.ok === true && !answer.value.ok
         && answer.value.error.message.includes("this Codex runtime is held because a permission write has no definitive answer");
       const optionsHeld = heldReason(concurrentOptions);
-      const otherWriteHeld = heldReason(otherWrite);
       const traceBeforeLift = fakeEntries().slice(at).filter((entry) => entry.method !== undefined).map((entry) => ({ method: entry.method,
         ...(entry.params?.approvalPolicy !== undefined ? { approval: String(entry.params.approvalPolicy) } : {}),
         ...(entry.params?.sandboxPolicy !== undefined ? { sandbox: String((entry.params.sandboxPolicy as { type?: unknown }).type ?? "none") } : {}) }));
@@ -758,6 +757,8 @@ try {
       const during = webEp.getRoster().find(currentRow);
       rmSync(`${fakeLog}.hold-permission-write`, { force: true });
       const writeAnswer = writeDuring ? await writeDuring : undefined;
+      const otherWriteAnswer = otherWrite ? await otherWrite : undefined;
+      const otherWriteHeld = heldReason(otherWriteAnswer);
       const writeDuringUnknown = writeAnswer !== undefined && verdict(writeAnswer) === "internal/unknown";
       const restartLine = await until(() => hostOut.join("").slice(hostAt).includes("app-server restarted — thread"), 20_000);
       const completed = restartLine && await until(() => webEp.getRoster().some((row) => currentRow(row) && row.status === "idle"), 20_000);
@@ -776,7 +777,7 @@ try {
         && approvalWrites.filter((entry) => entry.params?.approvalPolicy === "never").length === 1
         && optionsDuring !== undefined && verdict(optionsDuring) === "ok" && !optionsHeld
         && concurrentOptions !== undefined && verdict(concurrentOptions) === "ok"
-        && otherWrite !== undefined && verdict(otherWrite) === "ok" && !otherWriteHeld
+        && otherWriteAnswer !== undefined && verdict(otherWriteAnswer) === "ok" && !otherWriteHeld
         && writeDuringUnknown && during !== undefined && during.condition === undefined && restartLine && completed && sameRow && after?.status === "idle"
         && after.agentEndpoint?.options === true && after.agentEndpoint?.setOption === true
         && after.agentEndpoint?.turn === true && after.agentEndpoint?.interrupt === true
