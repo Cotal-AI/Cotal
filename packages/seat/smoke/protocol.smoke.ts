@@ -4,7 +4,7 @@
 import { createServer, connect, type Socket } from "node:net";
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { FrameReader, MAX_FRAME_SIZE, OUTPUT_PART, encodeFrame, outputParts } from "../src/protocol.js";
+import { FrameReader, MAX_FRAME_SIZE, encodeFrame } from "../src/protocol.js";
 import { peerCredentials } from "../src/peercred.js";
 import { launchSeat } from "../src/index.js";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
@@ -133,16 +133,6 @@ const check = (name: string, condition: boolean, detail?: unknown): void => {
     err === "" && wire === snapshotJson + 4,
     { err, wire },
   );
-}
-
-{
-  // Three bytes for one code unit is the most UTF-8 takes, and the most output a custodian keeps.
-  const widest = [...outputParts("\u754c".repeat(MAX_FRAME_SIZE))].map((data) => encodeFrame({ event: "output", sub: Number.MAX_SAFE_INTEGER, data }).length);
-  check("the widest retained output fits in frames", widest.length === MAX_FRAME_SIZE / OUTPUT_PART && widest.every((length) => length <= MAX_FRAME_SIZE / 4), widest);
-  const texts = ["", "a", "\u{1f642}", "x".repeat(OUTPUT_PART), "x".repeat(OUTPUT_PART + 1), `x${"\u{1f642}".repeat(OUTPUT_PART)}`, `${"\u{1f642}".repeat(OUTPUT_PART)}y`];
-  const joined = texts.map((text) => [...outputParts(text)].map((data) => Buffer.from(data, "base64").toString("utf8")).join("") === text);
-  check("output parts decoded one by one give the text back", joined.every(Boolean), joined);
-  check("no output gives no part", [...outputParts("")].length === 0);
 }
 
 if (process.platform !== "linux") {

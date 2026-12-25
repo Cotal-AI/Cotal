@@ -170,21 +170,6 @@ export function encodeFrame(value: unknown): Buffer {
   return Buffer.concat([header, body]);
 }
 
-/** The most UTF-16 code units one output event carries: at most 1 MiB of base64, far below {@link MAX_FRAME_SIZE}. */
-export const OUTPUT_PART = 256 * 1024;
-
-/** `text` as the `data` of the output events that carry it, in order. Output kept for a later attach can be too long for
- *  one frame. No character is split between two events, so each of them is valid UTF-8 on its own. */
-export function* outputParts(text: string): Generator<string> {
-  for (let at = 0; at < text.length; ) {
-    let end = Math.min(at + OUTPUT_PART, text.length);
-    const last = text.charCodeAt(end - 1);
-    if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
-    yield Buffer.from(text.slice(at, end), "utf8").toString("base64");
-    at = end;
-  }
-}
-
 export class FrameReader {
   private buf: Buffer = Buffer.alloc(0);
 

@@ -42,8 +42,6 @@ export class SeatClient {
   private output = new Map<number, (data: Buffer) => void>();
   private pendingSubscribe: ((data: Buffer) => void) | undefined;
   private exits = new Set<() => void>();
-  /** Subscriptions to an exited child whose replay the custodian has not ended yet. */
-  private replays = new Map<number, { request: number; ended: Promise<void>; end: () => void }>();
   private helloInfo: HelloInfo | undefined;
   private pendingExit = false;
   private pendingExitInfo: SeatExit | undefined;
@@ -134,23 +132,17 @@ export class SeatClient {
     return { data: reply.data, cols: reply.cols, rows: reply.rows };
   }
 
-  /** Resolves to the function that gives the subscription up. Its `replayed` settles once the output an already exited
-   *  child left has arrived. The custodian ends that replay with an exit event of the subscription. It settles as well
-   *  when the replay can no longer end: the custodian reported an error, the connection closed, or the subscription was
-   *  given up. */
-  async subscribeOutput(fn: (data: Buffer) => void): Promise<(() => void) & { readonly replayed: Promise<void> }> {
+  async subscribeOutput(fn: (data: Buffer) => void): Promise<() => void> {
     this.pendingSubscribe = fn;
     try {
       const reply = await this.request({ op: "subscribe-output" });
       if (!reply.ok || reply.op !== "subscribe-output") throw new Error(reply.ok ? "unexpected subscribe reply" : reply.error);
       this.output.set(reply.sub, fn);
       const sub = reply.sub;
-      const unsubscribe = (): void => {
+      return () => {
         this.output.delete(sub);
-        this.endReplay(sub);
         void this.request({ op: "unsubscribe-output", sub }).catch(() => undefined);
       };
-      return Object.assign(unsubscribe, { replayed: this.replays.get(sub)?.ended ?? Promise.resolve() });
     } finally {
       if (this.pendingSubscribe === fn) this.pendingSubscribe = undefined;
     }
@@ -313,35 +305,18 @@ export class SeatClient {
           this.pendingExit = true;
           if (msg.exit) this.pendingExitInfo = msg.exit;
         }
-        if (msg.sub !== undefined) this.endReplay(msg.sub);
         for (const fn of this.exits) fn();
         this.exits.clear();
       }
       return;
     }
     const pending = this.pending.get(msg.id);
-    if (!pending) {
-      // A replay the custodian could not send is an error for the subscription it had already granted.
-      if (!msg.ok) for (const [sub, replay] of this.replays) if (replay.request === msg.id) this.endReplay(sub);
-      return;
-    }
+    if (!pending) return;
     this.pending.delete(msg.id);
-    // Opened here, because the replay and its end can arrive in the same read as this reply.
-    if (msg.ok && msg.op === "subscribe-output" && this.helloInfo?.status === "exited") {
-      let end = (): void => {};
-      const ended = new Promise<void>((resolve) => { end = resolve; });
-      this.replays.set(msg.sub, { request: msg.id, ended, end });
-    }
     pending.resolve(msg);
   }
 
-  private endReplay(sub: number): void {
-    this.replays.get(sub)?.end();
-    this.replays.delete(sub);
-  }
-
   private failAll(err: Error): void {
-    for (const sub of this.replays.keys()) this.endReplay(sub);
     for (const [id, pending] of this.pending) {
       if (pending.op === "wait-exit" && (this.helloInfo?.status === "exited" || this.pendingExit)) {
         pending.resolve({ id, ok: true, op: "wait-exit", exit: this.helloInfo?.exit });

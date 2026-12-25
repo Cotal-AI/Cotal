@@ -152,10 +152,12 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
             try {
               const u = await c.subscribeOutput(fn);
               unsub = u;
-              if (cancelled) return u();
+              if (cancelled) {
+                u();
+                return;
+              }
               sessionUnsubs.add(u);
               liveUnsubs.add(u);
-              await u.replayed;
             } finally {
               releaseOutput();
             }

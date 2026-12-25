@@ -8,7 +8,7 @@ import { readFileSync, rmSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { FrameReader, encodeFrame } from "../src/protocol.js";
-import { SeatClient, adoptSeatSync, launchSeat, seatId, type SeatHandle, type SeatRecord } from "../src/index.js";
+import { adoptSeatSync, launchSeat, seatId, type SeatHandle, type SeatRecord } from "../src/index.js";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
 
 if (process.platform !== "linux") {
@@ -66,8 +66,8 @@ const handles: SeatHandle[] = [];
 const servers: Server[] = [];
 const seats: SeatRecord[] = [];
 
-/** A scripted custodian: records every frame and answers from `script`, or a plain ok. `null` says the script wrote the answer itself. */
-async function scripted(name: string, script: (m: Msg, sock: Socket) => Msg | null | undefined): Promise<{ record: SeatRecord; frames: Msg[]; connections: () => number; socks: Socket[] }> {
+/** A scripted custodian: records every frame and answers from `script`, or a plain ok. */
+async function scripted(name: string, script: (m: Msg, sock: Socket) => Msg | undefined): Promise<{ record: SeatRecord; frames: Msg[]; connections: () => number; socks: Socket[] }> {
   const id = seatId();
   const path = join(root, `${name}.sock`);
   const frames: Msg[] = [];
@@ -82,8 +82,7 @@ async function scripted(name: string, script: (m: Msg, sock: Socket) => Msg | nu
       for (const raw of reader.push(chunk)) {
         const m = raw as Msg;
         frames.push(m);
-        const scriptedReply = script(m, sock);
-        const reply = scriptedReply === undefined ? plain(m) : scriptedReply;
+        const reply = script(m, sock) ?? plain(m);
         if (reply && sock.writable) sock.write(encodeFrame({ id: m.id, ...reply }));
       }
     });
@@ -186,85 +185,6 @@ async function scriptedUnassigned(): Promise<void> {
   check("E14 a record without an assignment says a v1 hello and claims nothing", hello !== undefined && hello.seat === undefined && !ops(s.frames).includes("claim"), ops(s.frames));
 }
 
-/** One attach to an exited child, whose custodian sends `events` after it granted the subscription, or in one write with
- *  that answer if `together`. `act` runs once they are sent. Returns the output seen when the exit was reported, or
- *  undefined if it was not within 1.5 seconds. */
-async function replay(name: string, events: (Msg | "pause")[], { act, status = "exited", together = false }: { act?: (sock: Socket, stop: () => void) => void; status?: string; together?: boolean } = {}): Promise<string | undefined> {
-  const s = await scripted(name, (m, sock) => {
-    if (m.op === "hello") return { ...plain(m), status };
-    if (m.op !== "subscribe-output") return undefined;
-    if (together) {
-      sock.write(Buffer.concat([{ id: m.id, ...plain(m) }, ...events].map(encodeFrame)));
-      return null;
-    }
-    void (async () => {
-      await wait(50);
-      for (const event of events) {
-        if (event === "pause") await wait(150);
-        else sock.write(encodeFrame(event.ok === false ? { id: m.id, ...event } : event));
-      }
-      act?.(sock, stop);
-    })();
-    return undefined;
-  });
-  const h = adoptSeatSync(s.record);
-  handles.push(h);
-  const session = h.attach();
-  let seen = "";
-  const stop = session.onData((data) => { seen += data.toString("utf8"); });
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(undefined), 1_500);
-    session.onExit(() => { clearTimeout(timer); resolve(seen); });
-  });
-}
-
-async function scriptedReplay(): Promise<void> {
-  const output = (text: string): Msg => ({ event: "output", sub: 1, data: Buffer.from(text, "utf8").toString("base64") });
-  const end: Msg = { event: "exit", sub: 1, exit: { code: 3 } };
-  const split = await replay("replay-split", ["pause", output("first "), "pause", output("last"), "pause", end]);
-  check("E15 the exit waits for a replay that arrives in parts after the subscription was granted", split === "first last", { split });
-  // One write need not arrive as one read, so look at what each read of a socket here parsed.
-  const reads: string[] = [], push = FrameReader.prototype.push;
-  FrameReader.prototype.push = function (chunk) {
-    const frames = push.call(this, chunk);
-    reads.push(frames.map((f) => (f as Msg).event ?? (f as Msg).op).join(" "));
-    return frames;
-  };
-  let joined: string | undefined;
-  try {
-    joined = await replay("replay-joined", [output("whole"), end], { together: true });
-  } finally {
-    FrameReader.prototype.push = push;
-  }
-  check("E16 a replay and its end that arrive in one read with the answer are not waited for again", joined === "whole" && reads.some((frames) => frames.endsWith("subscribe-output output exit")), { joined, reads });
-  const refused = await replay("replay-refused", [{ ok: false, error: "frame length exceeds the limit" }]);
-  check("E17 a replay the custodian could not send does not hold back the exit", refused === "", { refused });
-  const closed = await replay("replay-closed", [output("part")], { act: (sock) => sock.destroy() });
-  check("E18 a connection that closes during the replay does not hold back the exit", closed === "part", { closed });
-  const given = await replay("replay-cancelled", [output("part")], { act: (_sock, stop) => setTimeout(stop, 100) });
-  check("E19 giving up the output during the replay does not hold back the exit", given === "part", { given });
-  const running = await replay("replay-running", [output("live"), "pause", { event: "exit", exit: { code: 0 } }], { status: "running" });
-  check("E20 a child that exits after the subscription reports it after its output", running === "live", { running });
-}
-
-/** The package exports the client, so `const off = await client.subscribeOutput(fn); off()` has to keep working. */
-async function exportedClient(): Promise<void> {
-  const s = await scripted("exported-client", (m) => plain(m));
-  const client = new SeatClient(s.record);
-  await client.connect();
-  let seen = "";
-  const off: () => void = await client.subscribeOutput((data) => { seen += data.toString("utf8"); });
-  const output = (text: string): void => { s.socks[0]!.write(encodeFrame({ event: "output", sub: 1, data: Buffer.from(text, "utf8").toString("base64") })); };
-  output("before");
-  await until(() => seen === "before", 2_000);
-  off();
-  const told = await until(() => s.frames.some((m) => m.op === "unsubscribe-output" && m.sub === 1), 2_000);
-  output("after");
-  await wait(100);
-  check("E21 the exported client's subscription is the function that gives it up", seen === "before" && told, { seen, told });
-  client.close();
-}
-
 const CHILD = "const fs=require('node:fs');process.stdin.setRawMode(true);process.stdin.on('data',(d)=>fs.appendFileSync(process.env.SINK,d));setInterval(()=>{},1000)";
 const sink = (name: string): string => {
   try {
@@ -339,8 +259,6 @@ try {
   await scriptedRefusal();
   await scriptedCut();
   await scriptedUnassigned();
-  await scriptedReplay();
-  await exportedClient();
   await realSeats();
 } finally {
   for (const h of handles) {

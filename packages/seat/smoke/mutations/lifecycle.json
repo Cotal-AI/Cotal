@@ -54,7 +54,7 @@
     {
       "name": "M5 skip subscribe output replay",
       "file": "packages/seat/src/custodian.ts",
-      "find": "        for (const data of outputParts(early)) send(sock, { event: \"output\", sub, data });",
+      "find": "        if (early) send(sock, { event: \"output\", sub, data: Buffer.from(early, \"utf8\").toString(\"base64\") });",
       "replace": "        void early;",
       "afterRestore": "pnpm --filter @cotal-ai/seat build",
       "expectRed": "fast-exit print reaches onData before onExit",

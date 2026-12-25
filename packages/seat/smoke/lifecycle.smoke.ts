@@ -340,9 +340,9 @@ try {
     // The child prints and exits while its custodian is not running, as on a busy machine, so the
     // custodian's first read comes after the exit. One read of a Linux pty returns 4095 bytes at most.
     // That cuts a four-byte character here, so a reader that decodes each part alone damages the text.
-    // Several rounds, because the exit overtook the output in about one of four.
-    const text = "\u{1f642}".repeat(2100);
-    const rounds: Array<{ custodian: string; child: string; exited: boolean; length: number; whole: boolean; code?: number }> = [];
+    // The attach comes after the custodian reported the exit, so what arrives is what it kept.
+    const text = "\u{1f642}".repeat(2100), want = `${text}\r\nLATE_MARK=1\r\n`;
+    const rounds: Array<{ custodian: string; child: string; reported: boolean; length: number; whole: boolean; code?: number }> = [];
     for (let round = 0; round < 8; round++) {
       const go = join(root, `late-read-go-${round}`);
       const rec = launchSeat({
@@ -357,6 +357,7 @@ try {
       });
       const h = adoptSeatSync(rec);
       handles.push(h);
+      await h.attach().backlog();
       process.kill(rec.custodianPid, "SIGSTOP");
       let custodian: string, child: string;
       try {
@@ -368,60 +369,15 @@ try {
       } finally {
         process.kill(rec.custodianPid, "SIGCONT");
       }
-      const sess = h.attach();
+      const reported = await until(() => h.status() === "exited", 5_000);
       let buf = "";
-      sess.onData((b) => {
+      h.attach().onData((b) => {
         buf += b.toString("utf8");
       });
-      const atExit = await new Promise<string | undefined>((resolve) => {
-        const timer = setTimeout(() => resolve(undefined), 5_000);
-        sess.onExit(() => {
-          clearTimeout(timer);
-          resolve(buf);
-        });
-      });
-      rounds.push({ custodian, child, exited: atExit !== undefined, length: atExit?.length ?? 0, whole: atExit === `${text}\r\nLATE_MARK=1\r\n`, code: h.exitInfo()?.code });
+      await until(() => buf.length >= want.length, 5_000);
+      rounds.push({ custodian, child, reported, length: buf.length, whole: buf === want, code: h.exitInfo()?.code });
     }
-    check("output an exited child left behind reaches onData before onExit", rounds.every((r) => r.custodian === "T" && r.child === "Z" && r.exited && r.whole && r.code === 3), rounds);
-  }
-
-  {
-    // More output than one protocol frame carries, in characters that an even part length would cut in half.
-    const text = `x${"\u{1f642}".repeat(1_800_000)}`;
-    const want = Buffer.from(`${text}\r\nBIG_MARK=1\r\n`);
-    const rounds: Array<{ late: boolean; exited: boolean; length: number; whole: boolean }> = [];
-    for (const exits of [true, false]) {
-      const rec = launchSeat({
-        root,
-        name: exits ? "big-exited" : "big-running",
-        spec: {
-          command: process.execPath,
-          args: ["-e", `process.stdout.write("x" + "\\u{1f642}".repeat(1_800_000) + "\\nBIG_MARK=1\\n", () => { ${exits ? "process.exit(3)" : `require("node:fs").writeFileSync(${JSON.stringify(join(root, "big-written"))}, ""); setInterval(() => {}, 1000)`} })`],
-          env: { PATH: process.env.PATH ?? "" },
-        },
-        cwd: process.cwd(),
-      });
-      // Everything is printed before the attach, so what arrives is what the custodian kept.
-      const late = await until(() => exits ? ["Z", "gone"].includes(state(rec.childPid)) : existsSync(join(root, "big-written")), 60_000);
-      const h = adoptSeatSync(rec);
-      handles.push(h);
-      const sess = h.attach();
-      const parts: Buffer[] = [];
-      let length = 0;
-      let exited = false;
-      sess.onData((b) => {
-        if (exited) return;
-        parts.push(b);
-        length += b.length;
-      });
-      sess.onExit(() => { exited = true; });
-      await until(() => exits ? exited : length >= want.length, 20_000);
-      rounds.push({ late, exited, length, whole: Buffer.concat(parts).equals(want) });
-      if (!exits) h.stop({ graceful: false });
-      await h.waitForExit();
-    }
-    check("a late attach gets output too long for one frame, before the exit", rounds[0]!.late && rounds[0]!.exited && rounds[0]!.whole, rounds);
-    check("a late attach to a running child gets output too long for one frame", rounds[1]!.late && !rounds[1]!.exited && rounds[1]!.whole, rounds);
+    check("the custodian keeps all the output an exited child left in its terminal", rounds.every((r) => r.custodian === "T" && r.child === "Z" && r.reported && r.whole && r.code === 3), rounds);
   }
 
   {

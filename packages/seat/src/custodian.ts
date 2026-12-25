@@ -20,7 +20,6 @@ import {
   SCROLLBACK_ROWS,
   UNATTENDED_MS as UNATTENDED_DEFAULT_MS,
   encodeFrame,
-  outputParts,
   type ClientRequest,
   type SeatExit,
   type ServerMessage,
@@ -560,7 +559,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
         dataSubs.set(sub, socks);
         session.owned.add(sub);
         send(sock, { id: req.id, ok: true, op: "subscribe-output", sub });
-        for (const data of outputParts(early)) send(sock, { event: "output", sub, data });
+        if (early) send(sock, { event: "output", sub, data: Buffer.from(early, "utf8").toString("base64") });
         if (!alive) send(sock, { event: "exit", sub, ...(exit ? { exit } : {}) });
         return;
       }

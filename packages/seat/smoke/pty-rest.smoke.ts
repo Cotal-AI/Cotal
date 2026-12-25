@@ -19,7 +19,8 @@ async function run(prepare: (proc: pty.IPty) => void): Promise<{ output: string;
   const proc = pty.spawn(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(text)}, () => process.exit(3))`], { env: { PATH: process.env.PATH ?? "" } });
   let output = "";
   proc.onData((data) => { output += data; });
-  const exited = new Promise<number>((resolve) => proc.onExit(({ exitCode }) => resolve(exitCode)));
+  // The output as it is when the exit is reported: what comes after that is late.
+  const exited = new Promise<{ output: string; code: number }>((resolve) => proc.onExit(({ exitCode }) => resolve({ output, code: exitCode })));
   prepare(proc);
   // node-pty reaps the child from a thread of its own, so an exited child is a zombie or already gone.
   const running = (): boolean => {
@@ -33,13 +34,14 @@ async function run(prepare: (proc: pty.IPty) => void): Promise<{ output: string;
   const deadline = Date.now() + 10_000;
   while (running() && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
   check("the child has exited before the first read", !running() && output === "", { read: output.length });
-  const code = await exited;
-  return { output, code };
+  return exited;
 }
 
 const alone = await run(() => {});
-check(early ? `libuv ${process.versions.uv}: node-pty alone loses the rest` : `libuv ${process.versions.uv}: node-pty alone delivers everything`,
-  alone.code === 3 && (alone.output === text) === !early, { length: alone.output.length, of: text.length });
+// The 4095 bytes of the first read end in three bytes of a character, which the decoder may show as U+FFFD.
+const firstRead = alone.output.replace(/\ufffd+$/, "");
+check(early ? `libuv ${process.versions.uv}: node-pty alone delivers the first read and loses the rest` : `libuv ${process.versions.uv}: node-pty alone delivers everything`,
+  alone.code === 3 && (early ? firstRead === "\u{1f642}".repeat(1023) : alone.output === text), { length: alone.output.length, of: text.length });
 const notes: string[] = [];
 const kept = await run((proc) => keepPtyRest(proc, (line) => notes.push(line)));
 check("the whole output arrives before the exit", kept.code === 3 && kept.output === text && notes.length === 0, { length: kept.output.length, of: text.length, notes });
