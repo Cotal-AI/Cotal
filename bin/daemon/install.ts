@@ -50,6 +50,7 @@ import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLo
 import type { RetainedMoveReview } from "./retained-service-move.js";
 import { finishServiceRemoval, planInterruptedRemoval as planRemoval, recordServiceRemoval, resumeInterruptedRemoval } from "./install-removal.js";
 import { finishNativeInstall, installNativeSource, pendingNativeInstall, resumeNativeInstall } from "./install-native-intent.js";
+import { takeOverLeftover, type Leftover, type LeftoverControls } from "./install-leftover.js";
 
 /** The native supervisor that runs the daemon: one per desktop OS. */
 export type ServiceMechanism = "systemd-user" | "launchd-agent" | "scheduled-task";
@@ -72,7 +73,7 @@ export interface UnitReceipt {
 import { damagedReceiptRecovery, InvalidServiceReceipt, readReceipt, restoreDamagedReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
 export { unitReceiptFile } from "./install-receipt.js";
 import { clearPersonStop, personStopped } from "./service-stop.js";
-export { clearPersonStop, personStopped, startInstalled, stopInstalled } from "./service-stop.js";
+export { clearPersonStop, personStopped, serviceToStop, startInstalled, stopInstalled } from "./service-stop.js";
 
 interface RenderedUnit {
   readonly unit: string;
@@ -173,6 +174,8 @@ export interface NativePlan {
   readonly user: string;
   readonly restart: string;
   readonly wantedBy: string;
+  /** What an earlier Cotal left under this name with no record. The install takes it over. */
+  readonly leftover?: Leftover;
 }
 
 /**
@@ -181,7 +184,7 @@ export interface NativePlan {
  * it. `check` refuses unless the receipt's source is unchanged and the job registered under its
  * name is the one it describes, and `remove` stops and deregisters that job and deletes the source.
  */
-export interface NativeService {
+export interface NativeService extends LeftoverControls {
   readonly mechanism: Exclude<ServiceMechanism, "systemd-user">;
   plan(paths: DaemonPaths, daemonHome: string | undefined, argv: readonly string[], searchPath: () => string): NativePlan;
   publish(plan: NativePlan): void;
@@ -193,18 +196,16 @@ export interface NativeService {
   start(receipt: UnitReceipt, resume?: boolean): void;
   /** Turn off automatic start, then stop the job. The source and receipt stay. */
   stop(receipt: UnitReceipt): Promise<void> | void;
-  /** Windows only: turn automatic start back on after a stop that never asked the daemon to exit. */
-  enable?(receipt: UnitReceipt): void;
-  /** Windows only: confirm automatic start is off before the daemon is asked to exit. */
-  prepareStop?(receipt: UnitReceipt): void;
-  /** Windows only: end the disabled task after the daemon has exited. */
-  finishStop?(receipt: UnitReceipt): Promise<void>;
+  /** Turn off automatic start and confirm it. */
+  prepareStop(receipt: UnitReceipt): void;
+  /** End the job, whose automatic start is already off. */
+  finishStop(receipt: UnitReceipt): Promise<void>;
   restart(receipt: UnitReceipt, reload?: boolean): void;
   remove(receipt: UnitReceipt, preserveSource?: boolean): void;
 }
 
 /** This OS's per-user supervisor, or `undefined` on Linux, whose systemd route is below. */
-function nativeService(run: NativeRun = nativeRun): NativeService | undefined {
+export function nativeService(run: NativeRun = nativeRun): NativeService | undefined {
   if (process.platform === "linux") return undefined;
   if (process.platform === "darwin") return launchAgentService(run);
   if (process.platform === "win32") return scheduledTaskService(run);
@@ -261,7 +262,7 @@ function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">, stopPeer?: Dae
   return peerOwnsLock;
 }
 
-function nativeInstallPlan(service: NativeService, paths: DaemonPaths, daemonHome: string | undefined): NativePlan {
+export function nativeInstallPlan(service: NativeService, paths: DaemonPaths, daemonHome: string | undefined): NativePlan {
   refuseInstalled(paths, daemonHome);
   return service.plan(paths, daemonHome, daemonServeArgv(daemonHome), () => serviceApplicationPath());
 }
@@ -355,7 +356,8 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
     }
     const plan = nativeInstallPlan(service, paths, daemonHome);
     mkSecretDir(paths.state);
-    installNativeSource(paths, service, plan, { v: 1, mechanism: plan.mechanism, unit: plan.unit, unitPath: plan.unitPath, unitSha256: plan.sha256, installedAt: new Date().toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted });
+    const receipt: UnitReceipt = { v: 1, mechanism: plan.mechanism, unit: plan.unit, unitPath: plan.unitPath, unitSha256: plan.sha256, installedAt: new Date().toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted };
+    if (!await takeOverLeftover(paths, service, plan, receipt)) installNativeSource(paths, service, plan, receipt);
     clearPersonStop(paths);
     const { mechanism, unit, unitPath, sha256, user, restart, wantedBy } = plan;
     return { mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed" };

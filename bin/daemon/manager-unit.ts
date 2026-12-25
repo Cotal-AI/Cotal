@@ -136,6 +136,20 @@ export class ManagerUnit extends EventEmitter {
     if (this.host.alive(this.id)) throw new Error("The hosted Manager unit did not confirm exit");
   }
 
+  /** Stop this Manager because a person stopped the service. One that is still running after `graceMs`, or whose ordinary stop failed,
+   *  is ended through its system. Each step first has the system confirm that this is the recorded Manager; one it does not confirm is
+   *  left alone, and this rejects. It settles only when nothing it started is still working on the Manager. */
+  async stopOrEnd(graceMs: number): Promise<void> {
+    let forced: Promise<unknown> | undefined;
+    const timer = setTimeout(() => { forced = this.signal("SIGKILL").catch(() => undefined); }, graceMs);
+    const failure = await this.stopUnit().then(() => undefined, (error: unknown) => ({ error }));
+    clearTimeout(timer);
+    await forced;
+    if (!failure || !await this.signal("SIGKILL")) return;
+    for (let attempt = 0; attempt < 50 && this.host.alive(this.id); attempt++) await pause(100);
+    if (this.host.alive(this.id)) throw failure.error;
+  }
+
   async observations(): Promise<Frame[]> {
     const reply = await this.request({ kind: "hello" });
     if (reply.v !== 1 || reply.version !== this.version || reply.launch !== this.id.launch || !Array.isArray(reply.observations)) throw new Error("The hosted Manager did not confirm its generation");

@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { CommandFailure, exitCode } from "@cotal-ai/workspace";
+import { CommandFailure, exitCode, spaceSegment } from "@cotal-ai/workspace";
 import { ptySpawn } from "../../implementations/cli/smoke/_console-pty.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { processBirth } from "../daemon/lifetime.js";
@@ -88,7 +88,7 @@ if (process.platform === "linux") {
     const result = spawnSync(process.execPath, [daemon, "daemon", verb, "--daemon-home", home, "--json", ...extra], {
       cwd: root, env, encoding: "utf8", timeout: 60_000,
     });
-    const doc = result.stdout ? JSON.parse(result.stdout) as { result?: { state?: string }; error?: { message?: string; remedy?: string; cause?: { code?: string; detail?: { autostart?: string } } } } : undefined;
+    const doc = result.stdout ? JSON.parse(result.stdout) as { result?: { state?: string; autostart?: string }; error?: { message?: string; remedy?: string; cause?: { code?: string; detail?: { autostart?: string } } } } : undefined;
     return { status: result.status, doc, stderr: result.stderr, error: result.error?.message, text: `${result.stdout}${result.stderr}` };
   };
   const before = operations().length;
@@ -149,38 +149,50 @@ if (process.platform === "linux") {
   const confirmAlone = desktop({ op: "stop", confirm: true });
   check("confirm without the agent list does not stop", confirmAlone.frame?.error?.code === "BAD_REQUEST" && !operations().slice(askedAgain).some((op) => op === "disable" || op === "stop"), confirmAlone.frame);
   const changed = desktop({ op: "stop", confirm: true, agents: ["someone-else"] });
-  check("a different agent list does not stop", changed.frame?.result?.state === "needs-confirm" && !operations().slice(askedAgain).includes("stop"), changed.frame);
+  check("a confirmed app stop goes ahead when other agents run by then", changed.frame?.result?.state === "stopped" && operations().slice(askedAgain).includes("stop"), changed.frame);
+  const beforeNoTerminal = operations().length;
   const noTerminal = run("stop");
-  check("no terminal and no --yes stops nothing", noTerminal.status !== 0 && (noTerminal.doc?.error?.message ?? "").includes("There is no terminal") && !operations().slice(askedAgain).includes("disable"), noTerminal.doc?.error);
-  writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "enabled", failStop: true })}\n`);
-  const beforeHalf = operations().length;
-  const markerBeforeHalf = existsSync(marker);
-  const half = run("stop", ["--yes"]);
-  const halfOps = operations().slice(beforeHalf);
-  check("a stop that fails after automatic start is off says so and names cotal daemon start", !markerBeforeHalf && half.status !== 0 && (half.doc?.error?.message ?? "").includes("automatic start is already off") && (half.doc?.error?.message ?? "").includes("cotal daemon start") && JSON.stringify(halfOps) === JSON.stringify(["directory-read", "directory-read", "disable", "autostart-read", "stop"]) && !existsSync(marker), { error: half.doc?.error, halfOps });
-  writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), failStop: false })}\n`);
+  check("no terminal and no --yes stops nothing", noTerminal.status !== 0 && (noTerminal.doc?.error?.message ?? "").includes("There is no terminal") && !operations().slice(beforeNoTerminal).includes("disable"), noTerminal.doc?.error);
   const units = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean).map((line) => (JSON.parse(line) as { unit?: string }).unit).filter((unit): unit is string => !!unit) : [];
   const saved = JSON.parse(readFileSync(contextFile, "utf8")) as { units?: string[]; unitFileState?: string };
   const settled = JSON.parse(readFileSync(contextFile, "utf8")) as Record<string, unknown>;
   const toolOutput = "tool-output-marker";
-  for (const [when, fault, cause, autostart, left, sent] of [
-    ["the disable request fails", { failDisable: true }, "STOP_DISABLE_FAILED", "unknown", "enabled", ["disable"]],
-    ["the disable request lands and then times out", { hangAt: "disable" }, "STOP_DISABLE_FAILED", "unknown", "disabled", ["disable"]],
-    ["the read after it fails", { failAutostartRead: true }, "STOP_DISABLE_UNCONFIRMED", "unknown", "disabled", ["disable", "autostart-read"]],
-    ["the read after it dies", { dieAt: "autostart-read" }, "STOP_DISABLE_UNCONFIRMED", "unknown", "disabled", ["disable", "autostart-read"]],
-    ["the read after it gives an unknown state", { ignoreDisable: true, unitFileState: toolOutput }, "STOP_DISABLE_UNCONFIRMED", "unknown", toolOutput, ["disable", "autostart-read"]],
-    ["automatic start stays on", { ignoreDisable: true }, "STOP_DISABLE_UNCONFIRMED", "on", "enabled", ["disable", "autostart-read"]],
-    ["the stop request fails", { failStop: true }, "STOP_END_UNCONFIRMED", "off", "disabled", ["disable", "autostart-read", "stop"]],
-    ["the stop request dies", { dieAt: "stop" }, "STOP_END_UNCONFIRMED", "off", "disabled", ["disable", "autostart-read", "stop"]],
+  // No step that fails keeps the service running. Only automatic start can be left in another state, and the answer says which.
+  for (const [when, fault, autostart, left] of [
+    ["the disable request fails", { failDisable: true }, "on", "enabled"],
+    ["the disable request lands and then times out", { hangAt: "disable" }, "off", "disabled"],
+    ["the read after it fails", { failAutostartRead: true }, "unknown", "disabled"],
+    ["the read after it dies", { dieAt: "autostart-read" }, "unknown", "disabled"],
+    ["the read after it gives an unknown state", { ignoreDisable: true, unitFileState: toolOutput }, "unknown", toolOutput],
+    ["automatic start stays on", { ignoreDisable: true }, "on", "enabled"],
+    ["the stop request fails", { failStop: true }, "off", "disabled"],
+    ["the stop request dies", { dieAt: "stop" }, "off", "disabled"],
   ] as const) {
+    rmSync(marker, { force: true });
     writeFileSync(contextFile, `${JSON.stringify({ ...settled, unitFileState: "enabled", toolOutput, ...fault })}\n`);
     const from = operations().length;
-    const failed = run("stop", ["--yes"]);
+    const ended = run("stop", ["--yes"]);
     const steps = operations().slice(from).filter((op) => op !== "directory-read");
     const state = (JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string }).unitFileState;
-    check(`when ${when}, the stop reports ${cause} with automatic start ${autostart}, sends nothing more and shows no command or tool output`, failed.status === 3 && failed.doc?.error?.cause?.code === cause
-      && failed.doc.error.cause.detail?.autostart === autostart && !/systemctl|--user/.test(failed.doc.error.message ?? "systemctl") && !failed.text.includes(toolOutput) && JSON.stringify(steps) === JSON.stringify(sent) && state === left && !existsSync(marker), { status: failed.status, error: failed.doc?.error, steps, state });
+    check(`when ${when}, the service is still stopped, automatic start is reported ${autostart} and no tool output is shown`, ended.status === 0 && ended.doc?.result?.state === "stopped"
+      && ended.doc.result.autostart === autostart && !ended.text.includes(toolOutput) && JSON.stringify(steps) === JSON.stringify(["disable", "autostart-read", "stop"]) && state === left && existsSync(marker), { status: ended.status, doc: ended.doc, steps, state });
   }
+  writeFileSync(contextFile, `${JSON.stringify({ ...settled, unitFileState: "enabled", ignoreDisable: true })}\n`);
+  const warned = spawnSync(process.execPath, [daemon, "daemon", "stop", "--daemon-home", home, "--yes", "--plain"], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
+  // A Manager record that cannot be verified: the stop names its space, goes on, and is still remembered as the person's.
+  const stray = join(home, "daemon", spaceSegment("alpha"));
+  mkdirSync(stray, { recursive: true, mode: 0o700 });
+  writeFileSync(join(stray, "manager-unit.json"), "{}\n", { mode: 0o600 });
+  writeFileSync(contextFile, `${JSON.stringify({ ...settled, unitFileState: "enabled" })}\n`);
+  rmSync(marker, { force: true });
+  const unverified = run("stop", ["--yes"]);
+  const left = (result: unknown) => (result as { unconfirmed?: string[] } | undefined)?.unconfirmed;
+  check("a stop with a Manager that cannot be verified names its space and is recorded", unverified.status === 0 && unverified.doc?.result?.state === "stopped" && JSON.stringify(left(unverified.doc.result)) === '["alpha"]' && existsSync(marker), unverified);
+  const unverifiedApp = desktop({ op: "stop", confirm: true, agents: [] });
+  check("the app is told which space is not confirmed", unverifiedApp.frame?.result?.state === "stopped" && JSON.stringify(left(unverifiedApp.frame.result)) === '["alpha"]', unverifiedApp.frame);
+  rmSync(stray, { recursive: true, force: true });
+  check("a stop whose automatic start stays on says that the service may start again", warned.status === 0 && warned.stdout.includes("may start again by itself"), { status: warned.status, stdout: warned.stdout, stderr: warned.stderr });
+  rmSync(marker, { force: true });
   writeFileSync(contextFile, `${JSON.stringify({ ...settled, unitFileState: "enabled" })}\n`);
   writeFileSync(unitPath, `${unitBytes}# changed\n`);
   const beforeChanged = operations().length;
@@ -285,16 +297,12 @@ if (process.platform === "linux") {
   chmodSync(livePaths.dir!, 0o700);
   const birth = processBirth(process.pid);
   writeFileSync(livePaths.lock, `${JSON.stringify({ v: 1, pid: process.pid, start: birth, startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
-  let answers = 0;
-  let thirdChanges = false;
-  const statusFor = (which: number) => {
-    const managers = (thirdChanges ? which < 2 : which < 3) ? [{ space: "acme", state: "starting", restarts: 0 }] : [];
-    const agents = thirdChanges
-      ? (which < 2 ? [] : [{ space: "s", state: "read", observedAt: "t", agents: [{ name: "ada", application: "app", cwd: "/", startedAt: "t", state: "running" }, { name: "bev", application: "app", cwd: "/", startedAt: "t", state: "running" }] }])
-      : which < 3 ? [] : which === 3 ? [{ space: "s", state: "read", observedAt: "t", agents: [{ name: "ada", application: "app", cwd: "/", startedAt: "t", state: "running" }] }]
-      : [{ space: "s", state: "read", observedAt: "t", agents: [{ name: "ada", application: "app", cwd: "/", startedAt: "t", state: "running" }, { name: "bev", application: "app", cwd: "/", startedAt: "t", state: "running" }] }];
-    return { state: "ready", protocol: 1, version: "test", pid: process.pid, startedAt: "t", uptimeMs: 1, managers, agents };
-  };
+  let readable = true;
+  const statusNow = () => ({
+    state: "ready", protocol: 1, version: "test", pid: process.pid, startedAt: "t", uptimeMs: 1,
+    managers: [{ space: "acme", state: "starting", restarts: 0 }],
+    agents: readable ? [] : [{ space: "s", state: "unread", observedAt: "t" }],
+  });
   const server = createServer((socket: Socket) => {
     let buffer = "";
     socket.on("data", (chunk) => {
@@ -303,7 +311,7 @@ if (process.platform === "linux") {
       if (end < 0) return;
       const request = JSON.parse(buffer.slice(0, end)) as { id?: string; op?: string };
       buffer = buffer.slice(end + 1);
-      const result = request.op === "daemon-stop" ? { version: "test" } : statusFor(answers++);
+      const result = request.op === "daemon-stop" ? { version: "test" } : statusNow();
       socket.write(`${JSON.stringify({ v: 1, id: request.id ?? null, ok: true, result })}\n`);
     });
   });
@@ -321,28 +329,25 @@ if (process.platform === "linux") {
   const beforeDisables = disables();
   const named = await live("stop", ["--yes"]);
   check("a starting Manager is named and the stop includes it", named.status === 0 && named.doc?.result?.agents?.includes("Manager for acme") === true && named.stderr.includes("Stopping these: Manager for acme.") && disables() === beforeDisables + 1, named);
-  const conflicted = await live("stop", ["--yes"]);
-  check("a changed agent list refuses and disables nothing", conflicted.status !== 0 && conflicted.doc?.error?.message === "the running agents changed to: ada, bev. Nothing was stopped" && disables() === beforeDisables + 1, conflicted.doc?.error);
-  const confirmed = await new Promise<{ frame?: { result?: { state?: string } } }>((resolve) => {
+  const app = (body: Record<string, unknown>) => new Promise<{ result?: { state?: string; unread?: boolean; agents?: string[] }; error?: unknown } | undefined>((resolve) => {
     const child = spawn(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], { cwd: root, env: liveEnv });
     let stdout = "";
     child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
-    child.stdin.end(`${JSON.stringify({ op: "stop", confirm: true, agents: ["agent:s:ada", "agent:s:bev"] })}\n`);
-    child.on("close", () => { const frames = stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { result?: { state?: string } }); resolve({ frame: frames.at(-1) }); });
+    child.stdin.end(`${JSON.stringify(body)}\n`);
+    child.on("close", () => { const frames = stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { result?: { state?: string } }); resolve(frames.at(-1)); });
   });
-  check("the app stop with the matching list stops", confirmed.frame?.result?.state === "stopped" && disables() === beforeDisables + 2, confirmed.frame);
-  answers = 0;
-  thirdChanges = true;
-  const changedUnderLock = await new Promise<{ frame?: { result?: { state?: string; agents?: string[] }; error?: { native?: { code?: string } } } }>((resolve) => {
-    const child = spawn(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], { cwd: root, env: liveEnv });
-    let stdout = "";
-    child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
-    child.stdin.end(`${JSON.stringify({ op: "stop", confirm: true, agents: ["host:acme"] })}\n`);
-    child.on("close", () => { const frames = stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { result?: { state?: string; agents?: string[] }; error?: { native?: { code?: string } } }); resolve({ frame: frames.at(-1) }); });
-  });
-  check("a list that changes under the lock is not stopped", changedUnderLock.frame?.result?.state === "needs-confirm" && changedUnderLock.frame.result.agents?.includes("ada in s") === true && changedUnderLock.frame.result.agents?.includes("bev in s") === true && disables() === beforeDisables + 2, changedUnderLock.frame);
-  thirdChanges = false;
-  answers = 0;
+  const confirmed = await app({ op: "stop", confirm: true, agents: ["agent:s:gone"] });
+  check("a confirmed app stop does not compare the agents again", confirmed?.result?.state === "stopped" && disables() === beforeDisables + 2, confirmed);
+  readable = false;
+  const unreadAsk = await app({ op: "stop" });
+  check("agents that cannot be read are asked about as such, and nothing is stopped by the question", unreadAsk?.result?.state === "needs-confirm" && unreadAsk.result.unread === true
+    && JSON.stringify(unreadAsk.result.agents) === "[]" && disables() === beforeDisables + 2, unreadAsk);
+  const unreadStop = await app({ op: "stop", confirm: true, agents: [] });
+  check("agents that cannot be read do not keep a confirmed app stop from stopping the service", unreadStop?.result?.state === "stopped" && disables() === beforeDisables + 3, unreadStop);
+  const unreadYes = await live("stop", ["--yes"]);
+  check("agents that cannot be read do not keep a terminal stop from stopping the service", unreadYes.status === 0 && unreadYes.doc?.result?.state === "stopped"
+    && unreadYes.stderr.includes("could not read which agents are running") && disables() === beforeDisables + 4, unreadYes);
+  readable = true;
   const confirmedYes = await new Promise<{ code: number; text: string }>((resolve) => {
     let text = "";
     const pty = ptySpawn(process.execPath, [daemon, "daemon", "stop", "--daemon-home", home, "--yes", "--json"], { name: "xterm-256color", cols: 100, rows: 30, cwd: root, env: liveEnv as Record<string, string> });
@@ -352,7 +357,6 @@ if (process.platform === "linux") {
   const yesLine = confirmedYes.text.indexOf("Stopping these: Manager for acme.");
   const yesJson = confirmedYes.text.indexOf('"state":"stopped"');
   check("--yes on a terminal names the agents before the stop", confirmedYes.code === 0 && yesLine >= 0 && yesJson > yesLine, { code: confirmedYes.code, text: confirmedYes.text });
-  answers = 0;
   const declined = await new Promise<{ code: number; text: string }>((resolve) => {
     let text = "";
     const pty = ptySpawn(process.execPath, [daemon, "daemon", "stop", "--daemon-home", home], { name: "xterm-256color", cols: 100, rows: 30, cwd: root, env: liveEnv as Record<string, string> });
@@ -374,41 +378,44 @@ if (process.platform === "linux") {
       buffer = buffer.slice(end + 1);
       const directed = handshake?.(request);
       if (directed === undefined && handshake) return;
-      const result = directed ?? (request.op === "daemon-stop" ? { version: "test" } : statusFor(answers++));
+      const result = directed ?? (request.op === "daemon-stop" ? { version: "test" } : statusNow());
       const ok = directed && "ok" in directed ? directed.ok : true;
       const body = ok ? { result: "result" in result ? result.result : result } : { error: "error" in result ? result.error : undefined };
       socket.write(`${JSON.stringify({ v: 1, id: request.id ?? null, ok, ...body })}\n`);
     });
   });
-  const probeStop = (mode: string, timeout = 20_000) => new Promise<{ status: number | null; stderr: string; doc?: { failed?: { message: string; code?: string; native?: string; cause?: string }; calls: string[]; enabled: boolean; started: boolean; marker: boolean } }>((resolve) => {
+  const probeStop = (mode: string, timeout = 20_000) => new Promise<{ status: number | null; stderr: string; doc?: { failed?: { message: string; code?: string; native?: string; cause?: string }; autostart?: string; calls: string[]; enabled: boolean; started: boolean; marker: boolean } }>((resolve) => {
     const script = [
-      "import { existsSync, rmSync } from 'node:fs';",
+      "import { existsSync, readFileSync, rmSync } from 'node:fs';",
       "import { stopInstalled, startInstalled } from './bin/dist/daemon/install.js';",
       "import { daemonPathsFor } from './bin/dist/daemon/endpoint.js';",
+      "import { CommandFailure } from './packages/workspace/dist/index.js';",
       "const mode = process.argv[1];",
       "const home = process.argv[2];",
+      // A module the stop loads compares its own path with this argument, so it has to name a file.
+      "process.argv[1] = process.execPath;",
       "const calls = [];",
-      "let enabled = false;",
+      "let enabled = true;",
       "let started = false;",
       "const service = {",
-      "  mechanism: 'launchd-agent',",
-      "  prepareStop() { calls.push('prepare'); enabled = false; },",
-      "  finishStop() { calls.push('finish'); },",
-      "  enable() { calls.push('enable'); if (mode === 'restore-fails') throw new Error('enable refused'); enabled = true; },",
+      "  mechanism: mode === 'ending' ? 'launchd-agent' : 'scheduled-task',",
+      "  prepareStop() { calls.push('prepare'); if (mode === 'foreign') throw new CommandFailure('refused', 'CONFLICT', 'another task'); if (mode === 'prepare-fails') throw new Error('disable refused'); enabled = false; },",
+      "  finishStop() { calls.push('finish'); if (mode === 'ending') process.kill(JSON.parse(readFileSync(daemonPathsFor(home, process.env).lock, 'utf8')).pid, 'SIGTERM'); },",
       "  plan() { throw new Error('unused'); }, publish() {}, register() {}, check() {},",
       "  stopped() { return !enabled; },",
       "  start(_receipt, resume) { started = true; if (resume) enabled = true; },",
       "  isEnabled() { throw new Error('print-disabled failed'); },",
       "  stop() {}, restart() {}, remove() {},",
       "};",
+      "let stopped;",
       "let failed;",
       "try {",
       "  if (mode === 'unread') await startInstalled({ state: home }, home, undefined, undefined, true, { service });",
-      "  else { rmSync(home + '/service-stopped-by-you', { force: true }); await stopInstalled(daemonPathsFor(home, process.env), home, [], undefined, service); }",
+      "  else { rmSync(home + '/service-stopped-by-you', { force: true }); stopped = await stopInstalled(daemonPathsFor(home, process.env), home, service); }",
       "} catch (error) {",
       "  failed = { message: error instanceof Error ? error.message : String(error), code: error && error.code, native: error && error.native && error.native.code, cause: error && error.cause && (error.cause.message || String(error.cause)), causeNative: error && error.cause && error.cause.native && error.cause.native.code };",
       "}",
-      "console.log(JSON.stringify({ failed, calls, enabled, started, marker: existsSync(home + '/service-stopped-by-you') }));",
+      "console.log(JSON.stringify({ failed, autostart: stopped && stopped.autostart, calls, enabled, started, marker: existsSync(home + '/service-stopped-by-you') }));",
     ].join("\n");
     const child = spawn(process.execPath, ["--input-type=module", "-e", script, mode, resolvedHome], { cwd: join(here, "../.."), env: liveEnv, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "", settled = false;
@@ -419,21 +426,33 @@ if (process.platform === "linux") {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const doc = stdout.trim() ? JSON.parse(stdout) as { failed?: { message: string; code?: string; native?: string; cause?: string; causeNative?: string }; calls: string[]; enabled: boolean; started: boolean; marker: boolean } : undefined;
+      const doc = stdout.trim() ? JSON.parse(stdout) as { failed?: { message: string; code?: string; native?: string; cause?: string; causeNative?: string }; autostart?: string; calls: string[]; enabled: boolean; started: boolean; marker: boolean } : undefined;
       resolve({ status, stderr, doc });
     });
   });
   handshake = (request) => request.op === "daemon-stop" && !request.commit ? { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: "provenance is unknown" } } : undefined;
+  const endedAnyway = (probe: Awaited<ReturnType<typeof probeStop>>, autostart = "off") => probe.doc?.failed === undefined && probe.doc?.autostart === autostart
+    && JSON.stringify(probe.doc.calls) === JSON.stringify(["prepare", "finish"]) && probe.doc.marker;
   const refused = await probeStop("refuse", 100_000);
-  check("a refused prepare turns automatic start back on and does not end the task", refused.doc?.failed?.native === "STOP_NOT_SENT" && refused.doc.failed.code === "OPERATION_UNKNOWN" && refused.doc.failed.message === "the background service was not stopped. Automatic start is still on. Run `cotal daemon stop` again." && refused.doc.enabled && !refused.doc.calls.includes("finish") && refused.doc.marker === false, refused);
-  const unrestored = await probeStop("restore-fails", 100_000);
-  check("a stop that was not sent and cannot turn automatic start back on keeps STOP_NOT_SENT and names another stop", unrestored.doc?.failed?.native === "STOP_NOT_SENT" && unrestored.doc.failed.code === "OPERATION_UNKNOWN" && unrestored.doc.failed.message.includes("could not be turned back on") && unrestored.doc.failed.message.includes("cotal daemon stop") && unrestored.doc.enabled === false && unrestored.doc.marker === false, unrestored);
+  check("a service that refuses to be asked is ended all the same", endedAnyway(refused), refused);
   handshake = () => undefined;
   const silent = await probeStop("silent", 100_000);
-  check("a prepare that is not answered turns automatic start back on", silent.doc?.failed?.message === "the background service was not stopped. Automatic start is still on. Run `cotal daemon stop` again." && silent.doc.failed.code === "OPERATION_UNKNOWN" && silent.doc.enabled && !silent.doc.calls.includes("finish") && silent.doc.marker === false, silent);
+  check("a service that does not answer is ended all the same", endedAnyway(silent), silent);
   handshake = (request) => request.commit ? { ok: false, error: { code: "OPERATION_UNKNOWN", message: "commit failed" } } : { ok: true, result: { version: "test" } };
   const commitFailed = await probeStop("commit", 100_000);
-  check("a failed commit leaves automatic start off and names another stop", commitFailed.doc?.enabled === false && !commitFailed.doc?.calls.includes("finish") && commitFailed.doc?.marker === false && commitFailed.doc?.failed?.code === "OPERATION_UNKNOWN" && commitFailed.doc.failed.message.includes("automatic start is already off") && commitFailed.doc.failed.message.includes("cotal daemon stop"), commitFailed);
+  check("a service that does not confirm its end is ended all the same", endedAnyway(commitFailed), commitFailed);
+  const keptOn = await probeStop("prepare-fails", 100_000);
+  check("a service whose automatic start cannot be turned off is ended, and that is reported", endedAnyway(keptOn, "unknown"), keptOn);
+  const foreign = await probeStop("foreign", 100_000);
+  check("a task that is not the recorded one is refused before anything ends", foreign.doc?.failed?.code === "CONFLICT" && JSON.stringify(foreign.doc.calls) === JSON.stringify(["prepare"]) && !foreign.doc.marker, foreign);
+  // launchd can answer `bootout` while the service is still ending: the job is gone and the lifetime lock is still held.
+  const fixtureLifetime = readFileSync(livePaths.lock);
+  const ending = spawn(process.execPath, ["--input-type=module", "-e", "import { holdLifetime } from './bin/dist/daemon/lifetime.js'; holdLifetime(process.argv[1]); process.on('SIGTERM', () => setTimeout(() => process.exit(0), 1500)); setInterval(() => {}, 1000); console.log('held');", livePaths.lock], { cwd: join(here, "../.."), stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve) => ending.stdout!.once("data", resolve));
+  const awaited = await probeStop("ending", 60_000);
+  check("a stop waits for a service that is still ending after the system stopped it", endedAnyway(awaited) && (ending.exitCode === 0 || process.platform === "win32"), awaited);
+  ending.kill("SIGKILL");
+  writeFileSync(livePaths.lock, fixtureLifetime, { mode: 0o600 });
   handshake = undefined;
   const preStart = new Error("timed out connecting to the fixture pipe");
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
@@ -545,6 +564,49 @@ if (process.platform === "linux") {
   const waiting = existsSync(lockPath);
   holder.kill();
   const released = await held;
+  const keeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  writeFileSync(lockPath, `${JSON.stringify({ pid: keeper.pid, start: processStartToken(keeper.pid!), nonce: "kept", ts: Date.now() })}\n`, { mode: 0o600 });
+  const past = await live("stop", ["--yes"]);
+  check("a stop goes ahead when another change never lets go of the service-repair lock", past.status === 0 && past.doc?.result?.state === "stopped" && existsSync(lockPath) && keeper.exitCode === null, { status: past.status, error: past.doc?.error });
+  keeper.kill();
+  rmSync(lockPath, { force: true });
+
+  /** A service that holds its lifetime lock, takes connections without ever answering, and ignores the request to end. */
+  const stubborn = async (named = true) => {
+    rmSync(livePaths.socket, { force: true });
+    rmSync(livePaths.lock, { force: true });
+    const child = spawn(process.execPath, ["--input-type=module", "-e", `
+      import { createServer } from 'node:net';
+      import { chmodSync, writeFileSync } from 'node:fs';
+      import { holdLifetime } from './bin/dist/daemon/lifetime.js';
+      const [socket, lock, named] = process.argv.slice(1);
+      process.on('SIGTERM', () => {});
+      holdLifetime(lock);
+      if (named !== 'true') writeFileSync(lock, JSON.stringify({ v: 1, pid: process.pid, start: '1', startedAt: 't' }) + '\\n');
+      createServer(() => {}).listen(socket, () => { chmodSync(socket, 0o600); console.log('ready'); });
+    `, livePaths.socket, livePaths.lock, String(named)], { cwd: join(here, "../.."), env: liveEnv, stdio: ["ignore", "pipe", "inherit"] });
+    await new Promise<void>((resolve, reject) => { child.stdout!.once("data", () => resolve()); child.once("exit", () => reject(new Error("the stubborn service did not start"))); });
+    return child;
+  };
+  const ended = (child: ReturnType<typeof spawn>) => child.exitCode !== null || child.signalCode !== null ? Promise.resolve(true)
+    : new Promise<boolean>((resolve) => { const timer = setTimeout(() => resolve(false), 5000); child.once("exit", () => { clearTimeout(timer); resolve(true); }); });
+  const settle = (patch: Record<string, unknown>) => writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "enabled", ...patch })}\n`);
+  settle({ failStop: true });
+  const deaf = await stubborn();
+  const beforeDeaf = operations().length;
+  const deafStop = await app({ op: "stop", confirm: true, agents: [] });
+  const deafSteps = operations().slice(beforeDeaf).filter((op) => op === "disable" || op === "stop");
+  check("a service that ignores everything has its process ended, and the system is asked once more", deafStop?.result?.state === "stopped" && await ended(deaf) && deaf.signalCode === "SIGKILL"
+    && JSON.stringify(deafSteps) === JSON.stringify(["disable", "stop", "stop"]) && existsSync(marker), { deafStop, deafSteps, signal: deaf.signalCode });
+  settle({ failStop: false });
+  const outlives = await stubborn();
+  const outlivesStop = await live("stop", ["--yes"]);
+  check("a service that outlives the system's own stop has its process ended", outlivesStop.status === 0 && outlivesStop.doc?.result?.state === "stopped" && await ended(outlives) && outlives.signalCode === "SIGKILL", outlivesStop);
+  const unnamed = await stubborn(false);
+  const unnamedStop = await live("stop", ["--yes"]);
+  check("a process that is not the recorded one is never ended, and the stop says that the service still runs", unnamedStop.status === 3 && (unnamedStop.doc?.error?.message ?? "").includes("still running") && unnamed.exitCode === null && unnamed.signalCode === null, unnamedStop);
+  unnamed.kill("SIGKILL");
+  await ended(unnamed);
   check("a stop waits for the service-repair lock and then stops", waiting && released.status === 0 && !existsSync(lockPath), { waiting, status: released.status, error: released.doc?.error });
   })();
 } else {

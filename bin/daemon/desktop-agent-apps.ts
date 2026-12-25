@@ -71,9 +71,19 @@ function systemRoot(): string | undefined {
 
 const system = process.platform === "darwin" || process.platform === "linux" || process.platform === "win32" ? process.platform : undefined;
 
-/** Every installed connector that runs an external harness, with its checked install declaration. */
+/** Every installed connector that runs an external harness, with its checked install declaration. The list on disk is renewed when
+ *  a space connects. One written before it recorded installers has none, so Cotal's own connectors then take the installer that
+ *  this version ships. */
 function declaredApps(): readonly Declared[] {
   if (!existsSync(extensionsManifestPath())) return shippedInstallers()?.apps ?? [];
+  const apps = recordedApps();
+  const unrecorded = (app: Declared) => !app.install && Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg;
+  if (!apps.some(unrecorded)) return apps;
+  const shipped = shippedInstallers()?.apps ?? [];
+  return apps.map(app => unrecorded(app) ? { ...app, install: shipped.find(({ name, pkg }) => name === app.name && pkg === app.pkg)?.install } : app);
+}
+
+function recordedApps(): readonly Declared[] {
   return loadExtensionsManifest().extensions.flatMap(ext => extensionConnectors(ext).map(connector => ({ connector, pkg: ext.pkg })))
     .filter(({ connector }) => connector.requires.length > 0)
     .map(({ connector, pkg }) => ({ name: connector.name, pkg, requires: connector.requires, ...(connector.setup ? { setup: connector.setup } : {}), ...(connector.install === undefined ? {} : { install: checkedHarnessInstall(connector.name, connector.requires, connector.install) }) }));
