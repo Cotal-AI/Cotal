@@ -471,7 +471,7 @@ async function signInForSpace(opts: SetupOptions & { idp: string }, recorded: st
 }
 
 /** Sign in when needed. Keep a failed prerequisite for the independent Manager's service report. After a sign-in in this
- *  run, `signedHere`, only the check is left. */
+ *  run, `signedHere`, only the check is left: a second approval would leave a service behind when it is declined. */
 async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], signedHere: boolean): Promise<RegisterResult | undefined> {
   const check = await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider",
     () => connectCheckViaDaemon({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, space: opts.space }));
@@ -503,6 +503,11 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], signedHere
     throw new CommandFailure("refused", "AUTH_REQUIRED", "this machine is not signed in to the space's provider; nothing was registered", {
       remedy: check.result.remedy,
       native: { code: "NOT_SIGNED_IN" },
+    });
+  }
+  if (signedHere) {
+    throw new CommandFailure("refused", "AUTH_REQUIRED", "the background service is installed and running, but it finds no usable sign-in, although this setup just signed in; no second approval was requested and nothing was registered", {
+      remedy: "run the same command again to sign in", native: { code: "NOT_SIGNED_IN" },
     });
   }
   const listed = await exchangeDesktopRequest(opts, { op: "spaces" });

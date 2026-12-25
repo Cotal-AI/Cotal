@@ -33,7 +33,14 @@ for (const name of ["systemctl", "loginctl", "launchctl", "schtasks"]) {
   writeFileSync(join(native, name), `#!${process.execPath}\n${name === "systemctl" ? `if (process.argv.slice(2).join(' ') === '--user show-environment') { console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)}); process.exit(0); }` : ""}\nprocess.exit(99);\n`, { mode: 0o700 });
 }
 
+// This service manager accepts an install. A start asks the suite to run the daemon and waits for it.
+const working = join(root, "working");
+mkdirSync(working, { mode: 0o700 });
+
 let polls = 0, approved = false, holdPrompt = false;
+/** Runs when the working service manager starts the service. */
+let startService: (() => Promise<void>) | undefined;
+let sessionEnded = false;
 let releasePrompt: (() => void) | undefined;
 let codeRequests = 0;
 const token = "signal-smoke-session-marker";
@@ -50,7 +57,12 @@ const idp = createServer(async (req, res) => {
     polls++;
     return void (approved ? send(200, { access_token: token, expires_in: 3600 }) : send(400, { error: "authorization_pending" }));
   }
+  if (route === "/start-service") {
+    await startService?.();
+    return void send(startService ? 200 : 500, {});
+  }
   if (route === "/api/auth/token") {
+    if (sessionEnded) return void send(401, {});
     const jwt = `${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from('{"sub":"signal-smoke-user"}').toString("base64url")}.sig`;
     return void send(200, { token: jwt });
   }
@@ -58,9 +70,16 @@ const idp = createServer(async (req, res) => {
 });
 await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
 const url = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/api/auth`;
+writeFileSync(join(working, "loginctl"), `#!${process.execPath}\nif (process.argv[2] === "show-user") console.log("Linger=yes");\n`, { mode: 0o700 });
+writeFileSync(join(working, "systemctl"), `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.includes("show-environment")) console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});
+else if (args.includes("--property=UnitFileState")) console.log("enabled");
+else if (args.includes("start")) fetch(${JSON.stringify(new URL("/start-service", url).href)}).then(reply => { process.exitCode = reply.ok ? 0 : 1; }, () => { process.exitCode = 1; });
+`, { mode: 0o700 });
 const children = new Set<ChildProcess>();
-function run(args: string[], home = daemonHome) {
-  const child = spawn(process.execPath, [cli, "daemon", ...args, "--daemon-home", home], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["ignore", "pipe", "pipe"] });
+function run(args: string[], home = daemonHome, services = native) {
+  const child = spawn(process.execPath, [cli, "daemon", ...args, "--daemon-home", home], { cwd: root, env: { ...smokeTelemetryEnv(env), PATH: env.PATH!.replace(native, services) }, stdio: ["ignore", "pipe", "pipe"] });
   children.add(child);
   let out = "", err = "";
   child.stdout.on("data", (b) => { out += String(b); });
@@ -74,8 +93,8 @@ function run(args: string[], home = daemonHome) {
   return { child, done, stderr: () => err, stdout: () => out };
 }
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-async function until(predicate: () => boolean, label: string) {
-  const end = Date.now() + 10_000;
+async function until(predicate: () => boolean, label: string, ms = 10_000) {
+  const end = Date.now() + ms;
   while (!predicate()) { assert.ok(Date.now() < end, `timed out: ${label}`); await sleep(20); }
 }
 let failures = 0, passed = 0;
@@ -226,6 +245,35 @@ try {
     assert.match(result.err, /sign-in: signed in as/);
     assert.ok(existsSync(join(home, "idp-sessions.json")), "the sign-in is saved");
   });
+  // The service checks the new sign-in too. When that ends first, a second approval would again leave a service behind if it is declined.
+  for (const ends of [false, true]) {
+    await cell(`setup of a space with no service asks once, installs and checks the space${ends ? ", also when the provider ends the new sign-in" : ""}`, async () => {
+      const home = join(root, `installed-${ends}`), before = codeRequests;
+      mkdirSync(home, { mode: 0o700 });
+      let service: ReturnType<typeof run> | undefined;
+      startService = async () => {
+        sessionEnded = ends;
+        service = run(["serve"], home);
+        await until(() => service!.stdout().includes("daemon ready at "), "the installed service answers");
+      };
+      approved = true;
+      try {
+        const attempt = run(["setup", "--space", "signal-smoke", "--idp", url, "--json"], home, working);
+        await until(() => codeRequests > before + 1 || attempt.child.exitCode !== null, "setup to end", 18_000);
+        assert.equal(codeRequests, before + 1, "one approval was asked for");
+        const result = await attempt.done, { error } = JSON.parse(result.out);
+        assert.ok(service, `the service was started: ${result.out}`);
+        assert.match(result.err, /sign-in: signed in as/);
+        assert.doesNotMatch(result.err, /already signed in/);
+        assert.equal(error.code, ends ? "AUTH_REQUIRED" : "DEPENDENCY_UNAVAILABLE", result.out);
+        if (ends) assert.match(error.message, /background service is installed and running.*no second approval was requested/, result.out);
+      } finally {
+        approved = false; sessionEnded = false; startService = undefined;
+        service?.child.kill("SIGTERM");
+        await service?.done;
+      }
+    });
+  }
   // The service still comes first where it may need no approval, where one cannot help, and with --no-manager.
   for (const { name, args, expiresIn } of [
     { name: "a saved sign-in", args: ["--idp", url], expiresIn: 3600 },

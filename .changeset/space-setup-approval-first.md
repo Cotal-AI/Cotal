@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-`cotal daemon setup --space <s> --idp <url>` on a computer without the Cotal background service now asks for the sign-in approval first and installs the service after it. Before, a person who cancelled the approval was left with an installed, running service.
+`cotal daemon setup --space <s> --idp <url>` on a computer without the Cotal background service, and with no sign-in at that provider saved, now asks for the approval first and installs the service after it. Before, a person who cancelled the approval was left with an installed, running service. With a saved sign-in, a space that is recorded with another provider, or `--no-manager`, the service is still installed first.
