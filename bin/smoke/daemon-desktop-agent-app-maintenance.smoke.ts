@@ -54,6 +54,7 @@ function fixture(name: string) {
   writeFileSync(join(paths.state, "service-unit.json"), `${JSON.stringify({ v: 1, mechanism: "systemd-user", unit: "cotal-daemon.service", unitPath,
     unitSha256: createHash("sha256").update(unit).digest("hex"), installedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
   writeFileSync(join(dir, "native", "systemctl"), `#!/bin/sh
+[ ! -e "$HOME/.slow-service-manager" ] || sleep 12
 case "$*" in
  "--user show-environment") printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME";;
  "--user show --no-pager --property=ActiveState --value cotal-daemon.service") printf 'active\\n';;
@@ -193,9 +194,12 @@ esac
 `, { mode: 0o700 });
 
     const first = await heldUpdate(target, "2.0.0");
+    // The service manager is slow to answer from here on, as it is on Windows. A stop goes to the process that was checked before the update.
+    writeFileSync(join(target.env.HOME!, ".slow-service-manager"), "");
     const wasRunning = first.running(), asked = Date.now();
     first.stop();
     const stopped = await first.ended;
+    rmSync(join(target.env.HOME!, ".slow-service-manager"));
     console.log(`  COUNT stop_update ms=${Date.now() - asked} code=${stopped.error?.code}:${stopped.error?.native?.code}`);
     assert.deepEqual([stopped.error?.code, stopped.error?.native?.code, stopped.error?.message], ["USAGE_INVALID", "CANCELLED", "You stopped the update of Claude Code."], "a stopped update says so"); checks++;
     assert.ok(wasRunning && !first.running(), "the update the service ran has ended by then"); checks++;

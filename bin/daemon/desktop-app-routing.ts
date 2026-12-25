@@ -113,7 +113,8 @@ const STOP_ANSWER_MS = 8_000;
 
 /** One request to the service. Stopping a read gives it up. A change is stopped by the name the service gave it, and this request's
  *  own answer then says how it ended: stopped, or finished first. Without that answer in time the end is unknown. */
-function exchange(target: Target, socket: Socket, req: AgentAppRequest, appVersion: string, progress: Progress, signal?: AbortSignal): Promise<ServiceAppResult> {
+function exchange(target: Target, service: ServiceRoute, req: AgentAppRequest, progress: Progress, signal?: AbortSignal): Promise<ServiceAppResult> {
+  const { socket } = service;
   return new Promise((resolve, reject) => {
     const id = randomUUID();
     let change: string | undefined;
@@ -125,7 +126,7 @@ function exchange(target: Target, socket: Socket, req: AgentAppRequest, appVersi
       socket.destroy();
       if (error) reject(error); else resolve(result!);
     };
-    const stopNamed = () => { if (change) void cancelServiceChange(target, change).catch(() => {}); };
+    const stopNamed = () => { if (change) void stopChange(target, service, change).catch(() => {}); };
     const stop = () => {
       if (req.op === "agent-apps") return finish(cancelled());
       waiting = setTimeout(() => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal stopped waiting, and can’t tell whether this finished. Check again to see where it stands.")), STOP_ANSWER_MS);
@@ -187,7 +188,7 @@ function exchange(target: Target, socket: Socket, req: AgentAppRequest, appVersi
     socket.once("close", lost);
     if (signal?.aborted) return finish(cancelled());
     signal?.addEventListener("abort", stop, { once: true });
-    socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, appVersion, ...req }));
+    socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, appVersion: service.protocolVersion, ...req }));
   });
 }
 
@@ -213,7 +214,7 @@ async function serviceInventory(target: Target, refresh: boolean, expected?: Gen
   try {
     if (expected && (current.generation.pid !== expected.pid || current.generation.start !== expected.start || current.generation.receiptKey !== expected.receiptKey))
       throw new AppOwnerRefusal("checking");
-    const result = await exchange(target, current.socket, { op: "agent-apps", ...(refresh ? { refresh: true } : {}) }, current.protocolVersion, () => {}, signal);
+    const result = await exchange(target, current, { op: "agent-apps", ...(refresh ? { refresh: true } : {}) }, () => {}, signal);
     assertGeneration(target, current.generation);
     return { result, generation: current.generation };
   } finally { current.socket.destroy(); }
@@ -241,7 +242,7 @@ async function pickup(target: Target, inventory: Awaited<ReturnType<typeof servi
 async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "agent-apps" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
   const current = await route(target);
   if (current.management !== "service") return { apps: await unlessStopped(agentApps(), signal), management: current.management, ...(current.serviceOwner ? { serviceOwner: current.serviceOwner } : {}) };
-  const result = await exchange(target, current.socket, req, current.protocolVersion, progress, signal);
+  const result = await exchange(target, current, req, progress, signal);
   if (!req.refresh) return publicResult(result);
   if (result.serviceRefreshNeeded !== true) return { ...publicResult(result), serviceRefresh: { state: "refreshed" } };
   // Take the lock only if a verified daemon actually reports a pickup is needed, and never make a check wait for another change.
@@ -317,7 +318,7 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
     try {
       if (req.op === "agent-app-update" || req.op === "agent-app-remove") assertGeneration(target, selected.generation);
       else await serviceInventory(target, false, selected.generation, signal);
-      return publicResult(await exchange(target, selected.socket, req, selected.protocolVersion, progress, signal));
+      return publicResult(await exchange(target, selected, req, progress, signal));
     } catch (error) {
       if (!(error instanceof AppOwnerRefusal) || req.op === "agent-app-sign-in" && req.elsewhere) throw error;
     } finally { selected.socket.destroy(); }
@@ -331,8 +332,23 @@ export async function cancelServiceChange(target: Target, attempt: string): Prom
   const current = await route(target);
   if (current.management === "local") throw new CommandFailure("refused", "UNSUPPORTED", "The background service is not running this sign-in.");
   if (current.management !== "service") throw new AppOwnerRefusal(current.management, current.serviceOwner);
-  const { socket } = current;
-  return await new Promise<CancelResult>((resolve, reject) => {
+  return await sendCancel(current, attempt);
+}
+
+/** Stop a change over a second connection to the same service process, which `route` has verified. The installation is not checked
+ *  again: that takes several seconds on Windows, and the person waits for the stop. */
+async function stopChange(target: Target, { generation, protocolVersion }: ServiceRoute, attempt: string): Promise<CancelResult> {
+  const socket = await openVerified({ ...target, timeoutMs: 3000 });
+  const owner = readLifetimeRecord(target.paths.lock);
+  if (owner?.pid !== generation.pid || owner.start !== generation.start) {
+    socket.destroy();
+    throw new AppOwnerRefusal("checking");
+  }
+  return await sendCancel({ socket, protocolVersion }, attempt);
+}
+
+function sendCancel({ socket, protocolVersion }: Pick<ServiceRoute, "socket" | "protocolVersion">, attempt: string): Promise<CancelResult> {
+  return new Promise<CancelResult>((resolve, reject) => {
     const id = randomUUID();
     const finish = (error?: Error, result?: CancelResult) => {
       clearTimeout(timeout);
@@ -362,6 +378,6 @@ export async function cancelServiceChange(target: Target, attempt: string): Prom
     socket.once("error", lost);
     socket.once("end", lost);
     socket.once("close", lost);
-    socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "agent-app-sign-in-cancel", appVersion: current.protocolVersion, attempt }));
+    socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "agent-app-sign-in-cancel", appVersion: protocolVersion, attempt }));
   });
 }

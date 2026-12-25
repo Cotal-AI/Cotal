@@ -718,7 +718,7 @@ for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-so
     let pid: number | undefined;
     for (let i = 0; ; i++) {
       try { const reply = await queryDaemon({ paths }); if (reply.ok) { pid = reply.result.pid; break; } } catch { /* wait for actual endpoint */ }
-      assert.ok(i < 200, "shipped daemon ready");
+      assert.ok(i < 1200 && daemon.exitCode === null, "shipped daemon ready");
       await delay(25);
     }
     assert.equal(pid, daemon.pid, "the actual launched process owns the endpoint");

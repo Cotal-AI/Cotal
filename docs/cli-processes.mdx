@@ -834,9 +834,10 @@ other agent-app change runs; until then the answer carries
 `serviceRefresh: {"state":"pending","reason":"apps-changing"}`.
 
 A desktop request that changes an agent app, checks the agent apps, signs in or sets up this computer
-keeps its input open and accepts the line `{"cancel":true}`, which stops what the request started. The
-answer comes once that has ended: `USAGE_INVALID` with the native code `CANCELLED`, or the request's own
-result if it finished first. A change that the background service runs has eight seconds to say how it
+keeps its input open and accepts the line `{"cancel":true}`. The answer is then `USAGE_INVALID` with the
+native code `CANCELLED`, or the request's own result if it finished first. A change answers once what it
+started has ended. A check only stops waiting, so a version check it started can still run for a moment.
+Stopping a setup undoes nothing: a service that is already installed stays. A change that the background service runs has eight seconds to say how it
 ended; after that the answer is `OPERATION_UNKNOWN`, since it may still finish. The end of the input stops
 nothing. The app itself ends a request that has not answered ten seconds after its stop, and says the same
 of a change.
