@@ -220,6 +220,9 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
   const sentRuns = new CodexSentRuns((id, run) => agent.reportSentRun(id, run));
   if (handoff) sentRuns.restoreHandoff(handoff.sentRuns);
   let events: ReturnType<typeof createEventController> | undefined;
+  // A current host exposes its close-time decision. An older host has no reader, so its worker
+  // retains the pre-decision behavior and does not infer a hold from driver state.
+  let permissionRecoveryHeld = surface.isPermissionRecoveryHeld?.() === true;
 
   const commands = codexCommands(
     () => driver,
@@ -229,7 +232,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
     () => (tui.attached ? "a Codex TUI is attached to this thread, and a turn it starts would be replaced by the compaction; use /compact in the TUI" : undefined),
     () => tui.attached,
     (model, variant) => agent.showModelSwitch(model, variant).catch((e: Error) => surface.log(`model command: presence does not show ${model} yet: ${e.message}`)),
-    () => driver.hasUnansweredPermissionWrite && !surface.isReady() ? "this Codex runtime is held because a permission write has no definitive answer" : undefined,
+    () => permissionRecoveryHeld ? "this Codex runtime is held because a permission write has no definitive answer" : undefined,
   );
   // The mesh endpoint survives app-server replacement. Its steer description may change twice.
   let refreshCommands: (() => void) | undefined;
@@ -324,10 +327,11 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
       else if (agent.pendingWake() > 0 || agent.queuedCommands > 0) void turnLoop.drive();
     },
     onAppServerClosed(): void {
+      permissionRecoveryHeld = surface.isPermissionRecoveryHeld?.() === true;
       refreshCommands?.();
       turnLoop.resetForCrash();
       events.abandonForCrash();
-      if (driver.hasUnansweredPermissionWrite) {
+      if (permissionRecoveryHeld) {
         void (async () => {
           await presence.safeStatus("waiting", "permission recovery required");
           await presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
@@ -337,7 +341,10 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
     },
     async onAppServerRestarted(_threadId: string, gen: number): Promise<void> {
       await presence.safeStatus("idle");
-      if (!superseded(gen)) turnLoop.resume();
+      if (!superseded(gen)) {
+        refreshCommands?.();
+        turnLoop.resume();
+      }
     },
     hasPendingPrompts: () => prompts.pending === true,
     hasEmptyIdSurfaced: () => turnLoop.hasEmptyIdSurfaced(),
