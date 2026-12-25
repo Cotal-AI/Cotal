@@ -74,6 +74,8 @@ const crashNow = join(seatDir, "crash-now");
 const closeSocket = join(seatDir, "close-socket");
 const handoffEntered = join(seatDir, "handoff-entered");
 const handoffRelease = join(seatDir, "handoff-release");
+const socketCloseObserved = join(seatDir, "socket-close-observed");
+const socketCloseRelease = join(seatDir, "socket-close-release");
 const ENTRY_ID = "smoke-live-move";
 const olderHostRoot = process.env.COTAL_SMOKE_CODEX_OLDER_HOST;
 const observeOlderHost = process.env.COTAL_OBSERVE_OLDER_HOST === "1";
@@ -168,6 +170,32 @@ async function bundleCodexWorkerForVersion(version: string, outfile: string, pau
         },
       }] : []),
     ],
+  });
+  chmodSync(outfile, 0o600);
+}
+
+async function bundleSocketPauseHost(outfile: string): Promise<void> {
+  await esbuild.build({
+    entryPoints: [join(repo, "extensions", "connector-codex", "src", "host-main.ts")],
+    bundle: true,
+    minifyWhitespace: true,
+    platform: "node",
+    format: "esm",
+    target: "node20",
+    outfile,
+    banner: {
+      js: "import { createRequire as __cotalCreateRequire } from 'node:module'; const require = __cotalCreateRequire(import.meta.url);",
+    },
+    plugins: [{
+      name: "pause-observed-socket-close",
+      setup(build: { onLoad(opts: { filter: RegExp }, cb: (args: { path: string }) => { contents: string; loader: string }): void }) {
+        build.onLoad({ filter: /app-server\.ts$/ }, (args) => ({
+          contents: readFileSync(args.path, "utf8").replace("      ws.on(\"close\", () => {", `      ws.on("close", async () => {
+        { const fs = await import("node:fs"); fs.appendFileSync(${JSON.stringify(socketCloseObserved)}, "1\\n"); while (!fs.existsSync(${JSON.stringify(socketCloseRelease)})) await new Promise(done => setTimeout(done, 25)); }`),
+          loader: "ts",
+        }));
+      },
+    }],
   });
   chmodSync(outfile, 0o600);
 }
@@ -300,6 +328,10 @@ function stageCandidateManager(version: string): string {
 const setV1 = olderHostRoot
   ? stagePublishedSet(olderHostRoot, V1)
   : await stageSeededSet(V1, { workerMode: "bundle", linkCore: true });
+if (observePermissionGap === "6") {
+  if (olderHostRoot) throw new Error("permission gap 6 needs the current staged host");
+  await bundleSocketPauseHost(join(setV1.pkgDir, "dist", "host.js"));
+}
 const setV2 = await stageSeededSet(V2, { workerMode: "bundle" });
 const setV3 = await stageSeededSet(V3, { workerMode: "bundle" });
 const setV4 = await stageSeededSet(V4, { workerMode: "bundle" });
@@ -1208,6 +1240,39 @@ try {
       const setOptionResult = await observeNoSend("set-option");
       const permissionsResult = await observeNoSend("permissions");
       console.log(`OBS F1-bundled-present-thread-no-send ${JSON.stringify({ setOptionResult, permissionsResult })}`);
+    } else if (observePermissionGap === "6" && activeControl) {
+      const observedCount = (): number => existsSync(socketCloseObserved)
+        ? readFileSync(socketCloseObserved, "utf8").split("\n").filter(Boolean).length : 0;
+      const observeNoSend = async (route: "set-option" | "permissions") => {
+        const row = rosterRow(mesh, seat);
+        const providerAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+        const beforeCloseCount = observedCount();
+        rmSync(socketCloseRelease, { force: true });
+        writeFileSync(closeSocket, "");
+        const hostCloseObserved = await until(() => observedCount() === beforeCloseCount + 1, 5_000);
+        const hostCloseCount = observedCount() - beforeCloseCount;
+        const threadPresent = (await sendControl(activeControl, { op: "session" }))?.ok === true;
+        let answer: string;
+        let read: Awaited<ReturnType<typeof readOption>>;
+        if (route === "set-option") {
+          answer = row ? await setOption(mesh, row, "sandbox", "read-only") : "unreadable";
+          read = row ? await readOption(mesh, row, "sandbox") : { verdict: "unreadable" };
+        } else {
+          const command = row ? await queueCommand(mesh, row, "permissions", "approval-policy on-request") : { label: "unreadable" };
+          answer = row ? `${command.label}/${await finalCommandState(mesh, row, command.id)}` : command.label;
+          read = row ? await readOption(mesh, row, "approval-policy") : { verdict: "unreadable" };
+        }
+        const providerWritesBefore = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
+        writeFileSync(socketCloseRelease, "");
+        await until(() => rosterRow(mesh, seat)?.status === "idle", 20_000);
+        const providerWritesAfter = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
+        return { route, hostCloseObserved, hostCloseCount, threadPresent, answer,
+          readVerdict: read.verdict, settingPresent: read.present === true, unsettled: read.unsettled !== undefined,
+          providerWritesBefore, providerWritesAfter };
+      };
+      const setOptionResult = await observeNoSend("set-option");
+      const permissionsResult = await observeNoSend("permissions");
+      console.log(`OBS F1-bundled-paused-close-no-send ${JSON.stringify({ setOptionResult, permissionsResult })}`);
     } else {
 
     // Cell 3: mid-turn swap (V2 -> V3) during held WAITEND turn completes same turn and acks once.
