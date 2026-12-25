@@ -15,7 +15,7 @@ import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
  * stay separate commands; this one does not absorb them.
  */
 import { lstatSync } from "node:fs";
-import { codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
+import { checkIdpUrl, codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
 import { listIdpAccounts, normalizeIdpUrl } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
@@ -459,18 +459,17 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
   }
 }
 
+/** Whether two provider addresses are one provider. The bundle of a remote space can record one that no sign-in accepts. */
+const sameProvider = (a: string, b: string): boolean => checkIdpUrl(a).ok && checkIdpUrl(b).ok && normalizeIdpUrl(a) === normalizeIdpUrl(b);
+
 /** {@link signInBeforeInstall} for one space, when no sign-in at `idp` is saved here. The service still checks a saved one,
  *  also after its recorded expiry, and still refuses a space that is recorded with another provider. */
 async function signInForSpace(opts: SetupOptions & { idp: string }, recorded: string | undefined, steps: SetupStep[]): Promise<boolean> {
-  const sameProvider = (url: string) => {
-    try { return normalizeIdpUrl(url) === normalizeIdpUrl(opts.idp); }
-    catch { return false; } // the bundle of a remote space can record an address no sign-in accepts
-  };
-  if (recorded !== undefined && !sameProvider(recorded)) return false;
+  if (recorded !== undefined && !sameProvider(recorded, opts.idp)) return false;
   stopIfCancelled(opts.signal);
   // The look for the service refuses while a service change is unfinished, so finish one first.
   await resumeInterruptedServiceChange(opts.paths, opts.daemonHome);
-  return signInBeforeInstall(opts, dir => !listSavedSetupAccounts(dir, "with-expired").some(account => sameProvider(account.idp)), steps);
+  return signInBeforeInstall(opts, dir => !listSavedSetupAccounts(dir, "with-expired").some(account => sameProvider(account.idp, opts.idp)), steps);
 }
 
 /** The refusal for a space that is pinned to another provider than `--idp`. */
@@ -518,9 +517,11 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], signedHere
   if (provider === undefined && !signedHere) {
     throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon did not identify the space's sign-in provider; no sign-in was started and nothing was registered");
   }
-  if (provider !== undefined && normalizeIdpUrl(opts.idp) !== normalizeIdpUrl(provider)) {
+  if (provider !== undefined && !sameProvider(provider, opts.idp)) {
     throw new CommandFailure("refused", "USAGE_INVALID", otherProviderMessage(signedHere), {
-      remedy: `run ${codeSpan(daemonCommandCopy("setup", opts.daemonHome, [["--space", opts.space], ["--idp", provider], ...(opts.noManager ? ["--no-manager" as const] : [])]))}`,
+      remedy: !checkIdpUrl(provider).ok
+        ? `no sign-in accepts the provider address recorded for ${opts.space}; ask who runs the space for a new connection bundle, then replace the registration with \`cotal space add --file <bundle.json> --force\``
+        : `run ${codeSpan(daemonCommandCopy("setup", opts.daemonHome, [["--space", opts.space], ["--idp", provider], ...(opts.noManager ? ["--no-manager" as const] : [])]))}`,
       native: { code: "IDP_MISMATCH" },
     });
   }
@@ -649,7 +650,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     const listed = await exchangeDesktopRequest(opts, { op: "spaces" });
     const provider = listed.ok && !("event" in listed) && "spaces" in listed.result
       ? listed.result.spaces.find(entry => entry.space === opts.space)?.idp : undefined;
-    if (provider !== undefined && normalizeIdpUrl(provider) !== normalizeIdpUrl(opts.discoveryPins.url)) {
+    if (provider !== undefined && !sameProvider(provider, opts.discoveryPins.url)) {
       throw new CommandFailure("refused", "USAGE_INVALID", otherProviderMessage(signedHere), { native: { code: "IDP_MISMATCH" } });
     }
   }

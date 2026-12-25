@@ -1589,7 +1589,9 @@ sign-in refuses `AUTH_REQUIRED` (`NOT_SIGNED_IN`) and names the provider's login
 any registration.
 When a registered space needs sign-in, setup checks `--idp` against its pinned provider before
 starting device approval. A different provider refuses `USAGE_INVALID` (`IDP_MISMATCH`) and names
-the setup command with the pinned provider. This applies to both Manager and `--no-manager` setup.
+the setup command with the pinned provider. If no sign-in accepts the pinned address, the refusal
+names the command that replaces the space's registration instead. This applies to both Manager and
+`--no-manager` setup.
 An expired or revoked session rejected by the provider needs a new device sign-in, even when a
 cached session remains on disk. A provider outage or unusable response stops setup with
 `DEPENDENCY_UNAVAILABLE`, without asking for a new sign-in or reporting the session as valid.
