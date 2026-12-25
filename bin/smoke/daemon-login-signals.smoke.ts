@@ -358,6 +358,17 @@ try {
       assert.equal(existsSync(join(freshHome, "idp-sessions.json")), false);
     });
   }
+  for (const target of [["--space", "signal-smoke"], []]) {
+    await cell(`setup of ${target.length ? "a space" : "an account"} with an unreadable sign-in cache refuses before it asks for an approval`, async () => {
+      const home = mkdtempSync(join(root, "unreadable-")), before = codeRequests, units = readdirSync(unitDir).join();
+      writeFileSync(join(home, "idp-sessions.json"), "{", { mode: 0o600 });
+      const result = await run(["setup", ...target, "--idp", url, "--json"], home).done, { error } = JSON.parse(result.out);
+      assert.equal(error.cause?.code, "LOCAL-STATE-ERROR", result.out);
+      assert.equal(codeRequests, before, "no device request");
+      assert.doesNotMatch(result.err, /approve this machine/i);
+      assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
+    });
+  }
   // The app has no resume of the CLI's, so setup finishes a saved service change before it looks for the service.
   await cell("setup of a space finishes an interrupted service change and goes on to the sign-in", async () => {
     const edit = { v: 1, receipt: readReceipt(daemonPathsFor(daemonHome)), previousSource: unitBytes, nextSource: unitBytes.replace("Restart=always", "Restart=always\nEnvironment=PATH=/usr/bin") };
