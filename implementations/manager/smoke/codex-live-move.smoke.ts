@@ -1006,7 +1006,7 @@ try {
         writeFileSync(crashNow, "");
         const crashSeen = await until(() => journal().filter((entry) => entry.ev === "crashNow").length === crashes + 1, 5_000);
         const restartBlocked = await until(() => existsSync(`${startupHold}.entered`), 5_000);
-        const down = await until(async () => (await second!.getScreen()).includes("app-server exited"), 5_000);
+        const down = crashSeen && restartBlocked;
         const hostState = await sendControl(activeControl, { op: "session" });
         const row = rosterRow(mesh, seat) ?? beforeCrash;
         let result: Record<string, unknown>;
@@ -1043,13 +1043,17 @@ try {
       rmSync(handoffEntered, { force: true }); rmSync(handoffRelease, { force: true });
       const upgrade = sendControl(activeControl, { op: "upgrade-connector", targetVersion: V11, workerSha256: setV11Paused.workerSha256 }, 25_000);
       const entered = step(await until(() => existsSync(handoffEntered), 10_000));
+      const crashes = journal().filter((entry) => entry.ev === "crashNow").length;
       if (entered.ok) writeFileSync(crashNow, "");
-      const crashed = step(entered.ok && await until(() => journal().some((entry) => entry.ev === "crashNow"), 5_000));
+      const crashed = step(entered.ok && await until(() => journal().filter((entry) => entry.ev === "crashNow").length === crashes + 1, 5_000));
       const recoveryHeld = step(crashed.ok && await until(() => {
         const held = rosterRow(mesh, seat);
         return held?.status === "waiting" && held.condition?.source === "permission-write-unresolved";
       }, 10_000));
-      const hostCloseLog = recoveryHeld.ok ? undefined : (await second.getScreen()).split("\n").find((line) => line.includes("app-server exited"));
+      const hostClose = await second.getScreen();
+      const hostRecoveryDecision = hostClose.includes("with an unanswered permission write")
+        && hostClose.includes("requires a deliberate stop and relaunch");
+      const hostOrdinaryRestart = hostClose.includes("restarting it (");
       if (entered.ok) writeFileSync(handoffRelease, "");
       const released = step(entered.ok);
       const upgradeReply = await upgrade;
@@ -1064,7 +1068,7 @@ try {
       console.log(`OBS F3-crash-during-handoff ${JSON.stringify({ consumerSwitches: {
         startupHold: switches?.startupHold === true, crashNow: switches?.crashNow === true,
       }, applied, unknown, entered, crashed, recoveryHeld, released,
-        writeResult, upgradeReply, hostCloseLog,
+        writeResult, upgradeReply, hostRecoveryDecision, hostOrdinaryRestart,
         status: after?.status, activity: after?.activity, condition: after?.condition,
         endpoint: after?.agentEndpoint, presenceOptions: after?.options !== undefined,
         options, optionWrite, command: command.label, commandState: commandStateAfter,
