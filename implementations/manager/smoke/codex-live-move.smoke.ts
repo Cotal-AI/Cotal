@@ -864,7 +864,7 @@ try {
       "in-flight-native-command-latches-swap-until-settled",
       "integrity-refuses-tampered-toctou-or-redirected-target",
       "rollback-and-event-driven-retry-no-new-status-fields",
-      "permission-held-runtime-keeps-condition-through-upgrade-and-rollback",
+      "permission-held-runtime-defers-upgrade-and-keeps-condition-during-sample",
     ]) {
       notReached(label, "setup or adoption control did not hold");
     }
@@ -1296,6 +1296,52 @@ try {
 
     // Cell 8: the host's runtime-local permission hold survives worker cutover and rollback.
     if (activeControl) {
+      const setRow = rosterRow(mesh, seat);
+      const setAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+      writeFileSync(settingsHold, "hold");
+      rmSync(settingsApplied, { force: true });
+      const pendingSet = setRow ? setOption(mesh, setRow, "sandbox", "read-only") : Promise.resolve("unaddressable");
+      const setSent = await until(() => existsSync(settingsApplied), 5_000);
+      const setFirst = await pendingSet;
+      const setSwap = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
+      const setHeldVersion = await sendControl(activeControl, { op: "version" });
+      const setRead = setRow ? await readOption(mesh, setRow, "sandbox") : { verdict: "unaddressable" };
+      const setRetry = setRow ? await setOption(mesh, setRow, "sandbox", "workspace-write") : "unaddressable";
+      const setWritesHeld = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(setAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.sandboxPolicy !== undefined).length;
+      rmSync(settingsHold, { force: true });
+      const setAdvanced = await until(async () => (await sendControl(activeControl, { op: "version" }))?.version === V8, 20_000);
+      check("set-option unsettled write defers upgrade, refuses a duplicate, then late settlement advances it",
+        setSent && setFirst === "internal/unknown" && setSwap?.latched === true && setHeldVersion?.version === V4
+        && setRead.verdict === "ok" && setRead.unsettled === "read-only"
+        && setRetry === "failed-precondition/not-executed" && setWritesHeld === 1 && setAdvanced,
+        `sent=${setSent} first=${setFirst} latched=${String(setSwap?.latched)} held=${String(setHeldVersion?.version)} read=${JSON.stringify(setRead)} retry=${setRetry} writes=${setWritesHeld} advanced=${setAdvanced}`);
+
+      const commandRow = rosterRow(mesh, seat);
+      const commandAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+      writeFileSync(settingsHold, "hold");
+      rmSync(settingsApplied, { force: true });
+      const pendingCommand = commandRow ? await queueCommand(mesh, commandRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
+      const commandSent = await until(() => existsSync(settingsApplied), 5_000);
+      const commandFirst = commandRow ? await finalCommandState(mesh, commandRow, pendingCommand.id) : "unaddressable";
+      const commandSwap = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V10, workerSha256: setV10.workerSha256 }, 25_000);
+      const commandHeldVersion = await sendControl(activeControl, { op: "version" });
+      const commandRead = commandRow ? await readOption(mesh, commandRow, "approval-policy") : { verdict: "unaddressable" };
+      const commandRetry = commandRow ? await queueCommand(mesh, commandRow, "permissions", "approval-policy never") : { label: "unaddressable" };
+      const commandRetryState = commandRow ? await finalCommandState(mesh, commandRow, commandRetry.id) : "unaddressable";
+      const commandWritesHeld = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(commandAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined).length;
+      rmSync(settingsHold, { force: true });
+      const commandAdvanced = await until(async () => (await sendControl(activeControl, { op: "version" }))?.version === V10, 20_000);
+      check("permissions unsettled write defers upgrade, refuses a duplicate, then late settlement advances it",
+        commandSent && pendingCommand.label === "queued" && commandFirst === "unknown/internal"
+        && commandSwap?.latched === true && commandHeldVersion?.version === V8
+        && commandRead.verdict === "ok" && commandRead.unsettled === "on-request"
+        && commandRetry.label === "queued" && commandRetryState === "refused/failed-precondition"
+        && commandWritesHeld === 1 && commandAdvanced,
+        `sent=${commandSent} first=${pendingCommand.label}/${commandFirst} latched=${String(commandSwap?.latched)} held=${String(commandHeldVersion?.version)} read=${JSON.stringify(commandRead)} retry=${commandRetry.label}/${commandRetryState} writes=${commandWritesHeld} advanced=${commandAdvanced}`);
+
+      const heldWritesAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
       writeFileSync(`${log}.die-permission`, "");
       const liveRow = rosterRow(mesh, seat);
       const command = liveRow ? await queueCommand(mesh, liveRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
@@ -1303,29 +1349,26 @@ try {
       const before = rosterRow(mesh, seat);
       const beforeVersionReply = await sendControl(activeControl, { op: "version" });
       const beforeVersion = typeof beforeVersionReply?.version === "string" ? beforeVersionReply.version : undefined;
-      const swap = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
+      const swap = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V12, workerSha256: setV12.workerSha256 }, 25_000);
       await wait(500);
       const sample500 = rosterRow(mesh, seat);
       const afterVersionReply = await sendControl(activeControl, { op: "version" });
       const afterVersion = typeof afterVersionReply?.version === "string" ? afterVersionReply.version : undefined;
-      const rollback = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V9, workerSha256: setV9Fail.workerSha256 }, 25_000);
-      await wait(500);
-      const rollbackVersionReply = await sendControl(activeControl, { op: "version" });
-      const rollbackVersion = typeof rollbackVersionReply?.version === "string" ? rollbackVersionReply.version : undefined;
+      const heldRetry = sample500 ? await queueCommand(mesh, sample500, "permissions", "approval-policy never") : { label: "unaddressable" };
+      const heldWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(heldWritesAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined).length;
       const sampleFinal = rosterRow(mesh, seat);
-      const rollbackError = typeof rollback?.error === "string" ? rollback.error : "";
-      check("permission-held-runtime-keeps-condition-through-upgrade-and-rollback",
-        command.label === "queued" && held && swap?.ok === true && swap.latched !== true
-        && beforeVersion === V4 && swap.version === V8 && afterVersion === V8
+      check("permission-held-runtime-defers-upgrade-and-keeps-condition-during-sample",
+        command.label === "queued" && held && swap?.ok === true && swap.latched === true
+        && beforeVersion === V10 && swap.version === V10 && afterVersion === V10
         && before?.status === "waiting" && before.activity === "permission recovery required"
         && before.condition?.code === "failed" && before.condition.source === "permission-write-unresolved"
         && sample500?.status === "waiting" && sample500.activity === "permission recovery required"
         && sample500.condition?.code === "failed" && sample500.condition.source === "permission-write-unresolved"
-        && rollback?.ok === false && rollbackError.includes("live connector swap rolled back:")
-        && rollbackError.includes("simulated transient start failure") && rollbackVersion === V8
+        && heldRetry.label === "unimplemented/not-executed" && heldWrites === 1
         && sampleFinal?.status === "waiting" && sampleFinal.activity === "permission recovery required"
         && sampleFinal.condition?.code === "failed" && sampleFinal.condition.source === "permission-write-unresolved",
-        `held=${held} swapOk=${swap?.ok === true} latched=${swap?.latched === true} beforeVer=${beforeVersion ?? "none"} swapVer=${String(swap?.version ?? "none")} afterVer=${afterVersion ?? "none"} before=${before?.status ?? "none"}/${before?.condition?.source ?? "none"} sample500=${sample500?.status ?? "none"}/${sample500?.condition?.source ?? "none"} rollback=${JSON.stringify(rollback)} rollbackVer=${rollbackVersion ?? "none"} final=${sampleFinal?.status ?? "none"}/${sampleFinal?.condition?.source ?? "none"}`);
+        `held=${held} swapOk=${swap?.ok === true} latched=${swap?.latched === true} beforeVer=${beforeVersion ?? "none"} swapVer=${String(swap?.version ?? "none")} afterVer=${afterVersion ?? "none"} before=${before?.status ?? "none"}/${before?.condition?.source ?? "none"} sample500=${sample500?.status ?? "none"}/${sample500?.condition?.source ?? "none"} retry=${heldRetry.label} writes=${heldWrites} final=${sampleFinal?.status ?? "none"}/${sampleFinal?.condition?.source ?? "none"}`);
     }
     }
 
