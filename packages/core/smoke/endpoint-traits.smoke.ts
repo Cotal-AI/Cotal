@@ -28,7 +28,7 @@ import { connect } from "@nats-io/transport-node";
 import { createUser } from "@nats-io/nkeys";
 import type { KV } from "@nats-io/kv";
 import {
-  isReachable, EpEnvelopeError,
+  isReachable, EpEnvelopeError, GovernanceSlotCasLost,
   openRecordsBucket, registerServiceInstance, deregisterServiceInstance, authorizeServeGrant, serveEndpoint,
   compileContract, contractDigest,
   epRequestSubject, epCallerReplyFilter,
@@ -813,7 +813,10 @@ try {
     if (k === "govern.wpool2" && !bumped) { bumped = true; await kv.put(k, new TextEncoder().encode(JSON.stringify({ commands: {} }))); }
   } });
   await rejects("a governance slot-take that loses its CAS to a concurrent head write is a loud CONFLICT (definite no-write), never mislabeled unavailable",
-    () => regOn(kvBump, w2Spec, IID_A), "conflict");
+    async () => {
+      try { return await regOn(kvBump, w2Spec, IID_A); }
+      catch (error) { c("the lost slot-take has a type of its own, so a caller can tell it from other conflicts", error instanceof GovernanceSlotCasLost); throw error; }
+    }, "conflict");
   c("the lost slot-take reopened the instance gate at its original coordinate (definite no-write abort)",
     gateStates.get(`wpool2/${IID_A}`)!.coord().state === "open");
   await regOn(kv, w2Spec, IID_A); // the retry re-reads the moved head and completes

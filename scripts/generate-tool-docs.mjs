@@ -249,6 +249,8 @@ lines.push(
   "* Destructive writes: `cotal_connect`, `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` and `cotal_invoke`.",
   "",
   "With default Codex MCP approval mode (`auto`), the last group requires a Codex prompt unless an approval already applies. Channel posts and direct messages cannot be unsent, and spawning starts a process on the person's behalf. A signed-in space still asks the person to approve its Cotal connection separately.",
+  "",
+  "A [gateway host](embedding-remote-clients.mdx#host-contract) can also offer `cotal_inbox_peek`, `cotal_run_status`, `cotal_run_list`, `cotal_anycast_status` and `cotal_get_status` by name. These are read-only, non-destructive and closed-world. Each requires the connection to have access to its parent tool.",
 );
 lines.push("");
 lines.push(

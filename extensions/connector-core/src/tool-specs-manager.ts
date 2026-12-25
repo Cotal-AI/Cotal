@@ -4,6 +4,7 @@
 import { execFileSync } from "node:child_process";
 import { z } from "zod";
 import { peerLabel, assertLifecycleToken, isPermissionDenied, renderLifecycleBlocked, LANG_PROBLEM_DETAIL_KIND, parseDuration, type ControlReply, type InlinePersona, type PersonaEndpoint } from "@cotal-ai/core";
+import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { DELEGATION_GUIDANCE } from "./delegation.js";
 import { submitFeedback, type FeedbackInput } from "./feedback.js";
@@ -63,6 +64,80 @@ const managerInstanceArg = z
   }, "instance must be a lifecycle token ([a-z0-9]{26,32})")
   .optional()
   .describe("Optional manager instance id for a multi-manager space. When omitted, a seat a manager launched uses that manager and any other caller lets the mesh select one; on a user-auth mesh with several of your managers live, that selection refuses and lists their ids. A pin that cannot be resolved is refused without falling back to another manager.");
+
+const runIdArg = z.string().min(1);
+const runEndpointArg = z.string().min(1).optional();
+const runPageArg = z.strictObject({
+  limit: z.number().int().min(1).max(16).optional(),
+  cursor: z.string().min(1).max(3072).regex(/^[A-Za-z0-9_-]+$/).optional(),
+}).optional();
+
+type RunTarget = { endpoint?: string; instance?: string };
+type RunStatusArgs = RunTarget & { runId: string };
+type RunListArgs = RunTarget & { page?: z.infer<typeof runPageArg> };
+
+async function readRunStatus(agent: MeshAgent, _config: AgentConfig, a: RunStatusArgs): Promise<ToolResult> {
+  try {
+    const reply = await agent.run("status", { runId: a.runId, endpoint: a.endpoint }, a.instance);
+    if (!reply.ok) return err(renderRunRefusal("status", reply));
+    const v = reply.data as { runId: string; endpoint: string; status?: { state: string; holder: string; epoch: number }; journal: Array<{ n: number; kind: string; holder?: string; epoch?: number; replayedTo?: number; step?: string; outcome?: string; asks?: string; addressee?: string; errorCode?: string; errorMessage?: string }> };
+    const head = `run ${v.runId} on ${v.endpoint}: ${v.status ? `${v.status.state}, holder ${v.status.holder}, epoch ${v.status.epoch}` : "(no status)"}`;
+    const lines = v.journal.map((r) => r.kind === "activation"
+      ? `#${r.n}  activation  holder=${r.holder} epoch=${r.epoch} replayedTo=${r.replayedTo}`
+      : `#${r.n}  step  ${r.step}  ${r.outcome}${r.asks !== undefined ? `\n      asks: ${r.asks}${r.addressee !== undefined ? ` (escalates to ${r.addressee})` : ""}` : ""}${r.errorCode || r.errorMessage ? `\n      error: ${r.errorCode && r.errorMessage ? `${r.errorCode}: ${r.errorMessage}` : (r.errorCode ?? r.errorMessage)}` : ""}`);
+    return ok([head, ...(lines.length ? lines : ["(no journal records: never started, or retired)"])].join("\n"));
+  } catch (e) {
+    return runFailure("cotal_run status", e);
+  }
+}
+
+async function readRunList(agent: MeshAgent, config: AgentConfig, a: RunListArgs): Promise<ToolResult> {
+  if (a.page !== undefined && a.instance === undefined && config.managerInstanceId === undefined)
+    return err("cotal_run ps: diagnostic pages require an explicit instance or a bound manager");
+  try {
+    const reply = await agent.run("ps", { endpoint: a.endpoint, ...(a.page !== undefined ? { page: a.page } : {}) }, a.instance);
+    if (!reply.ok) return err(renderRunRefusal("ps", reply));
+    if (a.page !== undefined) {
+      const page = reply.data as { semantics?: unknown; nextCursor?: unknown } | null;
+      if (page === null || typeof page !== "object" || Array.isArray(page) || page.semantics !== "diagnostic")
+        return err("the manager did not return a diagnostic inventory page");
+      const text = JSON.stringify(page);
+      if (a.page.cursor !== undefined && page.nextCursor === a.page.cursor)
+        return err(`Diagnostic inventory made no progress; retain this incomplete observation, do not retry in a loop: ${text}`);
+      return ok(text);
+    }
+    const rows = reply.data as Array<{ runId: string; endpoint: string; state?: string; holder?: string; journalHigh?: number; forkedFrom?: { run: string; step: string } }>;
+    if (rows.length === 0) return ok("No workflow runs are recorded in this space.");
+    return ok(rows.map((r) => `${r.runId}  ${r.endpoint}  ${r.state ?? "(no status)"}  holder=${r.holder ?? "-"}  journal=${r.journalHigh ?? "-"}${r.forkedFrom ? `  forked-from=${r.forkedFrom.run}@${r.forkedFrom.step}` : ""}`).join("\n"));
+  } catch (e) {
+    return runFailure("cotal_run ps", e);
+  }
+}
+
+const readRunTarget = {
+  endpoint: runEndpointArg.describe("The endpoint the run records live under. Omit for runs the manager hosts."),
+  instance: managerInstanceArg,
+};
+
+export const runReadToolSpecs: readonly CotalToolSpecDecl[] = [
+  {
+    name: "cotal_run_status",
+    title: "Cotal: read a workflow run",
+    description: "Read one workflow run's recorded state and step journal from its manager.",
+    schema: { runId: runIdArg.describe("The run id returned by the manager."), ...readRunTarget },
+    run: readRunStatus,
+  },
+  {
+    name: "cotal_run_list",
+    title: "Cotal: list workflow runs",
+    description: "List recorded workflow runs. An optional page returns a bounded diagnostic inventory; a continuation is not a snapshot or proof of absence.",
+    schema: {
+      ...readRunTarget,
+      page: runPageArg.describe("One diagnostic JSON page: limit is a whole number from 1 to 16 (default 8), and cursor continues from the preceding page. Pin the manager with instance unless this session is already bound. A manager from release 0.88.0 or earlier refuses page."),
+    },
+    run: readRunList,
+  },
+];
 
 /** Contact email for keyless feedback: explicit arg → COTAL_FEEDBACK_EMAIL → git config. */
 function resolveFeedbackEmail(explicit: string | undefined, env?: NodeJS.ProcessEnv): string | undefined {
@@ -435,15 +510,12 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
         source: z.string().min(1).optional().describe("start only: the cotal-lang program source, inline. Required for start."),
         file: z.string().min(1).optional().describe("start only: a file name to attribute the source to in error messages. Diagnostic only; nothing is read from disk."),
         timeout: z.string().min(1).optional().describe("start/resume: the default checkpoint timeout for the drive, as a duration (e.g. `1h`, `30m`). Default 1h."),
-        runId: z.string().min(1).optional().describe("Required for status, answer and resume: the run id (`run-<32 hex>`) returned by start or ps."),
+        runId: runIdArg.optional().describe("Required for status, answer and resume: the run id (`run-<32 hex>`) returned by start or ps."),
         stepKey: z.string().min(1).optional().describe("Required for answer: copy the exact open step key from status, e.g. `/checkpoint:approve#0`."),
         value: z.unknown().optional().describe("answer only: supply the value requested by the open checkpoint or ask and match its answer shape. A checkpoint may resolve without a value; an ask must receive its requested record. Use null only when that is the intended answer."),
         artifact: z.string().min(1).optional().describe("answer only: a reference to what you reviewed before answering, recorded beside the answer."),
-        endpoint: z.string().min(1).optional().describe("status/ps/answer: the endpoint the run record lives under. Omit for runs the manager hosts."),
-        page: z.strictObject({
-          limit: z.number().int().min(1).max(16).optional(),
-          cursor: z.string().min(1).max(3072).regex(/^[A-Za-z0-9_-]+$/).optional(),
-        }).optional().describe("ps only: one bounded diagnostic JSON page, default 8 rows. Pin the manager with instance unless this session is already bound. Continuation is not snapshot, absence or ownership proof. A manager from release 0.88.0 or earlier refuses `page`."),
+        endpoint: runEndpointArg.describe("status/ps/answer: the endpoint the run record lives under. Omit for runs the manager hosts."),
+        page: runPageArg.describe("ps only: one bounded diagnostic JSON page, default 8 rows. Pin the manager with instance unless this session is already bound. Continuation is not snapshot, absence or ownership proof. A manager from release 0.88.0 or earlier refuses `page`."),
         instance: managerInstanceArg,
       },
       async run(
@@ -455,8 +527,6 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           a[field] === undefined ? err(`cotal_run ${verb}: \`${String(field)}\` is required`) : undefined;
         try {
           if (a.page !== undefined && a.verb !== "ps") return err("cotal_run: page is supported only for ps");
-          if (a.page !== undefined && a.instance === undefined && config.managerInstanceId === undefined)
-            return err("cotal_run ps: diagnostic pages require an explicit instance or a bound manager");
           if (a.verb === "start") {
             const missing = need("source", "start");
             if (missing) return missing;
@@ -472,33 +542,10 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             if (!reply.ok) return err(renderRunRefusal("resume", reply));
             return ok(`Resumed run ${a.runId} on the manager from its recorded program.${a.instance ? ` Use instance="${a.instance}" for subsequent status and answer calls to this manager.` : ""}`);
           }
-          if (a.verb === "ps") {
-            const reply = await agent.run("ps", { endpoint: a.endpoint, ...(a.page !== undefined ? { page: a.page } : {}) }, a.instance);
-            if (!reply.ok) return err(renderRunRefusal("ps", reply));
-            if (a.page !== undefined) {
-              const page = reply.data as { semantics?: unknown; nextCursor?: unknown } | null;
-              if (page === null || typeof page !== "object" || Array.isArray(page) || page.semantics !== "diagnostic")
-                return err("the manager did not return a diagnostic inventory page");
-              const text = JSON.stringify(page);
-              if (a.page.cursor !== undefined && page.nextCursor === a.page.cursor)
-                return err(`Diagnostic inventory made no progress; retain this incomplete observation, do not retry in a loop: ${text}`);
-              return ok(text);
-            }
-            const rows = reply.data as Array<{ runId: string; endpoint: string; state?: string; holder?: string; journalHigh?: number; forkedFrom?: { run: string; step: string } }>;
-            if (rows.length === 0) return ok("No workflow runs are recorded in this space.");
-            return ok(rows.map((r) => `${r.runId}  ${r.endpoint}  ${r.state ?? "(no status)"}  holder=${r.holder ?? "-"}  journal=${r.journalHigh ?? "-"}${r.forkedFrom ? `  forked-from=${r.forkedFrom.run}@${r.forkedFrom.step}` : ""}`).join("\n"));
-          }
+          if (a.verb === "ps") return readRunList(agent, config, a);
           if (a.verb === "status") {
-            const missing = need("runId", "status");
-            if (missing) return missing;
-            const reply = await agent.run("status", { runId: a.runId, endpoint: a.endpoint }, a.instance);
-            if (!reply.ok) return err(renderRunRefusal("status", reply));
-            const v = reply.data as { runId: string; endpoint: string; status?: { state: string; holder: string; epoch: number }; journal: Array<{ n: number; kind: string; holder?: string; epoch?: number; replayedTo?: number; step?: string; outcome?: string; asks?: string; addressee?: string; errorCode?: string; errorMessage?: string }> };
-            const head = `run ${v.runId} on ${v.endpoint}: ${v.status ? `${v.status.state}, holder ${v.status.holder}, epoch ${v.status.epoch}` : "(no status)"}`;
-            const lines = v.journal.map((r) => r.kind === "activation"
-              ? `#${r.n}  activation  holder=${r.holder} epoch=${r.epoch} replayedTo=${r.replayedTo}`
-              : `#${r.n}  step  ${r.step}  ${r.outcome}${r.asks !== undefined ? `\n      asks: ${r.asks}${r.addressee !== undefined ? ` (escalates to ${r.addressee})` : ""}` : ""}${r.errorCode || r.errorMessage ? `\n      error: ${r.errorCode && r.errorMessage ? `${r.errorCode}: ${r.errorMessage}` : (r.errorCode ?? r.errorMessage)}` : ""}`);
-            return ok([head, ...(lines.length ? lines : ["(no journal records: never started, or retired)"])].join("\n"));
+            if (a.runId === undefined) return err("cotal_run status: `runId` is required");
+            return readRunStatus(agent, config, { ...a, runId: a.runId });
           }
           const missing = need("runId", "answer") ?? need("stepKey", "answer");
           if (missing) return missing;

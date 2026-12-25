@@ -34,8 +34,10 @@ import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import type { AttachmentFolders } from "./tool-specs-artifacts.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
+import { GATEWAY_READ_TOOLS, gatewayReadHelp, gatewayReadParent } from "./tool-specs-gateway-reads.js";
 
 export type { OverviewPresence } from "./tool-overview.js";
+export { GATEWAY_READ_TOOLS } from "./tool-specs-gateway-reads.js";
 
 /** Thrown by {@link GatewayHost.open} when, and only when, the issuer reports that the name already
  *  exists. It is the one failure that moves `cotal_connect` to the next candidate name. An auth,
@@ -68,7 +70,7 @@ export interface GatewayConnection {
   readonly agent: MeshAgent;
   readonly config: AgentConfig;
   /** The tools this connection may call. Defaults to {@link GATEWAY_TOOLS}.
-   *  Only tools the embedder registers count (see {@link GatewayOptions.tools}). */
+   *  Only tools the embedder registers count; opt-in reads use the parent tool's entry. */
   readonly tools?: ReadonlySet<string>;
   /** Where this connection's {@link GATEWAY_FILE_TOOLS} work, set only by a host that runs on the
    *  computer the conversation works on. Without it those tools are not offered, whatever `tools`
@@ -226,7 +228,7 @@ const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
 };
 
 function gatewayAnnotations(name: string): ToolAnnotations {
-  const annotations = GATEWAY_ANNOTATIONS[name];
+  const annotations = GATEWAY_READ_TOOLS.has(name) ? READ_ONLY : GATEWAY_ANNOTATIONS[name];
   if (!annotations) throw new Error(`Missing gateway tool annotations for ${name}`);
   return annotations;
 }
@@ -306,7 +308,7 @@ export interface GatewayOptions {
   /** A native embedder binds the connect call to a host-observed conversation. The value is only
    * a routing key, never authentication; the host must validate its own binding before issue. */
   connectContext?: boolean;
-  /** The tools to register, within {@link NATIVE_GATEWAY_TOOLS} and {@link GATEWAY_ENDPOINT_TOOLS}. Defaults to {@link GATEWAY_TOOLS}.
+  /** The tools to register, within {@link NATIVE_GATEWAY_TOOLS}, {@link GATEWAY_ENDPOINT_TOOLS} and {@link GATEWAY_READ_TOOLS}. Defaults to {@link GATEWAY_TOOLS}.
    *  Registering a tool offers it to no connection by itself: see {@link GatewayConnection.tools}. */
   tools?: ReadonlySet<string>;
   /** `cotal_connect` takes the channels, role and capabilities a connection requests
@@ -545,7 +547,7 @@ function registerRoutedGatewayTools(
       {
         title: spec.title,
         annotations: spec.annotations ?? gatewayAnnotations(spec.name),
-        description: `${spec.description} ${overview && host.overview ? "Omit connection_id for presence and activity only." : "Requires this conversation's connection_id from cotal_connect."}`,
+        description: `${spec.description}${gatewayReadHelp(spec.name, offered)} ${overview && host.overview ? "Omit connection_id for presence and activity only." : "Requires this conversation's connection_id from cotal_connect."}`,
         inputSchema: shape.extend({ connection_id: overview && host.overview ? CONNECTION_ID.optional() : CONNECTION_ID }),
       },
       async (args: Record<string, unknown>, extra) => {
@@ -574,8 +576,8 @@ function registerRoutedGatewayTools(
           }
         };
         const result = spec.name === "cotal_inbox" ? await holdFor(c, run) : await run();
-        // Inbox and overview describe their own unread counts.
-        const notice = overview || spec.name === "cotal_inbox" ? undefined : waitingNotice(c.agent, wake?.inboxNotice?.(c) === false);
+        // The opt-in reads must stay passive; waitingNotice can prune lapsed inbox copies.
+        const notice = overview || spec.name === "cotal_inbox" || GATEWAY_READ_TOOLS.has(spec.name) ? undefined : waitingNotice(c.agent, wake?.inboxNotice?.(c) === false);
         return notice ? { ...result, content: [...result.content, notice] } : result;
       },
     );
@@ -610,10 +612,10 @@ export function registerCotalGatewayTools(
   }
   const offered = options.tools ?? GATEWAY_TOOLS;
   for (const name of offered)
-    if (!NATIVE_GATEWAY_TOOLS.has(name) && !GATEWAY_ENDPOINT_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
+    if (!NATIVE_GATEWAY_TOOLS.has(name) && !GATEWAY_ENDPOINT_TOOLS.has(name) && !GATEWAY_READ_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
   // What one connection may call: what is registered and what its host granted it.
   const toolsOf = (c: GatewayConnection) => new Set([...offered].filter((name) =>
-    (c.tools ?? GATEWAY_TOOLS).has(name) && (c.files !== undefined || !GATEWAY_FILE_TOOLS.has(name))));
+    (c.tools ?? GATEWAY_TOOLS).has(gatewayReadParent(name) ?? name) && (c.files !== undefined || !GATEWAY_FILE_TOOLS.has(name))));
   const wake = options.wake;
   // Connections signalled and not read since, how many waits and reads hold each one, those that
   // got something while held, the check each one's last hold runs, and the check for each watched

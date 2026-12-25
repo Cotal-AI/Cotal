@@ -23,6 +23,13 @@ export interface RenderedInboxPreview {
   rows: string[];
 }
 
+/** A participant name safe for one line. A missing or whitespace-only name is the id. */
+export function shownParticipant(name: string, id: string): string {
+  if (name.trim()) return attributionSafe(name);
+  const ident = attributionSafe(id);
+  return ident.trim() ? ident : "(unnamed)";
+}
+
 /**
  * Control characters and lone surrogates a peer can put in a preview row, apart from the newline that
  * `fmtBody` writes before each indented continuation.
