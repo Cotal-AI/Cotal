@@ -48,19 +48,49 @@ function onMessage(msg) {
   if (msg.method === "initialize") {
     reply(msg.id, { userAgent: "fake-fixed" });
     notify("mcpServer/startupStatus/updated", { name: "cotal", status: "ready" });
-  } else if (msg.method === "thread/start") {
+  } else if (msg.method === "thread/start" || msg.method === "thread/resume") {
     const forced = process.env.FAKE_START ? JSON.parse(process.env.FAKE_START) : {};
-    thread.approval = forced.approvalPolicy ?? msg.params?.approvalPolicy ?? "never";
-    thread.sandbox = forced.sandbox ?? KEBAB[msg.params?.sandbox] ?? "workspaceWrite";
-    reply(msg.id, { thread: { id: THREAD }, model: "fake-model", reasoningEffort: null, approvalPolicy: thread.approval, sandbox: { type: thread.sandbox } });
+    if (msg.method === "thread/start") {
+      thread.approval = forced.approvalPolicy ?? msg.params?.approvalPolicy ?? "never";
+      thread.sandbox = forced.sandbox ?? KEBAB[msg.params?.sandbox] ?? "workspaceWrite";
+    } else {
+      thread.approval = msg.params?.approvalPolicy ?? "untrusted";
+      thread.sandbox = KEBAB[msg.params?.sandbox] ?? "readOnly";
+    }
+    const answer = () => reply(msg.id, { thread: { id: THREAD }, model: "fake-model", reasoningEffort: null, approvalPolicy: thread.approval, sandbox: { type: thread.sandbox } });
+    if (msg.method === "thread/resume" && logPath && existsSync(`${logPath}.hold-resume`)) {
+      const wait = setInterval(() => { if (!existsSync(`${logPath}.hold-resume`)) { clearInterval(wait); answer(); } }, 25);
+      wait.unref();
+    } else answer();
   } else if (msg.method === "thread/settings/update") {
     const p = msg.params ?? {};
     if (p.approvalPolicy !== undefined && !["untrusted", "on-request", "never", "granular"].includes(p.approvalPolicy))
       return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `Invalid request: unknown variant \`${p.approvalPolicy}\`` } });
-    if (p.approvalPolicy !== undefined) thread.approval = p.approvalPolicy;
-    if (p.sandboxPolicy?.type !== undefined) thread.sandbox = p.sandboxPolicy.type;
-    reply(msg.id, {});
-    report();
+    const answer = () => {
+      const refused = logPath && existsSync(`${logPath}.refuse-settings`);
+      const ambiguous = logPath && existsSync(`${logPath}.ambiguous-settings`);
+      journal({ ev: "answer", id: msg.id, answer: refused ? "unapplied" : ambiguous ? "applied-error" : "result" });
+      if (refused) write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "observed late refusal" } });
+      else {
+        if (p.approvalPolicy !== undefined) thread.approval = p.approvalPolicy;
+        if (p.sandboxPolicy?.type !== undefined) thread.sandbox = p.sandboxPolicy.type;
+        if (logPath && existsSync(`${logPath}.error-settings`)) {
+          rmSync(`${logPath}.error-settings`, { force: true });
+          return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "observed unresolved error" } });
+        }
+        if (ambiguous) write({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "failed after apply" } });
+        else reply(msg.id, {});
+        report();
+      }
+    };
+    if (logPath && existsSync(`${logPath}.hold-settings`)) {
+      const wait = setInterval(() => {
+        if (!existsSync(`${logPath}.hold-settings`)) { clearInterval(wait); answer(); }
+      }, 25);
+      wait.unref();
+    } else answer();
+  } else if (msg.method === "skills/list") {
+    reply(msg.id, { data: [{ cwd: msg.params?.cwds?.[0], skills: [], errors: [] }] });
   } else if (msg.method === "turn/start") {
     const turnId = `turn_${++turnSeq}`;
     const text = (msg.params?.input ?? []).map((i) => i?.text ?? "").join("\n");

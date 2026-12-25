@@ -2,17 +2,21 @@
  *  record: sign-in, this computer's identity and each space's service records. A failed start of
  *  this installation's service puts the other one back. Uninstall still erases the same records. */
 import assertBase from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { countedAssert, emitSentinel, killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { queryDaemon } from "../daemon/client.js";
+import { platformManagerHost } from "../daemon/manager-host-platform.js";
+import { holdLifetime, processBirth } from "../daemon/lifetime.js";
+import { offlineManagerInventory } from "../daemon/manager-unit-offline.js";
+import { planFrom, type RepairPlan, type RepairProbe } from "../daemon/repair.js";
 
 const counted = countedAssert(assertBase);
 const assert: typeof assertBase = counted.assert;
@@ -77,14 +81,144 @@ function translocatedApp(): string {
   return join(runtime, "dist/cotal.js");
 }
 
-type Mode = "moved" | "rolled-back" | "declined" | "uninstall-erases" | "app-change-running" | "ejected" | "temporary-here";
-for (const mode of ["uninstall-erases", "declined", "app-change-running", "moved", "rolled-back", "ejected", "temporary-here"] as const satisfies readonly Mode[]) {
+/** A module that stops Repair just before it takes its service lock, which is after its last look at the service. */
+function holdBeforeMove(root: string, label: string) {
+  const reached = join(root, `${label}-reached`), go = join(root, `${label}-go`), file = join(root, `${label}.mjs`);
+  writeFileSync(file, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const link = fs.linkSync;
+fs.linkSync = (from, to) => {
+  if (String(to).endsWith("/service-repair.lock")) {
+    fs.linkSync = link;
+    syncBuiltinESMExports();
+    fs.writeFileSync(${JSON.stringify(reached)}, "");
+    while (!fs.existsSync(${JSON.stringify(go)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  return link(from, to);
+};
+syncBuiltinESMExports();\n`);
+  return { node: [`--import=${pathToFileURL(file).href}`], reached: () => existsSync(reached), go: () => writeFileSync(go, "") };
+}
+
+/** Use a real transient user unit and its Unix control socket, without starting a broker. */
+async function withRealOfflineManager(paths: ReturnType<typeof daemonPaths>, home: string, root: string, tag: string, use: (space: string, inventory: string) => Promise<void>): Promise<void> {
+  const space = `fixture-${tag}-${createHash("sha256").update(root).digest("hex").slice(0, 10)}`;
+  const ticket = { v: 1 as const, nonce: createHash("sha256").update(space).digest("hex"), version };
+  const where = platformManagerHost.location(home, space, paths, ticket);
+  mkdirSync(dirname(where.file), { recursive: true, mode: 0o700 });
+  writeFileSync(where.file, JSON.stringify(ticket), { mode: 0o600 });
+  const program = join(root, `unit-${tag}.mjs`), inventory = join(root, `agents-${tag}.json`);
+  writeFileSync(inventory, JSON.stringify([{ name: "Writer", application: "claude", cwd: "/", startedAt: new Date().toISOString(), state: "running" }]));
+  const lifetime = new URL("../dist/daemon/lifetime.js", import.meta.url).href;
+  writeFileSync(program, `import { createServer } from 'node:net';
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
+import { processBirth } from ${JSON.stringify(lifetime)};
+const server = createServer(socket => {
+  let input = '';
+  socket.on('error', () => {});
+  socket.on('data', chunk => {
+    input += chunk;
+    if (!input.includes('\\n')) return;
+    const { frame, nonce } = JSON.parse(input);
+    if (nonce !== ${JSON.stringify(ticket.nonce)} || frame.kind !== 'machine-agents') process.exit(71);
+    const agents = JSON.parse(readFileSync(${JSON.stringify(inventory)}, 'utf8'));
+    socket.end(JSON.stringify({ kind: 'machine-agents-result', attemptId: frame.attemptId, ok: agents !== null, agents }) + '\\n');
+  });
+});
+server.listen(${JSON.stringify(where.socket)}, () => {
+  chmodSync(${JSON.stringify(where.socket)}, 0o600);
+  writeFileSync(${JSON.stringify(where.identity)}, JSON.stringify({ pid: process.pid, birth: processBirth(process.pid),
+    launch: ${JSON.stringify(createHash("sha256").update(ticket.nonce).digest("hex"))} }), { mode: 0o600 });
+});\n`);
+  try {
+    execFileSync("systemd-run", ["--user", "--quiet", "--collect", "--service-type=exec", `--unit=${where.unit}`, "--", process.execPath, program], { timeout: 10_000 });
+    for (let i = 0; !existsSync(where.identity); i++) { assert.ok(i < 200, "the fixture Manager published its unit identity"); await delay(25); }
+    const { pid, birth } = JSON.parse(readFileSync(where.identity, "utf8"));
+    assert.equal(processBirth(pid), birth);
+    await use(space, inventory);
+    assert.equal(processBirth(pid), birth, "Repair planning did not stop the fixture Manager");
+  } finally {
+    execFileSync("systemctl", ["--user", "stop", where.unit], { timeout: 10_000 });
+    rmSync(dirname(where.file), { recursive: true, force: true });
+    rmSync(where.socket, { force: true });
+  }
+}
+
+function takeoverStep(plan: RepairPlan) {
+  const owner = plan.steps.find(step => step.step === "service-owner");
+  assert.ok(owner && owner.consent === "takeover", JSON.stringify(plan));
+  return owner;
+}
+
+async function offlineTakeoverCells(paths: ReturnType<typeof daemonPaths>, home: string, root: string, run: (args: string[]) => Promise<{ code: number | null; output: string; json: any }>): Promise<void> {
+  const plan = async (): Promise<RepairPlan> => {
+    const before = files(home);
+    const answer = await run(["daemon", "repair", "--json"]);
+    assert.equal(answer.code, 0, answer.output);
+    assert.deepEqual(files(home), before, "planning leaves records byte-identical");
+    return answer.json.result;
+  };
+  const empty = takeoverStep(await plan());
+  assert.deepEqual(empty.agents, []);
+  assert.equal(empty.agentsUnknown, undefined);
+  assert.equal(empty.change, "Use this app for the background service.");
+  const damaged = platformManagerHost.location(home, "unreadable-fixture", paths).file;
+  mkdirSync(dirname(damaged), { recursive: true, mode: 0o700 });
+  writeFileSync(damaged, "{invalid", { mode: 0o600 });
+  assert.equal(takeoverStep(await plan()).agentsUnknown, true, "a failed inventory is not an empty inventory");
+  rmSync(dirname(damaged), { recursive: true, force: true });
+  await withRealOfflineManager(paths, home, root, "one", async (space, inventory) => {
+    const before = performance.now();
+    const rows = await offlineManagerInventory(paths, home, true);
+    const inventoryMs = Math.round(performance.now() - before);
+    assert.ok(rows.some(row => row.space === space && row.agents.state === "read" && row.agents.agents.some(agent => agent.name === "Writer" && agent.state === "running")));
+    const shown = await plan();
+    const writer = takeoverStep(shown).agents?.[0];
+    assert.equal(writer?.space, space, JSON.stringify(takeoverStep(shown)));
+    assert.equal(writer?.name, "Writer");
+    assert.equal(writer?.application, "Claude Code");
+    console.log(`  COUNT offline_takeover_inventory ${JSON.stringify({ inventoryMs, writer })}`);
+    await withRealOfflineManager(paths, home, root, "two", async other => {
+      assert.deepEqual(takeoverStep(await plan()).agents?.map(agent => agent.space).sort(), [space, other].sort());
+      const before = files(home);
+      const changed = await run(["daemon", "repair", "--apply", shown.digest, "--yes", "--json"]);
+      assert.equal(changed.code, 2, changed.output);
+      assert.equal(changed.json.error.cause.code, "PLAN_CHANGED", changed.output);
+      assert.deepEqual(files(home), before, "a newly running agent forces a new review before touching any record");
+    });
+    writeFileSync(inventory, "null");
+    const unreadable = takeoverStep(await plan());
+    assert.equal(unreadable.agentsUnknown, true);
+    assert.equal(unreadable.change, "Use this app for the background service. Any agents it runs stop.");
+  });
+  console.log("PASS stopped takeover lists one or two spaces, rechecks new agents, warns for unreadable inventory and preserves the empty plan");
+}
+
+const online = {
+  statusUnknown: false,
+  service: { kind: "other", installed: entry, entry, version },
+  status: { state: "ready", protocol: 1, version, pid: process.pid, startedAt: new Date().toISOString(), uptimeMs: 1,
+    agents: [{ space: "team", state: "read", observedAt: new Date().toISOString(), agents: [{ name: "Writer", application: "claude", cwd: "/", startedAt: new Date().toISOString(), state: "running" }] }],
+  },
+} satisfies RepairProbe;
+assert.deepEqual(takeoverStep(planFrom(online, version)).agents, [{ space: "team", name: "Writer", application: "Claude Code" }]);
+
+function realUnitFixtureAvailable(): boolean {
+  try { execFileSync("systemctl", ["--user", "show-environment"], { stdio: "ignore", timeout: 5000 }); return true; }
+  catch { return false; }
+}
+
+type Mode = "moved" | "rolled-back" | "declined" | "uninstall-erases" | "app-change-running" | "stopped" | "ejected" | "temporary-here";
+for (const mode of ["uninstall-erases", "declined", "app-change-running", "moved", "rolled-back", "stopped", "ejected", "temporary-here"] as const satisfies readonly Mode[]) {
+  if (process.argv.includes("--observe-offline-takeover") && mode !== "ejected") continue;
   const root = mkdtempSync(join(tmpdir(), "drt-"));
   const home = join(root, "home"), config = join(root, "config"), rt = join(root, "rt"), native = join(root, "native");
   for (const path of [home, config, rt, native]) mkdirSync(path, { mode: 0o700 });
   const effects = join(root, "effects");
   const path = [native, ...(process.env.PATH ?? "").split(delimiter).filter(isAbsolute)].join(delimiter);
+  const realSystemctl = process.env.PATH?.split(delimiter).filter(isAbsolute).map(dir => join(dir, "systemctl")).find(existsSync);
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: home, XDG_CONFIG_HOME: config, XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rt, PATH: path, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" };
+  Object.assign(env, { COTAL_NO_UPDATE_CHECK: "1" });
   Object.assign(env, { INVOCATION_ID: process.env.INVOCATION_ID || "00000000000000000000000000000001" });
   const paths = daemonPaths(env, home);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
@@ -102,6 +236,12 @@ for (const mode of ["uninstall-erases", "declined", "app-change-running", "moved
   writeFileSync(join(native, "systemctl"), `#!${process.execPath}
 import * as fs from 'node:fs'; import * as cp from 'node:child_process';
 const args=process.argv.slice(2).join(' ');
+if (${JSON.stringify(realSystemctl ?? "")} && / cotal-manager-[a-f0-9-]+[.]service$/.test(args) && args.includes('show ')) {
+  const ambient=Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('COTAL_')));
+  const result=cp.spawnSync(${JSON.stringify(realSystemctl ?? "")}, process.argv.slice(2), {stdio:'inherit', env:{...ambient,
+    XDG_RUNTIME_DIR:${JSON.stringify(process.env.XDG_RUNTIME_DIR)}, DBUS_SESSION_BUS_ADDRESS:${JSON.stringify(process.env.DBUS_SESSION_BUS_ADDRESS)}}});
+  process.exit(result.status ?? 1);
+}
 if(args==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});process.exit(0)}
 fs.appendFileSync(${JSON.stringify(effects)},args+'\\n');
 if(args.endsWith(' stop cotal-daemon.service')){try{process.kill(Number(fs.readFileSync(${JSON.stringify(pidFile)},'utf8')),'SIGTERM')}catch{}process.exit(0)}
@@ -116,22 +256,38 @@ if(args.endsWith(' start cotal-daemon.service')){
 process.exit(0)
 `, { mode: 0o700 });
   writeFileSync(join(native, "loginctl"), `#!${process.execPath}\nconsole.log('Linger=yes')\n`, { mode: 0o700 });
-  const daemon: ChildProcess = spawn(process.execPath, [join(dirname(otherEntry), "daemon-native.js"), "daemon", "serve"], { env, cwd: root, stdio: "ignore", detached: true });
-  writeFileSync(pidFile, String(daemon.pid));
+  const startOther = (): ChildProcess => {
+    const child = spawn(process.execPath, [join(dirname(otherEntry), "daemon-native.js"), "daemon", "serve"], { env, cwd: root, stdio: "ignore", detached: true });
+    writeFileSync(pidFile, String(child.pid));
+    return child;
+  };
+  const answers = async () => {
+    for (let i = 0; ; i++) {
+      try { const reply = await queryDaemon({ paths }); if (reply.ok) break; } catch { /* wait for the other installation's daemon */ }
+      assert.ok(i < 2400, "the other installation's daemon answers");
+      await delay(25);
+    }
+  };
+  const stopOther = async (child: ChildProcess) => {
+    try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTERM"); } catch { /* already gone */ }
+    await killAndAwaitExit(child, "SIGTERM").catch(() => undefined);
+    for (let i = 0; ; i++) {
+      try { await queryDaemon({ paths }); } catch { break; }
+      assert.ok(i < 2400, "the other copy's service is gone");
+      await delay(25);
+    }
+  };
+  const daemon = startOther();
   const here = mode === "temporary-here" ? translocatedApp() : entry;
-  const run = async (args: string[]) => {
-    const child = spawn(process.execPath, [here, ...args], { env, cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+  const run = async (args: string[], node: string[] = []) => {
+    const child = spawn(process.execPath, [...node, here, ...args], { env, cwd: root, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
     child.stdout.on("data", b => output += b); child.stderr.on("data", b => output += b);
     const code = await new Promise<number | null>(done => child.once("exit", done));
     return { code, output, json: (() => { try { return JSON.parse(output); } catch { return undefined; } })() };
   };
   try {
-    for (let i = 0; ; i++) {
-      try { const reply = await queryDaemon({ paths }); if (reply.ok) break; } catch { /* wait for the other installation's daemon */ }
-      assert.ok(i < 2400, "the other installation's daemon answers");
-      await delay(25);
-    }
+    await answers();
     // Stop is refused until the daemon has verified its own native launch; on a busy host that
     // observation can take seconds, so wait for its one log line before driving uninstall or a move.
     const log = join(paths.state, "daemon.log");
@@ -166,16 +322,65 @@ process.exit(0)
       console.log("PASS Repair and install from a translocated app stop nothing, change nothing and register nothing");
       continue;
     }
+    if (mode === "stopped") {
+      // The other copy is still installed at a known version, but its service isn't running.
+      const review = async () => {
+        const plan = await run(["daemon", "repair", "--json"]);
+        assert.equal(plan.code, 0, plan.output);
+        assert.equal(takeoverStep(plan.json.result).keepsAgents, undefined, "a stopped service can't hold its agents");
+        return plan.json.result.digest as string;
+      };
+      const apply = (digest: string) => run(["daemon", "repair", "--apply", digest, "--yes", "--json"]);
+      await stopOther(daemon);
+      const reviewed = await review();
+      const again = startOther();
+      await answers();
+      const stale = await apply(reviewed);
+      assert.equal(stale.code, 2, stale.output);
+      assert.equal(stale.json.error.cause.code, "PLAN_CHANGED", stale.output);
+      assert.ok(!existsSync(effects), "a service that came back is not stopped on the plan for a stopped one");
+      assert.equal((await queryDaemon({ paths })).ok, true, "it still answers");
+      await stopOther(again);
+      // The same, but it comes back after Repair's last look at it and before the move.
+      for (const back of ["answering", "starting"] as const) {
+        const digest = await review(), hold = holdBeforeMove(root, back);
+        let ended: string | undefined;
+        const moving = run(["daemon", "repair", "--apply", digest, "--yes", "--json"], hold.node).then(result => { ended = result.output; return result; });
+        let late: ChildProcess | undefined, lifetime: ReturnType<typeof holdLifetime> | undefined;
+        try {
+          for (let i = 0; !hold.reached(); i++) { assert.ok(i < 2400 && ended === undefined, `Repair reached the move: ${ended}`); await delay(25); }
+          if (back === "answering") { late = startOther(); await answers(); } else lifetime = holdLifetime(paths.lock);
+        } finally { hold.go(); }
+        const refused = await moving;
+        assert.equal(refused.code, 2, `${back}: ${refused.output}`);
+        assert.equal(refused.json.error.cause.code, "PLAN_CHANGED", `${back}: ${refused.output}`);
+        assert.match(refused.json.error.message, /^the background service runs again; nothing was changed/, back);
+        assert.ok(!existsSync(effects), `${back}: no native command ran`);
+        assert.equal(readFileSync(unitPath, "utf8"), source, `${back}: the other installation's unit is unchanged`);
+        if (late) {
+          const reply = await queryDaemon({ paths });
+          assert.ok(reply.ok && reply.result.pid === late.pid, "the service that came back still runs");
+          await stopOther(late);
+        }
+        lifetime?.release();
+      }
+      const applied = await apply(await review());
+      assert.equal(applied.code, 0, applied.output);
+      const reply = await queryDaemon({ paths });
+      assert.ok(reply.ok && reply.result.version === version, "this app's service answers at this version");
+      assert.ok(readFileSync(unitPath, "utf8").includes(`"${entry}"`), "the unit now names this installation");
+      const after = files(home);
+      assert.equal(records.filter(path => after.get(path) === before.get(path)).length, 7, "every record kept byte for byte");
+      console.log("PASS a stopped service of an installed copy moves to this app, keeps 7/7 records, and is reviewed again if it came back, before or during the approval");
+      continue;
+    }
     if (mode === "ejected") {
       // The disk image that held the other copy was ejected: its program is gone and nothing answers.
-      try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTERM"); } catch { /* already gone */ }
-      await killAndAwaitExit(daemon, "SIGTERM").catch(() => undefined);
+      await stopOther(daemon);
       rmSync(dirname(dirname(otherEntry)), { recursive: true, force: true });
-      for (let i = 0; ; i++) {
-        try { await queryDaemon({ paths }); } catch { break; }
-        assert.ok(i < 2400, "the other copy's service is gone");
-        await delay(25);
-      }
+      if (realUnitFixtureAvailable()) await offlineTakeoverCells(paths, home, root, run);
+      else console.log("SKIP real offline takeover cells: no user systemd");
+      if (process.argv.includes("--observe-offline-takeover")) continue;
       const plan = await run(["daemon", "repair", "--json"]);
       assert.equal(plan.code, 0, plan.output);
       const owner = plan.json.result.steps.find((step: { step: string }) => step.step === "service-owner");
@@ -222,18 +427,20 @@ process.exit(0)
       continue;
     }
     if (mode === "app-change-running") {
-      // An agent-app install holds the shared admission gate; a move must wait, never cut it off.
+      // Another change of the service holds the service-change lock; a move waits for it, never cuts it off, and then goes on.
       const gate = openSync(join(paths.state, "agent-app.lock"), constants.O_RDWR | constants.O_CREAT, 0o600);
-      assert.ok(lockExclusiveNb(gate), "the smoke holds the agent-app gate");
+      assert.ok(lockExclusiveNb(gate), "the smoke holds the service-change lock");
+      const moving = run(["daemon", "repair", "--apply", plan.json.result.digest, "--yes", "--json"]);
       try {
-        const blocked = await run(["daemon", "repair", "--apply", plan.json.result.digest, "--yes", "--json"]);
-        assert.equal(blocked.code, 2, blocked.output);
-        assert.equal(blocked.json.error.code, "LIFECYCLE_BLOCKED");
-        assert.ok(!existsSync(effects), "a move during an app change runs no native command");
+        await delay(8_000);
+        assert.ok(!existsSync(effects), "a move during another service change runs no native command");
         assert.equal(readFileSync(unitPath, "utf8"), source, "the other installation's unit is unchanged");
         assert.equal((await queryDaemon({ paths })).ok, true, "its service keeps answering");
       } finally { closeSync(gate); }
-      console.log("PASS a move waits for a running agent-app change and changes nothing");
+      const moved = await moving;
+      assert.equal(moved.code, 0, moved.output);
+      assert.ok(readFileSync(unitPath, "utf8").includes(`"${entry}"`), "once the other change has ended, the unit names this installation");
+      console.log("PASS a move waits for another change of the service, then goes on");
       continue;
     }
     const applied = await run(["daemon", "repair", "--apply", plan.json.result.digest, "--yes", "--json"]);

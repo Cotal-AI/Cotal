@@ -1,5 +1,184 @@
 # @cotal-ai/auth
 
+## 0.230.0
+
+### Patch Changes
+
+- d50e974: A computer that hosts about a hundred spaces for one account keeps following that account after a Repair request. Before, a long Repair answer could make the computer's report to the account too large to send, and the computer then stopped reading the account's spaces, also after a restart. Now it leaves the answer out and says so in its log.
+- 0d40c8e: `cotal status` starts a third faster. It no longer loads the CLI's other commands or the code that runs the daemons.
+- Updated dependencies [1575ff8]
+  - @cotal-ai/workspace@0.230.0
+  - @cotal-ai/core@0.230.0
+  - @cotal-ai/lang@0.230.0
+
+## 0.229.1
+
+### Patch Changes
+
+- 18eb69c: `cotal who`, `ps`, `send`, `history`, `whoami`, `stop` and `input` start more than a third faster. They no longer load most of the CLI's other commands, the Manager, the delivery and feedback servers, the workflow engine or the computer service. With an installed extension that adds a command of its own, such as `linear`, they load all of these as before.
+- @cotal-ai/core@0.229.1
+  - @cotal-ai/lang@0.229.1
+  - @cotal-ai/workspace@0.229.1
+
+## 0.229.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.229.0
+  - @cotal-ai/lang@0.229.0
+  - @cotal-ai/workspace@0.229.0
+
+## 0.228.1
+
+### Patch Changes
+
+- 3cf6e1e: An access edit made while the auth service enrolls a Manager's agent reaches the agent's read record. The enrollment reads the committed grant when it writes that record, and is refused when the grant is gone by then. Its answer names the shorter list if an edit took a channel from it.
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+- Updated dependencies [be910f8]
+- Updated dependencies [9aac466]
+- Updated dependencies [43fc42c]
+- Updated dependencies [28f485c]
+  - @cotal-ai/core@0.228.1
+  - @cotal-ai/workspace@0.228.1
+  - @cotal-ai/lang@0.228.1
+
+## 0.228.0
+
+### Patch Changes
+
+- Updated dependencies [ee2389d]
+- Updated dependencies [f974793]
+  - @cotal-ai/workspace@0.228.0
+  - @cotal-ai/core@0.228.0
+  - @cotal-ai/lang@0.228.0
+
+## 0.227.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.227.1
+  - @cotal-ai/lang@0.227.1
+  - @cotal-ai/workspace@0.227.1
+
+## 0.227.0
+
+### Patch Changes
+
+- 2c9dfc5: The internal log for channel tag changes can now move old results into an archive, so that it keeps room for new changes. This log is not in use yet.
+- Updated dependencies [e212804]
+- Updated dependencies [3dd94b1]
+- Updated dependencies [0ceaf10]
+- Updated dependencies [7c58647]
+  - @cotal-ai/workspace@0.227.0
+  - @cotal-ai/core@0.227.0
+  - @cotal-ai/lang@0.227.0
+
+## 0.226.0
+
+### Patch Changes
+
+- Updated dependencies [9f4407f]
+- Updated dependencies [b559c93]
+  - @cotal-ai/core@0.226.0
+  - @cotal-ai/workspace@0.226.0
+  - @cotal-ai/lang@0.226.0
+
+## 0.225.0
+
+### Patch Changes
+
+- 2941376: Ending a platform supervisor's assignment while its material is being issued no longer leaves an active generation behind. The issuance is refused, or the end retires what it recorded.
+- 257c06e: The internal log for channel tag changes can now save its current state and clear the older entries. This log is not in use yet.
+- Updated dependencies [cb082b4]
+  - @cotal-ai/workspace@0.225.0
+  - @cotal-ai/core@0.225.0
+  - @cotal-ai/lang@0.225.0
+
+## 0.224.7
+
+### Patch Changes
+
+- Updated dependencies [ccfecbc]
+  - @cotal-ai/core@0.224.7
+  - @cotal-ai/workspace@0.224.7
+  - @cotal-ai/lang@0.224.7
+
+## 0.224.6
+
+### Patch Changes
+
+- 6d074e1: The list of who started an agent, which is stored on the agent's row, is now checked by one shared rule instead of two copies. For these stored rows, what is accepted and what is refused stays the same. `parseAgentStartChain` in `@cotal-ai/core` now also takes `undefined` as the agent ID, for a row that records none.
+- Updated dependencies [6d074e1]
+  - @cotal-ai/core@0.224.6
+  - @cotal-ai/workspace@0.224.6
+  - @cotal-ai/lang@0.224.6
+
+## 0.224.5
+
+### Patch Changes
+
+- e44289b: A credential's recorded source is accepted only in the three forms the protocol allows: the root on its own, a chain of handles with none twice, or one session. A mixed or repeated chain, such as the root together with a session, is now refused when the credential is recorded and when the record is read. No released version writes such a chain.
+- Updated dependencies [98ec88b]
+- Updated dependencies [e44289b]
+- Updated dependencies [74d35e0]
+  - @cotal-ai/core@0.224.5
+  - @cotal-ai/workspace@0.224.5
+  - @cotal-ai/lang@0.224.5
+
+## 0.224.4
+
+### Patch Changes
+
+- @cotal-ai/core@0.224.4
+  - @cotal-ai/lang@0.224.4
+  - @cotal-ai/workspace@0.224.4
+
+## 0.224.3
+
+### Patch Changes
+
+- d1556c8: A space comes online on a connection where the sign-in service answers slowly. A Manager's start gave up when its sign-in proof took longer than 30 seconds, and the next start began again from nothing. It now waits up to 50 seconds. Any other request that asks for a proof still starts with the default of 30 seconds, and `COTAL_IDP_TIMEOUT_MS` still sets both.
+- 8dacbe6: Before you sign out, Cotal shows which running agents will stop, in the desktop app and with `cotal logout`, and names any space it couldn’t check. If your account or the running agents change after that, nothing is stopped or signed out, and Cotal asks you to review the list again. If the desktop app can’t read the files it needs for sign-out, it offers to sign out on this computer only, with its own review.
+- Updated dependencies [464d1f0]
+- Updated dependencies [d1556c8]
+  - @cotal-ai/core@0.224.3
+  - @cotal-ai/workspace@0.224.3
+  - @cotal-ai/lang@0.224.3
+
+## 0.224.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.224.2
+  - @cotal-ai/lang@0.224.2
+  - @cotal-ai/workspace@0.224.2
+
+## 0.224.1
+
+### Patch Changes
+
+- Updated dependencies [5717720]
+  - @cotal-ai/core@0.224.1
+  - @cotal-ai/workspace@0.224.1
+  - @cotal-ai/lang@0.224.1
+
+## 0.224.0
+
+### Patch Changes
+
+- Updated dependencies [7e0bb8b]
+  - @cotal-ai/core@0.224.0
+  - @cotal-ai/workspace@0.224.0
+  - @cotal-ai/lang@0.224.0
+
+## 0.223.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.223.1
+  - @cotal-ai/lang@0.223.1
+  - @cotal-ai/workspace@0.223.1
+
 ## 0.223.0
 
 ### Patch Changes

@@ -35,6 +35,40 @@ is restarted with `cotal down` then `cotal up`. Reloading the broker some other 
 reads the configuration the last `cotal up` wrote, and lets in credentials revoked since then until
 the next `cotal up`.
 
+A broker that stops answering for a few seconds, as in a restart, can make the daemon miss a renewal of its
+lease. The daemon then stops serving until it has read that the lease is still its own. Messages work again at
+once. Files work again when the daemon has been given fresh credentials for them, because only the holder of the
+space's signing key may do that. The Manager asks the daemon every 30 seconds about each registered
+endpoint, and renews the credentials after two answers in a row that it stopped serving one for its lease. If
+the daemon refuses them, the Manager logs the reason and tries again at its next regular renewal.
+
+The daemon runs a command only for the member that published it, as the broker states it. For that, the
+space has a second NATS account, the request account, through which every request to the endpoint
+passes. Agents notice nothing: their credentials and calls stay as they are. The first start that serves
+files makes the account and keeps its keys in the space's secrets as `request-account.json`.
+
+- **A broker that is already running** on the default account resolver does not know the new account.
+  `cotal up --serve artifacts` then refuses to serve files and says so; everything else keeps running.
+  Run `cotal down`, then `cotal up --serve artifacts`. This is needed once for each space, also after an
+  update from a release that did not have the account.
+- **A broker on the full account resolver** (`cotal up --account-resolver full`) takes the account while it
+  runs. The broker has to be one standalone server, and the root has to hold the system signing seed.
+- **A root created before Cotal 0.97** may hold no system signing seed. It could not end the credentials
+  issued before, so the endpoint is not registered and files are not served. Run `cotal down`, then
+  `cotal up --rotate-sys --serve artifacts`, once, and take a new `cotal backup`: earlier full backups cannot
+  be restored after the rotation. See [System account rotation](cli-startup.mdx#system-account-rotation). It
+  needs a broker with one space: on a root without the seed that hosts several spaces, this release does not
+  serve files.
+- **The broker's version** has to be nats-server 2.12.6 or later. Cotal installs a later one.
+- **Going back** to an earlier release works without a change to the broker. That release does not check
+  who published a request.
+- **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
+  space's store and trust before it writes the broker's configuration. It saves the account claim that
+  comes back and preloads the request account beside the space's own. On a broker with the full account
+  resolver, `bootstrapDaemonEndpoint` does all of this. It refuses unless the broker is one standalone
+  server, the store holds the membership observer credential, and the trust or the store holds the system
+  signing seed. The space's own account may import no other service.
+
 An agent calls the endpoint only when its credential carries the capability token `artifacts`.
 No agent gets it by default: grant it in the agent's persona `capabilities` or at spawn. An agent
 without it is refused by the broker before any request reaches the daemon.
@@ -42,10 +76,15 @@ without it is refused by the broker before any request reaches the daemon.
 ## Sharing a file
 
 Use [`cotal_artifact_send`](mcp-tools.mdx#cotal_artifact_send) to attach a workspace file to a chat channel
-you may post to. Give the channel and a path relative to the workspace root, or an absolute path inside
-it. You can also supply text for the post, an attachment name, or a media type. A path that resolves
-outside the workspace, including through a symlink, is refused. The reply gives the digest, channel,
-and chat sequence.
+you may post to. Give the channel and the path of the file. You can also supply text for the post, an
+attachment name, or a media type. The reply gives the digest, channel, and chat sequence.
+
+An agent sends files of its workspace, which is the root its manager runs in. An agent that was started
+in another folder, as with `cwd` in [`cotal_spawn`](mcp-tools.mdx#cotal_spawn), also sends files from
+that folder. A relative path starts at the folder the agent was started in. A path that resolves
+anywhere else, including through a symlink, is refused. So is a file in a `.cotal` folder, which can
+hold a sign-in. The exception is `.cotal/attachments` in the workspace root, where fetched attachments
+are saved.
 
 A chat you connect yourself in Claude Code, Codex or OpenCode sends from the folder it works in. It
 needs `artifacts` in the access you approve for it. Files in the Cotal home, which holds your sign-in,

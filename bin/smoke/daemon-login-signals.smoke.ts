@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -54,8 +54,8 @@ const idp = createServer(async (req, res) => {
 await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
 const url = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/api/auth`;
 const children = new Set<ChildProcess>();
-function run(args: string[]) {
-  const child = spawn(process.execPath, [cli, "daemon", ...args, "--daemon-home", daemonHome], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["ignore", "pipe", "pipe"] });
+function run(args: string[], home = daemonHome) {
+  const child = spawn(process.execPath, [cli, "daemon", ...args, "--daemon-home", home], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["ignore", "pipe", "pipe"] });
   children.add(child);
   let out = "", err = "";
   child.stdout.on("data", (b) => { out += String(b); });
@@ -159,6 +159,61 @@ try {
       } finally { holdPrompt = false; releasePrompt?.(); releasePrompt = undefined; }
     });
   }
+  // The desktop app stops the same sign-in with a line on its bridge's input.
+  for (const when of ["after", "before"] as const) {
+    await cell(`the desktop app's stop ${when} the prompt`, async () => {
+      holdPrompt = when === "before";
+      const before = { codeRequests, polls };
+      const child = spawn(process.execPath, [cli, "daemon", "desktop", "--daemon-home", daemonHome], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["pipe", "pipe", "ignore"] });
+      children.add(child);
+      let out = "";
+      child.stdout.on("data", (b) => { out += String(b); });
+      const done = new Promise<void>((resolve) => child.once("close", () => { children.delete(child); resolve(); }));
+      try {
+        child.stdin.write(`${JSON.stringify({ op: "login", idp: url })}\n`);
+        await until(() => when === "before" ? codeRequests > before.codeRequests : out.includes("login-prompt") && polls > before.polls, "the sign-in to wait");
+        child.stdin.write('{"cancel":true}\n');
+        await done;
+        const atEnd = polls;
+        const end = JSON.parse(out.trim().split("\n").at(-1)!);
+        console.log(JSON.stringify({ desktop: when, code: end.error?.code, native: end.error?.native?.code, pollsAtEnd: atEnd }));
+        assert.equal(end.ok, false);
+        assert.equal(end.error.code, "USAGE_INVALID");
+        assert.equal(end.error.native.code, "CANCELLED");
+        await sleep(1100);
+        assert.equal(polls, atEnd, "provider polling stopped before the answer");
+        assert.equal(existsSync(sessionFile), false, "no session saved");
+      } finally { holdPrompt = false; releasePrompt?.(); releasePrompt = undefined; }
+    });
+  }
+  // `--no-input` never waits for a person, so it refuses where the command would ask for an approval.
+  const freshHome = join(root, "fresh");
+  mkdirSync(freshHome, { mode: 0o700 });
+  for (const { name, args, home } of [...commands.map(command => ({ ...command, home: daemonHome })),
+    { name: "setup account", args: ["setup", "--idp", url], home: daemonHome }, { name: "setup account with no service", args: ["setup", "--idp", url], home: freshHome }]) {
+    await cell(`${name} --no-input refuses before the provider is asked`, async () => {
+      const before = codeRequests, units = readdirSync(unitDir).join();
+      const result = await run([...args, "--no-input", "--json"], home).done;
+      const doc = JSON.parse(result.out);
+      assert.equal(result.code, 2);
+      assert.equal(doc.error.code, "AUTH_REQUIRED");
+      assert.match(doc.error.message, /--no-input/);
+      assert.match(doc.error.remedy, /without --no-input/);
+      assert.equal(codeRequests, before, "no device request");
+      assert.doesNotMatch(result.err, /approve this machine/i);
+      assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
+      assert.equal(existsSync(join(home, "idp-sessions.json")), false);
+    });
+  }
+  await cell("bare setup on a signed-out service names both ways to sign in", async () => {
+    const before = codeRequests;
+    const result = await run(["setup", "--json"]).done;
+    const { error } = JSON.parse(result.out);
+    assert.equal(result.code, 2);
+    assert.equal(error.code, "AUTH_REQUIRED");
+    assert.match(error.message, /not signed in.*--cloud.*--idp <url>/);
+    assert.equal(codeRequests, before);
+  });
   await cell("unknown login flag still prints usage", async () => {
     const result = await run(["login", "--signal-smoke-unknown"]).done;
     assert.equal(result.code, 1);
@@ -192,6 +247,13 @@ try {
     assert.match(result.out, /Signed in/);
     assert.ok(existsSync(sessionFile));
     assert.doesNotMatch(result.out + result.err, new RegExp(token));
+  });
+  await cell("a saved sign-in needs no approval, so --no-input goes on", async () => {
+    const before = codeRequests;
+    const result = await run(["setup", "--idp", url, "--no-input", "--json"]).done;
+    assert.notEqual(JSON.parse(result.out).error?.code, "AUTH_REQUIRED");
+    assert.match(result.err, /already signed in; no approval was needed/);
+    assert.equal(codeRequests, before);
   });
 } finally {
   releasePrompt?.();

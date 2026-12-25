@@ -96,7 +96,7 @@ function shouldPruneFile(rel, abs) {
   if (lower.endsWith('.md') || lower.endsWith('.markdown')) return true;
   if (!rel.startsWith('node_modules/')) return false;
   // Only `npm help` reads these pages, and no Cotal command runs it. The rest of npm's docs folder stays.
-  if (process.platform === 'linux' && (rel.startsWith('node_modules/npm/docs/output/') || rel.startsWith('node_modules/npm/man/'))) return true;
+  if (rel.startsWith('node_modules/npm/docs/output/') || rel.startsWith('node_modules/npm/man/')) return true;
   if (/\/(test|tests|__tests__|spec)\//.test(rel) || /\.(test|spec)\.[cm]?[jt]s$/.test(base)) return true;
   if (rel.endsWith('.ts') || rel.endsWith('.tsx') || rel.endsWith('.mts') || rel.endsWith('.cts') || rel.endsWith('.c') || rel.endsWith('.cc') || rel.endsWith('.cpp') || rel.endsWith('.h') || rel.endsWith('.hpp')) return true;
   if (rel.startsWith('node_modules/@cotal-ai/workspace/scripts/')) return true;

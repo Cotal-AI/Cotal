@@ -26,16 +26,16 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
 /** Each package whose bundles load into a long-running process, with how many bundles it emits. */
 const PACKAGES: ReadonlyArray<readonly [string, number]> = [
-  ["extensions/connector-claude-code", 7],
-  // index, host and the personal-session entry.
-  ["extensions/connector-codex", 3],
+  ["extensions/connector-claude-code", 8],
+  // index, host, the host's worker and the personal-session entry.
+  ["extensions/connector-codex", 4],
   ["extensions/connector-hermes", 3],
   ["extensions/connector-jcode", 3],
-  ["extensions/connector-opencode", 4],
-  // index, standalone, and the four transpile-only files named in TRANSPILE_ONLY.
-  ["extensions/pi", 6],
+  ["extensions/connector-opencode", 7],
+  // index, extension, standalone, and the four transpile-only files named in TRANSPILE_ONLY.
+  ["extensions/pi", 7],
 ];
-const EXPECTED_BUNDLES = 26;
+const EXPECTED_BUNDLES = 32;
 
 /** A step that copies one of connector-core's prebuilt docs data files beside the bundles. It emits
  *  no JavaScript, so it is neither a bundle nor a way for another bundler to slip in. */

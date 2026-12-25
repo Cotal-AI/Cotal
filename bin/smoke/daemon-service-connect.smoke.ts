@@ -163,6 +163,7 @@ const upgradeFixture = process.env.COTAL_DAEMON_UPGRADE_FIXTURE;
 const retiredAppRuntime = process.env.COTAL_DAEMON_RETIRED_APP_RUNTIME;
 const upgrading = ["--upgrade-repro", "--update-repro", "--setup-upgrade-repro"].some((flag) => process.argv.includes(flag));
 const retainHostedRepro = process.argv.includes("--retain-hosted-repro");
+const repairMoveArm = process.argv.find(arg => arg.startsWith("--repair-move-arm="))?.split("=")[1];
 const retainedLateIdentity = process.argv.includes("--retained-late-identity");
 const retainedSelfUpdate = process.argv.includes("--retained-self-update");
 const retainedIncompatibleWorker = process.argv.includes("--retained-incompatible-worker");
@@ -212,7 +213,7 @@ const retainedIdleMove = process.argv.includes("--retained-idle-move") || idleMo
 if (retainedIdleMove) assert.ok(retainHostedRepro && upgrading, "the idle move cells require the occupied installed-upgrade cell");
 const realUserRuntime = `/run/user/${process.getuid!()}`;
 const realUserBus = `unix:path=${realUserRuntime}/bus`;
-const realFixtureUnit = retainedAutoUpdate ? "cotal-daemon.service" : `cotal-handoff-smoke-${process.pid}.service`;
+const realFixtureUnit = retainedAutoUpdate || repairMoveArm ? "cotal-daemon.service" : `cotal-handoff-smoke-${process.pid}.service`;
 if (realManagerUnits) assert.ok(retainHostedRepro && upgrading, "real user units require the occupied installed-upgrade cell");
 const manualAdmissionEmpty = process.argv.includes("--manual-admission-empty-repro");
 const restoreWait = process.argv.includes("--round-three-rollback-private");
@@ -376,6 +377,7 @@ async function exerciseRestoreWait(opts: {
   }
 }
 async function cell(title: string, body: () => Promise<void>): Promise<void> {
+  if (repairMoveArm && !/^(C1 |C2 |D0 |H1 )/.test(title)) return;
   if (process.argv.includes("--service-identity-recovery") && !title.startsWith("C1 ")) return;
   if (process.argv.includes("--renewal-resume-only") && !/^(C1 |C2 |C15 |C6d |C14 |C8 |C11 |C10 )/.test(title)) return;
   if (process.argv.includes("--renewal-only") && !/^(C1 |C2 |C15 |C12 |C10 )/.test(title)) return;
@@ -397,6 +399,12 @@ async function cell(title: string, body: () => Promise<void>): Promise<void> {
   try { await body(); } catch (e) { fail++; console.log(`  ✗ FAIL: ${title} crashed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 600)); }
 }
 type Frame = Record<string, unknown>;
+
+function logoutReviewConsent(reply: Frame | undefined) {
+  assert.equal(reply?.ok, true, "sign-out review was refused");
+  const { idp, mode, account, spaces } = reply!.result as import("../daemon/protocol.js").LogoutReview;
+  return { idp, mode, account, spaces: spaces.map(({ space, agents }) => ({ space, agents: agents?.map(agent => agent.id) ?? null })) };
+}
 let seq = 0;
 async function ask(socket: string, req: Frame, ms = 40_000): Promise<Frame> {
   const sock = netConnect(socket);
@@ -452,6 +460,19 @@ async function retainedSeatReply(caller: CotalEndpoint, seatId: string, text: st
   } finally { caller.off("message", hear); }
 }
 const resultOf = (f: Frame) => (f.result ?? {}) as Record<string, any>;
+type Removal = { op: "service-disconnect-review"; space: string } | { op: "service-disconnect"; space: string; reviewed: { agents: string[] | null } };
+/** Remove a space as the window does: read which agents stop, then send that list. A list that changed in between comes
+ *  back with the refusal, and is sent at most twice more. */
+async function removeReviewed<Reply>(space: string, send: (request: Removal) => Promise<Reply>): Promise<Reply> {
+  let review = resultOf(await send({ op: "service-disconnect-review", space }) as Frame);
+  for (let changed = 0; ; changed++) {
+    assert.ok(review.agents === null || Array.isArray(review.agents), JSON.stringify(review));
+    const reply = await send({ op: "service-disconnect", space, reviewed: { agents: review.agents?.map((agent: { id: string }) => agent.id) ?? null } });
+    const error = (reply as Frame).error as { code?: string; review?: Record<string, any> } | undefined;
+    if (error?.code !== "REVIEW_REQUIRED" || changed === 2) return reply;
+    review = error.review ?? {};
+  }
+}
 const errorOf = (f: Frame) => (f.error ?? {}) as Record<string, unknown>;
 
 class MemoryStore implements SecretStore /* the auth services' stores; the daemon uses its own file store */ {
@@ -466,8 +487,8 @@ class MemoryStore implements SecretStore /* the auth services' stores; the daemo
 // ---------- owned sandbox ----------
 const root = mkdtempSync(join(scratchParent, process.argv.includes("--account-intent") ? "dcomp-" : process.argv.includes("--account-only") || process.argv.includes("--signin-parity") ? "dacct-" : "cdr-"));
 chmodSync(root, 0o700);
-const home = join(root, claudeCurrentUpdate ? "home with spaces" : "home"), participant = join(root, "participant"), rtDir = join(root, "rt"), jsDir = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}a2b2-js-`));
-for (const d of [home, participant, rtDir]) mkdirSync(d, { mode: 0o700 });
+const home = join(root, claudeCurrentUpdate ? "home with spaces" : "home"), participant = join(root, "participant"), rtDir = repairMoveArm ? realUserRuntime : join(root, "rt"), jsDir = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}a2b2-js-`));
+for (const d of [home, participant, ...(repairMoveArm ? [] : [rtDir])]) mkdirSync(d, { mode: 0o700 });
 process.env.COTAL_HOME = home;
 Object.assign(process.env, smokeTelemetryOff);
 {
@@ -540,6 +561,7 @@ let deviceCodeRequests = 0;
 let deviceFailure: "denied" | "expired" | "unreachable" | undefined;
 let deviceTokenGate: (() => Promise<void>) | undefined;
 let catalogUnavailable = false;
+let repairCatalogGate: (() => Promise<void>) | undefined;
 let catalogAuthorityDown = false;
 let refuseReplacementManager = false;
 let standingRenewals = 0;
@@ -638,6 +660,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     res.setHeader("etag", JSON.stringify(accountRevision));
     res.end(JSON.stringify({ v: 1, machineId, revision: accountRevision, account: process.argv.includes("--account-custody-repro") ? { ...(snapshot.account as object), idpUrl: `http://${req.headers.host}/api/auth`, ...custodySubject(req.headers.host) } : snapshot.account, spaces, bindingRevisions: Object.fromEntries(spaces.map(row => [row.id, accountBindingRevision])), ...(accountRepairPlan ? { repair: { request: "plan", revision: 1 } } : {}) })); return;
   }
+  if (req.url === "/catalog" && repairCatalogGate) await repairCatalogGate();
   if (req.url === "/catalog" && catalogUnavailable) { res.writeHead(503); return void res.end("{}"); }
   if (req.url === "/catalog" && catalog) return void res.end(JSON.stringify(process.argv.includes("--account-custody-repro") ? { ...(catalog as object), account: { ...(catalog as { account: object }).account, idpUrl: `http://${req.headers.host}/api/auth`, ...custodySubject(req.headers.host) } } : catalog));
   const accountTarget = [...accountTargets].find(([space]) => req.url?.startsWith(`/account-space/${space}/`));
@@ -850,7 +873,9 @@ try {
   const wsPort = tlsUpdateRepro ? await freePort() : undefined;
   const servers = `nats://127.0.0.1:${port}`;
   const monitorPort = retainedServiceConnection ? await freePort() : undefined;
-  writeFileSync(join(jsDir, "server.conf"), serverConfig(broker, accounts, { transport: { kind: "plaintext" }, port, wsPort, storeDir: jsDir, maxPayload: SERVICE_AUTHORITY_MAX_BYTES + 1024, extraAccounts: ctx.map((c) => ({ pub: c.callout.account.pub, jwt: c.callout.account.jwt })) })
+  // The sign-in services answer from this process. On a busy machine an answer can take longer than nats-server's 2 seconds.
+  const authTimeout = 10;
+  writeFileSync(join(jsDir, "server.conf"), serverConfig(broker, accounts, { transport: { kind: "plaintext" }, port, wsPort, storeDir: jsDir, authTimeout, maxPayload: SERVICE_AUTHORITY_MAX_BYTES + 1024, extraAccounts: ctx.map((c) => ({ pub: c.callout.account.pub, jwt: c.callout.account.jwt })) })
     + (monitorPort ? `\nhttp: "127.0.0.1:${monitorPort}"\n` : ""));
   if (wsPort !== undefined) idp.on("upgrade", (request, socket, head) => {
     if (!hostedEdgeUp || request.url !== "/mesh-ws") { socket.destroy(); return; }
@@ -879,6 +904,7 @@ try {
   }
   const svc = await Promise.all(ctx.map((c, i) => startAuthService({ context: { accountPublicKey: c.auth.account.pub, lifecycleUid: mintLifecycleUid() }, space: c.space, servers,
     store: c.store, storeIdentity: c.store.identity, stateDir: c.stateDir, publicFace: { port: 0, trustedProxy: false },
+    calloutLimits: { authTimeoutMs: authTimeout * 1000 },
     ...(process.argv.includes("--renewal-abort-repro") || process.argv.includes("--sleep-wake-repro") ? { standingRenewableTtlSeconds: 40 } : {}),
     ...(i === 1 || (process.argv.includes("--account-hosted") && (i === 0 || i === 2)) ? {} : { serviceEndpoints: { startup: { kind: "normal" as const },
       callerPayload: { observerCreds: () => mintServiceCallerPayloadObserverCreds({ pub: c.auth.sys.pub, signingSeed: c.auth.sys.signingSeed! }) } } }) })));
@@ -2674,7 +2700,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
     });
 
     await cell("H1 shipped setup hosts an answering Manager independently of machine approval", async () => {
-      if (!lostHomeSeat) seedUnitReceipt(join(repo, "bin/dist/cotal.js"), true);
+      if (!lostHomeSeat && !repairMoveArm) seedUnitReceipt(join(repo, "bin/dist/cotal.js"), true);
       await d.close();
       // D0 already activated this interactive actor. Extend its grant without replacing its lifecycle.
       const cliLifecycle = grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: fixture.cliUid, scope: ["supervise", "spawn", "run", "role:default"], allowSubscribe: [">"], allowPublish: [">"] }).lifecycleUid!;
@@ -3003,7 +3029,7 @@ process.stdin.once('data', () => {
           writeFileSync(gate, `const fs = require('node:fs'); const net = require('node:net'); const original = net.Socket.prototype.write; if (process.argv.includes('update') && process.argv.includes('--self')) net.Socket.prototype.write = function(chunk, ...args) { if (String(chunk).includes('managers-prepare-restart') && (${!restoreWait && !process.argv.includes("--rollback-busy-repro")} || (fs.existsSync(${JSON.stringify(join(home, "update-recovery.json"))}) && JSON.parse(fs.readFileSync(${JSON.stringify(join(home, "update-recovery.json"))}, 'utf8'))?.phase === 'restoring'))) { fs.writeFileSync(${JSON.stringify(join(root, "updater-entered"))}, 'ready'); const end = Date.now() + 60000; while (!fs.existsSync(${JSON.stringify(join(root, "updater-release"))})) { if (Date.now() > end) throw new Error('fixture updater gate timed out'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); } } return original.call(this, chunk, ...args); };`);
           Object.assign(env, { NODE_OPTIONS: `--require=${gate}` });
         }
-        seedUnitReceipt(cliEntry, true);
+        if (!repairMoveArm) seedUnitReceipt(cliEntry, true);
       }
        const connectorUpgrade = process.argv.includes("--upgrade-connectors-repro");
        const installedExtensionRoot = () => {
@@ -3100,7 +3126,8 @@ process.stdin.once('data', () => {
           check("D1 setup frames contain no session or JWT", !out.includes(SESSION) && !/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./.test(out));
           return { code: frame.ok ? 0 : 2, doc: { result: frame.result, error: frame.error ? { ...frame.error, cause: frame.error.native } : undefined } as Record<string, any>, err: progress.join("\n") };
         }
-        const child = spawn(cliNode, [cliEntry, "daemon", ...args, ...(explicitHome ? ["--daemon-home", explicitHome] : []), "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+        // These cells remove a space whatever runs there. daemon-logout-confirmation.smoke.ts covers the question.
+        const child = spawn(cliNode, [cliEntry, "daemon", ...args, ...(args[0] === "service-disconnect" ? ["--stop-agents"] : []), ...(explicitHome ? ["--daemon-home", explicitHome] : []), "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "", err = "";
         child.stdout.on("data", (b) => { out += String(b); }); child.stderr.on("data", (b) => { err += String(b); });
         const code = await new Promise<number | null>((resolve) => child.once("exit", resolve));
@@ -3245,7 +3272,9 @@ process.stdin.once('data', () => {
         `, { mode: 0o600 });
         env.NODE_OPTIONS = `--import=${hook}`;
       }
-      let child = await startDaemon();
+      const moveFixture = repairMoveArm ? await import("./fixtures/daemon-move-keeps-agents.js").then(({ startRepairMoveFixture }) =>
+        startRepairMoveFixture({ arm: repairMoveArm, cliNode, cliEntry, root, env, paths, fixture: upgradeFixture!, nativeEnv: realNativeEnv })) : undefined;
+      let child = moveFixture?.child ?? await startDaemon();
       if (lostHomeNative) lostHomeNative.running(child.pid!);
       let interferenceAt: number | undefined;
       let replaceManualManagerIdentity: (() => void) | undefined;
@@ -3680,14 +3709,14 @@ process.stdin.once('data', () => {
                 writeFileSync(store, "invalid store", { mode: 0o600 });
                 let disconnected;
                 try {
-                  const reply = await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON });
+                  const reply = await removeReviewed(ON, request => exchangeDesktopRequest({ paths }, request));
                   assert.ok(reply.ok);
                   assert.equal(resultOf(reply).state, "local-state-error");
                   assert.equal(existsSync(intentFile(ON)), false);
                   assert.ok(existsSync(store));
                   disconnected = resultOf(reply);
                 } finally { rmSync(store); renameSync(held, store); }
-                const retried = await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON });
+                const retried = await removeReviewed(ON, request => exchangeDesktopRequest({ paths }, request));
                 assert.ok(retried.ok);
                 assert.equal(resultOf(retried).state, "disconnected");
                 assert.equal(existsSync(store), false);
@@ -3707,8 +3736,8 @@ process.stdin.once('data', () => {
               const seatCode = await new Promise<number | null>(resolve => seat.once("exit", resolve));
               assert.ok(seatCode === 0 && JSON.parse(seatOutput).result?.readiness === "joined", JSON.stringify({ seatCode, seatOutput, seatError }));
               if (process.env.SETTINGS_DISCONNECT_FIXTURE) {
-                const request = (op: "service-disconnect" | "service-status" | "service-connect" | "register") => exchangeDesktopRequest({ paths }, { op, space: ON });
-                const disconnected = await request("service-disconnect"), status = await request("service-status");
+                const request = (op: "service-status" | "service-connect" | "register") => exchangeDesktopRequest({ paths }, { op, space: ON });
+                const disconnected = await removeReviewed(ON, body => exchangeDesktopRequest({ paths }, body)), status = await request("service-status");
                 assert.ok(disconnected.ok && status.ok);
                 assert.equal(resultOf(disconnected).state, "disconnected");
                 assert.equal(resultOf(status).state, "not-requested");
@@ -3944,7 +3973,7 @@ process.stdin.once('data', () => {
               assert.equal(approved.pid, asked.proposalId);
               await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined && !r.lastRefusal), "fresh approval connects without stopping the agent host");
               assert.equal((await observed()).managers?.find((r: any) => r.space === ON)?.pid, pending.managers?.find((r: any) => r.space === ON)?.pid);
-              const removed = await ask(paths.socket, { op: "service-disconnect", space: ON }, 100_000);
+              const removed = await removeReviewed(ON, request => ask(paths.socket, request, 100_000));
               assert.equal(removed.ok, true);
               await waitAccount(s => !s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected"), "Remove disconnects the space");
 
@@ -3960,7 +3989,7 @@ process.stdin.once('data', () => {
               check("A0b service status reports registering, not an approval wait", service.doc.result?.state === "registering", service);
               registeringHeld = false;
               await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A0b the registration completes and the row clears");
-              const removed = await ask(paths.socket, { op: "service-disconnect", space: ON }, 100_000);
+              const removed = await removeReviewed(ON, request => ask(paths.socket, request, 100_000));
               assert.equal(removed.ok, true);
               return;
             }
@@ -3983,7 +4012,7 @@ process.stdin.once('data', () => {
             const word = (present: boolean) => present ? "present" : "absent";
             const refusalFileWord = () => word(existsSync(join(home, "daemon", spaceSegment(ON), "manager-refusal.json")));
             const notReached = (cells: string[], why: string) => { for (const cell of cells) { unreached++; console.log(`  - NOT REACHED: ${cell} (setup: ${why})`); } };
-            const removeSpace = async () => resultOf(await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON }));
+            const removeSpace = async () => resultOf(await removeReviewed(ON, request => exchangeDesktopRequest({ paths }, request)));
             const startSpace = async () => ask(paths.socket, { op: "manager-start", space: ON }, 100_000);
             const bridge = async (request: object) => {
               const proc = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env: { ...env, ...smokeTelemetryOff }, stdio: ["pipe", "pipe", "pipe"], timeout: 55_000 });
@@ -4128,7 +4157,11 @@ process.stdin.once('data', () => {
               if (!mode.local) writeFileSync(damage, "{damaged", { mode: 0o600 });
               const requestsBefore = deregisterRequests;
               let reply: Frame;
-              try { reply = await ask(paths.socket, { op: "logout", idp: idpUrl, stopAgents: true, ...(mode.local ? { local: true } : { localOnly: true }) }, 100_000); }
+              try {
+                const request = { idp: idpUrl, ...(mode.local ? { local: true } : { localOnly: true }) };
+                const read = await ask(paths.socket, { op: "logout-review", ...request });
+                reply = await ask(paths.socket, { op: "logout", ...request, stopAgents: true, reviewed: logoutReviewConsent(read) }, 100_000);
+              }
               finally { if (!mode.local) rmSync(damage, { force: true }); }
               const result = resultOf(reply);
               const skipped: string[] = Array.isArray(result.skippedServices) ? result.skippedServices : [];
@@ -4453,7 +4486,7 @@ process.stdin.once('data', () => {
                 await sleep(1_500);
                 assert.equal(returned, false, "Desktop Repair waits while automatic removal owns the queue");
                 if (race === "shutdown") closing = killAndAwaitExit(child, "SIGTERM");
-                if (race === "sign-out") closing = bridgeFrame({ op: "logout", idp: idpUrl, stopAgents: true });
+                if (race === "sign-out") closing = bridgeFrame({ op: "logout", idp: idpUrl });
                 if (closing) { void closing.catch(() => {}); await sleep(500); }
               } finally { holdRemoval = undefined; release(); }
               if (closing) {
@@ -4522,11 +4555,12 @@ process.stdin.once('data', () => {
             saveIdpSession(home, selected, { token: "separate-local-signout-session", sub: "separate-local-signout-owner", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
             const damage = join(home, "meshes", "local-signout-damaged.json");
             writeFileSync(damage, "{damaged", { mode: 0o600 });
+            const reviewed = logoutReviewConsent(await ask(paths.socket, { op: "logout-review", idp: selected, localOnly: true }));
             const bridge = spawn(process.execPath, [cliEntry, "daemon", "desktop"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], timeout: 60_000, killSignal: "SIGKILL" });
             let text = "";
             bridge.stdout.on("data", chunk => { text += String(chunk); });
             bridge.stderr.resume();
-            bridge.stdin.end(`${JSON.stringify({ op: "logout", idp: selected, stopAgents: true, localOnly: true })}\n`);
+            bridge.stdin.end(`${JSON.stringify({ op: "logout", idp: selected, stopAgents: true, localOnly: true, reviewed })}\n`);
             const status = await new Promise<number | null>((resolve, reject) => { bridge.once("error", reject); bridge.once("close", resolve); });
             rmSync(damage);
             const reply = JSON.parse(text.trim().split("\n").at(-1) ?? "{}");
@@ -7403,6 +7437,23 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                  } });
                return;
              }
+            if (moveFixture) {
+              await moveFixture.exercise({ manager, before: { pid: before.pid, version: before.version }, previous, seat, space: ON, check,
+                reply: text => retainedSeatReply(caller, previous.id, `retain-hosted:${text}`),
+                async newSeat() {
+                  const name = "move_seat";
+                  const launched = await call("start", { name, agent: "daemon-smoke", events: false, persona: { prompt: "Check seat admission after Repair.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
+                  assert.ok(launched.ok, launched.error);
+                  assert.ok((await call("stop", { name })).ok);
+                },
+                beginBusy() {
+                  const gate = updateRequestGate();
+                  repairCatalogGate = gate.wait;
+                  return { entered: gate.entered, work: ask(paths.socket, { op: "spaces", refresh: true }), release() { repairCatalogGate = undefined; gate.release(); } };
+                },
+              });
+              return;
+            }
             if (retainedServiceConnection) {
               const { decided } = await approve(host, ON, fixture.owner);
               assert.equal(decided.state, "approved");
@@ -7668,7 +7719,8 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                   }
                   if (damagedLogoutCase === "missing-mesh") removeMesh(ON);
                   writeFileSync(accountFile, damagedLogoutCase === "schema" || damagedLogoutCase === "missing-mesh" ? '{"v":1,"spaces":[]}' : "{", { mode: 0o600 });
-                  const signedOut = (await desktop({ op: "logout", idp: idpUrl, localOnly: true })).at(-1);
+                  const review = (await desktop({ op: "logout-review", idp: idpUrl, localOnly: true })).at(-1);
+                  const signedOut = (await desktop({ op: "logout", idp: idpUrl, localOnly: true, stopAgents: true, reviewed: logoutReviewConsent(review) })).at(-1);
                   const after = await readRegistration();
                   const seatHeadAfter = await readLifecycleHeadForOperation(lifecycle, fixture.owner, name);
                   if (damagedLogoutOnMain) {
@@ -7693,7 +7745,8 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                   const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
                   writeFileSync(join(daemonDir, "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [ON]: { owner, id: ON, revision: accountBindingRevision } } }), { mode: 0o600 });
                 }
-                await assert.rejects(desktop({ op: "logout", idp: idpUrl, stopAgents: true }));
+                const review = (await desktop({ op: "logout-review", idp: idpUrl })).at(-1);
+                await assert.rejects(desktop({ op: "logout", idp: idpUrl, stopAgents: true, reviewed: logoutReviewConsent(review) }));
                 const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
                 assert.ok(existsSync(`${intent}.withdrawn`), "interrupted offline sign-out must leave a durable withdrawal before stopping the unit");
                 if (retainedLocalLogoutRetry) {
@@ -7723,7 +7776,8 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                 check("RH interrupted offline sign-out leaves no Manager to relaunch", true);
                 return;
               }
-              const stopped = (await desktop({ op: "logout", idp: idpUrl, stopAgents: true })).at(-1);
+              const review = (await desktop({ op: "logout-review", idp: idpUrl })).at(-1);
+              const stopped = (await desktop({ op: "logout", idp: idpUrl, stopAgents: true, reviewed: logoutReviewConsent(review) })).at(-1);
               assert.equal(stopped?.ok, true, JSON.stringify(stopped));
               assert.ok(processBirth(manager.pid) !== managerBirth || /\) [ZX] /.test(readFileSync(`/proc/${manager.pid}/stat`, "utf8")));
               check("RH offline sign-out requires consent and retires only the selected account's retained Manager", true);
@@ -8301,21 +8355,21 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             writeFileSync(join(home, "update-attempt.json"), JSON.stringify({ version: "0.151.3", failures: 0, result: "fixture due", next: 0 }));
             await sleep(35_000);
             const status = await cli("status");
-            check("DU desktop runtime reports newer release without automatic attempt", status.doc.result?.update?.channel === "desktop" && status.doc.result.update.latest === "0.151.3" && status.doc.result.update.automatic === false && status.doc.result.update.failures === 0 && status.doc.result.update.lastResult.includes("desktop app"), status);
+            check("DU desktop runtime reports newer release without automatic attempt", status.doc.result?.update?.channel === "desktop" && status.doc.result.update.latest === "0.151.3" && status.doc.result.update.automatic === false && status.doc.result.update.failures === 0 && status.doc.result.update.lastResult === "Cotal Desktop updates this service", status);
             check("DU desktop runtime never truncates updater log", readFileSync(join(home, "update-attempt.log"), "utf8") === "desktop fixture retained log\n");
             const preference = spawn(process.execPath, [cliEntry, "update", "--auto", "on"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
             let preferenceOutput = "";
             preference.stdout.on("data", chunk => preferenceOutput += chunk);
             preference.stderr.on("data", chunk => preferenceOutput += chunk);
             const preferenceCode = await new Promise(resolve => preference.once("exit", resolve));
-            check("DU desktop auto on explains app installer and exits successfully", preferenceCode === 0 && preferenceOutput.includes("have no effect here") && preferenceOutput.includes("signed platform installer"), preferenceOutput);
+            check("DU desktop auto on points to the app's Settings and exits successfully", preferenceCode === 0 && preferenceOutput.includes("in the app's Settings"), preferenceOutput);
             const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
             const terminal = spawn("script", ["-qec", `${quote(process.execPath)} ${quote(cliEntry)} --version`, "/dev/null"], { cwd: root, env: { ...env, CI: "", CONTINUOUS_INTEGRATION: "", BUILD_NUMBER: "", COTAL_NO_UPDATE_CHECK: "" }, stdio: ["ignore", "pipe", "pipe"] });
             let terminalOutput = "";
             terminal.stdout.on("data", chunk => terminalOutput += chunk);
             terminal.stderr.on("data", chunk => terminalOutput += chunk);
             const terminalCode = await new Promise(resolve => terminal.once("exit", resolve));
-            check("DU real terminal notice directs desktop app installer", terminalCode === 0 && terminalOutput.includes("update available") && terminalOutput.includes("signed platform installer") && !terminalOutput.includes("Run cotal update --self"), terminalOutput);
+            check("DU real terminal notice names the update command", terminalCode === 0 && terminalOutput.includes("update available") && terminalOutput.includes("Run `cotal update --self`."), terminalOutput);
             return;
           }
           if (process.argv.includes("--auto-update-repro")) {
@@ -8914,7 +8968,8 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
       } finally {
         if (retainedReadOnlyInstall) chmodSync(join(globalPrefix, "lib/node_modules"), 0o755);
         recordingRestart = false;
-        if (realManagerUnits) await stopRealDaemon();
+        if (moveFixture) await moveFixture.close();
+        else if (realManagerUnits) await stopRealDaemon();
         else await killAndAwaitExit(child, "SIGTERM");
         npmRegistry?.close();
         upgradeControl?.close();

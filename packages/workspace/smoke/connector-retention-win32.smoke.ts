@@ -51,7 +51,7 @@ try {
         },
         userSid: () => "self",
         securityInfo: (path: string) => ({ owner: "self", directory: true, reparse: false, dacl: path === writable ? [{ sid: "other", type: 0, flags: 0, mask: 2 }] : [] }),
-        processTree() {}, systemId() {}, accounting() {}, drain() {}, launch() {}, rootExit() {}, jobProcesses() {}, inJob() {}, terminate() {},
+        processTree() {}, accountPath() {}, systemId() {}, accounting() {}, drain() {}, launch() {}, rootExit() {}, jobProcesses() {}, inJob() {}, terminate() {},
       };
     };
     Object.defineProperty(process, "platform", { value: "win32" });
@@ -262,6 +262,35 @@ try {
       finally { rmSync(`${record}.second`); }
       assert.deepEqual(readFileSync(record), kept);
       assert.equal(workspace.connectorConfigDir(), selected);
+    });
+    await cell("W18 a saved snapshot is not restored when another account can write it or a file in it", () => {
+      const previousConfig = process.env.XDG_CONFIG_HOME!;
+      process.env.XDG_CONFIG_HOME = join(root, "restore");
+      const config = join(process.env.XDG_CONFIG_HOME, "cotal"), saved = join(config, ".update-snapshot-W18"), users = "*S-1-5-32-545";
+      const stamps = (from: string) => ["seed", "extensions"].map(name => readFileSync(join(from, name, "stamp"), "utf8"));
+      const restore = () => snapshotUpdateClosure(claimSnapshotLocks(saved)).restore();
+      let release = () => {};
+      try {
+        for (const [from, text] of [[config, "live"], [saved, "saved"]] as const) for (const name of ["seed", "extensions"]) {
+          mkdirSync(join(from, name), { recursive: true, mode: 0o700 });
+          writeFileSync(join(from, name, "stamp"), text);
+        }
+        workspace.writeUpdateRecovery({ previous: "1.0.0", target: "2.0.0", installed: "2.0.0", phase: "paused", snapshot: saved, reason: "smoke" });
+        release = workspace.claimUpdateClosureAccess(true);
+        for (const open of [saved, ...["seed", "extensions"].flatMap(name => [join(saved, name), join(saved, name, "stamp")])]) {
+          if (native) execFileSync("icacls", [open, "/grant", `${users}:(M)`]);
+          else writable = open;
+          try { assert.throws(restore, /not private: .*lets another account write/, open); }
+          finally {
+            writable = undefined;
+            if (native && existsSync(open)) execFileSync("icacls", [open, "/remove:g", users]);
+          }
+          assert.deepEqual([stamps(config), stamps(saved)], [["live", "live"], ["saved", "saved"]], open);
+          assert.equal(workspace.readUpdateRecovery()?.renames, undefined, open);
+        }
+        restore();
+        assert.deepEqual(stamps(config), ["saved", "saved"]);
+      } finally { release(); workspace.clearUpdateRecovery(); process.env.XDG_CONFIG_HOME = previousConfig; }
     });
     await cell("W8 copy preserves an extension peer junction without symlink privilege", async () => {
       const selected = seed();

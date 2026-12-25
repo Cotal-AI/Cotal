@@ -4,7 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
 import { killAndAwaitExit, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
@@ -359,9 +359,7 @@ assert.deepEqual((await request(powerRefused, "start")).error, { code: "TARGET_N
 const powerPaths = daemonPaths(powerRefused.env, powerRefused.env.COTAL_HOME);
 mkdirSync(powerPaths.dir!, { mode: 0o700 });
 writeFileSync(powerPaths.socket, "not a daemon socket", { mode: 0o600 });
-assert.deepEqual((await request(powerRefused, "stop")).error, {
-  code: "TARGET_UNAVAILABLE", message: "The running agents could not be read, so the background service was not stopped.",
-});
+assert.deepEqual((await request(powerRefused, "stop")).result, { state: "needs-confirm", agents: [], lines: [], unread: true });
 assert.deepEqual(operations(powerRefused.calls), [], "the refusals do not touch the service manager");
 
 // A real account-shell failure must remain actionable before any service operation: the refusal names the shell,
@@ -385,49 +383,34 @@ for (const shellCase of shellCases) {
   const tail = /^(?:; its last error output was "([^"'`\x00-\x1f\x7f]{1,300})")?; no service was changed$/.exec(message.slice(prefix.length));
   assert.ok(tail, message);
   if (shellCase.lastLine) assert.equal(tail[1]?.split(" / ").at(-1), shellCase.lastLine);
-  assert.equal(refusedPath.error?.remedy, "check that your login shell starts successfully, then choose Check again");
+  const remedy: string = shellCase.name === "shell-noisy-start" ? "check that your login shell starts successfully, then choose Check again"
+    : `Check that your login shell starts successfully, then choose Check again. If a startup file for ${basename(userInfo().shell ?? "")} starts another program, make the shell you want your login shell with chsh, or start the program only in a terminal, for example [ -t 1 ] && exec tmux.`;
+  assert.equal(refusedPath.error?.remedy, remedy);
   assert.deepEqual(operations(shellFailure.calls), [], "PATH refusal precedes service-manager calls");
   assert.ok(!existsSync(shellFailure.receipt) && !existsSync(shellFailure.unit), "PATH refusal creates no installation");
 }
 console.log(`install PATH refusal names the shell's failure without service effects (${shellCases.length} cases)`);
 
-// A Windows non-timeout PATH read refusal never mentions a login shell, and a Windows timeout advises waiting and retrying.
-const winRoot = join(root, "win-system-root");
-const winPsDir = join(winRoot, "System32", "WindowsPowerShell", "v1.0");
-mkdirSync(winPsDir, { recursive: true, mode: 0o700 });
-writeFileSync(join(winPsDir, "powershell.exe"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-const prevSystemRoot = process.env.SystemRoot;
-process.env.SystemRoot = winRoot;
-try {
-  await assert.rejects(
-    () => windowsApplicationPath(),
-    (err: { code?: string; message?: string; remedy?: string }) => {
-      assert.equal(err.code, "DEPENDENCY_UNAVAILABLE");
-      assert.equal(err.message, "the account's application PATH could not be read: PowerShell exited with status 1; no service was changed");
-      assert.equal(err.remedy, "choose Try again, or run `cotal daemon install` in a terminal for diagnostics");
-      assert.ok(!String(err.remedy).includes("login shell"), "Windows remedy must not mention a login shell");
-      return true;
-    },
-  );
-  writeFileSync(join(winPsDir, "powershell.exe"), "#!/bin/sh\ntrap 'exit 143' TERM\nsleep 35 >/dev/null 2>&1 &\nwait\n", { mode: 0o700 });
-  const winSlowStart = Date.now();
-  await assert.rejects(
-    () => windowsApplicationPath(),
-    (err: { code?: string; message?: string; remedy?: string }) => {
-      const winSlowElapsed = Date.now() - winSlowStart;
-      assert.ok(winSlowElapsed >= 29_000, `expected 30 s Windows PATH read bound, got ${winSlowElapsed} ms`);
-      assert.equal(err.code, "DEPENDENCY_UNAVAILABLE");
-      assert.equal(err.message, "reading the account's application PATH timed out after 30 seconds; no service was changed");
-      assert.equal(err.remedy, "wait a moment and choose Try again");
-      assert.ok(!String(err.remedy).includes("login shell"), "Windows timeout remedy must not mention a login shell");
-      return true;
-    },
-  );
-} finally {
-  if (prevSystemRoot === undefined) delete process.env.SystemRoot;
-  else process.env.SystemRoot = prevSystemRoot;
-}
-console.log("windowsApplicationPath non-timeout and timeout refusals omit login-shell wording");
+// Windows keeps the PATH itself, so nothing is started to ask for it. A refusal says what Windows answered and never mentions a login shell.
+assert.throws(() => windowsApplicationPath(false, () => { throw new Error("RegGetValueW(Path) failed (Windows error 5)"); }), (err: { code?: string; message?: string; remedy?: string }) => {
+  assert.equal(err.code, "DEPENDENCY_UNAVAILABLE");
+  assert.equal(err.message, "the account's application PATH could not be read: RegGetValueW(Path) failed (Windows error 5); no service was changed");
+  assert.equal(err.remedy, "choose Try again, or run `cotal daemon install` in a terminal for diagnostics");
+  return true;
+});
+// An entry that is not a full path is left out and counted, never repeated. It does not hide every app on the computer.
+const own = "C:\\Program Files\\Cotal\\runtime";
+const storedPath = (machine: string | undefined, user?: string, require = true) => windowsApplicationPath(require, () => ({ machine, user }), own);
+assert.deepEqual(storedPath("C:\\Windows\\system32;%JAVA_HOME%\\bin", ".;C:\\Users\\José\\.local\\bin;"),
+  { path: `C:\\Windows\\system32;C:\\Users\\José\\.local\\bin;${own}`, omittedRelativeEntries: [], pathNote: "Cotal left out 2 entries of your PATH that are not full paths, so some apps may not be found." });
+assert.deepEqual(storedPath("C:\\Windows\\system32"), { path: `C:\\Windows\\system32;${own}`, omittedRelativeEntries: [] });
+// Node calls a folder without its drive absolute, but which folder it is depends on the drive the process runs on.
+assert.deepEqual(storedPath("d:/tools;\\apps;/apps;D:tools;\\\\server\\tools;\\\\server;C:"),
+  { path: `d:/tools;\\\\server\\tools;${own}`, omittedRelativeEntries: [], pathNote: "Cotal left out 5 entries of your PATH that are not full paths, so some apps may not be found." });
+// Without a single full path the look for agent apps (manager-entry.ts) refuses. Setup and the service's own start (daemon-native.ts) go on with Cotal's folder alone, so the person can see what is wrong.
+for (const unusable of [undefined, "", "%JAVA_HOME%\\bin;\\apps"]) assert.throws(() => storedPath(unusable), /returned no absolute application PATH entries/);
+assert.deepEqual(storedPath("%JAVA_HOME%\\bin", undefined, false), { path: own, omittedRelativeEntries: [], pathNote: "Cotal left out one entry of your PATH that is not a full path, so some apps may not be found." });
+console.log("the stored Windows PATH: a refusal names the cause, and one unusable entry hides nothing else");
 
 // A slow POSIX PATH read that exceeds the 30-second bound reports a timeout and keeps the POSIX login-shell remedy.
 const slowShell = isolated("slow-shell");
@@ -552,9 +535,10 @@ try {
   checkInstallation(control);
   const before = operations(control.calls);
   // The preceding status read found no receipt, so install's presence check asked the user manager for its unit directory once,
-  // and for the unit's LoadState in each of its two rounds. Install searches for a receipt-less source, then plans the new unit.
+  // and for the unit's LoadState in each of its two rounds. The daemon folder is there and empty, so install looks for a surviving
+  // unit once before it takes the lock. Under the lock it searches for a receipt-less source, then plans the new unit.
   // Each lookup resolves the user manager's directory before any service effect.
-  assert.deepEqual(before, ["directory-read", "unit-read", "unit-read", "directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
+  assert.deepEqual(before, ["directory-read", "unit-read", "unit-read", "directory-read", "directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
   const alreadyRunning = await request(control, "install");
   assert.equal(alreadyRunning.ok, true);
   // An answering daemon only needs recorded-service validation, not a new install plan.
@@ -604,8 +588,9 @@ for (const target of [isolated("timeout"), control]) {
   checkInstallation(target);
   assert.deepEqual(operations(target.calls).slice(before.length), target === control
     // A recorded start validates the receipt twice and reads automatic startup before starting.
-    // Unlike the control above, this fresh target has no preceding status recovery lookup.
-    ? ["directory-read", "directory-read", "autostart-read", "start"] : ["directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
+    // Unlike the control above, this fresh target has no preceding status recovery lookup. Its empty daemon folder adds the
+    // look for a surviving unit before the lock.
+    ? ["directory-read", "directory-read", "autostart-read", "start"] : ["directory-read", "directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
   assert.equal(timedOut.ok, false);
   assert.equal(timedOut.error?.code, "DEPENDENCY_UNAVAILABLE");
   assert.equal(timedOut.error?.native?.code, "NOT_ANSWERING");

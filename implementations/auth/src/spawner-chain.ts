@@ -1,9 +1,8 @@
-import { isDerivedOwner, parsePrincipalKey } from "@cotal-ai/core";
-import { isAgentUid } from "./agent-uid-check.js";
+import { parseAgentStartChain, parsePrincipalKey, type AgentChainEntry } from "@cotal-ai/core";
 import type { ActorKind, ActorRow } from "./ledger.js";
 
 /** One starter of a managed agent: a person by person key, or an agent by permanent agent ID. */
-export type StartEntry = { kind: "agent"; id: string } | { kind: "person"; id: string };
+export type StartEntry = AgentChainEntry;
 
 type Reader = (owner: string, actor: string) => (ActorRow & { kind: ActorKind }) | undefined;
 
@@ -32,24 +31,11 @@ export function sameStartChain(a: readonly unknown[] | undefined, b: readonly St
   return a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((entry, i) => sameEntry(entry, b[i])));
 }
 
-function assertStartEntry(entry: unknown): StartEntry {
-  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw new Error("startChain entries must be { kind, id }");
-  const keys = Object.keys(entry).sort().join(",");
-  const kind: unknown = Reflect.get(entry, "kind");
-  const id: unknown = Reflect.get(entry, "id");
-  if (keys !== "id,kind") throw new Error("startChain entries hold kind and id and nothing else");
-  if (kind === "agent" && typeof id === "string" && isAgentUid(id)) return { kind, id };
-  if (kind === "person" && typeof id === "string" && isDerivedOwner(id)) return { kind, id };
-  throw new Error("startChain entries are an agent with a permanent agent ID or a person with a person key");
-}
-
-/** Checks a recorded chain as read: a managed row only, closed entries, a person only last, none twice, never the row's own agent. */
-export function assertRecordedStartChain(row: { startChain?: unknown; agentUid?: unknown }, kind: ActorKind): void {
-  const chain = row.startChain;
+/**
+ * Checks a recorded chain as read: on a managed row only, and by the one parser of a start chain. A row
+ * that records no permanent agent ID has no agent of its own that its chain could name.
+ */
+export function assertRecordedStartChain(row: { startChain?: unknown; agentUid?: string }, kind: ActorKind): void {
   if (kind !== "managed-agent") throw new Error("an interactive grant must not carry a start chain");
-  if (!Array.isArray(chain)) throw new Error("startChain must be a list of entities");
-  const entries = chain.map(assertStartEntry);
-  if (entries.some((entry, i) => entry.kind === "person" && i !== entries.length - 1)) throw new Error("startChain has a person before its last entry");
-  if (new Set(entries.map((entry) => `${entry.kind}:${entry.id}`)).size !== entries.length) throw new Error("startChain repeats an entity");
-  if (row.agentUid !== undefined && entries.some((entry) => entry.kind === "agent" && entry.id === row.agentUid)) throw new Error("startChain names the agent itself");
+  parseAgentStartChain(row.startChain, row.agentUid);
 }

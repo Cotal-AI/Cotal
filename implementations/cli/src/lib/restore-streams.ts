@@ -33,6 +33,7 @@ import {
   type PersistentConsumerCheckpoint,
   createEndpointStreams,
   ensureArtifactStore,
+  artifactIndexStreamNames,
   ensureArtifactIndexStores,
   hardenedAuthorityStreamNames,
   setHistoryLimit,
@@ -274,26 +275,36 @@ async function recreateCheckpoint(
   }
 }
 
+/** What a restore makes besides the streams it `restored`: `create` are the others an artifact can hold, and
+ *  `excluded` the ones their own seams make. `update` are the authority stores, which releases up to 0.221.0
+ *  protected right after they created them, and the artifact index stores, whose deletion markers
+ *  `ensureArtifactIndexStores` lets expire right after it created them. */
+export function omittedInfrastructure(space: string, restored: readonly string[], pluginChannels: boolean): { create: string[]; excluded: string[]; update: string[] } {
+  const inventory = spaceBackupInventory(space, pluginChannels);
+  // The workflow stores are endpoint stores: createEndpointStreams creates the ones the artifact did
+  // not hold and verifies the restored ones.
+  const workflow = inventory.backedUp.filter((entry) => entry.class === "workflow").map((entry) => entry.name);
+  return {
+    create: inventory.full.filter((name) => !restored.includes(name) && !workflow.includes(name)),
+    excluded: [...workflow, ...inventory.excluded.map((entry) => entry.name)],
+    update: [...hardenedAuthorityStreamNames(space), ...artifactIndexStreamNames(space)],
+  };
+}
+
 async function createOmittedInfrastructure(
   broker: IsolatedBroker,
   space: string,
   restored: readonly string[],
   pluginChannels: boolean,
 ): Promise<void> {
-  const inventory = spaceBackupInventory(space, pluginChannels);
-  // The workflow stores are endpoint stores: createEndpointStreams below creates the ones the
-  // artifact did not hold and verifies the restored ones.
-  const workflow = inventory.backedUp.filter((entry) => entry.class === "workflow").map((entry) => entry.name);
-  const create = inventory.full.filter((name) => !restored.includes(name) && !workflow.includes(name));
-  const excluded = [...workflow, ...inventory.excluded.map((entry) => entry.name)];
+  const { create, excluded, update } = omittedInfrastructure(space, restored, pluginChannels);
   const login = await broker.addLogin({
     profile: "infrastructure",
     streams: [...create, ...excluded],
-    // createEndpointStreams hardens each fresh authority store with one STREAM.UPDATE right after
-    // KVM creates it. Core names those stores in one list, so this login and the provisioner cannot
-    // disagree about which they are; the update grant stays separate from the wider create/info
-    // set so restored message streams remain immutable.
-    updateStreams: hardenedAuthorityStreamNames(space),
+    // Core names these stores, so this login and the provisioner cannot disagree about which they are;
+    // the update grant stays separate from the wider create/info set so restored message streams
+    // remain immutable.
+    updateStreams: update,
   });
   const nc = await connectIsolatedBroker(broker, login);
   try {

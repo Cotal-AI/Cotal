@@ -108,7 +108,7 @@ if (!["linux", "darwin"].includes(process.platform)) {
     await until(() => activations.includes("0.4.0"), 30_000);
     stop();
     fs.unlinkSync(executionDescriptorPath(root));
-    const { connectorConfigDir } = await import("@cotal-ai/workspace");
+    const { clearUpdateRecovery, connectorConfigDir, processStartToken, writeUpdateRecovery } = await import("@cotal-ai/workspace");
     const seed = join(connectorConfigDir(), "seed");
     fs.mkdirSync(seed, { recursive: true, mode: 0o700 });
     fs.writeFileSync(join(seed, "stamp.json"), '{"generation":"0.1.0"}');
@@ -126,11 +126,21 @@ if (!["linux", "darwin"].includes(process.platform)) {
         return true;
       });
     }
+    const update = { previous: "0.1.0", target: "0.2.0", installed: "0.1.0", phase: "paused", reason: "interrupted update restore failed" } as const;
+    const refusal = () => reconcileHostedConnectors("0.1.0").then(() => assert.fail("an unfinished update admits no connector work"), (error: Error & { code?: string; next?: string }) => error);
+    writeUpdateRecovery({ ...update, owner: { pid: 2 ** 22 + 1, start: "gone", nonce: "stopped" } });
+    const stopped = await refusal();
+    assert.equal(stopped.code, "update-pending");
+    assert.match(stopped.message, /^the last Cotal update stopped before it finished\. .*Run `cotal update --self`/, "a stopped update names the command that finishes it");
+    assert.ok(stopped.next && stopped.message.endsWith(stopped.next), "and offers it as the next step");
+    writeUpdateRecovery({ ...update, phase: "replacing", owner: { pid: process.pid, start: processStartToken(process.pid)!, nonce: "running" } });
+    assert.equal((await refusal()).message, "an update is in progress, retry in a minute", "a running update is still in progress");
+    clearUpdateRecovery();
     if (process.argv.includes("--reconcile-timeout")) {
       fs.writeFileSync(join(root, "dist/cotal-program.js"), 'process.stderr.write("reconciling fixture\\n"); setInterval(() => {}, 1000);');
       await assert.rejects(reconcileHostedConnectors("0.1.0"), /timed out after 600000ms, signal SIGKILL/);
     }
-    console.log("daemon generation poll: idle metadata reads, corrupt refusal, unmarked observation, slow entry retry and one-line child failure causes passed");
+    console.log("daemon generation poll: idle metadata reads, corrupt refusal, unmarked observation, slow entry retry, one-line child failure causes and unfinished update refusals passed");
   } finally {
     stop();
     fs.readFileSync = read;

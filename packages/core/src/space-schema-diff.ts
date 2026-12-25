@@ -22,7 +22,7 @@ export interface SpaceSchemaDiffRow extends Omit<StreamSchemaRow, "state" | "uni
   unexpandedCreationOptions: readonly string[];
   reconciliation: {
     state: "not-evaluated" | "no-declared-change" | "native-guard-required" | "migration-required";
-    nativeGuard: "ttl-enforcement" | "artifact-legacy-cap" | "contract-shadow" | null;
+    nativeGuard: "ttl-enforcement" | "artifact-legacy-cap" | "artifact-index-markers" | "contract-shadow" | null;
     fields: readonly string[];
     nonAllowlistedFields: readonly string[];
   };
@@ -137,6 +137,11 @@ function reconciliationPolicy(resource: SpaceResourceDefinition, observation: Sp
     try { assertArtifactStoreConfig({ ...observation.config, max_bytes: -1 }, space); }
     catch { return blocked; }
     return { state: "native-guard-required", nativeGuard: "artifact-legacy-cap", fields, nonAllowlistedFields: [] };
+  }
+  if (resource.kind === "kv" && resource.verification === "artifact-index" && fields.length === 1 && fields[0] === "allow_msg_ttl") {
+    try { assertArtifactIndexStoreConfig(observation.config, resource.bucket); }
+    catch { return blocked; }
+    return { state: "native-guard-required", nativeGuard: "artifact-index-markers", fields, nonAllowlistedFields: [] };
   }
   if (resource.kind === "stream" && resource.verification === "contract") {
     const allowed = new Set(Object.keys(WRITE_ONCE_PER_KEY));

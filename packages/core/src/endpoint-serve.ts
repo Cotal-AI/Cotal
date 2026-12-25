@@ -22,7 +22,7 @@ import { sealReply, sealedBodyFault, sealedCommand } from "./endpoint-sealed.js"
 import { protectedConnection } from "./broker-protected.js";
 import type { Msg, NatsConnection, Subscription } from "@nats-io/transport-node";
 import type { ContractValidator } from "./contract-validator.js";
-import { spacePrefix } from "./subjects.js";
+import { principalKey, spacePrefix } from "./subjects.js";
 import {
   endpointToken, assertCommandToken, assertLifecycleToken, epClassQueueGroup,
   deriveReplySubject, parseEpSubject, EP_RAIL_V1, EP_PRINCIPAL_AUTHORITIES,
@@ -44,6 +44,7 @@ import {
 import type { GuardObligation } from "./endpoint-guard.js";
 import { parseDescribeObservation, type DescribeRequestContext } from "./endpoint-describe-observation.js";
 import { carriesStoredProvenance } from "./endpoint-provenance.js";
+import { statedPublisher } from "./request-account.js";
 import { AGENT_CLUSTER_URN, AGENT_CMD_NATIVE_CONTROLS, AGENT_CMD_TURN_NOW, AGENT_ENDPOINT, turnNowTextContract } from "./agent-endpoint.js";
 import { AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA, type NativeControlsOutput } from "./agent-native-schema.js";
 
@@ -332,6 +333,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   steps: RouteSteps<P, C, D>,
   pick: (parsed: P, env: EndpointRequest) => D | undefined,
   msg: { subject: string; data: Uint8Array },
+  arrivedOn: NatsConnection = nc,
 ): Promise<void> {
   const receivedAtMonotonicMs = performance.now();
   const parsed = steps.parse(msg.subject);
@@ -347,7 +349,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     if (seal && sealedBodyFault(seal, msg.data))
       throw new EpEnvelopeError("bad-request", "refused", [{ kind: seal.detail, reason: "envelope" }], "not-executed");
     // The body arrived over this connection: refuse it unless the connection is protected now.
-    if (seal && !protectedConnection(nc))
+    if (seal && !protectedConnection(arrivedOn))
       throw new EpEnvelopeError("unimplemented", "refused", [{ kind: seal.detail, reason: "transport" }], "not-executed");
     const original: unknown = JSON.parse(dec.decode(msg.data));
     env = parseEndpointRequest(original);
@@ -582,6 +584,11 @@ export function serveEndpoint(
     /** Called synchronously right before each publish; a lease holder replaces a reply its ended
      *  authority does not cover. */
     replyGate?: (reply: EndpointReply) => EndpointReply;
+    /** Take requests on `nc`, a connection of the space's request account, instead of the serve
+     *  connection, and only those that the broker states the named caller published from the data
+     *  account `dataAccount` (SPEC 13.2). `onStated` hears of each. Any other request gets no reply: the
+     *  broker did not name the caller of its subject as the publisher. `onRefused` hears of those. */
+    requests?: { nc: NatsConnection; dataAccount: string; onStated?: () => void; onRefused: (command: string, reason: string) => void };
   } = {},
 ): EpServeHandle {
   assertServeGrantAuthorized(serve); // §13.9: the serve table consumes ONLY registry-authorized serve authority
@@ -749,6 +756,15 @@ export function serveEndpoint(
     ...(opts.replyGate ? { finalReply: opts.replyGate } : {}),
   };
 
+  const { requests } = opts;
+  const from = requests?.nc ?? nc;
+  /** Why the broker does not name the subject's caller as the publisher, or `undefined` when it does. */
+  const notTheCaller = (msg: Pick<Msg, "subject" | "headers">, dataAccount: string): string | undefined => {
+    const stated = statedPublisher(msg.headers, dataAccount);
+    if ("refused" in stated) return stated.refused;
+    const caller = steps.parse(msg.subject)?.caller;
+    return caller !== undefined && principalKey(caller.owner, caller.actor).key === stated.principal ? undefined : "its publisher is not the caller it names";
+  };
   let refusal: Error | undefined;
   for (const def of defs) {
     const cmd = def.command;
@@ -757,8 +773,11 @@ export function serveEndpoint(
         refusal ??= new EpEnvelopeError("permission-denied", `the broker refused a serve subscription for "${identity.endpoint}.${cmd}": ${(err as Error)?.message ?? String(err)}. The serve credential holds no row for it (SPEC 13.9)`);
         return;
       }
+      const why = requests && notTheCaller(msg, requests.dataAccount);
+      if (why !== undefined) { requests!.onRefused(cmd, why); return; }
+      requests?.onStated?.();
       if (carriesStoredProvenance(msg)) return;
-      const run = runRequest(nc, steps, () => def, msg).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
+      const run = runRequest(nc, steps, () => def, msg, from).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
       pending.add(run);
       void run.finally(() => pending.delete(run));
     };
@@ -767,22 +786,22 @@ export function serveEndpoint(
     // it off `ctx.subject.rail`, never off the body.
     for (const rail of ["ep", `ep.${EP_RAIL_V1}`]) {
       if (!omitClass.has(cmd))
-        subs.push(nc.subscribe(`${p}.${rail}.one.${e}.${cmd}.>`, { queue: epClassQueueGroup(identity.endpoint), callback: cb }));
-      subs.push(nc.subscribe(`${p}.${rail}.all.${e}.${cmd}.>`, { queue: incarnationQueue, callback: cb }));
-      subs.push(nc.subscribe(`${p}.${rail}.inst.${e}.${iId}.${cmd}.>`, { queue: incarnationQueue, callback: cb }));
+        subs.push(from.subscribe(`${p}.${rail}.one.${e}.${cmd}.>`, { queue: epClassQueueGroup(identity.endpoint), callback: cb }));
+      subs.push(from.subscribe(`${p}.${rail}.all.${e}.${cmd}.>`, { queue: incarnationQueue, callback: cb }));
+      subs.push(from.subscribe(`${p}.${rail}.inst.${e}.${iId}.${cmd}.>`, { queue: incarnationQueue, callback: cb }));
     }
   }
 
   return {
     async bound() {
-      await nc.flush();
+      await from.flush();
       if (refusal !== undefined) throw refusal;
     },
     async stop() {
       // No new deliveries. A drain settles on the server's PONG, and nats-core rejects no pending
       // flush when the connection closes, so a close mid-drain would strand stop() forever: each
       // drain is bounded by the connection's own closed() instead.
-      const gone = nc.closed().then(() => undefined);
+      const gone = from.closed().then(() => undefined);
       await Promise.all(subs.map((s) => Promise.race([s.drain().catch(() => undefined), gone])));
       await Promise.allSettled([...pending]); // in-flight handlers finish before "stopped"
     },

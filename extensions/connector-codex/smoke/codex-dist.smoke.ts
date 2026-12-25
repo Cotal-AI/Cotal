@@ -53,6 +53,11 @@ const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 for (const k of Object.keys(cleanEnv)) if (k.startsWith("COTAL_")) delete cleanEnv[k];
 cleanEnv.PATH = "/nonexistent-dir-for-codex-dist-smoke"; // guarantee `codex` is NOT resolvable
 
+// The host makes `.cotal/codex/<seat>` under its data root before the preflight, so the root is a
+// folder of this suite's own. With the shared temp root as the data root, that `.cotal` outlives
+// the suite, and a later suite whose scratch folder sits in the same temp root finds it as an
+// ancestor root.
+const hostHome = mkdtempSync(join(tmpdir(), "cotal-codex-dist-host-"));
 const child = spawn(process.execPath, [HOST_JS], {
   env: {
     ...cleanEnv,
@@ -60,7 +65,7 @@ const child = spawn(process.execPath, [HOST_JS], {
     COTAL_NAME: "distpeer",
     COTAL_SERVERS: "nats://127.0.0.1:1", // unreachable — the mesh connect is background/best-effort
     COTAL_SUBSCRIBE: "team",
-    COTAL_CODEX_HOME: "/tmp",
+    COTAL_CODEX_HOME: hostHome,
   },
   stdio: ["ignore", "ignore", "pipe"],
 });
@@ -71,6 +76,7 @@ const exitCode = await Promise.race([
   new Promise<number | null>((r) => child.on("exit", (code) => r(code))),
   sleep(15_000).then(() => "timeout" as const),
 ]);
+rmSync(hostHome, { recursive: true, force: true });
 
 check("bundle LOADS under plain Node (no ESM require crash)", !/Dynamic require|MODULE_NOT_FOUND|ERR_REQUIRE_ESM/.test(err), err.slice(-300));
 check("bundle reaches our code and fails on ITS terms (codex not on PATH)", /codex.*on PATH|needs .*codex/i.test(err), err.slice(-300));
@@ -85,8 +91,11 @@ try {
   check("the personal instruction lead explains which tools to use and when",
     /never the `cotal` command line\..*`cotal_connect` first.*show the approval link.*Never approve for them.*`cotal_overview`.*`cotal_roster`.*`cotal_wait` only when asked to listen\./.test(lead), lead);
   const { tools } = await personal.listTools(undefined, { timeout: 10_000 });
-  check("the personal plugin declares a closed world for every tool", tools.length > 0 && tools.every((tool) => tool.annotations?.openWorldHint === false));
-  for (const name of ["cotal_send", "cotal_dm", "cotal_spawn"]) {
+  const openWorld = new Set(["cotal_docs", "cotal_spawn", "cotal_run"]);
+  check("the personal plugin marks docs refresh, spawn and run as open-world",
+    [...openWorld].every((name) => tools.some((tool) => tool.name === name)) &&
+    tools.every((tool) => tool.annotations?.openWorldHint === openWorld.has(tool.name)));
+  for (const name of ["cotal_connect", "cotal_send", "cotal_dm", "cotal_spawn", "cotal_run"]) {
     const hints = tools.find((tool) => tool.name === name)?.annotations;
     check(`the personal plugin marks ${name} as a destructive write`, hints?.readOnlyHint === false && hints?.destructiveHint === true, hints);
   }

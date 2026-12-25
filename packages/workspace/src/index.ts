@@ -48,6 +48,7 @@ export * from "./update-timing.js";
 export * from "./update-windows-state.js";
 export * from "./update-recovery.js";
 export * from "./execution-identity.js";
+export { chatNode, ChatNodeRefused } from "./chat-node.js";
 export {
   claimLocalLaunchClosure, claimUpdateClosureAccess, deferredUpdateActivation, installationWriter,
   linuxUpdateActivationFenced, liveUpdateClosureOwner, recordUpdateActivation, updateActivationBlocked, updateClosureChildEnv,
@@ -89,7 +90,7 @@ export * from "./telemetry.js";
 export * from "./win-cmd.js";
 export * from "./pid.js";
 export { darwinProcessBinding, type DarwinProcess, type DarwinProcessBinding } from "./darwin-process.js";
-export { endProcessTreeWith, endWindowsProcessTree, WINDOWS_TREE_END_DEADLINE_MS, WINDOWS_TREE_END_HELPER_MS, win32ProcessBinding, win32ProcessBindingFromCopy, withWindowsUpdateIdentity, windowsCommandLine, windowsEnvironmentBlock, type Win32ProcessBinding, type Win32ProcessPin, type Win32TreePin } from "./win32-process.js";
+export { endProcessTreeWith, endWindowsProcessTree, WINDOWS_TREE_END_DEADLINE_MS, WINDOWS_TREE_END_HELPER_MS, win32ProcessBinding, win32ProcessBindingFromCopy, windowsAccountPath, withWindowsUpdateIdentity, windowsCommandLine, windowsEnvironmentBlock, type Win32ProcessBinding, type Win32ProcessPin, type Win32TreePin } from "./win32-process.js";
 export { managerMachineId, osMachineId, SYSTEM_ID_SOURCES, type OsMachineId, type Win32SystemIdSource } from "./machine-identity.js";
 export { custodyRequest, custodyStatus, isCustodyPipe, startWin32Custodian, type CustodyRequest, type CustodyStatus, type Win32Custody } from "./win32-custody.js";
 export * from "./progress.js";
@@ -142,6 +143,7 @@ export * from "./endpoint-caller.js";
 export * from "./endpoint-evict.js";
 export * from "./holder-liveness.js";
 export * from "./daemon-endpoint-registration.js";
+export * from "./request-account.js";
 export * from "./daemon-endpoint-material.js";
 export * from "./daemon-endpoint-bootstrap.js";
 export * from "./system-signing-seed.js";

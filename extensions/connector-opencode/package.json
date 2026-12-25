@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/connector-opencode",
   "description": "Cotal connector for OpenCode: a native in-process plugin that joins a session to the mesh.",
-  "version": "0.223.0",
+  "version": "0.230.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -21,7 +21,7 @@
     "test": "tsx smoke/tool-input-closed.smoke.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.smoke.json",
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json --emitDeclarationOnly && pnpm run bundle",
-    "bundle": "esbuild src/index.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/index.js --external:@cotal-ai/core --main-fields=module,main && esbuild src/plugin.entry.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/plugin/index.js && esbuild src/personal-entry.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/personal/index.js && esbuild src/shared-entry.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/shared/index.js && esbuild src/shared-shim.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/plugin/shared-seat.mjs --banner:js=\"import{createRequire as makeRequire}from'node:module';globalThis.require=makeRequire(import.meta.url);\" && esbuild src/serve.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/serve.js && esbuild src/launch.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/launch.js && node -e \"require('node:fs').copyFileSync('../connector-core/src/docs-index.bin','dist/plugin/docs-index.bin')\" && node -e \"require('node:fs').copyFileSync('../connector-core/src/docs-bundle.bin','dist/plugin/docs-bundle.bin')\"",
+    "bundle": "esbuild src/index.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/index.js --external:@cotal-ai/core --main-fields=module,main && esbuild src/plugin.entry.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/plugin/index.js && esbuild src/personal-entry.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/personal/index.js && esbuild src/shared-entry.ts --bundle --minify-whitespace --platform=node --format=esm --target=node22 --outfile=dist/shared/index.js && esbuild src/shared-shim.ts --bundle --minify-whitespace --platform=node --format=esm --target=node22 --outfile=dist/plugin/shared-seat.mjs --banner:js=\"import{createRequire as makeRequire}from'node:module';globalThis.require=makeRequire(import.meta.url);\" && esbuild src/serve.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/serve.js && esbuild src/launch.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/launch.js && node -e \"require('node:fs').copyFileSync('../connector-core/src/docs-index.bin','dist/plugin/docs-index.bin')\" && node -e \"require('node:fs').copyFileSync('../connector-core/src/docs-bundle.bin','dist/plugin/docs-bundle.bin')\"",
     "prepublishOnly": "pnpm run build"
   },
   "peerDependencies": {
@@ -32,8 +32,8 @@
     "@cotal-ai/connector-core": "workspace:*",
     "@cotal-ai/core": "workspace:*",
     "@cotal-ai/smoke-kit": "workspace:*",
-    "@nats-io/jetstream": "3.4.0",
-    "@nats-io/transport-node": "3.4.0",
+    "@nats-io/jetstream": "3.5.0",
+    "@nats-io/transport-node": "3.5.0",
     "@opencode-ai/plugin": "^1.16.2",
     "esbuild": "^0.28.0",
     "jose": "^6.2.3",

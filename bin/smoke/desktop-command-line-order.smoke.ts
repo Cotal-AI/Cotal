@@ -1,7 +1,7 @@
 /** Run one real install order on a clean native-cell runner, using the desktop build for this source. */
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -217,3 +217,38 @@ if (edited) {
 assert.deepEqual(failures, [], `${process.platform} ${order}: ${failures.join("; ")}`);
 if (!windows) assertAppLauncher();
 console.log(`${process.platform} ${order}: terminal and app use the bundled runtime`);
+
+if (order === "terminal-first" && !windows) {
+  // The shell installer, run again while the app is installed, finds the app's own launcher and changes nothing.
+  const dir = dirname(launcher);
+  const files = () => readdirSync(dir).filter(name => name === "cotal" || name.startsWith(".cotal-before-app.")).sort()
+    .map(name => [name, readFileSync(join(dir, name), "utf8")]);
+  const install = () => spawnSync("/bin/sh", [join(repo, "install.sh"), "--yes", "--no-setup", "--no-modify-path"], { cwd, env, encoding: "utf8", timeout: 180_000 });
+  const before = files();
+  assert.equal(before.length, 2, "the launcher and the one it replaced");
+  const again = install();
+  assert.equal(again.status, 0, `${again.stdout}\n${again.stderr}\n${again.error ?? ""}`);
+  assert.deepEqual(files(), before);
+  const own = readFileSync(launcher);
+  for (const bytes of [Buffer.concat([own, Buffer.from(editedLine)]), Buffer.from("#!/bin/sh\nexit 42\n")]) {
+    writeFileSync(launcher, bytes);
+    const refused = install();
+    assert.equal(refused.status, 1, `${refused.stdout}\n${refused.stderr}\n${refused.error ?? ""}`);
+    assert.match(`${refused.stdout}\n${refused.stderr}`, /This computer has two Cotal installations/);
+    assert.deepEqual(readFileSync(launcher), bytes);
+  }
+  writeFileSync(launcher, own);
+  assertAppLauncher();
+  console.log(`${process.platform} ${order}: running the installer again keeps the app's launcher, and refuses an edited or foreign one`);
+}
+
+if (order === "terminal-first") {
+  if (windows) {
+    ps(`$process = Start-Process -FilePath ${psQuote(join(app, "uninstall.exe"))} -ArgumentList '/S' -Wait -PassThru; exit $process.ExitCode`);
+    assert.ok(!existsSync(bundledNode) && !existsSync(join(app, "uninstall.exe")), "the silent uninstall finished");
+  } else {
+    rmSync(app, { recursive: true });
+  }
+  assert.equal(terminalCommand(), realpathSync(cliEntry), "a fresh terminal runs the terminal installation again after removing the app");
+  console.log(`${process.platform} ${order}: removing the app restored the terminal command`);
+}

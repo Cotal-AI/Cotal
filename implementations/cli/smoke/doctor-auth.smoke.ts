@@ -11,9 +11,10 @@
  *     with no registered mesh, records an offline repair rather than the lease. It never re-signs an
  *     agent cred, so that finding stays and the run is partial. With the agent file gone the root has
  *     no findings. A daemon file the NATS client cannot parse holds no key to re-sign, so an offline
- *     `--fix` mints it again under a new identity and says so. `doctor` without `auth`, and an unknown
- *     `--space`, refuse. A `--space` registered at another root refuses too, reading no other root,
- *     and its next step names that root.
+ *     `--fix` mints it again under a new identity and says so. `doctor` without `auth` runs the same check,
+ *     but not `--fix`. An unknown `--space` refuses. A `--space` registered at another root refuses too, reading no other root,
+ *     and its next step names that root. Without `--space`, a root that holds the trust of one space and is
+ *     the registered root of another, open one refuses and names both.
  *
  * Run: pnpm smoke:doctor-auth
  */
@@ -35,9 +36,10 @@ import {
   revokeAccountUser,
 } from "@cotal-ai/core";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { agentCredsDir, authDir, isCommandFailure, readRenewalRecord, recordMesh, saveSpaceAuth, spaceMaterialDir, userAuthStateDir, type CommandFailure } from "@cotal-ai/workspace";
+import { agentCredsDir, authDir, brokerAuthPath, isCommandFailure, isMeshRegistryError, meshFile, readRenewalRecord, recordMesh, removeMesh, saveSpaceAuth, spaceAccountPath, spaceMaterialDir, userAuthStateDir, type CommandFailure } from "@cotal-ai/workspace";
 import { doctor } from "../src/commands/doctor.js";
 import { credentialExportStore, recordCredentialExport } from "../src/lib/credential-exports.js";
+import { registryFailure } from "../src/lib/registry-errors.js";
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
@@ -100,8 +102,10 @@ writeFileSync(join(agents, "alpha.sentinel.creds"), unbounded, { mode: 0o600 });
 interface Item { label: string; state: string; problem: string | null; repair: string | null }
 interface Envelope {
   outcome: string;
+  target?: unknown;
   error?: { code: string };
   result: {
+    credentialScope?: string;
     findings: number;
     items: Item[];
     exported: { path: string; state: string; issuedAt: number | null; repair: string | null }[];
@@ -112,7 +116,7 @@ interface Envelope {
 
 /** One `doctor auth` run in the staged root: its JSON envelope when asked for, its text and its
  *  exit code. */
-async function runDoctor(values: Record<string, string | boolean>): Promise<{ envelope?: Envelope; text: string; code: number | undefined }> {
+async function runDoctor(values: Record<string, string | boolean>, positionals = ["auth"], at = root): Promise<{ envelope?: Envelope; text: string; code: number | undefined }> {
   const out: string[] = [];
   const lines: string[] = [];
   const write = process.stdout.write.bind(process.stdout);
@@ -122,9 +126,9 @@ async function runDoctor(values: Record<string, string | boolean>): Promise<{ en
   console.log = (...a: unknown[]) => { lines.push(a.join(" ")); };
   console.error = (...a: unknown[]) => { lines.push(a.join(" ")); };
   process.exitCode = undefined;
-  process.chdir(root);
+  process.chdir(at);
   try {
-    await doctor({ values: { space: SPACE, ...values }, positionals: ["auth"], raw: [] });
+    await doctor({ values: { space: SPACE, ...values }, positionals, raw: [] });
     const code = process.exitCode as number | undefined;
     return { ...(values.json ? { envelope: JSON.parse(out.join("")) as Envelope } : {}), text: lines.join("\n").replace(/\x1b\[[0-9;]*m/g, ""), code };
   } finally {
@@ -137,8 +141,8 @@ async function runDoctor(values: Record<string, string | boolean>): Promise<{ en
 }
 
 /** The refusal one `doctor` invocation in the staged root ends with. */
-async function refusal(values: Record<string, string | boolean>, positionals: string[]): Promise<CommandFailure> {
-  process.chdir(root);
+async function refusal(values: Record<string, string | boolean>, positionals: string[], at = root): Promise<CommandFailure> {
+  process.chdir(at);
   try {
     await doctor({ values, positionals, raw: [] });
   } catch (error) {
@@ -312,11 +316,19 @@ try {
     assert.match((await runDoctor({ fix: true })).text, /membership-rw\.creds: minted again under a new identity, because it held no key to re-sign/, "the text report names the new identity");
   }
 
-  // Refusals: no `auth` word, and an unknown space that must never read as healthy or open.
+  // Bare `doctor` is the same check. A repair has to be asked for by name, and with `--fix` itself, not a value.
   {
-    const usage = await refusal({}, []);
-    assert.equal(usage.code, "USAGE_INVALID", "`doctor` without `auth` is a usage refusal");
-    assert.match(usage.message, /doctor auth/, "it names doctor auth");
+    const named = await runDoctor({ json: true }), bare = await runDoctor({ json: true }, []);
+    assert.deepEqual(bare, named, "bare `doctor` reports what `doctor auth` reports");
+    for (const [values, positionals] of [[{ fix: true }, []], [{ fix: "false" }, []], [{ fix: "false" }, ["auth"]], [{}, ["broker"]], [{}, ["auth", "extra"]]] as const) {
+      const usage = await refusal(values, [...positionals]);
+      assert.equal(usage.code, "USAGE_INVALID", `doctor ${positionals.join(" ")} ${JSON.stringify(values)} is a usage refusal`);
+      assert.match(usage.message, /doctor auth \[--fix\]/, "it names doctor auth");
+    }
+  }
+
+  // Refusals: an unknown space must never read as healthy or open.
+  {
     const unknown = await refusal({ space: "nope" }, ["auth"]);
     assert.equal(unknown.code, "AUTH_REQUIRED", "an unknown --space refuses");
     assert.equal(unknown.remedy, 'Unknown space "nope". Run `cotal space` to check the name. For a new local space, run `cotal space create nope` in its project folder, then run `cotal up` there.');
@@ -330,6 +342,74 @@ try {
     const remote = await refusal({ space: "remote" }, ["auth"]);
     assert.equal(remote.code, "AUTH_REQUIRED", "a --space registered at another root refuses here");
     assert.equal(remote.remedy, `run \`cotal doctor auth --space remote\` in the folder space remote is registered at: ${elsewhere}`, "its step names that root");
+    // One root can hold the trust of one space and be the root of another, open one.
+    const beside = "open-beside", ts = new Date().toISOString();
+    const several = async (where: string) => {
+      for (const [values, words] of [[{}, ""], [{ json: true }, " --json"], [{ fix: true, plain: true }, " --plain"]] as const) {
+        const mixed = await refusal(values, ["auth"]);
+        assert.equal(mixed.code, "TARGET_AMBIGUOUS", `without --space, trust for one space and ${where} for another refuse`);
+        assert.deepEqual(mixed.target, { root, space: null, candidates: [SPACE, beside] }, "the refusal names both");
+        assert.equal(mixed.remedy, `run \`cotal doctor auth${"fix" in values ? " --fix" : ""} --space ${SPACE}${words}\` here, or name another listed space with --space`, "its step is the same command with a space");
+      }
+      assert.equal((await runDoctor({ json: true })).envelope?.outcome, "ok", "the space with trust is still checked by name");
+      assert.equal((await runDoctor({ json: true, space: beside })).envelope?.outcome, "no-op", "the open one is still a no-op by name");
+    };
+    recordMesh({ space: beside, server: "nats://127.0.0.1:9", root, mode: "open", ts, origin: "up" });
+    await several("an open registration");
+    // A record from before registrations had an origin is a registration like any other.
+    recordMesh({ space: beside, server: "nats://127.0.0.1:9", root, mode: "open", ts });
+    await several("an open registration with no recorded origin");
+    // With several open spaces, a damaged trust record still comes first: the list would leave its space out.
+    recordMesh({ space: "open-third", server: "nats://127.0.0.1:9", root, mode: "open", ts, origin: "manual" });
+    const unreadable = spaceAccountPath(authDir(root), "unreadable"), broker = brokerAuthPath(authDir(root)), brokerBytes = readFileSync(broker);
+    writeFileSync(unreadable, "{", { mode: 0o600 });
+    const damagedTrust = await refusal({}, ["auth"]);
+    assert.equal(damagedTrust.code, "SCHEMA_INVALID", "damaged trust refuses before the choice of a space");
+    assert.ok(damagedTrust.message.includes(unreadable), "and names the file");
+    unlinkSync(unreadable);
+    writeFileSync(broker, "{", { mode: 0o600 });
+    assert.equal((await refusal({}, ["auth"])).code, "SCHEMA_INVALID", "so does a damaged broker record, which every space here needs");
+    writeFileSync(broker, brokerBytes, { mode: 0o600 });
+    assert.deepEqual((await refusal({}, ["auth"])).target, { root, space: null, candidates: [SPACE, beside, "open-third"] }, "control: without it the three spaces are named");
+    // So does a damaged registration: the spaces cannot be counted, and the CLI reports the file as SCHEMA_INVALID.
+    const registration = meshFile(beside), registrationBytes = readFileSync(registration);
+    writeFileSync(registration, "{", { mode: 0o600 });
+    for (const values of [{}, { space: beside }] as Record<string, string>[]) {
+      const damaged: unknown = await refusal(values, ["auth"]).catch((error: unknown) => error);
+      assert.ok(isMeshRegistryError(damaged), "a damaged registration refuses with and without --space");
+      const shown = registryFailure(damaged);
+      assert.deepEqual([shown.code, shown.target], ["SCHEMA_INVALID", { file: registration }], "and the refusal names its file");
+    }
+    writeFileSync(registration, registrationBytes, { mode: 0o600 });
+    for (const space of [beside, "open-third"]) removeMesh(space);
+
+    // The older layout keeps one space's trust in a single file. That file is no damage to a space it does not name.
+    const older = join(root, "older"), single = join(authDir(older), "auth.json"), named = "older-space";
+    mkdirSync(authDir(older), { recursive: true, mode: 0o700 });
+    writeFileSync(single, JSON.stringify(await createSpaceAuth(named)), { mode: 0o600 });
+    recordMesh({ space: beside, server: "nats://127.0.0.1:9", root: older, mode: "open", ts, origin: "up" });
+    assert.deepEqual((await refusal({}, ["auth"], older)).target, { root: older, space: null, candidates: [named, beside] }, "a single-file trust record and an open space are both named");
+    assert.equal((await runDoctor({ json: true, space: beside }, ["auth"], older)).envelope?.outcome, "no-op", "the open space beside a single-file record is a no-op by name");
+    const away = await refusal({ space: "remote" }, ["auth"], older);
+    assert.deepEqual([away.code, away.remedy], [remote.code, remote.remedy], "a space of another folder gets that folder as its next step there too");
+    const checked = (await runDoctor({ json: true, space: named }, ["auth"], older)).envelope!;
+    assert.deepEqual([checked.error?.code, checked.target], ["OPERATION_FAILED", { root: older, space: named }], "control: the space the file names is still checked");
+    assert.match(item(checked, "membership-observer.creds")?.problem ?? "", /^missing/, "and its missing files are findings");
+    for (const [bytes, what] of [["{", "a truncated"], [JSON.stringify({ space: named }), "an incomplete"]] as const) {
+      writeFileSync(single, bytes, { mode: 0o600 });
+      for (const values of [{ space: beside }, { space: beside, fix: true }, {}] as Record<string, string | boolean>[])
+        assert.equal((await refusal(values, ["auth"], older)).code, "SCHEMA_INVALID", `${what} single-file record still refuses for every name`);
+    }
+    removeMesh(beside);
+
+    // A folder that keeps only the broker file of a stopped stack names no space. An open `main` of another folder is not its space.
+    const bare = join(root, "bare");
+    mkdirSync(authDir(bare), { recursive: true, mode: 0o700 });
+    writeFileSync(join(authDir(bare), "server.conf"), "port: 4222\n", { mode: 0o600 });
+    recordMesh({ space: "main", server: "nats://127.0.0.1:9", root: elsewhere, mode: "open", ts, origin: "manual" });
+    const unnamed = (await runDoctor({ json: true, space: undefined as unknown as string }, ["auth"], bare)).envelope!;
+    assert.deepEqual([unnamed.outcome, unnamed.result.credentialScope], ["partial", "not-established"], "without --space it gets no answer from a registration of another folder");
+    removeMesh("main");
 
     // Legacy export records have no provisioning field. New records preserve it for both
     // same-key and fresh-key repairs without adding provisioning to legacy files.

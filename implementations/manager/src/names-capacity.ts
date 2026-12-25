@@ -30,6 +30,7 @@ const FREE_SLOT_ATTACH_END: Record<Exclude<FreeSlotCause, FreeSlotStopCause>, At
   "pi-recovery-failed": "target-despawn",
   "supervise-recovery-failed": "target-despawn",
   "session-bind-failed": "target-despawn",
+  "idle-wake-unavailable": "target-despawn",
   "resume-session-rebind-failed": "target-despawn",
   "carried-fork-refused": "target-despawn",
   "resume-custody-unrecorded": "target-despawn",

@@ -39,6 +39,7 @@ import { DirectIndex } from "../src/artifact-direct-index.js";
 import { DigestLocks } from "../src/artifact-verbs.js";
 import { servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
+import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
 const EXPECTED_CELLS = 34;
@@ -77,9 +78,10 @@ const broker = await createBrokerAuth("artifacts-direct");
 const space = `artdir-${Date.now()}`;
 const account = await createSpaceAccountAuth(broker, space);
 const auth = composeSpaceAuth(broker, account);
+const requestAccount = await withRequestAccount(broker, account, auth);
 const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const confPath = join(brokerDir, "server.conf");
-writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js") }));
+writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: requestAccount.extraAccounts }));
 let nats = spawn("nats-server", ["-c", confPath], { stdio: "ignore" });
 let release = teardownOnSignal(nats, brokerDir);
 const daemonLog: string[] = [];
@@ -107,6 +109,7 @@ try {
   await provisionerEp.start();
 
   const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
+  await requestAccount.save(store);
   const composition = { injected: true as const };
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
   await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));
@@ -290,8 +293,11 @@ try {
     await wait(1500);
     release();
     const [committed, renewed] = await Promise.all([committing, renewing]);
+    // The renewal answers while the bind it replaced still closes, so the old store space goes a little later.
+    const atAnswer = referenceOpenFacets(), closing = Date.now();
+    while (referenceOpenFacets() !== facetsBefore && Date.now() - closing < 15_000) await wait(20);
     check("a commit paused inside the store while the endpoint is re-adopted finishes on the store it began with, the re-adoption completes, and no store space is left open",
-      committed === "ok" && renewed === "ok" && referenceOpenFacets() === facetsBefore, { committed, renewed, facetsBefore, after: referenceOpenFacets() });
+      committed === "ok" && renewed === "ok" && referenceOpenFacets() === facetsBefore, { committed, renewed, facetsBefore, atAnswer, after: referenceOpenFacets() });
   }
 
   // ---- revision 2 clients, and the read gate ----

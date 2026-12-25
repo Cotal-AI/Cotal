@@ -331,7 +331,7 @@ class PiPersonal {
     pi.on("session_shutdown", (event, context) => {
       if (this.binding && (event.reason === "quit" || event.reason === "reload")) {
         try { return this.stop(this.route(context) === this.binding); }
-        catch { /* A missing or replaced file is no longer the same chat. */ }
+        catch { /* A missing or replaced file is not the same chat. */ }
       }
       return this.stop();
     });
