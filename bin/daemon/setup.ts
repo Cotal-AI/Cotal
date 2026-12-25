@@ -16,7 +16,7 @@ import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
  */
 import { lstatSync } from "node:fs";
 import { checkIdpUrl, codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
-import { fetchIdpJwt, IdpSessionRejectedError, listIdpAccounts, loadIdpSession, normalizeIdpUrl } from "@cotal-ai/auth";
+import { fetchIdpJwt, IdpSessionRejectedError, listIdpAccounts, loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { CHOOSE_ACCOUNT, loginBeforeInstall, loginFailure, loginFromCli, refuseSignInWithoutInput } from "./cli-login.js";
@@ -90,6 +90,9 @@ interface SetupOptions extends InstallOptions {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** How long setup waits for a service's first word from an account host. One request to it ends sooner. */
+const ACCOUNT_HOST_ANSWER_MS = 30_000;
 
 /** Wait for the daemon to answer its endpoint after a start, so the steps below reach a live one. */
 async function waitForDaemon(opts: InstallOptions, seconds: number): Promise<void> {
@@ -612,6 +615,33 @@ export function managerNotAnswering(manager: HostedManager, unit: string, space:
   });
 }
 
+/** Refuse `--no-manager` where an account manages this computer, or where its host has not said so. A service that
+ *  just started has not heard from the host yet, so wait for that first answer. A host that failed to answer is not
+ *  waited for: the service asks it again on its own schedule. */
+async function refuseAccountHost(opts: SetupOptions): Promise<void> {
+  const deadline = Date.now() + ACCOUNT_HOST_ANSWER_MS;
+  for (;;) {
+    const status = await queryDaemon(opts);
+    if (!status.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon could not check whether an account manages this computer");
+    const account = status.result.account;
+    const accounts = account?.accounts ?? (account ? [account] : []);
+    if (accounts.some(row => row.hostSupport === "supported")) {
+      throw new CommandFailure("refused", "UNSUPPORTED", "an account manages this computer's spaces from the dashboard; --no-manager applies only to per-space hosts", {
+        remedy: "manage this computer's spaces from the account dashboard, or use --no-manager on a per-space host",
+      });
+    }
+    const listed = account?.sessions ?? accounts;
+    const missing = signedInMachineAccounts(opts.daemonHome ?? homeCotalDir()).some(saved => !listed.some(row => row.idpUrl === saved.idpUrl));
+    const unknown = accounts.filter(row => row.hostSupport === "unknown");
+    if (!missing && !unknown.length) return;
+    const pending = missing || unknown.some(row => row.mode === "account" && row.cloud === undefined && row.message === undefined);
+    if (!pending || Date.now() >= deadline) {
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the account host has not confirmed whether it manages this computer; check daemon status and retry before using --no-manager");
+    }
+    await sleep(250);
+  }
+}
+
 /** {@link signInBeforeInstall} for one space: refuse first what an approval cannot change. */
 async function signInForSpace(opts: SetupOptions & { idp: string }, entry: ReturnType<typeof findMesh>, steps: SetupStep[]): Promise<boolean> {
   // The look for the service refuses while a service change is unfinished, so finish one first.
@@ -684,19 +714,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     steps.push({ step: "discover", outcome: "registered", detail: "the daemon discovered the requested space" });
     opts.report("discover: the requested space is registered on this machine", steps.at(-1));
   }
-  if (opts.noManager) {
-    const status = await queryDaemon(opts);
-    if (!status.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon could not check whether an account manages this computer");
-    const accounts = status.result.account?.accounts ?? (status.result.account ? [status.result.account] : []);
-    if (accounts.some(account => account.hostSupport === "unknown")) {
-      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the account host has not confirmed whether it manages this computer; check daemon status and retry before using --no-manager");
-    }
-    if (accounts.some(account => account.hostSupport === "supported")) {
-      throw new CommandFailure("refused", "UNSUPPORTED", "an account manages this computer's spaces from the dashboard; --no-manager applies only to per-space hosts", {
-        remedy: "manage this computer's spaces from the account dashboard, or use --no-manager on a per-space host",
-      });
-    }
-  }
+  if (opts.noManager) await refuseAccountHost(opts);
   const prerequisite = signedInHere ? undefined : await ensureSignedIn(opts, steps);
   if (!opts.noManager) {
     opts.report("connect: checking this computer and turning on the space", { step: "connect", outcome: "running", detail: "Checking this computer and turning on the space." });

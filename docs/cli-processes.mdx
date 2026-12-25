@@ -1404,6 +1404,8 @@ With `--no-manager`, a failed connection prerequisite stops setup before registr
 An unregistered space must be added first, and setup refuses it before any sign-in. The check for
 service endpoints needs a sign-in, so a space without them refuses as unsupported after it.
 Setup reports that check's refusal without repeating it through registration.
+`--no-manager` applies only where no account manages the computer. Right after the service starts,
+setup waits up to 30 seconds for the account host to say which applies, and refuses while it has not.
 Progress goes to stderr in every presentation, including `--json`, which writes one document on
 stdout. With `--no-manager`, the connect stage reports its final state even when it connects on the
 first attempt or `--wait 0` stops at pending approval. When approval arrives during a wait, the final
