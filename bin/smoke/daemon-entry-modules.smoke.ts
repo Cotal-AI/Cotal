@@ -23,8 +23,9 @@
  * whole CLI, because only that holds every built-in name. The receipt must name the collision, also
  * when an unfinished install brings the extension in during the same start.
  *
- * Both entry points of a package register their entries in one batch, so an import that is refused
- * for one name leaves none of them behind.
+ * The CLI and delivery packages register what their own module names in one batch, so an import that
+ * is refused for one name leaves none of those behind. What an imported module registers for itself
+ * is there before the batch, and stays.
  *
  * Requires the binary built (`pnpm --filter cotal-ai... build`); `pnpm smoke:daemon-entry-modules`
  * builds first.
@@ -204,7 +205,7 @@ for (const [pkg, small, taken, own] of [
   check(`${pkg} after ${small} registers the same entries as ${pkg} alone`, own.every((line) => alone.includes(line)) && JSON.stringify(registered([small, pkg])) === JSON.stringify(alone),
     { missing: own.filter((line) => !alone.includes(line)), alone: alone.length });
   const refused = registered([pkg], taken);
-  check(`${pkg} is refused where ${taken} is taken, and leaves none of its entries behind`, refused[0] === `extension already registered: command:${taken}` && refused.includes(`command ${taken}`) && !own.some((line) => refused.includes(line)),
+  check(`${pkg} is refused where ${taken} is taken, and leaves none of its batch behind`, refused[0] === `extension already registered: command:${taken}` && refused.includes(`command ${taken}`) && !own.some((line) => refused.includes(line)),
     { refused: refused.slice(0, 20) });
 }
 
