@@ -489,7 +489,10 @@ export function cotalToolSpecs(
         "the local receive time of the oldest of those, and how long that queue has gone without " +
         "committing anything, so a seat that cannot be steered can say so. Also reports " +
         "`connectorVersion`, the version of the connector this session runs. In Claude Code, `commandIssue` " +
-        "explains a confirmed plugin version mismatch even when the mesh is ready. Read-only and local: it " +
+        "explains a confirmed plugin version mismatch even when the mesh is ready. `eventChannelIssue` is a failure " +
+        "this session's event publisher reported and has not finished recovering from: `since` is when it was first " +
+        "seen, and `reason` is the latest one, cut at 300 characters with `…` at the end. It is not a health check: " +
+        "without it, activity can still go unpublished. Read-only and local: it " +
         "reads this session's MeshAgent directly and does not call the manager or the broker.",
       run(agent) {
         const state = agent.connectionState;
@@ -532,6 +535,7 @@ export function cotalToolSpecs(
         // `lastAutomaticDrainedAt` and a frozen `lastAutomaticHeadDrainedAt`, and reporting only the
         // first describes that seat as busy and healthy while its oldest messages never arrive.
         const lastHeadAt = agent.lastAutomaticHeadDrainedAt;
+        const outage = state === "stopped" ? undefined : agent.eventHolder?.outage;
         return ok(
           JSON.stringify(
             {
@@ -556,6 +560,7 @@ export function cotalToolSpecs(
               ...(agent.channelDeliveryIssue ? { channelDeliveryIssue: agent.channelDeliveryIssue } : {}),
               ...issueField,
               ...presenceField,
+              ...(outage ? { eventChannelIssue: { since: new Date(outage.since).toISOString(), reason: outage.reason.replace(/^(.{300}).+$/su, "$1…") } } : {}),
               ...(lastDrainedAt !== undefined ? { lastDrainedAt: new Date(lastDrainedAt).toISOString() } : {}),
               ...(lastAutomaticAt !== undefined ? { lastAutomaticDrainedAt: new Date(lastAutomaticAt).toISOString() } : {}),
               ...(lastHeadAt !== undefined ? { lastAutomaticHeadDrainedAt: new Date(lastHeadAt).toISOString() } : {}),

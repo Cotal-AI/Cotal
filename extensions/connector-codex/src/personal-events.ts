@@ -45,6 +45,7 @@ export function startCodexPersonalEvents(agent: MeshAgent, config: AgentConfig, 
     sourceEnd: (path: string) => new JsonlFileSource<CodexRecord>(path).end(),
     onRunClosed: (runId: string) => mapper?.forgetOpenRun(runId),
   });
+  agent.eventHolder = events;
   events.adopt(rollout);
   events.flush(rollout);
   let watcher: FSWatcher | undefined = watch(rollout, () => events.flush(rollout));
