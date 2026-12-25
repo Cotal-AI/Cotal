@@ -69,6 +69,7 @@ const log = join(seatDir, "fake.log.jsonl");
 const endMark = join(seatDir, "end");
 const settingsHold = join(seatDir, "settings-hold");
 const settingsApplied = join(seatDir, "settings-applied");
+const observeF2 = process.env.COTAL_OBSERVE_PERMISSION_SWAP === "1";
 const ENTRY_ID = "smoke-live-move";
 
 for (const dir of [
@@ -108,6 +109,7 @@ const V4 = bumpPatch(V1, 3);
 const V5 = bumpPatch(V1, 4);
 const V6 = bumpPatch(V1, 5);
 const V7 = bumpPatch(V1, 6);
+const V8 = bumpPatch(V1, 7);
 
 const codexDistSrc = join(repo, "extensions", "connector-codex", "dist");
 const codexRequire = createRequire(join(repo, "extensions", "connector-codex", "package.json"));
@@ -247,6 +249,7 @@ const setV4 = await stageSeededSet(V4, { workerMode: "bundle" });
 const setV5Fail = await stageSeededSet(V5, { workerMode: "failing" });
 const setV6Symlink = await stageSeededSet(V6, { workerMode: "symlink" });
 const setV7Unseeded = await stageSeededSet(V7, { workerMode: "bundle", source: undefined });
+const setV8 = await stageSeededSet(V8, { workerMode: "bundle" });
 const candidateManagerEntry = stageCandidateManager(V2);
 
 // Register the Codex connector from the real V1 seeded set so `standin` launches with a real seeded trust anchor.
@@ -870,6 +873,26 @@ try {
           samePid7,
         `rolledBack=${rollbackReply?.ok === false} activeVer=${afterRollbackVer?.value ?? "none"} command=${rollbackCommand.label}/${rollbackCommandFinished} delivered=${countDelivered(postRollbackMarker)} managerVer=${status.version ?? "none"} noNewStatusShape=${noNewStatusShape} samePid=${samePid7}`,
       );
+    }
+
+    if (observeF2 && activeControl) {
+      writeFileSync(`${log}.die-permission`, "");
+      const liveRow = rosterRow(mesh, seat);
+      const command = liveRow ? await queueCommand(mesh, liveRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
+      const held = await until(() => rosterRow(mesh, seat)?.condition?.source === "permission-write-unresolved", 20_000);
+      const before = rosterRow(mesh, seat);
+      const swap = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
+      await wait(500);
+      const after = rosterRow(mesh, seat);
+      const marker = `held-swap-${randomUUID().slice(0, 8)}`;
+      if (after) await mesh.peer.unicastAttributed(after.card.id, marker);
+      await wait(500);
+      console.log(`OBS F2 ${JSON.stringify({ command: command.label, held, swapOk: swap?.ok === true,
+        beforeStatus: before?.status ?? "none", beforeHeldActivity: before?.activity === "permission recovery required",
+        beforeCondition: before?.condition?.code === "failed" && before.condition.source === "permission-write-unresolved",
+        afterStatus: after?.status ?? "none", afterHeldActivity: after?.activity === "permission recovery required",
+        afterCondition: after?.condition?.code === "failed" && after.condition.source === "permission-write-unresolved",
+        workStarted: countDelivered(marker) > 0 })}`);
     }
 
     await second.stopWithAgents();

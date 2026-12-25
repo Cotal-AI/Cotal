@@ -68,6 +68,7 @@ import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallo
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const live = /^(1|true|yes|on)$/i.test(process.env.COTAL_CODEX_SKILLS_LIVE ?? "");
+const observeF1 = process.env.COTAL_OBSERVE_PERMISSION_RESTART === "1";
 const { check, finish } = createSuite();
 const enc = (s: string) => new TextEncoder().encode(s);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -713,6 +714,32 @@ try {
       [permissionsAfterTurn.map((e) => ({ method: e.method, params: e.params })), reborn2, resumedTurn]);
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
     check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
+    if (observeF1) {
+      writeFileSync(`${fakeLog}.hold-mcp-ready`, "");
+      writeFileSync(`${fakeLog}.hold-settings`, "");
+      const at = fakeEntries().length;
+      writeFileSync(`${fakeLog}.crash`, "");
+      const replacementLive = await until(() => {
+        const tail = fakeEntries().slice(at);
+        return tail.some((entry) => entry.method === "thread/resume")
+          && tail.some((entry) => entry.method === "thread/settings/update");
+      }, 20_000);
+      const write = call("set-option", { id: "approval-policy", value: "never" });
+      const writeSent = await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "never"), 10_000);
+      const concurrentOptions = await call("options");
+      const otherWrite = await call("set-option", { id: "sandbox", value: "workspace-write" });
+      const during = webEp.getRoster().find((row) => row.card.id === `${A}.cody`);
+      rmSync(`${fakeLog}.hold-settings`, { force: true });
+      rmSync(`${fakeLog}.hold-mcp-ready`, { force: true });
+      await write;
+      await otherWrite;
+      const completed = await until(() => webEp.getRoster().some((row) => row.card.id === `${A}.cody` && row.status === "idle"), 20_000);
+      const after = webEp.getRoster().find((row) => row.card.id === `${A}.cody`);
+      console.log(`OBS F1 ${JSON.stringify({ replacementLive, writeSent, options: verdict(concurrentOptions), otherWrite: verdict(otherWrite),
+        condition: during?.condition !== undefined, completed, endpointOptions: after?.agentEndpoint?.options === true,
+        endpointSetOption: after?.agentEndpoint?.setOption === true, endpointTurn: after?.agentEndpoint?.turn === true,
+        endpointInterrupt: after?.agentEndpoint?.interrupt === true, presenceOptions: after?.options !== undefined })}`);
+    }
     const badPermissionsAt = updates().length;
     const badPermissions = await run({ target: "command", name: "permissions", args: "anything everywhere" });
     check("the permissions command refuses an unlisted profile before Codex is asked",

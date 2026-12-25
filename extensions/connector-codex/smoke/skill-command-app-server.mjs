@@ -123,6 +123,7 @@ function updateSettings(msg) {
 
 const CRASH = logPath ? `${logPath}.crash` : undefined;
 const HOLD_SETTINGS = logPath ? `${logPath}.hold-settings` : undefined;
+const HOLD_MCP_READY = logPath ? `${logPath}.hold-mcp-ready` : undefined;
 const LATE_MODEL = logPath ? `${logPath}.late-model` : undefined;
 const LATE_PERMISSION = logPath ? `${logPath}.late-permission` : undefined;
 const DIE_PERMISSION = logPath ? `${logPath}.die-permission` : undefined;
@@ -163,7 +164,11 @@ function onMessage(msg) {
   journal({ ev: "recv", pid: instance, method: msg.method, id: msg.id, ...seen(msg) });
   if (msg.method === "initialize") {
     reply(msg.id, { userAgent: "fake-skills", codexHome: process.env.CODEX_HOME ?? null });
-    notify("mcpServer/startupStatus/updated", { name: "cotal", status: "ready" });
+    const ready = () => notify("mcpServer/startupStatus/updated", { name: "cotal", status: "ready" });
+    if (HOLD_MCP_READY && existsSync(HOLD_MCP_READY)) {
+      const heldReady = setInterval(() => { if (!existsSync(HOLD_MCP_READY)) { clearInterval(heldReady); ready(); } }, 25);
+      heldReady.unref();
+    } else ready();
   } else if (msg.method === "account/read") reply(msg.id, { account: { type: "fake" }, requiresOpenaiAuth: true });
   else if (msg.method === "thread/start" || msg.method === "thread/resume") {
     if (msg.method === "thread/resume" && msg.params?.threadId !== THREAD) {

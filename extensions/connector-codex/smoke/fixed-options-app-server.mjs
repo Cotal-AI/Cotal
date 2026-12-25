@@ -74,6 +74,10 @@ function onMessage(msg) {
       else {
         if (p.approvalPolicy !== undefined) thread.approval = p.approvalPolicy;
         if (p.sandboxPolicy?.type !== undefined) thread.sandbox = p.sandboxPolicy.type;
+        if (logPath && existsSync(`${logPath}.error-settings`)) {
+          rmSync(`${logPath}.error-settings`, { force: true });
+          return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "observed unresolved error" } });
+        }
         if (ambiguous) write({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "failed after apply" } });
         else reply(msg.id, {});
         report();
