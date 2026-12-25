@@ -8,12 +8,17 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { globalConfigDir } from "@cotal-ai/core";
-import { recordMesh } from "@cotal-ai/workspace";
+import { recordMesh, removeMeshes, spaceSegment } from "@cotal-ai/workspace";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { createHostedManagers } from "../daemon/manager.js";
 import { daemonManagerIntentFile } from "../daemon/manager-withdrawal.js";
 import { createServer, type AddressInfo } from "node:net";
 import { privateUserHome } from "@cotal-ai/smoke-kit";
+import { daemonPathsFor } from "../daemon/endpoint.js";
+import { platformManagerHost } from "../daemon/manager-host-platform.js";
+import { ManagerUnitIdentityTimeout } from "../daemon/manager-unit.js";
+import { createDiskFullState } from "../daemon/disk-state.js";
+import { DESKTOP_FEED } from "../daemon/desktop-latest.js";
 privateUserHome();
 
 const home = realpathSync(mkdtempSync(join(tmpdir(), "manager-startup-")));
@@ -58,13 +63,15 @@ const managers = createHostedManagers(home);
 let closeBroker = () => {};
 const lookup = dns.lookup, promiseLookup = dns.promises.lookup;
 const missing = "startup-proof.invalid";
+// The computer counts as offline only when the release address can't be looked up either.
+const offline = new Set([missing, new URL(DESKTOP_FEED).hostname]);
 const dnsFailure = () => Object.assign(new Error("fixture lookup failed"), { code: "ENOTFOUND" });
 dns.lookup = ((host: string, ...args: unknown[]) => {
-  if (host !== missing) return Reflect.apply(lookup, dns, [host, ...args]);
+  if (!offline.has(host)) return Reflect.apply(lookup, dns, [host, ...args]);
   const done = args.at(-1) as (error: Error) => void;
   queueMicrotask(() => done(dnsFailure()));
 }) as typeof dns.lookup;
-dns.promises.lookup = ((host: string, ...args: unknown[]) => host === missing
+dns.promises.lookup = ((host: string, ...args: unknown[]) => offline.has(host)
   ? Promise.reject(dnsFailure()) : Reflect.apply(promiseLookup, dns.promises, [host, ...args])) as typeof promiseLookup;
 syncBuiltinESMExports();
 try {
@@ -159,6 +166,7 @@ try {
   await managers.close();
   closeBroker(); closeBroker = () => {};
 
+  if (process.platform === "linux") await preProcessStartRows(home, idp);
   if (process.platform === "linux" || process.platform === "darwin") {
     process.execArgv.splice(0, process.execArgv.length, ...oldExec);
     const { createHostedManagers: createInstalledManagers } = await import(new URL("../dist/daemon/manager.js", import.meta.url).href) as typeof import("../daemon/manager.js");
@@ -198,7 +206,7 @@ try {
       assert.equal(readFileSync(repairAttempts, "utf8"), "repair\n");
       assert.match(refusal.reason ?? "", /fixture repair could not replace the connector/);
       assert.equal(existsSync(launched), false);
-      assert.equal(existsSync(join(home, "daemon", "app-manager-runtimes")), false);
+      for (const store of ["daemon-runtimes", "app-manager-runtimes"]) assert.equal(existsSync(join(home, "daemon", store)), false);
     } finally { await appManagers.close(); }
     const restored = createInstalledManagers(home, version);
     try {
@@ -244,4 +252,71 @@ try {
   if (oldHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = oldHome;
   if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldConfig;
   rmSync(home, { recursive: true, force: true });
+}
+
+/** Fake the native unit boundary; the service's launch, retry, and status paths are real. */
+async function preProcessStartRows(home: string, idp: string): Promise<void> {
+  const identitySpace = "identity-wait", diskSpace = "disk-wait";
+  for (const space of [identitySpace, diskSpace]) {
+    recordMesh({ space, server: "nats://127.0.0.1:4222", root: home, mode: "user", origin: "manual",
+      ts: new Date().toISOString(), userAuth: { provider: "cotal", remote: true, idp: { url: idp, issuer: idp, audience: idp }, endpoints: { url: idp } } });
+  }
+  const runtime = mkdtempSync(join(tmpdir(), "mgr-"));
+  const paths = daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime });
+  const diskFull = createDiskFullState(() => {});
+  const hosted = createHostedManagers(home, undefined, undefined, undefined, { failed: diskFull.observe, wrote: diskFull.wrote }, paths);
+  const native = { prepareLaunch: platformManagerHost.prepareLaunch, launch: platformManagerHost.launch, inactive: platformManagerHost.inactive, reap: platformManagerHost.reap };
+  let preparations = 0, rechecks = 0;
+  let inactive = false;
+  const full = Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+  try {
+    platformManagerHost.prepareLaunch = async where => {
+      if (where.file === platformManagerHost.location(home, diskSpace, paths).file) { preparations++; throw full; }
+    };
+    platformManagerHost.launch = async () => { throw new ManagerUnitIdentityTimeout(); };
+    platformManagerHost.inactive = async () => {
+      rechecks++;
+      if (inactive) return true;
+      throw new Error("fixture: native unit identity is still unconfirmed");
+    };
+    platformManagerHost.reap = () => {};
+    const before = Date.now();
+    await hosted.start(identitySpace);
+    const first = hosted.status(identitySpace);
+    for (let attempt = 0; attempt < 3; attempt++) await assert.rejects(hosted.start(identitySpace), /identity is still unconfirmed/);
+    assert.ok(rechecks >= 3);
+    const identity = hosted.status(identitySpace);
+    assert.equal(identity.state, "starting");
+    assert.equal(identity.reason, new ManagerUnitIdentityTimeout().message);
+    assert.equal(identity.exitsInARow, undefined);
+    assert.ok(typeof first.unitUnconfirmedSince === "number" && first.unitUnconfirmedSince >= before && first.unitUnconfirmedSince <= Date.now());
+    assert.equal(identity.unitUnconfirmedSince, first.unitUnconfirmedSince, "rechecks keep the initial failure time");
+    await assert.rejects(hosted.start(diskSpace), error => error === full);
+    const deadline = Date.now() + 15_000;
+    while ((preparations < 2 || hosted.status(diskSpace).state !== "restarting") && Date.now() < deadline) await pause(25);
+    assert.ok(preparations >= 2, "the disk-full attempt is automatically retried");
+    const disk = hosted.status(diskSpace);
+    assert.equal(disk.state, "restarting");
+    assert.equal(disk.exitsInARow, undefined);
+    assert.equal(disk.unitUnconfirmedSince, undefined);
+    assert.ok(diskFull.full());
+    const rows = { identity, disk };
+    console.log(`  COUNT pre_process_start_rows ${JSON.stringify(rows)}`);
+    assert.ok(first.state === "starting" && !first.pid);
+    // The unit later reports inactive. Adoption frees the retained unit, then starts again.
+    inactive = true;
+    await hosted.attachUnits();
+    await hosted.disconnect(identitySpace, { local: true });
+    assert.equal(hosted.status(identitySpace).state, "stopped");
+    assert.equal(hosted.status(identitySpace).unitUnconfirmedSince, undefined);
+    await hosted.disconnect(diskSpace, { local: true });
+    console.log("PASS unconfirmed unit keeps its first failure time across rechecks and clears it on removal");
+    console.log("PASS disk full keeps its existing reason and automatic retry without the unit signal");
+  } finally {
+    await hosted.close();
+    Object.assign(platformManagerHost, native);
+    removeMeshes([identitySpace, diskSpace]);
+    for (const space of [identitySpace, diskSpace]) rmSync(join(home, "daemon", spaceSegment(space)), { recursive: true, force: true });
+    rmSync(runtime, { recursive: true, force: true });
+  }
 }

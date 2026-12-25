@@ -105,7 +105,7 @@ Use `--detach` or `--on` to launch through a Manager. Managed terminal launches 
 
 ### Enable channels for your organization [#enable-channels-for-your-organization]
 
-Claude Code uses **Channels** to start a turn when an idle agent gets a Cotal message. If Channels are unavailable, Claude Code can still pick up messages during a turn.
+Claude Code uses **Channels** or its command module to start a turn when an idle managed agent gets a Cotal message. If Channels are unavailable, Claude Code 2.1.330 or later can use the module when modules are enabled on macOS or Linux.
 For claude.ai Team or Enterprise, ask an organization Owner to enable channels in
 [Organization settings > Claude Code > Channels](https://claude.ai/admin-settings/claude-code).
 An administrator can also set the following managed setting:
@@ -126,9 +126,9 @@ See [Claude Code channel controls](https://code.claude.com/docs/en/channels#ente
 
 <Callout type="warn" title="Check idle wake before unattended use">
 
-When Channels are blocked, hooks can still deliver queued messages during a turn. An incoming message cannot wake an idle managed session. A connected MCP server does not prove that idle wake works.
+When Channels are blocked, an attached command module wakes the idle session with a connector notice. The next prompt hook delivers the queued messages with their Cotal attribution. The notice is not recorded as the owner's words.
 
-Check the startup notice before leaving the agent unattended. A managed launch without idle wake reports `STARTUP_NOTICE` in the `cotal spawn` receipt, and `cotal ps` shows `no idle wake`. A `once` launch that needs idle wake is refused.
+A managed launch whose startup watch reports an input screen without Channels is refused when the command module cannot wake it. The refusal says whether Claude Code is older than 2.1.330, modules are off, or the seat is on Windows, and names the matching remedy. A watch still pending at the Manager's bound leaves the seat running and records that startup proof was not taken. A runtime that cannot report startup outcome skips this proof and records no startup diagnostics from it. Current identity-verified presence can still add live wake diagnostics to `ps` and `inspect`. `cotal ps --wide` labels the raw startup outcome and shows the Claude version, connector version, prompt match, and command-reader attachment. A `once` launch in Claude's terminal still requires Channels. A [structured session](#open-a-structured-session) does not use them.
 
 </Callout>
 
@@ -327,26 +327,42 @@ Native `--opt` values carry host-launch authority. See [Launch agents](launch-ag
 
 Cotal never accepts Claude's first-run style, login, or Bypass Permissions warning.
 Complete the first run yourself before using managed launches.
-Managed launches accept the selected workspace through Claude's native trust dialog.
+Managed launches in Claude's terminal accept the selected workspace through its native trust dialog.
 Review its hooks and settings before authorizing the launch.
 The direct foreground path leaves that dialog in your terminal.
 See [Startup confirmation](claude-connector-reference.mdx#startup-confirmation) for supported dialogs and failure bounds.
 
 ### Open a structured session
 
-Managed Claude Code sessions use an interactive terminal by default. On Linux with Claude Code 2.1.332 or later, when the session protocol matches, set `seat-mode=structured` to use the session controls instead:
+A structured session runs Claude Code without its terminal: Cotal and `claude` exchange JSON, so nothing waits at a startup dialog. It needs Claude Code 2.1.332 or a later 2.1 release.
+
+| System | Default | To choose the other one |
+| --- | --- | --- |
+| Windows | Structured | `--opt seat-mode=interactive` |
+| Linux | Interactive terminal | `--opt seat-mode=structured` |
+| macOS | Interactive terminal | Not available |
 
 ```bash
 cotal spawn --harness claude --detach --opt seat-mode=structured
 ```
 
-Trust the working directory in Claude Code and configure the provider on that machine before you launch. The structured seat does not answer setup dialogs or switch to the interactive mode if it cannot start.
+A launch in your own terminal, without `--detach` or `--on`, keeps Claude's terminal on every system. Sign in to Claude Code or configure its provider on that machine before you launch. A structured session does not switch to the interactive mode if it cannot start.
 
-Send text and images, stop a running turn, send words now in place of the running turn with `turn-now`, or answer an approval through the agent's session controls. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, resuming a saved conversation, or starting with a kickoff prompt, first command, or once task.
+Send text and images, stop a running turn, send words now in place of the running turn with `turn-now`, or answer an approval through the agent's session controls. It can start with a prompt, a once task, a copy of an earlier conversation (`--resume`), or on Linux a first command. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, and it takes no native option but `permission-mode`. On Windows it cannot sleep yet, and a seat that ended is not started again in the same conversation.
+
+#### The folder it starts in
+
+Claude Code asks whether you trust a folder before it runs the hooks and servers that folder brings. A structured session cannot show that question, so it starts only in a folder you have accepted in Claude Code before. Cotal reads that answer and never writes one.
+
+If there is no such answer for the folder, the launch is refused. Open Claude Code in that folder once, choose **Yes, I trust this folder**, then launch again. The answer must be for the folder the session starts in. Claude Code asks once for a whole repository and keeps the answer at its root, so start the session there. For a worktree, that is the main checkout. A folder inside starts only if Claude Code has an accepted answer for that folder itself.
+
+The launch is also refused when Cotal cannot read Claude Code's record. If you set `CLAUDE_CONFIG_DIR`, give it a full path: Claude Code looks for any other path in the session's own folder.
+
+Incoming messages use the structured seat's own prompt path. They do not use the interactive seat's Channel or command-reader startup proof.
 
 The owner can search the model aliases and effort levels that the running structured session reported at initialization with `model-choices`. Searching does not switch the model or start a turn. Launch policies that lock model switching also lock this search. Change the model or effort between turns. Leaving effort out of a model switch lets Claude Code choose the level.
 
-Structured sessions start in `default` permission mode. You can launch in `plan` mode with `--opt permission-mode=plan`. The launcher's `fixedOptions.permission-mode` controls which of those two values the owner may select later. If the launcher does not list values, the mode stays as launched. Approvals allow one tool call and do not update permission rules.
+Pass `--opt permission-mode=` with `default`, `acceptEdits`, `auto` or `plan` to choose how a structured session asks. Without it, a session you set to `seat-mode=structured` starts in `default`, and one that is structured because it runs on Windows asks for Auto, as a managed terminal does. If Claude Code then reports that it started in `default` instead, that one goes on in `default`, unless the launcher's policy leaves `default` out. Full access is refused: Claude Code asks you to accept it yourself, and there is no terminal to ask in. The launcher's `fixedOptions.permission-mode` controls which of the four values the owner may select later. If the launcher does not list values, the mode stays as launched. Approvals allow one tool call and do not update permission rules.
 
 On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP
 connection status and selected applied settings without starting a model turn. MCP rows can show the
@@ -586,8 +602,8 @@ An update refreshes existing plugins but preserves disabled ones.
 Inspect the launch error and manager log before retrying.
 Managed startup accepts only recognized trust and development-channel dialogs.
 First-run style, login, and bypass warnings need your own foreground confirmation.
-If Claude reaches neither the development-channels prompt nor its input screen, managed startup fails within the startup bound. `cotal spawn --detach` exits nonzero and reports the startup failure instead of offering an attach command for that seat.
-If Claude opens its input screen without the prompt, the seat stays running and the spawn receipt warns that mesh traffic cannot wake it while idle.
+If the startup watch fails before Claude reaches the development-channels prompt or its input screen, `cotal spawn --detach` exits nonzero and reports the startup failure instead of offering an attach command for that seat. If the watch is still pending at the Manager's bound, the seat stays running with pending startup diagnostics.
+If Claude opens its input screen without the prompt, the launch waits inside the existing startup bound for the command reader. It succeeds when the reader attaches and otherwise fails with a remedy.
 Use `--foreground` to handle a native dialog yourself.
 
 ### Managed settings refuse the plugin flag

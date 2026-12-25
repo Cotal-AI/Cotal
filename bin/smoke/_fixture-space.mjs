@@ -47,7 +47,7 @@ export async function createFixtureSpace({ root, machineHome, runtime, node, env
       try {
         const bearer = req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1];
         const { payload: { act } } = await jwtVerify(bearer, issuer.localKeySet(), { issuer: issuer.issuer, audience: space });
-        assert.ok(act.owner === owner && act.actor === 'upgrade_fixture' && act.lifecycleUid && act.credentialId && !act.view);
+        assert.ok(act.owner === owner && ['upgrade_fixture', 'second_worker'].includes(act.actor) && act.lifecycleUid && act.credentialId && !act.view);
         const token = await issuer.issue({ owner: act.owner, space, actor: act.actor, scope: act.scope, parent: act.parent,
           lifecycleUid: act.lifecycleUid, credentialId: act.credentialId, ttlSec: seatBearerSeconds });
         res.end(JSON.stringify({ token }));

@@ -1,7 +1,7 @@
 /** @module index */
-import "./process-rows.js";
+import { baseProcesses } from "./process-rows.js";
 import "./service-unit.js";
-import { registry, type Command } from "@cotal-ai/core";
+import { registry, type Command, type Extension } from "@cotal-ai/core";
 import {
   CommandFailure, credentialMintFlags, jsonFlag, plainFlag, presentationOf, spaceFlag, targetFlags, validateCredentialMintArguments, validateCredentialRevokeArguments,
   type CredentialAction,
@@ -446,8 +446,8 @@ const baseCommands: Command[] = [
     name: "doctor",
     group: "Mesh",
     summary: "credential-health diagnosis + repair - `doctor auth [--fix]` lists every local cred's state (healthy, near-expiry, expired or unbounded) and the native guidance for each finding",
-    examples: [{ command: "cotal doctor auth", note: "check the health of every local credential" }, { command: "cotal doctor auth --fix", note: "also ask the daemon to repair what it can" }],
-    positionals: "auth",
+    examples: [{ command: "cotal doctor", note: "check the health of every local credential" }, { command: "cotal doctor auth --fix", note: "also ask the daemon to repair what it can" }],
+    positionals: "[auth]",
     flagNames: ["space", "json", "plain"],
     flags: doctorFlags,
     outputs: ["json", "plain"],
@@ -833,7 +833,12 @@ const baseCommands: Command[] = [
 
 const credentialMintAction: CredentialAction = { kind: "credential-action", name: "mint", validate: validateCredentialMintArguments, run: mint };
 const credentialRevokeAction: CredentialAction = { kind: "credential-action", name: "revoke-credential", validate: validateCredentialRevokeArguments, run: revokeCredential };
-registry.register(...baseCommands, credentialMintAction, credentialRevokeAction);
+// The binary can load `repeated.ts` first and this module later. The entries registered then are these same
+// objects and stay as they are. One batch holds the others named here, so a name that is taken leaves none of
+// those behind. Some imported modules (the exec endpoint, the broker, the service unit, the space catalog)
+// register an entry of their own when they load, before this batch.
+const registered = new Set<Extension>(registry.all());
+registry.register(...[...baseCommands, ...baseProcesses, credentialMintAction, credentialRevokeAction].filter((entry) => !registered.has(entry)));
 registerConversationSignOut();
 
 export { runCli } from "./command.js";

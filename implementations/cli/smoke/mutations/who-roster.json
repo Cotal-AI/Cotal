@@ -164,8 +164,8 @@
       "file": "implementations/cli/src/repeated-commands.ts",
       "find": "  flags: whoamiFlags,\n  prepareMeshTarget: false,\n",
       "replace": "  flags: whoamiFlags,\n",
-      "expectRed": "whoami stays offline with a cached login and an uncached catalog",
-      "cell": "whoami stays offline with a cached login and an uncached catalog",
+      "expectRed": "whoami reads a catalog space without refreshing its catalog",
+      "cell": "whoami reads a catalog space without refreshing its catalog",
       "afterRestore": "pnpm --filter @cotal-ai/cli build"
     },
     {

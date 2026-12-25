@@ -670,8 +670,13 @@ proof: try {
       await until('signed invalid installer is ready', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
       await ui('click', 'restart-update');
     }
-    const refusal = control === 'interrupted' ? 'The download was interrupted.' : control === 'bad-signature' ? 'The downloaded update could not be verified.' : 'failed:';
-    await until(`${control} native refusal`, () => ui('text', 'settings-update-summary'), text => text.includes(refusal));
+    const refusal = {
+      'missing-signature': "Desktop update failed: Cotal couldn't read the update information for this release. Nothing was installed. It will retry at the next check.",
+      'bad-signature': 'The downloaded update could not be verified.',
+      interrupted: 'The download was interrupted.',
+      'install-error': "Desktop update failed: The downloaded update isn't a valid installer. Nothing was installed. It will retry at the next check.",
+    }[control];
+    await until(`${control} native refusal`, () => ui('text', 'settings-update-summary'), text => text === refusal);
     assert.equal(installed(), '0.164.8');
     const healthy = await call('daemon', 'status');
     assert.equal(healthy.ok, true);

@@ -173,10 +173,20 @@ test('setup owns task suppression without task termination and persists caller-r
   assert.match(hooks, /\$CotalFresh/);
   assert.match(hooks, /StrCpy \$CotalUpdateMode \$UpdateMode/);
   assert.match(hooks, /Another Cotal setup is running\.[\s\S]*Call CotalSetupRefused/);
-  assert.match(hooks, /\$\{If\} \$CotalUpdateMode = 1[\s\S]*nsis_tauri_utils::RunAsUser "\$INSTDIR\\cotal-desktop\.exe" "\$0"/);
+  assert.match(hooks, /\$\{If\} \$CotalUpdateMode = 1[\s\S]*nsis_tauri_utils::RunAsUser "\$INSTDIR\\cotal-desktop\.exe" "\$R0"/);
   assert.doesNotMatch(hooks.slice(0, hooks.indexOf('Function CotalSetupAbort')), /\$CotalCopying/);
   assert.match(helper, /'started-unconfirmed'/);
   for (const field of ['schema', 'outcome', 'code', 'message', 'activeAgents', 'fromVersion', 'toVersion', 'completedAt']) assert.ok(helper.includes(field));
+});
+
+test('setup never starts the app again with the argument that begins an update', () => {
+  execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/prepare-installer.mjs', import.meta.url))]);
+  const hooks = readText('hooks.nsh'), source = readText('installer.nsi');
+  const start = hooks.indexOf('Function CotalRelaunchArguments');
+  assert.match(hooks.slice(start, hooks.indexOf('FunctionEnd', start)), /\$\{GetOptions\} \$CMDLINE "\/ARGS" \$R0\n  \$\{If\} \$R0 S== "--update"\n    StrCpy \$R0 "--background"\n  \$\{EndIf\}/);
+  assert.equal((hooks + source).split('"/ARGS"').length, 2, 'only that function reads the arguments the app had');
+  assert.equal((hooks + source).split('Call CotalRelaunchArguments\n').length, 3, 'a refusal and a finished setup both use it');
+  assert.match(source, /Call CotalRelaunchArguments\n      Call CotalCloseSetupMutex\n      nsis_tauri_utils::RunAsUser "\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe" "\$R0"/);
 });
 
 test('helper exit diagnostics retain only 200 private-safe run summaries and preserve exit status', () => {
@@ -432,6 +442,18 @@ test('drain may end only the app window\'s own bridge children, never the servic
   assert.ok(order.every((at, index) => at > 0 && (index === 0 || at > order[index - 1])), `checks, then end, then wait, on one handle: ${order}`);
   assert.match(endBody, /\$creationTime\.ToString\(\) -cne \[string\]\$target\.birth\) \{ \$left \+= \[int\]\$target\.pid; continue \}/);
   assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','held','recover'\)/);
+});
+
+test('setup goes on when either the service record or its task is gone', () => {
+  const task = readText('service-task.ps1');
+  const owned = task.slice(task.indexOf('function Get-OwnedTask'), task.indexOf('\ntry {'));
+  const deletedTask = owned.indexOf('if ($tasks.Count -eq 0) { return $null }', owned.indexOf("Write-SetupStep 'receipt-read'"));
+  // The record is checked before the missing task is accepted, so a changed record still refuses.
+  assert.ok(owned.indexOf("throw 'The recorded task source changed.'") < deletedTask && deletedTask < owned.indexOf('$task = $tasks[0]'));
+  // A task of another program was set apart before, so an unrecorded one here starts this installation's app.
+  assert.ok(owned.indexOf('return @{foreign=$true') < owned.indexOf('if (!$recorded) { return Get-UnrecordedTask $tasks[0] }'));
+  const unrecorded = task.slice(task.indexOf('function Get-UnrecordedTask'), task.indexOf('function Get-OwnedTask'));
+  for (const check of ["Arguments -cne '--daemon'", '-cne $sid', 'LogonType -ne 3', 'RunLevel -ne 0']) assert.ok(unrecorded.includes(check), check);
 });
 
 test('close-app never refuses the update: a census or end failure is reported and the copy goes on', () => {

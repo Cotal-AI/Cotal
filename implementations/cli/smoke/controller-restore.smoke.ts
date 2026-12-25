@@ -11,7 +11,7 @@
 // started.
 import { strict as assert } from "node:assert";
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { brokerJetStreamBlock, type ParsedArgs } from "@cotal-ai/core";
@@ -43,6 +43,10 @@ async function check(name: string, condition: unknown): Promise<void> {
 }
 
 const sandbox = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-controller-restore-")));
+// A service refuses a program that other accounts can write, which is what a hosted runner's own Node is.
+const node = join(sandbox, "node");
+copyFileSync(process.execPath, node);
+chmodSync(node, 0o700);
 const previousHome = process.env.COTAL_HOME;
 process.env.COTAL_HOME = join(sandbox, "home");
 const server = "nats://127.0.0.1:4222";
@@ -60,9 +64,9 @@ function readyCut(name: string, brokerVersion?: string) {
   const fromConfig = join(control, "server.conf");
   const fromText = `listen: 127.0.0.1:4222\n${brokerJetStreamBlock(store, undefined, brokerVersion)}\n`;
   writeFileSync(fromConfig, fromText, { mode: 0o600 });
-  const options = { root, config: fromConfig, binary: process.execPath, server };
+  const options = { root, config: fromConfig, binary: node, server };
   const saved = serviceDefinitionStore(space).commit("stack-broker", undefined, { schemaVersion: 1, space, launch: { type: "adapter", adapter: "nats-broker", options }, readiness: { type: "adapter", timeoutMs: 30000 } })!;
-  const manager = serviceDefinitionStore(space).commit("stack-manager", undefined, { schemaVersion: 1, space, launch: { type: "process", executable: process.execPath, args: [], cwd: root }, readiness: { type: "process", timeoutMs: 30000 } })!;
+  const manager = serviceDefinitionStore(space).commit("stack-manager", undefined, { schemaVersion: 1, space, launch: { type: "process", executable: node, args: [], cwd: root }, readiness: { type: "process", timeoutMs: 30000 } })!;
   const member = (role: "broker" | "manager", revision: string) => ({ role, definition: `stack-${role}`, definitionRevision: revision, instanceId: randomUUID(), launchRequestId: randomUUID(), process: { pid: 2_147_483_647, token: "1" } });
   const binding = { stackOperationId: randomUUID(), brokerDefinitionRevision: saved.revision, members: [member("broker", saved.revision), member("manager", manager.revision)], manager: { instanceId: "manager-instance", epoch: 1, lifecycleUid: "manager-uid" } };
   const lock = acquireMaintenanceLock(root);

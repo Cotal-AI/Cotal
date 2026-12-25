@@ -157,7 +157,9 @@ fn end_installation_processes(directory: &std::path::Path) -> Result<usize, Stri
             .and_then(|_| std::fs::canonicalize(String::from_utf16_lossy(&buffer[..length as usize])).ok());
         let result = match image {
             Some(image) if image.starts_with(directory) => {
-                let stopped = unsafe { TerminateProcess(process, 1) }.is_ok() && unsafe { WaitForSingleObject(process, 10_000) } == WAIT_OBJECT_0;
+                // Windows refuses this for a process that is ending by itself, as a reader does once its app is gone, so only the wait counts.
+                unsafe { let _ = TerminateProcess(process, 1); }
+                let stopped = unsafe { WaitForSingleObject(process, 10_000) } == WAIT_OBJECT_0;
                 if stopped { ended += 1; Ok(()) } else { Err(format!("process {pid} of this installation did not end")) }
             }
             _ => Ok(()),

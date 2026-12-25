@@ -111,7 +111,7 @@ function render(): void {
     existing.toggleAttribute("data-progress-spinner", !control);
     return;
   }
-  status ??= Object.assign(document.createElement("p"), { className: "action-progress muted" });
+  status ??= Object.assign(document.createElement("p"), { id: "action-progress", className: "action-progress muted" });
   status.setAttribute("role", "status");
   status.setAttribute("data-action-progress", "");
   if (status.textContent !== pending.message) status.textContent = pending.message;
@@ -160,8 +160,9 @@ export async function showActionProgress<T>(message: string, run: () => Promise<
 
 export function hasPressedControl(): boolean { return pressed !== undefined; }
 
-/** Credit the next progress to `control` in place of the control that was pressed, when the pressed one is about to go. */
-export function creditPress(control: HTMLElement): void { pressed = control; }
+/** Credit the next progress to `control` in place of the control that was pressed, when the pressed one is about to go. With
+ *  none, the pending sentence carries the spinner itself. */
+export function creditPress(control: HTMLElement | undefined): void { pressed = control; }
 
 export function trackActionControls(): void {
   for (const event of ["click", "submit", "change", "keydown"]) document.addEventListener(event, rememberPress, true);

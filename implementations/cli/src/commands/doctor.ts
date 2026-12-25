@@ -135,9 +135,13 @@ interface RepairObservation {
   coordinationCleanup: "not-opened" | "confirmed" | "unconfirmed";
 }
 
+/** Bare `doctor` runs the check of `doctor auth`. A repair is asked for by name, with `doctor auth --fix`. A direct
+ *  caller can pass any value for `--fix`, and only `true` asks for a repair, so another one is refused. */
 export function validateDoctorArguments(args: ParsedArgs): void {
   presentationOf(args.values);
-  if (args.positionals.length !== 1 || args.positionals[0] !== "auth") throw new CommandFailure("refused", "USAGE_INVALID", "use doctor auth [--fix] [--space <space>] [--json|--plain]");
+  const { fix } = args.values;
+  const bare = args.positionals.length === 0 && !fix;
+  if ((fix !== undefined && typeof fix !== "boolean") || (!bare && (args.positionals.length !== 1 || args.positionals[0] !== "auth"))) throw new CommandFailure("refused", "USAGE_INVALID", "use doctor auth [--fix] [--space <space>] [--json|--plain]");
   const space = args.values.space;
   if (typeof space === "string") {
     try { spaceKey(space); } catch {

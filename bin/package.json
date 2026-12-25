@@ -1,6 +1,6 @@
 {
   "name": "cotal-ai",
-  "version": "0.224.3",
+  "version": "0.228.1",
   "description": "Cotal — lateral agent coordination over NATS. Run `npx cotal-ai` for the CLI.",
   "license": "Apache-2.0",
   "keywords": [
@@ -70,8 +70,8 @@
     "@cotal-ai/smoke-kit": "workspace:*",
     "@cotal-ai/web": "workspace:*",
     "@modelcontextprotocol/sdk": "1.29.0",
-    "@nats-io/jetstream": "3.4.0",
-    "@nats-io/transport-node": "3.4.0",
+    "@nats-io/jetstream": "3.5.0",
+    "@nats-io/transport-node": "3.5.0",
     "typescript": "^5.9.3"
   },
   "files": [

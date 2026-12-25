@@ -104,7 +104,7 @@ async function seedNpmConflict() {
   const putFirst = () => run("$p = [Environment]::GetEnvironmentVariable('Path', 'User'); [Environment]::SetEnvironmentVariable('Path', ($env:CODEX_SMOKE_PREFIX + ';' + $p), 'User')",
     { ...env, CODEX_SMOKE_PREFIX: prefix });
   putFirst();
-  const path = await windowsApplicationPath();
+  const { path } = windowsApplicationPath();
   const probeEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key.toUpperCase() !== "PATH"));
   const selected = run("(Get-Command codex).Source", { ...probeEnv, PATH: `${path.replace(/;+$/, "")};${bin}` }).trim();
   assert.ok(/\\npm\\/i.test(selected) && realpathSync.native(selected).toLowerCase().startsWith(`${realpathSync.native(prefix).toLowerCase()}\\`),
@@ -167,7 +167,7 @@ proof: try {
     assert.equal(dirname(dirname(dirname(selected.executable))), dirname(bin));
     assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "old Codex fixture");
     assert.equal(readFileSync(join(bin, "rg.exe"), "utf8"), "old ripgrep fixture");
-    const accountPath = await windowsApplicationPath();
+    const { path: accountPath } = windowsApplicationPath();
     console.log(`[Codex smoke] normal terminal selects ${resolveOnPath("codex", { ...env, PATH: accountPath }) ?? "nothing"}`);
     const replay = await request(census, "repeat separate installation", { replace: true, resume: true, completed: true });
     assert.equal(replay.at(-1)?.result?.app?.version, refused.result?.app?.version);
@@ -225,7 +225,7 @@ proof: try {
   delete process.env.COTAL_HOME;
   Object.assign(process.env, { LOCALAPPDATA: env.LOCALAPPDATA });
   delete process.env.COTAL_CODEX_BIN;
-  const path = await windowsApplicationPath();
+  const { path } = windowsApplicationPath();
   const lookup = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("COTAL_"))), PATH: path };
   assert.ok(resolveOnPath("codex", lookup)?.toLowerCase().startsWith(`${npm.prefix.toLowerCase()}\\`));
   const codex = join(bin, "codex.exe");

@@ -24,6 +24,8 @@ export interface Win32ProcessBinding {
   userSid(): string;
   /** One path's owner and access list, read on the entry itself without following a link. */
   securityInfo(path: string): import("./windows-writer-gap.js").WindowsSecurity;
+  /** The PATH Windows keeps for the computer and for this account, read where it is stored. */
+  accountPath(): { machine?: string; user?: string };
   /** Windows' system ID for this app's publisher, as hex, and its SystemIdentificationSource:
    *  0 none, 1 TPM, 2 UEFI, 3 registry. */
   systemId(): { id: string; source: number };
@@ -66,7 +68,7 @@ export function win32ProcessBinding(): Win32ProcessBinding {
 }
 
 function checkedBinding(loaded: unknown): Win32ProcessBinding {
-  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "securityInfo", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
+  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "securityInfo", "accountPath", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
     throw new Error("the shipped Windows creation identity binding is missing a reader");
   return loaded as Win32ProcessBinding;
 }
@@ -104,6 +106,11 @@ export function windowsHolderEvidence(pid: number): { boot: number; start: strin
   }, pid);
 }
 
+/** The PATH Windows keeps for the computer and for this account, each with the variables in it filled in. */
+export function windowsAccountPath(): { machine?: string; user?: string } {
+  return readWindowsBinding((binding) => binding.accountPath(), null);
+}
+
 /** A self-contained native call. Self-update runs it in a helper so npm can replace the addon.
  * The callback must close over no values and return JSON data. */
 export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A, helperMs = 5_000): T {
@@ -139,7 +146,8 @@ export function endProcessTreeWith(binding: Pick<Win32ProcessBinding, "creationT
   }
   if (tree === undefined) return false;
   try {
-    for (const member of [...tree].reverse()) if (!member.exited()) member.terminate();
+    // Windows refuses to end a process that is already ending, so what counts is whether it is gone below.
+    for (const member of [...tree].reverse()) try { if (!member.exited()) member.terminate(); } catch { continue; }
     const end = Date.now() + deadlineMs;
     while (!tree.every((member) => member.exited()) && Date.now() < end) pause(20);
     return tree.every((member) => member.exited());
