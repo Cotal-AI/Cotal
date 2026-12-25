@@ -363,7 +363,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     armUnobservedHandoff();
   };
 
-  const output = (d: string): void => {
+  proc.onData((d) => {
     term.write(d);
     diagnostic.push(d);
     if (early.length < MAX_FRAME_SIZE) {
@@ -374,8 +374,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
       for (const sock of socks) send(sock, { event: "output", sub, data: encoded });
     }
     if (confirmGate?.push(d)) proc.write("\r");
-  };
-  proc.onData(output);
+  });
   keepPtyRest(proc, note);
   proc.onExit(({ exitCode, signal }) => {
     markExited({ code: exitCode, ...(signal === undefined ? {} : { signal }) });
