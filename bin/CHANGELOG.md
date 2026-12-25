@@ -1,5 +1,35 @@
 # cotal-ai
 
+## 0.232.0
+
+### Patch Changes
+
+- e9fdbc0: Claude Code conversations can be listed and reopened on systems that give every user a private group, such as Ubuntu.
+  
+  Claude Code makes its project folder writable by the user's group there, and the launch refused every such folder. The Manager now applies the rule it has for other local folders: the user's own private group is accepted, read again for each launch. A folder its group can write is still refused when that group has another member or the folder has an extended access list. So is a folder of another owner, or one that every account can write. A refused launch says why, and for a refused list the Manager's log does. When an agent reopens its own conversation, the file of that conversation still has to be writable only by its user. A crashed agent still comes back only where its runtime can prove that the old run ended.
+- 3d71058: The first command on a new computer, and the first one after an upgrade, wait less for the built-in connectors. Cotal now installs all of them in one npm run and checks them in one step, where it used to run npm and start itself again for each connector. On a busy Linux server the first install takes about 8 seconds, down from about 29 in 0.224.5 (the smaller Claude connector is part of that).
+  
+  An install of the built-in connectors that fails or is interrupted now leaves the installed ones as they were. Pressing Ctrl-C during it ends the command, and the message says that the install was interrupted. Before, on Linux and macOS, the next command then refused and asked for `cotal ext seed --repair`. An `extensions` folder that is a symbolic link is refused before anything is installed, with what to do about it.
+- 8362dce: `cotal down --preserve-state` now undoes its cut when the connection or the sign-in is refused partway. Before, one unanswered sign-in exchange ended the command on the spot. It left the manager refusing work, the delivery daemon stopped and the maintenance lock behind. Now the delivery daemon runs again, and the refusal is reported under its code with exit 2 instead of exit 1. When the manager confirms that it does not hold the attempt, it works again and the cut record is removed. Otherwise the refusal names the retained cut, and the same command continues it. If the command cannot sign in for its last check, after the manager stopped, the result is partial (exit 4), and the same command finishes the cut.
+- d5d7b77: When `cotal daemon setup --space <s>` has installed the Cotal background service, the line above the sign-in approval now says that the service stays installed if you stop there. Before, a person who cancelled could read only that no sign-in was saved.
+- Updated dependencies [737ed99]
+- Updated dependencies [e9fdbc0]
+- Updated dependencies [3d71058]
+- Updated dependencies [cfb2fad]
+- Updated dependencies [8362dce]
+- Updated dependencies [3e6e932]
+  - @cotal-ai/core@0.232.0
+  - @cotal-ai/connector-core@0.232.0
+  - @cotal-ai/workspace@0.232.0
+  - @cotal-ai/manager@0.232.0
+  - @cotal-ai/cli@0.232.0
+  - @cotal-ai/runtime@0.232.0
+  - @cotal-ai/auth@0.232.0
+  - @cotal-ai/delivery@0.232.0
+  - @cotal-ai/registry@0.232.0
+  - @cotal-ai/owner-session@0.232.0
+  - @cotal-ai/seat@0.232.0
+
 ## 0.231.0
 
 ### Patch Changes
