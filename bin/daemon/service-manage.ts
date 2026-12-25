@@ -15,7 +15,7 @@ import { repairLockHeld, tryServiceAdmission, withServiceChange } from "./agent-
 import { openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { encode, type DaemonResponse } from "./protocol.js";
-import { applyUninstall, clearPersonStop, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, recordedUnit, restartWindowsInstalled } from "./install.js";
+import { applyUninstall, clearPersonStop, installationOwner, installedDaemon, installedDaemonIdentity, recordedUnit, restartWindowsInstalled } from "./install.js";
 import { installationRoot } from "./install-identity.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
@@ -445,8 +445,8 @@ async function restartChecked(paths: DaemonPaths, home: string | undefined, runn
 /** Compatibility entry for installers. The window request validator requires confirmation. */
 async function removeForInstaller(paths: DaemonPaths, home: string | undefined): Promise<{ state: "absent" | "kept" | "removed"; unit?: string; installed?: string }> {
   return withServiceChange(paths, async () => {
-    if (!preflightInstalledDaemon(paths, home)) return { state: "absent" };
-    const identity = installedDaemonIdentity(paths, home);
+    const identity = installedDaemon(paths, home);
+    if (!identity) return { state: "absent" };
     if (!identity.same) return { state: "kept", installed: identity.installed };
     const removed = await applyUninstall(paths, home);
     return { state: removed.state, unit: removed.unit };

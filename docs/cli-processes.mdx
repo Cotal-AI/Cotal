@@ -1705,8 +1705,9 @@ an installation record, `status` and `start` direct you to `cotal daemon install
 quote a path with spaces for PowerShell and Command Prompt. If a path needs PowerShell quoting,
 the remedy names PowerShell.
 Install refuses before preparing a task if its launch entry is missing or is not a file.
-Task lookup imports ScheduledTasks and Microsoft.PowerShell.Utility by name before querying the
-task and serializing its result, avoiding automatic module discovery for those commands.
+Task lookup asks the Task Scheduler interface for Cotal's own task, so it neither loads the
+ScheduledTasks module nor reads the other tasks on the computer. It imports Microsoft.PowerShell.Utility
+by name, avoiding automatic module discovery.
 The Windows ownership observer loads only the read-only task and recorded-source checks in its
 worker. It reads the current SID, source digest, registered action and principal afresh on each
 observation. It does not load CLI commands or Manager startup code, and its 65-second observation
