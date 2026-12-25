@@ -20,7 +20,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -240,11 +240,9 @@ async function stageSeededSet(
 
 function stagePublishedSet(packageRoot: string, version: string): StagedSet {
   const sourceDist = join(packageRoot, "dist");
-  const sourceCore = join(dirname(packageRoot), "core");
   for (const required of ["host.js", "host-worker.js", "index.js"]) {
     if (!existsSync(join(sourceDist, required))) throw new Error(`published Codex connector is missing dist/${required}`);
   }
-  if (!existsSync(join(sourceCore, "package.json"))) throw new Error("published Codex connector has no sibling @cotal-ai/core package");
   const verDir = join(setsDir, version);
   const setRoot = join(verDir, "cotal");
   const extDir = join(setRoot, "extensions");
@@ -253,7 +251,8 @@ function stagePublishedSet(packageRoot: string, version: string): StagedSet {
   mkdirSync(pkgDir, { recursive: true, mode: 0o700 });
   cpSync(sourceDist, join(pkgDir, "dist"), { recursive: true });
   copyFileSync(join(packageRoot, "package.json"), join(pkgDir, "package.json"));
-  symlinkSync(sourceCore, join(scopeDir, "core"));
+  // Only index.js externalizes core; bind its descriptor registration into the Manager's current registry.
+  symlinkSync(join(repo, "packages", "core"), join(scopeDir, "core"));
   writeFileSync(join(extDir, "extensions.json"), JSON.stringify({ extensions: [{
     pkg: "@cotal-ai/connector-codex", version, source: "seeded", commands: [],
     provides: [{ kind: "connector", name: "codex" }],
@@ -400,6 +399,12 @@ async function commandState(mesh: Mesh, row: Presence, id: string | undefined): 
   } catch (error) { return `threw:${(error as Error).message}`; }
 }
 
+async function finalCommandState(mesh: Mesh, row: Presence, id: string | undefined, ms = 15_000): Promise<string> {
+  let state = await commandState(mesh, row, id);
+  for (const end = Date.now() + ms; (state === "queued" || state === "taken") && Date.now() < end; state = await commandState(mesh, row, id)) await wait(50);
+  return state;
+}
+
 async function setOption(mesh: Mesh, row: Presence, id: string, value: string): Promise<string> {
   const principal = commandPrincipal(row);
   if (!principal) return "unaddressable";
@@ -410,13 +415,15 @@ async function setOption(mesh: Mesh, row: Presence, id: string, value: string): 
   } catch (error) { return `threw:${(error as Error).message}`; }
 }
 
-async function readOptions(mesh: Mesh, row: Presence): Promise<string> {
+async function readOption(mesh: Mesh, row: Presence, id: string): Promise<{ verdict: string; value?: string | boolean; unsettled?: string | boolean }> {
   const principal = commandPrincipal(row);
-  if (!principal) return "unaddressable";
+  if (!principal) return { verdict: "unaddressable" };
   try {
     const reply = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "options", authority: "owner", args: {}, deadlineMs: 15_000 });
-    return reply.ok ? "ok" : `${reply.error.code}/${reply.error.outcome ?? "-"}`;
-  } catch (error) { return `threw:${(error as Error).message}`; }
+    if (!reply.ok) return { verdict: `${reply.error.code}/${reply.error.outcome ?? "-"}` };
+    const option = (reply.data as { options?: Array<{ id: string; value: string | boolean; unsettled?: string | boolean }> }).options?.find((entry) => entry.id === id);
+    return { verdict: "ok", ...(option ? { value: option.value, ...(option.unsettled !== undefined ? { unsettled: option.unsettled } : {}) } : {}) };
+  } catch (error) { return { verdict: `threw:${(error as Error).message}` }; }
 }
 
 type ToolAnswer = { tool?: string; http?: number; text?: string };
@@ -689,32 +696,52 @@ try {
     const permissionRow = rosterRow(mesh, seat);
     const firstSetting = permissionRow ? await setOption(mesh, permissionRow, "sandbox", "read-only") : "unaddressable";
     const secondSetting = permissionRow ? await setOption(mesh, permissionRow, "sandbox", "workspace-write") : "unaddressable";
-    const settingsRead = permissionRow ? await readOptions(mesh, permissionRow) : "unaddressable";
+    const settingsRead = permissionRow ? await readOption(mesh, permissionRow, "sandbox") : { verdict: "unaddressable" };
     const firstPermission = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
-    const firstPermissionState = permissionRow !== undefined && firstPermission.id !== undefined
-      ? await until(async () => await commandState(mesh, permissionRow, firstPermission.id) === "started", 15_000)
-      : false;
+    const firstPermissionState = permissionRow ? await finalCommandState(mesh, permissionRow, firstPermission.id) : "unaddressable";
     const secondPermission = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy never") : { label: "unaddressable" };
-    const secondPermissionState = permissionRow !== undefined && secondPermission.id !== undefined
-      ? await until(async () => await commandState(mesh, permissionRow, secondPermission.id) === "started", 15_000)
-      : false;
+    const secondPermissionState = permissionRow ? await finalCommandState(mesh, permissionRow, secondPermission.id) : "unaddressable";
+    const permissionRead = permissionRow ? await readOption(mesh, permissionRow, "approval-policy") : { verdict: "unaddressable" };
     writeFileSync(settingsHold, "hold");
-    const ambiguousSetting = permissionRow ? await setOption(mesh, permissionRow, "collaboration-mode", "plan") : "unaddressable";
+    rmSync(settingsApplied, { force: true });
+    const ambiguousSettingPromise = permissionRow ? setOption(mesh, permissionRow, "sandbox", "read-only") : Promise.resolve("unaddressable");
+    await until(() => existsSync(settingsApplied), 5_000);
+    const ambiguousSetting = await ambiguousSettingPromise;
+    const ambiguousSettingSecond = permissionRow ? await setOption(mesh, permissionRow, "sandbox", "workspace-write") : "unaddressable";
     rmSync(settingsHold, { force: true });
-    const ambiguousSecond = permissionRow ? await setOption(mesh, permissionRow, "collaboration-mode", "default") : "unaddressable";
+    writeFileSync(settingsHold, "hold");
+    rmSync(settingsApplied, { force: true });
+    const ambiguousPermission = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
+    await until(() => existsSync(settingsApplied), 5_000);
+    const ambiguousPermissionState = permissionRow ? await finalCommandState(mesh, permissionRow, ambiguousPermission.id) : "unaddressable";
+    rmSync(settingsHold, { force: true });
+    const ambiguousPermissionSecond = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy never") : { label: "unaddressable" };
+    const ambiguousPermissionSecondState = permissionRow ? await finalCommandState(mesh, permissionRow, ambiguousPermissionSecond.id) : "unaddressable";
+    const afterAmbiguous = rosterRow(mesh, seat);
+    const afterMarker = `older-host-after-ambiguous-${randomUUID().slice(0, 8)}`;
+    if (afterAmbiguous) await mesh.peer.unicastAttributed(afterAmbiguous.card.id, afterMarker);
+    const afterTurnStarted = await until(() => countDelivered(afterMarker) === 1, 15_000);
     const facts = { swap, beforeVersion, afterVersion, status: rosterRow(mesh, seat)?.status ?? "none",
-      sourceHostSha256, launchedHostSha256, sourceWorkerSha256, launchedWorkerSha256, marker, turnStarted,
+      descriptorCore: "current", sourceHostSha256, launchedHostSha256, sourceWorkerSha256, launchedWorkerSha256, marker, turnStarted,
       firstSetting, secondSetting, settingsRead, firstPermission: firstPermission.label, firstPermissionState,
-      secondPermission: secondPermission.label, secondPermissionState, ambiguousSetting, ambiguousSecond };
+      secondPermission: secondPermission.label, secondPermissionState, permissionRead,
+      ambiguousSetting, ambiguousSettingSecond, ambiguousPermission: ambiguousPermission.label, ambiguousPermissionState,
+      ambiguousPermissionSecond: ambiguousPermissionSecond.label, ambiguousPermissionSecondState,
+      noHoldCondition: afterAmbiguous?.condition?.source !== "permission-write-unresolved", afterMarker, afterTurnStarted };
     if (observeOlderHost) console.log(`OBS G1 ${JSON.stringify(facts)}`);
     else check("published-older-host-upgrades-to-current-worker",
       swap?.ok === true && swap.version === V2 && beforeVersion?.version === V1
       && afterVersion?.version === V2 && facts.status === "idle"
       && sourceHostSha256 === launchedHostSha256 && sourceWorkerSha256 === launchedWorkerSha256
-      && turnStarted && firstSetting === "ok" && secondSetting === "ok" && settingsRead === "ok"
-      && firstPermission.label === "queued" && firstPermissionState
-      && secondPermission.label === "queued" && secondPermissionState
-      && ambiguousSetting === "internal/unknown" && ambiguousSecond === "failed-precondition/not-executed", JSON.stringify(facts));
+      && turnStarted && firstSetting === "ok" && secondSetting === "ok"
+      && settingsRead.verdict === "ok" && settingsRead.value === "workspace-write" && settingsRead.unsettled === undefined
+      && firstPermission.label === "queued" && firstPermissionState === "started"
+      && secondPermission.label === "queued" && secondPermissionState === "started"
+      && permissionRead.verdict === "ok" && permissionRead.value === "never" && permissionRead.unsettled === undefined
+      && ambiguousSetting === "internal/unknown" && ambiguousSettingSecond === "failed-precondition/not-executed"
+      && ambiguousPermission.label === "queued" && ambiguousPermissionState === "unknown/internal"
+      && ambiguousPermissionSecond.label === "queued" && ambiguousPermissionSecondState === "refused/failed-precondition"
+      && facts.noHoldCondition && afterTurnStarted, JSON.stringify(facts));
     console.log("OLDER HOST MODE: cells 1-8 NOT RUN");
   } else {
     // Release custody from V1 Manager and start the real V2 CandidateManager in its own Node process.

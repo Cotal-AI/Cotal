@@ -290,7 +290,11 @@ function updateSettings(id, params) {
   if (SETTINGS_APPLIED) writeFileSync(SETTINGS_APPLIED, JSON.stringify(params ?? {}));
   const answer = () => {
     reply(id, {});
-    notify("thread/settings/updated", { threadId: THREAD, threadSettings: { model: params?.model ?? "fake-model", effort: params?.effort ?? null } });
+    notify("thread/settings/updated", { threadId: THREAD, threadSettings: {
+      model: params?.model ?? "fake-model", effort: params?.effort ?? null,
+      ...(params?.approvalPolicy !== undefined ? { approvalPolicy: params.approvalPolicy } : {}),
+      ...(params?.sandboxPolicy !== undefined ? { sandboxPolicy: params.sandboxPolicy } : {}),
+    } });
   };
   if (!SETTINGS_HOLD || !existsSync(SETTINGS_HOLD)) return answer();
   const wait = setInterval(() => {
