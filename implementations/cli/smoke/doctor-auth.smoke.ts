@@ -36,9 +36,10 @@ import {
   revokeAccountUser,
 } from "@cotal-ai/core";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { agentCredsDir, authDir, brokerAuthPath, isCommandFailure, readRenewalRecord, recordMesh, removeMesh, saveSpaceAuth, spaceAccountPath, spaceMaterialDir, userAuthStateDir, type CommandFailure } from "@cotal-ai/workspace";
+import { agentCredsDir, authDir, brokerAuthPath, isCommandFailure, isMeshRegistryError, meshFile, readRenewalRecord, recordMesh, removeMesh, saveSpaceAuth, spaceAccountPath, spaceMaterialDir, userAuthStateDir, type CommandFailure } from "@cotal-ai/workspace";
 import { doctor } from "../src/commands/doctor.js";
 import { credentialExportStore, recordCredentialExport } from "../src/lib/credential-exports.js";
+import { registryFailure } from "../src/lib/registry-errors.js";
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
@@ -368,6 +369,16 @@ try {
     assert.equal((await refusal({}, ["auth"])).code, "SCHEMA_INVALID", "so does a damaged broker record, which every space here needs");
     writeFileSync(broker, brokerBytes, { mode: 0o600 });
     assert.deepEqual((await refusal({}, ["auth"])).target, { root, space: null, candidates: [SPACE, beside, "open-third"] }, "control: without it the three spaces are named");
+    // So does a damaged registration: the spaces cannot be counted, and the CLI reports the file as SCHEMA_INVALID.
+    const registration = meshFile(beside), registrationBytes = readFileSync(registration);
+    writeFileSync(registration, "{", { mode: 0o600 });
+    for (const values of [{}, { space: beside }] as Record<string, string>[]) {
+      const damaged: unknown = await refusal(values, ["auth"]).catch((error: unknown) => error);
+      assert.ok(isMeshRegistryError(damaged), "a damaged registration refuses with and without --space");
+      const shown = registryFailure(damaged);
+      assert.deepEqual([shown.code, shown.target], ["SCHEMA_INVALID", { file: registration }], "and the refusal names its file");
+    }
+    writeFileSync(registration, registrationBytes, { mode: 0o600 });
     for (const space of [beside, "open-third"]) removeMesh(space);
 
     // The older layout keeps one space's trust in a single file. That file is no damage to a space it does not name.

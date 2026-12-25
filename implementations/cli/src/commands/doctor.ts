@@ -166,8 +166,9 @@ function refuseSeveralSpaces(root: string, spaces: string[], values: FlagValues<
 
 const openSpaces = (meshes: ReturnType<typeof meshesForRoot>): string[] => meshes.filter((entry) => entry.mode === "open").map((entry) => entry.space);
 
-/** The space recorded as open at this root, in its stack journal or registration. Missing signing
- *  trust alone is never read as an open space. */
+/** The space recorded as open at this root, in its stack journal or registration. A registration
+ *  with no origin was written before origins were recorded and counts like any other. Missing
+ *  signing trust alone is never read as an open space. */
 function recordedOpenSpace(root: string, trusted: string | undefined, values: FlagValues<typeof doctorFlags>, cwd?: string): { root: string; space: string; checked: boolean } | undefined {
   const stack = readStackJournal(root)?.journal, space = values.space ?? trusted;
   // Bare, the scope is the one space registered at this root, not a selection made for other
