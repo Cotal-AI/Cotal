@@ -298,11 +298,10 @@ export function readLine(sock: Socket, timeoutMs: number): Promise<string> {
 
 const DAEMON_CLOSED = "daemon closed the connection without a reply";
 const DAEMON_CLOSED_SIGN_IN = "the daemon closed the connection before the sign-in finished";
-/** The daemon's end of a verified connection went away before it answered: it stopped or was killed.
- *  macOS can report a write to such a connection as ENOTCONN. */
+/** The daemon's end of a verified connection went away before it answered: it stopped or was killed. */
 export function daemonConnectionLost(error: unknown): boolean {
   return error instanceof Error && !(error instanceof EndpointRefusal) && (
-    error.message === DAEMON_CLOSED || error.message === DAEMON_CLOSED_SIGN_IN || ["ECONNRESET", "EPIPE", "ENOTCONN"].includes((error as NodeJS.ErrnoException).code ?? ""));
+    error.message === DAEMON_CLOSED || error.message === DAEMON_CLOSED_SIGN_IN || ["ECONNRESET", "EPIPE"].includes((error as NodeJS.ErrnoException).code ?? ""));
 }
 
 /** The only replies `queryDaemon` sees: it sends status (or a raw contract probe), never login-start,
