@@ -50,7 +50,8 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   while a write that never answers keeps the old connector version visible. Before handoff completes,
   the replacement must have its `agent` endpoint accepted by the broker, so owner commands do not
   cross into a connected worker that is not serving them yet. A runtime held for recovery from an
-  unresolved permission write keeps its waiting status and failed condition through an upgrade or rollback.
+  unresolved permission write keeps its waiting status, failed condition, and old connector version.
+  It defers live connector upgrades until the runtime is deliberately stopped and relaunched.
   An older host that cannot report this runtime-local decision publishes the replacement worker's ordinary idle status.
   An upgraded worker cannot learn a permission write's late answer or recovery hold from that host.
   A write whose result is unknown stays unsettled until the seat is relaunched.

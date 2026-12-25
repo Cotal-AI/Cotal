@@ -1344,7 +1344,7 @@ try {
       );
     }
 
-    // Cell 8: the host's runtime-local permission hold survives worker cutover and rollback.
+    // Cell 8: unresolved permission writes defer cutover; a recovery hold keeps the old worker visible.
     if (activeControl) {
       const setRow = rosterRow(mesh, seat);
       const setAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;

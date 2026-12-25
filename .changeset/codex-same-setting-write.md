@@ -3,4 +3,4 @@
 "@cotal-ai/connector-core": patch
 ---
 
-Codex permission commands now keep every answered write error unresolved until runtime replacement, refuse unsent changes with their original error code, defer live connector upgrades until admitted setting writes settle, and hold a runtime whose app-server exits before a sent write settles.
+Codex permission writes now keep every answered post-send error unresolved until runtime replacement, preserve set-option refusal codes for unsent changes, report taken permissions commands as refused, defer live connector upgrades until admitted setting writes settle, and hold a runtime whose app-server exits before a sent write settles.
