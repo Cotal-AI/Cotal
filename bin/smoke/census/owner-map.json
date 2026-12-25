@@ -2144,6 +2144,7 @@
   "cli:service-endpoint grant": "current:service-endpoint grant",
   "cli:service-endpoint revoke": "current:service-endpoint revoke",
   "env:COTAL_PI_SUPERVISED_CWD": "internal:managed Pi launch marker for native project-trust handling",
+  "env:COTAL_SEAT_CWD": "internal:handoff between a Cotal process and the child it starts",
   "auth-http:/managed-lifecycle/activate": "internal:loopback host action activating the manager's allocated lifecycle",
   "ep:manager:spawn.join": "current:endpoint invoke --args",
   "ep:manager:spawn.callerAcl": "current:endpoint invoke --args",

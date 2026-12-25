@@ -25,6 +25,7 @@ import { darwinLaunchdJob, type DarwinLaunchdLookup } from "@cotal-ai/seat";
 import { CommandFailure, logicalExecutionEntry } from "@cotal-ai/workspace";
 import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
+import { stopIncomplete } from "./install-native-run.js";
 
 const LAUNCHCTL = "/bin/launchctl";
 /** `launchctl print`'s exit status when the domain has no service with that label. */
@@ -256,15 +257,23 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
       else step(["bootstrap", `gui/${id}`, receipt.unitPath]);
     },
     async stop(receipt: UnitReceipt) {
+      this.prepareStop(receipt);
+      await this.finishStop(receipt);
+    },
+    prepareStop(receipt: UnitReceipt) {
       const id = uid();
       owned(receipt);
-      step(["disable", `gui/${id}/${receipt.unit}`]);
-      if (!this.isEnabled!(receipt)) {
-        try { if (owned(receipt)) step(["bootout", `gui/${id}/${receipt.unit}`]); }
-        catch (error) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `automatic start is already off for ${receipt.unit}, and the job did not unload. Start it again with \`cotal daemon start\` to turn automatic start back on.`, { cause: error }); }
-        return;
-      }
-      throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `launchd did not confirm ${receipt.unit} disabled; the job was not unloaded`);
+      try { step(["disable", `gui/${id}/${receipt.unit}`]); }
+      catch (error) { throw stopIncomplete("STOP_DISABLE_FAILED", "unknown", receipt.unit, error); }
+      let enabled: boolean;
+      try { enabled = this.isEnabled!(receipt); }
+      catch (error) { throw stopIncomplete("STOP_DISABLE_UNCONFIRMED", "unknown", receipt.unit, error); }
+      if (enabled) throw stopIncomplete("STOP_DISABLE_UNCONFIRMED", "on", receipt.unit);
+    },
+    async finishStop(receipt: UnitReceipt) {
+      const id = uid();
+      try { if (owned(receipt)) step(["bootout", `gui/${id}/${receipt.unit}`]); }
+      catch (error) { throw stopIncomplete("STOP_END_UNCONFIRMED", "off", receipt.unit, error); }
     },
     restart(receipt: UnitReceipt, reload = false) {
       const id = uid();

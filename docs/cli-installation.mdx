@@ -215,6 +215,8 @@ that daemon.
 An answering daemon without an active automatic schedule is reported separately. The preference stays saved;
 the command installs and starts nothing.
 The scheduler preserves a damaged attempt record in `update-attempt.json.corrupt.<id>` and schedules a retry.
+If the extensions inventory is damaged, an automatic update can preserve it and rebuild the built-in inventory on a separate connector copy. Any third-party extensions recorded only in the damaged file must be added again.
+If the inventory cannot be read at all and no newer release is waiting, `cotal daemon status` says so and nothing is changed.
 After a failed installation, automatic updates wait before trying again. After two failures
 for the same release, automatic installation waits for a newer release or a manual update.
 An automatic attempt that stops on a refusal only a person can clear, such as a damaged mesh record,
@@ -254,8 +256,10 @@ notices tell you to restart the computer or run `cotal update`. A successful man
 that attempt's pause. A later boot permits the existing interrupted-update recovery before another
 automatic attempt. Boot identity uses the OS-loader sequence, not the wall clock.
 
-The desktop app's bundled runtime never runs npm updates. In a configured updater build,
-**Install updates automatically** uses the same saved preference as `cotal update --auto`.
+The desktop app's bundled runtime never runs npm updates, and `cotal daemon status` shows
+`set in Cotal Desktop` for its automatic updates. In a configured updater build on macOS and Windows,
+**Install updates automatically** uses the same saved preference as `cotal update --auto`. A Linux
+package keeps its own setting, so there `cotal update --auto` points to the app's Settings.
 A macOS or Windows build without an updater key checks GitHub Releases at launch and while the app
 runs, even when the background service is stopped. **Download update** opens the installer for this
 computer. Settings keeps **Notify me about updates** and **Check now**. Configured macOS and Windows builds
@@ -266,9 +270,10 @@ choose **Restart to update**. These buttons also work with **Install updates aut
 Automatic updates still run with all windows hidden. Sign-in, setup and connection operations hold
 that work back. If you opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
 On Windows, if running agents block an automatic update, Cotal tries again once the last agent has ended and all windows are hidden.
+If a program from the Cotal folder is still open, for example an editor that runs Cotal, the update waits until it has closed.
 The app relaunches after replacement. It shows **Restarting the background service**, then names
 the spaces that are starting. The update continues on its own. If a space fails to start, choose
-**Repair** to check what failed. Linux deb/rpm builds still use the [package installer](computers.mdx).
+**Repair** to check what failed. Linux packages from 0.224.7 update themselves through the package manager, as described below.
 There is no automatic rollback.
 The app does not change a separately installed command line.
 
@@ -377,7 +382,7 @@ that it couldn’t check the updater. A Linux app runtime without that updater s
 
 A Linux app package installed before it carried the system updater cannot update itself: Settings says this build cannot update
 itself, and `cotal update --self` refuses and changes nothing. Install the newest Cotal package once yourself, with
-`sudo apt install ./<file>.deb` or `sudo dnf install ./<file>.rpm`. If that package carries the updater, installing it turns on
+`sudo apt install ./<file>.deb` or `sudo dnf install ./<file>.rpm`. Packages from 0.224.7 carry the updater, and installing one turns on
 a daily system timer. From then on, updates install automatically by default, whether or not the app is open. On an RPM system,
 this also needs `dnf` to resolve to `dnf5` and report a DNF5 version (see below). The timer runs once a day, up to an hour after
 midnight at random, and a run missed while the computer was off happens when it starts again. An administrator's mask on the

@@ -27,7 +27,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registry, type Command, type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
 import { systemdUserUnitDirectory } from "@cotal-ai/cli/service-systemd";
-import { CommandFailure, logicalExecutionEntry, codeSpan, homeCotalDir, keptCatalogCredentials, jsonFlag, plainFlag, presentationOf, recordOperationContext, renderReport, writeResult, type Report } from "@cotal-ai/workspace";
+import { CommandFailure, logicalExecutionEntry, codeSpan, homeCotalDir, inputDisabledByFlag, keptCatalogCredentials, jsonFlag, oneLine, plainFlag, presentationOf, recordOperationContext, renderReport, untilInputEnds, writeResult, type Report } from "@cotal-ai/workspace";
 import { cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resolveDiscoveryLogin } from "@cotal-ai/workspace";
 import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@cotal-ai/auth";
 import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, linuxDaemonRuntimeChoice, type DaemonPaths } from "./endpoint.js";
@@ -37,9 +37,10 @@ import { CHOOSE_ACCOUNT, loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { confirmStart, watchStartExit } from "./start-confirmation.js";
 import { holdStopRequests } from "./stop-requests.js";
+import { holdUpdateForRetainStop } from "./retain-admission.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation, runningHeldSentence } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
-import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstallFrom, planUninstall, planUninstallCommand, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
+import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstallFrom, planUninstall, planUninstallCommand, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, serviceToStop, startInstalled, stopInstalled } from "./install.js";
 import { recoveryHomeAbsent, refuseHome, snapshotHome, verifyStartingLinuxServiceNode } from "./install-service-node.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
@@ -49,8 +50,9 @@ import { daemonCommandCopy, daemonEndpointFailure, daemonServiceRequirement, mis
 import { forgetHostedManagerIntents } from "./manager.js";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
-import { isDaemonSpaceName, SPACE_PATTERN } from "./protocol.js";
+import { DISCONNECT_REVIEW_OLD_SERVICE, isDaemonSpaceName, SPACE_PATTERN, type ServiceDisconnectReview } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
+import { stoppedMacDaemonFailure } from "./stopped-mac-daemon.js";
 import { readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { readWorkerStartup, recordWorkerStartup, WorkerLaunchFailure } from "./worker-startup-report.js";
 import type { DaemonPeerLifetime } from "./lifetime.js";
@@ -69,6 +71,7 @@ const daemonFlags = [
   { name: "daemon-home", type: "string", value: "<abs dir>", completion: "files", description: "run or reach the daemon whose state lives in this separate absolute directory, not the Cotal home. Use mode 0700 and your own account as owner on POSIX. On Windows, use an ACL that grants access only to you, SYSTEM or Administrators, with one of those as owner. Without this flag, use the default daemon in the Cotal home." },
   { name: "refresh", type: "boolean", description: "spaces: refresh catalogs through the daemon-held sign-in" },
   { name: "dry-run", type: "boolean", description: "install, uninstall, stop: report the service it would write, remove or stop, and change nothing" },
+  { name: "stop-agents", type: "boolean", description: "service-disconnect: show the agents that will stop and remove the space without prompting" },
   { name: "yes", type: "boolean", short: "y", description: "uninstall: confirm in a script. stop: confirm stopping whatever is running, including agents and a Manager that is still starting. repair --apply: approve every step that asks: moving the service from another Cotal installation, starting a stopped service, removing an old registration, replacing this computer's registration, and giving your account access again to one of Cotal's files" },
   { name: "apply", type: "string", value: "<digest>", description: "repair: run the plan with this digest, as `cotal daemon repair` printed it" },
   { name: "wait", type: "string", value: "<seconds>", description: "setup --no-manager only: how long to wait for machine approval (default 900, 0 reports what it reached)" },
@@ -165,7 +168,7 @@ function statusView(s: DaemonStatus & { heldAgents: HeldAgents }): Report {
     ...(s.runtimeNotice ? [{ title: "Service runtime", blocks: [{ kind: "lines" as const, lines: [s.runtimeNotice] }] }] : []),
     ...(s.vitals ? [{ title: "Computer vitals", blocks: [{ kind: "fields" as const, rows: [["Sampled", s.vitals.sampledAt], ["CPU", `${s.vitals.cpu.logicalCount} logical, ${s.vitals.cpu.utilisationPercent.toFixed(1)}% over ${s.vitals.cpu.intervalMs}ms`], ...(s.vitals.cpu.load1 !== undefined ? [["Load (1/5/15m)", `${s.vitals.cpu.load1} / ${s.vitals.cpu.load5} / ${s.vitals.cpu.load15}`]] : []), ["Memory", capacityText(s.vitals.memory.totalBytes, s.vitals.memory.availableBytes)], ["System uptime", uptimeText(s.vitals.uptimeSeconds)], ...s.vitals.filesystems.map(fs => [fs.mount, capacityText(fs.totalBytes, fs.freeBytes)])] as [string, string][] }] }] : []),
     ...(s.vitalsError ? [{ title: "Computer vitals error", blocks: [{ kind: "lines" as const, lines: [s.vitalsError] }] }] : []),
-    ...(s.update ? [{ title: "Updates", blocks: [{ kind: "fields" as const, rows: [["Current", s.update.current], ["Latest seen", s.update.latest ?? "unknown"], ["Last check", s.update.lastCheck ?? "not checked"], ["Automatic updates", s.update.automatic ? "on" : "off"], ["Last result", s.update.lastResult], ["Failures", String(s.update.failures)], ...(s.update.fallback ? [["Release that did not start", `${s.update.fallback.version}: ${s.update.fallback.reason}. Its error text is in the service log (journalctl --user -u cotal-daemon on Linux, daemon.log in the daemon folder on macOS)`]] as [string, string][] : []), ["Next attempt", s.update.nextAttempt ?? "none"]] as [string, string][] }] }] : []),
+    ...(s.update ? [{ title: "Updates", blocks: [{ kind: "fields" as const, rows: [["Current", s.update.current], ["Latest seen", s.update.latest ?? "unknown"], ["Last check", s.update.lastCheck ?? "not checked"], ["Automatic updates", s.update.automatic ? "on" : s.update.channel === "desktop" ? "set in Cotal Desktop" : "off"], ["Last result", s.update.lastResult], ["Failures", String(s.update.failures)], ...(s.update.fallback ? [["Release that did not start", `${s.update.fallback.version}: ${s.update.fallback.reason}. Its error text is in the service log (journalctl --user -u cotal-daemon on Linux, daemon.log in the daemon folder on macOS)`]] as [string, string][] : []), ["Next attempt", s.update.nextAttempt ?? "none"]] as [string, string][] }] }] : []),
     ...(s.account ? (s.account.accounts?.length ? s.account.accounts : [s.account]).map(account => ({ title: `Account computer${account.machineId ? `: ${account.machineId}` : ""}`, blocks: [{ kind: "fields" as const, rows: [["Computer", account.machineId ?? "not registered"], ["Mode", account.mode], ["Host support", account.hostSupport], ["Last registration", account.lastRegistration ?? "none"], ["Desired revision", String(account.desiredRevision ?? "unknown")], ...(account.message ? [["Next", account.message]] : []), ...(account.spaces.some(space => space.lastRefusal === "no available application") ? [["Next", `Install an agent application, then run \`cotal daemon setup${(s.account?.accounts?.length ?? 0) > 1 && account.idpUrl ? ` --idp ${account.idpUrl}` : ""}\` again in a terminal that finds it.`]] : []), ...account.spaces.map((space) => [space.space, `${space.desired ? "desired" : "connected here, not in the account's list"}: ${space.observed}${space.lastRefusal ? ` (${space.lastRefusal})` : ""}${space.custodyRecovery ? "; open the app and choose Move to this account to confirm moving this connection" : ""}${space.machineService === "approval-pending" ? "; machine status service waits for the space owner's approval" : space.machineService ? `; machine status service ${space.machineService}` : ""}`])] as [string, string][] }] })) : []),
     ...(held ? [{ title: "Agents without a Manager (all spaces on this computer)", blocks: [{ kind: "lines" as const, lines: [held] }] }] : []),
     ...(s.agents ?? []).map(inventory => ({ title: `Agents: ${inventory.space}`, blocks: inventory.state === "unreadable"
@@ -233,16 +236,12 @@ async function runningAgentNames(paths: DaemonPaths, home: string | undefined): 
   return names;
 }
 
-function sameNames(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((name, index) => name === right[index]);
-}
-
 /** Turn off automatic start and stop the recorded service. Files, sign-in and spaces stay. */
 async function stop(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
   const values = args.values as { "dry-run"?: boolean; yes?: boolean };
   const { paths, home } = resolveTarget(args);
-  const plan = planUninstall(paths, home);
+  const { plan } = serviceToStop(paths, home, true);
   if (values["dry-run"] === true) {
     writeResult(presentation, { command: "daemon stop", target: { unit: plan.unit }, result: { ...plan, state: "would-stop" } }, () => ({ sections: [
       { title: "Would stop", blocks: [
@@ -252,33 +251,34 @@ async function stop(args: ParsedArgs): Promise<void> {
     ] }));
     return;
   }
+  // What will stop is shown when it can be read. A list that cannot be read never keeps the service running.
   const shown = await runningAgentNames(paths, home);
-  if (shown === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry once it can be read` });
-  if (values.yes !== true && (!process.stdout.isTTY || !process.stdin.isTTY)) {
-    const listed = shown.length ? ` Stopping the background service also stops these: ${shown.join(", ")}.` : "";
-    throw new CommandFailure("refused", "USAGE_INVALID", `There is no terminal to ask.${listed} Confirm with --yes; nothing was stopped`);
-  }
-  if (shown.length && values.yes !== true) {
+  const agents = shown === undefined ? "Cotal could not read which agents are running; any that are stop with the background service."
+    : shown.length ? `Stopping the background service also stops these: ${shown.join(", ")}.` : undefined;
+  if (values.yes !== true && (!process.stdout.isTTY || !process.stdin.isTTY))
+    throw new CommandFailure("refused", "USAGE_INVALID", `There is no terminal to ask.${agents ? ` ${agents}` : ""} Confirm with --yes; nothing was stopped`);
+  if (agents && values.yes !== true) {
     const { createInterface } = await import("node:readline/promises");
     const io = createInterface({ input: process.stdin, output: process.stdout });
-    const answer = (await io.question(`Stopping the background service also stops these: ${shown.join(", ")}. Their managers are asked to stop. Stop it? [y/N] `)).trim().toLowerCase();
+    const answer = (await io.question(`${agents} Stop it? [y/N] `)).trim().toLowerCase();
     io.close();
     if (answer !== "y" && answer !== "yes") {
-      writeResult(presentation, { command: "daemon stop", target: { unit: plan.unit }, result: { state: "not-stopped", agents: shown } }, () => ({ sections: [
+      writeResult(presentation, { command: "daemon stop", target: { unit: plan.unit }, result: { state: "not-stopped", agents: shown ?? null } }, () => ({ sections: [
         { title: "Not stopped", blocks: [{ kind: "lines", lines: [{ text: "Nothing was stopped.", tone: "hint" }] }] },
       ] }));
       return;
     }
   }
-  if (values.yes === true && shown.length) process.stderr.write(`Stopping these: ${shown.join(", ")}.\n`);
-  const fresh = await runningAgentNames(paths, home);
-  if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry once it can be read` });
-  if (!sameNames(shown, fresh)) throw new CommandFailure("refused", "CONFLICT", `the running agents changed to: ${fresh.length ? fresh.join(", ") : "none"}. Nothing was stopped`, { remedy: "run the stop again so it names the current agents" });
-  const result = await stopInstalled(paths, home, fresh, () => runningAgentNames(paths, home));
-  writeResult(presentation, { command: "daemon stop", target: { unit: result.unit }, result: { ...result, state: "stopped", agents: fresh } }, () => ({ sections: [
+  if (values.yes === true && agents) process.stderr.write(shown ? `Stopping these: ${shown.join(", ")}.\n` : `${agents}\n`);
+  const { autostart, unconfirmed, ...stopped } = await stopInstalled(paths, home);
+  const left = [
+    ...(autostart === "off" ? [] : [{ text: `${autostart === "on" ? "Automatic start could not be turned off" : "Cotal could not confirm that automatic start is off"}, so the service may start again by itself.`, tone: "waiting" as const }]),
+    ...(unconfirmed.length ? [{ text: `Cotal could not confirm that the agents in these spaces stopped, so they may still be running: ${unconfirmed.join(", ")}.`, tone: "waiting" as const }] : []),
+  ];
+  writeResult(presentation, { command: "daemon stop", target: { unit: stopped.unit }, result: { ...stopped, state: "stopped", agents: shown ?? null, autostart, unconfirmed } }, () => ({ sections: [
     { title: "Stopped", blocks: [
-      { kind: "fields", rows: [["Service", result.unit]] },
-      { kind: "lines", lines: [{ text: `The background service is stopped. Start it again with ${codeSpan(daemonCommandCopy("start", home))}. Nothing was removed.`, tone: "hint" }] },
+      { kind: "fields", rows: [["Service", stopped.unit]] },
+      { kind: "lines", lines: [...left, { text: `The background service is stopped. Start it again with ${codeSpan(daemonCommandCopy("start", home))}. Nothing was removed.`, tone: "hint" }] },
     ] },
   ] }));
 }
@@ -316,12 +316,7 @@ async function status(args: ParsedArgs): Promise<void> {
         native: { code: e.code },
       });
     }
-    if (process.platform === "darwin" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING" && personStopped(paths)) {
-      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "You stopped the background service. It stays installed.", {
-        remedy: `start it again with ${codeSpan(daemonCommandCopy("start", home))}`,
-        native: { code: e.code },
-      });
-    }
+    if (process.platform === "darwin" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING") throw stoppedMacDaemonFailure(e, paths, home);
     throw asFailure(e, home);
   }
   if (!reply.ok) {
@@ -480,6 +475,59 @@ async function registerCommand(args: ParsedArgs): Promise<void> {
   ] }));
 }
 
+function disconnectAgentList(review: ServiceDisconnectReview): string {
+  const space = oneLine(review.space);
+  if (review.agents === null) return `Cotal couldn't list the running agents in ${space}. Removing this space may stop agents there.`;
+  if (!review.agents.length) return `No running agents in ${space} will stop.`;
+  return `Removing ${space} will stop these agents:\n${review.agents.map(agent => `  ${oneLine(agent.name)} (${oneLine(agent.application)})`).join("\n")}`;
+}
+
+async function disconnectCommandRequest(args: ParsedArgs, space: string, paths: DaemonPaths, home: string | undefined) {
+  const target = { paths, peerUid, peerPid, space };
+  const unavailable = (code: string, message: string): never => {
+    const older = code === "UNKNOWN_OP" || code === "UNKNOWN_FIELD";
+    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", older ? DISCONNECT_REVIEW_OLD_SERVICE : message, {
+      target: { space }, native: { code }, ...(older ? { remedy: `run ${codeSpan(daemonCommandCopy("stop", home))}, then ${codeSpan(daemonCommandCopy("start", home))}, then remove this space again` } : {}),
+    });
+  };
+  const review = await serviceViaDaemon({ ...target, op: "service-disconnect-review" });
+  if (!review.ok) return unavailable(review.code, review.message);
+  const { agents } = review.result;
+  const presentation = presentationOf(args.values);
+  const flagged = args.values["stop-agents"] === true;
+  if (flagged || agents?.length !== 0) {
+    const list = disconnectAgentList(review.result);
+    if (flagged) (presentation === "json" ? console.error : console.log)(list);
+    else {
+      const again = daemonCommandCopy("service-disconnect", home, [["--space", space], "--stop-agents"]);
+      if (!process.stdin.isTTY || !process.stdout.isTTY || inputDisabledByFlag() || process.env.COTAL_NO_PROMPT === "1") {
+        throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${list}\nNothing was stopped or removed.`, {
+          target: { space }, native: { code: "REVIEW_REQUIRED" }, remedy: `run ${codeSpan(again)} to show the list and remove the space`,
+        });
+      }
+      console.log(list);
+      const { createInterface } = await import("node:readline/promises");
+      const io = createInterface({ input: process.stdin, output: process.stdout });
+      let answer: string | symbol;
+      try { answer = await untilInputEnds(signal => io.question("Remove this space? [y/N] ", { signal }).catch(error => { if (!signal.aborted) throw error; return ""; })); }
+      finally { io.close(); }
+      if (typeof answer !== "string" || !["y", "yes"].includes(answer.trim().toLowerCase())) {
+        writeResult(presentation, { command: "daemon service-disconnect", target: { space }, result: { state: "not-disconnected" }, noOp: true }, () => ({ sections: [{ title: "Nothing was stopped or removed", blocks: [] }] }));
+        return;
+      }
+    }
+  }
+  const reply = await serviceViaDaemon({ ...target, op: "service-disconnect", reviewed: { agents: agents?.map(agent => agent.id) ?? null } });
+  if (!reply.ok) {
+    if (reply.code !== "REVIEW_REQUIRED") return unavailable(reply.code, reply.message);
+    const fresh = reply.review;
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", [reply.message, ...(fresh ? [disconnectAgentList(fresh)] : []), "Run it again to review the current list."].join("\n"), {
+      target: { space }, native: { code: reply.code, ...(fresh ? { detail: { review: fresh } } : {}) },
+    });
+  }
+  return reply;
+}
+
 /** Connect, disconnect or read the daemon's own service connection to a space. Only `connected` (and
  *  `disconnected` for a disconnect) exits 0; every other state is a refusal naming why. */
 async function serviceCommand(args: ParsedArgs, op: "service-connect" | "service-disconnect" | "service-status"): Promise<void> {
@@ -488,10 +536,11 @@ async function serviceCommand(args: ParsedArgs, op: "service-connect" | "service
   const { paths, home } = resolveTarget(args);
   let reply;
   try {
-    reply = await serviceViaDaemon({ paths, peerUid, peerPid, space, op });
+    reply = op === "service-disconnect" ? await disconnectCommandRequest(args, space, paths, home) : await serviceViaDaemon({ paths, peerUid, peerPid, space, op });
   } catch (e) {
     throw asFailure(otherRuntimeRefusal(e, paths, home), home);
   }
+  if (!reply) return;
   if (!reply.ok) throw new CommandFailure("refused", "USAGE_INVALID", `the daemon refused the service request: ${reply.code} ${reply.message}`, { native: { code: reply.code } });
   const r: ServiceConnectionResult = reply.result;
   // service-status judges a hosted Manager by the Manager; its refusal names what the Manager lacks.
@@ -806,16 +855,16 @@ async function nativeRuntimeMode(paths: DaemonPaths, home: string | undefined) {
   if (!nativeLinux) return { nativeLinux, workerEligible: false };
   // A repair may already have published the source/receipt pair but still be proving startup.
   verifyStartingLinuxServiceNode(paths.state, () => recordedUnit(paths, home, undefined, false, true).receipt, () => daemonServeArgv(home));
-  const { linkedRuntimeNotice, linkedLinuxRuntime } = await import("./runtime-layout.js");
+  const { linkedRuntimeNotice, linkedLinuxRuntime, refusedRuntimeCopy } = await import("./runtime-layout.js");
   const entry = logicalExecutionEntry();
   const linked = linkedLinuxRuntime();
   let runtimeNotice = linked ? linkedRuntimeNotice : undefined;
   if (entry && linked !== "unsupported" && readReceipt(paths)) {
     notifySystemdStartup("Preparing the Linux daemon owner runtime");
-    const reason = await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2), linked === "pnpm");
-    runtimeNotice = reason ? `${linkedRuntimeNotice} Private runtime copy refused: ${reason}` : undefined;
+    const refused = await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2), linked === "pnpm");
+    runtimeNotice = refused ? refusedRuntimeCopy(refused.message) : undefined;
   } else if (linked === "unsupported") {
-    runtimeNotice = `${linkedRuntimeNotice} Private runtime copy refused: unrecognized virtual store layout.`;
+    runtimeNotice = refusedRuntimeCopy("unrecognized virtual store layout.");
   }
   return { nativeLinux, runtimeNotice, entry, workerEligible: entry !== undefined && runtimeNotice === undefined };
 }
@@ -861,6 +910,7 @@ async function serve(args: ParsedArgs): Promise<void> {
   if (runtimeNotice) process.stderr.write(`daemon: ${runtimeNotice}\n`);
   let running;
   let updates: ReturnType<typeof automaticUpdates> | undefined;
+  const retainUpdate = holdUpdateForRetainStop(() => updates);
   let owned = false;
   let ownershipPending = process.env.COTAL_DAEMON_NATIVE_SERVICE === "1";
   let provenance = new AbortController();
@@ -896,6 +946,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     running = await serveDaemon({ paths, updateCheck: async () => { if (!updates) throw new Error("Update controller is starting."); return updates.check(); }, updateStatus: () => updates?.status() ?? { current: binVersion(), automatic: false, failures: 0, lastResult: "starting" }, version: binVersion(), peerUid, stopAllowed,
       ...(nativeWorker && ownerUnit && entry ? { worker: (opts, machineHome, services, notify) => nativeWorker.createWorkerOwner({ opts, machineHome, services, notify, ownerUnit, logicalEntry: entry }) } : {}),
       ...(runtimeNotice ? { runtimeNotice } : {}),
+      ...(!(nativeWorker && ownerUnit && entry) ? { holdRetainStopUpdate: retainUpdate.hold } : {}),
       independentManagerUnits: nativeLaunchd || process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" || nativeLinux,
       ...(process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" ? { admit: () => admitWindowsNativeDaemon(paths, home) } : {}),
       log: (l) => process.stderr.write(`${l}\n`), ...(home !== undefined ? { sessionDir: home } : {}) });
@@ -931,7 +982,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     let recoveryBusy = false;
     if (observedLiveUpdater) {
       recoveryTimer = setInterval(() => {
-        if (closed || recoveryBusy) return;
+        if (closed || recoveryBusy || retainUpdate.held()) return;
         const watched = readUpdateRecoveryState();
         if (isDamagedUpdateRecord(watched)) { clearInterval(recoveryTimer); process.stderr.write(`daemon: ${unverifiedUpdateRecord}\n`); return; }
         const record = watched.kind === "valid" ? watched.record : undefined;
@@ -982,7 +1033,7 @@ async function serve(args: ParsedArgs): Promise<void> {
         await updates?.close();
         await running.close(retainManagers);
         resolve();
-      }, (line) => process.stderr.write(`${line}\n`), (version, reason, meta) => running.generationPending(version, reason, meta), () => owned, workflowWait);
+      }, (line) => process.stderr.write(`${line}\n`), (version, reason, meta) => running.generationPending(version, reason, meta), () => owned, workflowWait, retainUpdate.held);
     });
     const stop = () => { closed = true; clearInterval(recoveryTimer); provenance.abort(); stopWatching(); void updates!.close().then(() => running.close(nativeLaunchd)).then(resolve, reject); };
     void running.stopped.then(stop, reject);
@@ -1088,7 +1139,7 @@ const daemonCommand: Command = {
     { name: "connect-check", usage: "cotal daemon connect-check --space <s> [--daemon-home <dir>] [--json|--plain]", summary: "ask the running daemon whether it could register with a space as its own service; registers nothing", examples: [{ command: "cotal daemon connect-check --space <space>", note: "check whether it could register" }], flagNames: ["space", "daemon-home", "json", "plain"], outputs: ["json", "plain"], reads: true, prepareMeshTarget: false },
     { name: "register", usage: "cotal daemon register --space <s> [--daemon-home <dir>] [--json|--plain]", summary: "ask the running daemon to request its own service registration with a space; the space owner must approve it, and it does not connect", examples: [{ command: "cotal daemon register --space <space>", note: "ask a space to approve it as a service" }], flagNames: ["space", "daemon-home", "json", "plain"], outputs: ["json", "plain"], prepareMeshTarget: false },
     { name: "service-connect", usage: "cotal daemon service-connect --space <s> [--daemon-home <dir>] [--json|--plain]", summary: "connect the running daemon to a space as its own approved service; succeeds only when the broker accepts the connection and the space accepts it as ready", examples: [{ command: "cotal daemon service-connect --space <space>", note: "connect it to a space" }], flagNames: ["space", "daemon-home", "json", "plain"], outputs: ["json", "plain"], prepareMeshTarget: false },
-    { name: "service-disconnect", usage: "cotal daemon service-disconnect --space <s> [--daemon-home <dir>] [--json|--plain]", summary: "close the running daemon's service connection to a space", examples: [{ command: "cotal daemon service-disconnect --space <space>", note: "close its service connection to a space" }], flagNames: ["space", "daemon-home", "json", "plain"], outputs: ["json", "plain"], prepareMeshTarget: false },
+    { name: "service-disconnect", usage: "cotal daemon service-disconnect --space <s> [--stop-agents] [--daemon-home <dir>] [--json|--plain]", summary: "close the running daemon's service connection to a space", examples: [{ command: "cotal daemon service-disconnect --space <space>", note: "close its service connection to a space" }], flagNames: ["space", "stop-agents", "daemon-home", "json", "plain"], outputs: ["json", "plain"], prepareMeshTarget: false },
     { name: "service-status", usage: "cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]", summary: "read the running daemon's service connection to a space, without contacting it", examples: [{ command: "cotal daemon service-status --space <space>", note: "read the state of that connection" }], flagNames: ["space", "daemon-home", "json", "plain"], outputs: ["json", "plain"], reads: true, prepareMeshTarget: false },
   ],
   prepareMeshTarget: false,

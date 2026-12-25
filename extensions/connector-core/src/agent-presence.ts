@@ -198,6 +198,15 @@ export class AgentPresence {
     });
   }
 
+  /** Publish connector-specific non-secret advisory card metadata. */
+  async setCardMeta(changes: Readonly<Record<string, string | Readonly<Record<string, string>> | undefined>>): Promise<void> {
+    if (this.quiesced) return;
+    await this.inOrder(async () => {
+      if (this.quiesced) return;
+      await this.ep.setCardMeta(changes);
+    });
+  }
+
   /** Relay harness-reported work progress (a turn event) as presence `activeAt`. The next heartbeat
    *  carries it, so an observer can tell a turn that stopped advancing from one that is progressing. */
   noteActivity(at?: number): void {

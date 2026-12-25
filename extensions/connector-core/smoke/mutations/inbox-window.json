@@ -221,8 +221,8 @@
     {
       "name": "K16 focus recall is re-served from the same frontier every call",
       "file": "extensions/connector-core/src/tool-specs-inbox.ts",
-      "find": "            if (afterRecallMark({ ts: i.ts, id: i.recvKey }, agent.recallCursor)) clocked.push(i);",
-      "replace": "            clocked.push(i);",
+      "find": "      if (afterRecallMark({ ts: i.ts, id: i.recvKey }, agent.recallCursor)) clocked.push(i);",
+      "replace": "      clocked.push(i);",
       "cell": "an oversized recall item with nothing else to show is read in parts, then cleared",
       "expectRed": "an oversized recall item with nothing else to show is read in parts, then cleared",
       "note": "Reproduced by the second lens on a live broker: recall is re-derived from an unchanged frontier, so windowing its prefix returned the same fifteen of thirty messages three times while every reply promised a next batch. The window created that starvation, so the cursor is part of this change rather than a later one. The oversized recall cell reddens first: with the mark ignored, a recall item read through its last part is offered again from its first part, which is the same re-serving on one item. The walking cell asserts it across thirty."
@@ -265,7 +265,7 @@
     },
     {
       "name": "K22 a sender's clock is allowed to order the walk again",
-      "file": "extensions/connector-core/src/agent-inbox.ts",
+      "file": "extensions/connector-core/src/recall-walk.ts",
       "find": "    return item.ts > Date.now();",
       "replace": "    return false;",
       "cell": "every scenario in the cursor's input universe makes total progress with no duplicates",
@@ -293,8 +293,8 @@
     {
       "name": "K25 the ahead lane hands over more than it can remember",
       "file": "extensions/connector-core/src/tool-specs-inbox.ts",
-      "find": "          if (aheadRoom <= 0) aheadWithheld.push(i);",
-      "replace": "          if (false) aheadWithheld.push(i);",
+      "find": "    if (aheadRoom <= 0) aheadWithheld.push(i);",
+      "replace": "    if (false) aheadWithheld.push(i);",
       "cell": "...and what it will not take responsibility for, it names instead of dropping quietly",
       "expectRed": "...and what it will not take responsibility for, it names instead of dropping quietly",
       "note": "The memory that makes the ahead lane exact is bounded, because it is exactly what a flood of forged stamps would grow. Past the bound the reply must SAY the messages are not being handed over: show them without a place to record them and they come back on every call forever, silently, which is the failure the bound exists to avoid."
@@ -329,8 +329,8 @@
     {
       "name": "K29 an item that decays out of the ahead lane is handed over a second time",
       "file": "extensions/connector-core/src/tool-specs-inbox.ts",
-      "find": "            if (agent.recallAheadSeen(i.recvKey)) continue;\n            if (afterRecallMark({ ts: i.ts, id: i.recvKey }, agent.recallCursor)) clocked.push(i);",
-      "replace": "            if (afterRecallMark({ ts: i.ts, id: i.recvKey }, agent.recallCursor)) clocked.push(i);",
+      "find": "      if (agent.recallAheadSeen(i.recvKey)) continue;\n      if (afterRecallMark({ ts: i.ts, id: i.recvKey }, agent.recallCursor)) clocked.push(i);",
+      "replace": "      if (afterRecallMark({ ts: i.ts, id: i.recvKey }, agent.recallCursor)) clocked.push(i);",
       "cell": "...and crossing into the clocked lane does not hand it over a second time",
       "expectRed": "...and crossing into the clocked lane does not hand it over a second time",
       "note": "Found by the first lens attacking the seventh fix from the other side. The mark never moves for an item handed over while it was ahead of the clock, so when the clock passes that stamp the item arrives in the clocked lane above the mark and is offered again. The lanes are kept honest with each other by the same record that makes the ahead lane exactly-once. Its cell is the only one in this suite that WAITS for real time, because the crossing cannot be staged by stamping the clock."
@@ -400,9 +400,9 @@
     },
     {
       "name": "K37 the recall mark outlives the frontier it was walking",
-      "file": "extensions/connector-core/src/agent-inbox.ts",
-      "find": "  private resetRecallWalk(): void {\n    this._recallCursor = { ts: 0, id: \"\" };\n    this.aheadDelivered.clear();",
-      "replace": "  private resetRecallWalk(): void {\n    if (this._recallCursor.ts < 0) this.aheadDelivered.clear();",
+      "file": "extensions/connector-core/src/recall-walk.ts",
+      "find": "  reset(): void {\n    this._cursor = { ts: 0, id: \"\" };\n    this.aheadDelivered.clear();",
+      "replace": "  reset(): void {\n    if (this._cursor.ts < 0) this.aheadDelivered.clear();",
       "cell": "...and leaving focus forgets where that walk had read",
       "expectRed": "...and leaving focus forgets where that walk had read",
       "note": "The mark describes a position in ONE walk over ONE frontier, and focus drops the frontier on the way out and captures a new one on the way in. Measured by the third lens on a single incarnation: a mark left from an earlier episode filtered a new episode's messages out of recall whenever they were stamped behind it, which a lagging or a chosen clock produces. The focus watermark was already cleared here; the mark that walks it was not."

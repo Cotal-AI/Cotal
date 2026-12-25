@@ -315,7 +315,7 @@ jobs:
         run: |
           set -euo pipefail
           claude_dir="$(mktemp -d "$RUNNER_TEMP/claude-code.XXXXXX")"
-          npm install --prefix "$claude_dir" --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-code@2.1.326
+          npm install --prefix "$claude_dir" --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-code@2.1.330
           (cd "$claude_dir" && node node_modules/@anthropic-ai/claude-code/install.cjs)
           PATH="$claude_dir/node_modules/.bin:$PATH" pnpm smoke:claude-presence:live
       # Own step so a later failure cannot hide whether this suite ran. First CI execution

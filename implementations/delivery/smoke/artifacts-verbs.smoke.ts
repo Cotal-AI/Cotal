@@ -37,7 +37,7 @@ import {
   artifactAttachBucket, artifactBucket, composeSpaceAuth, confirmAttach,
   CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, idFromCreds, isReachable,
   listArtifacts, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity,
-  objectStoreStream, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams, fitPutChunk, EP_REQUEST_HEADER_ALLOWANCE, beginPut, commitPut, type SecretStore,
+  LEASE_TTL_MS, objectStoreStream, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams, fitPutChunk, EP_REQUEST_HEADER_ALLOWANCE, beginPut, commitPut, type SecretStore,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey,
@@ -281,10 +281,21 @@ try {
   check("a re-put after GC is a new verified commit that confirms and fetches", reput.digest === d3 && sha(back.bytes) === d3);
 
   // ---- E23 on a real broker between the transport and storage floors ----
+  // The daemon renews its lease every half TTL, and a renewal the restart swallows unbinds the endpoint
+  // until the signer holder's next adoption. So each restart follows a renewal, with a whole interval to spare.
+  const leaseRenewed = async () => {
+    const before = await alice.readDeliveryLease(0);
+    for (const end = Date.now() + LEASE_TTL_MS; Date.now() < end; await wait(100)) {
+      const now = await alice.readDeliveryLease(0);
+      if (before?.ready && now?.ready && now.incarnation === before.incarnation && now.since > before.since) return wait(500);
+    }
+    throw new Error(`the delivery daemon did not renew its lease within ${LEASE_TTL_MS} ms`);
+  };
   // Restarted over the same store with a limit that carries a small stored chunk and every request and
   // reply this flow needs, but not one full 64 KiB stored chunk. A tiny artifact is stored and fetched;
   // a large one is refused at put-begin, before any byte is staged, naming the limit.
   const restartWith = async (maxPayload: number) => {
+    await leaseRenewed();
     await release();
     await new Promise((r) => nats.once("exit", r));
     writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: requestAccount.extraAccounts, maxPayload }));

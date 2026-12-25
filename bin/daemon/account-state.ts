@@ -17,7 +17,7 @@ export interface AccountComputerStatus {
   /** Present while a Cloud read is being retried. `notice` is the one sentence every view shows. */
   cloud?: { state: "retrying"; since?: string; reason?: string; notice?: string };
   /** `observed` is launch readiness. `machineService` is set while that separate registration is not connected. */
-  spaces: { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" } | { state: "failed"; reason: string }; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }[];
+  spaces: { space: string; provider?: string | null; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" } | { state: "failed"; reason: string }; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }[];
 }
 
 /** Disconnected cleanup can only finish a withdrawal. The account may still list a space removed locally. */
@@ -46,6 +46,7 @@ export function validAccountComputerStatus(raw: unknown): raw is AccountComputer
     && Array.isArray(r.spaces) && r.spaces.every((row: unknown) => {
       if (!row || typeof row !== "object") return false;
       const s = row as Record<string, unknown>;
+      if (s.provider != null && typeof s.provider !== "string") return false;
       if (s.windowsActivationDeferred !== undefined && s.windowsActivationDeferred !== true) return false;
       const removal = s.removal as Record<string, unknown> | undefined;
       if (removal !== undefined && (!removal || s.desired !== false || (removal.state !== "running" && (removal.state !== "failed" || typeof removal.reason !== "string")))) return false;

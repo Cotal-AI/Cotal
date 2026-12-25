@@ -6,14 +6,15 @@
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { acquireLockAsync } from "@cotal-ai/core";
-import { submitSystemdUnitControl, submitSystemdUnitRegistration } from "@cotal-ai/cli/service-systemd";
+import { submitSystemdUnitRegistration } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { openVerified } from "./client.js";
-import { processBirth, readLifetimeRecord } from "./lifetime.js";
-import { nativeRun } from "./install-native-run.js";
+import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
+import { nativeRun, stopIncomplete } from "./install-native-run.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
-import { prepareLinuxAccountResume, recordedUnit, requestInstalledDaemon, restartWindowsInstalled, withRecoveredVersion, type DaemonStartPlan, type NativeService, type UninstallPlan } from "./install.js";
+import { prepareLinuxAccountResume, recordedUnit, requestInstalledDaemon, restartWindowsInstalled, withRecoveredVersion, type DaemonStartPlan, type NativeService, type UninstallPlan, type UnitReceipt } from "./install.js";
+import { system32 } from "./install-win32.js";
 import { claimSuspendableServiceRepairLock, startSystemdDaemonUnit } from "./startup-recovery.js";
 import { clearPersonStop, markPersonStop, personStopped } from "./install-linux-autostart.js";
 export { clearPersonStop, personStopped } from "./install-linux-autostart.js";
@@ -102,88 +103,124 @@ function resumeStartFailed(error: unknown, automaticOn = true): unknown {
   return new CommandFailure(error.outcome, error.code, `${error.message} Automatic start is on again, and the service did not start. Run \`cotal daemon start\` again.`, { remedy: error.remedy, native: error.native, cause: error });
 }
 
-/** Ask the running daemon to stop, then wait until its process has exited. A service that is not running needs nothing. */
-async function requestDaemonStop(paths: DaemonPaths): Promise<void> {
-  const before = readLifetimeRecord(paths.lock);
-  let socket: Awaited<ReturnType<typeof openVerified>> | undefined;
-  try { socket = await openVerified({ paths, timeoutMs: 5000 }); }
+/** How long a stop waits for another change to the service. It then goes ahead. */
+const STOP_LOCK_WAIT_MS = 10_000;
+/** How long the service may take to end by itself before Cotal ends its process. */
+const STOP_GRACE_MS = 15_000;
+const STOP_KILL_WAIT_MS = 10_000;
+
+type Autostart = "on" | "off" | "unknown";
+
+export interface StoppedService extends UninstallPlan {
+  /** Anything but "off" means the system did not confirm that the service stays stopped, so it may start again by itself. */
+  readonly autostart: Autostart;
+  /** Spaces whose agent host did not confirm that it ended. */
+  readonly unconfirmed: readonly string[];
+}
+
+/** The recorded service. A change to it that is unfinished or still running does not keep a stop from reading what is recorded. */
+export function serviceToStop(paths: DaemonPaths, daemonHome: string | undefined, recover = false): ReturnType<typeof recordedUnit> {
+  try { return recordedUnit(paths, daemonHome, undefined, recover); }
   catch (error) {
-    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return;
-    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the background service could not be asked to exit, so it was not stopped", { native: { code: "STOP_NOT_SENT" }, cause: error });
+    try { return recordedUnit(paths, daemonHome, undefined, recover, true); }
+    catch { throw error; }
   }
-  const owner = readLifetimeRecord(paths.lock);
-  if (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start) {
-    socket.destroy();
-    throw new CommandFailure("refused", "CONFLICT", "the daemon changed while its stop was prepared, so it was not stopped", { native: { code: "STOP_NOT_SENT" } });
-  }
-  socket.on("error", () => {});
-  try { await requestInstalledDaemon(socket, "daemon-stop"); }
-  catch (error) { if (processBirth(owner.pid) === owner.start) { socket.destroy(); throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the background service could not be asked to exit, so it was not stopped", { native: { code: "STOP_NOT_SENT" }, cause: error }); } }
-  if (processBirth(owner.pid) === owner.start) {
-    try { await requestInstalledDaemon(socket, "daemon-stop", true); }
-    catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      const ended = error instanceof Error && error.message === "daemon closed the connection without a reply";
-      if (code !== "EPIPE" && code !== "ECONNRESET" && !ended && processBirth(owner.pid) === owner.start) { socket.destroy(); throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the daemon accepted the stop but the commit failed; automatic start is already off. Run `cotal daemon stop` again.", { cause: error }); }
-    }
-  }
-  socket.destroy();
-  const deadline = Date.now() + 130_000;
+}
+
+/** Whether no service of this home is running. A service holds the lifetime lock for as long as it lives, whatever its socket says. */
+async function serviceEnded(paths: DaemonPaths, waitMs: number): Promise<boolean> {
+  const deadline = Date.now() + waitMs;
   for (;;) {
-    if (processBirth(owner.pid) !== owner.start) {
-      try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); }
-      catch (error) { if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return; }
+    try { excludeLifetime(paths.lock).release(); return true; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      if (!(error instanceof EndpointRefusal) || error.code !== "LOCK_HELD") throw error;
     }
-    if (Date.now() >= deadline) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the daemon did not exit after its stop was committed; automatic start is already off. Run `cotal daemon stop` again.");
+    if (Date.now() >= deadline) return false;
     await delay(100);
   }
 }
 
-/** Turn off automatic start, then stop the recorded service. The unit, plist or task stays installed,
- *  and so do the sign-in and the spaces. `cotal daemon start` turns automatic start back on.
- *  `confirm` runs under the stop lock and returns the live list. A live list that differs from
- *  the one the person confirmed is not stopped. */
-export async function stopInstalled(paths: DaemonPaths, daemonHome: string | undefined, expected: readonly string[] = [], confirm?: () => Promise<readonly string[] | undefined>, serviceOverride?: NativeService): Promise<UninstallPlan & { readonly agents: readonly string[] }> {
-  const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"));
+/** End the process that holds this home's lifetime lock, and no other: its start time has to match the one it recorded. */
+function endServiceProcess(paths: DaemonPaths): void {
+  const owner = readLifetimeRecord(paths.lock);
+  if (!owner?.start || owner.pid === process.pid || processBirth(owner.pid) !== owner.start) return;
   try {
-    const agents = confirm ? await confirm() ?? undefined : expected;
-    if (agents === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped");
-    const same = agents.length === expected.length && agents.every((name, index) => name === expected[index]);
-    if (!same) throw new CommandFailure("refused", "CONFLICT", `the running agents changed to: ${agents.length ? agents.join(", ") : "none"}. Nothing was stopped`, { remedy: "run the stop again so it names the current agents", native: { code: "AGENTS_CHANGED", detail: { agents: [...agents] } } });
-    const recorded = recordedUnit(paths, daemonHome);
+    if (process.platform === "win32") nativeRun(system32("taskkill.exe"), ["/T", "/F", "/PID", String(owner.pid)]);
+    else process.kill(owner.pid, "SIGKILL");
+  } catch { /* The next look at the lifetime lock says whether it ended. */ }
+}
+
+/** Turn automatic start off. Only a service that is not the recorded one refuses; anything else is reported and the stop goes on. */
+function turnOffAutostart(service: NativeService | undefined, receipt: UnitReceipt): Autostart {
+  try {
+    if (service) { service.prepareStop(receipt); return "off"; }
+    submitSystemdUnitRegistration("disable", receipt.unit);
+  } catch (error) {
+    if (error instanceof CommandFailure && error.code === "CONFLICT") throw error;
+    if (service) {
+      const autostart = error instanceof CommandFailure ? (error.native?.detail as { autostart?: Autostart } | undefined)?.autostart : undefined;
+      return autostart ?? "unknown";
+    }
+  }
+  try {
+    const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", receipt.unit, "--property=UnitFileState", "--value"], daemonUserServiceEnv());
+    const state = read.status === 0 ? read.stdout.trim() : "";
+    return state === "disabled" || state === "static" ? "off" : state === "enabled" ? "on" : "unknown";
+  } catch { return "unknown"; }
+}
+
+/** Ask the running service to end. Windows ends a task without letting its process finish, so Cotal asks first. */
+async function askServiceToEnd(paths: DaemonPaths): Promise<void> {
+  const socket = await openVerified({ paths, timeoutMs: 5000 });
+  socket.on("error", () => {});
+  try {
+    await requestInstalledDaemon(socket, "daemon-stop", false, STOP_GRACE_MS);
+    // The service may close the connection as its answer.
+    await requestInstalledDaemon(socket, "daemon-stop", true).catch(() => undefined);
+  } finally { socket.destroy(); }
+  await serviceEnded(paths, STOP_GRACE_MS);
+}
+
+async function endNatively(paths: DaemonPaths, service: NativeService | undefined, receipt: UnitReceipt): Promise<void> {
+  if (service) {
+    // A service that cannot be asked is ended without its answer.
+    if (service.mechanism === "scheduled-task") await askServiceToEnd(paths).catch(() => undefined);
+    await service.finishStop(receipt);
+    return;
+  }
+  const stopped = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "stop", receipt.unit], daemonUserServiceEnv(), STOP_GRACE_MS);
+  if (stopped.status !== 0) throw stopIncomplete("STOP_END_UNCONFIRMED", "unknown", receipt.unit);
+}
+
+/** Stop the recorded service because a person asked for it. This does not depend on what the service answers, on its agents or on
+ *  another change that is still running: a service that does not end by itself in time has its process ended. It refuses only when
+ *  the service registered with the system is not the recorded one. The installation, the sign-in and the spaces stay, and
+ *  `cotal daemon start` turns automatic start back on. An update never uses this. */
+export async function stopInstalled(paths: DaemonPaths, daemonHome: string | undefined, serviceOverride?: NativeService): Promise<StoppedService> {
+  const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"), { waitMs: STOP_LOCK_WAIT_MS }).catch(() => undefined);
+  try {
+    const recorded = serviceToStop(paths, daemonHome);
     const { receipt, plan } = recorded;
     const service = serviceOverride ?? recorded.service;
-    if (service?.prepareStop) await Promise.resolve(service.prepareStop(receipt));
-    if (service?.prepareStop && service.finishStop) {
-      try { await requestDaemonStop(paths); }
-      catch (error) {
-        const notSent = error instanceof CommandFailure && error.native?.code === "STOP_NOT_SENT";
-        if (!notSent) throw error;
-        if (!service.enable) throw error;
-        try { service.enable(receipt); }
-        catch (restore) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "automatic start was turned off, and it could not be turned back on. The background service is still running. Run `cotal daemon stop` again.", { native: error.native, cause: restore, remedy: "run `cotal daemon stop` again" }); }
-        throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the background service was not stopped. Automatic start is still on. Run `cotal daemon stop` again.", { native: error.native, cause: error, remedy: "run `cotal daemon stop` again" });
-      }
+    let autostart = turnOffAutostart(service, receipt);
+    let failure: unknown;
+    try { await endNatively(paths, service, receipt); }
+    catch (error) { failure = error; }
+    if (!await serviceEnded(paths, failure === undefined ? STOP_GRACE_MS : 0)) {
+      endServiceProcess(paths);
+      if (!await serviceEnded(paths, STOP_KILL_WAIT_MS)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the background service is still running. Cotal asked it to stop and then could not end its process", {
+        remedy: "end the process in your system's task manager", native: { code: "STOP_END_UNCONFIRMED", detail: { autostart } }, cause: failure,
+      });
+      // The supervisor may start a service whose process it did not end itself.
+      if (failure !== undefined) await endNatively(paths, service, receipt).catch(() => { autostart = "unknown"; });
     }
-    if (service?.finishStop) await service.finishStop(receipt);
-    else if (service) await service.stop(receipt);
-    else {
-      submitSystemdUnitRegistration("disable", plan.unit);
-      const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", plan.unit, "--property=UnitFileState", "--value"], daemonUserServiceEnv());
-      if (read.status !== 0) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `systemctl --user show ${plan.unit} did not confirm UnitFileState after disable (${read.detail}); the service was not stopped`);
-      const state = read.stdout.trim();
-      if (state !== "disabled" && state !== "static") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `the recorded service ${plan.unit} did not confirm automatic start off (${state || "empty"}); it was not stopped`);
-      try { submitSystemdUnitControl("stop", plan.unit); }
-      catch (error) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `automatic start is already off for ${plan.unit}, and the service did not stop. Start it again with \`cotal daemon start\` to turn automatic start back on.`, { cause: error }); }
-    }
-    if (process.platform === "linux" || process.platform === "darwin" || process.platform === "win32") {
-      const { excludeLifetime } = await import("./lifetime.js");
-      const { stopIndependentManagers } = await import("./manager-unit-offline.js");
-      const held = excludeLifetime(paths.lock);
-      try { await stopIndependentManagers(paths, daemonHome); }
-      finally { held.release(); }
-    }
-    markPersonStop(paths);
-    return { ...plan, agents };
+    // Loaded here: the launch check runs install.ts in a worker, and this module reaches the whole program.
+    const { endIndependentManagers } = await import("./manager-unit-offline.js");
+    const held = excludeLifetime(paths.lock);
+    let unconfirmed: string[];
+    try { unconfirmed = await endIndependentManagers(paths, daemonHome, STOP_GRACE_MS); }
+    finally { held.release(); markPersonStop(paths); }
+    return { ...plan, autostart, unconfirmed };
   } finally { lock?.release(); }
 }

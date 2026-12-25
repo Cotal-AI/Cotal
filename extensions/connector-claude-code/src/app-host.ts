@@ -244,32 +244,11 @@ function createApprovalWatch(
   return { stopWatch, startWatch };
 }
 
-export function createAppHost(o: AppHostOptions): AppHost {
-  const held = new Map<string, Held>();
-  const bindings = new Map<string, NativeBinding>();
-  const pending = new Map<string, string>();
-  const watches = new Map<string, Watch>();
-  let compactions: { connectionId: string; detach: () => void } | undefined;
-  const detachCompactions = (connectionId: string): void => {
-    if (compactions?.connectionId !== connectionId) return;
-    compactions.detach();
-    compactions = undefined;
-  };
-  // A native refusal notice carries no server text. Reading its approval handle returns this
-  // saved explanation without issuing another request or asking for another approval.
-  const refusals = new Map<string, { name: string; id: string; error: string }>();
-  const watch = o.watch ?? WATCH;
-  let opening: Promise<unknown> = Promise.resolve();
-  /** Every CLI provision runs alone: a replay and a `cotal_connect` for one session share a record lock. */
-  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = opening.then(fn);
-    opening = next.catch(() => {});
-    return next;
-  };
+/** Retire one identity, and clear the ones other conversations left behind. */
+function createIdentityCleanup(plumbing: (args: string[]) => Promise<Reply>): { retire: (dir?: string) => Promise<void>; reap: (space?: string) => void } {
   let reaping: Promise<void> | undefined;
   let reapAgain = false;
   let reapSpace: string | undefined;
-  const plumbing = (args: string[]) => identityCall(o, args);
   const retire = async (dir?: string): Promise<void> => {
     if (!dir) return;
     const reply = await plumbing(["retire", "--dir", dir]);
@@ -284,6 +263,33 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (reapAgain) { reapAgain = false; const next = reapSpace; reapSpace = undefined; reap(next); }
     });
   };
+  return { retire, reap };
+}
+
+export function createAppHost(o: AppHostOptions): AppHost {
+  const held = new Map<string, Held>();
+  const bindings = new Map<string, NativeBinding>();
+  const pending = new Map<string, string>();
+  const watches = new Map<string, Watch>();
+  let boundStream: { connectionId: string; detach: () => void } | undefined;
+  const detachBoundStream = (connectionId: string): void => {
+    if (boundStream?.connectionId !== connectionId) return;
+    boundStream.detach();
+    boundStream = undefined;
+  };
+  // A native refusal notice carries no server text. Reading its approval handle returns this
+  // saved explanation without issuing another request or asking for another approval.
+  const refusals = new Map<string, { name: string; id: string; error: string }>();
+  const watch = o.watch ?? WATCH;
+  let opening: Promise<unknown> = Promise.resolve();
+  /** Every CLI provision runs alone: a replay and a `cotal_connect` for one session share a record lock. */
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = opening.then(fn);
+    opening = next.catch(() => {});
+    return next;
+  };
+  const plumbing = (args: string[]) => identityCall(o, args);
+  const { retire, reap } = createIdentityCleanup(plumbing);
   const { stopWatch, startWatch } = createApprovalWatch(o, watches, refusals, serial, plumbing, watch);
   /** Serve this conversation's tool permissions on a control endpoint of its own, which only this
    *  session's hook can read the key of. The desk is read when a permission opens and again when
@@ -415,12 +421,12 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (binding && hooks) await hooks.handle(agent, binding.event);
       const current = held.get(conn.id);
       if (binding && current && !current.closing && !agent.stopping) {
-        // The feed belongs to the Claude process. Only the current binding may receive its edges.
-        compactions?.detach();
-        compactions = plane && o.commands ? {
-          connectionId: conn.id, detach: o.commands.streamCompactions(binding.session, plane.compaction, plane.feedLost),
+        // The feed belongs to the Claude process. Only the current binding may receive its events.
+        boundStream?.detach();
+        boundStream = plane && o.commands ? {
+          connectionId: conn.id, detach: o.commands.streamBound(binding.session, plane.deltas, plane.compaction, plane.feedLost),
         } : undefined;
-        if (compactions) agent.once("stopping", () => detachCompactions(conn.id));
+        if (boundStream) agent.once("stopping", () => detachBoundStream(conn.id));
       }
       if (config.userAuth) reap(config.space);
       return conn;
@@ -441,7 +447,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       h.prompts?.close();
       h.prompts = undefined;
       if (!h.stopped) {
-        detachCompactions(id);
+        detachBoundStream(id);
         await closePlane(h.plane);
         await h.conn.agent.stop();
         h.stopped = true;
