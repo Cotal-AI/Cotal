@@ -651,19 +651,30 @@ try {
 
   if (olderHostRoot) {
     const beforeVersion = beforeControlVer;
+    const sourceHostSha256 = createHash("sha256").update(readFileSync(join(olderHostRoot, "dist", "host.js"))).digest("hex");
+    const sourceWorkerSha256 = createHash("sha256").update(readFileSync(join(olderHostRoot, "dist", "host-worker.js"))).digest("hex");
+    const launchedHostSha256 = createHash("sha256").update(readFileSync(join(setV1.pkgDir, "dist", "host.js"))).digest("hex");
+    const launchedWorkerSha256 = createHash("sha256").update(readFileSync(setV1.workerPath)).digest("hex");
     let afterVersion: Record<string, unknown> | undefined;
     const swap = originalControl
       ? await sendControl(originalControl, { op: "upgrade-connector", targetVersion: V2, workerSha256: setV2.workerSha256 }, 25_000)
       : undefined;
+    const marker = `older-host-after-swap-${randomUUID().slice(0, 8)}`;
+    const afterSwapRow = rosterRow(mesh, seat);
+    if (afterSwapRow) await mesh.peer.unicastAttributed(afterSwapRow.card.id, marker);
+    const turnStarted = await until(() => countDelivered(marker) === 1 && rosterRow(mesh, seat)?.status === "idle", 15_000);
     await until(async () => {
       afterVersion = originalControl ? await sendControl(originalControl, { op: "version" }) : undefined;
       return afterVersion?.version === V2 && rosterRow(mesh, seat)?.status === "idle";
     }, 20_000);
-    const facts = { swap, beforeVersion, afterVersion, status: rosterRow(mesh, seat)?.status ?? "none" };
+    const facts = { swap, beforeVersion, afterVersion, status: rosterRow(mesh, seat)?.status ?? "none",
+      sourceHostSha256, launchedHostSha256, sourceWorkerSha256, launchedWorkerSha256, marker, turnStarted };
     if (observeOlderHost) console.log(`OBS G1 ${JSON.stringify(facts)}`);
     else check("published-older-host-upgrades-to-current-worker",
       swap?.ok === true && swap.version === V2 && beforeVersion?.version === V1
-      && afterVersion?.version === V2 && facts.status === "idle", JSON.stringify(facts));
+      && afterVersion?.version === V2 && facts.status === "idle"
+      && sourceHostSha256 === launchedHostSha256 && sourceWorkerSha256 === launchedWorkerSha256
+      && turnStarted, JSON.stringify(facts));
     console.log("OLDER HOST MODE: cells 1-8 NOT RUN");
   } else {
     // Release custody from V1 Manager and start the real V2 CandidateManager in its own Node process.
