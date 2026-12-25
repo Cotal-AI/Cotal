@@ -96,7 +96,7 @@ export function misspelledOption(cmd: Command, rest: readonly string[], flagName
         return { message: typed.message, remedy: `omit --${typed.flagName} from \`history clear\` and keep the other arguments. Use it with \`history limit\` to change retention` };
       if (accepted && !accepted.includes(typed.flagName)) {
         // The one `doctor` flag outside the bare check is the repair, which `doctor auth` takes.
-        if (cmd.name === "doctor") return { message: typed.message, remedy: `run \`cotal doctor auth --${typed.flagName}\` with any other option you gave` };
+        if (cmd.name === "doctor") return { message: typed.message, remedy: typed.remedy ? `run \`cotal doctor auth --${typed.flagName}\` with any other option you gave` : `--${typed.flagName} takes no value; leave it out to run the check` };
         if (cmd.name === "ext" || (cmd.name === "endpoint" && sub?.name === "check"))
           return { message: typed.message, remedy: `omit this option; \`cotal ${cmd.name}${sub ? ` ${sub.name}` : ""}\` does not take --${typed.flagName}` };
         // Dropping a target or read limit can change the operation. Point to scoped help instead.

@@ -234,12 +234,11 @@ function failureExit(cmd: Command, failure: CommandFailure, json: boolean, plain
   // envelope cannot be written for a reason other than a closed pipe. The exit status stands either way.
   if (!json) writeReport();
   else try {
-    const recognize = cmd.name === "backup" ? typographicOptions(cmd) : undefined;
+    const recognize = cmd.name === "backup" || cmd.name === "doctor" ? typographicOptions(cmd) : undefined;
     const subcommand = cmd.name === "backup" || cmd.name === "auth" || cmd.name === "doctor" || cmd.name === "endpoint"
       ? findSubcommand(cmd, metadataPositionals(cmd, words, recognize && { optionSpelling: (word) => recognize(word)?.spelling }).positionals[0]?.value)?.name
       : undefined;
-    // Bare `doctor` runs `doctor auth`, so its check refuses under that name. A usage error ran no check.
-    const command = cmd.name === "doctor" && failure.code !== "USAGE_INVALID" ? "doctor auth" : subcommand && (cmd.name === "backup" ||
+    const command = subcommand && (cmd.name === "backup" ||
       (cmd.name === "auth" && subcommand === "mint") || (cmd.name === "doctor" && subcommand === "auth") ||
       (cmd.name === "endpoint" && (subcommand === "init" || subcommand === "check")))
       ? `${cmd.name} ${subcommand}` : cmd.name;

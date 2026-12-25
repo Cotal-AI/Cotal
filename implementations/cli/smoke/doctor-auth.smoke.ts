@@ -312,13 +312,13 @@ try {
     assert.match((await runDoctor({ fix: true })).text, /membership-rw\.creds: minted again under a new identity, because it held no key to re-sign/, "the text report names the new identity");
   }
 
-  // Bare `doctor` is the same read-only check. A repair has to be asked for by name.
+  // Bare `doctor` is the same check. A repair has to be asked for by name, and with `--fix` itself, not a value.
   {
     const named = await runDoctor({ json: true }), bare = await runDoctor({ json: true }, []);
     assert.deepEqual(bare, named, "bare `doctor` reports what `doctor auth` reports");
-    for (const [values, positionals] of [[{ fix: true }, []], [{}, ["broker"]], [{}, ["auth", "extra"]]] as const) {
+    for (const [values, positionals] of [[{ fix: true }, []], [{ fix: "false" }, []], [{ fix: "false" }, ["auth"]], [{}, ["broker"]], [{}, ["auth", "extra"]]] as const) {
       const usage = await refusal(values, [...positionals]);
-      assert.equal(usage.code, "USAGE_INVALID", `doctor ${positionals.join(" ")}${"fix" in values ? "--fix" : ""} is a usage refusal`);
+      assert.equal(usage.code, "USAGE_INVALID", `doctor ${positionals.join(" ")} ${JSON.stringify(values)} is a usage refusal`);
       assert.match(usage.message, /doctor auth \[--fix\]/, "it names doctor auth");
     }
   }
