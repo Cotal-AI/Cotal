@@ -1,0 +1,41 @@
+name: Restart of a hung service (trial)
+on:
+  push:
+    branches: ['lane/probe-window-hung']
+permissions:
+  contents: read
+  actions: read
+env:
+  DO_NOT_TRACK: '1'
+jobs:
+  window:
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: after
+          run-id: 51829044959
+          github-token: ${{ github.token }}
+          path: setup
+      - name: The installed window
+        shell: pwsh
+        run: |
+          $setups = @(Get-ChildItem -Recurse -LiteralPath setup -Filter '*-setup.exe')
+          $process = Start-Process -FilePath $setups[0].FullName -ArgumentList '/S' -PassThru
+          if (!$process.WaitForExit(600000)) { throw 'the setup program did not finish' }
+          node probe-patch.mjs
+          node probe-window.mjs; $code = $LASTEXITCODE
+          if (Test-Path cause.txt) { '--- cause'; Get-Content cause.txt }
+          if (Test-Path natives.txt) { '--- natives'; Get-Content natives.txt | Select-Object -Last 140 }
+          exit $code
