@@ -11,6 +11,7 @@ import {
   managerBucket,
   presenceBucket,
   isPresenceRow,
+  jwtFromCreds,
   parsePrincipalKey,
   principalKey,
   standaloneConnectOpts,
@@ -45,6 +46,7 @@ import {
   writePreservationPrepareIntent,
   type LocalProcess,
   type LocalProcessContext,
+  type MeshEntry,
   maintenanceResumeVersion,
   writeMaintenanceResumeDocument,
   materializeFromManifest,
@@ -53,6 +55,7 @@ import {
   type SeatCheckpoint,
   type JsonValue,
   resolveControlTarget,
+  tlsIntent,
   type ControlTarget,
   parsePid,
   probeLiveness,
@@ -171,18 +174,35 @@ async function restartFencedDelivery(space: string, server: string, tls: boolean
   }
 }
 
+/** How long a sign-in must still last to connect to the manager and find its service. */
+const CONNECT_ROOM_MS = 35_000;
+/** How long the cut waits for the manager to stop its children. */
+const COMMIT_WAIT_MS = 120_000;
+
+/** When a sign-in to the manager ends, in epoch milliseconds. An open mesh needs none. */
+function signInEndsMs({ creds, bearer }: ControlTarget["auth"]): number {
+  const token = creds === undefined ? bearer : jwtFromCreds(creds);
+  if (token === undefined) return Infinity;
+  const { exp } = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as { exp?: number };
+  return exp ? exp * 1000 : Infinity;
+}
+
+/** The manager's address with a sign-in that lasts at least `forMs` more. */
+type ManagerSignIn = (forMs: number) => Promise<ControlTarget>;
+
 /** Undo a cut the manager has not committed, and return the failure to report. The manager releases
  *  its fence, `forget` drops the cut's record, and the delivery daemon stopped as the Plane 3 fence
  *  starts again, so the operator keeps a running, unfenced mesh. A fenced manager accepts only the
  *  attempt it holds, so unless its answer proves it does not hold this attempt, the record stays
  *  and the next run repeats it. The failure names what could not be undone (#4510). */
-async function undoCut(target: ControlTarget, attemptId: string, startDelivery: boolean, forget: () => void, cause: unknown): Promise<unknown> {
+async function undoCut(mesh: MeshEntry, signIn: ManagerSignIn, attemptId: string, startDelivery: boolean, forget: () => void, cause: unknown): Promise<unknown> {
   const left: string[] = [];
-  const dropped = await askManager(cliControl, target.space, target.server, "abortPreservation", { attemptId }, target.auth, "any", 30_000)
+  const dropped = await signIn(CONNECT_ROOM_MS)
+    .then((target) => askManager(cliControl, target.space, target.server, "abortPreservation", { attemptId }, target.auth, "any", 30_000))
     .then((reply) => reply.ok || (reply.answered === true && reply.error === `preservation attempt ${attemptId} is not the active manager attempt`), () => false);
   if (dropped) forget();
   else left.push(`the manager could not be told to drop preservation attempt ${attemptId}, so it may refuse new agents until \`cotal down --preserve-state\` runs again`);
-  const notRestarted = startDelivery ? await restartFencedDelivery(target.space, target.server, target.auth.tls === true) : undefined;
+  const notRestarted = startDelivery ? await restartFencedDelivery(mesh.space, mesh.server, tlsIntent(mesh.server, mesh.tlsRequired === true)) : undefined;
   if (notRestarted !== undefined) left.push(`the delivery daemon stopped for the cut could not be started again (${notRestarted})`);
   if (left.length === 0) return cause;
   // A connection refusal is recorded first, so the service's reason stays out of telemetry.
@@ -245,11 +265,16 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
     // Set when recovery force-commits a cut whose manager died AFTER stopping children (commit-intent
     // present): the shared commit block below is then skipped — the cut is already committed.
     let managerCommitJournaled = false;
-    // The manager this cut prepared, with the sign-in that prepared it. The commit uses the same one:
-    // a new sign-in there could be refused with the manager fenced and the delivery daemon stopped.
-    let preparedWith: ControlTarget | undefined;
     let restartDelivery = false;
-    const signIn = () => resolveControlTarget({ space: mesh.space, server: mesh.server }, "control-caller-admin", undefined, { onRefusal: "throw" });
+    // The first sign-in to the manager is taken before any effect and used as long as it lasts: a new
+    // one can be refused with the manager fenced and the delivery daemon stopped. Checking a large
+    // checkpoint can outlast it, and then the next request to the manager takes a new one.
+    let signedIn: ControlTarget | undefined;
+    const signIn: ManagerSignIn = async (forMs) => {
+      if (!signedIn || signInEndsMs(signedIn.auth) < Date.now() + forMs)
+        signedIn = await resolveControlTarget({ space: mesh.space, server: mesh.server }, "control-caller-admin", undefined, { onRefusal: "throw" });
+      return signedIn;
+    };
     if (existing?.state === "cut-intent" || existing?.state === "cut-committed") {
       attemptId = existing.cut.attemptId;
       resume = existing.resume;
@@ -289,7 +314,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
         }
         if (!managerCommitJournaled) {
         preflightRetriedDestination(root, mesh.space, resume, attemptId);
-        const retryTarget = preparedWith = await signIn();
+        const retryTarget = await signIn(0);
         // Plane-3 fence precedes the re-prepared inventory, exactly as on the fresh path.
         const retryDelivery = all.find((component) => component.name === "delivery");
         if (retryDelivery && mayBeRunning(retryDelivery, context)) await stopLocalProcess(retryDelivery, context); // fence an uncertain delivery too (stopLocalProcess throws loud on unattributable → abort)
@@ -324,7 +349,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           target: { root, space: mesh.space, server: mesh.server },
           remedy: "start this stack's manager with `cotal up`, then run `cotal down --preserve-state` again",
         });
-      const target = preparedWith = await signIn();
+      const target = await signIn(0);
       // The attempt binding is durable BEFORE the manager is fenced: a crash between manager
       // preparation and the cut-intent journal retries with the exact attempt the manager holds.
       const intent = readPreservationPrepareIntent(root);
@@ -386,7 +411,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
       } catch (cause) {
         // A refused prepare (or a live-unmanaged / uncheckpointable refusal) must not leave the
         // manager fenced in "preserving" mode with no running preservation to finish.
-        throw await undoCut(target, attemptId, restartDelivery, () => clearPreservationPrepareIntent(lock), cause);
+        throw await undoCut(mesh, signIn, attemptId, restartDelivery, () => clearPreservationPrepareIntent(lock), cause);
       }
       resume = writeMaintenanceResumeDocument(lock, {
         version: maintenanceResumeVersion(plan.inventory),
@@ -427,8 +452,10 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
       // Fault window: cut-intent journaled but the child-stopping RPC not yet invoked (no commit
       // intent). A crash here is genuinely pre-commit — recovery MUST still abort, not finish forward.
       if (process.env.COTAL_SMOKE_EXIT_AFTER_CUT_INTENT_BEFORE_COMMIT === "1") process.exit(93);
-      const target = preparedWith;
-      if (!target) throw new Error(`preservation attempt ${attemptId} reached its commit without a prepared manager`);
+      // For a failure before this run asked for the stop. An interrupted cut stays as this run found it.
+      const notAsked = async (cause: unknown) =>
+        existing ? cause : undoCut(mesh, signIn, attemptId, restartDelivery, () => { abortMaintenanceCut(lock); }, cause);
+      const target = await signIn(CONNECT_ROOM_MS + COMMIT_WAIT_MS).catch(async (cause: unknown) => { throw await notAsked(cause); });
       const askedBefore = readPreservationCommitIntent(root)?.attemptId === attemptId;
       writePreservationCommitIntent(lock, { attemptId });
       const commit = await askManager(
@@ -439,14 +466,13 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
         { attemptId },
         target.auth,
         "any",
-        120_000,
+        COMMIT_WAIT_MS,
       ).catch(async (cause: unknown) => {
         // The broker admitted no connection, so this run never asked for the stop. An earlier run may
         // have, and then only a retry can tell.
         if (!isConnectRefusal(cause) || askedBefore) throw cause;
         clearPreservationCommitIntent(lock);
-        if (existing) throw cause; // an interrupted cut stays as this run found it
-        throw await undoCut(target, attemptId, restartDelivery, () => { abortMaintenanceCut(lock); }, cause);
+        throw await notAsked(cause);
       });
       if (!commit.ok) throw new Error(commit.error ?? "manager preservation commit was incomplete");
       const result = commit.data as { state?: string; failures?: unknown[] } | undefined;
