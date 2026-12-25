@@ -291,16 +291,16 @@ test('the Linux package carries the system updater only when a repository addres
 test('the Linux repository is published only on a tag, after the stage job, by one writer, with no repository configured a skip', { skip: !posix }, () => {
   const job = workflow.jobs['repository-publish'];
   assert.equal(job.if, "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')");
-  assert.deepEqual([...job.needs].sort(), ['linux-package', 'linux-stage', 'promote-release'], 'published only after promotion, the gate the in-app updater uses');
+  assert.deepEqual([...job.needs].sort(), ['linux-package', 'linux-stage'], 'every Linux check comes first, and no macOS or Windows job is waited for');
   assert.ok(!workflow.jobs['promote-release'].needs.includes('repository-publish'), 'promotion does not wait for the repository');
-  assert.deepEqual(job.concurrency, { group: 'cotal-linux-repository', 'cancel-in-progress': false });
-  const [gate, latest, ...rest] = job.steps;
+  assert.deepEqual(job.concurrency, { group: 'cotal-linux-repository', 'cancel-in-progress': false, queue: 'max' }, 'one writer at a time, and a waiting one is never dropped');
+  const [gate, checkout, release, ...rest] = job.steps;
   assert.equal(gate.name, 'Choose whether the Linux repository is published');
-  assert.equal(latest.if, "steps.gate.outputs.publish == 'true'");
-  assert.equal(latest.env.TAG, '${{ github.ref_name }}');
-  assert.match(latest.run, /latest=\$\(gh release view --repo "\$GITHUB_REPOSITORY" --json tagName --jq \.tagName\)\nif \[\[ \$latest != "\$TAG" \]\]; then\n[^\n]*\n {2}echo 'latest=false' >> "\$GITHUB_OUTPUT"\n {2}exit 0\nfi\necho 'latest=true'/,
-    'a release promotion left off Latest is not published');
-  for (const step of rest) assert.equal(step.if, "steps.latest.outputs.latest == 'true'", `${step.name ?? step.uses} runs only for the configured Latest release`);
+  assert.match(checkout.uses, /^actions\/checkout@/, 'the version check runs the repository\'s own script');
+  assert.deepEqual([checkout.if, release.id, release.if], ["steps.gate.outputs.publish == 'true'", 'release', "steps.gate.outputs.publish == 'true'"]);
+  for (const step of [release, rest.find(({ name }) => name === 'Prepare the Linux repository site')])
+    assert.equal(step.env.COTAL_LINUX_REPOSITORY_REFRESH, '${{ vars.COTAL_LINUX_REPOSITORY_REFRESH }}', `${step.name}: an address that serves nothing is a first publication only while the refresh is off`);
+  for (const step of rest) assert.equal(step.if, "steps.release.outputs.publish == 'true'", `${step.name ?? step.uses} runs only for a release that step let through (linux-repository-release.test.mjs runs it)`);
   assert.ok(rest.some(step => step.name === 'Check these are the packages that were built' && step.env.PACKAGES === '${{ needs.linux-package.outputs.packages }}'), 'the digest check against the package job stays');
   const names = ['URL', 'PUBLIC_KEY', 'SIGNING_FINGERPRINT', 'SIGNING_SUBKEY'];
   assert.deepEqual(Object.keys(gate.env).sort(), [...names, 'CLOUDFLARE'].map(name => `HAS_${name}`).sort());
@@ -326,12 +326,12 @@ test('the Linux repository is published only on a tag, after the stage job, by o
   assert.match(part.stdout, /missing: COTAL_LINUX_REPOSITORY_PUBLIC_KEY COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY CLOUDFLARE_API_TOKEN\/CLOUDFLARE_ACCOUNT_ID$/m, 'partly configured fails, naming each missing name');
   const text = JSON.stringify(job);
   for (const absent of ['TAURI_SIGNING_', 'COTAL_UPDATER_PUBLIC_KEY']) assert.ok(!text.includes(absent), `no ${absent}`);
-  assert.deepEqual(job.permissions, { contents: 'write' }, 'it adds the signed package to the release, and nothing more');
+  assert.deepEqual(job.permissions, { actions: 'read', contents: 'write' }, 'it reads the install check and adds the signed package to the release, and nothing more');
   // Each secret reaches only the step that needs it, and the deployment comes after the site is prepared and before it is read back.
   const holding = secret => job.steps.filter(step => step !== gate && JSON.stringify(step).includes(secret)).map(step => step.name);
   assert.deepEqual(holding('secrets.COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY'), ['Sign the Linux repository with the signing subkey only']);
   assert.deepEqual(holding('secrets.CLOUDFLARE_'), ['Deploy the Linux repository site']);
-  assert.deepEqual(holding('github.token'), ['Publish only the release GitHub marks Latest', 'Fetch the published Linux packages', 'Prepare the Linux repository site']);
+  assert.deepEqual(holding('github.token'), ['Publish only a public, installable release that is not older than the published one', 'Fetch the published Linux packages', 'Prepare the Linux repository site']);
   const order = job.steps.map(step => step.name ?? step.uses.split('@')[0]);
   assert.deepEqual(order.slice(-5), ['Sign the Linux repository with the signing subkey only', 'Prepare the Linux repository site', 'actions/setup-node', 'Deploy the Linux repository site', 'Read the published Linux repository back']);
   const sign = job.steps.find(step => step.name === 'Sign the Linux repository with the signing subkey only');
@@ -380,10 +380,8 @@ test('the refresh runs twice a week and on dispatch, by one writer, and an uncon
   const sign = job.steps[at('Re-sign the APT metadata with the signing subkey only')];
   assert.equal(sign.if, "steps.check.outputs.refresh == 'true'", 'nothing is re-signed unless the check passed and the margin is reached');
   assert.match(sign.run, /check-linux-signing-subkey\.sh[\s\S]*refresh-linux-repository\.sh extend/);
-  const download = job.steps.find(step => step.name === 'Download the last released Linux packages');
-  assert.match(download.run, /tag=\$\(gh release view --repo "\$GITHUB_REPOSITORY" --json tagName --jq \.tagName\)/, 'the release is GitHub Latest');
   assert.equal(job.steps.find(step => step.id === 'check').env.COTAL_LINUX_RELEASE_TAG, '${{ steps.release.outputs.tag }}');
-  const served = /served=\$\(field Version "\$index"\)\n {2}\[\[ \$served == "\$\{tag#v\}" \]\] \|\| fail "The repository serves Cotal \$served, but GitHub Latest is \$tag\./;
+  const served = /served=\$\(field Version "\$index"\)\n {2}\[\[ \$served == "\$\{tag#v\}" \]\] \|\| fail "The repository serves Cotal \$served, not the released \$tag\./;
   assert.match(sign.run, /trap '[^']*rm -rf -- "\$GNUPGHOME"' EXIT/);
   const deployed = [at('Deploy the Linux repository site'), at('Read the refreshed Linux repository back')];
   assert.ok(at('Re-sign the APT metadata with the signing subkey only') < deployed[0] && deployed[0] < deployed[1], 'signed, deployed, then read back');
@@ -398,7 +396,7 @@ test('the refresh runs twice a week and on dispatch, by one writer, and an uncon
   assert.match(escalate.run, /if \[\[ -z \$ESCALATION_URL \]\]; then echo '[^']+'; exit 0; fi/, 'skipped when no private address is set');
   assert.ok(!/discord/i.test(JSON.stringify(refresh)), 'nothing goes to Discord');
   const script = readFileSync(new URL('../desktop/scripts/refresh-linux-repository.sh', import.meta.url), 'utf8');
-  assert.match(script, served, 'a repository serving another version than Latest fails with that reason, before anything is re-signed');
+  assert.match(script, served, 'a repository serving another version than the chosen release fails with that reason, before anything is re-signed');
   assert.ok(script.indexOf('served=$(field Version') < script.indexOf('verify_rpm() {'), 'before the RPM side is read');
   assert.match(script, /^VALIDITY_SECONDS=\$\(\( 14 \* 86400 \)\)$/m);
   assert.match(script, /^MARGIN_SECONDS=\$\(\( 13 \* 86400 \)\)$/m, 'refresh at the second run after a refresh at the latest');

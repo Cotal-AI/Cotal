@@ -1,5 +1,27 @@
 # cotal-ai
 
+## 0.229.1
+
+### Patch Changes
+
+- 18eb69c: `cotal who`, `ps`, `send`, `history`, `whoami`, `stop` and `input` start more than a third faster. They no longer load most of the CLI's other commands, the Manager, the delivery and feedback servers, the workflow engine or the computer service. With an installed extension that adds a command of its own, such as `linear`, they load all of these as before.
+- c74c65f: Agent apps shows whether you are signed in to Claude Code again when an older copy of Cotal's own Claude connector is still on the computer. Before this it said "Cotal couldn't check whether you're signed in", and offered no Sign in, until a space had connected with the new version.
+- Updated dependencies [4b0d932]
+- Updated dependencies [18eb69c]
+- Updated dependencies [6b2d7bc]
+- Updated dependencies [66d4bb2]
+  - @cotal-ai/connector-core@0.229.1
+  - @cotal-ai/cli@0.229.1
+  - @cotal-ai/auth@0.229.1
+  - @cotal-ai/delivery@0.229.1
+  - @cotal-ai/manager@0.229.1
+  - @cotal-ai/seat@0.229.1
+  - @cotal-ai/registry@0.229.1
+  - @cotal-ai/runtime@0.229.1
+  - @cotal-ai/core@0.229.1
+  - @cotal-ai/owner-session@0.229.1
+  - @cotal-ai/workspace@0.229.1
+
 ## 0.229.0
 
 ### Minor Changes

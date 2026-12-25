@@ -6,7 +6,7 @@ import type { IPty } from "@lydell/node-pty";
 /**
  * Keep the output a child left in its pty when it exited before it was read. libuv before 1.52,
  * which every Node 22 has, ends the stream of a pty whose child has exited after the first read,
- * and one read returns 4095 bytes at most (libuv #4992). The rest is put into the stream before
+ * and one read returns 4095 bytes at most (libuv issue 4992). The rest is put into the stream before
  * that end, so the stream's own decoder joins a character the two reads split, and `onData` gets it
  * before node-pty reports the exit. A later libuv has read everything by then, and the first read
  * here finds nothing. EIO is how Linux says that nothing is left and no process holds the other

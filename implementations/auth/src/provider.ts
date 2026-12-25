@@ -142,6 +142,9 @@ function startupRefusal(r: AuthServiceRefusal): EpEnvelopeError {
 
 const deprovisionSecretKeys = (space: string) => [authCalloutKey(space), authIssuerKey(space), authOwnerSecretKey(space), authServiceKeysKey(space), authClientSentinelKey(space)];
 
+/** For the command line's own reads, which load this module and not the whole package. */
+export { listIdpAccounts, normalizeIdpUrl } from "./login.js";
+
 export const cotalAuthProvider: AuthProvider = {
   kind: "auth-provider",
   name: AUTH_PROVIDER_NAME,

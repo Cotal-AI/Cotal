@@ -16,7 +16,8 @@
  */
 import { computerName } from "./name-validation.js";
 import type { AccountComputerStatus } from "./account-state.js";
-import { normalizeIdpUrl, type DaemonLogoutCoordinator } from "@cotal-ai/auth";
+import type { DaemonLogoutCoordinator } from "@cotal-ai/auth";
+import { normalizeIdpUrl } from "@cotal-ai/auth/provider";
 import type { UnconfirmedConversation } from "@cotal-ai/workspace";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";

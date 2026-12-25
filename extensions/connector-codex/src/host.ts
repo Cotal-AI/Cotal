@@ -94,6 +94,19 @@ function prepareCodexHome(space: string, name: string): string {
   return agentHome;
 }
 
+async function requireCodexProgram(
+  codexBin: string,
+  controlServer: ReturnType<typeof startCodexControlServer> | undefined,
+  mcp: DelegatedCotalMcpEndpoint,
+  loadedWorker: LoadedCodexWorker,
+): Promise<void> {
+  if (codexBin.includes(sep) || onPath(codexBin)) return;
+  controlServer?.close();
+  await mcp.close();
+  loadedWorker.cleanup();
+  throw new Error(`the codex connector needs \`${codexBin}\` on PATH — install the Codex CLI and authenticate it`);
+}
+
 function createSupervisorDriver(o: {
   config: ReturnType<typeof configFromEnv>;
   persona: string | undefined;
@@ -169,6 +182,8 @@ export async function runCodexHost(): Promise<void> {
   let activeWorker!: CodexWorkerHandle;
   let swapCoordinator: ReturnType<typeof createCodexSwapCoordinator> | undefined;
   let ready = false;
+  let permissionRecoveryHeld = false;
+  const permissionRecoveryListeners = new Set<(held: boolean) => void>();
   let shuttingDown = false;
   let establishedThread: string | undefined;
   let checkpointedThread: string | undefined;
@@ -261,6 +276,11 @@ export async function runCodexHost(): Promise<void> {
     feed: out.feed,
     isStopping: () => shuttingDown,
     isReady: () => ready,
+    isPermissionRecoveryHeld: () => permissionRecoveryHeld,
+    watchPermissionRecoveryHeld: (listener) => {
+      permissionRecoveryListeners.add(listener);
+      return () => permissionRecoveryListeners.delete(listener);
+    },
     setReady: (value: boolean) => { ready = value; },
     getCheckpointedThread: () => checkpointedThread,
     setCheckpointedThread: (threadId) => { checkpointedThread = threadId; },
@@ -296,7 +316,15 @@ export async function runCodexHost(): Promise<void> {
     if (!establishedThread && openingThread && findRollout(codexHome, openingThread)) establishedThread = openingThread;
     tui.stop();
     ready = false;
+    const unansweredSettings = driver.unansweredPermissionSettings;
+    permissionRecoveryHeld = driver.hasUnansweredPermissionWrite;
+    for (const listener of permissionRecoveryListeners) listener(permissionRecoveryHeld);
+    if (permissionRecoveryHeld) driver.fencePermissionRecovery();
     activeWorker.onAppServerClosed(code);
+    if (permissionRecoveryHeld) {
+      out.log(`app-server exited (${code}) with an unanswered permission write for ${unansweredSettings.join(" and ")} — this runtime requires a deliberate stop and relaunch`);
+      return;
+    }
     const now = Date.now();
     restartAt = restartAt.filter((t) => now - t < RESTART_WINDOW_MS);
     restartAt.push(now);
@@ -342,12 +370,7 @@ export async function runCodexHost(): Promise<void> {
   process.on("SIGTERM", () => void shutdown());
   process.on("SIGHUP", () => void shutdown());
 
-  if (!codexBin.includes(sep) && !onPath(codexBin)) {
-    controlServer?.close();
-    await mcp.close();
-    loadedWorker.cleanup();
-    throw new Error(`the codex connector needs \`${codexBin}\` on PATH — install the Codex CLI and authenticate it`);
-  }
+  await requireCodexProgram(codexBin, controlServer, mcp, loadedWorker);
 
   let gen = -1;
   try {
