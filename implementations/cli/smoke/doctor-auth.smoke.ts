@@ -102,8 +102,10 @@ writeFileSync(join(agents, "alpha.sentinel.creds"), unbounded, { mode: 0o600 });
 interface Item { label: string; state: string; problem: string | null; repair: string | null }
 interface Envelope {
   outcome: string;
+  target?: unknown;
   error?: { code: string };
   result: {
+    credentialScope?: string;
     findings: number;
     items: Item[];
     exported: { path: string; state: string; issuedAt: number | null; repair: string | null }[];
@@ -390,13 +392,24 @@ try {
     assert.equal((await runDoctor({ json: true, space: beside }, ["auth"], older)).envelope?.outcome, "no-op", "the open space beside a single-file record is a no-op by name");
     const away = await refusal({ space: "remote" }, ["auth"], older);
     assert.deepEqual([away.code, away.remedy], [remote.code, remote.remedy], "a space of another folder gets that folder as its next step there too");
-    assert.equal((await runDoctor({ json: true, space: named }, ["auth"], older)).envelope?.error?.code, "OPERATION_FAILED", "control: the space the file names is still checked, and its missing files are findings");
+    const checked = (await runDoctor({ json: true, space: named }, ["auth"], older)).envelope!;
+    assert.deepEqual([checked.error?.code, checked.target], ["OPERATION_FAILED", { root: older, space: named }], "control: the space the file names is still checked");
+    assert.match(item(checked, "membership-observer.creds")?.problem ?? "", /^missing/, "and its missing files are findings");
     for (const [bytes, what] of [["{", "a truncated"], [JSON.stringify({ space: named }), "an incomplete"]] as const) {
       writeFileSync(single, bytes, { mode: 0o600 });
       for (const values of [{ space: beside }, { space: beside, fix: true }, {}] as Record<string, string | boolean>[])
         assert.equal((await refusal(values, ["auth"], older)).code, "SCHEMA_INVALID", `${what} single-file record still refuses for every name`);
     }
     removeMesh(beside);
+
+    // A folder that keeps only the broker file of a stopped stack names no space. An open `main` of another folder is not its space.
+    const bare = join(root, "bare");
+    mkdirSync(authDir(bare), { recursive: true, mode: 0o700 });
+    writeFileSync(join(authDir(bare), "server.conf"), "port: 4222\n", { mode: 0o600 });
+    recordMesh({ space: "main", server: "nats://127.0.0.1:9", root: elsewhere, mode: "open", ts, origin: "manual" });
+    const unnamed = (await runDoctor({ json: true, space: undefined as unknown as string }, ["auth"], bare)).envelope!;
+    assert.deepEqual([unnamed.outcome, unnamed.result.credentialScope], ["partial", "not-established"], "without --space it gets no answer from a registration of another folder");
+    removeMesh("main");
 
     // Legacy export records have no provisioning field. New records preserve it for both
     // same-key and fresh-key repairs without adding provisioning to legacy files.

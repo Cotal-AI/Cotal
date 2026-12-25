@@ -180,8 +180,9 @@ function recordedOpenSpace(root: string, trusted: string | undefined, values: Fl
   try {
     const target = resolveMeshTarget(root, { ...(named === undefined ? {} : { space: named }), readOnly: true });
     const entry = here.find((m) => m.space === target.space) ?? findMesh(target.space);
-    if (target.mode !== "open" || entry === undefined) return undefined;
     const registered = canonicalRoot(target.root), local = canonicalRoot(root);
+    // With nothing recorded for this root the resolver assumes a local open `main`. Only a registration says so.
+    if (target.mode !== "open" || entry?.mode !== "open" || canonicalRoot(entry.root) !== registered) return undefined;
     const child = relative(registered, local);
     if (child) {
       if (cwd === undefined) return undefined;
