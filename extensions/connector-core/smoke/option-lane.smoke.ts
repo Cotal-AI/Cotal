@@ -19,7 +19,6 @@ import {
 import { optionLaneFor } from "../src/agent-options.js";
 
 const { check, finish } = createSuite();
-const observeQueuedUnsupported = process.env.COTAL_OBSERVE_TRACKED_UNSUPPORTED === "1";
 mock.timers.enable({ apis: ["setTimeout", "Date"] });
 const now = () => Date.now();
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
@@ -213,7 +212,7 @@ const unsettled = async (l: OptionLane, id: string, value: string | boolean) => 
   check("tracked write: unsupported admission wins before same-setting and record-limit answers",
     same === "unimplemented" && over === "unimplemented", { same, over });
 }
-if (observeQueuedUnsupported) {
+{
   let cause: string | undefined;
   const h = { ...harness(), unsupported: () => cause };
   const { l } = lane(h);
@@ -228,7 +227,10 @@ if (observeQueuedUnsupported) {
   cause = "adapter paused";
   g.open();
   await occupied;
-  console.log(`OBS F4-queued-unsupported ${JSON.stringify({ ...(await waiting), ran })}`);
+  const answer = await waiting;
+  check("tracked write: queued unsupported keeps its code and proves it did not run",
+    answer.class === "EpEnvelopeError" && answer.code === "unimplemented" && answer.notExecuted && !ran,
+    { ...answer, ran });
 }
 {
   const { l } = lane(harness());

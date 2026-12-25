@@ -416,7 +416,7 @@ export class OptionLane {
     if (now) {
       if (this.records.get(record.id) === record) this.records.delete(record.id);
       release();
-      reject(new OptionRefused(now.message, now.code === "unavailable" ? "unavailable" : "failed-precondition"));
+      reject(new EpEnvelopeError(now.code, now.message, undefined, "not-executed"));
       return;
     }
     record.phase = "active";
