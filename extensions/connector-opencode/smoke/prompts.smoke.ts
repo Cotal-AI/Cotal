@@ -6,17 +6,24 @@
  * `prompt-answer` call on the desk's own handler, and OpenCode's HTTP API is a recorder that answers
  * as told. Covered: the prompt each ask opens, every reply and its request, an ask OpenCode does not
  * hold, a reply given at OpenCode's own dialog, the turn end, the sessions served, a form the
- * profile cannot carry, no desk, the gated tool call as a permission's subject, and the connector's
- * `prompts` declaration.
+ * profile cannot carry, an ask that cannot be built, no desk, the gated tool call as a permission's
+ * subject, the 2.x plugin's event loop after such an ask and after an event it cannot handle, and the
+ * connector's `prompts` declaration.
  *
  * Run: pnpm smoke:opencode-prompts
  */
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import { AGENT_PROMPT_CONTENT_MAX_BYTES, canonicalJson, type AgentPrompt, type CotalEndpoint, type EpPrincipalServeContext, type PromptState, type PromptsOutput } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { createPromptDesk, type ServedPromptDesk } from "../../connector-core/src/prompt-desk.js";
 import { opencode1Asks, opencode2Asks, type OpenCodeAsks } from "../src/prompt-asks.js";
 import { opencodeConnector } from "../src/extension.js";
+import type { OpenCode2Event } from "../src/opencode2-types.js";
+import { bootPlugin2, fakeOpenCode2Context } from "./_boot-plugin.js";
+import { pickFreePort } from "./_free-port.js";
 
 const { check, finish } = createSuite();
 const flush = async (): Promise<void> => {
@@ -24,6 +31,8 @@ const flush = async (): Promise<void> => {
 };
 
 const SESSION = "ses_main";
+/** Text a program cut in the middle of an emoji. */
+const HALF_EMOJI = "echo 😀".slice(0, -1);
 interface World { desk: ServedPromptDesk; asks: OpenCodeAsks; sent: { path: string; method: string; body?: unknown }[]; holds: boolean; warnings: string[] }
 
 function world(line: 1 | 2, opts: { served?: boolean } = {}): World {
@@ -189,6 +198,14 @@ console.log("\nThe gated tool call as the subject");
     isDeepStrictEqual(read(w, only(w).id).content.subject, { type: "tool", name: "bash", input: { kind: "shown", value: { command: "git push" } } }), read(w, only(w).id).content);
 }
 
+for (const line of [1, 2] as const) {
+  const w = world(line);
+  w.asks.toolStarted("call_1", { name: "shell", input: () => ({ command: HALF_EMOJI }) });
+  w.asks.event("permission.asked", line === 2 ? permission2() : { id: "per_1", sessionID: SESSION, permission: "bash", patterns: ["echo"], metadata: {}, always: [], tool: { messageID: "msg_1", callID: "call_1" } });
+  check(`on ${line}.x an ask whose input holds half an emoji is left to OpenCode's dialog, and says why`,
+    list(w).open.length === 0 && w.warnings.length === 1 && w.warnings[0]!.includes("per_1") && w.warnings[0]!.includes("surrogate"), w.warnings);
+}
+
 console.log("\nOpenCode 2.x: a question");
 {
   const w = world(2);
@@ -274,6 +291,45 @@ console.log("\nOpenCode 1.x");
   const w = world(1, { served: false });
   w.asks.event("permission.asked", { id: "per_1", sessionID: SESSION, permission: "bash", patterns: ["ls"], metadata: {}, always: [] });
   check("with no desk served, an ask opens nothing", list(w).open.length === 0);
+}
+
+console.log("\nThe 2.x plugin's event loop");
+{
+  for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
+  const server = createServer((_req, res) => void res.writeHead(404).end());
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  Object.assign(process.env, {
+    COTAL_SPACE: "asks", COTAL_NAME: "Asks", COTAL_ID: "asks", COTAL_SERVERS: `nats://127.0.0.1:${await pickFreePort()}`, // nothing listens
+    COTAL_OPENCODE_SERVER_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: "test-secret",
+  });
+  const logged: string[] = [];
+  const write = process.stderr.write;
+  process.stderr.write = ((text: string | Uint8Array) => Boolean(logged.push(String(text)))) as typeof write;
+  const ctx = fakeOpenCode2Context();
+  const teardown = await bootPlugin2(ctx) as () => Promise<void>;
+  // The loop says so when the driven session's execution starts with no log position, so that line
+  // shows that it read the event.
+  const reads = async (): Promise<boolean> => {
+    const from = logged.length;
+    ctx.feed({ type: "session.execution.started", data: { sessionID: SESSION } } as OpenCode2Event);
+    await flush();
+    return logged.slice(from).some((l) => l.includes("session.execution.started carries no durable log position"));
+  };
+  ctx.feed({ type: "session.created", data: { sessionID: SESSION } } as OpenCode2Event);
+  const before = await reads();
+  await ctx.toolHooks.get("execute.before")!({ tool: "shell", id: "call_1", sessionID: SESSION, input: { command: HALF_EMOJI } } as never);
+  ctx.feed({ type: "permission.asked", data: permission2() } as OpenCode2Event);
+  const afterAsk = await reads();
+  ctx.feed({ type: "session.step.ended", get data(): never { throw new Error("unreadable event"); } } as OpenCode2Event);
+  const afterEvent = await reads();
+  process.stderr.write = write;
+  check("the loop reads on after an ask it leaves to OpenCode's dialog", before && afterAsk && logged.some((l) => l.includes("dialog answers ask per_1")), { before, afterAsk, logged });
+  check("an event it cannot handle is logged by its type, and the loop reads on",
+    afterEvent && logged.some((l) => l.includes("could not handle session.step.ended: unreadable event")), { afterEvent, logged });
+  ctx.end();
+  await teardown();
+  server.close();
 }
 
 check("the OpenCode connector declares that its sessions serve prompts", opencodeConnector.prompts === true);

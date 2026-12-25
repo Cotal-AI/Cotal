@@ -168,8 +168,15 @@ function scopes(session: () => string | undefined) {
   return { of, child: (id: unknown, parent: unknown) => { if (typeof id === "string" && of(parent)) children.add(id); } };
 }
 
-/** Open an ask, or leave it to OpenCode's own dialog when the form profile cannot carry it. */
-function open(prompts: OpenCodePrompts, warn: (msg: string) => void, id: string, ask: OpenCodeAsk | string): void {
+/** Open an ask, or leave it to OpenCode's own dialog when the form profile cannot carry it or it
+ *  cannot be built, as with text that holds half a surrogate pair. */
+function open(prompts: OpenCodePrompts, warn: (msg: string) => void, id: string, build: () => OpenCodeAsk | string): void {
+  let ask: OpenCodeAsk | string;
+  try {
+    ask = build();
+  } catch (e) {
+    ask = (e as Error).message;
+  }
   if (typeof ask === "string") warn(`OpenCode's own dialog answers ask ${id}: ${ask}`);
   else prompts.asked(ask);
 }
@@ -185,10 +192,10 @@ export function opencode1Asks(opts: AsksOptions): OpenCodeAsks {
       else if (type === "permission.asked") {
         const who = scope.of(p.sessionID);
         const ask = p as unknown as Permission1;
-        if (who) prompts.asked(permission1Ask(ask, opts.send, calls.gated(ask.tool?.callID), who.scope));
+        if (who) open(prompts, opts.warn, ask.id, () => permission1Ask(ask, opts.send, calls.gated(ask.tool?.callID), who.scope));
       } else if (type === "question.asked") {
         const who = scope.of(p.sessionID);
-        if (who) open(prompts, opts.warn, String(p.id), question1Ask(p as unknown as Question1, opts.send, who.scope));
+        if (who) open(prompts, opts.warn, String(p.id), () => question1Ask(p as unknown as Question1, opts.send, who.scope));
       } else if (type === "permission.replied") prompts.replied(String(p.requestID), p.reply === "reject" ? "refuse" : "proceed");
       else if (type === "question.replied") prompts.replied(String(p.requestID), "proceed");
       else if (type === "question.rejected") prompts.replied(String(p.requestID), "cancel");
@@ -212,10 +219,10 @@ export function opencode2Asks(opts: AsksOptions): OpenCodeAsks {
       else if (type === "permission.asked") {
         const who = scope.of(d.sessionID);
         const ask = d as unknown as Permission2;
-        if (who) prompts.asked(permission2Ask(ask, opts.send, calls.gated(ask.source?.id), who.scope));
+        if (who) open(prompts, opts.warn, ask.id, () => permission2Ask(ask, opts.send, calls.gated(ask.source?.id), who.scope));
       } else if (type === "form.created" && form) {
         const who = scope.of(form.sessionID);
-        if (who) open(prompts, opts.warn, form.id, form2Ask(form, opts.send, who.scope));
+        if (who) open(prompts, opts.warn, form.id, () => form2Ask(form, opts.send, who.scope));
       } else if (type === "permission.replied") prompts.replied(String(d.requestID), d.reply === "reject" ? "refuse" : "proceed");
       else if (type === "form.replied") prompts.replied(String(d.id), "proceed");
       else if (type === "form.cancelled") prompts.replied(String(d.id), "cancel");

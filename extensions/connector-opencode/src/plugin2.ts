@@ -1026,7 +1026,8 @@ interface Opencode2LoopState {
   workAt?: OpenCode2Event["durable"];
 }
 
-/** The 2.x event stream. Setup returns without awaiting it. */
+/** The 2.x event stream. Setup returns without awaiting it. An event whose handling fails is logged
+ *  and the next one is read, since a turn end missed here leaves the seat busy for good. */
 async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, seat: {
   agent: MeshAgent;
   commands: { event(type: string): void };
@@ -1052,16 +1053,20 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
       if (ev.type === "location.shutdown" && gate.owns()) gate.shutdown(ev);
       // Only the context that owns the seat feeds it, so an overlap reads each event once.
       if (!gate.owns()) continue;
-      const data = ev.data ?? {};
-      if (seat.events?.path !== undefined && ev.durable?.aggregateID === seat.events.path) seat.events.flush(seat.events.path);
-      seat.commands.event(ev.type);
-      seat.modes?.event(ev.type, data);
-      seat.native.event(ev);
-      seat.sessionSteer.event(ev);
-      seat.plane?.stream.event(ev);
-      seat.plane?.compaction.event(ev);
-      seat.asks.event(ev.type, data);
-      await dispatchOpencode2Event(ev, data, seat, state);
+      try {
+        const data = ev.data ?? {};
+        if (seat.events?.path !== undefined && ev.durable?.aggregateID === seat.events.path) seat.events.flush(seat.events.path);
+        seat.commands.event(ev.type);
+        seat.modes?.event(ev.type, data);
+        seat.native.event(ev);
+        seat.sessionSteer.event(ev);
+        seat.plane?.stream.event(ev);
+        seat.plane?.compaction.event(ev);
+        seat.asks.event(ev.type, data);
+        await dispatchOpencode2Event(ev, data, seat, state);
+      } catch (e) {
+        if (!signal.aborted) log(`could not handle ${ev.type}: ${(e as Error).message}`);
+      }
     }
   } catch (e) {
     if (!signal.aborted) log(`event loop ended: ${(e as Error).message}`);
