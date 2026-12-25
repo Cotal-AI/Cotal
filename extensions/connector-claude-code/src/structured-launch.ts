@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { seatMcpLaunch } from "./seat-mcp-launch.js";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { discardLaunchArtifacts, loadAgentFile, writeLaunchArtifact, type LaunchOpts, type LaunchSpec, type SeatModeInfo, type SeatModeOpts } from "@cotal-ai/core";
 import { aclEnv, controlEndpoint, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, nameEnv, npmProgram, stackPluginDirs } from "@cotal-ai/connector-core";
 import { modeSettings } from "./launch-fields.js";
@@ -32,6 +32,8 @@ export interface StructuredLaunchPlan {
   /** The first turn, sent once the seat has joined. */
   readonly prompt?: string;
   readonly model?: string;
+  /** False where Claude runs without the folder's own settings, because the person has not accepted this folder in Claude Code. */
+  readonly folderSettings?: false;
 }
 
 /** Whether a seat runs without Claude's terminal when its launch does not say. On Windows Claude draws
@@ -89,19 +91,18 @@ function permission(opts: LaunchOpts): Pick<StructuredLaunchPlan, "permissionMod
   return { permissionMode: value, ...(unchosen && (!fixed || fixed.includes("default")) ? { permissionFallback: "default" } : {}) };
 }
 
-/** A launch without a terminal can't ask or record trust. Require the person's own answer in Claude Code for this folder. */
-function requireTrust(cwd: string, env: Record<string, string>): void {
-  if (claudeProfile(env) === undefined) {
+/** Whether Claude may use what the folder itself brings. Its own question about that needs a terminal, so a folder the person has not
+ *  accepted in Claude Code starts with their own settings alone. Nothing is recorded as an answer of theirs. */
+function takesFolderSettings(cwd: string, env: Record<string, string>): boolean {
+  const profile = claudeProfile(env);
+  if (profile === undefined) {
     throw new Error("Set CLAUDE_CONFIG_DIR to a full path before launching a structured Claude Code seat. Claude Code looks for any other path in the seat's own folder, so Cotal cannot tell which of your settings it would use.");
   }
-  const { state, answeredAt } = folderTrust(cwd, env);
-  if (state === "trusted") return;
-  if (answeredAt?.accepted) {
-    throw new Error(`You trust ${answeredAt.folder} in Claude Code, not ${cwd} itself. A structured seat starts only in the folder you trusted. Use ${answeredAt.folder} as its working directory.`);
+  const trust = folderTrust(cwd, env);
+  if (trust === "unreadable") {
+    throw new Error(`Cotal could not read which folders you trust in Claude Code. Check that ${join(profile, ".claude.json")} can be opened and holds valid JSON, then launch again.`);
   }
-  const answer = answeredAt ? `Claude Code asks for it at ${answeredAt.folder}: open Claude Code there once, choose "Yes, I trust this folder", then launch with ${answeredAt.folder} as the working directory.`
-    : `Open Claude Code in ${cwd} once, choose "Yes, I trust this folder", then launch again.`;
-  throw new Error(`${state === "unknown" ? "Cotal could not read which folders you trust in Claude Code." : "Trust this working directory in Claude Code before launching a structured seat."} ${answer}`);
+  return trust === "accepted";
 }
 
 /** The first turn, or undefined. Claude reads a leading slash as one of its commands. */
@@ -126,20 +127,21 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   const qualified = qualifiedBinary(opts, nativeEnv);
   if (!("bin" in qualified)) throw new Error(`Structured Claude Code requires Claude Code ${STRUCTURED_FLOOR} or a later 2.1 release on the direct Linux runtime: ${qualified.refusal}.`);
   const { bin } = qualified;
-  requireTrust(opts.cwd, nativeEnv);
+  const folderSettings = takesFolderSettings(opts.cwd, nativeEnv);
   const { permissionMode, permissionFallback } = permission(opts);
   const args = [...structuredArgs(), "--permission-mode", permissionMode, "--allowedTools", "mcp__cotal__*", "--disallowedTools", "EnterPlanMode,ExitPlanMode",
     "--settings", JSON.stringify({ fastMode: false, ultracode: false, ...modeSettings(opts.modes), ...(opts.reasoningEvents ? { showThinkingSummaries: true } : {}) })];
   if (opts.model) args.push("--model", opts.model);
   if (opts.variant) args.push("--effort", opts.variant);
   if (opts.mcpServersExclusive) args.push("--strict-mcp-config");
+  if (!folderSettings) args.push("--setting-sources", "user");
   for (const dir of stackPluginDirs(opts.stacks ?? [])) args.push("--plugin-dir", dir);
   if (opts.resume !== undefined) args.push("--resume", opts.resume, "--fork-session");
   // It also refuses a launch that names a second session or a first turn beside the one it reopens.
   args.push(...reopenArgs(opts, nativeEnv));
   const sessionId = opts.reopenSession ?? opts.continueSession;
   return { bin, args, permissionMode, ...(permissionFallback ? { permissionFallback } : {}), sharedServers: opts.mcpServers ?? {}, childEnvAllow: opts.envAllow ?? [],
-    ...(sessionId ? { sessionId } : {}), ...(prompt ? { prompt } : {}), ...(opts.model ? { model: opts.model } : {}) };
+    ...(sessionId ? { sessionId } : {}), ...(prompt ? { prompt } : {}), ...(opts.model ? { model: opts.model } : {}), ...(folderSettings ? {} : { folderSettings }) };
 }
 
 /** Add the checked copy of the seat's saved servers to the plan's arguments and answer the env that

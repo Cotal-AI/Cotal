@@ -46,6 +46,9 @@ function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, nativ
   };
 }
 
+/** What the agent is told where Claude runs without the folder's own settings. Nothing else shows it that rules are missing. */
+const WITHOUT_FOLDER_SETTINGS = `The person has not accepted this folder in Claude Code, so Claude Code started without what the folder brings: its CLAUDE.md and rules, skills, agents, commands, hooks, MCP servers and permission rules, also the rules that forbid something. If your work depends on one of them, say so. They apply once the person opens Claude Code in this folder, accepts it there and starts you again.`;
+
 function checkInitialization(reply: Record<string, unknown>, plan: StructuredLaunchPlan): void {
   const refusal = structuredHandshakeRefusal(reply, plan.permissionMode, plan.permissionFallback);
   if (refusal) throw new StructuredRefused(refusal);
@@ -90,7 +93,7 @@ async function runStructuredHost(): Promise<void> {
   const native = structuredNative(async (request) => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);
-  }, async () => seat?.options.permissionMode(), sessions, extensions, tasks, seatFile);
+  }, async () => seat?.options.permissionMode(), sessions, extensions, tasks, seatFile, plan.folderSettings);
   const askSeat = async (request: { subtype: string } & Record<string, unknown>): Promise<Record<string, unknown>> => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);
@@ -146,7 +149,7 @@ async function runStructuredHost(): Promise<void> {
     if (stopping) { tools.close(); return; }
     transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, ...(named ? [] : ["--session-id", threadId]), "--mcp-config", tools.path], childEnv,
       (frame) => { extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
-    const reply = await transport.initialize(briefing(config, "claude-code"));
+    const reply = await transport.initialize([briefing(config, "claude-code"), ...(plan.folderSettings === false ? [WITHOUT_FOLDER_SETTINGS] : [])].join("\n\n"));
     checkInitialization(reply, plan);
     await waitForCotalTools(transport);
     if (stopping) return;

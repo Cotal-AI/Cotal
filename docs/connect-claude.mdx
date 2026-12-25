@@ -352,11 +352,18 @@ Send text and images, stop a running turn, send words now in place of the runnin
 
 #### The folder it starts in
 
-Claude Code asks whether you trust a folder before it runs the hooks and servers that folder brings. A structured session cannot show that question, so it starts only in a folder you have accepted in Claude Code before. Cotal reads that answer and never writes one.
+Claude Code asks whether you trust a folder before it runs the hooks and servers that folder brings. A structured session cannot show that question, so Cotal reads the answers Claude Code already has. It never writes one.
 
-If there is no such answer for the folder, the launch is refused. Open Claude Code in that folder once, choose **Yes, I trust this folder**, then launch again. The answer must be for the folder the session starts in. Claude Code asks once for a whole repository and keeps the answer at its root, so start the session there. For a worktree, that is the main checkout. A folder inside starts only if Claude Code has an accepted answer for that folder itself.
+| Your answer in Claude Code | What the session uses |
+| --- | --- |
+| You accepted the folder | Your own settings and the folder's |
+| None yet | Your own settings only |
 
-The launch is also refused when Cotal cannot read Claude Code's record. If you set `CLAUDE_CONFIG_DIR`, give it a full path: Claude Code looks for any other path in the session's own folder.
+Without an answer, Claude Code leaves out everything the folder brings: its `CLAUDE.md` and rules, skills, agents, commands, hooks, MCP servers and permission rules. **That includes the folder's `deny` and `ask` rules**, so something the folder forbids isn't forbidden in that session. Your own rules and your organization's still apply. The agent is told, and the settings its owner can read list **This folder's own settings** as off.
+
+To use the folder's settings, open Claude Code in that folder once, choose **Yes, I trust this folder**, then start the agent again. In a repository, one answer counts for every folder in it and for its worktrees, as long as Git is installed and lists them. A repository inside another one, such as a submodule, needs its own answer. Outside a repository, the answer counts for that folder only, and not for the folders in it. If Claude Code doesn't ask in one of those, start the agent in the folder you accepted.
+
+The launch is refused when Cotal cannot read Claude Code's record. If you set `CLAUDE_CONFIG_DIR`, give it a full path: Claude Code looks for any other path in the session's own folder.
 
 Incoming messages use the structured seat's own prompt path. They do not use the interactive seat's Channel or command-reader startup proof.
 
