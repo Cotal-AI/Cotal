@@ -128,7 +128,7 @@ const esbuild = codexRequire("esbuild") as {
   build(options: Record<string, unknown>): Promise<unknown>;
 };
 
-async function bundleCodexWorkerForVersion(version: string, outfile: string, pauseHandoff = false): Promise<void> {
+async function bundleCodexWorkerForVersion(version: string, outfile: string, pauseHandoff: false | "entry" | "endpoint" = false): Promise<void> {
   await esbuild.build({
     entryPoints: [join(repo, "extensions", "connector-codex", "src", "host-worker.ts")],
     bundle: true,
@@ -154,9 +154,14 @@ async function bundleCodexWorkerForVersion(version: string, outfile: string, pau
         name: "pause-handoff-observation",
         setup(build: { onLoad(opts: { filter: RegExp }, cb: (args: { path: string }) => { contents: string; loader: string }): void }) {
           build.onLoad({ filter: /host-worker\.ts$/ }, (args) => ({
-            contents: readFileSync(args.path, "utf8").replace("async startFromHandoff(): Promise<void> {", `async startFromHandoff(): Promise<void> {
+            contents: readFileSync(args.path, "utf8").replace(
+              pauseHandoff === "entry" ? "async startFromHandoff(): Promise<void> {" : "      await agent.waitUntilAgentEndpoint(MESH_READY_TIMEOUT_MS);",
+              pauseHandoff === "entry" ? `async startFromHandoff(): Promise<void> {
       const entered = ${JSON.stringify(handoffEntered)}, release = ${JSON.stringify(handoffRelease)};
-      if (entered && release) { const fs = await import("node:fs"); fs.writeFileSync(entered, ""); while (!fs.existsSync(release)) await new Promise(done => setTimeout(done, 25)); }`),
+      if (entered && release) { const fs = await import("node:fs"); fs.writeFileSync(entered, ""); while (!fs.existsSync(release)) await new Promise(done => setTimeout(done, 25)); }`
+                : `      await agent.waitUntilAgentEndpoint(MESH_READY_TIMEOUT_MS);
+      { const entered = ${JSON.stringify(handoffEntered)}, release = ${JSON.stringify(handoffRelease)}; const fs = await import("node:fs"); fs.writeFileSync(entered, ""); while (!fs.existsSync(release)) await new Promise(done => setTimeout(done, 25)); }`,
+            ),
             loader: "ts",
           }));
         },
@@ -180,7 +185,7 @@ async function stageSeededSet(
     workerMode: "bundle" | "failing" | "symlink";
     source?: "seeded" | undefined;
     linkCore?: boolean;
-    pauseHandoff?: boolean;
+    pauseHandoff?: false | "entry" | "endpoint";
   },
 ): Promise<StagedSet> {
   const verDir = join(setsDir, version);
@@ -205,7 +210,7 @@ async function stageSeededSet(
 
   const workerPath = join(distDir, "host-worker.js");
   if (opts.workerMode === "bundle") {
-    await bundleCodexWorkerForVersion(version, workerPath, opts.pauseHandoff === true);
+    await bundleCodexWorkerForVersion(version, workerPath, opts.pauseHandoff ?? false);
   } else if (opts.workerMode === "failing") {
     const body = [
       "export const WORKER_API_VERSION = 1;",
@@ -305,9 +310,11 @@ const setV9Fail = await stageSeededSet(V9, { workerMode: "failing" });
 const V10 = bumpPatch(V1, 9);
 const V11 = bumpPatch(V1, 10);
 const V12 = bumpPatch(V1, 11);
+const V13 = bumpPatch(V1, 12);
 const setV10 = await stageSeededSet(V10, { workerMode: "bundle" });
-const setV11Paused = await stageSeededSet(V11, { workerMode: "bundle", pauseHandoff: true });
+const setV11Paused = await stageSeededSet(V11, { workerMode: "bundle", pauseHandoff: "entry" });
 const setV12 = await stageSeededSet(V12, { workerMode: "bundle" });
+const setV13EndpointPaused = await stageSeededSet(V13, { workerMode: "bundle", pauseHandoff: "endpoint" });
 const candidateManagerEntry = stageCandidateManager(V2);
 
 // Register the Codex connector from the real V1 seeded set so `standin` launches with a real seeded trust anchor.
@@ -1112,6 +1119,47 @@ try {
         endpoint: after?.agentEndpoint, presenceOptions: after?.options !== undefined,
         options, optionWrite, command: command.label, commandState: commandStateAfter,
         turnStarted: countDelivered(turnMarker) > 0 })}`);
+    } else if (observePermissionGap === "4" && activeControl) {
+      rmSync(handoffEntered, { force: true }); rmSync(handoffRelease, { force: true });
+      rmSync(settingsApplied, { force: true });
+      const providerAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+      const upgrade = sendControl(activeControl, { op: "upgrade-connector", targetVersion: V13, workerSha256: setV13EndpointPaused.workerSha256 }, 25_000);
+      const entered = await until(() => existsSync(handoffEntered), 10_000);
+      const candidate = rosterRow(mesh, seat);
+      writeFileSync(settingsHold, "hold");
+      const admittedWrite = candidate ? setOption(mesh, candidate, "approval-policy", "on-request") : Promise.resolve("unaddressable");
+      const providerReceived = await until(() => existsSync(settingsApplied), 5_000);
+      const firstAnswer = await admittedWrite;
+      const admitted = providerReceived && firstAnswer === "internal/unknown";
+      const crashes = journal().filter((entry) => entry.ev === "crashNow").length;
+      if (admitted) writeFileSync(crashNow, "");
+      const crashed = admitted && await until(() => journal().filter((entry) => entry.ev === "crashNow").length === crashes + 1, 5_000);
+      const hostHeld = crashed && await until(async () => (await second.getScreen()).includes("with an unanswered permission write"), 10_000);
+      const fresh = rosterRow(mesh, seat);
+      const furtherCommand = fresh ? await queueCommand(mesh, fresh, "model", "fake-model medium") : { label: "unreadable" };
+      const turnMarker = `candidate-held-${randomUUID().slice(0, 8)}`;
+      let turnAnswer = "unreadable";
+      if (fresh) {
+        try { await mesh.peer.unicastAttributed(fresh.card.id, turnMarker); turnAnswer = "sent"; }
+        catch { turnAnswer = "refused"; }
+      }
+      await wait(300);
+      const freshPresence = rosterRow(mesh, seat);
+      const freshOptions = fresh ? await readOption(mesh, fresh, "approval-policy") : { verdict: "unreadable" };
+      const providerWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined).length;
+      const visibleVersion = await sendControl(activeControl, { op: "version" });
+      writeFileSync(handoffRelease, "");
+      const upgradeReply = await upgrade;
+      rmSync(settingsHold, { force: true });
+      console.log(`OBS F3-candidate-admission ${JSON.stringify({ entered, candidateReadable: candidate !== undefined,
+        admitted, firstAnswer, providerReceived, crashed, hostHeld,
+        furtherCommand: furtherCommand.label, turnAnswer, turnProviderStarted: countDelivered(turnMarker) > 0,
+        presenceReadable: freshPresence !== undefined, advertisesReady: freshPresence?.status === "idle",
+        advertisesOptions: freshPresence?.agentEndpoint?.options === true && freshPresence.options !== undefined,
+        optionsReadable: freshOptions.verdict === "ok", optionsUnsettled: freshOptions.unsettled !== undefined,
+        oldVersionVisible: visibleVersion?.version === V2, providerWrites,
+        upgradeCompleted: upgradeReply?.version === V13 })}`);
     } else {
 
     // Cell 3: mid-turn swap (V2 -> V3) during held WAITEND turn completes same turn and acks once.
