@@ -611,9 +611,9 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     if (mode === "auto" && cursor.failed) throw failedSeed(cursor);
     if (mode === "auto")
       throw new Error(
-        `a previous connector seed was interrupted (package "${cursor.package}", phase ${cursor.phase}) - run \`cotal ext seed --repair\``,
+        `a previous connector seed was interrupted (${cursorTarget(cursor)}, phase ${cursor.phase}) - run \`cotal ext seed --repair\``,
       );
-    console.error(c.dim(`recovering from ${cursor.failed ? "a failed" : "an interrupted"} seed (package "${cursor.package}") …`));
+    console.error(c.dim(`recovering from ${cursor.failed ? "a failed" : "an interrupted"} seed (${cursorTarget(cursor)}) …`));
   }
   if (mode === "auto" && !cursor && recoveryPending())
     throw new Error("a previous connector repair was interrupted - run `cotal ext seed --repair`");
@@ -645,7 +645,10 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     isStrictlyNewer(generation, stampGen)
       ? stampGen
       : undefined;
-  const repairTarget = mode === "repair" ? cursor?.package : undefined;
+  // A release that installed one package at a time could leave that package torn. A set replaces its
+  // packages together, so an interrupted one left each as it was, still to be refreshed.
+  const repairTarget = mode === "repair" && !cursor?.packages ? cursor?.package : undefined;
+  const unfinished = new Set(mode === "repair" ? cursor?.packages : undefined);
   const seeded: string[] = [];
   const refreshed: string[] = [];
   const verified: string[] = [];
@@ -655,7 +658,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     // The verifier is this CLI run again. An entry that cannot be refuses before anything is journaled (#1629).
     selfArgv();
     console.error(c.dim(`Reconciling built-in ${name}@${generation}`));
-    writeCursor({ nonce, package: name, phase: "copy" });
+    writeCursor({ nonce, package: name, packages: [...staged.map((entry) => entry.name), name], phase: "copy" });
     const spec = stageSeedPayload(generation, name, { force, quiet: quietFirstUse });
     staged.push({ name, pkg: SEEDED_EXTENSIONS[name].pkg, spec, version: generation, source: "seeded" });
     await checkInterrupted(!cursor);
@@ -670,7 +673,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     if (!voidedRead) {
       voidedRead = true;
       const builtIns = new Set(Object.values(SEEDED_EXTENSIONS).map((entry) => entry.pkg));
-      voided = cursor ? `a previous seed of "${cursor.package}" did not finish`
+      voided = cursor ? `a previous seed of ${cursorTarget(cursor)} did not finish`
         : recoveryPending() ? "a previous repair did not finish"
         : builtInLockDiffers(builtIns);
       if (voided) console.error(c.dim(`reinstalling every built-in: ${voided}`));
@@ -702,10 +705,11 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     } else if (entry) {
       // Refresh policy: any --force; a strictly-newer generation; an entry whose version or seeded
       // provenance differs from the running generation; on an unknown-cursor --repair (repairAllSeeded)
-      // every unverified seeded built-in; and on an ordinary --repair a seeded entry that is not fully intact on
+      // every unverified seeded built-in; on a --repair the built-ins an interrupted set was installing; and on
+      // an ordinary --repair a seeded entry that is not fully intact on
       // disk (a partial tear can leave package.json while a required file is gone).
       const isSeeded = entry.source === "seeded";
-      const torn = mode === "repair" && isSeeded && (repairAllSeeded || typeof entry.spec !== "string" || installState(name) !== "intact");
+      const torn = mode === "repair" && isSeeded && (repairAllSeeded || unfinished.has(name) || typeof entry.spec !== "string" || installState(name) !== "intact");
       const metadataStale = !isSeeded || entry.version !== generation || connectorMetadataStale(entry);
       let refresh = mode === "force" || torn || metadataStale || isStrictlyNewer(generation, stampGen);
       if (mode === "auto" && refresh && !torn && !metadataStale && entry.version === generation && seededInstallDiffers(name, generation, entry) === undefined) {
@@ -742,7 +746,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   }
 
   if (mode !== "verify" && staged.length) {
-    writeCursor({ nonce, package: staged[0]!.name, phase: "add" });
+    writeCursor({ nonce, package: staged[0]!.name, packages: staged.map(({ name }) => name), phase: "add" });
     await seedSet(staged, generation, (signal) => checkInterrupted(!cursor, signal));
     await checkInterrupted(true);
   }
@@ -1065,7 +1069,7 @@ function resolveEverSeeded(mode: Mode, generation: string): Set<string> {
 }
 
 /** Install the staged built-ins as one set: one npm run and one verifier process. The set is built beside the
- *  installed connectors and replaces them only once every package passed, so a seed that fails or is
+ *  installed connectors and replaces them only once every package passed, so an install that fails or is
  *  interrupted leaves them as they were. */
 async function seedSet(
   staged: readonly (ExtensionInstallRequest & { name: string })[],
@@ -1091,10 +1095,15 @@ async function seedSet(
   console.error(`✓ ${names.length > 1 ? `${names.length} built-ins` : `built-in ${names[0]}`} reconciled (${((Date.now() - started) / 1000).toFixed(1)} s)`);
 }
 
+/** What the run that left this cursor was installing. */
+function cursorTarget({ package: name, packages }: ReconcileCursor): string {
+  return packages && packages.length > 1 ? `${packages.length} connectors` : `package "${name}"`;
+}
+
 /** The refusal after a seed that failed: what failed, and that `--repair` finishes it. */
 function failedSeed(cursor: ReconcileCursor): Error {
   const reason = cursor.failed?.replace(FAILURE_GENERATION, "");
-  return new Error(`a previous connector seed failed (package "${cursor.package}", phase ${cursor.phase}): ${reason} - fix that, then run \`cotal ext seed --repair\``);
+  return new Error(`a previous connector seed failed (${cursorTarget(cursor)}, phase ${cursor.phase}): ${reason} - fix that, then run \`cotal ext seed --repair\``);
 }
 
 function ambiguousSeedChild(path: string): Error {
@@ -1109,7 +1118,7 @@ function seedRepairRefusal(cursor: ReconcileCursor | undefined, generation: stri
   );
   const storeGeneration = readStamp()?.generation ?? "absent";
   return new Error(
-    `a previous connector seed was interrupted (package "${cursor.package}", phase ${cursor.phase}; ` +
+    `a previous connector seed was interrupted (${cursorTarget(cursor)}, phase ${cursor.phase}; ` +
       `seed store generation ${storeGeneration}, running generation ${generation}; ` +
       "no live reconcile or seed child found) - run `cotal ext seed --repair`",
   );

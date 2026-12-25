@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { readdirSync, realpathSync, renameSync, unlinkSync } from "node:fs";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync, tmpdir, delimiter, join, REPO, HOST_ENV, check, cotal, freshCfg, readJson, track, finishScenario } from "./harness.js";
 
 // An earlier seed run under a umask of 0002 left Cotal's config folder and its extension tree
@@ -65,6 +65,22 @@ try {
     check("config modes: the command that seeds first keeps the refusal's permission code and next command",
       refused.status === 2 && error.code === "PERMISSION_DENIED" && error.remedy?.startsWith(`chmod g-w ${realpathSync(other)}, then run`) === true, error);
     check("config modes: seed refusal does not relax the unsafe ancestor", mode(cfg) === 0o775, mode(cfg));
+  }
+
+  {
+    // A write replaces the extensions folder by renaming, so one that is a link refuses before anything is staged.
+    const cfg = track(freshCfg()), real = track(freshCfg());
+    const extensions = join(cfg, "cotal", "extensions");
+    mkdirSync(join(cfg, "cotal"));
+    symlinkSync(real, extensions);
+    const linked = cotal(cfg, ["ext", "seed"], env);
+    check("linked extensions folder: the seed refuses, names it and writes nothing through it",
+      linked.status === 1 && linked.stderr.includes(`the extensions folder ${extensions} is a symbolic link`) && readdirSync(real).length === 0 &&
+        readdirSync(join(cfg, "cotal")).every((name) => !name.startsWith(".extensions")), linked.stderr);
+    unlinkSync(extensions);
+    renameSync(real, extensions);
+    const repaired = cotal(cfg, ["ext", "seed", "--repair"], env);
+    check("linked extensions folder: with the folder in its place the repair it names succeeds", /in place of the link, then run `[^`]*ext seed --repair`/.test(linked.stderr) && repaired.status === 0, { linked: linked.stderr, repaired: repaired.stderr });
   }
 
   {

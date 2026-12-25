@@ -738,6 +738,9 @@ for (const level of ["regular", "minimal"]) {
   const replay = await s.run(["ext", "__update-add", "expected-package", "actual-package"], { COTAL_TELEMETRY: level });
   check(`an internal extension replay at ${level} keeps its refusal local and creates no install id`,
     replay.status === 1 && replay.stderr.includes("must be launched by its recorded parent") && replay.sent.length === 0 && !existsSync(s.settingsPath), shown(replay));
+  const verifier = await s.run(["ext", "__stage-verify", "package", "spec", join(s.home, "config"), "nonce", "1", "seeded"], { COTAL_TELEMETRY: level });
+  check(`the process that checks a seed's packages reports nothing at ${level} and creates no install id`,
+    verifier.status === 1 && verifier.stderr.includes("staged extension verifier has no live prefix writer") && verifier.sent.length === 0 && !existsSync(s.settingsPath), shown(verifier));
 }
 
 for (const level of ["regular", "minimal"]) {
@@ -756,7 +759,7 @@ for (const level of ["regular", "minimal"]) {
     && commands[0]?.outcome === "refused"
     && (level === "minimal" ? sameKeys(commands[0], MINIMAL) : commands[0]?.subcommand === "remove" && commands[0]?.errorCode === "DEPENDENCY_UNAVAILABLE"),
   commands.map((body) => ({ sub: body.subcommand, outcome: body.outcome, code: body.errorCode })));
-  check(`the seed sends no install event of its own at ${level}`, r.sent.filter((body) => body.event === "install").length === (level === "regular" ? 1 : 0));
+  check(`a failed seed sends no install event of its own at ${level}`, r.sent.filter((body) => body.event === "install").length === (level === "regular" ? 1 : 0));
 }
 
 {

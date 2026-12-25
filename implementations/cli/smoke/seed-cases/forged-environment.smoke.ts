@@ -9,9 +9,9 @@ try {
     cotal(cfg, ["ext", "remove", "@cotal-ai/connector-opencode"]);
     const store = join(seedDir(cfg), "store", gen, "opencode");
     if (existsSync(store)) {
-      cotal(cfg, ["ext", "add", store], { COTAL_EXT_SEEDING: "1", COTAL_EXT_SEEDING_PARENT: "1" });
-      const src = readJson(manifestPath(cfg)).extensions.find((e: { pkg: string }) => e.pkg === "@cotal-ai/connector-opencode")?.source;
-      check("forged env: a forged marker yields a normal operator add (no source:seeded)", src === undefined, src);
+      const added = cotal(cfg, ["ext", "add", store], { COTAL_EXT_SEEDING: "1", COTAL_EXT_SEEDING_PARENT: "1" });
+      const entry = readJson(manifestPath(cfg)).extensions.find((e: { pkg: string }) => e.pkg === "@cotal-ai/connector-opencode");
+      check("forged env: a forged marker yields a normal operator add (no source:seeded)", added.status === 0 && entry !== undefined && entry.source === undefined, { added, entry });
     } else {
       check("forged env: store payload present", false, store);
     }

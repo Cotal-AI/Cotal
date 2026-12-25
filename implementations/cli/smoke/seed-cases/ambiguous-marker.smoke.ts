@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BIN, HOST_ENV, boot, bootArgs, cotal, join, check, freshCfg, seedDir, writeJson, listNames, track, finishScenario, spawn, existsSync, readdirSync, readFileSync, rmSync } from "./harness.js";
+import { BIN, HOST_ENV, boot, bootArgs, cotal, join, check, freshCfg, seedDir, writeJson, listNames, track, finishScenario, spawn, existsSync, readdirSync, readFileSync, readJson, rmSync, statSync } from "./harness.js";
 import { acquireReconcileLock, seedChildStatus, clearChildMarker } from "../../src/seed/lock.js";
 import { processStartToken } from "@cotal-ai/workspace";
 import { randomBytes } from "node:crypto";
@@ -74,7 +74,7 @@ try {
   check("ext remove with seed skipped keeps main's removal behavior with a recovery journal",
     recoveryRemove.status === 0 && recoveryRemove.stdout.includes("removed @cotal-ai/pi") && readFileSync(recovery, "utf8") === savedRecovery, recoveryRemove);
 
-  // One set per run: a signal during the npm install stops it, and the connectors stay as they were.
+  // One set per run: a signal once the npm install is announced stops it, and the connectors stay as they were.
   if (process.platform !== "win32") for (const args of [["ext", "seed"], ["ext", "seed", "--repair"]]) {
     const cfg = track(freshCfg());
     const invocation = args.join(" ");
@@ -92,7 +92,7 @@ try {
       command.once("error", reject);
       command.once("close", resolve);
     });
-    check(`SIGTERM to ${invocation} during npm exits 143 and installs nothing`, signalled && status === 143 &&
+    check(`SIGTERM to ${invocation} once it starts npm exits 143 and installs nothing`, signalled && status === 143 &&
       stderr.includes("Reconciling built-in claude@") && !existsSync(join(cfg, "cotal", "extensions")) &&
       readdirSync(join(cfg, "cotal")).every((name) => !name.startsWith(".extensions.stage-")) &&
       stderr.includes(`Connector seed interrupted. Run \`cotal ${invocation}\` to finish seeding.`) &&
@@ -138,6 +138,41 @@ try {
       if (command.exitCode === null && command.signalCode === null) command.kill("SIGTERM");
       await closed;
     }
+  }
+
+  // The seed waits for its verifier without handling events, so a signal to the seed alone is seen only once that ends.
+  if (process.platform === "linux") {
+    const cfg = track(freshCfg());
+    const live = join(cfg, "cotal", "extensions"), cursor = join(seedDir(cfg), "reconcile.cursor.json");
+    // Neither the package's metadata nor its entry file, so only a refresh notices that it is missing.
+    const plugin = join(live, "node_modules", "@cotal-ai", "connector-opencode", "dist", "plugin", "index.js");
+    check("control: the first seed installs the opencode plugin", listNames(cfg).includes("opencode") && existsSync(plugin));
+    const forceUntilVerifier = async (signal: "SIGTERM" | "SIGKILL"): Promise<{ status: number | null; output: string }> => {
+      const command = spawn(process.execPath, [BIN, "ext", "seed", "--force"], {
+        env: { ...HOST_ENV, XDG_CONFIG_HOME: cfg, COTAL_ALLOW_CHECKOUT_SEED: "1" }, stdio: ["ignore", "ignore", "pipe"],
+      });
+      let output = "", sent = false;
+      command.stderr.on("data", chunk => { output += chunk; });
+      const closed = new Promise<number | null>((resolve, reject) => { command.once("error", reject); command.once("exit", resolve); });
+      const read = (path: string) => { try { return readFileSync(path, "utf8"); } catch { return ""; } };
+      for (const deadline = Date.now() + 120_000; !sent && Date.now() < deadline && command.exitCode === null; await sleep(5))
+        for (const pid of read(`/proc/${command.pid}/task/${command.pid}/children`).trim().split(" "))
+          if (!sent && read(`/proc/${pid}/cmdline`).includes("\0__stage-verify\0")) sent = command.kill(signal);
+      assert.ok(sent, `the seed started no verifier: ${output}`);
+      return { status: await closed, output };
+    };
+    const before = statSync(live).ino;
+    const stopped = await forceUntilVerifier("SIGTERM");
+    check("SIGTERM to the seed alone during the check exits 143 and leaves the installed connectors in place",
+      stopped.status === 143 && statSync(live).ino === before && readdirSync(join(cfg, "cotal")).every((name) => !name.startsWith(".extensions")) &&
+        stopped.output.includes("Run `cotal ext seed --force` to finish seeding."), stopped);
+    rmSync(plugin);
+    await forceUntilVerifier("SIGKILL");
+    check("SIGKILL during the check leaves a cursor for the whole set", readJson(cursor).packages?.length === 7, readJson(cursor));
+    const refused = boot(cfg);
+    check("the next command says how many connectors that seed was installing", refused.status !== 0 && refused.stderr.includes("(7 connectors, phase add;"), refused);
+    const repaired = cotal(cfg, ["ext", "seed", "--repair"]);
+    check("repair refreshes every connector of that set, not only the first", repaired.status === 0 && existsSync(plugin) && !existsSync(cursor), repaired);
   }
 } finally {
   if (previousConfig === undefined) delete process.env.XDG_CONFIG_HOME;

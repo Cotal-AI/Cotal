@@ -588,6 +588,8 @@ async function installExtensionSetOnCopy(
     saveExtensionsManifest({ extensions: ordered });
     if (originalConfig === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = originalConfig;
+    // A verifier blocks the event loop, so a signal that arrived meanwhile is dispatched only here.
+    for (let turn = 0; turn < 2; turn++) await new Promise((resolve) => setImmediate(resolve));
     if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg, interrupted);
     stage.promote();
     for (const line of closing) announce(line);

@@ -4,6 +4,10 @@
  *  theirs. Each cell drives the real module with recording reconcile and repair functions it holds open or fails.
  *  The reason the service records for a failed connector install is the CLI's own refusal with its next step. */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { connectorWriter, ConnectorRepairRefusal } from "../daemon/connector-writer.js";
 import { refusalLine } from "../daemon/generation.js";
 
@@ -110,10 +114,23 @@ await cell("W6 the local repair is unchanged: it waits for a reconcile in flight
   await assert.rejects(after, /connector repair failed/, "as on main, a launch during the local repair takes its result");
 });
 
-await cell("R1 a failed connector install is recorded with the CLI's refusal and its next step, in one line", async () => {
-  const progress = "→ Installing 7 connectors\n";
-  assert.equal(refusalLine(`${progress}✗ the config folder is not protected\n  ↳ chmod o-w /home/a/.config\n`), "✗ the config folder is not protected. Next: chmod o-w /home/a/.config");
-  assert.equal(refusalLine(`${progress}× npm is not on PATH - fix that, then retry\r\n`), "× npm is not on PATH - fix that, then retry", "a refusal without a separate step");
+await cell("R1 a failed connector install is recorded with the CLI's refusal and its next step, in one line, in any locale", async () => {
+  // An extensions folder that is a link refuses with a next step on every platform.
+  const home = mkdtempSync(join(tmpdir(), "connector-writer-")), config = join(home, "config", "cotal"), linked = join(home, "linked");
+  try {
+    mkdirSync(config, { recursive: true });
+    mkdirSync(linked);
+    symlinkSync(linked, join(config, "extensions"), "junction");
+    const base = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COTAL_|LC_|LANG)/.test(key)));
+    for (const locale of ["C.UTF-8", "C"]) {
+      const { stderr } = spawnSync(process.execPath, [join(import.meta.dirname, "..", "dist", "cotal.js"), "ext", "seed", "--repair"], {
+        encoding: "utf8", env: { ...base, HOME: home, COTAL_HOME: join(home, "cotal"), XDG_CONFIG_HOME: join(home, "config"), COTAL_ALLOW_CHECKOUT_SEED: "1", DO_NOT_TRACK: "1", LC_ALL: locale },
+      });
+      const line = refusalLine(stderr) ?? "";
+      assert.match(line, /^\S failed to seed connectors .+ is a symbolic link, .+\. Next: put the folder it links to at .+, then run `cotal ext seed --repair`$/, `${locale}: ${line}`);
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+  assert.equal(refusalLine("→ Installing 7 connectors\n× npm is not on PATH - fix that, then retry\r\n"), "× npm is not on PATH - fix that, then retry", "a refusal without a separate step");
   assert.equal(refusalLine("\n"), undefined, "a child that said nothing");
 });
 

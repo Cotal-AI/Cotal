@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
-import { connectorConfigDir, copyConnectorTree, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, localWriterGapWin32, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource } from "@cotal-ai/workspace";
+import { CommandFailure, connectorConfigDir, copyConnectorTree, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, localWriterGapWin32, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource } from "@cotal-ai/workspace";
 import { claimExtensionMutation } from "./ext-mutation.js";
 import { repairInstallModes } from "./install-umask.js";
 
@@ -161,6 +161,11 @@ function createExtensionStage(config: string): string {
 export function stageExtensions(): ExtensionStage {
   const config = connectorConfigDir(), root = join(config, "extensions");
   if (checkedRecord()) throw new Error("an unfinished extension promotion must be recovered before staging");
+  // A write replaces this folder by renaming, which would move the link and not the folder it names.
+  if (lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink())
+    throw new CommandFailure("refused", "UNSUPPORTED", `the extensions folder ${root} is a symbolic link, and Cotal can only replace a real folder`, {
+      target: { path: root }, remedy: `put the folder it links to at ${root} in place of the link`,
+    });
   mkdirSync(config, { recursive: true, mode: 0o700 });
   protectedLocalDirectory(realpathSync(config));
   const windows = process.platform === "win32";

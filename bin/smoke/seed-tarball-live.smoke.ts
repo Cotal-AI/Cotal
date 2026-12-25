@@ -65,9 +65,10 @@ else process.exit(spawnSync(${JSON.stringify(npm)}, process.argv.slice(2), { std
   check("the version check and first-use connector seed use the running Node with PATH's npm",
     calls.includes(`view ${process.execPath}`) && calls.includes(`install ${process.execPath}`), calls);
   const builtins = ["claude", "opencode", "codex", "hermes", "jcode", "pi", "web"];
-  check("the first command that needs seeding installs all seven built-ins without printing their store paths",
+  const recorded = JSON.parse(run("ext", "list", "--json").stdout) as { result?: { items?: { version: string; seeded: boolean }[] } };
+  check("the first command that needs seeding installs all seven built-ins in one npm run without printing their store paths",
     result.status === 0 && builtins.every(name => output.includes(`Reconciling built-in ${name}@${version}`)) &&
-    output.includes(`${builtins.length} built-ins reconciled`) &&
+    calls.filter((call) => call.startsWith("install ")).length === 1 && recorded.result?.items?.filter((entry) => entry.seeded && entry.version === version).length === builtins.length &&
     !/operator-global seed store payload|[/\\]seed[/\\]store[/\\]/.test(output), output);
 
   const disabled = runWith({ COTAL_SKIP_CONNECTOR_SEED: "1", XDG_CONFIG_HOME: join(env.HOME!, "config-seed-disabled") }, "update", "--self");

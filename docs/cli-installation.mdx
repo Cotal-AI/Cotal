@@ -1362,7 +1362,9 @@ cached when it is added. Account catalog refresh with `sync` also skips connecto
 A bare read and a read subcommand skip that seed prelude; a subcommand
 without the declaration still seeds. After an upgrade, a read that would load a
 built-in still at another version names the package and its version with `cotal ext seed` instead
-of loading it. A seed changes the installed connectors only when every one it installs passed its checks.
+of loading it. A seed replaces the built-in connectors together, and only when every one it
+installs passed its checks. Optional Cotal extensions are refreshed after that, in a step of their own. The
+`extensions` folder has to be a real folder: an install refuses one that is a symbolic link.
 Each seeded connector's `✓ added` line goes to stderr, so the command that triggered
 the seed keeps stdout to itself:
 
@@ -1428,8 +1430,9 @@ the last seed failed, and why, or was interrupted.
 Setup can resume an interrupted first installation once it identifies the staged add and confirms
 that no installer is active or ambiguous.
 
-If `cotal ext seed` receives SIGINT or SIGTERM during an install, it stops npm, leaves the installed
-connectors as they were and exits 130 or 143. Run the command it names to finish.
+If `cotal ext seed` receives SIGINT or SIGTERM while it installs the built-ins, it leaves the installed
+ones as they were and exits 130 or 143. On Linux it also stops npm. On other systems it waits for npm to
+end, and a Ctrl-C in the terminal ends npm too. Run the command it names to finish.
 
 When a newer `cotal` advances the operator-global seed store to its generation, it prints one
 migration line naming the old and new generations, the exact CLI entry that wrote the store, the

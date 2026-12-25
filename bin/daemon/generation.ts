@@ -102,10 +102,12 @@ export async function repairInstalledConnectors(version: string): Promise<void> 
   await runInstalledSeed(["--repair"], "connector repair failed");
 }
 
-/** The CLI's refusal as one line: its last message and, when it printed one, the next step below it. */
+/** The CLI's refusal as one line: its last message and, when it printed one, the next step below it. A
+ *  service without a UTF-8 locale gets the step's arrow in ASCII. */
 export function refusalLine(stderr: string): string | undefined {
-  const lines = stderr.trim().split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim());
-  const step = lines.at(-1)?.startsWith("↳ ") ? lines.pop()!.slice(2) : undefined;
+  const lines = stderr.trim().split(/\r?\n/).map((line) => line.trim());
+  const step = /^(?:↳|->) (.*)$/.exec(lines.at(-1) ?? "")?.[1];
+  if (step !== undefined) lines.pop();
   return [lines.at(-1), step && `Next: ${step}`].filter(Boolean).join(". ") || undefined;
 }
 

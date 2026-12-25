@@ -46,10 +46,13 @@ export function reconcileLockActive(): boolean {
 }
 
 /** The mid-reconcile journal: which package is being mutated, in which phase, under which lock nonce.
- *  `failed` is why the run that wrote it failed; a cursor without it was left by a run that stopped. */
+ *  `packages` is every package of the set that run was installing, so a repair finishes all of them; a
+ *  release that installed one package at a time wrote none. `failed` is why the run that wrote it failed;
+ *  a cursor without it was left by a run that stopped. */
 export interface ReconcileCursor {
   readonly nonce: string;
   readonly package: string;
+  readonly packages?: readonly string[];
   readonly phase: "copy" | "add";
   readonly failed?: string;
 }
@@ -74,6 +77,7 @@ export function readCursor(): ReconcileCursor | undefined {
   if (
     typeof cursor.nonce !== "string" ||
     !SEED_BUILTINS.includes(cursor.package) ||
+    (cursor.packages !== undefined && !(Array.isArray(cursor.packages) && cursor.packages.every((name) => SEED_BUILTINS.includes(name)))) ||
     (cursor.phase !== "copy" && cursor.phase !== "add") ||
     (cursor.failed !== undefined && typeof cursor.failed !== "string")
   ) {
