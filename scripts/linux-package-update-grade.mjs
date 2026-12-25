@@ -572,6 +572,7 @@ export const reapCauseSentences = [
   ['supervise-crash-loop', 'this manager retired it after its supervise restart budget was spent'],
   ['supervise-recovery-failed', 'this manager retired it after a supervised restart failed'],
   ['session-bind-failed', 'this manager stopped it: its host session could not be bound at launch'],
+  ['idle-wake-unavailable', 'this manager stopped it: startup proved no path could wake it while idle'],
   ['resume-session-rebind-failed', 'this manager stopped it: its host session could not be rebound on resume'],
   ['carried-fork-refused', 'this manager stopped it: it recorded no fork of the carried transcript'],
   ['resume-custody-unrecorded', 'this manager stopped it: its custody reference could not be recorded on resume'],
