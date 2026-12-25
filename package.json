@@ -1004,6 +1004,7 @@
     "smoke:operator-env-keep": "tsx extensions/connector-core/smoke/operator-env-keep.smoke.ts",
     "smoke:bin-path": "tsx packages/workspace/smoke/bin-path.smoke.ts",
     "smoke:seats-outside-custody": "tsx packages/workspace/smoke/seats-outside-custody.smoke.ts",
+    "smoke:seats-outside-custody:live": "tsx implementations/cli/smoke/seats-outside-custody-live.smoke.ts",
     "smoke:home-record-entries": "tsx packages/workspace/smoke/home-record-entries.smoke.ts",
     "smoke:spawn-env-config": "tsx packages/core/smoke/spawn-env-config.smoke.ts",
     "smoke:spawn-env-e2e": "tsx bin/smoke/spawn-env-e2e.smoke.ts",
