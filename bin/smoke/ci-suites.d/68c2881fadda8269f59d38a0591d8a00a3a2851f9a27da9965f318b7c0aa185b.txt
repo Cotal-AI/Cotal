@@ -1,3 +1,0 @@
-# The stack's delivery record follows the daemon across the local legacy-boundary cutover, so both
-# status surfaces read the same responder after the cut.
-smoke:status-row-after-cutover

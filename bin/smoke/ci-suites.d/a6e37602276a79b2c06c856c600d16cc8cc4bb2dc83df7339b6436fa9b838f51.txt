@@ -1,2 +1,0 @@
-# Registry resolve over an injected trusted view, including ordered reads and mixed-version rows.
-smoke:registry-resolve

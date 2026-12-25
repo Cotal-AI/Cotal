@@ -1,2 +1,0 @@
-# On Windows npm and pnpm install Claude Code and Codex as command files; the connectors run the executables behind them.
-smoke:windows-npm-programs

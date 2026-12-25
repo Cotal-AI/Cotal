@@ -1,0 +1,33 @@
+name: Update steps
+on:
+  push:
+    branches: ['lane/probe-update-steps']
+permissions:
+  contents: read
+jobs:
+  steps:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.23.2'
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusEnabled, OnAccessProtectionEnabled | Format-List
+          npm install -g cotal-ai@0.228.0 --no-audit --no-fund --silent
+          node probe-steps.mjs "$(npm root -g)/cotal-ai" 0.228.0
+      - if: runner.os == 'Linux'
+        run: |
+          npm config set prefix "$HOME/npm"
+          mkdir -m 755 -p "$HOME/npm"; umask 022
+          npm install -g cotal-ai@0.228.0 --no-audit --no-fund --silent
+          node probe-steps.mjs "$HOME/npm/lib/node_modules/cotal-ai" 0.228.0

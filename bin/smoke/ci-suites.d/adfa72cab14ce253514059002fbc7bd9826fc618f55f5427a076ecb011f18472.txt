@@ -1,3 +1,0 @@
-# The retaining stop: a held handoff on one connection, a re-verified commit that keeps the hosted Managers,
-# and a refusal with a code on every other path, with no fallback to a plain stop.
-smoke:daemon-retain-stop

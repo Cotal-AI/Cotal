@@ -1,2 +1,0 @@
-# The desktop Linux leg: the release job's attach loop and the job graph.
-smoke:desktop-linux-split

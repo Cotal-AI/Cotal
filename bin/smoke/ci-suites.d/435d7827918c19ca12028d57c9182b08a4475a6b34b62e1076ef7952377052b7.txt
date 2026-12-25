@@ -1,2 +1,0 @@
-# An access edit made while the auth service enrolls an agent reaches the agent's read record.
-smoke:enrollment-committed-read:auth

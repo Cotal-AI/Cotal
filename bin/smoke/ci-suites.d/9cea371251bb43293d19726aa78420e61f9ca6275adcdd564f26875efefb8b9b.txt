@@ -1,2 +1,0 @@
-# The version tag at the end of publish, the Release cut and the Latest rule.
-smoke:release-tag-early

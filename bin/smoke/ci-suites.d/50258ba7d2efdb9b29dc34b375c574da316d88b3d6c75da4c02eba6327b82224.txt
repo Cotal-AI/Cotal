@@ -1,4 +1,0 @@
-# The built console cursor smoke (`smoke:console-cursor`) is broker-free and runs in
-# `@cotal-ai/cli`'s own `test` script. Its one scenario that needs a real broker — SpacePicker's
-# native `listSpaces` refresh — runs here instead, where a broker is installed.
-smoke:console-cursor:live

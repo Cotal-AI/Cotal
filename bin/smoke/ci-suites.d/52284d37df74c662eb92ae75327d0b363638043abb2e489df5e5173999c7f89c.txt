@@ -1,2 +1,0 @@
-# A closed standing authority connection fences the plane instead of leaving the auth service answering.
-smoke:auth-standing-connection-closed

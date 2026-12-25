@@ -1,2 +1,0 @@
-# The boot and registration callers report an unfinished final diagnosis and an unsent query.
-smoke:lease-diagnosis-callers

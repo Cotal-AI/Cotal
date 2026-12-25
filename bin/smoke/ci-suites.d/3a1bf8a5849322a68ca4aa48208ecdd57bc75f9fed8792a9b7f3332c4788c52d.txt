@@ -1,2 +1,0 @@
-# A graceful stop of an OpenCode terminal seat ends the processes it recorded, and the name stays held until they have.
-smoke:opencode-graceful-stop

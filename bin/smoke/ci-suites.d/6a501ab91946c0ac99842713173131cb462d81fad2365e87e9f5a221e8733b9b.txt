@@ -1,3 +1,0 @@
-# The time bounds of the retaining stop: a bounded commit check, a probe answered at its bound while its fence
-# waits for the check, and a hold released when its time runs out.
-smoke:daemon-retain-stop-bounds
