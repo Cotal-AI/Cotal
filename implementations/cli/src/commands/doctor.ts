@@ -24,7 +24,6 @@ import {
   CommandFailure, accountInventory, canonicalRoot, codeSpan, credentialFileExposure, isCommandFailure, jsonFlag, plainFlag, preparedNeverStarted, presentationOf, readLocalRecordSource, renewalRecordPath, upCommand, writeResult,
   agentCredsDir,
   authDir,
-  brokerAuthPath,
   cotalDirLink,
   CONNECTION_EVICTOR_CREDS_KIND,
   DELIVERY_CREDS_KIND,
@@ -35,7 +34,6 @@ import {
   getSoleSpaceAuth,
   getSpaceAuth,
   hasUserAuthState,
-  isMeshRegistryError,
   isGenuineSpace,
   legacyRenewalRecord,
   legacyStackOtherHome,
@@ -69,6 +67,7 @@ import {
   workspaceSecretStore,
   writeRenewalRecord,
   recordOperationSpace,
+  isMeshRegistryError,
   agentGrants,
   grantMintFlags,
   pluginGrantRefusal,
@@ -154,46 +153,47 @@ export function validateDoctorArguments(args: ParsedArgs): void {
   }
 }
 
-/** Without `--space` the check needs the one space this root holds: in its signing trust, an open registration or
- *  the stack journal of an open space. Several are a target the caller picks, not an inventory that failed validation. */
-function refuseSeveralSpaces(root: string, values: FlagValues<typeof doctorFlags>): void {
-  let trusted: string[];
-  // Trust that cannot be read is refused where it is read. The spaces counted here would leave some out.
-  try { const inventory = accountInventory(authDir(root)); if (inventory.corrupt.length) return; trusted = inventory.spaces; } catch { return; }
-  const stack = readStackJournal(root)?.journal;
-  const open = meshesForRoot(root).filter((entry) => entry.mode === "open").map((entry) => entry.space);
-  const spaces = [...new Set([...trusted, ...open, ...(stack?.mode === "open" ? [stack.space] : [])])];
-  if (spaces.length < 2) return;
+/** Several spaces at one root are a target the caller picks with `--space`. */
+function refuseSeveralSpaces(root: string, spaces: string[], values: FlagValues<typeof doctorFlags>): void {
+  const candidates = [...new Set(spaces)];
+  if (candidates.length < 2) return;
   const format = values.json ? " --json" : values.plain ? " --plain" : "";
-  const retry = `cotal doctor auth${values.fix ? " --fix" : ""}${targetWords({ space: spaces[0] })}${format}`;
-  throw new CommandFailure("refused", "TARGET_AMBIGUOUS", `this root holds ${spaces.length} spaces (${spaces.join(", ")}); doctor auth diagnoses one space`, {
-    target: { root, space: null, candidates: spaces }, remedy: `run ${codeSpan(retry)} here, or name another listed space with --space`,
+  const retry = `cotal doctor auth${values.fix ? " --fix" : ""}${targetWords({ space: candidates[0] })}${format}`;
+  throw new CommandFailure("refused", "TARGET_AMBIGUOUS", `this root holds ${candidates.length} spaces (${candidates.join(", ")}); doctor auth diagnoses one space`, {
+    target: { root, space: null, candidates }, remedy: `run ${codeSpan(retry)} here, or name another listed space with --space`,
   });
 }
 
+const openSpaces = (meshes: ReturnType<typeof meshesForRoot>): string[] => meshes.filter((entry) => entry.mode === "open").map((entry) => entry.space);
+
 /** The space recorded as open at this root, in its stack journal or registration. Missing signing
- *  trust alone is never read as an open space. Only the registration is read: resolving a target
- *  would load the signing trust of the folder it is registered at. */
-function recordedOpenSpace(root: string, space: string | undefined, cwd?: string): { root: string; space: string; checked: boolean } | undefined {
-  const stack = readStackJournal(root)?.journal;
+ *  trust alone is never read as an open space. */
+function recordedOpenSpace(root: string, trusted: string | undefined, values: FlagValues<typeof doctorFlags>, cwd?: string): { root: string; space: string; checked: boolean } | undefined {
+  const stack = readStackJournal(root)?.journal, space = values.space ?? trusted;
+  // Bare, the scope is the one space registered at this root, not a selection made for other
+  // commands: resolving the selection names another folder's space, and the open branch is missed.
+  const here = values.space === undefined ? meshesForRoot(root) : [];
+  if (values.space === undefined) refuseSeveralSpaces(root, [...(trusted === undefined ? [] : [trusted]), ...openSpaces(here)], values);
   if (stack?.mode === "open" && (space === undefined || space === stack.space)) return { root, space: stack.space, checked: true };
-  // Bare, the scope is the open space registered at this root, not a selection made for other commands.
-  const entry = space === undefined ? meshesForRoot(root).find((mesh) => mesh.mode === "open") : findMesh(space);
-  if (entry === undefined && space !== undefined) {
-    // Every registration is readable and none has this name, so this reads its prepared record. A damaged one refuses.
-    try { resolveMeshTarget(root, { space, readOnly: true }); } catch (error) { if (isMeshRegistryError(error)) throw error; }
+  const named = space ?? (here.length === 1 ? here[0]!.space : undefined);
+  try {
+    const target = resolveMeshTarget(root, { ...(named === undefined ? {} : { space: named }), readOnly: true });
+    const entry = here.find((m) => m.space === target.space) ?? findMesh(target.space);
+    if (target.mode !== "open" || entry === undefined) return undefined;
+    const registered = canonicalRoot(target.root), local = canonicalRoot(root);
+    const child = relative(registered, local);
+    if (child) {
+      if (cwd === undefined) return undefined;
+      const fromRoot = relative(registered, canonicalRoot(cwd));
+      if (isAbsolute(fromRoot) || fromRoot === ".." || fromRoot.startsWith(`..${sep}`)) return undefined;
+      // Do not cross a nearer project boundary on the way to the named registration.
+      if (existsSync(join(root, ".cotal")) && !isAbsolute(child) && child !== ".." && !child.startsWith(`..${sep}`)) return undefined;
+    }
+    return { root: child ? target.root : root, space: target.space, checked: entry.unchecked !== true };
+  } catch (error) {
+    if (isMeshRegistryError(error)) throw error;
+    return undefined;
   }
-  if (entry?.mode !== "open") return undefined;
-  const registered = canonicalRoot(entry.root), local = canonicalRoot(root);
-  const child = relative(registered, local);
-  if (child) {
-    if (cwd === undefined) return undefined;
-    const fromRoot = relative(registered, canonicalRoot(cwd));
-    if (isAbsolute(fromRoot) || fromRoot === ".." || fromRoot.startsWith(`..${sep}`)) return undefined;
-    // Do not cross a nearer project boundary on the way to the named registration.
-    if (existsSync(join(root, ".cotal")) && !isAbsolute(child) && child !== ".." && !child.startsWith(`..${sep}`)) return undefined;
-  }
-  return { root: child ? entry.root : root, space: entry.space, checked: entry.unchecked !== true };
 }
 
 /** A stopped unprepared open root can retain its mode and name in the rendered broker file. */
@@ -215,12 +215,7 @@ function trustRootStep(root: string, space: string | undefined, fix: boolean, mi
   if (named === undefined) try { const held = folderSpaceHeld(root); if (held?.state === "prepared") named = held.space; } catch { /* the general step */ }
   let registered: string | undefined, prepared: string | undefined;
   if (named !== undefined) {
-    try {
-      // The registration names the folder. Resolving it would load that folder's signing trust.
-      const entry = findMesh(named);
-      if (entry === undefined) resolveMeshTarget(root, { space: named, readOnly: true });
-      else if (space !== undefined && canonicalRoot(entry.root) !== canonicalRoot(root)) registered = entry.root;
-    }
+    try { const target = resolveMeshTarget(root, { space: named, readOnly: true }); if (space !== undefined && canonicalRoot(target.root) !== canonicalRoot(root)) registered = target.root; }
     catch (error) {
       if (space !== undefined && error instanceof MeshTargetError && error.code === "unknown-space") {
         if (missingModeStep) return missingModeStep;
@@ -275,22 +270,6 @@ function doctorUserAuthMode(root: string, space: string): boolean {
   }
 }
 
-/** The signing trust this root holds for the named space, or for its only one. The older single-file record names one
- *  space, and its reader refuses it for any other name as if it were damaged. Here that other space has no trust. */
-async function localTrust(root: string, space: string | undefined): Promise<Awaited<ReturnType<typeof getSpaceAuth>>> {
-  try { return space ? await getSpaceAuth(workspaceSecretStore(root), space) : await getSoleSpaceAuth(workspaceSecretStore(root), authDir(root)); }
-  catch (error) {
-    if (isCommandFailure(error)) throw error;
-    let files: string[] = [];
-    try {
-      const { spaces, corrupt } = accountInventory(authDir(root));
-      if (space && !corrupt.length && spaces.length && !spaces.includes(space) && !existsSync(brokerAuthPath(authDir(root)))) return undefined;
-      files = corrupt.map((file) => join(authDir(root), file));
-    } catch { /* the trust folder itself could not be read */ }
-    throw new CommandFailure("refused", "SCHEMA_INVALID", `the local authority inventory under ${authDir(root)} could not be validated${files.length ? ` (${files.join(", ")})` : ""}; no repair was attempted`, { target: { root, space: space ?? null }, remedy: `restore ${files.length ? files.join(", ") : "the trust records in that folder"} from backup; do not remove other account records, then re-run \`cotal up\`` });
-  }
-}
-
 /** Local credential observations only; native repair remains an explicit, separately labeled phase. */
 export async function doctor(args: ParsedArgs): Promise<void> {
   validateDoctorArguments(args);
@@ -298,9 +277,25 @@ export async function doctor(args: ParsedArgs): Promise<void> {
   const values = args.values as FlagValues<typeof doctorFlags>;
   const cwd = process.cwd(), root = findCotalRoot(cwd);
   const repair: RepairObservation = { requested: values.fix === true, attempted: false, authority: null, results: [], migrationAttempted: false, migrations: [], coordinationCleanup: "not-opened" };
-  if (!values.space) refuseSeveralSpaces(root, values);
-  const auth = await localTrust(root, values.space);
-  const registeredOpen = recordedOpenSpace(root, values.space ?? auth?.space, values.space && !auth ? cwd : undefined);
+  if (!values.space) {
+    // Several valid accounts are a target the caller picks with --space, not an inventory that failed
+    // validation. An unreadable or corrupt inventory still refuses as SCHEMA_INVALID below.
+    let spaces: string[] = [];
+    try { const inventory = accountInventory(authDir(root)); if (!inventory.corrupt.length) spaces = inventory.spaces; } catch { /* refused by the read below */ }
+    if (spaces.length > 1) refuseSeveralSpaces(root, [...spaces, ...openSpaces(meshesForRoot(root))], values);
+  }
+  let auth: Awaited<ReturnType<typeof getSpaceAuth>>;
+  try { auth = values.space ? await getSpaceAuth(workspaceSecretStore(root), values.space) : await getSoleSpaceAuth(workspaceSecretStore(root), authDir(root)); }
+  catch (error) {
+    if (isCommandFailure(error)) throw error;
+    // The older single-file trust record is refused for every space but the one it names. Valid for that one, it is no
+    // damage: this root holds no trust for the space asked for.
+    const sole = values.space ? await getSoleSpaceAuth(workspaceSecretStore(root), authDir(root)).catch(() => undefined) : undefined;
+    let files: string[] = [];
+    try { files = accountInventory(authDir(root)).corrupt.map((file) => join(authDir(root), file)); } catch { /* the trust folder itself could not be read */ }
+    if (!sole || sole.space === values.space) throw new CommandFailure("refused", "SCHEMA_INVALID", `the local authority inventory under ${authDir(root)} could not be validated${files.length ? ` (${files.join(", ")})` : ""}; no repair was attempted`, { target: { root, space: values.space ?? null }, remedy: `restore ${files.length ? files.join(", ") : "the trust records in that folder"} from backup; do not remove other account records, then re-run \`cotal up\`` });
+  }
+  const registeredOpen = recordedOpenSpace(root, auth?.space, values, values.space && !auth ? cwd : undefined);
   const legacy = !registeredOpen && !auth ? legacyOpenRecord(root) : undefined;
   const retained = legacy?.space !== undefined && (values.space === undefined || values.space === legacy.space)
     ? { root, space: legacy.space, checked: true } : undefined;

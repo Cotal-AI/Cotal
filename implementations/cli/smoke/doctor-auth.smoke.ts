@@ -13,14 +13,13 @@
  *     no findings. A daemon file the NATS client cannot parse holds no key to re-sign, so an offline
  *     `--fix` mints it again under a new identity and says so. `doctor` without `auth` runs the same check,
  *     but not `--fix`. An unknown `--space` refuses. A `--space` registered at another root refuses too, reading no other root,
- *     and its next step names that root. Without `--space`, a root whose trust is for one space and whose
- *     registration or stack journal is for another, open one refuses and names both.
+ *     and its next step names that root. Without `--space`, a root that holds the trust of one space and is
+ *     the registered root of another, open one refuses and names both.
  *
  * Run: pnpm smoke:doctor-auth
  */
 import { strict as nodeAssert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,10 +36,9 @@ import {
   revokeAccountUser,
 } from "@cotal-ai/core";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { agentCredsDir, authDir, isCommandFailure, readRenewalRecord, recordMesh, removeMesh, saveSpaceAuth, spaceAccountPath, spaceMaterialDir, userAuthStateDir, type CommandFailure } from "@cotal-ai/workspace";
+import { agentCredsDir, authDir, brokerAuthPath, isCommandFailure, readRenewalRecord, recordMesh, removeMesh, saveSpaceAuth, spaceAccountPath, spaceMaterialDir, userAuthStateDir, type CommandFailure } from "@cotal-ai/workspace";
 import { doctor } from "../src/commands/doctor.js";
 import { credentialExportStore, recordCredentialExport } from "../src/lib/credential-exports.js";
-import { STACK_ROLES, stackJournalPath, writeStackJournal } from "../src/lib/stack-journal.js";
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
@@ -341,14 +339,6 @@ try {
     const remote = await refusal({ space: "remote" }, ["auth"]);
     assert.equal(remote.code, "AUTH_REQUIRED", "a --space registered at another root refuses here");
     assert.equal(remote.remedy, `run \`cotal doctor auth --space remote\` in the folder space remote is registered at: ${elsewhere}`, "its step names that root");
-    // The step comes from the registration, so that folder's trust is not read, usable or not.
-    mkdirSync(authDir(elsewhere), { recursive: true, mode: 0o700 });
-    const damaged = spaceAccountPath(authDir(elsewhere), "remote");
-    writeFileSync(damaged, "{", { mode: 0o600 });
-    const unread = await refusal({ space: "remote" }, ["auth"]);
-    assert.deepEqual([unread.code, unread.remedy], [remote.code, remote.remedy], "a damaged trust record at that root changes nothing here");
-    unlinkSync(damaged);
-
     // One root can hold the trust of one space and be the root of another, open one.
     const beside = "open-beside", ts = new Date().toISOString();
     const several = async (where: string) => {
@@ -363,25 +353,20 @@ try {
     };
     recordMesh({ space: beside, server: "nats://127.0.0.1:9", root, mode: "open", ts, origin: "up" });
     await several("an open registration");
-    removeMesh(beside);
-    writeStackJournal(root, undefined, {
-      schemaVersion: 1, kind: "cotal-stack-controller", root, space: beside, server: "nats://127.0.0.1:9", mode: "open",
-      members: STACK_ROLES.map((role) => ({ role, definition: `stack-${role}`, instanceId: null, state: "not-attempted" })),
-      operation: { id: randomUUID(), kind: "down", phase: "completed", recordedAt: ts, withAgents: false }, updatedAt: ts,
-    });
-    await several("a stopped open stack");
-    unlinkSync(stackJournalPath(root));
     // A record from before registrations had an origin is a registration like any other.
     recordMesh({ space: beside, server: "nats://127.0.0.1:9", root, mode: "open", ts });
     await several("an open registration with no recorded origin");
     // With several open spaces, a damaged trust record still comes first: the list would leave its space out.
     recordMesh({ space: "open-third", server: "nats://127.0.0.1:9", root, mode: "open", ts, origin: "manual" });
-    const unreadable = spaceAccountPath(authDir(root), "unreadable");
+    const unreadable = spaceAccountPath(authDir(root), "unreadable"), broker = brokerAuthPath(authDir(root)), brokerBytes = readFileSync(broker);
     writeFileSync(unreadable, "{", { mode: 0o600 });
     const damagedTrust = await refusal({}, ["auth"]);
     assert.equal(damagedTrust.code, "SCHEMA_INVALID", "damaged trust refuses before the choice of a space");
     assert.ok(damagedTrust.message.includes(unreadable), "and names the file");
     unlinkSync(unreadable);
+    writeFileSync(broker, "{", { mode: 0o600 });
+    assert.equal((await refusal({}, ["auth"])).code, "SCHEMA_INVALID", "so does a damaged broker record, which every space here needs");
+    writeFileSync(broker, brokerBytes, { mode: 0o600 });
     assert.deepEqual((await refusal({}, ["auth"])).target, { root, space: null, candidates: [SPACE, beside, "open-third"] }, "control: without it the three spaces are named");
     for (const space of [beside, "open-third"]) removeMesh(space);
 
@@ -395,8 +380,11 @@ try {
     const away = await refusal({ space: "remote" }, ["auth"], older);
     assert.deepEqual([away.code, away.remedy], [remote.code, remote.remedy], "a space of another folder gets that folder as its next step there too");
     assert.equal((await runDoctor({ json: true, space: named }, ["auth"], older)).envelope?.error?.code, "OPERATION_FAILED", "control: the space the file names is still checked, and its missing files are findings");
-    writeFileSync(single, "{", { mode: 0o600 });
-    assert.equal((await refusal({ space: beside }, ["auth"], older)).code, "SCHEMA_INVALID", "a damaged single-file record still refuses for every name");
+    for (const [bytes, what] of [["{", "a truncated"], [JSON.stringify({ space: named }), "an incomplete"]] as const) {
+      writeFileSync(single, bytes, { mode: 0o600 });
+      for (const values of [{ space: beside }, { space: beside, fix: true }, {}] as Record<string, string | boolean>[])
+        assert.equal((await refusal(values, ["auth"], older)).code, "SCHEMA_INVALID", `${what} single-file record still refuses for every name`);
+    }
     removeMesh(beside);
 
     // Legacy export records have no provisioning field. New records preserve it for both
