@@ -160,7 +160,8 @@ in a disposable Debian LXD systemd container and `bash desktop/scripts/check-lin
 in a disposable Fedora LXD systemd container. CI does not run this step. Do not set
 `COTAL_LINUX_REPOSITORY_URL` until the signed HTTPS repository and its metadata are reachable.
 The workflow does not enforce that publication check. When the repository is configured, the `repository-publish` job
-publishes it once a tag's release is GitHub Latest; see `desktop/README.md`.
+publishes it as soon as the Linux jobs and the install check have passed. It does not wait for the macOS and Windows
+installers, so Linux computers can get a release before it is GitHub Latest; see `desktop/README.md`.
 
 The job installs the Markdown parser from the workspace lockfile. If that installation fails, a
 version has no changelog section or summaries, or the detail script fails otherwise, the job keeps
