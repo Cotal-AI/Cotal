@@ -299,7 +299,9 @@ function updateSettings(id, params) {
   }
   if (SETTINGS_APPLIED) writeFileSync(SETTINGS_APPLIED, JSON.stringify(params ?? {}));
   const answer = () => {
+    journal({ ev: "settingsReply", params });
     reply(id, {});
+    journal({ ev: "settingsNotify", params });
     notify("thread/settings/updated", { threadId: THREAD, threadSettings: {
       model: params?.model ?? "fake-model", effort: params?.effort ?? null,
       ...(params?.approvalPolicy !== undefined ? { approvalPolicy: params.approvalPolicy } : {}),

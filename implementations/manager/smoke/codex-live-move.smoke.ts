@@ -441,6 +441,28 @@ async function setOption(mesh: Mesh, row: Presence, id: string, value: string): 
   } catch (error) { return `threw:${(error as Error).message}`; }
 }
 
+async function setOptionDetail(mesh: Mesh, row: Presence, id: string, value: string): Promise<{ verdict: string; message?: string; elapsedMs: number }> {
+  const principal = commandPrincipal(row);
+  if (!principal) return { verdict: "unaddressable", elapsedMs: 0 };
+  const started = Date.now();
+  try {
+    const reply = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "set-option", authority: "owner",
+      args: { id, value }, deadlineMs: 15_000 });
+    return reply.ok ? { verdict: "ok", elapsedMs: Date.now() - started }
+      : { verdict: `${reply.error.code}/${reply.error.outcome ?? "-"}`, message: reply.error.message, elapsedMs: Date.now() - started };
+  } catch (error) { return { verdict: `threw:${(error as Error).message}`, elapsedMs: Date.now() - started }; }
+}
+
+async function readOptionIds(mesh: Mesh, row: Presence): Promise<{ verdict: string; ids: string[] }> {
+  const principal = commandPrincipal(row);
+  if (!principal) return { verdict: "unaddressable", ids: [] };
+  try {
+    const reply = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "options", authority: "owner", args: {}, deadlineMs: 15_000 });
+    if (!reply.ok) return { verdict: `${reply.error.code}/${reply.error.outcome ?? "-"}`, ids: [] };
+    return { verdict: "ok", ids: ((reply.data as { options?: Array<{ id: string }> }).options ?? []).map((entry) => entry.id) };
+  } catch (error) { return { verdict: `threw:${(error as Error).message}`, ids: [] }; }
+}
+
 async function readOption(mesh: Mesh, row: Presence, id: string): Promise<{ verdict: string; value?: string | boolean; unsettled?: string | boolean }> {
   const principal = commandPrincipal(row);
   if (!principal) return { verdict: "unaddressable" };
@@ -720,7 +742,12 @@ try {
       return afterVersion?.version === V2 && rosterRow(mesh, seat)?.status === "idle";
     }, 20_000);
     const permissionRow = rosterRow(mesh, seat);
-    const firstSetting = permissionRow ? await setOption(mesh, permissionRow, "sandbox", "read-only") : "unaddressable";
+    const beforeFirstSetting = permissionRow ? await readOptionIds(mesh, permissionRow) : { verdict: "unaddressable", ids: [] };
+    const settingJournalAt = journal().length;
+    const firstSettingAnswer = permissionRow ? await setOptionDetail(mesh, permissionRow, "sandbox", "read-only") : { verdict: "unaddressable", elapsedMs: 0 };
+    const afterFirstSetting = permissionRow ? await readOptionIds(mesh, permissionRow) : { verdict: "unaddressable", ids: [] };
+    const firstSettingOrder = journal().slice(settingJournalAt).filter((entry) => entry.ev === "settingsReply" || entry.ev === "settingsNotify").map((entry) => entry.ev);
+    const firstSetting = firstSettingAnswer.verdict;
     const secondSetting = permissionRow ? await setOption(mesh, permissionRow, "sandbox", "workspace-write") : "unaddressable";
     const settingsRead = permissionRow ? await readOption(mesh, permissionRow, "sandbox") : { verdict: "unaddressable" };
     const firstPermission = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
@@ -761,7 +788,7 @@ try {
     const afterTurnStarted = await until(() => countDelivered(afterMarker) === 1, 15_000);
     const facts = { swap, beforeVersion, afterVersion, status: rosterRow(mesh, seat)?.status ?? "none",
       descriptorCore: "current (not a fully stock installation)", sourceHostSha256, launchedHostSha256, sourceWorkerSha256, launchedWorkerSha256, marker, turnStarted,
-      firstSetting, secondSetting, settingsRead, firstPermission: firstPermission.label, firstPermissionState,
+      beforeFirstSetting, firstSettingAnswer, afterFirstSetting, firstSettingOrder, firstSetting, secondSetting, settingsRead, firstPermission: firstPermission.label, firstPermissionState,
       secondPermission: secondPermission.label, secondPermissionState, permissionRead,
       ambiguousSettingApplied, ambiguousSetting, ambiguousSettingRead, ambiguousSettingAnswered, ambiguousSettingAfterAnswer, ambiguousSettingSecond,
       ambiguousPermission: ambiguousPermission.label, ambiguousPermissionApplied, ambiguousPermissionState,
