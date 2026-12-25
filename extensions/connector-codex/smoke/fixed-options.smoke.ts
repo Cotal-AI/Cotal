@@ -691,6 +691,43 @@ try {
       await driver.stop();
     }
   }
+  // Direct helper boundaries only: shipped permission callers are lane-bound and do not reach
+  // either an unbound dispatcher or a remembered write made directly on a stopped driver.
+  {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    try {
+      await driver.start();
+      await driver.writeSettings({ approvalPolicy: "on-request" }, { id: "approval-policy", fields: { approvalPolicy: "on-request" } });
+      writeFileSync(`${LOG}.error-settings`, "");
+      await driver.writeSettings({ approvalPolicy: "untrusted" }, { id: "approval-policy", fields: { approvalPolicy: "untrusted" } }).catch(() => {});
+      const before = driver.hasUnansweredPermissionWrite;
+      await driver.stop();
+      await driver.writeSettings({ approvalPolicy: "on-request" }, { id: "approval-policy", fields: { approvalPolicy: "on-request" } }).catch(() => {});
+      const after = driver.hasUnansweredPermissionWrite;
+      const writesBeforeRestart = updates().length;
+      await driver.start("t_fixed");
+      const replayed = updates().slice(writesBeforeRestart).some((entry) => entry?.approvalPolicy !== undefined);
+      check("direct call: an unsent same-setting write preserves the earlier unanswered record",
+        before && after && !replayed, { before, after, replayed });
+    } finally {
+      await driver.stop();
+    }
+  }
+  {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    try {
+      await driver.start();
+      const before = updates().length;
+      const state = await runCommand(createCommandLane(codexCommands(() => driver, undefined, undefined, policy), () => {}), "approval-policy on-request");
+      check("direct call: an unbound permissions command is a definite refusal with no native write",
+        state.kind === "refused" && state.code === "failed-precondition" && updates().length === before,
+        { state, settingsUpdates: updates().length - before });
+    } finally {
+      await driver.stop();
+    }
+  }
 } finally {
   clearInterval(keepAlive);
   rmSync(dir, { recursive: true, force: true });

@@ -105,7 +105,7 @@ export function codexOptionDispatcher(host: () => SettingsHost, policy: FixedPol
     bindTrackedWrite(run) { trackedWrite = run; },
     exclusive: (fn) => exclusive(fn),
     trackedWrite: (id, value, fn) => {
-      if (!trackedWrite) return Promise.reject(new Error("the settings lane is not bound"));
+      if (!trackedWrite) return Promise.reject(new OptionRefused("the settings lane is not bound", "unavailable"));
       return trackedWrite(id, value, fn);
     },
     async options(): Promise<OptionRead> {

@@ -619,11 +619,14 @@ export class AppServerDriver extends EventEmitter {
     }
     const choices = remember === undefined ? [] : Array.isArray(remember) ? remember : [remember];
     const token = {};
+    const prior = new Map(choices.map((choice) => [choice.id, this.pendingWidening.get(choice.id)]));
     for (const choice of choices) this.pendingWidening.set(choice.id, token);
     const settle = (confirmed: boolean): void => {
       for (const choice of choices) {
         if (this.pendingWidening.get(choice.id) !== token) continue;
-        this.pendingWidening.delete(choice.id);
+        const earlier = prior.get(choice.id);
+        if (!confirmed && earlier) this.pendingWidening.set(choice.id, earlier);
+        else this.pendingWidening.delete(choice.id);
         if (confirmed) this.chosenWidening.set(choice.id, choice.fields);
       }
       lifecycle?.settled();
