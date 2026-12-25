@@ -971,7 +971,7 @@ Connect this computer to Cotal Cloud with `cotal daemon setup --cloud`, or use
 When no daemon service is installed, account setup without `--space` waits for any required device
 approval before it installs or starts the service. Cancelled or expired approval leaves no new
 service, and you can run the same command again. Setup with `--space` installs the service first and
-signs in through it. If that sign-in ends without a session, the refusal says that the service stays
+signs in through it. If that sign-in does not finish, the refusal says that the service stays
 installed and running, and names the `cotal daemon uninstall` command that removes it. With `--no-input`, setup uses a saved sign-in. If a
 person must approve one, `daemon setup` and `daemon login` refuse with `AUTH_REQUIRED` before they
 ask the provider. Account setup keeps an existing service and

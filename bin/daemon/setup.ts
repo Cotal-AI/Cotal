@@ -451,8 +451,9 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
   }
 }
 
-/** The service was installed before this sign-in. When the sign-in ends without a session, the refusal says that the
- *  service stays and names the command that removes it. A service from an earlier run is not mentioned. */
+/** The service was installed before this sign-in. When the sign-in does not finish, whether or not a session was saved,
+ *  the refusal says that the service stays and names the command that removes it. A service from an earlier run is not
+ *  mentioned. */
 function withInstalledService(opts: InstallOptions, steps: readonly SetupStep[], error: unknown): unknown {
   if (!(error instanceof CommandFailure) || !steps.some(({ step, outcome }) => step === "install" && outcome === "installed")) return error;
   const remove = `to remove the service, run ${codeSpan(daemonCommandCopy("uninstall", opts.daemonHome))}`;
