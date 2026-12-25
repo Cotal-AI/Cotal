@@ -55,7 +55,7 @@ export function restoreDamagedReceipt(paths: DaemonPaths, digest: string, verify
   const lock = claim(join(paths.state, "service-repair.lock"));
   try {
     const receipt = verify();
-    if (!receipt || receipt.unitSha256 !== digest) throw new CommandFailure("refused", "CONFLICT", "The background service changed since Repair checked it. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
+    if (!receipt || receipt.unitSha256 !== digest) throw new CommandFailure("refused", "CONFLICT", "The background service changed since it was checked. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
     writeReceipt(paths, receipt);
   } finally { lock.release(); }
 }

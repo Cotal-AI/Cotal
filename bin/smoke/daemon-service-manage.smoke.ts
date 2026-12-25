@@ -164,7 +164,7 @@ if (process.platform !== "linux") {
     const settled = planOf(desktop({ op: "repair-plan" }));
     check("with no change running, Repair reads the service and plans its start", settled?.steps[0]?.step === "service-owner" && settled.steps[0].outcome === "ok"
       && settled.steps[1]?.step === "service-running" && settled.steps[1].outcome === "fix", settled);
-    const changeWords = "Another change to the background service is still running. Repair leaves the service alone until it finishes.";
+    const changeWords = "Another change to the background service is still running. Nothing else changes it until that finishes.";
     const beforeChange = operations().length;
     const changing = acquireLock(repairLock, { waitMs: 0, label: "service-repair" });
     let heldMs: number;
@@ -445,7 +445,7 @@ if (process.platform !== "linux") {
       && !existsSync(unitPath) && !existsSync(receiptPath)
       && ["service-connect.json", "service-store", "register-request.json", "service-identity.json"].every((name) => !existsSync(join(recordDir, name)))
       && readFileSync(keptLog, "utf8") === "preserve Manager log"
-      && after.frame?.ok === true && after.frame.result?.availability === "absent", { removed: removed.frame, after: after.frame, stderr: removed.stderr || after.stderr });
+      && after.frame?.ok === true && after.frame.result?.availability === "absent" && after.frame.result.agents === null && after.frame.result.lines === null, { removed: removed.frame, after: after.frame, stderr: removed.stderr || after.stderr });
 
     check("the service can be installed again for the interrupted removal case", run("install").status === 0);
     patchContext({ failDaemonReload: true });

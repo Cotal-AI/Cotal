@@ -17,7 +17,7 @@ import { exchangeDesktopRequest, parseDesktopRequest, readDesktopRequest, runDes
 import { holdLifetime } from "../daemon/lifetime.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { serveDaemon, type DaemonRequestWorker, type RunningDaemon, type ServerCounters } from "../daemon/server.js";
-import { createHostedManagers, HostedManagerRefusal } from "../daemon/manager.js";
+import { createHostedManagers, daemonManagerRoot, HostedManagerRefusal } from "../daemon/manager.js";
 import { createDaemonWorker } from "../daemon/worker.js";
 import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
 import { parseRequest } from "../daemon/protocol.js";
@@ -183,6 +183,27 @@ try {
     }
   } finally { writer.kill(); await new Promise(resolve => writer.once("exit", resolve)); }
   rmSync(logFile);
+  const spaceRoot = daemonManagerRoot("team", homeCotalDir()), spaceLog = join(spaceRoot, "manager.log");
+  const noSpaceLog = await request({ op: "log", space: "team" });
+  check("a space without a log is an explicit empty result", noSpaceLog.ok === true && noSpaceLog.result.text === "" && noSpaceLog.result.truncated === false);
+  mkdirSync(spaceRoot, { recursive: true, mode: 0o700 });
+  writeFileSync(spaceLog, `earlier agent host output\n${"z\\".repeat(20_000)}\nagent start failed: test reason\neyJspace.token.signature\n`, { mode: 0o600 });
+  const ofSpace = await request({ op: "log", space: "team" });
+  check("a space's log is its own, bounded and redacted", ofSpace.ok === true && ofSpace.result.truncated === true && ofSpace.result.text.endsWith("agent start failed: test reason\n<redacted>\n")
+    && !ofSpace.result.text.includes("earlier agent host output") && Buffer.byteLength(ofSpace.result.text) <= 24 * 1024);
+  check("a space's log fits one reply line of the app", Buffer.byteLength(JSON.stringify(ofSpace)) <= 64 * 1024);
+  writeFileSync(spaceLog, `${"eyJ ".repeat(8000)}\nagent start failed: last line\n`, { mode: 0o600 });
+  const hidden = await request({ op: "log", space: "team" }), line = Buffer.byteLength(JSON.stringify(hidden));
+  check("a log that grows by what it hides fits too, and keeps its newest part", hidden.ok === true && hidden.result.truncated === true && line <= 64 * 1024 && line > 48 * 1024
+    && hidden.result.text.endsWith("agent start failed: last line\n") && !hidden.result.text.includes("eyJ"));
+  const ownLog = await request({ op: "log" });
+  check("the background service's own log stays apart", ownLog.ok === true && ownLog.result.text === "");
+  const escaped = await request({ op: "log", space: "../team" });
+  check("a space's log never accepts a path", escaped.ok === false && escaped.error.code === "BAD_REQUEST");
+  chmodSync(spaceLog, 0o644);
+  const readable = await request({ op: "log", space: "team" });
+  check("a log that others can read is not shown", readable.ok === false && !JSON.stringify(readable).includes("agent start failed"));
+  rmSync(spaceRoot, { recursive: true });
 
   check("missing daemon is not reported connected", absent.ok === false);
   daemon = await serveDaemon({ paths, version, peerUid: (sock) => peerCredentials(sock).uid });
@@ -657,6 +678,32 @@ try {
     await new Promise<void>((resolve) => oldServer.close(() => resolve()));
     rmSync(paths.socket, { force: true });
     lock.release();
+  }
+
+  // A service that hangs keeps the connection of a watch open. Only asking it again tells that from one that has nothing to say.
+  const hangLock = holdLifetime(paths.lock);
+  let questions = 0, said = "";
+  const hanging = createServer((sock) => {
+    sock.setEncoding("utf8").on("error", () => {}).once("data", (line: string) => {
+      const { id } = JSON.parse(line) as { id: string };
+      // The watch and the two questions after it are answered, and the third question is not.
+      if (++questions <= 3) sock.write(`${JSON.stringify({ v: 1, id, ok: true, event: "status", result: { state: "ready", protocol: 1, version, pid: process.pid, startedAt: new Date().toISOString(), uptimeMs: 10, managers: [], agents: [] } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => hanging.listen(paths.socket, () => resolve()));
+  chmodSync(paths.socket, 0o600);
+  try {
+    const output = new PassThrough();
+    output.setEncoding("utf8").on("data", (chunk: string) => { said += chunk; });
+    await runDesktopBridge({ version, resolveTarget: () => ({ paths }), peerUid: (sock) => peerCredentials(sock).uid, watchCheck: { everyMs: 20, replyMs: 1500 }, input: Readable.from(['{"op":"status-watch"}\n']), output });
+    await new Promise(resolve => setImmediate(resolve));
+    const frames = said.trim().split("\n").map(line => JSON.parse(line) as Record<string, any>);
+    check(`a watch goes on while the service answers, and ends as a failure once it hangs (${questions} questions, ${said.trim()})`,
+      questions === 4 && frames.map(frame => frame.event).join() === "status,result" && frames[1]!.ok === false && frames[1]!.error?.code === "OPERATION_FAILED");
+  } finally {
+    await new Promise<void>((resolve) => hanging.close(() => resolve()));
+    rmSync(paths.socket, { force: true });
+    hangLock.release();
   }
   const confirmedEmptyRestart = await request({ op: "restart", confirm: true, agents: [] });
   assert.equal(confirmedEmptyRestart.error?.native?.code, "SERVICE_ABSENT",

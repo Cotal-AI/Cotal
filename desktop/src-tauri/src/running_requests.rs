@@ -67,7 +67,7 @@ pub(crate) fn stopped() -> Value {
 
 /// The answer for a change the app no longer waits for, whose end it did not see.
 pub(crate) fn unconfirmed() -> Value {
-    json!({"v":1,"event":"result","ok":false,"error":{"code":"OPERATION_UNKNOWN","message":"Cotal stopped waiting, and can’t tell whether this finished. Check again to see where it stands."}})
+    json!({"v":1,"event":"result","ok":false,"error":{"code":"OPERATION_UNKNOWN","message":"Cotal stopped waiting, and can’t tell whether this finished. Check where it stands before you try again."}})
 }
 
 /// The work's result, or `None` if the person stopped it first.
