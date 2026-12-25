@@ -16,10 +16,11 @@ import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
  */
 import { lstatSync } from "node:fs";
 import { checkIdpUrl, codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
-import { listIdpAccounts, normalizeIdpUrl } from "@cotal-ai/auth";
+import { fetchIdpJwt, IdpSessionRejectedError, listIdpAccounts, loadIdpSession, normalizeIdpUrl } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { CHOOSE_ACCOUNT, loginBeforeInstall, loginFailure, loginFromCli, refuseSignInWithoutInput } from "./cli-login.js";
+import { connectCheck } from "./connect.js";
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { exchangeDesktopRequest } from "./desktop.js";
 import { reportWhileWaiting } from "./setup-wait.js";
@@ -375,6 +376,16 @@ export function listSavedSetupAccounts(dir: string) {
   }
 }
 
+/** Whether this computer holds a sign-in at `idp` that the provider still accepts. Only the provider's own refusal ends
+ *  one. A provider that cannot be reached keeps it, as the account poll does. */
+async function savedSignInStands(opts: Pick<SetupOptions, "report"> & { idp: string }, sessionDir: string): Promise<boolean> {
+  const session = listSavedSetupAccounts(sessionDir).some(account => account.idp === opts.idp) ? loadIdpSession(sessionDir, opts.idp) : undefined;
+  if (!session) return false;
+  try { await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider", () => fetchIdpJwt(opts.idp, session.token)); }
+  catch (error) { if (error instanceof IdpSessionRejectedError) return false; }
+  return true;
+}
+
 /** On a computer with no Cotal service, ask for the approval before installing one, so that a person who declines it is left
  *  without a service. `again` asks even with a saved sign-in. True when this signed in. */
 async function signInBeforeInstall(opts: Omit<SetupOptions, "space" | "waitSeconds"> & { idp: string }, again: boolean, steps: SetupStep[]): Promise<boolean> {
@@ -382,7 +393,7 @@ async function signInBeforeInstall(opts: Omit<SetupOptions, "space" | "waitSecon
   await refuseUnsupervisedDaemon(opts);
   planInstall(opts.paths, opts.daemonHome);
   const sessionDir = opts.daemonHome ?? homeCotalDir();
-  if (!again && listSavedSetupAccounts(sessionDir).some(account => account.idp === opts.idp)) return false;
+  if (!again && await savedSignInStands(opts, sessionDir)) return false;
   const signed = await loginBeforeInstall(opts, sessionDir);
   if (signed.outcome === "failed") throw loginFailure(signed);
   credentialsRemoved(signed);
@@ -601,6 +612,20 @@ export function managerNotAnswering(manager: HostedManager, unit: string, space:
   });
 }
 
+/** {@link signInBeforeInstall} for one space: refuse first what an approval cannot change. */
+async function signInForSpace(opts: SetupOptions & { idp: string }, entry: ReturnType<typeof findMesh>, steps: SetupStep[]): Promise<boolean> {
+  // The look for the service refuses while a service change is unfinished, so finish one first.
+  await resumeInterruptedServiceChange(opts.paths, opts.daemonHome);
+  if (installedUnitForSetup(opts.paths, opts.daemonHome) !== undefined) return false;
+  if (opts.noManager && !entry) {
+    // Only the Manager's setup discovers a space. This check reads local records.
+    const check = await connectCheck(opts.space, opts.daemonHome);
+    if (check.outcome !== "ready-to-register") registrationResult(opts, steps, check);
+  }
+  if (entry?.userAuth) refuseOtherProvider(opts, opts.idp, entry.userAuth.idp.url);
+  return signInBeforeInstall(opts, false, steps);
+}
+
 /** Run setup through an answering Manager, or a connected machine service with the opt-out. */
 export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   // As in connect-check, a stopped local stack is recorded as prepared, not registered.
@@ -610,11 +635,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     throw new CommandFailure("refused", "UNSUPPORTED", NON_USER_AUTH_MESSAGE, { remedy: NON_USER_AUTH_REMEDY, native: { code: "NOT_USER_AUTH" } });
   }
   const steps: SetupStep[] = [];
-  let signedInHere = false;
-  if (opts.idp !== undefined && installedUnitForSetup(opts.paths, opts.daemonHome) === undefined) {
-    if (entry?.userAuth) refuseOtherProvider(opts, opts.idp, entry.userAuth.idp.url);
-    signedInHere = await signInBeforeInstall({ ...opts, idp: opts.idp }, false, steps);
-  }
+  let signedInHere = opts.idp !== undefined && await signInForSpace({ ...opts, idp: opts.idp }, entry, steps);
   const { unit, activeVersion } = await ensureInstalled(opts, steps);
   const effectiveOpts = activeVersion === opts.version ? opts : { ...opts, version: activeVersion };
   if (opts.discoveryPins) {

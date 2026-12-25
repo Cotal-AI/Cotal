@@ -8,8 +8,13 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { recordMesh } from "@cotal-ai/workspace";
+import { saveIdpSession } from "@cotal-ai/auth";
+import { CommandFailure, recordMesh } from "@cotal-ai/workspace";
 import { emitSentinel, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
+import { daemonPathsFor } from "../daemon/endpoint.js";
+import { readReceipt } from "../daemon/install-receipt.js";
+import { sourceEditFile } from "../daemon/install-source-edit.js";
+import { runSetup } from "../daemon/setup.js";
 
 if (process.platform !== "linux") skipSuite("daemon-login-signals smoke: Linux only");
 const keep = process.env.COTAL_DAEMON_SMOKE_KEEP === "1";
@@ -31,7 +36,7 @@ for (const name of ["systemctl", "loginctl", "launchctl", "schtasks"]) {
 let polls = 0, approved = false, holdPrompt = false;
 let releasePrompt: (() => void) | undefined;
 let codeRequests = 0;
-const token = "signal-smoke-session-marker";
+const token = "signal-smoke-session-marker", endedToken = "signal-smoke-ended-session";
 const idp = createServer(async (req, res) => {
   const route = new URL(req.url!, "http://127.0.0.1").pathname;
   const send = (status: number, body: unknown) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -46,6 +51,7 @@ const idp = createServer(async (req, res) => {
     return void (approved ? send(200, { access_token: token, expires_in: 3600 }) : send(400, { error: "authorization_pending" }));
   }
   if (route === "/api/auth/token") {
+    if (req.headers.authorization === `Bearer ${endedToken}`) return void send(401, {});
     const jwt = `${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from('{"sub":"signal-smoke-user"}').toString("base64url")}.sig`;
     return void send(200, { token: jwt });
   }
@@ -85,8 +91,8 @@ mkdirSync(unitDir, { recursive: true, mode: 0o700 });
 const unitPath = join(unitDir, unit);
 const unitBytes = `[Unit]\nDescription=Cotal machine daemon\n\n[Service]\nType=simple\nExecStart="${process.execPath}" "${cli}" daemon serve --daemon-home "${daemonHome}"\nRestart=always\n\n[Install]\nWantedBy=default.target\n`;
 writeFileSync(unitPath, unitBytes, { mode: 0o600 });
-writeFileSync(join(daemonHome, "service-unit.json"), JSON.stringify({ v: 1, unit, unitPath, daemonHome,
-  unitSha256: createHash("sha256").update(unitBytes).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
+const receipt = { v: 1, unit, unitPath, daemonHome, unitSha256: createHash("sha256").update(unitBytes).digest("hex"), installedAt: new Date().toISOString() };
+writeFileSync(join(daemonHome, "service-unit.json"), JSON.stringify(receipt), { mode: 0o600 });
 // Only the service-only setup path needs a registered space. No broker is needed before sign-in.
 const recordSpace = (space: string, provider: string): void => {
   const previousHome = process.env.COTAL_HOME;
@@ -180,6 +186,45 @@ try {
       assert.equal(existsSync(join(home, "idp-sessions.json")), false);
     });
   }
+  // The saved sign-in looks valid here, and only the provider knows that it has ended.
+  const endedHome = join(root, "ended");
+  mkdirSync(endedHome, { mode: 0o700 });
+  saveIdpSession(endedHome, url, { token: endedToken, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+  for (const { name, args } of fresh) {
+    await cell(`${name} and a sign-in the provider has ended: a cancelled approval installs nothing`, async () => {
+      const before = polls, units = readdirSync(unitDir).join();
+      const attempt = run([...args, "--json"], endedHome);
+      await until(() => (attempt.stderr().includes("Approve this machine") && polls > before) || attempt.child.exitCode !== null, "prompt and provider poll");
+      assert.equal(attempt.child.exitCode, null, `the approval is asked for: ${attempt.stderr() + attempt.stdout()}`);
+      attempt.child.kill("SIGINT");
+      assert.equal(JSON.parse((await attempt.done).out).error.cause.code, "CANCELLED");
+      assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
+    });
+  }
+  await cell("setup --no-manager with no service refuses an unregistered space before it asks for an approval", async () => {
+    const before = codeRequests, units = readdirSync(unitDir).join();
+    const result = await run(["setup", "--no-manager", "--space", "not-registered-here", "--idp", url, "--json"], freshHome).done;
+    assert.equal(JSON.parse(result.out).error.code, "TARGET_NOT_FOUND", result.out);
+    assert.equal(codeRequests, before);
+    assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
+  });
+  // The desktop app calls setup without the CLI's own resume, so setup has to finish a saved service change itself.
+  await cell("setup --space finishes an interrupted service change before it looks for the service", async () => {
+    writeFileSync(sourceEditFile(daemonHome), JSON.stringify({ v: 1, receipt: readReceipt(daemonPathsFor(daemonHome)), previousSource: unitBytes, nextSource: unitBytes.replace("Restart=always", "Restart=always\nEnvironment=PATH=/usr/bin") }), { mode: 0o600 });
+    const saved = { ...process.env };
+    Object.assign(process.env, env);
+    try {
+      const refusal = await runSetup({ paths: daemonPathsFor(daemonHome), daemonHome, noManager: true, space: "not-registered-here", idp: url, waitSeconds: 0,
+        report: () => {}, onPrompt: () => assert.fail("no approval is needed") }).then(() => undefined, (error: unknown) => error);
+      assert.ok(refusal instanceof CommandFailure, String(refusal));
+      assert.equal(refusal.code, "TARGET_NOT_FOUND", refusal.message);
+      assert.equal(existsSync(sourceEditFile(daemonHome)), false, "the saved change is finished");
+    } finally {
+      for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+      Object.assign(process.env, saved);
+      rmSync(sourceEditFile(daemonHome), { force: true });
+    }
+  });
   await cell("setup --space with no service refuses another provider before it asks for an approval", async () => {
     const before = codeRequests, units = readdirSync(unitDir).join();
     const result = await run(["setup", "--space", "signal-smoke", "--idp", url.replace("/api/auth", "/other/auth"), "--json"], freshHome).done;
@@ -203,7 +248,8 @@ try {
   });
   // `--no-input` never waits for a person, so it refuses where the command would ask for an approval.
   for (const { name, args, home } of [...commands.map(command => ({ ...command, home: daemonHome })),
-    { name: "setup account", args: ["setup", "--idp", url], home: daemonHome }, ...fresh]) {
+    { name: "setup account", args: ["setup", "--idp", url], home: daemonHome }, ...fresh,
+    ...fresh.map(command => ({ ...command, name: `${command.name} and a sign-in the provider has ended`, home: endedHome }))]) {
     await cell(`${name} --no-input refuses before the provider is asked`, async () => {
       const before = codeRequests, units = readdirSync(unitDir).join();
       const result = await run([...args, "--no-input", "--json"], home).done;
@@ -215,7 +261,7 @@ try {
       assert.equal(codeRequests, before, "no device request");
       assert.doesNotMatch(result.err, /approve this machine/i);
       assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
-      assert.equal(existsSync(join(home, "idp-sessions.json")), false);
+      assert.equal(existsSync(join(home, "idp-sessions.json")), home === endedHome);
     });
   }
   await cell("bare setup on a signed-out service names both ways to sign in", async () => {
