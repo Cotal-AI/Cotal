@@ -451,32 +451,11 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
   }
 }
 
-/** A refused sign-in after the install step of this run installed the service, with the service and the command that
- *  removes it named. Who created the service is left open, because the step can also replace one or find that another
- *  command just finished the same install. A service recorded before this run is not mentioned. */
-function withInstalledService(opts: InstallOptions, steps: readonly SetupStep[], error: unknown): unknown {
-  if (!(error instanceof CommandFailure) || !steps.some(({ step, outcome }) => step === "install" && outcome === "installed")) return error;
-  const remove = `to remove the service, run ${codeSpan(daemonCommandCopy("uninstall", opts.daemonHome))}`;
-  return new CommandFailure(error.outcome, error.code, `${error.message}; the background service is installed and running`, {
-    remedy: error.remedy ? `${error.remedy}; ${remove}` : remove, native: error.native, cause: error.cause, selfContained: error.selfContained,
-  });
-}
-
-/** Ask a person to approve a sign-in whose catalog can list a space this computer does not know. */
-async function signInToDiscover(opts: SetupOptions & { idp: string }, steps: SetupStep[]): Promise<void> {
-  refuseSignInWithoutInput();
-  opts.report("sign-in: approve this machine on another device", { step: "sign-in", outcome: "running", detail: "approve this machine on another device" });
-  const signed = await loginFromCli(opts);
-  stopIfCancelled(opts.signal);
-  if (!signed.ok) throw new CommandFailure("refused", "AUTH_REQUIRED", `the daemon refused discovery sign-in: ${signed.code} ${signed.message}`, { native: { code: signed.code }, remedy: `run ${codeSpan(daemonCommandCopy("login", opts.daemonHome, [["--idp", opts.idp]]))}` });
-  if (signed.result.outcome === "failed") {
-    const failed = signed.result;
-    if (failed.reason === "local-state-error") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", failed.message, { native: { code: failed.reason.toUpperCase() }, remedy: failed.remedy });
-    throw new CommandFailure("refused", failed.reason === "unreachable" || failed.reason === "authorization-refused" ? "DEPENDENCY_UNAVAILABLE" : "PERMISSION_DENIED", failed.message, { native: { code: failed.reason.toUpperCase().replaceAll("-", "_") }, remedy: `run ${codeSpan(daemonCommandCopy("login", opts.daemonHome, [["--idp", opts.idp]]))}` });
-  }
-  credentialsRemoved(signed.result);
-  steps.push({ step: "sign-in", outcome: "signed-in", detail: `signed in as ${signed.result.label || signed.result.sub}` });
-  opts.report(`sign-in: signed in as ${signed.result.label || signed.result.sub}`, steps.at(-1));
+/** Announce the approval. A person who stops there keeps the service this setup installed, so the line says it first. */
+function reportApproval(opts: SetupOptions, steps: readonly SetupStep[]): void {
+  const detail = "approve this machine on another device";
+  const installed = steps.some(({ step, outcome }) => step === "install" && outcome === "installed");
+  opts.report(`sign-in: ${detail}${installed ? ". The background service is installed and stays if you stop here" : ""}`, { step: "sign-in", outcome: "running", detail });
 }
 
 /** Sign in when needed. Keep a failed prerequisite for the independent Manager's service report. */
@@ -524,13 +503,8 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<R
       native: { code: "IDP_MISMATCH" },
     });
   }
-  await signInToSpace({ ...opts, idp: opts.idp }, steps).catch(error => { throw withInstalledService(opts, steps, error); });
-}
-
-/** Ask a person to approve the sign-in a registered space needs. */
-async function signInToSpace(opts: SetupOptions & { idp: string }, steps: SetupStep[]): Promise<void> {
   refuseSignInWithoutInput();
-  opts.report("sign-in: approve this machine on another device", { step: "sign-in", outcome: "running", detail: "approve this machine on another device" });
+  reportApproval(opts, steps);
   const reply = await loginFromCli({
     paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, idp: opts.idp,
     discoveryPins: opts.discoveryPins,
@@ -663,7 +637,19 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       }
     }
     if (!hasSpace() && opts.idp && !signedInToProvider()) {
-      await signInToDiscover({ ...opts, idp: opts.idp }, steps).catch(error => { throw withInstalledService(opts, steps, error); });
+      refuseSignInWithoutInput();
+      reportApproval(opts, steps);
+      const signed = await loginFromCli({ ...opts, idp: opts.idp });
+      stopIfCancelled(opts.signal);
+      if (!signed.ok) throw new CommandFailure("refused", "AUTH_REQUIRED", `the daemon refused discovery sign-in: ${signed.code} ${signed.message}`, { native: { code: signed.code }, remedy: `run ${codeSpan(daemonCommandCopy("login", opts.daemonHome, [["--idp", opts.idp]]))}` });
+      if (signed.result.outcome === "failed") {
+        const failed = signed.result;
+        if (failed.reason === "local-state-error") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", failed.message, { native: { code: failed.reason.toUpperCase() }, remedy: failed.remedy });
+        throw new CommandFailure("refused", failed.reason === "unreachable" || failed.reason === "authorization-refused" ? "DEPENDENCY_UNAVAILABLE" : "PERMISSION_DENIED", failed.message, { native: { code: failed.reason.toUpperCase().replaceAll("-", "_") }, remedy: `run ${codeSpan(daemonCommandCopy("login", opts.daemonHome, [["--idp", opts.idp]]))}` });
+      }
+      credentialsRemoved(signed.result);
+      steps.push({ step: "sign-in", outcome: "signed-in", detail: `signed in as ${signed.result.label || signed.result.sub}` });
+      opts.report(`sign-in: signed in as ${signed.result.label || signed.result.sub}`, steps.at(-1));
       discoveredSignIn = true;
       discovered = await exchangeDesktopRequest(opts, { op: "spaces", refresh: true });
     }

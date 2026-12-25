@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-When `cotal daemon setup --space <s>` installs the Cotal background service and the sign-in after it does not finish, for example because it is cancelled, declined, expired or refused by `--no-input`, the command now says that the service is installed and running, and names the command that removes it. Before, that refusal did not mention the service.
+When `cotal daemon setup --space <s>` has installed the Cotal background service, the line above the sign-in approval now says that the service stays installed if you stop there. Before, a person who cancelled could read only that no sign-in was saved.

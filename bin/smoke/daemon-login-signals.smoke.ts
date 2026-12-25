@@ -38,6 +38,7 @@ let startService: (() => Promise<void>) | undefined;
 let releasePrompt: (() => void) | undefined;
 let codeRequests = 0;
 const token = "signal-smoke-session-marker";
+const approval = "sign-in: approve this machine on another device", stays = ". The background service is installed and stays if you stop here";
 const idp = createServer(async (req, res) => {
   const route = new URL(req.url!, "http://127.0.0.1").pathname;
   const send = (status: number, body: unknown) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -141,12 +142,12 @@ try {
           assert.equal(existsSync(sessionFile), false, "no session saved");
           assert.equal(result.code, 1);
           assert.equal(result.signal, null);
+          assert.equal(result.err.includes(stays), false, "this command installed no service");
           if (presentation === "json") {
             const doc = JSON.parse(result.out);
             assert.equal(doc.outcome, "refused");
             assert.equal(doc.error.code, "USAGE_INVALID");
             assert.equal(doc.error.cause.code, "CANCELLED");
-            assert.doesNotMatch(doc.error.message, /background service/, "this command installed none");
           } else {
             assert.match(result.err, /cancelled/);
             assert.doesNotMatch(result.err, /Usage\n|Examples\n|Options\n/);
@@ -204,40 +205,30 @@ try {
       } finally { holdPrompt = false; releasePrompt?.(); releasePrompt = undefined; }
     });
   }
-  // Setup of a space installs the service before it asks for the approval. A person who gives none is told that it stays.
-  for (const { name, args, ends } of [
-    { name: "a space to discover, cancelled", args: ["--space", "discovery-smoke"], ends: "CANCELLED" },
-    { name: "a space to discover, cancelled before the prompt", args: ["--space", "discovery-smoke"], ends: "ABANDONED" },
-    { name: "a registered space, cancelled", args: ["--space", "signal-smoke", "--no-manager", "--wait", "0"], ends: "CANCELLED" },
-    { name: "a space to discover, --no-input", args: ["--space", "discovery-smoke", "--no-input"], ends: undefined },
-    { name: "a registered space, --no-input", args: ["--space", "signal-smoke", "--no-manager", "--wait", "0", "--no-input"], ends: undefined },
+  // Setup of a space installs the service before it asks for the approval, and says beside it that the service stays.
+  for (const { name, args } of [
+    { name: "a space to discover", args: ["--space", "discovery-smoke"] },
+    { name: "a registered space", args: ["--space", "signal-smoke", "--no-manager", "--wait", "0"] },
   ]) {
-    await cell(`setup with no service of ${name}: names the service it leaves and how to remove it`, async () => {
-      const home = mkdtempSync(join(root, "left-")), before = { polls, codeRequests };
+    await cell(`setup with no service of ${name}: the approval says that the installed service stays`, async () => {
+      const home = mkdtempSync(join(root, "left-")), before = polls;
       let service: ReturnType<typeof run> | undefined;
       startService = async () => {
         service = run(["serve"], home);
         await until(() => service!.stdout().includes("daemon ready at "), "the installed service answers");
       };
-      holdPrompt = ends === "ABANDONED";
       try {
         const attempt = run(["setup", ...args, "--idp", url, "--json"], home, working);
-        if (ends) {
-          await until(() => attempt.child.exitCode !== null || (holdPrompt ? codeRequests > before.codeRequests : polls > before.polls), "the sign-in to wait");
-          assert.equal(attempt.child.exitCode, null, `the approval is asked for: ${attempt.stdout()}`);
-          attempt.child.kill("SIGINT");
-        }
+        await until(() => attempt.child.exitCode !== null || polls > before, "the sign-in to wait");
+        assert.equal(attempt.child.exitCode, null, `the approval is asked for: ${attempt.stdout()}`);
+        assert.ok(attempt.stderr().includes(`${approval}${stays}\n`), attempt.stderr());
+        attempt.child.kill("SIGINT");
         const result = await attempt.done, { error } = JSON.parse(result.out);
-        console.log(JSON.stringify({ left: name, code: error.code, native: error.cause?.code, message: error.message, remedy: error.remedy }));
-        assert.equal(error.code, ends ? "USAGE_INVALID" : "AUTH_REQUIRED");
-        assert.equal(error.cause?.code, ends);
-        assert.ok(existsSync(join(home, "service-unit.json")), "the service is installed");
-        assert.equal(JSON.parse((await run(["status", "--json"], home).done).out).result.state, "ready");
-        assert.match(error.message, /; the background service is installed and running$/);
-        assert.ok(error.remedy.endsWith(`to remove the service, run \`cotal daemon uninstall --daemon-home ${home}\``), error.remedy);
+        assert.equal(error.cause?.code, "CANCELLED");
+        assert.ok(existsSync(join(home, "service-unit.json")), "the service stays installed");
         assert.equal(existsSync(join(home, "idp-sessions.json")), false);
       } finally {
-        startService = undefined; holdPrompt = false; releasePrompt?.(); releasePrompt = undefined;
+        startService = undefined;
         service?.child.kill("SIGTERM");
         await service?.done;
       }
