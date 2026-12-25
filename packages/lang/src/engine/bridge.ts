@@ -13,9 +13,10 @@
  * key joins `order` and before any effect fires — an async contract, which a port hop preserves
  * with the awaits lining up exactly as they line up over a PubAck today. Every `EffectHandler`
  * member except `now()` is async for the same reason. What is genuinely synchronous is `now()`
- * (a journal stamp) and the stop flag, and both go over shared memory: the stop buffer as it
- * always has, the clock over a dedicated SharedArrayBuffer this module owns — post the request,
- * `Atomics.wait`, read the answer. The handler's clock is injectable, so the bridge may not
+ * (a journal stamp), the host's `beforeEffect` policy and the stop flag, and they go over shared
+ * memory: the stop buffer as it always has, the clock and the policy's answer over a dedicated
+ * SharedArrayBuffer this module owns — post the request, `Atomics.wait`, read the answer. The
+ * handler's clock is injectable, so the bridge may not
  * shortcut it with the thread's own `Date.now()`: a simulated clock bridged that way would run a
  * program under two disagreeing times.
  *
@@ -46,8 +47,11 @@ import type { EffectKind } from "../primitives.js";
 import type { RunOptions } from "../interpret.js";
 import { policyReason } from "../perform.js";
 
-/** One 16-byte SharedArrayBuffer: an Int32 answer flag at 0, the Float64 clock value at 8. */
-export const CLOCK_BYTES = 16;
+/** Room for a policy's reason, as for a stop's: a longer one is cut between characters. */
+const REASON_CAPACITY = 512;
+/** The answers the thread waits for: an Int32 answer flag at 0, the Float64 clock value at 8, and a
+ *  policy's reason from 16 with its byte length at 4, which is -1 for no reason. */
+export const CLOCK_BYTES = 16 + REASON_CAPACITY;
 
 /** The async members of {@link EffectHandler}, the only methods the bridge will forward. */
 const METHODS = [
@@ -103,24 +107,8 @@ interface WireCtx {
   readonly resume?: Readonly<Record<string, unknown>>;
 }
 
-/** The host's answer to `before-effect`. A root cancellation travels on the thread's own port, which can be
- *  read after this one, so the answer carries it too. */
-interface PolicyAnswer {
-  readonly reason: string | undefined;
-  readonly cancelled: string | undefined;
-}
-
-async function answerPolicy(
-  policy: NonNullable<RunOptions["beforeEffect"]>,
-  kind: EffectKind,
-  rootCancelled: () => string | undefined,
-): Promise<PolicyAnswer> {
-  const reason = rootCancelled() === undefined ? await policyReason(policy, kind) : undefined;
-  return { reason, cancelled: rootCancelled() };
-}
-
 type ToHost =
-  | { readonly kind: "before-effect"; readonly seq: number; readonly effectKind: EffectKind }
+  | { readonly kind: "before-effect"; readonly effectKind: EffectKind }
   | { readonly kind: "effect"; readonly seq: number; readonly method: Method; readonly req: unknown; readonly ctx: WireCtx }
   | { readonly kind: "append"; readonly seq: number; readonly entry: JournalEntry }
   | { readonly kind: "cancel"; readonly seq: number; readonly reason: string }
@@ -217,7 +205,7 @@ function rehydrate(w: WireError): Error {
  * so a host-initiated `bind` reaches the real context (and through it, the real journal), and so
  * a cancellation fires at the host the moment the thread's signal fires.
  */
-export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer, cancelRoot: (reason: string) => void): {
+export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer): {
   handler: EffectHandler;
   store: JournalStore;
   beforeEffect: NonNullable<RunOptions["beforeEffect"]>;
@@ -332,25 +320,19 @@ export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer, cancelR
   return {
     handler,
     store,
-    beforeEffect: async (effectKind) => {
-      const s = seq++;
-      appending++;
-      const answer = new Promise<PolicyAnswer>((resolve, reject) =>
-        pending.set(s, {
-          resolve: (v) => { appending--; resolve(v as PolicyAnswer); },
-          reject: (e) => { appending--; reject(e); },
-        }),
-      );
-      port.postMessage({ kind: "before-effect", seq: s, effectKind } satisfies ToHost);
-      const { reason, cancelled } = await answer;
-      if (cancelled !== undefined) cancelRoot(cancelled);
-      return reason;
+    // Asked as the clock is above.
+    beforeEffect: (effectKind) => {
+      Atomics.store(flag, 0, 0);
+      port.postMessage({ kind: "before-effect", effectKind } satisfies ToHost);
+      Atomics.wait(flag, 0, 0);
+      const length = new Int32Array(clock, 4, 1)[0] as number;
+      return length < 0 ? undefined : new TextDecoder().decode(new Uint8Array(clock, 16).slice(0, length));
     },
   };
 }
 
 export interface BridgeHost {
-  /** The buffer the thread's `now()` blocks on; hand it to the worker beside the port. */
+  /** The buffer the thread's `now()` and its policy question block on; hand it to the worker beside the port. */
   readonly clock: SharedArrayBuffer;
   /** Stop servicing. Called once the run has answered; a message after that has no run behind it. */
   close(): void;
@@ -372,7 +354,6 @@ export function serviceBridge(
   port: MessagePort,
   seam: { readonly handler: EffectHandler; readonly store: JournalStore; readonly beforeEffect?: RunOptions["beforeEffect"] },
   disagree: (e: Error) => void,
-  rootCancelled: () => string | undefined = () => undefined,
 ): BridgeHost {
   const clock = new SharedArrayBuffer(CLOCK_BYTES);
   const flag = new Int32Array(clock, 0, 1);
@@ -396,11 +377,6 @@ export function serviceBridge(
   );
 
   port.on("message", (m: ToHost) => {
-    if (m.kind === "before-effect") {
-      if (seam.beforeEffect === undefined) disagree(new Error("cotal-lang effect bridge: the thread asked for a beforeEffect policy this run was started without"));
-      else void answerPolicy(seam.beforeEffect, m.effectKind, rootCancelled).then((value) => toThread({ kind: "answer", seq: m.seq, ok: true, value }));
-      return;
-    }
     if (m.kind === "idle") {
       idleAt = m.seen;
       if (idleAt === sent) {
@@ -412,6 +388,13 @@ export function serviceBridge(
     }
     if (m.kind === "now") {
       value[0] = seam.handler.now();
+      Atomics.store(flag, 0, 1);
+      Atomics.notify(flag, 0);
+      return;
+    }
+    if (m.kind === "before-effect") {
+      const reason = seam.beforeEffect === undefined ? undefined : policyReason(seam.beforeEffect, m.effectKind);
+      new Int32Array(clock, 4, 1)[0] = reason === undefined ? -1 : new TextEncoder().encodeInto(reason, new Uint8Array(clock, 16)).written;
       Atomics.store(flag, 0, 1);
       Atomics.notify(flag, 0);
       return;

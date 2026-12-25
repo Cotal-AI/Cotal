@@ -12,11 +12,10 @@ import {
   activateRun, createEndpointStreams, createRunSpec, isReachable, openRecordsBucket, readRunRecord, replayRunJournal,
 } from "@cotal-ai/core";
 import {
-  ENGINE_LANGUAGE_VERSION, WALKER_LANGUAGE_VERSION, Cancelled, RootCancellation, RunReleased, SimHandler, resolvePins,
+  ENGINE_LANGUAGE_VERSION, WALKER_LANGUAGE_VERSION, RunReleased, SimHandler, resolvePins,
   type EffectKind,
 } from "@cotal-ai/lang";
 import { startRun, driveRun, PauseToken, type DriveRequest } from "../dist/index.js";
-import { runOnHostedEngine } from "../dist/engine-host.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
@@ -39,6 +38,14 @@ class Counting extends SimHandler {
   override async spawn(req: Parameters<SimHandler["spawn"]>[0], ctx: Parameters<SimHandler["spawn"]>[1]) {
     this.calls.push("spawn");
     return super.spawn(req, ctx);
+  }
+  override async observe(req: Parameters<SimHandler["observe"]>[0], ctx: Parameters<SimHandler["observe"]>[1]) {
+    this.calls.push("observe");
+    return super.observe(req, ctx);
+  }
+  override async openConclave(req: Parameters<SimHandler["openConclave"]>[0], ctx: Parameters<SimHandler["openConclave"]>[1]) {
+    this.calls.push("openConclave");
+    return super.openConclave(req, ctx);
   }
 }
 const port = await pickFreePort();
@@ -136,42 +143,13 @@ try {
           // One admitted spawn fills the ceiling for conclave. The others must release before
           // the zero ceiling can fail the run, proving that a refusal does not count an effect.
           effectCeiling: kind === "conclave" ? 1 : 0,
-          beforeEffect: async (next) => { seen.push(next); return next === kind ? "" : undefined; },
+          beforeEffect: (next) => { seen.push(next); return next === kind ? "" : undefined; },
         });
-        check(out.status === "released" && out.reason instanceof RunReleased && out.reason.reason === "", `${runId}: async empty reason beats effect ceiling`);
+        check(out.status === "released" && out.reason instanceof RunReleased && out.reason.reason === "", `${runId}: an empty reason beats the effect ceiling`);
         check(seen.join(",") === (kind === "conclave" ? "spawn,conclave" : kind), `${runId}: specialized admission sees its own kind`);
+        check(handler.calls.join(",") === (kind === "conclave" ? "spawn" : ""), `${runId}: the refused kind never reaches its handler`);
         const back = await replayRunJournal(js, jsm, space, runId, `read${++takeover}`);
         check(back.records.filter((r) => r.record.kind === "step").every((r) => (r.record as { entry: { kind: string } }).entry.kind !== kind), `${runId}: refused kind has no durable entry`);
-      }
-
-      for (const stop of ["pause", "cancel"] as const) {
-        const runId = `v${version}-${stop}-policy`;
-        const pause = new PauseToken();
-        const cancellation = new RootCancellation();
-        const handler = new Counting({});
-        const out = await fresh(version, {
-          space, endpoint, kv, runId, source, handler, lease: lease(), pause, cancellation,
-          beforeEffect: async () => {
-            if (stop === "pause") pause.pause("stop during policy");
-            else cancellation.cancel("stop during policy");
-            return undefined;
-          },
-        });
-        check(out.status === "released" && out.reason instanceof (stop === "pause" ? RunReleased : Cancelled), `${runId}: stop during policy remains a host release`);
-        check(handler.calls.length === 0, `${runId}: stop during policy prevents dispatch`);
-        const back = await replayRunJournal(js, jsm, space, runId, `read${++takeover}`);
-        check(back.records.every((r) => r.record.kind !== "step"), `${runId}: stop during policy prevents pending append`);
-      }
-
-      {
-        const runId = `v${version}-both-policy`;
-        const pause = new PauseToken();
-        const cancellation = new RootCancellation();
-        const out = await fresh(version, {
-          space, endpoint, kv, runId, source, handler: new Counting({}), lease: lease(), pause, cancellation,
-          beforeEffect: () => { pause.pause("stop during policy"); cancellation.cancel("revoked during policy"); return undefined; },
-        });
-        check(out.status === "released" && out.reason instanceof Cancelled, `${runId}: a cancellation takes priority over a pause`);
       }
 
       const pause = new PauseToken();
@@ -196,36 +174,21 @@ try {
       const runId = `v${version}-parallel`;
       const request: DriveRequest = {
         space, endpoint, kv, runId, source: parallelSource, handler: concurrent, lease: lease(),
-        beforeEffect: async (kind) => kind === "spawn" ? "parallel budget" : undefined,
+        beforeEffect: (kind) => kind === "spawn" ? "parallel budget" : undefined,
       };
       const released = await fresh(version, request);
       check(released.status === "released" && released.reason instanceof RunReleased, `${runId}: scope propagates release`);
-      check(concurrent.calls.join(",") === "sleep:1s", `${runId}: sibling settles but refused spawn never dispatches`);
+      check(concurrent.calls.join(",") === "", `${runId}: the refused spawn is not dispatched, and no sibling starts after it`);
       const back = await replayRunJournal(js, jsm, space, runId, `read${++takeover}`);
       const entries = back.records.filter((r) => r.record.kind === "step").map((r) => (r.record as { entry: { kind: string; state: string } }).entry);
-      check(entries.every((e) => e.kind !== "spawn") && entries.filter((e) => e.kind === "parallel").every((e) => e.state === "pending"), `${runId}: release neither settles scope nor appends refused work`);
+      check(entries.map((e) => `${e.kind}:${e.state}`).join(",") === "parallel:pending", `${runId}: the scope stays pending, and the refused work is not recorded`);
       const resumed = new Counting({});
       const kinds: EffectKind[] = [];
       const completed = await driveRun(js, jsm, {
         ...request, handler: resumed, lease: lease(),
         beforeEffect: (kind) => { kinds.push(kind); return undefined; },
       });
-      check(completed.status === "completed" && kinds.join(",") === "spawn" && resumed.calls.join(",") === "spawn", `${runId}: pending scope resumes only refused work`);
-    }
-
-    // The engine's stop check runs in the host beside the policy, and a fault in it is its own.
-    for (const when of ["before", "after"] as const) {
-      const handler = new Counting({});
-      const asked: EffectKind[] = [];
-      let broken = false;
-      const outcome = await runOnHostedEngine({
-        source, runId: `stop-check-${when}`, handler, entries: [],
-        pins: resolvePins({ runId: `stop-check-${when}` }, handler.now(), ENGINE_LANGUAGE_VERSION),
-        store: { append: async (entry) => { if (when === "before" && entry.state === "settled") broken = true; } },
-        shouldStop: () => { if (broken) throw new Error("clock fault"); return undefined; },
-        beforeEffect: (kind) => { asked.push(kind); if (when === "after") broken = true; return undefined; },
-      }).then(() => "completed", (e: Error) => e.message);
-      check(outcome === "clock fault" && asked.join() === "sleep" && handler.calls.join() === (when === "before" ? "sleep:1s" : ""), `a stop check that throws ${when} the policy ends the run with its own fault, not the policy's`);
+      check(completed.status === "completed" && kinds.join(",") === "spawn,sleep" && resumed.calls.join(",") === "spawn,sleep:1s", `${runId}: a resume does the work of the pending scope`);
     }
   } finally {
     await nc.close();

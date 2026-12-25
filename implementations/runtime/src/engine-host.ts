@@ -211,24 +211,7 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
       ...(req.ceilings !== undefined ? { ceilings: req.ceilings } : {}),
       ...(req.stepBudget !== undefined ? { stepBudget: req.stepBudget } : {}),
     },
-    {
-      entry,
-      bridge: {
-        handler: req.handler,
-        store,
-        ...(req.beforeEffect !== undefined ? {
-          // The thread reads a stop where checkStop publishes it, so the stop is current on both sides of
-          // the policy, and a stop check that throws is never blamed on the policy.
-          beforeEffect: async (kind: Parameters<NonNullable<RunOptions["beforeEffect"]>>[0]) => {
-            if (checkStop()) return undefined;
-            const reason = await req.beforeEffect!(kind);
-            checkStop();
-            return reason;
-          },
-        } : {}),
-      },
-      ...(req.onLog !== undefined ? { onLog: req.onLog } : {}),
-    },
+    { entry, bridge: { handler: req.handler, store, ...(req.beforeEffect !== undefined ? { beforeEffect: req.beforeEffect } : {}) }, ...(req.onLog !== undefined ? { onLog: req.onLog } : {}) },
   );
   publish = (reason) => worker.stop(reason);
   const unsubscribe = req.cancellation?.subscribe((reason) => worker.cancel(reason));
@@ -246,19 +229,16 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
   // stack. (The same throw at an append boundary already answers honestly: the store's
   // before-append check rejects that append, and the run is graded through the L5010 path.)
   let pollFault: unknown;
-  const checkStop = (): boolean => {
+  const poll = setInterval(() => {
     try {
       const reason = req.shouldStop();
       if (reason !== undefined) worker.stop(reason);
-      return reason !== undefined;
     } catch (e) {
       pollFault = e ?? new Error("the host's stop check threw a falsy value");
       clearInterval(poll);
       worker.stop("the host's stop check itself threw; the driver re-raises the fault");
-      return true;
     }
-  };
-  const poll = setInterval(checkStop, STOP_POLL_MS);
+  }, STOP_POLL_MS);
 
   try {
     const result = await worker.done;

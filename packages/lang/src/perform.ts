@@ -38,6 +38,8 @@ export interface EffectHost {
   readonly options: RunOptions;
   readonly ceiling: number;
   effectCount: number;
+  /** The reason the host's `beforeEffect` policy gave. It holds for the rest of the activation. */
+  released?: string | undefined;
   readonly kindCounts: Map<EffectKind, number>;
 }
 
@@ -144,8 +146,32 @@ function countEffect(host: EffectHost, verdict: LookupVerdict, kind: EffectKind)
   if (count !== undefined) host.kindCounts.set(kind, count + 1);
 }
 
-/** Refuse new work for a branch that is cancelled, or when the host asks for its run back. */
-function refuseStopped(host: EffectHost, frame: EffectFrame): void {
+/** The reason a host policy gives to release the run before `kind`, or undefined to go on. A policy that
+ *  throws, or answers anything else, gives one too: the fault is the host's, so it must neither let the
+ *  effect through nor reach the program as an error it could catch. */
+export function policyReason(policy: NonNullable<RunOptions["beforeEffect"]>, kind: EffectKind): string | undefined {
+  try {
+    const answer: unknown = policy(kind);
+    if (answer === undefined || typeof answer === "string") return answer;
+    if (answer instanceof Promise) answer.catch(() => {}); // its own fault must not end the host process
+    return `the host's beforeEffect policy answered neither a reason nor undefined before \`${kind}\``;
+  } catch (e) {
+    return `the host's beforeEffect policy failed before \`${kind}\`: ${messageOf(e)}`;
+  }
+}
+
+/** Why the host wants its run back, if it does. */
+function stopReason(host: EffectHost): string | undefined {
+  return host.released ?? host.options.shouldStop?.();
+}
+
+/**
+ * Admit one live dispatch: the checks it passes after every replay verdict has been served and
+ * before its entry is begun. Every path that dispatches calls this, {@link enterStep} for an effect
+ * and {@link performScope} for a scope that dispatches, so a rule about admitting a dispatch cannot
+ * reach one path and miss another.
+ */
+function admitDispatch(host: EffectHost, frame: EffectFrame, verdict: LookupVerdict, kind: EffectKind): void {
   // A cancelled branch performs no NEW effects. That is the whole of the cancellation law on
   // this side: work already in flight is another matter, and the handler owns it.
   if (frame.signal.cancelled) {
@@ -159,43 +185,15 @@ function refuseStopped(host: EffectHost, frame: EffectFrame): void {
   // performed; inside the handler would mean settling a failure for work that really happened.
   // Replays are deliberately unaffected: replaying a recorded prefix performs nothing, and a run
   // that stopped mid-journal has to be able to walk back to where it stopped.
-  const stop = host.options.shouldStop?.();
+  const stop = stopReason(host);
   if (stop !== undefined) {
     throw new RunReleased(stop);
   }
-}
-
-/** The reason a host policy gives to release the run before `kind`, or undefined to go on. A policy that
- *  throws, or answers anything else, releases the run too: the fault is the host's, so it must neither let
- *  the effect through nor reach the program as an error it could catch. */
-export async function policyReason(policy: NonNullable<RunOptions["beforeEffect"]>, kind: EffectKind): Promise<string | undefined> {
-  try {
-    const answer: unknown = await policy(kind);
-    if (answer === undefined || typeof answer === "string") return answer;
-    return `the host's beforeEffect policy answered neither a reason nor undefined before \`${kind}\``;
-  } catch (e) {
-    return `the host's beforeEffect policy failed before \`${kind}\`: ${messageOf(e)}`;
+  if (host.options.beforeEffect !== undefined) {
+    host.released = policyReason(host.options.beforeEffect, kind);
+    if (host.released !== undefined) throw new RunReleased(host.released);
   }
-}
 
-/** Ask the host policy about a live dispatch. The world can change while it answers and in the turn after
- *  it, so {@link admitDispatch} follows and makes every check again. */
-async function askPolicy(host: EffectHost, frame: EffectFrame, policy: NonNullable<RunOptions["beforeEffect"]>, kind: EffectKind): Promise<void> {
-  refuseStopped(host, frame);
-  const reason = await policyReason(policy, kind);
-  if (frame.signal.cancelled) throw new Cancelled(frame.signal.reason ?? "cancelled");
-  if (reason !== undefined) throw new RunReleased(reason);
-}
-
-/**
- * Admit one live dispatch: the checks it passes after every replay verdict has been served and
- * before its entry is begun. Every path that dispatches calls this, {@link enterStep} for an effect
- * and {@link performScope} for a scope that dispatches, so a rule about admitting a dispatch cannot
- * reach one path and miss another. The caller begins the entry, or hands a recovered one on, in the same
- * turn, so an effect is never dispatched on a check that is out of date.
- */
-function admitDispatch(host: EffectHost, frame: EffectFrame, verdict: LookupVerdict, kind: EffectKind): void {
-  refuseStopped(host, frame);
   countEffect(host, verdict, kind);
 }
 
@@ -252,8 +250,6 @@ export async function enterStep(
       break;
   }
 
-  const policy = host.options.beforeEffect;
-  if (policy !== undefined) await askPolicy(host, frame, policy, kind);
   admitDispatch(host, frame, verdict, kind);
 
   // RECOVERY SUBMITS UNDER THE RECORDED IDENTITY. Re-deriving happens to agree whenever nothing
@@ -284,7 +280,7 @@ export async function enterStep(
       await host.journal.settle(key, { status: "cancelled" }, host.options.handler.now());
       throw new Cancelled(frame.signal.reason ?? "cancelled");
     }
-    const stopAfterBegin = host.options.shouldStop?.();
+    const stopAfterBegin = stopReason(host);
     if (stopAfterBegin !== undefined) {
       try {
         await host.journal.settle(
@@ -840,11 +836,7 @@ export async function performScope(
   const recorded = verdict.verdict === "pending" && verdict.entry.requestId !== undefined ? verdict.entry : undefined;
   const reqId = recorded?.requestId ?? requestId(host.options.runId, scopeKey, inputHash);
   // A conclave's open is real work against the world, so it is admitted as an effect is.
-  if (dispatches) {
-    const policy = host.options.beforeEffect;
-    if (policy !== undefined) await askPolicy(host, frame, policy, "conclave");
-    admitDispatch(host, frame, verdict, "conclave");
-  }
+  if (dispatches) admitDispatch(host, frame, verdict, "conclave");
   if (verdict.verdict === "miss" || verdict.verdict === "refused") {
     await host.journal.begin(scopeKey, inputHash, host.options.handler.now(), dispatches ? reqId : undefined);
     // The same gap as {@link Interpreter.performEffect}'s begin, for the scope that DISPATCHES: a

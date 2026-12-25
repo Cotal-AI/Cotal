@@ -242,12 +242,13 @@ export interface RunOptions {
    */
   readonly shouldStop?: () => string | undefined;
   /**
-   * Host policy for the next live effect kind, asked after replay and before the effect is counted,
-   * recorded or dispatched. Return a reason to release through {@link RunReleased}, or undefined to
-   * go on. A policy that throws releases the run too. It isn't pinned, so a resume under the same
-   * pins may use a different one.
+   * Host policy for the next live effect, asked with its kind after replay and before the effect is
+   * counted, recorded or dispatched. Return a reason to release the run through {@link RunReleased},
+   * or undefined to go on. After a reason, every later effect in this activation is refused too. A
+   * policy that throws, or answers anything else, a promise included, releases the run too. It isn't pinned, so a
+   * resume under the same pins may use a different one.
    */
-  readonly beforeEffect?: (kind: EffectKind) => string | undefined | Promise<string | undefined>;
+  readonly beforeEffect?: (kind: EffectKind) => string | undefined;
   /** Cooperative root cancellation, distinct from a next-boundary host release. */
   readonly cancellation?: RootCancellationSource;
   /**

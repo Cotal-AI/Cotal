@@ -314,8 +314,7 @@ export interface DriveRequest {
   readonly workExpiry?: number;
   /** An operator's pause, honoured at the next effect boundary. */
   readonly pause?: PauseToken;
-  /** Kind-aware live-effect policy. A returned reason releases before count, append or dispatch.
-   *  Replayed effects do not call it. The policy may change on a same-pin resume. */
+  /** Releases the run before a chosen kind of live effect. See {@link RunOptions.beforeEffect}. */
   readonly beforeEffect?: RunOptions["beforeEffect"];
   /** Where the program's `log(...)` lines go. They are not journalled. */
   readonly onLog?: (line: { readonly scope: string; readonly values: readonly unknown[] }) => void;

@@ -14,8 +14,8 @@
  * forwards the effect seam over a MessagePort (`bridge.ts`): every `EffectHandler` member except
  * `now()` is async, and the journal's durable half (`JournalStore.append`) is a Promise the
  * journal awaits before any effect fires, so both survive a port hop with the awaits lining up
- * exactly as they line up over a PubAck. What is genuinely synchronous is `now()` and the stop
- * flag, and both go over shared memory.
+ * exactly as they line up over a PubAck. What is genuinely synchronous is `now()`, the
+ * host's `beforeEffect` policy and the stop flag, and they go over shared memory.
  *
  * CANCELLATION IS THE ONE EXCEPTION, and it is why there is a SharedArrayBuffer here. `shouldStop`
  * is read synchronously, between effects, so it cannot be a message either. The host writes a reason
@@ -239,10 +239,9 @@ export function runInWorker(request: WorkerRunRequest, options: WorkerRunOptions
   // Assigned when the run's answer is set up below; the bridge hears only the thread, which does
   // not exist yet, so no disagreement can arrive before the assignment.
   let disagree: (e: Error) => void = () => {};
-  let cancellationReason: string | undefined;
   if (options.bridge !== undefined) {
     const channel = new MessageChannel();
-    host = serviceBridge(channel.port1, options.bridge, (e) => disagree(e), () => cancellationReason);
+    host = serviceBridge(channel.port1, options.bridge, (e) => disagree(e));
     bridge = { port: channel.port2, clock: host.clock, beforeEffect: options.bridge.beforeEffect !== undefined };
   }
   // Two literal spellings rather than one spread, so the crossing audit in the engine suite reads
@@ -259,6 +258,7 @@ export function runInWorker(request: WorkerRunRequest, options: WorkerRunOptions
     throw e;
   }
 
+  let cancellationReason: string | undefined;
   let ready = false;
   const done = new Promise<WorkerRunResult>((resolve, reject) => {
     let answered = false;

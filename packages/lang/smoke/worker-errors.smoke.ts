@@ -44,7 +44,7 @@ for (const test of cases) {
   const { port1, port2 } = new MessageChannel();
   const host = serviceBridge(port1, { handler: new SimHandler({}), store: { append: async () => { throw test.value; } } }, (e) => { throw e; });
   try {
-    const remote = bridgedSeam(port2, host.clock, () => {});
+    const remote = bridgedSeam(port2, host.clock);
     let caught: unknown;
     try { await remote.store.append({} as never); } catch (error) { caught = error; }
     check(`${test.label}: actual MessagePort bridge preserves name/message`, caught instanceof Error && caught.name === test.name && caught.message === expected, caught);
