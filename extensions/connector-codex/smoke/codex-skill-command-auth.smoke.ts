@@ -717,14 +717,16 @@ try {
     if (observeF1) {
       const approvalBefore = opt(await optionsNow(), "approval-policy")?.value;
       writeFileSync(`${fakeLog}.hold-mcp-ready`, "");
-      writeFileSync(`${fakeLog}.hold-settings`, "");
       const at = fakeEntries().length;
       writeFileSync(`${fakeLog}.crash`, "");
       const replacementLive = await until(() => {
         const tail = fakeEntries().slice(at);
-        return tail.some((entry) => entry.method === "thread/resume")
-          && tail.some((entry) => entry.method === "thread/settings/update");
-      }, 20_000);
+        const resumed = tail.findIndex((entry) => entry.method === "thread/resume");
+        return resumed >= 0
+          && tail.some((entry, index) => index > resumed && entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "on-request")
+          && tail.some((entry, index) => index > resumed && entry.method === "thread/settings/update" && same(entry.params?.sandboxPolicy, { type: "readOnly" }));
+      }, 40_000);
+      writeFileSync(`${fakeLog}.hold-settings`, "");
       const write = call("set-option", { id: "approval-policy", value: "never" });
       const writeSent = await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "never"), 10_000);
       const concurrentOptions = await call("options");
@@ -743,6 +745,8 @@ try {
         condition: during?.condition !== undefined, completed, endpointOptions: after?.agentEndpoint?.options === true,
         endpointSetOption: after?.agentEndpoint?.setOption === true, endpointTurn: after?.agentEndpoint?.turn === true,
         endpointInterrupt: after?.agentEndpoint?.interrupt === true, presenceOptions: after?.options !== undefined })}`);
+      await call("set-option", { id: "approval-policy", value: "on-request" });
+      await call("set-option", { id: "sandbox", value: "read-only" });
     }
     const badPermissionsAt = updates().length;
     const badPermissions = await run({ target: "command", name: "permissions", args: "anything everywhere" });
