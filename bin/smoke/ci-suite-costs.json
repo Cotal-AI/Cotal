@@ -582,7 +582,6 @@
     "smoke:shape-supervisor:auth": { "seconds": 7.5, "shard": 3 },
     "smoke:shard-never-ran": { "seconds": 4.6, "shard": 2 },
     "smoke:shard-sentinel": { "seconds": 5.6, "shard": 3 },
-    "smoke:shard-stability": { "seconds": 1, "shard": 0 },
     "smoke:sibling-mint-fence": { "seconds": 12.7, "shard": 2 },
     "smoke:signing-key-rotation": { "seconds": 5.1, "shard": 1 },
     "smoke:space-auth-store": { "seconds": 2.5, "shard": 3 },

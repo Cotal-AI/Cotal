@@ -44,7 +44,9 @@ for (const path of logs) {
   /** @type {{ suite: string, at: number } | null} */
   let running = null;
   let banners = 0;
-  for (const line of readFileSync(path, "utf8").split("\n")) {
+  const log = readFileSync(path, "utf8");
+  if (log.includes(", not the whole gate")) throw new Error(`${path}: this job ran a short list, not a shard of the whole gate`);
+  for (const line of log.split("\n")) {
     const stamp = STAMP.exec(line);
     if (!stamp) continue;
     const at = Date.parse(stamp[1]);

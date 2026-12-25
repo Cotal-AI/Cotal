@@ -1,14 +1,14 @@
 /**
- * The post-publish install probe must catch a missing binary and a version mismatch. These cells
+ * The post-publish install probe must catch a missing binary and run the packed one. These cells
  * exercise the probe's components against controlled inputs: tarball extraction, bin verification,
  * fake registry shape, and end-to-end good-tarball validation. The broken-tarball cells modify a
- * real `npm pack` output (remove the bin entry, change the version) to prove the probe rejects
- * what it should.
+ * real `npm pack` output (remove the bin entry, mark the entry file) to prove what the probe rejects
+ * and which file it runs.
  *
  * Run: pnpm smoke:post-publish-install-probe
  * Prove: pnpm mutation-proof --config bin/smoke/mutations/post-publish-install-probe.json
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -174,32 +174,22 @@ try {
   rmSync(brokenTmp, { recursive: true, force: true });
 }
 
-// ---------------------------------------------------------------- integration: version mismatch
-// The probe reads the expected version from bin/package.json and compares it against --version
-// output. If the tarball's package.json has a different version, the binary prints that different
-// version and the probe's comparison fails. Here we verify the binary from a modified tarball
-// prints the modified version, confirming the probe runs tarball code, not workspace code.
-console.log("\nC. Version mismatch detection");
-const mismatchTmp = mkdtempSync(join(tmpdir(), "probe-mismatch-"));
+// ---------------------------------------------------------------- integration: the tarball's own entry
+// runBinary links the workspace's node_modules into the extracted package, so `--version` names the
+// workspace's @cotal-ai/cli whatever the tarball's package.json says, and it cannot tell which entry
+// file ran. An entry that prints one line of its own can: standard output must be that line.
+console.log("\nC. runBinary starts the entry file of an extracted tarball");
+const entryTmp = mkdtempSync(join(tmpdir(), "probe-entry-"));
 try {
-  const tarball = packPackage(join(ROOT, "bin"), mismatchTmp);
-  const pkgDir = extractTarball(tarball, join(mismatchTmp, "out"));
-  const pkgPath = join(pkgDir, "package.json");
-  const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
-  pkg.version = "0.0.0-mismatch";
-  writeFileSync(pkgPath, JSON.stringify(pkg, null, 2));
-  const mismatchBinInfo = verifyBinEntry(pkgDir);
-  const mismatchResult = runBinary(mismatchBinInfo.binPath!, ["--version"]);
-  // The binary from the modified tarball prints the modified version, proving it runs
-  // the tarball's code. The probe would compare this against the workspace version (0.48.2)
-  // and correctly fail.
-  check(
-    "a tarball with a rewritten version prints the rewritten version (proving the tarball entry code runs)",
-    mismatchResult.stdout.includes("0.0.0-mismatch"),
-    { versionOut: mismatchResult.stdout },
-  );
+  const pkgDir = extractTarball(packPackage(join(ROOT, "bin"), entryTmp), join(entryTmp, "out"));
+  const { binPath, exists } = verifyBinEntry(pkgDir);
+  if (!exists || !binPath) throw new Error("the packed tarball has no entry file to replace");
+  const mark = "the extracted entry file";
+  writeFileSync(binPath, `console.log(${JSON.stringify(mark)});\n`);
+  const marked = runBinary(binPath, ["--version"]);
+  check("runBinary starts the extracted entry file it is given, not the workspace's", marked.exitCode === 0 && marked.stdout === mark, marked);
 } finally {
-  rmSync(mismatchTmp, { recursive: true, force: true });
+  rmSync(entryTmp, { recursive: true, force: true });
 }
 
 const EXPECTED = 20;

@@ -8,9 +8,8 @@ cell and mutation behind each measured one. Start there if you are reviewing.
 The full prototype suites below are not registered in `package.json`. The focused
 `pnpm smoke:issued-rail-sources` gate does run in `smoke:ci`: it checks the shared literal
 inventory and observer filters, not the full profile or origin claims. Keeping the remaining
-prototype suites outside the gate was deliberate while the contract was under review: the shard-stability suite treats a
-removed suite name as a resharding event, and these prototypes are expected to be deleted or
-replaced once the contract is settled. Run them by path, and prove each with its own config:
+prototype suites outside the gate was deliberate while the contract was under review: these prototypes
+are expected to be deleted or replaced once the contract is settled. Run them by path, and prove each with its own config:
 
 ```bash
 pnpm exec tsx packages/core/smoke/issued-subject-permissions.smoke.ts
