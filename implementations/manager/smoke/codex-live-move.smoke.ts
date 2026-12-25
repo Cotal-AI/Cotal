@@ -452,6 +452,16 @@ async function setOption(mesh: Mesh, row: Presence, id: string, value: string): 
   } catch (error) { return `threw:${(error as Error).message}`; }
 }
 
+async function queueTurn(mesh: Mesh, row: Presence, text: string): Promise<string> {
+  const principal = commandPrincipal(row);
+  if (!principal) return "unaddressable";
+  try {
+    const reply = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "turn", authority: "owner",
+      args: { text }, deadlineMs: 15_000 });
+    return reply.ok ? "queued" : `${reply.error.code}/${reply.error.outcome ?? "-"}`;
+  } catch (error) { return `threw:${(error as Error).message}`; }
+}
+
 async function setOptionDetail(mesh: Mesh, row: Presence, id: string, value: string): Promise<{ verdict: string; message?: string; elapsedMs: number }> {
   const principal = commandPrincipal(row);
   if (!principal) return { verdict: "unaddressable", elapsedMs: 0 };
@@ -1138,20 +1148,21 @@ try {
       const fresh = rosterRow(mesh, seat);
       const furtherCommand = fresh ? await queueCommand(mesh, fresh, "model", "fake-model medium") : { label: "unreadable" };
       const turnMarker = `candidate-held-${randomUUID().slice(0, 8)}`;
-      let turnAnswer = "unreadable";
-      if (fresh) {
-        try { await mesh.peer.unicastAttributed(fresh.card.id, turnMarker); turnAnswer = "sent"; }
-        catch { turnAnswer = "refused"; }
-      }
+      const turnAnswer = fresh ? await queueTurn(mesh, fresh, turnMarker) : "unreadable";
       await wait(300);
       const freshPresence = rosterRow(mesh, seat);
       const freshOptions = fresh ? await readOption(mesh, fresh, "approval-policy") : { verdict: "unreadable" };
       const turnProviderStartedBeforeRelease = countDelivered(turnMarker) > 0;
       const providerWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt)
         .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined).length;
+      const providerWritesBeforeRelease = providerWrites;
       const visibleVersion = await sendControl(activeControl, { op: "version" });
       writeFileSync(handoffRelease, "");
       const upgradeReply = await upgrade;
+      const committed = rosterRow(mesh, seat);
+      const readinessAfterCommit = committed ? await readOption(mesh, committed, "approval-policy") : { verdict: "unreadable" };
+      const providerWritesAfterRelease = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined).length;
       rmSync(settingsHold, { force: true });
       console.log(`OBS F3-candidate-admission ${JSON.stringify({ entered, candidateReadable: candidate !== undefined,
         admitted, firstAnswer, providerReceived, crashed, hostHeld,
@@ -1160,8 +1171,12 @@ try {
         presenceReadable: freshPresence !== undefined, advertisesReady: freshPresence?.status === "idle",
         advertisesOptions: freshPresence?.agentEndpoint?.options === true && freshPresence.options !== undefined,
         optionsReadable: freshOptions.verdict === "ok", optionsUnsettled: freshOptions.unsettled !== undefined,
-        oldVersionVisible: visibleVersion?.version === V2, providerWrites,
-        upgradeCompleted: upgradeReply?.version === V13 })}`);
+        oldVersionVisible: visibleVersion?.version === V2, providerWritesBeforeRelease,
+        upgradeCompleted: upgradeReply?.version === V13,
+        presenceReadableAfterCommit: committed !== undefined, advertisesReadyAfterCommit: committed?.status === "idle",
+        advertisesOptionsAfterCommit: committed?.agentEndpoint?.options === true && committed.options !== undefined,
+        readinessReadableAfterCommit: readinessAfterCommit.verdict === "ok",
+        providerWritesAfterRelease })}`);
     } else {
 
     // Cell 3: mid-turn swap (V2 -> V3) during held WAITEND turn completes same turn and acks once.
