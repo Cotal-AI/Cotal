@@ -50,6 +50,7 @@ import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLo
 import type { RetainedMoveReview } from "./retained-service-move.js";
 import { finishServiceRemoval, planInterruptedRemoval as planRemoval, recordServiceRemoval, resumeInterruptedRemoval } from "./install-removal.js";
 import { finishNativeInstall, installNativeSource, pendingNativeInstall, resumeNativeInstall } from "./install-native-intent.js";
+import { takeOverLeftover, type Leftover, type LeftoverControls } from "./install-leftover.js";
 
 /** The native supervisor that runs the daemon: one per desktop OS. */
 export type ServiceMechanism = "systemd-user" | "launchd-agent" | "scheduled-task";
@@ -173,6 +174,8 @@ export interface NativePlan {
   readonly user: string;
   readonly restart: string;
   readonly wantedBy: string;
+  /** What an earlier Cotal left under this name with no record. The install takes it over. */
+  readonly leftover?: Leftover;
 }
 
 /**
@@ -181,7 +184,7 @@ export interface NativePlan {
  * it. `check` refuses unless the receipt's source is unchanged and the job registered under its
  * name is the one it describes, and `remove` stops and deregisters that job and deletes the source.
  */
-export interface NativeService {
+export interface NativeService extends LeftoverControls {
   readonly mechanism: Exclude<ServiceMechanism, "systemd-user">;
   plan(paths: DaemonPaths, daemonHome: string | undefined, argv: readonly string[], searchPath: () => string): NativePlan;
   publish(plan: NativePlan): void;
@@ -202,7 +205,7 @@ export interface NativeService {
 }
 
 /** This OS's per-user supervisor, or `undefined` on Linux, whose systemd route is below. */
-function nativeService(run: NativeRun = nativeRun): NativeService | undefined {
+export function nativeService(run: NativeRun = nativeRun): NativeService | undefined {
   if (process.platform === "linux") return undefined;
   if (process.platform === "darwin") return launchAgentService(run);
   if (process.platform === "win32") return scheduledTaskService(run);
@@ -259,7 +262,7 @@ function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">, stopPeer?: Dae
   return peerOwnsLock;
 }
 
-function nativeInstallPlan(service: NativeService, paths: DaemonPaths, daemonHome: string | undefined): NativePlan {
+export function nativeInstallPlan(service: NativeService, paths: DaemonPaths, daemonHome: string | undefined): NativePlan {
   refuseInstalled(paths, daemonHome);
   return service.plan(paths, daemonHome, daemonServeArgv(daemonHome), () => serviceApplicationPath());
 }
@@ -353,7 +356,8 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
     }
     const plan = nativeInstallPlan(service, paths, daemonHome);
     mkSecretDir(paths.state);
-    installNativeSource(paths, service, plan, { v: 1, mechanism: plan.mechanism, unit: plan.unit, unitPath: plan.unitPath, unitSha256: plan.sha256, installedAt: new Date().toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted });
+    const receipt: UnitReceipt = { v: 1, mechanism: plan.mechanism, unit: plan.unit, unitPath: plan.unitPath, unitSha256: plan.sha256, installedAt: new Date().toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted };
+    if (!await takeOverLeftover(paths, service, plan, receipt)) installNativeSource(paths, service, plan, receipt);
     clearPersonStop(paths);
     const { mechanism, unit, unitPath, sha256, user, restart, wantedBy } = plan;
     return { mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed" };
@@ -635,20 +639,21 @@ export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: stri
 }
 
 /** Validate a present service receipt from persistent state without runtime discovery. Return false only when absent. */
-export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[], mode?: "observe"): boolean {
+export function preflightInstalledDaemon(...of: Parameters<typeof installedDaemon>): boolean { return installedDaemon(...of) !== undefined; }
+
+/** The same, with what it read: the service on record, or undefined only when there is none. */
+export function installedDaemon(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[], mode?: "observe"): ReturnType<typeof installedDaemonIdentity> | undefined {
   try { lstatSync(unitReceiptFile(paths)); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    if (process.platform !== "linux" || !existsSync(startupRecoveryParkedReceiptFile(paths))) return false;
+    if (process.platform !== "linux" || !existsSync(startupRecoveryParkedReceiptFile(paths))) return undefined;
     const startupReconcileChild = process.env.COTAL_UPDATE_PARENT === String(process.ppid) && readUpdateRecovery()?.phase === "restoring";
     assertNoServiceRepair(paths, undefined, mode ?? startupReconcileChild);
-    if (!lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return false;
+    if (!lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return undefined;
   }
-  if (expectedArgv) {
-    const { receipt, plan } = recordedUnit(paths, daemonHome, nativeRun, false, mode);
-    recordedSourceIdentity(receipt, plan.mechanism, () => [...expectedArgv]);
-  } else installedDaemonIdentity(paths, daemonHome, undefined, mode);
-  return true;
+  if (!expectedArgv) return installedDaemonIdentity(paths, daemonHome, undefined, mode);
+  const { receipt, plan } = recordedUnit(paths, daemonHome, nativeRun, false, mode);
+  return { ...recordedSourceIdentity(receipt, plan.mechanism, () => [...expectedArgv]), receiptKey: `${receipt.installedAt}:${receipt.unitSha256}` };
 }
 
 /**
@@ -1346,10 +1351,11 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
       } catch (error) {
         // Native End/bootout may close the pinned transport just before the process
         // disappears. These observed transport losses are not a refusal or absence:
-        // continue to the bounded process + endpoint + lifetime checks below.
+        // continue to the bounded process + endpoint + lifetime checks below. macOS can
+        // report the write to a peer that just closed as ENOTCONN.
         const code = (error as NodeJS.ErrnoException).code;
         const ended = error instanceof Error && error.message === "daemon closed the connection without a reply";
-        if (code !== "EPIPE" && code !== "ECONNRESET" && !ended && processBirth(owner.pid) === owner.start) throw error;
+        if (code !== "EPIPE" && code !== "ECONNRESET" && code !== "ENOTCONN" && !ended && processBirth(owner.pid) === owner.start) throw error;
       }
     }
     socket?.destroy();

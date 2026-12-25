@@ -43,6 +43,7 @@ import type { HeldAgents } from "./held-agents.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstallFrom, planUninstall, planUninstallCommand, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, serviceToStop, startInstalled, stopInstalled } from "./install.js";
 import { recoveryHomeAbsent, refuseHome, snapshotHome, verifyStartingLinuxServiceNode } from "./install-service-node.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
+import { uninstallLeftover } from "./install-leftover.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS, waitsOnManagers } from "./repair.js";
@@ -616,23 +617,24 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
   }
   const dry = values["dry-run"] === true;
   if (!dry && values.yes !== true && !process.stdout.isTTY) throw new CommandFailure("refused", "USAGE_INVALID", "cotal daemon uninstall needs --yes outside a terminal; nothing was removed");
-  const plan = planUninstallCommand(paths, home);
-  const r = dry ? { ...plan, state: "would-remove" as const } : await applyUninstall(paths, home).catch((error: unknown) => {
+  const leftover = await uninstallLeftover(paths, home, dry);
+  const plan = leftover ? undefined : planUninstallCommand(paths, home);
+  const r = leftover ?? (dry ? { ...plan!, state: "would-remove" as const } : await applyUninstall(paths, home).catch((error: unknown) => {
     if (!isDaemonConnectBusy(error, paths.socket)) throw error;
     const status = codeSpan(daemonCommandCopy("status", home));
     const retry = codeSpan(daemonCommandCopy("uninstall", home, values.yes ? ["--yes"] : []));
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the local daemon endpoint is busy; uninstall was not confirmed", {
       remedy: `check ${status} and the native service, then retry ${retry} if the service is still installed`,
     });
-  });
+  }));
   if (!dry) forgetHostedManagerIntents(home ?? homeCotalDir());
   writeResult(presentation, { command: "daemon uninstall", target: { unit: r.unit }, result: r }, () => ({ sections: [
     { title: dry ? "Would remove" : "Removed", blocks: [
-      { kind: "fields", rows: [["Unit", r.unit], ["Path", r.unitPath], ["Installed", r.installedAt]] },
+      { kind: "fields", rows: [["Unit", r.unit], ["Path", r.unitPath], ["Installed", "installedAt" in r ? r.installedAt : "not recorded"]] },
       { kind: "lines", lines: [{ text: dry
         ? "Nothing was stopped, disabled or removed."
         : r.mechanism === "systemd-user" ? "The daemon is stopped and will not start at login. Linger is left enabled, because other user services may rely on it." : "The owned daemon job is stopped and will not start at login. Other user services were not changed.", tone: "hint" },
-        ...("removedServiceRecords" in r ? [{ text: `Removed local service credentials and identity records: ${r.removedServiceRecords.length ? r.removedServiceRecords.join(", ") : "none remained"}. Remote records may remain; remove the computer in the dashboard to revoke its authority.`, tone: "hint" as const }] : [])] },
+        ...("removedServiceRecords" in r && r.removedServiceRecords ? [{ text: `Removed local service credentials and identity records: ${r.removedServiceRecords.length ? r.removedServiceRecords.join(", ") : "none remained"}. Remote records may remain; remove the computer in the dashboard to revoke its authority.`, tone: "hint" as const }] : [])] },
     ] },
   ] }));
 }
@@ -1055,7 +1057,10 @@ async function run(args: ParsedArgs): Promise<void> {
   }
   if (mode !== "desktop") presentationOf(args.values);
   if (mode === "desktop") {
-    return runDesktopBridge({ resolveTarget: () => target(args), version: binVersion(), peerUid, peerPid });
+    const stopped = await runDesktopBridge({ resolveTarget: () => target(args), version: binVersion(), peerUid, peerPid });
+    // The answer to a stopped request is out. A read it gave up may still run, and the app waits for this process to end.
+    if (stopped) process.stdout.write("", () => process.exit());
+    return;
   }
   if (mode === "name") {
     const { paths, home } = resolveTarget(args);

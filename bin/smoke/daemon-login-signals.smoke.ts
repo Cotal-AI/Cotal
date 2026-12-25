@@ -159,6 +159,33 @@ try {
       } finally { holdPrompt = false; releasePrompt?.(); releasePrompt = undefined; }
     });
   }
+  // The desktop app stops the same sign-in with a line on its bridge's input.
+  for (const when of ["after", "before"] as const) {
+    await cell(`the desktop app's stop ${when} the prompt`, async () => {
+      holdPrompt = when === "before";
+      const before = { codeRequests, polls };
+      const child = spawn(process.execPath, [cli, "daemon", "desktop", "--daemon-home", daemonHome], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["pipe", "pipe", "ignore"] });
+      children.add(child);
+      let out = "";
+      child.stdout.on("data", (b) => { out += String(b); });
+      const done = new Promise<void>((resolve) => child.once("close", () => { children.delete(child); resolve(); }));
+      try {
+        child.stdin.write(`${JSON.stringify({ op: "login", idp: url })}\n`);
+        await until(() => when === "before" ? codeRequests > before.codeRequests : out.includes("login-prompt") && polls > before.polls, "the sign-in to wait");
+        child.stdin.write('{"cancel":true}\n');
+        await done;
+        const atEnd = polls;
+        const end = JSON.parse(out.trim().split("\n").at(-1)!);
+        console.log(JSON.stringify({ desktop: when, code: end.error?.code, native: end.error?.native?.code, pollsAtEnd: atEnd }));
+        assert.equal(end.ok, false);
+        assert.equal(end.error.code, "USAGE_INVALID");
+        assert.equal(end.error.native.code, "CANCELLED");
+        await sleep(1100);
+        assert.equal(polls, atEnd, "provider polling stopped before the answer");
+        assert.equal(existsSync(sessionFile), false, "no session saved");
+      } finally { holdPrompt = false; releasePrompt?.(); releasePrompt = undefined; }
+    });
+  }
   // `--no-input` never waits for a person, so it refuses where the command would ask for an approval.
   const freshHome = join(root, "fresh");
   mkdirSync(freshHome, { mode: 0o700 });
