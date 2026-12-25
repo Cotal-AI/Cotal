@@ -136,8 +136,9 @@ export class CompactRefused extends Error {
     this.name = "CompactRefused";
   }
 }
-/** A request the driver could not put on the app-server socket. */
+/** Value-free mark that crosses separately bundled host and worker error instances. */
 const APP_SERVER_NOT_RUNNING_NO_SEND = Symbol.for("ai.cotal.connector-codex.app-server-not-running-no-send");
+/** A request the driver could not put on the app-server socket. */
 export class AppServerNotRunningError extends Error {
   readonly [APP_SERVER_NOT_RUNNING_NO_SEND] = true;
   constructor() {
