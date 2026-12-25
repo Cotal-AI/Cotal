@@ -107,7 +107,7 @@ if (!base || !head || base === zero || head === zero) {
   check(
     COMMITTED_LIST_CELL,
     false,
-    "BASE and HEAD name no two commits, so the committed frozen list was not compared",
+    "BASE and HEAD were unset, so the committed frozen list was not compared",
   );
 } else {
   const show = (sha: string): string => git("show", `${sha}:bin/smoke/ci-suites.txt`);
