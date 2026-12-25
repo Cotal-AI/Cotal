@@ -168,7 +168,7 @@ export class Updates extends Store<UpdatesState> {
     return answer.attempt !== undefined && (answer.attempt === this.shown || answer.attempt === saved("sessionStorage", SHOWN)) ? undefined : answer;
   }
 
-  private missed(): void { if (++this.misses >= 3 && this.get().result !== "unreadable") this.set({ result: "unknown" }); }
+  private missed(): void { console.log("DBG missed", this.misses, new Error().stack!.split("\n").slice(2,5).join(" < ")); if (++this.misses >= 3 && this.get().result !== "unreadable") this.set({ result: "unknown" }); }
 
   private async present({ attempt, result }: Outcome): Promise<void> {
     if (attempt !== undefined) { this.shown = attempt; save("sessionStorage", SHOWN, attempt); }

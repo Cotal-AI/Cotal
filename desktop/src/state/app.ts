@@ -391,18 +391,22 @@ export class App implements Context {
   }
 
   private schedule(): void {
+    console.log("DBG schedule", Date.now(), this.pace, !!this.update().progress, new Error().stack!.split("\n")[2]);
     clearTimeout(this.ticker);
     this.pace = this.update().progress ? CLOSE_TICK_MS : TICK_MS;
     this.ticker = setTimeout(() => void this.tick(), this.pace);
   }
 
   private async tick(): Promise<void> {
+    console.log("DBG tick", Date.now(), this.pace);
     clearTimeout(this.ticker);
     this.pace = undefined;
     if (!this.facts.get().details) await this.readFacts();
+    console.log("DBG facts");
     await this.updates.tick().catch(() => undefined);
     this.spaces.tick();
     this.home.refresh();
+    console.log("DBG tick over", Date.now());
     this.schedule();
   }
 
