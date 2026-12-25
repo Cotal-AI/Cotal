@@ -16,7 +16,7 @@ import { membershipInAllow, isChannelFamily, parsePrincipalKey, lifecycleNameKey
 import type { CotalMessage } from "./types.js";
 import { AckPolicy, DeliverPolicy } from "@nats-io/jetstream";
 import { nanos } from "@nats-io/transport-node";
-import { assertReadEnded, pullWindow } from "./pull-window.js";
+import { leftToRead, pullWindow } from "./pull-window.js";
 
 /** What the durable-membership component reads from its endpoint. State is read when it is used, never
  *  copied, and every method is looked up on the endpoint at call time, so a member a caller replaced on
@@ -90,16 +90,17 @@ export class EndpointDurable {
       name, filter_subject: subject, ack_policy: AckPolicy.None, mem_storage: true,
       inactive_threshold: nanos(30_000), deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: fromSeqExcl + 1,
     });
-    let copied = 0, delivered = 0;
+    let copied = 0, delivered = 0, done = false;
     try {
       const consumer = await this.conn.js.consumers.get(route.stream, name);
       let pending = (await consumer.info()).num_pending;
-      while (pending > 0) {
+      while (pending > 0 && !done) {
         let got = 0, held = 0;
-        for await (const m of pullWindow(nc, consumer, pending, delivered, 5_000)) {
+        for await (const m of pullWindow(nc, consumer, { pending, delivered, until: toSeqIncl, expires: 5_000 })) {
           got++;
           held = m.info.pending;
           if (m.seq > toSeqIncl) return copied;
+          done = m.seq === toSeqIncl;
           if (hasStoredOrigin(m.headers)) continue;
           let msg: CotalMessage;
           try { msg = m.json<CotalMessage>(); } catch { continue; }
@@ -115,8 +116,10 @@ export class EndpointDurable {
         }
         if (got === 0) {
           // Retention may have removed the rest. Anything still there was not copied, so the join must not count it.
-          await assertReadEnded(consumer, delivered);
-          break;
+          const left = await leftToRead(consumer, delivered);
+          if (left >= pending) throw new Error("the copy of stored posts ended with posts pending");
+          pending = left;
+          continue;
         }
         delivered += got;
         pending = Math.min(pending - got, held);

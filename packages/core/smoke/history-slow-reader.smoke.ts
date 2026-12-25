@@ -85,13 +85,15 @@ poster.on("error", (e) => console.log("poster err:", e.message));
 await poster.start();
 
 
-const POSTS = 40, SIZE = 900_000, RATE = 1_500_000;
-for (let i = 0; i < POSTS; i++) await poster.multicast(`${i} ${"x".repeat(SIZE)}`, { channel: "incident" });
+const POSTS = 40, SIZE = 900_000, RATE = 1_500_000, BODY = "x".repeat(SIZE);
+for (let i = 0; i < POSTS; i++) await poster.multicast(`${i} ${BODY}`, { channel: "incident" });
 for (let i = 0; i < 250; i++) await poster.multicast(`${i} small`, { channel: "log" });
 
 // The agent's link: RATE bytes a second from the broker, everything else at once.
 const linkPort = await pickFreePort();
+let connections = 0;
 const link = net.createServer((near) => {
+  connections++;
   const far = net.connect(port, "127.0.0.1");
   near.on("error", () => {}); far.on("error", () => {});
   near.pipe(far);
@@ -110,16 +112,15 @@ const allowSub = ["log", "incident"], uid = mintLifecycleUid(), ident = newIdent
 const creds = await provisionAgent(mgr, auth, ident, { subscribe: ["log"], allowSubscribe: allowSub, lifecycleUid: uid });
 const owner = principalKey(DEV_OWNER, ident.id).key;
 await dlv.startPlane3((who) => (who === owner ? allowSub : undefined));
-const seen: Record<string, number[]> = { log: [], incident: [] }, short: number[] = [], down: string[] = [];
+const seen: Record<string, number[]> = { log: [], incident: [] }, changed: number[] = [];
 const agent = new CotalEndpoint({ space, servers: `nats://127.0.0.1:${linkPort}`, creds, card: { name: "ag1", kind: "agent", id: ident.id }, channels: ["log"], lifecycleUid: uid });
 agent.on("error", (e: Error) => console.log("agent err:", e.message));
-agent.on("message", (m: CotalMessage, d: Delivery) => { 
-  const [n, body] = textOf(m).split(" ");
+agent.on("message", (m: CotalMessage, d: Delivery) => {
+  const text = textOf(m), n = text.slice(0, text.indexOf(" "));
   if (m.channel) seen[m.channel]?.push(Number(n));
-  if (m.channel === "incident" && body?.length !== SIZE) short.push(Number(n));
+  if (m.channel === "incident" && text !== `${n} ${BODY}`) changed.push(Number(n));
   d.ack();
 });
-agent.on("connection", (e: { connected: boolean }) => { if (!e.connected) down.push("disconnected"); });
 await agent.start();
 const order = (n: number) => Array.from({ length: n }, (_, i) => i);
 assert.deepEqual(seen.log, order(250), "a history of small messages longer than one pull arrives whole and in order");
@@ -133,8 +134,8 @@ assert.ok(answered < 5_000, `another request on the connection is answered while
 const result = await joining;
 assert.deepEqual(result, { joined: true, backfilled: POSTS, durable: true }, "the join replays every retained post");
 assert.deepEqual(seen.incident, order(POSTS), "every large post arrives once and in order");
-assert.deepEqual(short, [], "and with its whole text");
-assert.deepEqual(down, [], "the connection stays up");
+assert.deepEqual(changed, [], "and with the text that was posted");
+assert.equal(connections, 1, "all of it over the first connection");
 
 for (const e of [agent, dlv, sup, poster, mgr]) await e.stop().catch(() => {});
 link.close();
