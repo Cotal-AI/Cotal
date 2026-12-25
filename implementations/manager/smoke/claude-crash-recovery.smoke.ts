@@ -15,16 +15,18 @@
  *  2. a crash whose transcript is gone is not relaunched as a new conversation, and the seat is
  *     retired;
  *  3. a crash before any transcript was recorded is not relaunched as an empty conversation, and the
- *     seat is retired.
+ *     seat is retired;
+ *  4. a crash whose project folder became writable by its group is refused with the reason of the
+ *     Manager's own rule for local folders, here that it could not prove whose group that is.
  *
  * Run: pnpm smoke:manager-claude-crash-recovery
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registry, type AgentHandle, type AttachSession, type Connector, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
+import { registry, type AgentHandle, type AttachSession, type Connector, type CotalConfig, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
 import { startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { Manager } from "../src/manager.js";
@@ -102,6 +104,8 @@ const handles = new Map<string, CrashHandle>();
   spawn: (name, spec) => { const handle = makeHandle(name, spec); handles.set(name, handle); return handle; },
 };
 (manager as unknown as { ep: unknown }).ep = { ref: () => ({ id: "manager" }), getRoster: () => [], on: () => {}, off: () => {} };
+// The fields every launch of this Manager carries, its rule for a folder the connector trusts included.
+const hostFields = (manager as unknown as { hostLaunchFields(config: CotalConfig, agent: string, share: undefined, harness: object): Partial<LaunchOpts> }).hostLaunchFields({}, "claude", undefined, {});
 type Row = { name: string; restart?: { sessionStatePath?: string; recovering: boolean } };
 const agents = (manager as unknown as { agents: Map<string, Row> }).agents;
 
@@ -109,7 +113,7 @@ const agents = (manager as unknown as { agents: Map<string, Row> }).agents;
 const seat = async (name: string): Promise<{ pinned: string; statePath: string }> => {
   // The seat's id is its wire token, which allows no '-'; its name is what the Manager files it under.
   const id = name.replace(/[^A-Za-z0-9]/g, "_");
-  const opts: LaunchOpts = { space: "smoke", name, id, lifecycleUid: randomUUID().replace(/-/g, ""), workspaceRoot: root, cwd: root, events: false };
+  const opts: LaunchOpts = { ...hostFields, space: "smoke", name, id, lifecycleUid: randomUUID().replace(/-/g, ""), workspaceRoot: root, cwd: root, events: false };
   const spec = claude.buildLaunch(opts);
   const handle = await (manager as unknown as { spawnCustodied(r: unknown, n: string, s: LaunchSpec, c: string, x: undefined, connector: string): Promise<CrashHandle> })
     .spawnCustodied((manager as unknown as { runtime: unknown }).runtime, name, spec, root, undefined, "claude");
@@ -185,6 +189,23 @@ try {
   check("3. a crash before any transcript was recorded is not relaunched as an empty conversation, and the seat is retired (connector launch refusal over a stand-in handle)",
     earlyLaunches.length === 2 && earlyLaunches[1]?.spec === undefined && earlyLaunches[1]?.refused?.includes(early.pinned) === true && !agents.has("crash-early"),
     { launches: earlyLaunches.map((b) => ({ continueSession: b.opts.continueSession, args: b.spec?.args, refused: b.refused })) });
+
+  // 4. the project folder open to its group, on a host whose accounts the Manager cannot read
+  const open = await seat("crash-open");
+  writeTranscript(open.pinned);
+  const tools = join(root, "tools"), path = process.env.PATH;
+  mkdirSync(tools, { mode: 0o700 });
+  writeFileSync(join(tools, "getent"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  process.env.PATH = `${tools}:${path}`;
+  chmodSync(projectDir, 0o775);
+  crash("crash-open");
+  await settle("crash-open");
+  chmodSync(projectDir, 0o700);
+  process.env.PATH = path;
+  const openLaunches = launchesOf("crash-open");
+  check("4. a crash whose project folder its group can write is not relaunched where the Manager's own rule refuses it, and the refusal carries that rule's reason (connector launch refusal over a stand-in handle)",
+    openLaunches.length === 2 && /the project folder is group-writable and the private-group proof is unavailable: (getent passwd failed|\/etc\/nsswitch\.conf)/.test(openLaunches[1]?.refused ?? "") && !agents.has("crash-open"),
+    { launches: openLaunches.map((b) => ({ continueSession: b.opts.continueSession, args: b.spec?.args, refused: b.refused })) });
 } catch (error) {
   check(`scenario threw: ${(error as Error).stack ?? String(error)}`, false);
 } finally {
@@ -193,7 +214,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 4;
+const EXPECTED_CHECKS = 5;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
