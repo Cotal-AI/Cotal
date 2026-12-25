@@ -12,6 +12,7 @@ commands.allow = [
   "app_update_resolve",
   "app_update_service_record",
   "app_version",
+  "cancel_request",
   "daemon_request",
   "desktop_presence",
   "dismiss_presence_offer",

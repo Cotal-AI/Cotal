@@ -636,7 +636,7 @@ if (isWin) {
   eq("I2: surviving descendant terminated after grace when root exited early", terminated2, [501]);
 
   // I3: Capture failure rejects and keeps the root pin so a retry can succeed.
-  let attempts3 = 0;
+  let refused3 = true;
   let rootClosed3 = 0;
   const exited3 = new Set<number>();
   const stopper3 = new WindowsSeatStop(
@@ -644,8 +644,7 @@ if (isWin) {
     () => ({
       pinProcess: (): Win32ProcessPin => ({ token: "tok-700", exited: () => exited3.has(700), close: () => { rootClosed3++; } }),
       processTree: () => {
-        attempts3++;
-        if (attempts3 === 1) throw new Error("OpenProcess tree descendant failed (Windows error 5)");
+        if (refused3) throw new Error("OpenProcess tree descendant failed (Windows error 5)");
         return [{ pid: 700, token: "tok-700", exited: () => exited3.has(700), terminate: () => { exited3.add(700); }, close: () => {} }];
       },
     }),
@@ -658,6 +657,7 @@ if (isWin) {
   }
   check("I3: capture refusal rejects loud", /OpenProcess tree descendant failed/.test(err3));
   eq("I3: root pin retained after failed stop for retry", rootClosed3, 0);
+  refused3 = false;
   await stopper3.stop(0, 500, async () => {});
   eq("I3: retry succeeds and closes root pin", rootClosed3, 1);
 
@@ -684,6 +684,50 @@ if (isWin) {
   }
   check("I4: exit before PID pin fails closed", /exited before its launch process identity could be pinned/.test(err4));
   eq("I4: late PID is never opened after exit", pinCalled4, false);
+
+  // I5: A tree that changes while it is read is read again within the same stop.
+  let captures5 = 0;
+  const terminated5: number[] = [];
+  const exited5 = new Set<number>();
+  const stopper5 = new WindowsSeatStop(
+    () => 800,
+    () => ({
+      pinProcess: (): Win32ProcessPin => ({ token: "tok-800", exited: () => exited5.has(800), close: () => {} }),
+      processTree: () => {
+        if (++captures5 < 3) throw new Error("process tree changed during capture failed (Windows error 13)");
+        return [800, 801].map((pid) => ({ pid, token: `tok-${pid}`, exited: () => exited5.has(pid), terminate: () => { terminated5.push(pid); exited5.add(pid); }, close: () => {} }));
+      },
+    }),
+  );
+  await stopper5.stop(0, 1000, async () => {});
+  eq("I5: a changing tree is read again until one reading holds", captures5, 3);
+  eq("I5: the reading that held is the one ended", terminated5, [801, 800]);
+
+  // I6: Windows refuses to end a process that is already ending. The others are still ended, and only one that stays fails the stop.
+  const exited6 = new Set<number>();
+  let stays = false;
+  const stopper6 = () => new WindowsSeatStop(
+    () => 900,
+    () => ({
+      pinProcess: (): Win32ProcessPin => ({ token: "tok-900", exited: () => exited6.has(900), close: () => {} }),
+      processTree: () => [900, 901, 902].map((pid) => ({
+        pid, token: `tok-${pid}`, exited: () => exited6.has(pid), close: () => {},
+        terminate: () => {
+          if (pid !== 901) { exited6.add(pid); return; }
+          if (!stays) setTimeout(() => exited6.add(901), 30);
+          throw new Error("TerminateProcess retained tree member failed (Windows error 5)");
+        },
+      })),
+    }),
+  );
+  await stopper6().stop(0, 1000, async () => {});
+  eq("I6: a process that was already ending does not fail the stop, and the rest is ended", [...exited6].sort(), [900, 901, 902]);
+  exited6.clear();
+  stays = true;
+  let err6 = "";
+  await stopper6().stop(0, 200, async () => {}).catch((error: Error) => { err6 = error.message; });
+  check("I6: one that stays is reported with what Windows said", /TerminateProcess retained tree member failed/.test(err6));
+  eq("I6: and the others were ended all the same", [...exited6].sort(), [900, 902]);
 }
 
 for (const dir of controlDirs) rmSync(dir, { recursive: true, force: true });
