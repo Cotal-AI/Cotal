@@ -415,12 +415,13 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
         if (restart.ok || blocked?.blockedOp !== "retirement" || blocked.remedy !== "retry") break;
       }
     }
-    const relaunched = restart?.ok === true && await until(() => mesh.peer.getRoster().some((row) => {
+    const receiptUid = restart?.ok === true ? (restart.data as { lifecycleUid?: unknown } | undefined)?.lifecycleUid : undefined;
+    const relaunched = typeof receiptUid === "string" && await until(() => mesh.peer.getRoster().some((row) => {
       const runtimeId = row.runtime?.id;
-      return row.card.name === seat && row.lifecycleUid !== heldRow?.lifecycleUid && row.status === "idle"
+      return row.card.name === seat && row.lifecycleUid === receiptUid && row.status === "idle"
         && beforeRuntime !== undefined && runtimeId !== undefined && runtimeId !== beforeRuntime;
     }), 40_000);
-    const freshRow = mesh.peer.getRoster().find((row) => row.card.name === seat && row.lifecycleUid !== heldRow?.lifecycleUid
+    const freshRow = mesh.peer.getRoster().find((row) => row.card.name === seat && row.lifecycleUid === receiptUid
       && row.status === "idle" && beforeRuntime !== undefined && row.runtime?.id !== undefined && row.runtime.id !== beforeRuntime);
     const namedRows = mesh.peer.getRoster().filter((row) => row.card.name === seat);
     const statuses = [...new Set(namedRows.map((row) => row.status))].sort();
@@ -436,7 +437,7 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
         blockedOp: restartBlocked?.blockedOp ?? "none", remedy: restartBlocked?.remedy ?? "none", restartTries,
         firstCode, firstBlockedOp, firstRemedy, retirementRefusals,
         exitProved, slotRemoved, rows: namedRows.length, statuses: statuses.join(","), runtimes: runtimeIds.size,
-        hasChangedRuntime, runtimeDefined: freshRuntime !== undefined,
+        hasChangedRuntime, receiptUid: typeof receiptUid === "string", runtimeDefined: freshRuntime !== undefined,
         runtimeChanged: beforeRuntime !== undefined && freshRuntime !== undefined && freshRuntime !== beforeRuntime });
     observed(`${label}: relaunched runtime ran a fresh turn`, relaunchedObserved === true ? worked : undefined,
       { freshWork: worked });
