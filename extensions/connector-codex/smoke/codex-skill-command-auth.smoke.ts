@@ -714,7 +714,9 @@ try {
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
     check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
     const ordinaryRestartPermissionWindow = async () => {
+      const beforeRow = webEp.getRoster().find((row) => row.card.id === `${A}.cody`);
       const approvalBefore = opt(await optionsNow(), "approval-policy")?.value;
+      const hostAt = hostOut.join("").length;
       writeFileSync(`${fakeLog}.hold-mcp-ready`, "");
       writeFileSync(`${fakeLog}.hold-permission-write`, "");
       const releaseReady = setTimeout(() => rmSync(`${fakeLog}.hold-mcp-ready`, { force: true }), 12_000);
@@ -732,8 +734,13 @@ try {
         writeDuring = call("set-option", { id: "approval-policy", value: "never" });
         writeSent = await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "never"), 5_000);
         concurrentOptions = await call("options");
-        otherWrite = await call("set-option", { id: "sandbox", value: "read-only" });
+        otherWrite = call("set-option", { id: "sandbox", value: "workspace-write" });
+        await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && same(entry.params?.sandboxPolicy, { type: "workspaceWrite" })), 5_000);
       }
+      const heldReason = (answer: Awaited<ReturnType<typeof call>> | undefined) => answer?.ok === true && !answer.value.ok
+        && answer.value.error.message.includes("this Codex runtime is held because a permission write has no definitive answer");
+      const optionsHeld = heldReason(concurrentOptions);
+      const otherWriteHeld = heldReason(otherWrite);
       const traceBeforeLift = fakeEntries().slice(at).filter((entry) => entry.method !== undefined).map((entry) => ({ method: entry.method,
         ...(entry.params?.approvalPolicy !== undefined ? { approval: String(entry.params.approvalPolicy) } : {}),
         ...(entry.params?.sandboxPolicy !== undefined ? { sandbox: String((entry.params.sandboxPolicy as { type?: unknown }).type ?? "none") } : {}) }));
@@ -749,8 +756,15 @@ try {
       const during = webEp.getRoster().find((row) => row.card.id === `${A}.cody`);
       rmSync(`${fakeLog}.hold-permission-write`, { force: true });
       const writeAnswer = writeDuring ? await writeDuring : undefined;
-      const completed = await until(() => webEp.getRoster().some((row) => row.card.id === `${A}.cody` && row.status === "idle"), 20_000);
+      const writeDuringUnknown = writeAnswer !== undefined && verdict(writeAnswer) === "internal/unknown";
+      const restartLine = await until(() => hostOut.join("").slice(hostAt).includes("app-server restarted — thread"), 20_000);
+      const completed = restartLine && await until(() => webEp.getRoster().some((row) => row.card.id === `${A}.cody` && row.status === "idle"), 20_000);
       const after = webEp.getRoster().find((row) => row.card.id === `${A}.cody`);
+      const sameRow = beforeRow !== undefined && after?.card.id === beforeRow.card.id && after.lifecycleUid === beforeRow.lifecycleUid;
+      const settingsAfter = completed && sameRow ? await call("options") : undefined;
+      const freshMarker = `permission-restart-fresh-${randomUUID().slice(0, 8)}`;
+      const freshTurnAnswer = settingsAfter && verdict(settingsAfter) === "ok" ? await call("turn", { text: freshMarker }) : undefined;
+      const freshTurnStarted = freshTurnAnswer !== undefined && await until(() => fakeTurns().some((turn) => JSON.stringify(turn.input).includes(freshMarker)), 10_000);
       const traceFinal = fakeEntries().slice(at).filter((entry) => entry.method !== undefined).map((entry) => ({ method: entry.method,
         ...(entry.params?.approvalPolicy !== undefined ? { approval: String(entry.params.approvalPolicy) } : {}),
         ...(entry.params?.sandboxPolicy !== undefined ? { sandbox: String((entry.params.sandboxPolicy as { type?: unknown }).type ?? "none") } : {}) }));
@@ -758,18 +772,20 @@ try {
       check("an ordinary restart serves permission operations while one write is in flight and republishes capabilities after recovery",
         approvalBefore === "on-request" && resumed && replacementLive && writeSent
         && approvalWrites.filter((entry) => entry.params?.approvalPolicy === "never").length === 1
-        && optionsDuring !== undefined && verdict(optionsDuring) === "ok"
+        && optionsDuring !== undefined && verdict(optionsDuring) === "ok" && !optionsHeld
         && concurrentOptions !== undefined && verdict(concurrentOptions) === "ok"
-        && otherWrite !== undefined && verdict(otherWrite) === "ok"
-        && during?.condition === undefined && completed && after?.status === "idle"
+        && otherWrite !== undefined && verdict(otherWrite) === "ok" && !otherWriteHeld
+        && writeDuringUnknown && during?.condition === undefined && restartLine && completed && sameRow && after?.status === "idle"
         && after.agentEndpoint?.options === true && after.agentEndpoint?.setOption === true
         && after.agentEndpoint?.turn === true && after.agentEndpoint?.interrupt === true
-        && after.options !== undefined,
+        && after.options !== undefined && settingsAfter !== undefined && verdict(settingsAfter) === "ok"
+        && freshTurnAnswer !== undefined && verdict(freshTurnAnswer) === "ok" && freshTurnStarted,
         { approvalBefore, approvalWrites: approvalWrites.length, resumed, replacementLive, writeSent,
           traceBeforeLift, traceFinal, optionsDuring: optionsDuring ? verdict(optionsDuring) : "not-called",
-          writeDuring: writeAnswer ? verdict(writeAnswer) : "not-called",
-          options: concurrentOptions ? verdict(concurrentOptions) : "not-called", otherWrite: otherWrite ? verdict(otherWrite) : "not-called",
-          condition: during?.condition, completed, endpoint: after?.agentEndpoint, presenceOptions: after?.options !== undefined });
+          writeDuringUnknown,
+          optionsHeld, otherWriteHeld, restartLine, completed, sameRow,
+          settingsAfter: settingsAfter ? verdict(settingsAfter) : "not-called", freshTurnStarted,
+          condition: during?.condition, endpoint: after?.agentEndpoint, presenceOptions: after?.options !== undefined });
     };
     const badPermissionsAt = updates().length;
     const badPermissions = await run({ target: "command", name: "permissions", args: "anything everywhere" });
