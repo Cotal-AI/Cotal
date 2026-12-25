@@ -1346,16 +1346,23 @@ try {
           read = row ? await readOption(mesh, row, "approval-policy") : { verdict: "unreadable" };
         }
         const providerWritesBefore = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
+        const restartAt = journal().length;
         writeFileSync(childFinalizeRelease, "");
-        const providerReady = await until(() => rosterRow(mesh, seat)?.status === "idle"
-          && journal().slice(providerAt).some((entry) => entry.ev === "connected"), 20_000);
+        const providerReady = await until(() => {
+          const tail = journal().slice(restartAt);
+          return rosterRow(mesh, seat)?.status === "idle"
+            && tail.some((entry) => entry.ev === "connected")
+            && tail.some((entry) => entry.ev === "recv" && (entry.method === "thread/start" || entry.method === "thread/resume"));
+        }, 20_000);
         const providerWritesAfter = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
         return { route, hostSocketClosed, hostSocketCloseCount, finalizationDeferred, hostFinalizeCount, threadPresent, answer,
           readVerdict: read.verdict, settingPresent: read.present === true, unsettled: read.unsettled !== undefined,
           providerWritesBefore, providerReady, providerWritesAfter };
       };
       const setOptionResult = await observeNoSend("set-option");
-      const permissionsResult = await observeNoSend("permissions");
+      const permissionsResult = setOptionResult.providerReady
+        ? await observeNoSend("permissions")
+        : { route: "permissions", reached: false };
       console.log(`OBS F1-bundled-deferred-finalization-no-send ${JSON.stringify({ setOptionResult, permissionsResult })}`);
     } else {
 
