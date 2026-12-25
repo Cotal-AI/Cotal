@@ -227,7 +227,7 @@ try {
       rmSync(plugin, { force: true });
       writeJson(cursor, { nonce: "old", package: "opencode", packages, phase: "add" });
       const checked = cotal(cfg, ["ext", "seed", "--repair"]);
-      check(`a set cursor that contradicts itself (${JSON.stringify(packages)}) is repaired as a damaged one`, checked.status === 0 && existsSync(plugin) && !existsSync(cursor), checked);
+      check(`a set cursor that contradicts itself (${JSON.stringify(packages)}) is repaired as a damaged one`, checked.stderr.includes("quarantined a corrupt seed cursor") && checked.status === 0 && existsSync(plugin) && !existsSync(cursor), checked);
     }
   }
 } finally {

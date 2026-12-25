@@ -17,16 +17,16 @@
     {
       "name": "the entry is validated after the cursor is written",
       "file": "implementations/cli/src/seed/reconcile.ts",
-      "find": "    selfArgv();\n    console.error(c.dim(`Reconciling built-in ${name}@${generation}`));\n    writeCursor({ nonce, package: name, packages: [...staged.map((entry) => entry.name), name], phase: \"copy\" });\n    const spec = stageSeedPayload(generation, name, { force, quiet: quietFirstUse });\n",
-      "replace": "    console.error(c.dim(`Reconciling built-in ${name}@${generation}`));\n    writeCursor({ nonce, package: name, packages: [...staged.map((entry) => entry.name), name], phase: \"copy\" });\n    selfArgv();\n    const spec = stageSeedPayload(generation, name, { force, quiet: quietFirstUse });\n",
+      "find": "    selfArgv();\n    console.error(c.dim(`Reconciling built-in ${name}@${generation}`));\n    journal(name, \"copy\");\n    const spec = stageSeedPayload(generation, name, { force, quiet: quietFirstUse });\n",
+      "replace": "    console.error(c.dim(`Reconciling built-in ${name}@${generation}`));\n    journal(name, \"copy\");\n    selfArgv();\n    const spec = stageSeedPayload(generation, name, { force, quiet: quietFirstUse });\n",
       "cell": "re-exec refused: no crash cursor is left for the next boot",
       "expectRed": "re-exec refused: no crash cursor is left for the next boot"
     },
     {
       "name": "the entry is validated after the payload is staged",
       "file": "implementations/cli/src/seed/reconcile.ts",
-      "find": "    selfArgv();\n    console.error(c.dim(`Reconciling built-in ${name}@${generation}`));\n    writeCursor({ nonce, package: name, packages: [...staged.map((entry) => entry.name), name], phase: \"copy\" });\n    const spec = stageSeedPayload(generation, name, { force, quiet: quietFirstUse });\n",
-      "replace": "    console.error(c.dim(`Reconciling built-in ${name}@${generation}`));\n    writeCursor({ nonce, package: name, packages: [...staged.map((entry) => entry.name), name], phase: \"copy\" });\n    const spec = stageSeedPayload(generation, name, { force, quiet: quietFirstUse });\n    selfArgv();\n",
+      "find": "    selfArgv();\n    console.error(c.dim(`Reconciling built-in ${name}@${generation}`));\n    journal(name, \"copy\");\n    const spec = stageSeedPayload(generation, name, { force, quiet: quietFirstUse });\n",
+      "replace": "    console.error(c.dim(`Reconciling built-in ${name}@${generation}`));\n    journal(name, \"copy\");\n    const spec = stageSeedPayload(generation, name, { force, quiet: quietFirstUse });\n    selfArgv();\n",
       "cell": "re-exec refused: no payload was staged",
       "expectRed": "re-exec refused: no payload was staged"
     }

@@ -16,7 +16,7 @@ import { readUpdatePending } from "../lib/update-pending.js";
 import { offlineRemovalNeedsCache } from "../lib/extension-remove-cache.js";
 import { leaveOutUnusedPrograms } from "../lib/unused-programs.js";
 import { assertSeedRemovalIdle, runSeed } from "../seed/reconcile.js";
-import { assertStageVerifier, stageExtensions } from "../lib/extension-stage.js";
+import { assertStageVerifier, refuseLinkedExtensions, stageExtensions } from "../lib/extension-stage.js";
 import { connectorConfigDir, connectorInventoryOrigin, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, startUpdatePart, withConnectorWrite } from "@cotal-ai/workspace";
 import { extensionInventoryNote } from "../lib/version.js";
 import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, ExtensionLoadError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
@@ -265,6 +265,7 @@ async function addExtensionOnCopy(spec: string, expectedPkg: string | undefined,
   const releaseMutation = claimExtensionMutation(borrowMutation ? { borrowUpdateParent: process.ppid } : {});
   try {
     if (expectedPkg !== undefined) {
+      refuseLinkedExtensions();
       mkdirSync(dir, { recursive: true, mode: 0o755 });
       if (!existsSync(join(dir, "package.json"))) {
         // `wx`: a dangling link at the name passes the check above, and must not be followed.
