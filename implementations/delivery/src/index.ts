@@ -105,7 +105,8 @@ const commands = deliveryCommands.map((command): Command => command === intake ?
 const daemonDeliver = deliveryCommands.find((command) => command.name === "__daemon-deliver")!;
 const deliver = deprecatedDaemonEntry("deliver", daemonDeliver, (args) => args.positionals[0] === "pending" ? "deliver pending" : "deliver");
 // The binary can load `service-adapter.ts` first and this module later. The entries registered then are these same
-// objects and stay as they are. One batch holds all others, so a refused name leaves none of them behind.
+// objects and stay as they are. One batch holds the others named here, so a name that is taken leaves none of
+// those behind. The artifact store registers itself when its module loads, before this batch.
 const registered = new Set<Extension>(registry.all());
 registry.register(...[...commands, deliver, nativeIntake, feedbackIntakePreset, feedbackIntakeProcess, nativeDeliveryCommand, deliveryPreset, deliveryService].filter((entry) => !registered.has(entry)));
 

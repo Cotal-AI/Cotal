@@ -197,16 +197,25 @@ check("the adapters a repeated command loads register every process row and pres
   allRows.includes("local-process delivery") && JSON.stringify(repeatedRows) === JSON.stringify(allRows), { allRows, repeatedRows });
 
 // The binary imports the small entry point first and the package's own later. A composition imports only the package's own.
-for (const [pkg, small, taken, own] of [
-  ["@cotal-ai/cli", "@cotal-ai/cli/repeated", "status", ["command who", "command up", "local-process nats", "local-process manager", "local-process auth"]],
-  ["@cotal-ai/delivery", "@cotal-ai/delivery/service-adapter", "pending", ["command deliver", "command __service-delivery", "local-process delivery", "service-preset delivery", "service-preset feedback-intake"]],
+for (const [pkg, small, own] of [
+  ["@cotal-ai/cli", "@cotal-ai/cli/repeated", ["command who", "command up", "local-process nats", "local-process manager", "local-process auth"]],
+  ["@cotal-ai/delivery", "@cotal-ai/delivery/service-adapter", ["command deliver", "command __service-delivery", "local-process delivery", "service-preset delivery", "service-preset feedback-intake"]],
 ] as const) {
   const alone = registered([pkg]);
   check(`${pkg} after ${small} registers the same entries as ${pkg} alone`, own.every((line) => alone.includes(line)) && JSON.stringify(registered([small, pkg])) === JSON.stringify(alone),
     { missing: own.filter((line) => !alone.includes(line)), alone: alone.length });
-  const refused = registered([pkg], taken);
-  check(`${pkg} is refused where ${taken} is taken, and leaves none of its batch behind`, refused[0] === `extension already registered: command:${taken}` && refused.includes(`command ${taken}`) && !own.some((line) => refused.includes(line)),
-    { refused: refused.slice(0, 20) });
+}
+// What stays after a refusal: only what modules of the package register for themselves when they load.
+const loading = ["command __service-exec-endpoint", "local-process exec-endpoint-service", "local-process nats-broker", "service-preset broker", "service-preset exec-endpoint", "space-catalog-consumer workspace"];
+for (const [entry, taken, before] of [
+  ["@cotal-ai/cli", "status", [...loading, "command __service-unit"]],
+  ["@cotal-ai/cli/repeated", "who", loading],
+  ["@cotal-ai/delivery", "pending", ["artifact-store jetstream"]],
+  ["@cotal-ai/delivery/service-adapter", "__service-delivery", []],
+] as const) {
+  const [message, ...left] = registered([entry], taken);
+  check(`${entry} is refused where ${taken} is taken, and leaves none of its batch behind`,
+    message === `extension already registered: command:${taken}` && JSON.stringify(left) === JSON.stringify([...before, `command ${taken}`].sort()), { message, left: left.slice(0, 20) });
 }
 
 finish();
