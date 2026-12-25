@@ -2,7 +2,7 @@
  *  bridge the way the app does: one request on its input, then the line `{"cancel":true}`. The makers' installers are held stand-ins.
  *  Run: tsx bin/smoke/daemon-agent-app-cancel.smoke.ts */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -20,7 +20,7 @@ if (!["zsh", "bash"].includes(shell)) skipSuite(`daemon-agent-app-cancel: the lo
 const { check, finish } = createSuite();
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
 const root = mkdtempSync(join(realpathSync(tmpdir()), "app-cancel-"));
-const dirs = { home: "home", cotal: "cotal", config: "config", native: "native", cache: "cache", data: "data", state: "state", installers: "installers", sys: "sys" };
+const dirs = { home: "home", cotal: "cotal", config: "config", native: "native", cache: "cache", data: "data", state: "state", installers: "installers", sys: "sys", node: "node" };
 const at = (name: keyof typeof dirs, ...rest: string[]) => join(root, dirs[name], ...rest);
 for (const name of Object.keys(dirs) as (keyof typeof dirs)[]) mkdirSync(at(name), { mode: 0o700 });
 if (process.platform === "darwin") mkdirSync(at("home", "Library"), { mode: 0o700 });
@@ -29,6 +29,9 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "rm", "env", "
   const found = ["/bin", "/usr/bin"].map(dir => join(dir, tool)).find(existsSync);
   if (found) symlinkSync(found, at("sys", tool));
 }
+// The bridge also looks for apps in its own Node's folder, so Node runs from a folder that holds nothing else.
+const node = at("node", "node");
+copyFileSync(process.execPath, node); chmodSync(node, 0o700);
 const env: NodeJS.ProcessEnv = {
   HOME: at("home"), COTAL_HOME: at("cotal"), XDG_CONFIG_HOME: at("config"), XDG_RUNTIME_DIR: runtime, XDG_CACHE_HOME: at("cache"), XDG_DATA_HOME: at("data"),
   XDG_STATE_HOME: at("state"), PATH: `${at("native")}:${at("sys")}`, TMPDIR: tmpdir(), LANG: "C.UTF-8", USER: userInfo().username, LOGNAME: userInfo().username,
@@ -70,7 +73,7 @@ const STOP = '{"cancel":true}\n';
 
 /** One desktop request. `then` is written with the request, in the same chunk; the input stays open unless `end` is set. */
 function start(body: Record<string, unknown>, { then = "", end = false } = {}) {
-  const child = spawn(process.execPath, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(env), cwd: root, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(env), cwd: root, stdio: ["pipe", "pipe", "pipe"] });
   let out = "", err = "";
   child.stdout.on("data", (chunk: Buffer) => { out += chunk; });
   child.stderr.on("data", (chunk: Buffer) => { err += chunk; });

@@ -236,13 +236,14 @@ async function selectRunningAgent(local: Live | undefined, lifecycleUid: string)
     throw new CommandFailure("refused", "TARGET_NOT_FOUND", "The selected local agent is no longer running.");
   if (local.child !== child || local.stopping || local.view.instanceId !== instanceId)
     throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "The local Manager changed before the action could start.");
-  return { local, child, instanceId, name: selected.name, expectedTarget: { id: selected.id, lifecycleUid } };
+  return { local, child, instanceId, name: selected.name, terminal: selected.terminal, expectedTarget: { id: selected.id, lifecycleUid } };
 }
 
-function hostedAgentActions(home: string, live: ReadonlyMap<string, Live>) {
+export function hostedAgentActions(home: string, live: ReadonlyMap<string, Live>) {
   return {
     async terminalAgent(space: string, lifecycleUid: string): Promise<{ argv: string[] }> {
-      const { name, instanceId } = await selectRunningAgent(live.get(space), lifecycleUid);
+      const { name, instanceId, terminal } = await selectRunningAgent(live.get(space), lifecycleUid);
+      if (terminal === false) throw new CommandFailure("refused", "UNSUPPORTED", `${name} runs without a terminal, so there is none to open. Work with it in the dashboard.`);
       const argv = daemonArgv();
       return { argv: [argv[0]!, argv.at(-1)!, "attach", name, "--on", instanceId, "--space", space] };
     },

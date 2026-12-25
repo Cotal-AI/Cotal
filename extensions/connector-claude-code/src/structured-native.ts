@@ -3,7 +3,7 @@ import { AGENT_NATIVE_COUNT_MAX, type NativeActionName, type NativeKind, type Na
 import { NativeRefused, type NativeDispatcher, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";
 import type { AskClaude } from "./claude-initialize.js";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
-import { readMode } from "./structured-commands.js";
+import { readMode } from "./structured-launch.js";
 import type { structuredExtensions } from "./structured-extensions.js";
 import { claudeHookRows, claudeRuleRows } from "./structured-policy-rows.js";
 import type { StructuredSessionReads } from "./structured-session-reads.js";
@@ -201,7 +201,7 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
         commit = () => { mcpIds = next; savedIds = nextSaved; };
         break;
       }
-      case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), permissionMode(), salt); break;
+      case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), await permissionMode(), salt); break;
       case "rules": items = claudeRuleRows(await ask({ subtype: "list_permission_rules" }), (key) => rowId(salt, "rules", key)); break;
       case "hooks": items = claudeHookRows(await ask({ subtype: "get_hooks_listing" }), (key) => rowId(salt, "hooks", key)); break;
       case "extensions": {
