@@ -220,6 +220,10 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
   const sentRuns = new CodexSentRuns((id, run) => agent.reportSentRun(id, run));
   if (handoff) sentRuns.restoreHandoff(handoff.sentRuns);
   let events: ReturnType<typeof createEventController> | undefined;
+  // A current host exposes its close-time decision. An older host has no reader, so its worker
+  // retains the pre-decision behavior and does not infer a hold from driver state.
+  let permissionRecoveryHeld = surface.isPermissionRecoveryHeld?.() === true;
+  const recoveryHeld = () => surface.isPermissionRecoveryHeld?.() === true || permissionRecoveryHeld;
 
   const commands = codexCommands(
     () => driver,
@@ -229,10 +233,20 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
     () => (tui.attached ? "a Codex TUI is attached to this thread, and a turn it starts would be replaced by the compaction; use /compact in the TUI" : undefined),
     () => tui.attached,
     (model, variant) => agent.showModelSwitch(model, variant).catch((e: Error) => surface.log(`model command: presence does not show ${model} yet: ${e.message}`)),
+    () => recoveryHeld() ? "this Codex runtime is held because a permission write has no definitive answer" : undefined,
   );
   // The mesh endpoint survives app-server replacement. Its steer description may change twice.
   let refreshCommands: (() => void) | undefined;
   commands.watch = changed => { refreshCommands = changed; };
+  const stopRecoveryWatch = surface.watchPermissionRecoveryHeld?.((held) => {
+    permissionRecoveryHeld = held;
+    refreshCommands?.();
+    if (held) void (async () => {
+      await presence.safeStatus("waiting", "permission recovery required", true);
+      await presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
+        message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
+    })();
+  });
   const agent = new MeshAgent(config, undefined, {
     writeDiagnostic: surface.writeLogLine,
     commands,
@@ -255,6 +269,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
   agent.on("mention-wake", (item: InboxItem) => turnLoop.noteMentionWake(item));
   agent.on("wake", () => { if (!driver.busy) void turnLoop.drive(); });
   agent.on("command", () => void turnLoop.drive());
+  agent.on("option-pending", () => surface.onLatchCleared());
 
   let agentStart: Promise<void> | undefined;
   let quiesceInProgress = false;
@@ -323,22 +338,39 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
       else if (agent.pendingWake() > 0 || agent.queuedCommands > 0) void turnLoop.drive();
     },
     onAppServerClosed(): void {
+      permissionRecoveryHeld = surface.isPermissionRecoveryHeld?.() === true;
       refreshCommands?.();
       turnLoop.resetForCrash();
       events.abandonForCrash();
-      void presence.safeStatus("waiting", "restarting codex");
+      if (permissionRecoveryHeld) {
+        void (async () => {
+          await presence.safeStatus("waiting", "permission recovery required");
+          await presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
+            message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
+        })();
+      } else void presence.safeStatus("waiting", "restarting codex");
     },
     async onAppServerRestarted(_threadId: string, gen: number): Promise<void> {
       await presence.safeStatus("idle");
-      if (!superseded(gen)) turnLoop.resume();
+      if (!superseded(gen)) {
+        refreshCommands?.();
+        turnLoop.resume();
+      }
     },
     hasPendingPrompts: () => prompts.pending === true,
     hasEmptyIdSurfaced: () => turnLoop.hasEmptyIdSurfaced(),
     hasOutstandingCommandWork: () => turnLoop.hasOutstandingCommandWork(),
-    hasQueuedCommandsOrQuiesce: () => agent.queuedCommands > 0 || turnLoop.isBusy() || agent.quiesced || quiesceInProgress,
-    beginSwapDrain: () => turnLoop.beginSwapDrain(),
-    cancelSwapDrain: () => turnLoop.cancelSwapDrain(),
+    hasQueuedCommandsOrQuiesce: () => agent.queuedCommands > 0 || agent.hasPendingOptionWrite || turnLoop.isBusy() || agent.quiesced || quiesceInProgress,
+    async beginSwapDrain(): Promise<void> {
+      await turnLoop.beginSwapDrain();
+      agent.pauseOptionAdmissions();
+    },
+    cancelSwapDrain(): void {
+      agent.resumeOptionAdmissions();
+      turnLoop.cancelSwapDrain();
+    },
     async suspendForHandoff(): Promise<CodexHandoffState> {
+      stopRecoveryWatch?.();
       detachDriver();
       const eventState = await events.exportForSwap();
       const turnState = turnLoop.exportState();
@@ -353,12 +385,18 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
       await agent.waitUntilAgentEndpoint(MESH_READY_TIMEOUT_MS);
       if (driver.model) await agent.setModel(driver.model, config.variant).catch(() => {});
       if (handoff) await events.reopenFromHandoff(handoff.events);
-      await presence.safeStatus(driver.busy ? "working" : "idle");
+      permissionRecoveryHeld = recoveryHeld();
+      refreshCommands?.();
+      if (permissionRecoveryHeld) {
+        await presence.safeStatus("waiting", "permission recovery required", true);
+        await presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
+          message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
+      } else await presence.safeStatus(driver.busy ? "working" : "idle");
     },
-    resumeAfterSwap(): void { turnLoop.resumeAfterSwap(); },
-    async abortSwap(): Promise<void> { detachDriver(); await agent.suspendForHandoff().catch(() => {}); },
+    resumeAfterSwap(): void { agent.resumeOptionAdmissions(); turnLoop.resumeAfterSwap(); },
+    async abortSwap(): Promise<void> { stopRecoveryWatch?.(); detachDriver(); await agent.suspendForHandoff().catch(() => {}); },
     async shutdownDrain(): Promise<void> { turnLoop.clearErrorRetry(); await events.shutdownDrain(); },
-    async stopAgent(): Promise<void> { await presence.safeStatus("offline"); await agent.stop(); },
-    detachDriver,
+    async stopAgent(): Promise<void> { stopRecoveryWatch?.(); await presence.safeStatus("offline"); await agent.stop(); },
+    detachDriver(): void { stopRecoveryWatch?.(); detachDriver(); },
   };
 }

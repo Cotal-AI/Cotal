@@ -18,7 +18,7 @@
 // websocket at all, they are fetched over the loopback HTTP endpoint named in its own
 // `-c mcp_servers.cotal.url` with the bearer token from its env. That is what makes the
 // smoke exercise the same path a TUI-initiated turn takes.
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -268,6 +268,24 @@ const serverRequest = (method, params) =>
 
 const SETTINGS_HOLD = process.env.FAKE_CODEX_SETTINGS_HOLD;
 const SETTINGS_APPLIED = process.env.FAKE_CODEX_SETTINGS_APPLIED;
+const STARTUP_HOLD = process.env.FAKE_CODEX_STARTUP_HOLD;
+const CRASH_NOW = process.env.FAKE_CODEX_CRASH_NOW;
+const CLOSE_SOCKET = process.env.FAKE_CODEX_CLOSE_SOCKET;
+journal({ ev: "observationSwitches", startupHold: STARTUP_HOLD !== undefined, crashNow: CRASH_NOW !== undefined });
+if (STARTUP_HOLD) writeFileSync(`${STARTUP_HOLD}.entered`, "");
+while (STARTUP_HOLD && existsSync(STARTUP_HOLD)) await new Promise((resolve) => setTimeout(resolve, 25));
+if (CRASH_NOW) setInterval(() => {
+  if (!existsSync(CRASH_NOW)) return;
+  rmSync(CRASH_NOW, { force: true });
+  journal({ ev: "crashNow" });
+  process.exit(3);
+}, 25).unref();
+if (CLOSE_SOCKET) setInterval(() => {
+  if (!existsSync(CLOSE_SOCKET) || !sock) return;
+  rmSync(CLOSE_SOCKET, { force: true });
+  journal({ ev: "socketClosed" });
+  sock.close();
+}, 25).unref();
 const listedModel = (name, effort = "high") => ({
   id: name, model: name, displayName: name, description: "", hidden: false, isDefault: name === "fake-model",
   supportedReasoningEfforts: ["low", "medium", "high"].map((reasoningEffort) => ({ reasoningEffort, description: reasoningEffort })),
@@ -275,10 +293,28 @@ const listedModel = (name, effort = "high") => ({
 });
 
 function updateSettings(id, params) {
+  const diePermission = process.env.FAKE_CODEX_DIE_PERMISSION ?? (logPath ? `${logPath}.die-permission` : undefined);
+  const diePermissionAfterBound = process.env.FAKE_CODEX_DIE_PERMISSION_AFTER_BOUND ?? (logPath ? `${logPath}.die-permission-after-bound` : undefined);
+  if ((params?.approvalPolicy !== undefined || params?.sandboxPolicy !== undefined) && diePermission && existsSync(diePermission)) {
+    rmSync(diePermission, { force: true });
+    journal({ ev: "diedPermission", params });
+    process.exit(3);
+  }
+  if ((params?.approvalPolicy !== undefined || params?.sandboxPolicy !== undefined) && diePermissionAfterBound && existsSync(diePermissionAfterBound)) {
+    rmSync(diePermissionAfterBound, { force: true });
+    const late = setTimeout(() => { journal({ ev: "diedPermissionAfterBound", params }); process.exit(3); }, 10_500);
+    late.unref(); return;
+  }
   if (SETTINGS_APPLIED) writeFileSync(SETTINGS_APPLIED, JSON.stringify(params ?? {}));
   const answer = () => {
+    journal({ ev: "settingsReply", params });
     reply(id, {});
-    notify("thread/settings/updated", { threadId: THREAD, threadSettings: { model: params?.model ?? "fake-model", effort: params?.effort ?? null } });
+    journal({ ev: "settingsNotify", params });
+    notify("thread/settings/updated", { threadId: THREAD, threadSettings: {
+      model: params?.model ?? "fake-model", effort: params?.effort ?? null,
+      ...(params?.approvalPolicy !== undefined ? { approvalPolicy: params.approvalPolicy } : {}),
+      ...(params?.sandboxPolicy !== undefined ? { sandboxPolicy: params.sandboxPolicy } : {}),
+    } });
   };
   if (!SETTINGS_HOLD || !existsSync(SETTINGS_HOLD)) return answer();
   const wait = setInterval(() => {
@@ -720,7 +756,9 @@ function onChunk(d) {
           break;
         }
         // A resumed thread starts its MCP servers with the new app-server's configuration.
-        reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model" });
+        reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model",
+          approvalPolicy: params?.approvalPolicy ?? "never",
+          sandbox: { type: ({ "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" })[params?.sandbox] ?? "workspaceWrite" } });
         notify("mcpServer/startupStatus/updated", { threadId: THREAD, name: "cotal", status: "ready", error: null });
         if (process.env.FAKE_CODEX_DIE_ALWAYS === "1") setTimeout(() => process.exit(4), 150);
         break;
@@ -733,7 +771,9 @@ function onChunk(d) {
         }
         break;
       case "thread/start":
-        reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model" });
+        reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model",
+          approvalPolicy: params?.approvalPolicy ?? "never",
+          sandbox: { type: ({ "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" })[params?.sandbox] ?? "workspaceWrite" } });
         notify("thread/started", { thread: { id: THREAD } });
         // Real codex reports each configured MCP server's startup here. The host gates presence
         // on the cotal server reaching `ready`, so a peer never advertises online without its

@@ -169,6 +169,8 @@ export async function runCodexHost(): Promise<void> {
   let activeWorker!: CodexWorkerHandle;
   let swapCoordinator: ReturnType<typeof createCodexSwapCoordinator> | undefined;
   let ready = false;
+  let permissionRecoveryHeld = false;
+  const permissionRecoveryListeners = new Set<(held: boolean) => void>();
   let shuttingDown = false;
   let establishedThread: string | undefined;
   let checkpointedThread: string | undefined;
@@ -261,6 +263,11 @@ export async function runCodexHost(): Promise<void> {
     feed: out.feed,
     isStopping: () => shuttingDown,
     isReady: () => ready,
+    isPermissionRecoveryHeld: () => permissionRecoveryHeld,
+    watchPermissionRecoveryHeld: (listener) => {
+      permissionRecoveryListeners.add(listener);
+      return () => permissionRecoveryListeners.delete(listener);
+    },
     setReady: (value: boolean) => { ready = value; },
     getCheckpointedThread: () => checkpointedThread,
     setCheckpointedThread: (threadId) => { checkpointedThread = threadId; },
@@ -296,7 +303,15 @@ export async function runCodexHost(): Promise<void> {
     if (!establishedThread && openingThread && findRollout(codexHome, openingThread)) establishedThread = openingThread;
     tui.stop();
     ready = false;
+    const unansweredSettings = driver.unansweredPermissionSettings;
+    permissionRecoveryHeld = driver.hasUnansweredPermissionWrite;
+    for (const listener of permissionRecoveryListeners) listener(permissionRecoveryHeld);
+    if (permissionRecoveryHeld) driver.fencePermissionRecovery();
     activeWorker.onAppServerClosed(code);
+    if (permissionRecoveryHeld) {
+      out.log(`app-server exited (${code}) with an unanswered permission write for ${unansweredSettings.join(" and ")} — this runtime requires a deliberate stop and relaunch`);
+      return;
+    }
     const now = Date.now();
     restartAt = restartAt.filter((t) => now - t < RESTART_WINDOW_MS);
     restartAt.push(now);
