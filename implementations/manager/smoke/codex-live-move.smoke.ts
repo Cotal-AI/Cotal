@@ -881,18 +881,28 @@ try {
       const command = liveRow ? await queueCommand(mesh, liveRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
       const held = await until(() => rosterRow(mesh, seat)?.condition?.source === "permission-write-unresolved", 20_000);
       const before = rosterRow(mesh, seat);
+      const beforeVersion = connectorVersionFrom(await askStandIn(["cotal_connection_status"]))?.value;
       const swap = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
       await wait(500);
-      const after = rosterRow(mesh, seat);
+      const sample500 = rosterRow(mesh, seat);
       const marker = `held-swap-${randomUUID().slice(0, 8)}`;
-      if (after) await mesh.peer.unicastAttributed(after.card.id, marker);
-      await wait(500);
-      console.log(`OBS F2 ${JSON.stringify({ command: command.label, held, swapOk: swap?.ok === true,
+      if (sample500) await mesh.peer.unicastAttributed(sample500.card.id, marker);
+      let afterVersion: string | undefined;
+      await until(async () => {
+        afterVersion = connectorVersionFrom(await askStandIn(["cotal_connection_status"]))?.value;
+        return afterVersion === V8;
+      }, 20_000);
+      const sampleFinal = rosterRow(mesh, seat);
+      console.log(`OBS F2 ${JSON.stringify({ command: command.label, held, swapOk: swap?.ok === true, swapLatched: swap?.latched === true,
+        beforeVersion: beforeVersion ?? "none", afterVersion: afterVersion ?? "none", targetVersion: V8,
         beforeStatus: before?.status ?? "none", beforeHeldActivity: before?.activity === "permission recovery required",
         beforeCondition: before?.condition?.code === "failed" && before.condition.source === "permission-write-unresolved",
-        afterStatus: after?.status ?? "none", afterHeldActivity: after?.activity === "permission recovery required",
-        afterCondition: after?.condition?.code === "failed" && after.condition.source === "permission-write-unresolved",
-        workStarted: countDelivered(marker) > 0 })}`);
+        sample500Status: sample500?.status ?? "none", sample500HeldActivity: sample500?.activity === "permission recovery required",
+        sample500Condition: sample500?.condition?.code === "failed" && sample500.condition.source === "permission-write-unresolved",
+        sample500WorkStarted: countDelivered(marker) > 0,
+        finalStatus: sampleFinal?.status ?? "none", finalHeldActivity: sampleFinal?.activity === "permission recovery required",
+        finalCondition: sampleFinal?.condition?.code === "failed" && sampleFinal.condition.source === "permission-write-unresolved",
+        finalWorkStarted: countDelivered(marker) > 0 })}`);
     }
 
     await second.stopWithAgents();

@@ -715,6 +715,7 @@ try {
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
     check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
     if (observeF1) {
+      const approvalBefore = opt(await optionsNow(), "approval-policy")?.value;
       writeFileSync(`${fakeLog}.hold-mcp-ready`, "");
       writeFileSync(`${fakeLog}.hold-settings`, "");
       const at = fakeEntries().length;
@@ -735,7 +736,10 @@ try {
       await otherWrite;
       const completed = await until(() => webEp.getRoster().some((row) => row.card.id === `${A}.cody` && row.status === "idle"), 20_000);
       const after = webEp.getRoster().find((row) => row.card.id === `${A}.cody`);
-      console.log(`OBS F1 ${JSON.stringify({ replacementLive, writeSent, options: verdict(concurrentOptions), otherWrite: verdict(otherWrite),
+      const approvalWrites = fakeEntries().slice(at).filter((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy !== undefined);
+      console.log(`OBS F1 ${JSON.stringify({ approvalBefore: String(approvalBefore ?? "none"), approvalWrites: approvalWrites.length,
+        neverWrites: approvalWrites.filter((entry) => entry.params?.approvalPolicy === "never").length,
+        replacementLive, writeSent, options: verdict(concurrentOptions), otherWrite: verdict(otherWrite),
         condition: during?.condition !== undefined, completed, endpointOptions: after?.agentEndpoint?.options === true,
         endpointSetOption: after?.agentEndpoint?.setOption === true, endpointTurn: after?.agentEndpoint?.turn === true,
         endpointInterrupt: after?.agentEndpoint?.interrupt === true, presenceOptions: after?.options !== undefined })}`);
