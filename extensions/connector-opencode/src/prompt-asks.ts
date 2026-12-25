@@ -171,13 +171,14 @@ function scopes(session: () => string | undefined) {
 /** Open an ask, or leave it to OpenCode's own dialog when the form profile cannot carry it or it
  *  cannot be built, as with text that holds half a surrogate pair. */
 function open(prompts: OpenCodePrompts, warn: (msg: string) => void, id: string, build: () => OpenCodeAsk | string): void {
+  const leave = (reason: string) => warn(`OpenCode's own dialog answers ask ${id}: ${reason}`);
   let ask: OpenCodeAsk | string;
   try {
     ask = build();
   } catch (e) {
-    ask = (e as Error).message;
+    return leave(e instanceof Error ? e.message : String(e));
   }
-  if (typeof ask === "string") warn(`OpenCode's own dialog answers ask ${id}: ${ask}`);
+  if (typeof ask === "string") leave(ask);
   else prompts.asked(ask);
 }
 
