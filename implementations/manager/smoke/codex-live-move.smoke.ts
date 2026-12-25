@@ -304,8 +304,10 @@ const setV8 = await stageSeededSet(V8, { workerMode: "bundle" });
 const setV9Fail = await stageSeededSet(V9, { workerMode: "failing" });
 const V10 = bumpPatch(V1, 9);
 const V11 = bumpPatch(V1, 10);
+const V12 = bumpPatch(V1, 11);
 const setV10 = await stageSeededSet(V10, { workerMode: "bundle" });
 const setV11Paused = await stageSeededSet(V11, { workerMode: "bundle", pauseHandoff: true });
+const setV12 = await stageSeededSet(V12, { workerMode: "bundle" });
 const candidateManagerEntry = stageCandidateManager(V2);
 
 // Register the Codex connector from the real V1 seeded set so `standin` launches with a real seeded trust anchor.
@@ -908,42 +910,56 @@ try {
       const row = rosterRow(mesh, seat);
       writeFileSync(settingsHold, "hold");
       rmSync(settingsApplied, { force: true });
+      const settingsAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
       const setUnknown = row ? setOption(mesh, row, "sandbox", "read-only") : Promise.resolve("unaddressable");
       const setSent = await until(() => existsSync(settingsApplied), 5_000);
       const setFirst = await setUnknown;
-      const beforeSetUpgrade = rosterRow(mesh, seat);
       const setUpgrade = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
-      const afterSetUpgrade = rosterRow(mesh, seat);
-      const setRead = afterSetUpgrade ? await readOption(mesh, afterSetUpgrade, "sandbox") : { verdict: "unaddressable" };
-      const setRetry = afterSetUpgrade ? await setOption(mesh, afterSetUpgrade, "sandbox", "workspace-write") : "unaddressable";
+      const setHeldVersion = await sendControl(activeControl, { op: "version" });
       rmSync(settingsHold, { force: true });
-      await wait(100);
+      const setAdvanced = await until(async () => (await sendControl(activeControl, { op: "version" }))?.version === V8, 20_000);
+      const setWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(settingsAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.sandboxPolicy !== undefined);
+      check("permission set-option late settlement automatically completes its latched upgrade without a duplicate write",
+        setSent && setFirst === "internal/unknown" && setUpgrade?.latched === true && setHeldVersion?.version === V2
+        && setAdvanced && setWrites.length === 1,
+        `sent=${setSent} first=${setFirst} latched=${String(setUpgrade?.latched)} held=${String(setHeldVersion?.version)} advanced=${setAdvanced} writes=${setWrites.length}`);
+
       writeFileSync(settingsHold, "hold");
       rmSync(settingsApplied, { force: true });
       const commandRow = rosterRow(mesh, seat);
+      const commandSettingsAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
       const commandUnknown = commandRow ? await queueCommand(mesh, commandRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
       const commandSent = await until(() => existsSync(settingsApplied), 5_000);
       const commandFirst = commandRow ? await finalCommandState(mesh, commandRow, commandUnknown.id) : "unaddressable";
-      const beforeCommandUpgrade = rosterRow(mesh, seat);
       const commandUpgrade = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V10, workerSha256: setV10.workerSha256 }, 25_000);
-      const afterCommandUpgrade = rosterRow(mesh, seat);
-      const commandRead = afterCommandUpgrade ? await readOption(mesh, afterCommandUpgrade, "approval-policy") : { verdict: "unaddressable" };
-      const commandRetry = afterCommandUpgrade ? await queueCommand(mesh, afterCommandUpgrade, "permissions", "approval-policy never") : { label: "unaddressable" };
-      const commandRetryState = afterCommandUpgrade ? await finalCommandState(mesh, afterCommandUpgrade, commandRetry.id) : "unaddressable";
+      const commandHeldVersion = await sendControl(activeControl, { op: "version" });
       rmSync(settingsHold, { force: true });
-      console.log(`OBS F2-upgrade-unsettled ${JSON.stringify({ setSent, setFirst, setUpgrade, setRead, setRetry,
-        beforeSetRuntimeId: beforeSetUpgrade?.runtime?.id, afterSetRuntimeId: afterSetUpgrade?.runtime?.id,
-        beforeSetRuntimeDefined: beforeSetUpgrade?.runtime?.id !== undefined, afterSetRuntimeDefined: afterSetUpgrade?.runtime?.id !== undefined,
-        setSameRuntime: beforeSetUpgrade?.runtime?.id === afterSetUpgrade?.runtime?.id,
-        setSameLifecycle: beforeSetUpgrade?.lifecycleUid === afterSetUpgrade?.lifecycleUid,
-        setActiveVersion: setUpgrade?.version, commandSent, command: commandUnknown.label, commandFirst,
-        commandUpgrade, commandRead, commandRetry: commandRetry.label, commandRetryState,
-        beforeCommandRuntimeId: beforeCommandUpgrade?.runtime?.id, afterCommandRuntimeId: afterCommandUpgrade?.runtime?.id,
-        beforeCommandRuntimeDefined: beforeCommandUpgrade?.runtime?.id !== undefined, afterCommandRuntimeDefined: afterCommandUpgrade?.runtime?.id !== undefined,
-        commandSameRuntime: beforeCommandUpgrade?.runtime?.id === afterCommandUpgrade?.runtime?.id,
-        commandSameLifecycle: beforeCommandUpgrade?.lifecycleUid === afterCommandUpgrade?.lifecycleUid,
-        commandActiveVersion: commandUpgrade?.version,
-        receivedSettings: journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(-6).map((entry) => entry.params) })}`);
+      const commandAdvanced = await until(async () => (await sendControl(activeControl, { op: "version" }))?.version === V10, 20_000);
+      const commandWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(commandSettingsAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined);
+      check("permission command late settlement automatically completes its latched upgrade without a duplicate write",
+        commandSent && commandUnknown.label === "queued" && commandFirst === "unknown/internal"
+        && commandUpgrade?.latched === true && commandHeldVersion?.version === V8 && commandAdvanced && commandWrites.length === 1,
+        `sent=${commandSent} command=${commandUnknown.label} first=${commandFirst} latched=${String(commandUpgrade?.latched)} held=${String(commandHeldVersion?.version)} advanced=${commandAdvanced} writes=${commandWrites.length}`);
+
+      writeFileSync(settingsHold, "hold");
+      rmSync(settingsApplied, { force: true });
+      const neverRow = rosterRow(mesh, seat);
+      const neverSettingsAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+      const neverWrite = neverRow ? setOption(mesh, neverRow, "sandbox", "workspace-write") : Promise.resolve("unaddressable");
+      const neverSent = await until(() => existsSync(settingsApplied), 5_000);
+      const neverFirst = await neverWrite;
+      const neverUpgrade = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V12, workerSha256: setV12.workerSha256 }, 25_000);
+      await wait(500);
+      const neverHeldVersion = await sendControl(activeControl, { op: "version" });
+      const neverWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(neverSettingsAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.sandboxPolicy !== undefined);
+      check("a never-answered permission write keeps the old connector visible and is not sent twice",
+        neverSent && neverFirst === "internal/unknown" && neverUpgrade?.latched === true
+        && neverHeldVersion?.version === V10 && neverWrites.length === 1,
+        `sent=${neverSent} first=${neverFirst} latched=${String(neverUpgrade?.latched)} held=${String(neverHeldVersion?.version)} writes=${neverWrites.length}`);
+      rmSync(settingsHold, { force: true });
     } else if (observePermissionGap === "1" && activeControl) {
       const observeClosed = async (route: "set-option" | "permissions") => {
         const beforeCrash = rosterRow(mesh, seat);

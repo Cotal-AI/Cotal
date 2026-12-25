@@ -259,6 +259,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
   agent.on("mention-wake", (item: InboxItem) => turnLoop.noteMentionWake(item));
   agent.on("wake", () => { if (!driver.busy) void turnLoop.drive(); });
   agent.on("command", () => void turnLoop.drive());
+  agent.on("option-pending", () => surface.onLatchCleared());
 
   let agentStart: Promise<void> | undefined;
   let quiesceInProgress = false;
@@ -349,9 +350,15 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
     hasPendingPrompts: () => prompts.pending === true,
     hasEmptyIdSurfaced: () => turnLoop.hasEmptyIdSurfaced(),
     hasOutstandingCommandWork: () => turnLoop.hasOutstandingCommandWork(),
-    hasQueuedCommandsOrQuiesce: () => agent.queuedCommands > 0 || turnLoop.isBusy() || agent.quiesced || quiesceInProgress,
-    beginSwapDrain: () => turnLoop.beginSwapDrain(),
-    cancelSwapDrain: () => turnLoop.cancelSwapDrain(),
+    hasQueuedCommandsOrQuiesce: () => agent.queuedCommands > 0 || agent.hasPendingOptionWrite || turnLoop.isBusy() || agent.quiesced || quiesceInProgress,
+    async beginSwapDrain(): Promise<void> {
+      await turnLoop.beginSwapDrain();
+      agent.pauseOptionAdmissions();
+    },
+    cancelSwapDrain(): void {
+      agent.resumeOptionAdmissions();
+      turnLoop.cancelSwapDrain();
+    },
     async suspendForHandoff(): Promise<CodexHandoffState> {
       detachDriver();
       const eventState = await events.exportForSwap();
@@ -373,7 +380,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
           message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
       } else await presence.safeStatus(driver.busy ? "working" : "idle");
     },
-    resumeAfterSwap(): void { turnLoop.resumeAfterSwap(); },
+    resumeAfterSwap(): void { agent.resumeOptionAdmissions(); turnLoop.resumeAfterSwap(); },
     async abortSwap(): Promise<void> { detachDriver(); await agent.suspendForHandoff().catch(() => {}); },
     async shutdownDrain(): Promise<void> { turnLoop.clearErrorRetry(); await events.shutdownDrain(); },
     async stopAgent(): Promise<void> { await presence.safeStatus("offline"); await agent.stop(); },

@@ -258,6 +258,8 @@ export class OptionLane {
   private watched: OptionDispatcher | undefined;
   private watching = false;
   private runtime: OptionRuntime | undefined;
+  private admissionsPaused = false;
+  private readonly pendingListeners = new Set<(pending: boolean) => void>();
   /** The connector the latest serve attached with. One serve of a runtime runs at a time (SPEC 13.21),
    *  so the latest is the live one; a serve that is still draining keeps its handlers on this lane. */
   private dispatcher: OptionDispatcher | undefined;
@@ -281,6 +283,45 @@ export class OptionLane {
   /** Whether a serve is attached: the fence a write checks before it reaches the harness. */
   get open(): boolean {
     return this.attached > 0;
+  }
+
+  /** Whether this runtime has a reserved, active or unanswered setting write. */
+  get hasPendingWrite(): boolean {
+    return this.records.size > 0;
+  }
+
+  /** Fence new setting work while a live serve prepares a handoff. */
+  pauseAdmissions(): void {
+    this.admissionsPaused = true;
+  }
+
+  /** Reopen setting work when a prepared handoff is cancelled. */
+  resumeAdmissions(): void {
+    this.admissionsPaused = false;
+  }
+
+  /** Hear transitions between no held write and at least one held write. */
+  onPendingChanged(listener: (pending: boolean) => void): () => void {
+    this.pendingListeners.add(listener);
+    return () => this.pendingListeners.delete(listener);
+  }
+
+  private pendingWas(before: number): void {
+    if ((before > 0) === (this.records.size > 0)) return;
+    for (const listener of this.pendingListeners) listener(this.records.size > 0);
+  }
+
+  private reserve(record: WriteRecord): void {
+    const before = this.records.size;
+    this.records.set(record.id, record);
+    this.pendingWas(before);
+  }
+
+  private forget(record: WriteRecord): void {
+    if (this.records.get(record.id) !== record) return;
+    const before = this.records.size;
+    this.records.delete(record.id);
+    this.pendingWas(before);
   }
 
   /** The presence flags. */
@@ -396,13 +437,13 @@ export class OptionLane {
     if (this.records.size >= OPTION_RECORDS_MAX)
       return Promise.reject(new EpEnvelopeError("resource-exhausted", `this agent holds ${OPTION_RECORDS_MAX} writes not yet settled`, undefined, "not-executed"));
     const record: WriteRecord = { id, value, phase: "reserved" };
-    this.records.set(id, record);
+    this.reserve(record);
     return new Promise<T>((resolve, reject) => {
       this.fifo.push({
         kind: "model", budget: { deadlineMs: Number.MAX_SAFE_INTEGER, receivedAt: this.now() },
         start: (release) => this.takeTracked(record, fn, release, resolve, reject),
         refuse: () => {
-          if (this.records.get(id) === record) this.records.delete(id);
+          this.forget(record);
           reject(new EpEnvelopeError("unavailable", "this agent is stopping", undefined, "not-executed"));
         },
       });
@@ -414,7 +455,7 @@ export class OptionLane {
   private takeTracked<T>(record: WriteRecord, fn: (lifecycle: OptionWriteLifecycle) => Promise<T>, release: () => void, resolve: (value: T) => void, reject: (error: unknown) => void): void {
     const now = this.refusalNow();
     if (now) {
-      if (this.records.get(record.id) === record) this.records.delete(record.id);
+      this.forget(record);
       release();
       reject(new EpEnvelopeError(now.code, now.message, undefined, "not-executed"));
       return;
@@ -434,7 +475,7 @@ export class OptionLane {
       if (ended) return;
       ended = true;
       if (this.records.get(record.id) === record) {
-        this.records.delete(record.id);
+        this.forget(record);
         this.bump();
       }
       leave();
@@ -537,7 +578,7 @@ export class OptionLane {
     const cause = d?.unsupported?.();
     if (cause !== undefined) return fail("unimplemented", `this agent's connector cannot read or write its settings now: ${cause}`);
     if (d === undefined || typeof d.options !== "function") return fail("unimplemented", "this agent's connector does not serve settings");
-    if (this.attached === 0 || signal?.aborted) return fail("unavailable", "this agent is stopping");
+    if (this.attached === 0 || this.admissionsPaused || signal?.aborted) return fail("unavailable", "this agent is stopping");
     return undefined;
   }
 
@@ -573,9 +614,9 @@ export class OptionLane {
     if (this.records.size >= OPTION_RECORDS_MAX) return Promise.resolve(fail("resource-exhausted", `this agent holds ${OPTION_RECORDS_MAX} writes not yet settled`));
     if (this.remaining(budget) < OPTION_WRITE_MIN_BUDGET_MS) return Promise.resolve(fail("unavailable", "too little of the request's time is left to write the setting"));
     const record: WriteRecord = { id, value, phase: "reserved" };
-    this.records.set(id, record);
+    this.reserve(record);
     return new Promise((resolve) => {
-      const drop = () => { if (this.records.get(id) === record) { this.records.delete(id); } };
+      const drop = () => this.forget(record);
       this.enqueue({
         kind: "write", budget,
         start: (release) => this.take(record, budget, release, resolve, signal),
@@ -589,7 +630,7 @@ export class OptionLane {
     // write waited: then it never reaches the harness.
     const now = this.refusalNow(signal) ?? (optionFlags(this.dispatcher).setOption ? undefined : fail("unimplemented", "this agent's connector does not write its settings now"));
     if (now) {
-      if (this.records.get(record.id) === record) this.records.delete(record.id);
+      this.forget(record);
       release();
       resolve(now);
       return;
@@ -597,7 +638,7 @@ export class OptionLane {
     const d = this.dispatcher!;
     record.phase = "active";
     let replied = false;
-    const end = () => { if (this.records.get(record.id) === record) { this.records.delete(record.id); this.bump(); } };
+    const end = () => { if (this.records.get(record.id) === record) { this.forget(record); this.bump(); } };
     const leaveUnknown = (why: string) => {
       if (replied) return;
       replied = true;

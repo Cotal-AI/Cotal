@@ -25,6 +25,12 @@ export interface AgentEndpoint {
   /** Where a connector reports, late, the run an owner's turn shows in and a command's answer, for
    *  the read-back store `sent` lists. A report for an id the store has evicted is dropped. */
   readonly sent: SentReports;
+  /** Whether the settings lane has admitted a write that has not definitively settled. */
+  hasPendingOptionWrite(): boolean;
+  /** Fence new settings admissions while the worker prepares a live handoff. */
+  pauseOptionAdmissions(): void;
+  /** Remove a handoff fence after a cancelled drain. */
+  resumeOptionAdmissions(): void;
   /** Close every prompt and reply to every caller still waiting, refuse every queued command and
    *  every later `set-name`, `set-label` and `set-model`, then stop serving and wait for the handlers
    *  in flight.
@@ -115,7 +121,7 @@ async function prepareContracts(): Promise<void> {
  */
 export async function openAgentEndpoint(
   ep: CotalEndpoint,
-  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; promptAnswerers?: PromptAnswerers; mcpConsent?: McpConsent },
+  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; onOptionPendingChanged?(pending: boolean): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; promptAnswerers?: PromptAnswerers; mcpConsent?: McpConsent },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
   if (opts.dispatcher?.steer && opts.dispatcher.sessionSteer) throw new TypeError("a connector serves at most one of steer and session-steer");
@@ -149,6 +155,7 @@ export async function openAgentEndpoint(
   // connector in place, and detaches when the close starts.
   let showOptions = (): void => {};
   const options = optionLaneFor(ep.runtimeId, { warn });
+  const stopPendingWatch = opts.onOptionPendingChanged ? options.onPendingChanged(opts.onOptionPendingChanged) : undefined;
   const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed, authed, exclusive: (fn) => options.runExclusive(fn) });
   // The steer lane is the runtime's: attach once the serve is accepted, detach when the close starts,
   // so no steer is handed over while the serve drains.
@@ -219,6 +226,7 @@ export async function openAgentEndpoint(
     steerFor.detach();
     sessionSteer?.detach();
     detachOptions();
+    stopPendingWatch?.();
     detachNative();
     detachMcp();
     desk.close();
@@ -251,5 +259,11 @@ export async function openAgentEndpoint(
     void close();
     throw e;
   }
-  return { prompts: desk, commands: lane, sent: store, close };
+  return {
+    prompts: desk, commands: lane, sent: store,
+    hasPendingOptionWrite: () => options.hasPendingWrite,
+    pauseOptionAdmissions: () => options.pauseAdmissions(),
+    resumeOptionAdmissions: () => options.resumeAdmissions(),
+    close,
+  };
 }
