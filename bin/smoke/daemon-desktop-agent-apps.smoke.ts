@@ -1689,7 +1689,7 @@ esac`;
 const PRIVATE_EMAIL = "synthetic.person@example.invalid";
 const PRIVATE_ORG = "Synthetic Organisation Name";
 
-const STATUS_CELLS = 59;
+const STATUS_CELLS = 61;
 
 type SpawnCell = "sign-in" | "status" | "shell" | "curl" | "curl-missing";
 
@@ -2168,6 +2168,21 @@ async function statusCells() {
     { name: "a signal", out: `${json(false, "none")}\n`, code: "signal", want: "auth-unknown" },
     { name: "exit 2", out: `${json(false, "none")}\n`, code: "2", want: "auth-unknown" },
   ];
+  // A connector on the computer in another version than Cotal's. The one Cotal ships is replaced before an agent starts, so the sign-in can be
+  // read all the same. One the person added in a version of their own may take other provider names, so it can't.
+  const PKG = "@cotal-ai/connector-claude-code";
+  for (const [name, origin, want] of [["an older copy of Cotal's own connector", { source: "seeded" }, "signed-out"], ["a connector the person built", { spec: "file:/work/connector" }, "auth-unknown"]] as const) {
+    await cell(`status: Claude Code, beside ${name}, reads ${want}`, async () => {
+      const older = isolated(`status-claude-${want}`), folder = join(older.dir, "config", "cotal", "extensions"), installed = join(folder, "node_modules", ...PKG.split("/"));
+      writeFileSync(join(older.dir, "native", "claude"), `#!/bin/sh\n${claudeStatusScript}\n`, { mode: 0o700 });
+      for (const [file, value] of [[".status-out", `${json(false, "none")}\n`], [".status-err", ""], [".status-code", "1"]] as const) writeFileSync(join(older.home, file), value);
+      mkdirSync(installed, { recursive: true, mode: 0o700 });
+      writeFileSync(join(installed, "package.json"), JSON.stringify({ name: PKG, version: "0.182.0", main: "index.js" }), { mode: 0o600 });
+      writeFileSync(join(folder, "extensions.json"), JSON.stringify({ extensions: [{ pkg: PKG, version: "0.182.0", ...origin, commands: [], provides: [{ kind: "connector", name: "claude" }], connectors: [{ name: "claude", requires: ["claude"], eventPlane: true }] }] }), { mode: 0o600 });
+      const state = stateOf(await request(older, { op: "agent-apps" }), "claude");
+      check(state === want, `Claude Code, beside ${name}: the row reads ${String(state)}, expected ${want}`);
+    });
+  }
   for (const shape of CLAUDE) {
     await cell(`status: Claude Code, ${shape.name}, reads ${shape.want}`, async () => {
       ends(shape.out, shape.err ?? "", shape.code);
@@ -2182,7 +2197,7 @@ async function statusCells() {
   await withConfigHome(() => providerKeyCells(cell));
   console.log(`daemon-desktop-agent-apps: account status cells: ${ran} run, ${ran - failed.length} passed, ${failed.length} failed`);
   if (ran !== STATUS_CELLS) throw new Error(`only ${ran} of ${STATUS_CELLS} account status cells ran; a partial run is not a pass`);
-  if (failed.length) throw new Error(`${failed.length} account status cells failed`);
+  if (failed.length) throw new Error(`${failed.length} account status cells failed: ${failed.join("; ")}`);
 }
 
 async function standardCells() {
