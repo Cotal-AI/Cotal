@@ -1,0 +1,40 @@
+// Trial, not for merge: how long Stop, Start and Restart of the installed Windows app's service take, with and without a window that watches it.
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+const root = [join(process.env.LOCALAPPDATA, "Programs", "Cotal"), join(process.env.LOCALAPPDATA, "Cotal")].find(dir => existsSync(join(dir, "cotal-desktop.exe")));
+const files = readdirSync(root, { recursive: true }).map(String);
+const node = join(root, files.find(file => /(^|\\)node\.exe$/.test(file))), entry = join(root, files.find(file => /dist\\cotal\.js$/.test(file) && !/node_modules\\cotal-ai\\node_modules/.test(file)));
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key.toUpperCase() !== "PSMODULEPATH")), DO_NOT_TRACK: "1" };
+const zero = Date.now(), at = () => ((Date.now() - zero) / 1000).toFixed(1).padStart(6), log = resolve("probe.log"), daemonLog = join(process.env.LOCALAPPDATA, "Cotal", "daemon", "daemon.log");
+let seen = 0;
+const said = () => { const text = existsSync(daemonLog) ? readFileSync(daemonLog, "utf8") : ""; const fresh = text.slice(seen <= text.length ? seen : 0); seen = text.length; for (const line of fresh.split("\n").filter(Boolean)) console.log(`       | ${line.slice(0, 300)}`); };
+const ask = (body, title, quiet) => new Promise(done => {
+  if (!quiet) rmSync(log, { force: true });
+  const from = Date.now(), child = spawn(node, [...(quiet ? [] : [`--require=${resolve("probe-pre.cjs")}`]), entry, "daemon", "desktop"], { env: { ...env, PROBE_LOG: log }, windowsHide: true });
+  let out = "", err = ""; child.stdout.on("data", d => { out += d; }); child.stderr.on("data", d => { err += d; });
+  child.on("exit", code => { console.log(`${at()} == ${title}: ${Date.now() - from} ms, exit ${code} ${out.slice(-200).trim()} ${err.slice(0, 200)}`); if (!quiet && existsSync(log)) console.log(readFileSync(log, "utf8").split("\n").filter(Boolean).map(line => `     ${line}`).join("\n")); if (!quiet) said(); done(out); });
+  child.stdin.write(`${JSON.stringify(body)}\n`); if (body.op !== "status-watch") child.stdin.end();
+});
+const watch = async () => {
+  const from = Date.now(), child = spawn(node, [entry, "daemon", "desktop"], { env, windowsHide: true }); let first;
+  const answered = new Promise(done => { first = done; }); child.stdout.on("data", () => first("a frame"));
+  child.on("exit", code => { first(`exit ${code}`); console.log(`${at()}    the watcher ends after ${Date.now() - from} ms, exit ${code}`); });
+  child.stdin.write('{"op":"status-watch"}\n'); console.log(`${at()}    the watcher has ${await answered} (${Date.now() - from} ms)`); return child;
+};
+const stop = { op: "stop", confirm: true, agents: [] }, restart = { op: "restart", confirm: true, agents: [] };
+await ask({ op: "install", acceptsPending: true }, "set up");
+await ask({ op: "status" }, "status");
+await ask(stop, "stop, nobody watches"); await ask({ op: "start" }, "start");
+await ask({ op: "status" }, "status");
+await watch(); await ask(stop, "stop, while a window watches"); await ask({ op: "start" }, "start after that");
+await ask({ op: "status" }, "status");
+await watch(); void ask({ op: "service" }, "service, beside it", true); await delay(400); await ask(restart, "restart, while a window watches");
+await delay(20_000); await ask({ op: "status" }, "status, 20 s later");
+await ask(stop, "stop, nobody watches, a while after the start"); await ask({ op: "start" }, "start");
+await delay(20_000); await watch(); await ask(stop, "stop, while a window watches, a while after the start");
+await ask({ op: "start" }, "start after that");
+await ask({ op: "remove-service", confirm: true, agents: [] }, "remove"); said();
+spawnSync("taskkill.exe", ["/F", "/IM", "cotal-desktop.exe"]);
+process.exit(0);
