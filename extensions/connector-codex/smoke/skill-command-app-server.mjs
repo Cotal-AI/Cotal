@@ -98,10 +98,6 @@ function updateSettings(msg) {
     const late = setTimeout(() => { journal({ ev: "diedPermissionAfterBound", params: msg.params }); process.exit(3); }, 10_500);
     late.unref(); return;
   }
-  if ((approvalPolicy !== undefined || sandboxPolicy !== undefined) && REFUSE_PERMISSION && existsSync(REFUSE_PERMISSION)) {
-    rmSync(REFUSE_PERMISSION, { force: true });
-    return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "permission write refused" } });
-  }
   if (name === "fake-refused") return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `invalid thread settings override: ${name} is not available here` } });
   if (cm) {
     if (!MODES.has(cm.mode)) return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `Invalid request: unknown variant \`${cm.mode}\`` } });
@@ -111,18 +107,8 @@ function updateSettings(msg) {
   }
   if (name !== undefined) thread.model = name;
   if (effort !== undefined) thread.effort = effort;
-  if (LATE_PERMISSION_ERROR && existsSync(LATE_PERMISSION_ERROR)) {
-    rmSync(LATE_PERMISSION_ERROR, { force: true });
-    const late = setTimeout(() => write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "late permission refusal" } }), 10_500);
-    late.unref(); return;
-  }
   if (approvalPolicy !== undefined) thread.approval = approvalPolicy;
   if (sandboxPolicy?.type !== undefined) thread.sandbox = sandboxPolicy.type;
-  if ((approvalPolicy !== undefined || sandboxPolicy !== undefined) && AMBIGUOUS_PERMISSION_ERROR && existsSync(AMBIGUOUS_PERMISSION_ERROR)) {
-    rmSync(AMBIGUOUS_PERMISSION_ERROR, { force: true });
-    notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() });
-    return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "permission write failed after apply" } });
-  }
   if (LATE_PERMISSION && existsSync(LATE_PERMISSION)) { rmSync(LATE_PERMISSION, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
   if (LATE_MODEL && existsSync(LATE_MODEL)) { rmSync(LATE_MODEL, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
   const answer = () => { reply(msg.id, {}); notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() }); };
@@ -137,11 +123,8 @@ const CRASH = logPath ? `${logPath}.crash` : undefined;
 const HOLD_SETTINGS = logPath ? `${logPath}.hold-settings` : undefined;
 const LATE_MODEL = logPath ? `${logPath}.late-model` : undefined;
 const LATE_PERMISSION = logPath ? `${logPath}.late-permission` : undefined;
-const LATE_PERMISSION_ERROR = logPath ? `${logPath}.late-permission-error` : undefined;
 const DIE_PERMISSION = logPath ? `${logPath}.die-permission` : undefined;
 const DIE_PERMISSION_AFTER_BOUND = logPath ? `${logPath}.die-permission-after-bound` : undefined;
-const REFUSE_PERMISSION = logPath ? `${logPath}.refuse-permission` : undefined;
-const AMBIGUOUS_PERMISSION_ERROR = logPath ? `${logPath}.ambiguous-permission-error` : undefined;
 if (CRASH) setInterval(() => {
   if (!existsSync(CRASH)) return;
   rmSync(CRASH, { force: true });

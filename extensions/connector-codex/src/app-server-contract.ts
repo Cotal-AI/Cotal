@@ -21,11 +21,6 @@ export class AppServerRpcError extends Error {
   }
 }
 
-/** JSON-RPC request rejections: invalid request, missing method, or invalid parameters. */
-export function isRpcRequestRejection(error: AppServerRpcError): boolean {
-  return error.code === -32600 || error.code === -32601 || error.code === -32602;
-}
-
 export interface CodexSkill {
   name: string;
   description: string;

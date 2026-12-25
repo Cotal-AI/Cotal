@@ -69,7 +69,7 @@ function onMessage(msg) {
     const answer = () => {
       const refused = logPath && existsSync(`${logPath}.refuse-settings`);
       const ambiguous = logPath && existsSync(`${logPath}.ambiguous-settings`);
-      journal({ ev: "answer", id: msg.id, answer: refused ? "rejected" : ambiguous ? "ambiguous" : "result" });
+      journal({ ev: "answer", id: msg.id, answer: refused ? "unapplied" : ambiguous ? "applied-error" : "result" });
       if (refused) write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "observed late refusal" } });
       else {
         if (p.approvalPolicy !== undefined) thread.approval = p.approvalPolicy;

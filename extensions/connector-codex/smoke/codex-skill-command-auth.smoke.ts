@@ -257,10 +257,6 @@ try {
     const r = await call("command-state", { id });
     return r.ok && r.value.ok ? (r.value.data as { state: CommandState }).state : undefined;
   };
-  const commandMessage = async (id: string | undefined): Promise<string | undefined> => {
-    const state = await commandState(id);
-    return state && "message" in state ? state.message : undefined;
-  };
   const settle = async (id: string | undefined, ms = 10_000): Promise<string> => {
     let s = await readState(id);
     for (const end = Date.now() + ms; (s === "queued" || s === "taken") && Date.now() < end; s = await readState(id)) await sleep(25);
@@ -673,30 +669,6 @@ try {
     const afterLateSuccess = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
     check("a permissions write's own late success releases its setting", afterLateSuccess.label === "started", afterLateSuccess);
 
-    writeFileSync(`${fakeLog}.late-permission-error`, "");
-    const lateErrorWrites = updates().length;
-    const lateErrorQueued = await queue({ target: "command", name: "permissions", args: "approval-policy never" });
-    const lateErrorState = await settle(lateErrorQueued.id, 20_000);
-    const lateErrorAttemptWrites = updates().length;
-    const blockedByLateError = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
-    check("an unanswered permissions write blocks another permissions command with the command refusal shape and no second send",
-      lateErrorState === "unknown/internal" && blockedByLateError.label === "refused/failed-precondition"
-      && await commandMessage(blockedByLateError.id) === "an earlier write to this option is not settled yet"
-      && lateErrorAttemptWrites === lateErrorWrites + 1 && updates().length === lateErrorAttemptWrites
-      && updates().at(-1)?.approvalPolicy === "never",
-      [lateErrorState, blockedByLateError, await commandMessage(blockedByLateError.id), updates().slice(lateErrorWrites)]);
-    const lateErrorHeldOptions = await optionsNow();
-    check("the late-error permissions write stays unsettled until its own reply",
-      opt(lateErrorHeldOptions, "approval-policy")?.unsettled === "never", lateErrorHeldOptions);
-    await sleep(1_000);
-    const afterLateError = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
-    check("a permissions write's own late error releases its setting", afterLateError.label === "started", afterLateError);
-    writeFileSync(`${fakeLog}.refuse-permission`, "");
-    const sentRefusalAt = updates().length;
-    const sentRefusal = await run({ target: "command", name: "permissions", args: "approval-policy never" });
-    check("a permissions request Codex rejects as invalid parameters ends refused without an effect",
-      sentRefusal.label === "refused/failed-precondition" && updates().length === sentRefusalAt + 1
-      && updates().at(-1)?.approvalPolicy === "never", [sentRefusal, updates().slice(sentRefusalAt)]);
     const permissionsOptions = await optionsNow();
     check("Codex's settings event proves the permissions command changed approvals and sandbox",
       opt(permissionsOptions, "approval-policy")?.value === "on-request" && opt(permissionsOptions, "sandbox")?.value === "read-only", permissionsOptions);
@@ -744,14 +716,14 @@ try {
     const badPermissions = await run({ target: "command", name: "permissions", args: "anything everywhere" });
     check("the permissions command refuses an unlisted profile before Codex is asked",
       badPermissions.label === "refused/failed-precondition" && updates().length === badPermissionsAt, [badPermissions, updates().slice(badPermissionsAt)]);
-
     await webEp.unicast(`${A}.cody`, "HOLD-OPEN permissions command");
     await until(() => fakeTurns().some((t) => JSON.stringify(t.input).includes("HOLD-OPEN permissions command")));
+    const queuedPermissionAt = updates().length;
     const queuedPermissions = await queue({ target: "command", name: "permissions", args: "approval-policy never" });
     await sleep(300);
     check("a permissions command sent while a turn runs stays queued and sends no native update",
-      await readState(queuedPermissions.id) === "queued" && updates().length === badPermissionsAt,
-      [await readState(queuedPermissions.id), updates().slice(badPermissionsAt)]);
+      await readState(queuedPermissions.id) === "queued" && updates().length === queuedPermissionAt,
+      [await readState(queuedPermissions.id), updates().slice(queuedPermissionAt)]);
     await call("interrupt");
     check("after the turn ends, the queued permissions command sends its native update and reads started",
       await settle(queuedPermissions.id) === "started" && same(updates().at(-1), { threadId: "t_skills", approvalPolicy: "never" }),
@@ -825,21 +797,11 @@ try {
       && verdict(relaunchedOptions) === "ok", relaunchedOptions && verdict(relaunchedOptions));
     check("a fresh runtime is the existing ordinary-continuation and supervise recovery boundary",
       heldUid !== relaunchedUid && relaunched?.condition?.source !== "permission-write-unresolved", relaunched);
-    writeFileSync(`${fakeLog}.ambiguous-permission-error`, "");
-    const ambiguousAt = updates().length;
-    const ambiguous = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
-    const ambiguousOptions = await optionsNow();
-    check("a permissions failure after Codex applies the write stays unknown and unsettled",
-      ambiguous.label === "unknown/internal" && updates().length === ambiguousAt + 1
-      && updates().at(-1)?.approvalPolicy === "on-request"
-      && opt(ambiguousOptions, "approval-policy")?.value === "on-request"
-      && opt(ambiguousOptions, "approval-policy")?.unsettled === "on-request",
-      [ambiguous, ambiguousOptions, updates().slice(ambiguousAt)]);
     const earlyWrites = updates().length;
     const earlyTurns = fakeTurns().length;
     const earlyChildren = fakeEntries().filter((entry) => entry.ev === "argv").length;
     writeFileSync(`${fakeLog}.die-permission`, "");
-    const earlyHeld = await run({ target: "command", name: "permissions", args: "sandbox read-only" });
+    const earlyHeld = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
     const earlyObserved = await until(() => {
       const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid);
       return row?.condition?.source === "permission-write-unresolved";

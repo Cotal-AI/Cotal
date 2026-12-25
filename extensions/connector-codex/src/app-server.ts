@@ -44,7 +44,6 @@ import type { OptionWriteLifecycle } from "@cotal-ai/connector-core";
 import { codexCondition } from "./agui-map.js";
 import {
   AppServerRpcError,
-  isRpcRequestRejection,
   type CodexCollaborationMode, type CodexModel, type CodexSkill, type CodexThreadSettings,
   type ModelSelection, type RemoteEndpoint, type ServerRequest, type ThreadItem, type TurnStatus,
 } from "./app-server-contract.js";
@@ -631,14 +630,11 @@ export class AppServerDriver extends EventEmitter {
     };
     try {
       await this.request("thread/settings/update", { threadId: this.threadId, ...fields }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => {
-        if (error === undefined) settle(true);
-        else if (isRpcRequestRejection(error)) settle(false);
+        if (!error) settle(true);
       } });
       settle(true);
     } catch (e) {
       if (e instanceof AppServerNotRunningError) {
-        settle(false);
-      } else if (e instanceof AppServerRpcError && isRpcRequestRejection(e)) {
         settle(false);
       } else lifecycle?.unknown();
       throw e;
@@ -1224,7 +1220,7 @@ export class AppServerDriver extends EventEmitter {
 
   private consecutiveTimeouts = 0;
   /** Send one request; counted timeouts contribute to the unresponsive-child limit. */
-  private request(method: string, params?: Record<string, unknown>, o: { timeoutMs?: number; counts?: boolean; late?: (error: AppServerRpcError | undefined) => void } = {}): Promise<unknown> {
+  private request(method: string, params?: Record<string, unknown>, o: { timeoutMs?: number; counts?: boolean; late?: (error: boolean) => void } = {}): Promise<unknown> {
     const id = this.nextId++;
     const timeoutMs = o.timeoutMs ?? REQUEST_TIMEOUT_MS;
     return new Promise<unknown>((resolve, reject) => {
@@ -1284,9 +1280,7 @@ export class AppServerDriver extends EventEmitter {
     if (msg.id !== undefined && msg.method === undefined) {
       const p = this.pending.get(msg.id as number);
       if (!p) {
-        this.late.settle(msg.id as number, msg.error
-          ? new AppServerRpcError(msg.error.code, msg.error.message ?? "app-server error")
-          : undefined);
+        this.late.settle(msg.id as number, msg.error !== undefined);
         return;
       }
       this.pending.delete(msg.id as number);

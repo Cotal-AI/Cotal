@@ -90,7 +90,7 @@ writeFileSync(BIN, `#!/bin/sh\nexec "${process.execPath}" "${fileURLToPath(new U
 chmodSync(BIN, 0o755);
 const LOG = join(dir, "fake.log.jsonl");
 process.env.FAKE_CODEX_LOG = LOG;
-type Entry = { ev: string; method?: string; id?: number; answer?: "result" | "rejected" | "ambiguous"; params?: Record<string, unknown>; turnId?: string };
+type Entry = { ev: string; method?: string; id?: number; answer?: "result" | "unapplied" | "applied-error"; params?: Record<string, unknown>; turnId?: string };
 const journal = (): Entry[] => readFileSync(LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Entry);
 const updates = () => journal().filter((e) => e.ev === "recv" && e.method === "thread/settings/update").map((e) => e.params);
 const answers = () => journal().filter((e) => e.ev === "answer");
@@ -300,7 +300,7 @@ try {
       }
     } finally { await driver.stop(); }
   }
-  for (const outcome of ["result", "rejected", "ambiguous", "none"] as const) {
+  for (const outcome of ["result", "unapplied", "applied-error", "none"] as const) {
     const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
     const { driver } = await seat(policy);
     const lane = new OptionLane({ runtime: { id: `fixed-options-late-${outcome}`, startedAt: 1 } });
@@ -314,7 +314,7 @@ try {
       const before = updates().length;
       const firstPending = lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
       const received = await until(() => updates().length === before + 1);
-      const firstId = journal().find((entry) => entry.ev === "recv" && entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "on-request")?.id;
+      const firstId = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "on-request").at(-1)?.id;
       const first = await firstPending;
       let blocked: unknown;
       try { await commands.dispatch({ target: "command", name: "permissions", args: "approval-policy untrusted" }); }
@@ -334,25 +334,52 @@ try {
           [held, answers(), updates().slice(before)]);
         continue;
       }
-      if (outcome === "rejected") writeFileSync(`${LOG}.refuse-settings`, "");
-      if (outcome === "ambiguous") writeFileSync(`${LOG}.ambiguous-settings`, "");
+      if (outcome === "unapplied") writeFileSync(`${LOG}.refuse-settings`, "");
+      if (outcome === "applied-error") writeFileSync(`${LOG}.ambiguous-settings`, "");
       rmSync(holdPath, { force: true });
       const answered = firstId !== undefined && await until(() => answers().some((entry) => entry.id === firstId && entry.answer === outcome));
       if (answered) await driver.listSkills();
-      rmSync(`${LOG}.refuse-settings`, { force: true });
-      rmSync(`${LOG}.ambiguous-settings`, { force: true });
       const after = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
       const fresh = await lane.setOption("approval-policy", "untrusted", { deadlineMs: 30_000, receivedAt: performance.now() });
       const approval = after.ok && after.data.supported ? after.data.options.find((option) => option.id === "approval-policy") : undefined;
-      check(`a set-option late ${outcome} classifies its own answer`, outcome === "ambiguous"
-        ? received && firstId !== undefined && answered && approval?.value === "on-request" && approval.unsettled === "on-request"
+      const error = outcome === "unapplied" || outcome === "applied-error";
+      check(`a set-option late ${outcome} classifies its own answer`, error
+        ? received && firstId !== undefined && answered
+          && approval?.value === (outcome === "applied-error" ? "on-request" : "untrusted") && approval.unsettled === "on-request"
           && !fresh.ok && fresh.code === "failed-precondition" && fresh.outcome === "not-executed" && updates().length === before + 1
         : after.ok && after.data.supported && received && firstId !== undefined && answered
-          && approval?.unsettled === undefined && approval?.value === (outcome === "result" ? "on-request" : "untrusted")
+          && approval?.unsettled === undefined && approval?.value === "on-request"
           && fresh.ok && updates().length === before + 2,
         [after, fresh, answers(), updates().slice(before)]);
+      rmSync(`${LOG}.refuse-settings`, { force: true });
+      rmSync(`${LOG}.ambiguous-settings`, { force: true });
     } finally {
       rmSync(holdPath, { force: true });
+      rmSync(`${LOG}.refuse-settings`, { force: true });
+      rmSync(`${LOG}.ambiguous-settings`, { force: true });
+      detach?.();
+      await driver.stop();
+    }
+  }
+  for (const outcome of ["unapplied", "applied-error"] as const) {
+    const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
+    const { driver } = await seat(policy);
+    const lane = new OptionLane({ runtime: { id: `fixed-options-command-${outcome}`, startedAt: 1 } });
+    let detach: (() => void) | undefined;
+    try {
+      await driver.start();
+      const commands = codexCommands(() => driver, undefined, undefined, policy);
+      detach = lane.attach(commands.options);
+      writeFileSync(outcome === "unapplied" ? `${LOG}.refuse-settings` : `${LOG}.ambiguous-settings`, "");
+      const before = updates().length;
+      const state = await runCommand(createCommandLane(commands, () => {}), "approval-policy on-request");
+      const after = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
+      const approval = after.ok && after.data.supported ? after.data.options.find((option) => option.id === "approval-policy") : undefined;
+      check(`a permissions command answered after ${outcome === "unapplied" ? "no application" : "application"} stays unknown and unsettled`,
+        state.kind === "unknown" && state.code === "internal" && updates().length === before + 1
+        && approval?.value === (outcome === "applied-error" ? "on-request" : "untrusted")
+        && approval.unsettled === "on-request", [state, after, updates().slice(before)]);
+    } finally {
       rmSync(`${LOG}.refuse-settings`, { force: true });
       rmSync(`${LOG}.ambiguous-settings`, { force: true });
       detach?.();
