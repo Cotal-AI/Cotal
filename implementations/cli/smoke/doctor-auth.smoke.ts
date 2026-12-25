@@ -13,12 +13,14 @@
  *     no findings. A daemon file the NATS client cannot parse holds no key to re-sign, so an offline
  *     `--fix` mints it again under a new identity and says so. `doctor` without `auth` runs the same check,
  *     but not `--fix`. An unknown `--space` refuses. A `--space` registered at another root refuses too, reading no other root,
- *     and its next step names that root.
+ *     and its next step names that root. Without `--space`, a root whose trust is for one space and whose
+ *     registration or stack journal is for another, open one refuses and names both.
  *
  * Run: pnpm smoke:doctor-auth
  */
 import { strict as nodeAssert } from "node:assert";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,9 +37,10 @@ import {
   revokeAccountUser,
 } from "@cotal-ai/core";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { agentCredsDir, authDir, isCommandFailure, readRenewalRecord, recordMesh, saveSpaceAuth, spaceMaterialDir, userAuthStateDir, type CommandFailure } from "@cotal-ai/workspace";
+import { agentCredsDir, authDir, isCommandFailure, readRenewalRecord, recordMesh, removeMesh, saveSpaceAuth, spaceMaterialDir, userAuthStateDir, type CommandFailure } from "@cotal-ai/workspace";
 import { doctor } from "../src/commands/doctor.js";
 import { credentialExportStore, recordCredentialExport } from "../src/lib/credential-exports.js";
+import { STACK_ROLES, stackJournalPath, writeStackJournal } from "../src/lib/stack-journal.js";
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
@@ -338,6 +341,29 @@ try {
     const remote = await refusal({ space: "remote" }, ["auth"]);
     assert.equal(remote.code, "AUTH_REQUIRED", "a --space registered at another root refuses here");
     assert.equal(remote.remedy, `run \`cotal doctor auth --space remote\` in the folder space remote is registered at: ${elsewhere}`, "its step names that root");
+
+    // One root can hold the trust of one space and be the root of another, open one.
+    const beside = "open-beside", ts = new Date().toISOString();
+    const several = async (where: string) => {
+      for (const [values, words] of [[{}, ""], [{ json: true }, " --json"], [{ fix: true, plain: true }, " --plain"]] as const) {
+        const mixed = await refusal(values, ["auth"]);
+        assert.equal(mixed.code, "TARGET_AMBIGUOUS", `without --space, trust for one space and ${where} for another refuse`);
+        assert.deepEqual(mixed.target, { root, space: null, candidates: [SPACE, beside] }, "the refusal names both");
+        assert.equal(mixed.remedy, `run \`cotal doctor auth${"fix" in values ? " --fix" : ""} --space ${SPACE}${words}\` here, or name another listed space with --space`, "its step is the same command with a space");
+      }
+      assert.equal((await runDoctor({ json: true })).envelope?.outcome, "ok", "the space with trust is still checked by name");
+      assert.equal((await runDoctor({ json: true, space: beside })).envelope?.outcome, "no-op", "the open one is still a no-op by name");
+    };
+    recordMesh({ space: beside, server: "nats://127.0.0.1:9", root, mode: "open", ts, origin: "up" });
+    await several("an open registration");
+    removeMesh(beside);
+    writeStackJournal(root, undefined, {
+      schemaVersion: 1, kind: "cotal-stack-controller", root, space: beside, server: "nats://127.0.0.1:9", mode: "open",
+      members: STACK_ROLES.map((role) => ({ role, definition: `stack-${role}`, instanceId: null, state: "not-attempted" })),
+      operation: { id: randomUUID(), kind: "down", phase: "completed", recordedAt: ts, withAgents: false }, updatedAt: ts,
+    });
+    await several("a stopped open stack");
+    unlinkSync(stackJournalPath(root));
 
     // Legacy export records have no provisioning field. New records preserve it for both
     // same-key and fresh-key repairs without adding provisioning to legacy files.

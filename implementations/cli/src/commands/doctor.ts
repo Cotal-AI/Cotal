@@ -153,21 +153,29 @@ export function validateDoctorArguments(args: ParsedArgs): void {
   }
 }
 
+/** Without `--space` the check needs the one space this root holds: in its signing trust, an open registration or
+ *  the stack journal of an open space. Several are a target the caller picks, not an inventory that failed validation. */
+function refuseSeveralSpaces(root: string, values: FlagValues<typeof doctorFlags>): void {
+  let trusted: string[] = [];
+  try { const inventory = accountInventory(authDir(root)); if (!inventory.corrupt.length) trusted = inventory.spaces; } catch { /* refused where the trust is read */ }
+  const stack = readStackJournal(root)?.journal;
+  const open = meshesForRoot(root).filter((entry) => entry.mode === "open").map((entry) => entry.space);
+  const spaces = [...new Set([...trusted, ...open, ...(stack?.mode === "open" ? [stack.space] : [])])];
+  if (spaces.length < 2) return;
+  const format = values.json ? " --json" : values.plain ? " --plain" : "";
+  const retry = `cotal doctor auth${values.fix ? " --fix" : ""}${targetWords({ space: spaces[0] })}${format}`;
+  throw new CommandFailure("refused", "TARGET_AMBIGUOUS", `this root holds ${spaces.length} spaces (${spaces.join(", ")}); doctor auth diagnoses one space`, {
+    target: { root, space: null, candidates: spaces }, remedy: `run ${codeSpan(retry)} here, or name another listed space with --space`,
+  });
+}
+
 /** The space recorded as open at this root, in its stack journal or registration. Missing signing
  *  trust alone is never read as an open space. */
-function recordedOpenSpace(root: string, space: string | undefined, values: FlagValues<typeof doctorFlags>, cwd?: string): { root: string; space: string; checked: boolean } | undefined {
+function recordedOpenSpace(root: string, space: string | undefined, cwd?: string): { root: string; space: string; checked: boolean } | undefined {
   const stack = readStackJournal(root)?.journal;
   // Bare, the scope is the one space registered at this root, not a selection made for other
   // commands: resolving the selection names another folder's space, and the open branch is missed.
   const here = space === undefined ? meshesForRoot(root) : [];
-  const open = here.filter((entry) => entry.mode === "open").map((entry) => entry.space);
-  if (open.length > 1) {
-    const format = values.json ? " --json" : values.plain ? " --plain" : "";
-    const retry = `cotal doctor auth${values.fix ? " --fix" : ""}${targetWords({ space: open[0] })}${format}`;
-    throw new CommandFailure("refused", "TARGET_AMBIGUOUS", `this root has ${open.length} open spaces (${open.join(", ")}); doctor auth diagnoses one space`, {
-      target: { root, space: null, candidates: open }, remedy: `run ${codeSpan(retry)} here, or name another listed space with --space`,
-    });
-  }
   if (stack?.mode === "open" && (space === undefined || space === stack.space)) return { root, space: stack.space, checked: true };
   const named = space ?? (here.length === 1 ? here[0]!.space : undefined);
   try {
@@ -271,13 +279,7 @@ export async function doctor(args: ParsedArgs): Promise<void> {
   const values = args.values as FlagValues<typeof doctorFlags>;
   const cwd = process.cwd(), root = findCotalRoot(cwd);
   const repair: RepairObservation = { requested: values.fix === true, attempted: false, authority: null, results: [], migrationAttempted: false, migrations: [], coordinationCleanup: "not-opened" };
-  if (!values.space) {
-    // Several valid accounts are a target the caller picks with --space, not an inventory that failed
-    // validation. An unreadable or corrupt inventory still refuses as SCHEMA_INVALID below.
-    let spaces: string[] = [];
-    try { const inventory = accountInventory(authDir(root)); if (!inventory.corrupt.length) spaces = inventory.spaces; } catch { /* refused by the read below */ }
-    if (spaces.length > 1) throw new CommandFailure("refused", "TARGET_AMBIGUOUS", `this root holds accounts for ${spaces.length} spaces (${spaces.join(", ")}); doctor auth diagnoses one space`, { target: { root, space: null, candidates: spaces }, remedy: `pass --space with one of ${spaces.join(", ")}` });
-  }
+  if (!values.space) refuseSeveralSpaces(root, values);
   let auth: Awaited<ReturnType<typeof getSpaceAuth>>;
   try { auth = values.space ? await getSpaceAuth(workspaceSecretStore(root), values.space) : await getSoleSpaceAuth(workspaceSecretStore(root), authDir(root)); }
   catch (error) {
@@ -286,7 +288,7 @@ export async function doctor(args: ParsedArgs): Promise<void> {
     try { files = accountInventory(authDir(root)).corrupt.map((file) => join(authDir(root), file)); } catch { /* the trust folder itself could not be read */ }
     throw new CommandFailure("refused", "SCHEMA_INVALID", `the local authority inventory under ${authDir(root)} could not be validated${files.length ? ` (${files.join(", ")})` : ""}; no repair was attempted`, { target: { root, space: values.space ?? null }, remedy: `restore ${files.length ? files.join(", ") : "the trust records in that folder"} from backup; do not remove other account records, then re-run \`cotal up\`` });
   }
-  const registeredOpen = recordedOpenSpace(root, values.space ?? auth?.space, values, values.space && !auth ? cwd : undefined);
+  const registeredOpen = recordedOpenSpace(root, values.space ?? auth?.space, values.space && !auth ? cwd : undefined);
   const legacy = !registeredOpen && !auth ? legacyOpenRecord(root) : undefined;
   const retained = legacy?.space !== undefined && (values.space === undefined || values.space === legacy.space)
     ? { root, space: legacy.space, checked: true } : undefined;
