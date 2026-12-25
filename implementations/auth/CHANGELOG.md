@@ -1,5 +1,19 @@
 # @cotal-ai/auth
 
+## 0.228.1
+
+### Patch Changes
+
+- 3cf6e1e: An access edit made while the auth service enrolls a Manager's agent reaches the agent's read record. The enrollment reads the committed grant when it writes that record, and is refused when the grant is gone by then. Its answer names the shorter list if an edit took a channel from it.
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+- Updated dependencies [be910f8]
+- Updated dependencies [9aac466]
+- Updated dependencies [43fc42c]
+- Updated dependencies [28f485c]
+  - @cotal-ai/core@0.228.1
+  - @cotal-ai/workspace@0.228.1
+  - @cotal-ai/lang@0.228.1
+
 ## 0.228.0
 
 ### Patch Changes
