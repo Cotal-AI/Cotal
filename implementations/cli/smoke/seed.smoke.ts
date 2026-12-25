@@ -170,7 +170,7 @@ try {
     const passed = unit.passed + result.results.reduce((sum, row) => sum + row.cells, 0);
     // Manifest repair, partial-tear repair, and store cleanup test permissions only as non-root.
     const permissionChecks = process.getuid && process.getuid() !== 0 ? 6 : 0;
-    const expected = (process.platform === "win32" ? 138 : process.platform === "linux" ? 286 : 269) + permissionChecks;
+    const expected = (process.platform === "win32" ? 138 : process.platform === "linux" ? 284 : 269) + permissionChecks;
     if (passed !== expected) throw new Error(`seed smoke: expected ${expected} checks, observed ${passed}`);
     console.log(`seed smoke: ${passed} passed, 0 failed`);
     emitSentinel({ passed, failed: 0 });

@@ -5,9 +5,9 @@
  *  The reason the service records for a failed connector install is the CLI's own refusal with its next step. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { connectorWriter, ConnectorRepairRefusal } from "../daemon/connector-writer.js";
 import { refusalLine } from "../daemon/generation.js";
@@ -117,18 +117,24 @@ await cell("W6 the local repair is unchanged: it waits for a reconcile in flight
 
 await cell("R1 a failed connector install is recorded with the CLI's refusal and its next step, in one line, in any locale", async () => {
   // An extensions folder that is a link refuses with a next step on every platform.
-  const home = mkdtempSync(join(tmpdir(), "connector-writer-")), config = join(home, "config", "cotal"), linked = join(home, "linked");
+  const home = mkdtempSync(join(tmpdir(), "connector-writer-")), config = join(home, "config", "cotal"), linked = join(home, "linked"), onPath = join(home, "bin");
+  // The refusal names the `cotal` on PATH, so the fixture puts one there. It is never run.
+  const launcher = process.platform === "win32" ? "cotal.cmd" : "cotal";
   try {
     mkdirSync(config, { recursive: true });
     mkdirSync(linked);
+    mkdirSync(onPath);
+    writeFileSync(join(onPath, launcher), "", { mode: 0o755 });
     symlinkSync(linked, join(config, "extensions"), "junction");
     const base = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COTAL_|LC_|LANG)/.test(key)));
     for (const [locale, color] of [["C.UTF-8", {}], ["C", {}], ["C.UTF-8", { FORCE_COLOR: "1" }]] as const) {
-      const { stderr } = spawnSync(process.execPath, [join(import.meta.dirname, "..", "dist", "cotal.js"), "ext", "seed", "--repair"], {
-        encoding: "utf8", env: smokeTelemetryEnv({ ...base, HOME: home, COTAL_HOME: join(home, "cotal"), XDG_CONFIG_HOME: join(home, "config"), COTAL_ALLOW_CHECKOUT_SEED: "1", LC_ALL: locale, ...color }),
+      const { status, stderr } = spawnSync(process.execPath, [join(import.meta.dirname, "..", "dist", "cotal.js"), "ext", "seed", "--repair"], {
+        encoding: "utf8", env: smokeTelemetryEnv({ ...base, PATH: `${onPath}${delimiter}${process.env.PATH}`, HOME: home, COTAL_HOME: join(home, "cotal"), XDG_CONFIG_HOME: join(home, "config"), COTAL_ALLOW_CHECKOUT_SEED: "1", LC_ALL: locale, ...color }),
       });
       const line = refusalLine(stderr) ?? "";
-      assert.match(line, /^\S the extensions folder .+ is a symbolic link, .+\. Next: put the folder it links to at .+, then run `[^`]*ext seed --repair`$/, `${locale}: ${line}`);
+      assert.equal(status, 1, `${locale}: ${stderr}`);
+      assert.match(line, /^\S the extensions folder .+ is a symbolic link, .+\. Next: put the folder it links to at .+, then run `/, `${locale}: ${line}`);
+      assert.ok(line.endsWith(`then run \`${launcher} ext seed --repair\``), `${locale}: ${line}`);
     }
   } finally { rmSync(home, { recursive: true, force: true }); }
   assert.equal(refusalLine("→ Installing 7 connectors\n× npm is not on PATH - fix that, then retry\r\n"), "× npm is not on PATH - fix that, then retry", "a refusal without a separate step");

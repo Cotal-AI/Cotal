@@ -91,7 +91,9 @@ try {
   rmSync(extensionsDir(), { recursive: true });
   symlinkSync(linked, extensionsDir());
   const refused = updateAdd();
-  assert.match(refused.stderr, /is a symbolic link/, "ext __update-add refuses a linked extensions folder");
+  assert.equal(refused.status, 2, `ext __update-add refuses a linked extensions folder: ${refused.stderr}`);
+  assert.match(refused.stderr, /is a symbolic link/, "and says why");
+  assert.deepEqual(recordedUmasks(), [], "before it starts npm");
   assert.deepEqual(readdirSync(linked), [], "and writes nothing through the link");
 } finally {
   releasePass?.();
