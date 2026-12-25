@@ -8,11 +8,11 @@
  * truth, so the cotal_* surface can't drift across adapters.
  */
 import { z } from "zod";
-import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, channelInAllow, patternInAllow, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, sleepingDmNotice, isAnycastSeq, isBaselineSelfLifecycleCommand, type AnycastStatus, type PresenceStatus } from "@cotal-ai/core";
+import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, channelInAllow, patternInAllow, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, sleepingDmNotice, isBaselineSelfLifecycleCommand, type PresenceStatus } from "@cotal-ai/core";
 import type { MeshAgent, InboxItem } from "./agent.js";
 // The neutralization and the per-item rendering live in `framing.ts`, one convention shared with
 // the auto-injected block, and are used here rather than restated. See that file for the rule.
-import { attributionSafe, fmtFrom } from "./framing.js";
+import { attributionSafe, fmtFrom, shownParticipant } from "./framing.js";
 import { isAuthed, type AgentConfig } from "./config.js";
 import { logicPortOf } from "./agent-port-held.js";
 import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
@@ -22,21 +22,13 @@ import { connectorVersion } from "./connector-version.js";
 import { ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
-import { managerToolSpecs } from "./tool-specs-manager.js";
+import { managerToolSpecs, runReadToolSpecs } from "./tool-specs-manager.js";
+import { gatewayReadParent, inboxPeekToolSpec } from "./tool-specs-gateway-reads.js";
+import { anycastStatusToolSpec, anycastToolSpec, getStatusToolSpec, statusToolSpec } from "./tool-specs-status.js";
 import { artifactFetchSpec, artifactSendSpec, artifactsOffered, type AttachmentFolders } from "./tool-specs-artifacts.js";
 import { turnImagesSpec } from "./tool-specs-turn-images.js";
 import { TURN_IMAGES_TOOL } from "./turn-image-store.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
-
-/** How many holders a `cotal_anycast` result names before it counts the rest. */
-const NAMED_HOLDERS = 8;
-
-/** A participant name safe for one line. A missing or whitespace-only name is the id. */
-function shownParticipant(name: string, id: string): string {
-  if (name.trim()) return attributionSafe(name);
-  const ident = attributionSafe(id);
-  return ident.trim() ? ident : "(unnamed)";
-}
 
 function rosterDescription(value: unknown): string {
   const description = typeof value === "string" ? value.trim() : "";
@@ -49,67 +41,6 @@ function payloadRefused(error: unknown): boolean {
     if (e.name === "InvalidArgumentError" && e.message.includes("max_payload")) return true;
   }
   return false;
-}
-
-/** A holder by name and id. Both reach this from peers or the record, so neither may break a line.
- *  A missing or whitespace-only name is the holder's id. */
-function holderLabel(h: { id: string; name: string }): string {
-  const ident = attributionSafe(h.id);
-  const shownId = ident.trim() ? ident : "(unnamed)";
-  return h.name.trim() ? `${attributionSafe(h.name)} (${shownId})` : shownId;
-}
-
-/** The holders of a role, by name and id, from one roster read; `when` says which read. */
-function holdersLine(holders: { id: string; name: string }[] | undefined, when = "at send"): string {
-  if (holders === undefined) return `holders unknown ${when}: the presence view was not current`;
-  if (!holders.length) return `0 holders online ${when}`;
-  const named = holders.slice(0, NAMED_HOLDERS).map(holderLabel).join(", ");
-  const more = holders.length > NAMED_HOLDERS ? ` and ${holders.length - NAMED_HOLDERS} more` : "";
-  return `${holders.length === 1 ? "holder" : "holders"} online ${when}: ${named}${more}`;
-}
-
-const TAKEN_MEANS =
-  "Taken means that holder's connector was about to show it to its agent, not that the agent read, ran or finished it.";
-
-function takenFollowUp(taker: { id: string; name: string }): string {
-  return `Ask ${shownParticipant(taker.name, taker.id)} with cotal_dm about the work, or use cotal_run for work you need followed to the end.`;
-}
-
-const UNKNOWN_OUTCOME =
-  "Its outcome is unknown: a holder on an older connector may have taken it without a recorded take, it may have been dropped as malformed, or its record expired a day after it left the queue.";
-
-function removalLine(status: Extract<AnycastStatus, { state: "cancelled" }>): string {
-  if (status.removal === "deleted") return "It was removed from the queue before any holder took it.";
-  if (status.removal === "already-gone")
-    return "It had already left the queue when the delivery daemon went to remove it: an earlier removal whose answer was lost may have taken it off, the queue may have been recreated, or a holder on an older connector, which records no take, may have taken it.";
-  return "No holder can take it now; the delivery daemon has not finished removing it from the queue.";
-}
-
-/** A request's status, as `cotal_anycast` with `seq` reports it (SPEC §8.1). */
-function renderAnycastStatus(status: AnycastStatus, holders?: { id: string; name: string }[]): string {
-  const seq = status.seq;
-  if (status.state === "unknown")
-    return `No request seq ${seq} from you is on the queue, and the delivery daemon holds no record of it. ${UNKNOWN_OUTCOME}`;
-  if (status.state === "cancelled") return `Request seq ${seq} on @${status.role} is cancelled. ${removalLine(status)}`;
-  if (status.state === "waiting")
-    return `Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, "now")}). ` +
-      `A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder. Cancel it with seq ${seq} and cancel: true.`;
-  const before = status.previous
-    ? ` Before that, ${holderLabel(status.previous)} took it and did not confirm it before its ack wait ran out, so ${attributionSafe(status.previous.name)} may also have started it.`
-    : "";
-  return `Request seq ${seq} on @${status.role} was taken by ${holderLabel(status.taker)} at ${new Date(status.at).toISOString()}.${before} ` +
-    `${TAKEN_MEANS} ${takenFollowUp(status.taker)}`;
-}
-
-/** A cancel's outcome, as `cotal_anycast` with `seq` and `cancel: true` reports it (SPEC §8.1). */
-function renderAnycastCancel(status: AnycastStatus): string {
-  const seq = status.seq;
-  if (status.state === "cancelled") return `Cancelled request seq ${seq} on @${status.role}. ${removalLine(status)}`;
-  if (status.state === "taken")
-    return `Not cancelled: request seq ${seq} on @${status.role} was already taken by ${holderLabel(status.taker)}. ${TAKEN_MEANS} ${takenFollowUp(status.taker)}`;
-  if (status.state === "unknown")
-    return `Not cancelled: no request seq ${seq} from you is on the queue, and the delivery daemon holds no record of it. ${UNKNOWN_OUTCOME}`;
-  return `Not cancelled: request seq ${seq} on @${status.role} is still waiting. Try the cancel again.`;
 }
 
 /** Cap on the JSON text a generic endpoint tool returns into the session. */
@@ -204,15 +135,6 @@ const endpointInstanceArg = z
   }, "instance must be a lifecycle token ([a-z0-9]{26,32})")
   .optional()
   .describe("Optional instance id: call this one instance of the endpoint on its own rail, never another. Pass it when you were handed a command on one instance; cotal_orientation shows which. Omitted, a launcher-pinned Manager call uses its launcher and other calls let the endpoint pick.");
-
-/** One-line meaning of each attention mode, echoed back on set/read so the agent always sees the
- *  effect of a mode it may have set turns ago (self-visibility is the escape hatch for `focus`). */
-const ATTENTION_DESC: Record<"open" | "dnd" | "focus", string> = {
-  open: "open — you receive everything; untagged channel chatter wakes you when idle",
-  dnd: "dnd — channel chatter no longer wakes you (it still arrives in your next turn); DMs, anycast, and @mentions still wake you",
-  focus:
-    "focus — only DMs and anycast reach your context; an @mention wakes you to pull; untagged channel chatter is held on the channel — read it with cotal_inbox",
-};
 
 /** How many rows one `cotal_channels` reply lists before it says how to continue. */
 const CHANNEL_ROWS = 100;
@@ -851,98 +773,8 @@ export function cotalToolSpecs(
         }
       },
     },
-    {
-      name: "cotal_anycast",
-      title: "Cotal: ask any agent of a role",
-      description:
-        "Ask whoever holds a role. Use it only when the team was built for it, with agents that hold the role to take requests, such as a pool of reviewers started with cotal_spawn and role. " +
-        "The request waits on the role's queue until one of them takes it, which can take a while if they are all busy, and one sent while no agent holds the role is kept for the next that does. Without such a pool, mention a named agent on the task's channel, send a DM, or spawn a helper. " +
-        "The result gives the request's seq and the holders online at send. Except on an open mesh, you get a notice naming the holder that takes it, seq alone reads the request's status, and seq with cancel: true cancels it while it still waits. A cancel is refused once a holder took the request. " +
-        "Anycast does not follow the work after someone takes it. To follow work to the end, use cotal_run. " +
-        'Example: `{role: "review-frontend", text: "Review issue #812, the checkout button. Post your findings on #review.checkout."}`',
-      schema: {
-        role: z.string().optional().describe("Send: the role to address (e.g. reviewer). Give it with text."),
-        text: z.string().optional().describe("Send: the request."),
-        seq: z.number().optional().describe("Status or cancel: the seq a send returned. Give it alone for the request's status."),
-        cancel: z.boolean().optional().describe("Cancel: true, with seq, cancels that request while it still waits."),
-      },
-      async run(agent, config, { role, text: msg, seq, cancel }: { role?: string; text?: string; seq?: number; cancel?: boolean }) {
-        // One call does one thing, and a call that is not exactly one of them changes nothing.
-        const sending = role !== undefined || msg !== undefined;
-        const asking = seq !== undefined || cancel !== undefined;
-        if (sending && asking)
-          return err("cotal_anycast does one thing per call: send with role and text, read a status with seq, or cancel with seq and cancel: true. Nothing was sent, read or cancelled.");
-        if (asking) {
-          if (seq === undefined) return err("cancel needs the seq of the request to cancel. Nothing was cancelled.");
-          if (!isAnycastSeq(seq)) return err(`seq must be a whole number of at least 1, the seq a send returned; got ${seq}. Nothing was read or cancelled.`);
-          if (cancel === false) return err("cancel takes only true. Give seq alone for the request's status. Nothing was read or cancelled.");
-          if (!isAuthed(config))
-            return err("This is an open mesh: it runs no delivery daemon, so it keeps no record of a request after its send, and a request cannot be read or cancelled by seq.");
-          try {
-            const status = cancel ? await agent.cancelAnycast(seq) : await agent.anycastStatus(seq);
-            const holders = status.state === "waiting" ? await agent.roleHolders(status.role) : undefined;
-            return ok(cancel ? renderAnycastCancel(status) : renderAnycastStatus(status, holders));
-          } catch (e) {
-            return err(`Couldn't ${cancel ? "cancel" : "read the status of"} request seq ${seq}: ${(e as Error).message}`);
-          }
-        }
-        if (role === undefined || msg === undefined)
-          return err("A send needs both role and text. Nothing was sent.");
-        try {
-          const { ack, holdersAtSend } = await agent.anycast(role, msg);
-          const dup = ack.duplicate ? " duplicate publication." : "";
-          // Zero holders is not a failure: the queue keeps the request for whoever takes the role
-          // next. Say so, so it reads neither as delivered nor as lost.
-          const none =
-            holdersAtSend?.length === 0
-              ? ` No present agent holds @${role}, so the request waits on its queue until one does. Roles match exactly; cotal_roster shows the roles present.`
-              : "";
-          const follow = isAuthed(config)
-            ? ` You get a notice naming the holder that takes it. Read its status with seq ${ack.seq}, or cancel it with seq ${ack.seq} and cancel: true while it waits.`
-            : "";
-          return ok(`Request stored as seq ${ack.seq} on the @${role} queue (${holdersLine(holdersAtSend)}; delivery not confirmed).${dup}${none}${follow}`);
-        } catch (e) {
-          return err(`Couldn't send: ${(e as Error).message}`);
-        }
-      },
-    },
-    {
-      name: "cotal_status",
-      title: "Cotal: set your status / attention",
-      description:
-        "Set your presence status (what you're doing, so peers can see) and/or your attention mode (how much peer traffic interrupts you). Both are optional: pass only the one you want to change; with neither, it reports your current status and attention. A connector that sees your turns also sets status itself, working when a turn starts and idle when it ends, so a status you set holds until your next turn starts. This changes presence only and does not complete a workflow turn.",
-      schema: {
-        status: z
-          .enum(["idle", "working", "waiting"])
-          .optional()
-          .describe(
-            "idle = free; working = busy on a task; waiting = blocked on input, approval, or a peer.",
-          ),
-        attention: z
-          .enum(["open", "dnd", "focus"])
-          .optional()
-          .describe(
-            "open = receive everything; dnd = don't wake me for untagged channel chatter (it still arrives next turn); focus = only DMs/anycast reach my context, @mentions wake me to pull, untagged chatter is held on the channel for cotal_inbox. Resets to open at the start of each session.",
-          ),
-        activity: z.string().optional().describe("Short note on what you're doing right now."),
-      },
-      async run(agent, _config, { status, attention, activity }: { status?: PresenceStatus; attention?: "open" | "dnd" | "focus"; activity?: string }) {
-        try {
-          if (status) await agent.resetStatus(status, activity);
-          else if (activity !== undefined) await agent.setActivity(activity);
-          if (attention) await agent.setAttention(attention);
-          const lines: string[] = [];
-          if (status || activity !== undefined)
-            lines.push(`You are now ${agent.status}${activity ? `: ${activity}` : ""}.`);
-          if (attention) lines.push(`Attention: ${ATTENTION_DESC[attention]}.`);
-          if (!lines.length)
-            lines.push(`Status: ${agent.status}. Attention: ${ATTENTION_DESC[agent.attention]}.`);
-          return ok(lines.join("\n"));
-        } catch (e) {
-          return err(`Couldn't update: ${(e as Error).message}`);
-        }
-      },
-    },
+    anycastToolSpec,
+    statusToolSpec,
     {
       name: "cotal_channel_info",
       title: "Cotal: what a channel is for",
@@ -1172,9 +1004,15 @@ export function cotalToolSpecs(
   // with `{owner, actor}` therefore succeeded on all five hosts while this factory advertised that
   // it had closed the seam. A no-argument tool gets a closed EMPTY object, so the refusal is the
   // same refusal everywhere and "takes nothing" never degrades into "takes anything".
-  return [...specs, artifactFetchSpec(env, folders), artifactSendSpec(env, folders), turnImagesSpec()]
+  return [
+    ...specs, artifactFetchSpec(env, folders), artifactSendSpec(env, folders), turnImagesSpec(),
+    inboxPeekToolSpec, ...runReadToolSpecs, anycastStatusToolSpec, getStatusToolSpec,
+  ]
     .filter((spec) => canSpawn || (spec.name !== "cotal_spawn" && spec.name !== "cotal_persona" && spec.name !== "cotal_personas"))
-    .filter((spec) => canRun || spec.name !== "cotal_run")
+    .filter((spec) => {
+      const parent = gatewayReadParent(spec.name);
+      return (!parent || offered?.has(parent) === true) && (canRun || (parent ?? spec.name) !== "cotal_run");
+    })
     // A turn's images are read back only where a host lists the tool for a connection whose
     // connector holds them. A seat a manager launched is handed the images themselves, so a host
     // that names no tool set offers nothing here.
