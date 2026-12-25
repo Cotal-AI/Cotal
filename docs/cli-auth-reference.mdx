@@ -529,8 +529,12 @@ changing permissions.
 
 ### Diagnosis limits
 
-Plain diagnosis starts no repair or connection. A required legacy credential or user-auth directory
+Plain diagnosis starts no repair. A required legacy credential or user-auth directory
 migration refuses instead of silently moving files or reading canonical absence as an empty scope.
+When the folder holds signing trust, the report also asks the recorded Managers of the spaces registered on
+this computer which seats their next stop ends, as
+[`cotal manager seats`](cli-agents-reference.mdx#seats) does. It connects to those spaces for that, and a Manager
+that does not answer or whose record is damaged is listed as unknown.
 A credential file that other accounts can open is a finding that names its mode, with `chmod 600`
 on the file as its repair. That includes the space's own store credentials, and the other files are
 still checked. Each file is also parsed the way `--creds` checks one, so a file the NATS
