@@ -234,7 +234,7 @@ function failureExit(cmd: Command, failure: CommandFailure, json: boolean, plain
   // envelope cannot be written for a reason other than a closed pipe. The exit status stands either way.
   if (!json) writeReport();
   else try {
-    const recognize = cmd.name === "backup" ? typographicOptions(cmd) : undefined;
+    const recognize = cmd.name === "backup" || cmd.name === "doctor" ? typographicOptions(cmd) : undefined;
     const subcommand = cmd.name === "backup" || cmd.name === "auth" || cmd.name === "doctor" || cmd.name === "endpoint"
       ? findSubcommand(cmd, metadataPositionals(cmd, words, recognize && { optionSpelling: (word) => recognize(word)?.spelling }).positionals[0]?.value)?.name
       : undefined;

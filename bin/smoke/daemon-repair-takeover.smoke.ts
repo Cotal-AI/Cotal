@@ -427,18 +427,20 @@ process.exit(0)
       continue;
     }
     if (mode === "app-change-running") {
-      // An agent-app install holds the shared admission gate; a move must wait, never cut it off.
+      // Another change of the service holds the service-change lock; a move waits for it, never cuts it off, and then goes on.
       const gate = openSync(join(paths.state, "agent-app.lock"), constants.O_RDWR | constants.O_CREAT, 0o600);
-      assert.ok(lockExclusiveNb(gate), "the smoke holds the agent-app gate");
+      assert.ok(lockExclusiveNb(gate), "the smoke holds the service-change lock");
+      const moving = run(["daemon", "repair", "--apply", plan.json.result.digest, "--yes", "--json"]);
       try {
-        const blocked = await run(["daemon", "repair", "--apply", plan.json.result.digest, "--yes", "--json"]);
-        assert.equal(blocked.code, 2, blocked.output);
-        assert.equal(blocked.json.error.code, "LIFECYCLE_BLOCKED");
-        assert.ok(!existsSync(effects), "a move during an app change runs no native command");
+        await delay(8_000);
+        assert.ok(!existsSync(effects), "a move during another service change runs no native command");
         assert.equal(readFileSync(unitPath, "utf8"), source, "the other installation's unit is unchanged");
         assert.equal((await queryDaemon({ paths })).ok, true, "its service keeps answering");
       } finally { closeSync(gate); }
-      console.log("PASS a move waits for a running agent-app change and changes nothing");
+      const moved = await moving;
+      assert.equal(moved.code, 0, moved.output);
+      assert.ok(readFileSync(unitPath, "utf8").includes(`"${entry}"`), "once the other change has ended, the unit names this installation");
+      console.log("PASS a move waits for another change of the service, then goes on");
       continue;
     }
     const applied = await run(["daemon", "repair", "--apply", plan.json.result.digest, "--yes", "--json"]);
