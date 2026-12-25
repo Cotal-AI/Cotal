@@ -150,15 +150,12 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
           pendingOutput = pendingOutput.then(() => outputReady);
           later(async (c) => {
             try {
-              const u = await c.subscribeOutput((chunk) => {
-                if (!cancelled) fn(chunk);
-              });
+              const u = await c.subscribeOutput((chunk) => { if (!cancelled) fn(chunk); });
               unsub = u;
               if (cancelled) return u();
               sessionUnsubs.add(u);
               liveUnsubs.add(u);
-              // The custodian sends the saved output right behind its answer to the subscription, so its answer
-              // to any later request says that the saved output is through.
+              // The saved output follows the answer to the subscription, so the answer to a later request says it is through.
               await c.health();
             } finally {
               releaseOutput();
