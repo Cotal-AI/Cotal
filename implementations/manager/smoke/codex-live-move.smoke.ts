@@ -76,6 +76,8 @@ const handoffEntered = join(seatDir, "handoff-entered");
 const handoffRelease = join(seatDir, "handoff-release");
 const socketCloseObserved = join(seatDir, "socket-close-observed");
 const socketCloseRelease = join(seatDir, "socket-close-release");
+const childFinalizeObserved = join(seatDir, "child-finalize-observed");
+const childFinalizeRelease = join(seatDir, "child-finalize-release");
 const ENTRY_ID = "smoke-live-move";
 const olderHostRoot = process.env.COTAL_SMOKE_CODEX_OLDER_HOST;
 const observeOlderHost = process.env.COTAL_OBSERVE_OLDER_HOST === "1";
@@ -192,6 +194,41 @@ async function bundleSocketPauseHost(outfile: string): Promise<void> {
         build.onLoad({ filter: /app-server\.ts$/ }, (args) => ({
           contents: readFileSync(args.path, "utf8").replace("      ws.on(\"close\", () => {", `      ws.on("close", async () => {
         { const fs = await import("node:fs"); fs.appendFileSync(${JSON.stringify(socketCloseObserved)}, "1\\n"); while (!fs.existsSync(${JSON.stringify(socketCloseRelease)})) await new Promise(done => setTimeout(done, 25)); }`),
+          loader: "ts",
+        }));
+      },
+    }],
+  });
+  chmodSync(outfile, 0o600);
+}
+
+async function bundleFinalizePauseHost(outfile: string): Promise<void> {
+  await esbuild.build({
+    entryPoints: [join(repo, "extensions", "connector-codex", "src", "host-main.ts")],
+    bundle: true,
+    minifyWhitespace: true,
+    platform: "node",
+    format: "esm",
+    target: "node20",
+    outfile,
+    banner: {
+      js: "import { createRequire as __cotalCreateRequire } from 'node:module'; const require = __cotalCreateRequire(import.meta.url);",
+    },
+    plugins: [{
+      name: "pause-child-finalization",
+      setup(build: { onLoad(opts: { filter: RegExp }, cb: (args: { path: string }) => { contents: string; loader: string }): void }) {
+        build.onLoad({ filter: /app-server\.ts$/ }, (args) => ({
+          contents: readFileSync(args.path, "utf8")
+            .replace("      ws.on(\"close\", () => {", `      ws.on("close", () => {
+        require("node:fs").appendFileSync(${JSON.stringify(socketCloseObserved)}, "1\\n");`)
+            .replace(
+            `    child.on("exit", (code, signal) => this.finalizeChild(code ?? (signal ? 1 : 0), child));
+    child.on("close", (code, signal) => this.finalizeChild(code ?? (signal ? 1 : 0), child));`,
+            `    let smokeFinalizeGate: Promise<void> | undefined;
+    const smokeWaitToFinalize = () => smokeFinalizeGate ??= (async () => { const fs = await import("node:fs"); fs.appendFileSync(${JSON.stringify(childFinalizeObserved)}, "1\\n"); while (!fs.existsSync(${JSON.stringify(childFinalizeRelease)})) await new Promise(done => setTimeout(done, 25)); })();
+    child.on("exit", (code, signal) => void smokeWaitToFinalize().then(() => this.finalizeChild(code ?? (signal ? 1 : 0), child)));
+    child.on("close", (code, signal) => void smokeWaitToFinalize().then(() => this.finalizeChild(code ?? (signal ? 1 : 0), child)));`,
+            ),
           loader: "ts",
         }));
       },
@@ -331,6 +368,10 @@ const setV1 = olderHostRoot
 if (observePermissionGap === "6") {
   if (olderHostRoot) throw new Error("permission gap 6 needs the current staged host");
   await bundleSocketPauseHost(join(setV1.pkgDir, "dist", "host.js"));
+}
+if (observePermissionGap === "7") {
+  if (olderHostRoot) throw new Error("permission gap 7 needs the current staged host");
+  await bundleFinalizePauseHost(join(setV1.pkgDir, "dist", "host.js"));
 }
 const setV2 = await stageSeededSet(V2, { workerMode: "bundle" });
 const setV3 = await stageSeededSet(V3, { workerMode: "bundle" });
@@ -1203,11 +1244,15 @@ try {
         furtherCommandBeforeRelease: furtherCommand.label, turnAnswerBeforeRelease: turnAnswer,
         turnProviderStartedBeforeRelease,
         presenceReadable: freshPresence !== undefined, advertisesReady: freshPresence?.status === "idle",
+        statusWaiting: freshPresence?.status === "waiting", conditionFailed: freshPresence?.condition?.code === "failed",
+        conditionPermissionUnresolved: freshPresence?.condition?.source === "permission-write-unresolved",
         advertisesOptions: freshPresence?.agentEndpoint?.options === true && freshPresence.options !== undefined,
         optionsReadable: freshOptions.verdict === "ok", optionsUnsettled: freshOptions.unsettled !== undefined,
         oldVersionVisible: visibleVersion?.version === V2, providerWritesBeforeRelease,
         upgradeCompleted,
         presenceReadableAfterCommit: committed !== undefined, advertisesReadyAfterCommit: committed?.status === "idle",
+        statusWaitingAfterCommit: committed?.status === "waiting", conditionFailedAfterCommit: committed?.condition?.code === "failed",
+        conditionPermissionUnresolvedAfterCommit: committed?.condition?.source === "permission-write-unresolved",
         advertisesOptionsAfterCommit: committed?.agentEndpoint?.options === true && committed.options !== undefined,
         readinessReadableAfterCommit: readinessAfterCommit.verdict === "ok",
         providerWritesAfterRelease })}`);
@@ -1273,6 +1318,45 @@ try {
       const setOptionResult = await observeNoSend("set-option");
       const permissionsResult = await observeNoSend("permissions");
       console.log(`OBS F1-bundled-paused-close-no-send ${JSON.stringify({ setOptionResult, permissionsResult })}`);
+    } else if (observePermissionGap === "7" && activeControl) {
+      const observedCount = (): number => existsSync(childFinalizeObserved)
+        ? readFileSync(childFinalizeObserved, "utf8").split("\n").filter(Boolean).length : 0;
+      const socketObservedCount = (): number => existsSync(socketCloseObserved)
+        ? readFileSync(socketCloseObserved, "utf8").split("\n").filter(Boolean).length : 0;
+      const observeNoSend = async (route: "set-option" | "permissions") => {
+        const row = rosterRow(mesh, seat);
+        const providerAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+        const beforeCloseCount = observedCount();
+        const beforeSocketCount = socketObservedCount();
+        rmSync(childFinalizeRelease, { force: true });
+        writeFileSync(closeSocket, "");
+        const hostSocketClosed = await until(() => socketObservedCount() === beforeSocketCount + 1, 5_000);
+        const hostSocketCloseCount = socketObservedCount() - beforeSocketCount;
+        const finalizationDeferred = await until(() => observedCount() === beforeCloseCount + 1, 5_000);
+        const hostFinalizeCount = observedCount() - beforeCloseCount;
+        const threadPresent = (await sendControl(activeControl, { op: "session" }))?.ok === true;
+        let answer: string;
+        let read: Awaited<ReturnType<typeof readOption>>;
+        if (route === "set-option") {
+          answer = row ? await setOption(mesh, row, "sandbox", "read-only") : "unreadable";
+          read = row ? await readOption(mesh, row, "sandbox") : { verdict: "unreadable" };
+        } else {
+          const command = row ? await queueCommand(mesh, row, "permissions", "approval-policy on-request") : { label: "unreadable" };
+          answer = row ? `${command.label}/${await finalCommandState(mesh, row, command.id)}` : command.label;
+          read = row ? await readOption(mesh, row, "approval-policy") : { verdict: "unreadable" };
+        }
+        const providerWritesBefore = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
+        writeFileSync(childFinalizeRelease, "");
+        const providerReady = await until(() => rosterRow(mesh, seat)?.status === "idle"
+          && journal().slice(providerAt).some((entry) => entry.ev === "connected"), 20_000);
+        const providerWritesAfter = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
+        return { route, hostSocketClosed, hostSocketCloseCount, finalizationDeferred, hostFinalizeCount, threadPresent, answer,
+          readVerdict: read.verdict, settingPresent: read.present === true, unsettled: read.unsettled !== undefined,
+          providerWritesBefore, providerReady, providerWritesAfter };
+      };
+      const setOptionResult = await observeNoSend("set-option");
+      const permissionsResult = await observeNoSend("permissions");
+      console.log(`OBS F1-bundled-deferred-finalization-no-send ${JSON.stringify({ setOptionResult, permissionsResult })}`);
     } else {
 
     // Cell 3: mid-turn swap (V2 -> V3) during held WAITEND turn completes same turn and acks once.
