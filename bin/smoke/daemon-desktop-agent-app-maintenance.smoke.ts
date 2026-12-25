@@ -214,17 +214,19 @@ esac
 
     const third = await heldUpdate(target, "3.0.0");
     target.service.kill("SIGSTOP");
-    let unheard: Frame, waited: number;
+    let unheard: Frame, waited: number, untouched: boolean;
     try {
       const from = Date.now();
       third.stop();
-      unheard = await third.ended; waited = Date.now() - from;
+      unheard = await third.ended; waited = Date.now() - from; untouched = third.running();
     } finally { target.service.kill("SIGCONT"); }
     console.log(`  COUNT stop_update_unheard ms=${waited} code=${unheard.error?.code}`);
-    assert.ok(third.running() && waited < 10_000, "the service did not hear the stop, and the answer came within the app's ten seconds"); checks++;
+    assert.ok(untouched && waited < 10_000, "the service did not hear the stop, and the answer came within the app's ten seconds"); checks++;
     assert.equal(unheard.error?.code, "OPERATION_UNKNOWN", "an update whose end nobody saw is not called stopped"); checks++;
-    third.release();
-    await until(() => installed() === "3.0.0", "the update nobody stopped to finish"); checks++;
+    // The stop was sent all the same, so the service acts on it as soon as it runs again.
+    await until(() => !third.running(), "the late stop to end the update"); checks++;
+    await delay(500);
+    assert.equal(installed(), "2.0.0", "an update that a late stop ended records no new version"); checks++;
   } finally { await target.stop(); }
 }
 
