@@ -1045,11 +1045,9 @@ try {
       && stalled.calls.length === 2 && !existsSync(plan.unitPath));
     const script = Buffer.from(ps.args.at(-1)!, "base64").toString("utf16le");
     // Windows PowerShell 5.1 module manifests. Inspect the actual EncodedCommand from plan,
-    // including the conditional instance query, without executing PowerShell on this host.
+    // without executing PowerShell on this host. It asks for one task: listing them all takes seconds.
     const commandModules: Record<string, string> = {
       "Import-Module": "Microsoft.PowerShell.Core",
-      "Where-Object": "Microsoft.PowerShell.Core",
-      "Get-ScheduledTask": "ScheduledTasks",
       "New-Object": "Microsoft.PowerShell.Utility",
       "ConvertTo-Json": "Microsoft.PowerShell.Utility",
     };
