@@ -748,7 +748,9 @@ function onChunk(d) {
           break;
         }
         // A resumed thread starts its MCP servers with the new app-server's configuration.
-        reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model" });
+        reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model",
+          approvalPolicy: params?.approvalPolicy ?? "never",
+          sandbox: { type: ({ "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" })[params?.sandbox] ?? "workspaceWrite" } });
         notify("mcpServer/startupStatus/updated", { threadId: THREAD, name: "cotal", status: "ready", error: null });
         if (process.env.FAKE_CODEX_DIE_ALWAYS === "1") setTimeout(() => process.exit(4), 150);
         break;
@@ -761,7 +763,9 @@ function onChunk(d) {
         }
         break;
       case "thread/start":
-        reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model" });
+        reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model",
+          approvalPolicy: params?.approvalPolicy ?? "never",
+          sandbox: { type: ({ "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" })[params?.sandbox] ?? "workspaceWrite" } });
         notify("thread/started", { thread: { id: THREAD } });
         // Real codex reports each configured MCP server's startup here. The host gates presence
         // on the cotal server reaching `ready`, so a peer never advertises online without its
