@@ -179,7 +179,7 @@ function recordedOpenSpace(root: string, space: string | undefined, cwd?: string
   // Bare, the scope is the open space registered at this root, not a selection made for other commands.
   const entry = space === undefined ? meshesForRoot(root).find((mesh) => mesh.mode === "open") : findMesh(space);
   if (entry === undefined && space !== undefined) {
-    // Nothing is registered under this name, so this reads its prepared record. A damaged one refuses.
+    // Every registration is readable and none has this name, so this reads its prepared record. A damaged one refuses.
     try { resolveMeshTarget(root, { space, readOnly: true }); } catch (error) { if (isMeshRegistryError(error)) throw error; }
   }
   if (entry?.mode !== "open") return undefined;
