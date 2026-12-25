@@ -241,6 +241,11 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
   const stopRecoveryWatch = surface.watchPermissionRecoveryHeld?.((held) => {
     permissionRecoveryHeld = held;
     refreshCommands?.();
+    if (held) void (async () => {
+      await presence.safeStatus("waiting", "permission recovery required", true);
+      await presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
+        message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
+    })();
   });
   const agent = new MeshAgent(config, undefined, {
     writeDiagnostic: surface.writeLogLine,
