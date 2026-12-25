@@ -1,0 +1,203 @@
+name: Linux packages without the Mac builds
+on:
+  push:
+    branches:
+    - lane/probe-linux-publish
+permissions:
+  contents: read
+  actions: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - &id001
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        persist-credentials: false
+    - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      with:
+        node-version: '24'
+        cache: pnpm
+    - run: pnpm install --frozen-lockfile
+    - run: pnpm --workspace-concurrency=1 build
+    - name: The workflow tests
+      run: pnpm smoke:desktop-linux-split
+    - name: Docs
+      if: '!cancelled()'
+      run: node tools/docs-checks/check-docs-voice.mjs && node tools/docs-checks/check-docs-literals.mjs && pnpm check:docs-site
+    - name: Comments
+      if: '!cancelled()'
+      run: pnpm check:comment-history
+    - name: Inventory
+      if: '!cancelled()'
+      run: pnpm smoke:gate-inventory
+    - name: Release tag tests
+      if: '!cancelled()'
+      run: node --test scripts/release-tag-early.test.mjs
+  site:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - *id001
+    - name: Verify the published Linux package repository
+      run: |
+        set -euo pipefail
+        docker run --rm -v "$PWD/desktop/scripts:/scripts:ro" ubuntu:24.04 bash -ec '
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y apt-utils createrepo-c curl gnupg jq python3 rpm systemd zstd
+          bash /scripts/check-linux-repository-site.sh apt
+        '
+        docker run --rm -v "$PWD/desktop/scripts:/scripts:ro" fedora:44 bash -ec '
+          dnf install -y createrepo_c curl gnupg2 jq python3 rpm-build rpm-sign systemd
+          bash /scripts/check-linux-repository-site.sh rpm
+        '
+  real:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - *id001
+    - name: The publish step for v0.229.0, against GitHub and the published repository
+      id: new
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: v0.229.0
+        COMMIT: 1571ba84891a3f3fdc5c5f6771d9e71ce922e6ed
+        COTAL_LINUX_REPOSITORY_URL: https://packages.cotal.ai
+        PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
+        COTAL_LINUX_REPOSITORY_REFRESH: ${{ vars.COTAL_LINUX_REPOSITORY_REFRESH }}
+      run: |
+        set -euo pipefail
+        version=${TAG#v}
+        skip() { echo "$1 The Linux repository is not published."; echo 'publish=false' >> "$GITHUB_OUTPUT"; exit 0; }
+        refuse() { echo "::error::$1 The Linux repository is unchanged; run this job again once that is settled."; exit 1; }
+        printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/linux-repository-public.asc"
+        served=$(bash desktop/scripts/publish-linux-repository.sh served "$RUNNER_TEMP/linux-repository-public.asc" apt rpm/x86_64) \
+          || refuse 'The version the repository serves is not known.'
+        echo "The repository serves ${served:-nothing yet}."
+        if [[ -n $served && $served != "$version" && $(printf '%s\n' "$served" "$version" | sort -V | tail -n 1) == "$served" ]]; then
+          skip "The repository already serves Cotal $served, which is newer than $TAG."
+        fi
+        packages=("Cotal_${version}_amd64.deb" "Cotal-${version}-1.x86_64.rpm")
+        for attempt in {1..40}; do
+          why=''
+          if release=$(gh release view "$TAG" --json isDraft,isPrerelease,assets); then
+            case $(jq -r '"\(.isPrerelease) \(.isDraft)"' <<< "$release") in
+              'false false') ;;
+              'true true' | 'true false') skip "Release $TAG is a prerelease." ;;
+              'false true') why="release $TAG is still a draft" ;;
+              *) why="GitHub did not say whether release $TAG is public" ;;
+            esac
+            for name in "${packages[@]}"; do
+              jq -e --arg name "$name" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$release" > /dev/null \
+                || why=${why:-"release $TAG does not hold $name yet"}
+            done
+          else
+            why="release $TAG could not be read"
+          fi
+          state=''
+          if run=$(gh run list --workflow changesets.yml --event push --branch main --commit "$COMMIT" --limit 1 --json databaseId --jq '.[0].databaseId // empty') && [[ -n $run ]]; then
+            state=$(gh api "repos/$GH_REPO/actions/runs/$run/jobs?filter=latest" --paginate \
+              -q '.jobs[] | select(.name == "verify-install") | "\(.status) \(.conclusion // "-")"' | tail -n 1) || state=''
+          fi
+          case $state in
+            'completed success') ;;
+            completed*) refuse "The install check for this commit did not succeed (verify-install: $state)." ;;
+            *) why=${why:-"the install check for this commit has not succeeded yet (${state:-not found})"} ;;
+          esac
+          if [[ -z $why ]]; then
+            echo "Release $TAG is public and holds both Linux packages, and its install check has passed."
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if (( attempt < 40 )); then sleep 15; fi
+        done
+        refuse "Waited ten minutes, and $why."
+    - name: The publish step for v0.227.1, against GitHub and the published repository
+      id: old
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: v0.227.1
+        COMMIT: e0c63439f0ed46182b1db2bb11e14e4b11290100
+        COTAL_LINUX_REPOSITORY_URL: https://packages.cotal.ai
+        PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
+        COTAL_LINUX_REPOSITORY_REFRESH: ${{ vars.COTAL_LINUX_REPOSITORY_REFRESH }}
+      run: |
+        set -euo pipefail
+        version=${TAG#v}
+        skip() { echo "$1 The Linux repository is not published."; echo 'publish=false' >> "$GITHUB_OUTPUT"; exit 0; }
+        refuse() { echo "::error::$1 The Linux repository is unchanged; run this job again once that is settled."; exit 1; }
+        printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/linux-repository-public.asc"
+        served=$(bash desktop/scripts/publish-linux-repository.sh served "$RUNNER_TEMP/linux-repository-public.asc" apt rpm/x86_64) \
+          || refuse 'The version the repository serves is not known.'
+        echo "The repository serves ${served:-nothing yet}."
+        if [[ -n $served && $served != "$version" && $(printf '%s\n' "$served" "$version" | sort -V | tail -n 1) == "$served" ]]; then
+          skip "The repository already serves Cotal $served, which is newer than $TAG."
+        fi
+        packages=("Cotal_${version}_amd64.deb" "Cotal-${version}-1.x86_64.rpm")
+        for attempt in {1..40}; do
+          why=''
+          if release=$(gh release view "$TAG" --json isDraft,isPrerelease,assets); then
+            case $(jq -r '"\(.isPrerelease) \(.isDraft)"' <<< "$release") in
+              'false false') ;;
+              'true true' | 'true false') skip "Release $TAG is a prerelease." ;;
+              'false true') why="release $TAG is still a draft" ;;
+              *) why="GitHub did not say whether release $TAG is public" ;;
+            esac
+            for name in "${packages[@]}"; do
+              jq -e --arg name "$name" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$release" > /dev/null \
+                || why=${why:-"release $TAG does not hold $name yet"}
+            done
+          else
+            why="release $TAG could not be read"
+          fi
+          state=''
+          if run=$(gh run list --workflow changesets.yml --event push --branch main --commit "$COMMIT" --limit 1 --json databaseId --jq '.[0].databaseId // empty') && [[ -n $run ]]; then
+            state=$(gh api "repos/$GH_REPO/actions/runs/$run/jobs?filter=latest" --paginate \
+              -q '.jobs[] | select(.name == "verify-install") | "\(.status) \(.conclusion // "-")"' | tail -n 1) || state=''
+          fi
+          case $state in
+            'completed success') ;;
+            completed*) refuse "The install check for this commit did not succeed (verify-install: $state)." ;;
+            *) why=${why:-"the install check for this commit has not succeeded yet (${state:-not found})"} ;;
+          esac
+          if [[ -z $why ]]; then
+            echo "Release $TAG is public and holds both Linux packages, and its install check has passed."
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if (( attempt < 40 )); then sleep 15; fi
+        done
+        refuse "Waited ten minutes, and $why."
+    - name: The refresh step, against GitHub and the published repository
+      id: ref
+      env:
+        GH_TOKEN: ${{ github.token }}
+        COTAL_LINUX_REPOSITORY_URL: https://packages.cotal.ai
+      run: |
+        set -euo pipefail
+        latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+        served=v$(curl -fsSL --retry 3 --max-time 60 -- "${COTAL_LINUX_REPOSITORY_URL%/}/apt/dists/stable/main/binary-amd64/Packages" | sed -n 's/^Version: //p')
+        for tag in "$latest" "$served"; do
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The latest release tag or the served version is not a version: $tag"; exit 1; }
+        done
+        tag=$(printf '%s\n' "$latest" "$served" | sort -V | tail -n 1)
+        [[ $(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '.isDraft == false and .isPrerelease == false') == true ]] \
+          || { echo "::error::The repository serves $tag, which is not a public release."; exit 1; }
+        mkdir -p "$RUNNER_TEMP/released"
+        gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern '*_amd64.deb' --pattern '*.x86_64.rpm' --dir "$RUNNER_TEMP/released"
+        (( $(find "$RUNNER_TEMP/released" -name '*.deb' | wc -l) == 1 && $(find "$RUNNER_TEMP/released" -name '*.rpm' | wc -l) == 1 )) \
+          || { echo "::error::Release $tag does not hold exactly one Linux deb and one rpm."; exit 1; }
+        echo "Checking the repository against release $tag."
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+    - name: What they chose
+      env:
+        NEW: ${{ steps.new.outputs.publish }}
+        OLD: ${{ steps.old.outputs.publish }}
+        REF: ${{ steps.ref.outputs.tag }}
+      run: |
+        echo "v0.229.0 publish=$NEW, v0.227.1 publish=$OLD, refresh checks $REF"
+        [[ $NEW == true && $OLD == false ]]
