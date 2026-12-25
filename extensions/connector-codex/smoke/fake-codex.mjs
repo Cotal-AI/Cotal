@@ -270,6 +270,7 @@ const SETTINGS_HOLD = process.env.FAKE_CODEX_SETTINGS_HOLD;
 const SETTINGS_APPLIED = process.env.FAKE_CODEX_SETTINGS_APPLIED;
 const STARTUP_HOLD = process.env.FAKE_CODEX_STARTUP_HOLD;
 const CRASH_NOW = process.env.FAKE_CODEX_CRASH_NOW;
+const CLOSE_SOCKET = process.env.FAKE_CODEX_CLOSE_SOCKET;
 journal({ ev: "observationSwitches", startupHold: STARTUP_HOLD !== undefined, crashNow: CRASH_NOW !== undefined });
 if (STARTUP_HOLD) writeFileSync(`${STARTUP_HOLD}.entered`, "");
 while (STARTUP_HOLD && existsSync(STARTUP_HOLD)) await new Promise((resolve) => setTimeout(resolve, 25));
@@ -278,6 +279,12 @@ if (CRASH_NOW) setInterval(() => {
   rmSync(CRASH_NOW, { force: true });
   journal({ ev: "crashNow" });
   process.exit(3);
+}, 25).unref();
+if (CLOSE_SOCKET) setInterval(() => {
+  if (!existsSync(CLOSE_SOCKET) || !sock) return;
+  rmSync(CLOSE_SOCKET, { force: true });
+  journal({ ev: "socketClosed" });
+  sock.close();
 }, 25).unref();
 const listedModel = (name, effort = "high") => ({
   id: name, model: name, displayName: name, description: "", hidden: false, isDefault: name === "fake-model",

@@ -71,6 +71,7 @@ const settingsHold = join(seatDir, "settings-hold");
 const settingsApplied = join(seatDir, "settings-applied");
 const startupHold = join(seatDir, "startup-hold");
 const crashNow = join(seatDir, "crash-now");
+const closeSocket = join(seatDir, "close-socket");
 const handoffEntered = join(seatDir, "handoff-entered");
 const handoffRelease = join(seatDir, "handoff-release");
 const ENTRY_ID = "smoke-live-move";
@@ -101,7 +102,7 @@ const WRAPPER = join(repo, "bin", "smoke", "fixtures", "legacy-rig-codex.mjs");
 const CANDIDATE_HOST = join(repo, "implementations", "manager", "smoke", "_codex-live-move-candidate.mjs");
 writeFileSync(join(seatDir, "fake"), FAKE);
 writeFileSync(join(seatDir, "log"), log);
-writeFileSync(join(bin, "codex"), `#!/bin/sh\nexport FAKE_CODEX_ROLLOUT=1\nexport FAKE_CODEX_SETTINGS_HOLD="${settingsHold}"\nexport FAKE_CODEX_SETTINGS_APPLIED="${settingsApplied}"\nexport FAKE_CODEX_STARTUP_HOLD="${startupHold}"\nexport FAKE_CODEX_CRASH_NOW="${crashNow}"\nexec "${process.execPath}" "${WRAPPER}" "${seatDir}" "$@"\n`);
+writeFileSync(join(bin, "codex"), `#!/bin/sh\nexport FAKE_CODEX_ROLLOUT=1\nexport FAKE_CODEX_SETTINGS_HOLD="${settingsHold}"\nexport FAKE_CODEX_SETTINGS_APPLIED="${settingsApplied}"\nexport FAKE_CODEX_STARTUP_HOLD="${startupHold}"\nexport FAKE_CODEX_CRASH_NOW="${crashNow}"\nexport FAKE_CODEX_CLOSE_SOCKET="${closeSocket}"\nexec "${process.execPath}" "${WRAPPER}" "${seatDir}" "$@"\n`);
 chmodSync(join(bin, "codex"), 0o700);
 
 const CURRENT_VERSION = (JSON.parse(readFileSync(join(repo, "extensions", "connector-codex", "package.json"), "utf8")) as { version: string }).version;
@@ -1177,6 +1178,35 @@ try {
         advertisesOptionsAfterCommit: committed?.agentEndpoint?.options === true && committed.options !== undefined,
         readinessReadableAfterCommit: readinessAfterCommit.verdict === "ok",
         providerWritesAfterRelease })}`);
+    } else if (observePermissionGap === "5" && activeControl) {
+      const observeNoSend = async (route: "set-option" | "permissions") => {
+        const row = rosterRow(mesh, seat);
+        const providerAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+        const closes = journal().filter((entry) => entry.ev === "socketClosed").length;
+        writeFileSync(startupHold, "");
+        writeFileSync(closeSocket, "");
+        const socketClosed = await until(() => journal().filter((entry) => entry.ev === "socketClosed").length === closes + 1, 5_000);
+        const threadPresent = (await sendControl(activeControl, { op: "session" }))?.ok === true;
+        let answer: string;
+        let unsettled = false;
+        if (route === "set-option") {
+          answer = row ? await setOption(mesh, row, "sandbox", "read-only") : "unreadable";
+          const read = row ? await readOption(mesh, row, "sandbox") : { verdict: "unreadable" };
+          unsettled = read.unsettled !== undefined;
+        } else {
+          const command = row ? await queueCommand(mesh, row, "permissions", "approval-policy on-request") : { label: "unreadable" };
+          answer = row ? `${command.label}/${await finalCommandState(mesh, row, command.id)}` : command.label;
+          const read = row ? await readOption(mesh, row, "approval-policy") : { verdict: "unreadable" };
+          unsettled = read.unsettled !== undefined;
+        }
+        const providerWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
+        rmSync(startupHold, { force: true });
+        await until(() => rosterRow(mesh, seat)?.status === "idle", 20_000);
+        return { route, socketClosed, threadPresent, answer, unsettled, providerWrites };
+      };
+      const setOptionResult = await observeNoSend("set-option");
+      const permissionsResult = await observeNoSend("permissions");
+      console.log(`OBS F1-bundled-present-thread-no-send ${JSON.stringify({ setOptionResult, permissionsResult })}`);
     } else {
 
     // Cell 3: mid-turn swap (V2 -> V3) during held WAITEND turn completes same turn and acks once.
