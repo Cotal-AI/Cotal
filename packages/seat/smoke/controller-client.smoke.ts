@@ -265,7 +265,33 @@ async function scriptedTwoAttaches(): Promise<void> {
   check("E19 an attach that ended before its subscription was answered gets nothing, and the other only its own", one.first === "" && one.second === "for 2", one);
 }
 
-const CHILD = "const fs=require('node:fs');process.stdin.setRawMode(true);process.stdin.on('data',(d)=>fs.appendFileSync(process.env.SINK,d));setInterval(()=>{},1000)";
+/** One attach that asks for its output and its screen at once, as a viewer does. Whatever the custodian sent before it
+ *  took the snapshot is in the snapshot. */
+async function outputAndSnapshot(session: ReturnType<SeatHandle["attach"]>): Promise<{ screen: string; after: string }> {
+  let after = "";
+  session.onData((data) => { after += data.toString("utf8"); });
+  const screen = (await session.backlog()).toString("utf8");
+  await wait(200);
+  return { screen, after };
+}
+
+async function scriptedSnapshot(): Promise<void> {
+  const s = await scripted("snapshot", (m, sock) => {
+    if (m.op === "subscribe-output") {
+      sock.write(Buffer.concat([{ id: m.id, ...plain(m) }, output(1, "saved ")].map(encodeFrame)));
+      return null;
+    }
+    if (m.op !== "snapshot") return undefined;
+    sock.write(encodeFrame(output(1, "live")));
+    return { ...plain(m), data: "saved " };
+  });
+  const h = adoptSeatSync(s.record);
+  handles.push(h);
+  const got = await settle(outputAndSnapshot(h.attach()));
+  check("E20 output saved before the snapshot is only in the snapshot, and later output is delivered", got.ok && got.value.screen === "saved " && got.value.after === "live", got);
+}
+
+const CHILD = "const fs=require('node:fs');process.stdin.setRawMode(true);process.stdin.on('data',(d)=>fs.appendFileSync(process.env.SINK,d));console.log('PRINTED');setInterval(()=>{},1000)";
 const sink = (name: string): string => {
   try {
     return readFileSync(join(root, `${name}.sink`), "utf8");
@@ -326,11 +352,15 @@ async function realSeats(): Promise<void> {
   const still = await settle(h.write("STILL"));
   check("F5 the first handle keeps the seat", still.ok && (await until(() => sink("real").includes("STILL"), 2_000)), still);
 
+  const attaches = [];
+  for (let i = 0; i < 5; i++) attaches.push(await outputAndSnapshot(h.attach()));
+  check("F6 every attach to a running seat gets the text it printed once, in its screen", attaches.every((one) => one.screen.includes("PRINTED") && one.after === ""), attaches);
+
   h.release();
   await wait(300);
   const next = await rawClaim(rec, 2);
-  check("F6 after the handle releases, the next controller's claim of gen 2 is granted", next?.ok === true && next.gen === 2, next);
-  check("F6 the child survives the release and the takeover", live(rec.childPid));
+  check("F7 after the handle releases, the next controller's claim of gen 2 is granted", next?.ok === true && next.gen === 2, next);
+  check("F7 the child survives the release and the takeover", live(rec.childPid));
 }
 
 try {
@@ -341,6 +371,7 @@ try {
   await scriptedUnassigned();
   await scriptedOutput();
   await scriptedTwoAttaches();
+  await scriptedSnapshot();
   await realSeats();
 } finally {
   for (const h of handles) {
