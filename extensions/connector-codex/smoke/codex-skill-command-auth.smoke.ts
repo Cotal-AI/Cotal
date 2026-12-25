@@ -717,36 +717,58 @@ try {
     if (observeF1) {
       const approvalBefore = opt(await optionsNow(), "approval-policy")?.value;
       writeFileSync(`${fakeLog}.hold-mcp-ready`, "");
+      writeFileSync(`${fakeLog}.hold-permission-write`, "");
+      const releaseReady = setTimeout(() => rmSync(`${fakeLog}.hold-mcp-ready`, { force: true }), 12_000);
+      releaseReady.unref();
       const at = fakeEntries().length;
       writeFileSync(`${fakeLog}.crash`, "");
-      const replacementLive = await until(() => {
+      const resumed = await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/resume"), 12_000);
+      let optionsDuring: Awaited<ReturnType<typeof call>> | undefined;
+      let writeDuring: Promise<Awaited<ReturnType<typeof call>>> | undefined;
+      let writeSent = false;
+      let concurrentOptions: Awaited<ReturnType<typeof call>> | undefined;
+      let otherWrite: Awaited<ReturnType<typeof call>> | undefined;
+      if (resumed) {
+        optionsDuring = await call("options");
+        writeDuring = call("set-option", { id: "approval-policy", value: "never" });
+        writeSent = await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "never"), 5_000);
+        concurrentOptions = await call("options");
+        otherWrite = await call("set-option", { id: "sandbox", value: "workspace-write" });
+      }
+      const traceBeforeLift = fakeEntries().slice(at).filter((entry) => entry.method !== undefined).map((entry) => ({ method: entry.method,
+        ...(entry.params?.approvalPolicy !== undefined ? { approval: String(entry.params.approvalPolicy) } : {}),
+        ...(entry.params?.sandboxPolicy !== undefined ? { sandbox: String((entry.params.sandboxPolicy as { type?: unknown }).type ?? "none") } : {}) }));
+      clearTimeout(releaseReady);
+      rmSync(`${fakeLog}.hold-mcp-ready`, { force: true });
+      const replacementLive = resumed && await until(() => {
         const tail = fakeEntries().slice(at);
         const resumed = tail.findIndex((entry) => entry.method === "thread/resume");
         return resumed >= 0
           && tail.some((entry, index) => index > resumed && entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "on-request")
           && tail.some((entry, index) => index > resumed && entry.method === "thread/settings/update" && same(entry.params?.sandboxPolicy, { type: "readOnly" }));
-      }, 40_000);
-      writeFileSync(`${fakeLog}.hold-settings`, "");
-      const write = call("set-option", { id: "approval-policy", value: "never" });
-      const writeSent = await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "never"), 10_000);
-      const concurrentOptions = await call("options");
-      const otherWrite = await call("set-option", { id: "sandbox", value: "workspace-write" });
+      }, 20_000);
       const during = webEp.getRoster().find((row) => row.card.id === `${A}.cody`);
-      rmSync(`${fakeLog}.hold-settings`, { force: true });
-      rmSync(`${fakeLog}.hold-mcp-ready`, { force: true });
-      await write;
-      await otherWrite;
+      rmSync(`${fakeLog}.hold-permission-write`, { force: true });
+      const writeAnswer = writeDuring ? await writeDuring : undefined;
+      const restoreApproval = call("set-option", { id: "approval-policy", value: "on-request" });
+      const restoreSandbox = call("set-option", { id: "sandbox", value: "read-only" });
       const completed = await until(() => webEp.getRoster().some((row) => row.card.id === `${A}.cody` && row.status === "idle"), 20_000);
       const after = webEp.getRoster().find((row) => row.card.id === `${A}.cody`);
+      const traceFinal = fakeEntries().slice(at).filter((entry) => entry.method !== undefined).map((entry) => ({ method: entry.method,
+        ...(entry.params?.approvalPolicy !== undefined ? { approval: String(entry.params.approvalPolicy) } : {}),
+        ...(entry.params?.sandboxPolicy !== undefined ? { sandbox: String((entry.params.sandboxPolicy as { type?: unknown }).type ?? "none") } : {}) }));
       const approvalWrites = fakeEntries().slice(at).filter((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy !== undefined);
       console.log(`OBS F1 ${JSON.stringify({ approvalBefore: String(approvalBefore ?? "none"), approvalWrites: approvalWrites.length,
         neverWrites: approvalWrites.filter((entry) => entry.params?.approvalPolicy === "never").length,
-        replacementLive, writeSent, options: verdict(concurrentOptions), otherWrite: verdict(otherWrite),
+        resumed, traceBeforeLift, traceFinal, replacementLive, writeSent,
+        optionsDuring: optionsDuring ? verdict(optionsDuring) : "not-called", writeDuring: writeAnswer ? verdict(writeAnswer) : "not-called",
+        writeDuringHeldText: writeAnswer?.ok === true && !writeAnswer.value.ok ? writeAnswer.value.error.message.includes("this Codex runtime is held because a permission write has no definitive answer") : false,
+        options: concurrentOptions ? verdict(concurrentOptions) : "not-called", otherWrite: otherWrite ? verdict(otherWrite) : "not-called",
         condition: during?.condition !== undefined, completed, endpointOptions: after?.agentEndpoint?.options === true,
         endpointSetOption: after?.agentEndpoint?.setOption === true, endpointTurn: after?.agentEndpoint?.turn === true,
         endpointInterrupt: after?.agentEndpoint?.interrupt === true, presenceOptions: after?.options !== undefined })}`);
-      await call("set-option", { id: "approval-policy", value: "on-request" });
-      await call("set-option", { id: "sandbox", value: "read-only" });
+      await restoreApproval;
+      await restoreSandbox;
     }
     const badPermissionsAt = updates().length;
     const badPermissions = await run({ target: "command", name: "permissions", args: "anything everywhere" });
