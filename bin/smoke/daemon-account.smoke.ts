@@ -62,6 +62,8 @@ let mode = 200, puts = 0, gets = 0, tokens = 0;
 /** Every request for this computer. Once a heartbeat is due the service sends the PUT first, and a refused PUT
  *  ends the poll before its GET, so during a refusal neither count moves on its own for sure. */
 const asked = () => gets + puts;
+/** When each of those requests arrived. */
+const askedAt: number[] = [];
 let tokenStatus = 200;
 let refusal: Record<string, unknown> | undefined;
 let retryAfter: string | undefined;
@@ -115,6 +117,7 @@ const fixture = createServer((req, res) => {
   const machine = req.url?.match(/^\/api\/cli\/machines\/([0-9a-f-]+)(\/spaces)?$/);
   if (req.url === "/api/auth/token") { tokens++; res.writeHead(tokenBody.token ? tokenStatus : 401); res.end(JSON.stringify(tokenBody.token ? tokenBody : {})); return; }
   if (!machine) { res.writeHead(404); res.end("{}"); return; }
+  askedAt.push(Date.now());
   if (req.method === "PUT") {
     let body = "";
     req.on("data", chunk => { body += String(chunk); });
@@ -704,21 +707,22 @@ try {
   const outage = "Cotal Cloud refused this computer. Cotal asks again by itself.";
   assert.equal(daemon.status().account?.cloud?.notice, outage);
   assert.equal(daemon.status().account?.message, outage);
-  // The daemon asks again 15 to 45 seconds after each refusal. Read the status right after it asked, so that its next
-  // request is not taken for one the status read made.
-  let mark = asked();
-  await until(() => asked() > mark, "the daemon asks again during the outage", 60_000);
-  const settled = Date.now() + 20_000;
-  for (;;) { await sleep(400); if (asked() === mark || Date.now() > settled) break; mark = asked(); }
-  assert.equal(asked(), mark, "the retry settles before the status read");
-  const waiting = asked();
-  const { stdout: heldStatus } = await promisify(execFile)(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", "status", "--daemon-home", machineHome], { env: { ...process.env, COTAL_HOME: join(root, "cli-cotal"), XDG_RUNTIME_DIR: runtime } });
-  await sleep(1_000);
-  assert.equal(asked(), waiting, "a status read reports the held state and does not ask the host");
-  assert.match(heldStatus, /Cotal Cloud refused this computer\. Cotal asks again by itself\./);
+  // The host asks for a 45 second wait, and the daemon sends nothing of its own until that is over. So a request that
+  // arrives sooner came from the status read. A read that outlasts the wait on a busy computer is made again.
+  const hostWait = 45_000;
+  mode = 429; retryAfter = String(hostWait / 1000);
+  let refusals = 0, heldStatus = "";
+  do {
+    const before = askedAt.length;
+    await until(() => askedAt.length > before && daemon.status().account?.cloud?.reason === "rate-limited", "the daemon takes the host's wait", 460_000);
+    refusals = askedAt.length;
+    ({ stdout: heldStatus } = await promisify(execFile)(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", "status", "--daemon-home", machineHome], { env: { ...process.env, COTAL_HOME: join(root, "cli-cotal"), XDG_RUNTIME_DIR: runtime } }));
+  } while (Date.now() - askedAt[refusals - 1]! >= hostWait);
+  mode = 304; retryAfter = undefined; const recovered = gets;
+  await until(() => gets > recovered && daemon.status().account?.cloud === undefined && daemon.status().account?.message === undefined, "a later unchanged poll clears the retry", 460_000);
+  assert.ok(askedAt[refusals]! - askedAt[refusals - 1]! >= hostWait, "a status read reports the held state and does not ask the host");
+  assert.match(heldStatus, /Cotal Cloud asked this computer to wait\. Cotal asks again by itself\./);
   console.log("ok a quiet minute names the outage and a status read waits");
-  mode = 304; const recovered = gets;
-  await until(() => gets > recovered && daemon.status().account?.cloud === undefined && daemon.status().account?.message === undefined, "a later unchanged poll clears the retry", 360_000);
   mode = 401; const denied = asked(); const deniedTokens = tokens; const deniedAt = Date.now();
   await until(() => asked() > denied && tokens > deniedTokens && daemon.status().account?.cloud?.state === "retrying" && daemon.status().account?.mode === "account", "one bare 401 keeps the account and checks the session");
   assert.equal(daemon.status().account!.cloud?.reason, "refused");
