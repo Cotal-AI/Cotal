@@ -416,8 +416,10 @@ checks the resolved instance and epoch, and never retries an ambiguous mutation 
 
 The reference `cotal_spawn` tool retains the published request id when its submission wait
 ends before acceptance is observed. That id is the manager's goal id if the submission is
-accepted later. The tool reports an unknown outcome with the id and a same-caller
-`goal-result` read, without claiming that acceptance occurred. Do not repeat the spawn.
+accepted later. The tool reports an unknown outcome with the id, without claiming that acceptance
+occurred. When the connection offers `cotal_invoke`, the result points to a same-caller `goal-result`
+read; otherwise, the roster can show the seat if it joins and the operator can check the manager.
+Do not repeat the spawn.
 An unanswered describe or a broker-attested no-responder refusal does not create a goal
 handle. A missing readback is inconclusive while the original submission may still arrive.
 

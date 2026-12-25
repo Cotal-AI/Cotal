@@ -655,10 +655,15 @@ export function cotalToolSpecs(
         'Pass "spec", "schema", or a guide slug from the index like "architecture" or ' +
         '"channels-and-permissions"; (3) `query` runs a keyword search and returns the most relevant ' +
         "sections with a pointer to each full page. Read the full page before writing code against it. " +
-        "Read-only, offline, instant. Optionally set " +
-        "`refresh: true` when reading a page to also pull a version-pinned copy from docs.cotal.ai " +
-        "(post-release patches); being version-pinned it can never return docs for a different version, and " +
-        "it falls back to the bundled copy when none is published.",
+        // A gateway passes the tools it offers; its listing states when a read leaves the machine.
+        (offered
+          ? "Read-only. By default, the index, search and page reads use the bundled docs without a network request. " +
+            "With `refresh: true`, a page read tries to fetch a version-pinned copy from the public docs.cotal.ai site for post-release patches. " +
+            "If no copy is published or the site is unreachable, the tool serves the bundled page."
+          : "Read-only, offline, instant. Optionally set " +
+            "`refresh: true` when reading a page to also pull a version-pinned copy from docs.cotal.ai " +
+            "(post-release patches); being version-pinned it can never return docs for a different version, and " +
+            "it falls back to the bundled copy when none is published."),
       schema: {
         page: z
           .string()
@@ -1141,7 +1146,7 @@ export function cotalToolSpecs(
         }
       },
     },
-    ...managerToolSpecs(config, source, env),
+    ...managerToolSpecs(config, source, env, offered),
     ...ENDPOINT_TOOL_SPECS,
     {
       name: "cotal_reconnect",
