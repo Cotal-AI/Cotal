@@ -253,7 +253,7 @@ export class PiEvents {
     personal?: { cut: string; assertActive: () => void }): AguiEmitterHolder<Merged<PiSessionEntry>> {
     const { source, journalPath } = adopted;
     const personalWriter = personal !== undefined;
-    return new AguiEmitterHolder<Merged<PiSessionEntry>>(async () => {
+    const holder = new AguiEmitterHolder<Merged<PiSessionEntry>>(async () => {
       await this.mesh.waitUntilConnected();
       if (!freshFile && !existsSync(path))
         throw new Error("Pi AG-UI: resumed native session file does not exist; refusing to classify copied history as a fresh turn");
@@ -294,6 +294,8 @@ export class PiEvents {
       this.mapper = mapper;
       return this.startEmitter(wal, subjectFrontier, source, mapper.map);
     }, { onError: (error, retryInMs) => this.stopped(error, retryInMs), sourceEnd: () => source.end(), onRunClosed: (runId) => this.mapper?.forgetOpenRun(runId) });
+    this.mesh.eventHolder = holder;
+    return holder;
   }
 
   private startEmitter(wal: EventWal, subjectFrontier: FileSubjectFrontier, source: Adopted["source"], map: TrackedPiMapper["map"]) {

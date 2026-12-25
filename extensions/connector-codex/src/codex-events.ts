@@ -129,6 +129,7 @@ export class CodexEventBinding {
       // would attribute the next records to a run the published stream has already finished.
       onRunClosed: (runId: string) => this.mapper?.forgetOpenRun(runId),
     });
+    o.agent.eventHolder = this.holder;
   }
 
   /** Journal a piece of the agent message or reasoning summary `itemId` that Codex is streaming. A

@@ -52,6 +52,7 @@ export function startOpenCodePersonalEvents(agent: MeshAgent, config: AgentConfi
     sourceEnd: () => sessionEnd(page),
     onRunClosed: (runId: string) => mapper?.forgetOpenRun(runId),
   });
+  agent.eventHolder = events;
   events.adopt(session);
   events.flush(session);
   const timer = setInterval(() => events.flush(session), READ_MS);

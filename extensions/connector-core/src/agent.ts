@@ -170,6 +170,8 @@ export class MeshAgent extends EventEmitter {
     principal: () => this.logicPort.read.principal(),
     events: () => this.logicPort.events(),
   });
+  /** The event publisher this process set up last, for the connection status. The connector sets it. */
+  eventHolder?: { readonly outage: { since: number; reason: string } | undefined };
   /** Labelling from the first message, while the seat's launch asked for it and its connector can. */
   private readonly naming?: AutoNaming;
   private readonly quiesceGate: AgentQuiesce;
