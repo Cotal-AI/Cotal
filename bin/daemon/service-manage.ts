@@ -12,11 +12,12 @@ import { acquireLockAsync } from "@cotal-ai/core";
 import { submitSystemdUnitRegistration } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure, findMesh, isCommandFailure } from "@cotal-ai/workspace";
 import { repairLockHeld, tryServiceAdmission, withServiceChange } from "./agent-app-admission.js";
-import { openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
+import { daemonAnswers, daemonConnectionLost, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { encode, type DaemonResponse } from "./protocol.js";
-import { applyUninstall, clearPersonStop, installationOwner, installedDaemon, installedDaemonIdentity, recordedUnit, restartWindowsInstalled } from "./install.js";
+import { applyUninstall, clearPersonStop, installationOwner, installedDaemon, installedDaemonIdentity, recordedUnit, restartWindowsInstalled, startInstalled, stopInstalled } from "./install.js";
 import { installationRoot } from "./install-identity.js";
+import { uninstallLeftover } from "./install-leftover.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
 import { offlineHostedAgents } from "./manager-unit-offline.js";
@@ -56,7 +57,8 @@ type StatusBody = {
 type Listed = { state: "needs-confirm"; agents: readonly string[]; lines: readonly ServiceLine[]; unread?: true };
 type Identity = { same: boolean; installedEntry: string };
 
-const ABSENT: ServicePortrait = { availability: "absent", version: null, kind: null, own: false, identityKnown: true, agents: [], lines: [] };
+/** Nothing is recorded, so nobody was asked which agents run. A service that lost its record may still run some. */
+const ABSENT: ServicePortrait = { availability: "absent", version: null, kind: null, own: false, identityKnown: true, agents: null, lines: null };
 
 function versionOf(value: unknown): string | null {
   return typeof value === "string" && /^\d+\.\d+\.\d+$/.test(value) ? value : null;
@@ -418,6 +420,7 @@ export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, 
   if (!portrait.identityKnown) throw identityUnread();
   if (!portrait.own) throw keptRestart();
   if (req.confirm !== true) return listed(portrait.lines);
+  if (process.platform === "win32" && portrait.availability === "unknown" && await hangs(paths, opts)) return restartHung(paths, home);
   return withServiceLock(paths, async () => {
     const held = await holdServiceAgents(paths, opts);
     try { return await restartChecked(paths, home, held?.running ?? portrait.availability !== "stopped"); }
@@ -425,12 +428,34 @@ export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, 
   });
 }
 
-async function restartChecked(paths: DaemonPaths, home: string | undefined, running: boolean): Promise<{ state: "restarted"; unit: string }> {
+/** A restart is for the service that this installation set up. The one another copy set up is left as it is. */
+function assertOwn(paths: DaemonPaths, home: string | undefined): void {
   const identity = claimedIdentity(paths, home);
   if (identity === "busy") throw serviceBusy();
   if (identity === "absent") throw new CommandFailure("refused", "TARGET_NOT_FOUND", "No background service is set up.", { native: { code: "SERVICE_ABSENT" } });
   if (identity === "unread") throw identityUnread();
   if (!identity.same) throw keptRestart();
+}
+
+const HANG_MS = 5_000;
+
+/** The service holds its place and gives no answer. One that isn't there, that ends just now or that can't be verified doesn't count. */
+async function hangs(paths: DaemonPaths, opts: Peer): Promise<boolean> {
+  try { await daemonAnswers({ paths, ...opts }, HANG_MS); return false; }
+  catch (error) { return !(error instanceof EndpointRefusal) && !daemonConnectionLost(error); }
+}
+
+/** Windows restarts a task with the help of the service in it. One that hangs can't help, so it is ended as the person's Stop ends it,
+ *  with its agents, and started again. */
+async function restartHung(paths: DaemonPaths, home: string | undefined): Promise<{ state: "restarted"; unit: string }> {
+  const { unit } = await stopInstalled(paths, home, undefined, () => assertOwn(paths, home));
+  try { await startInstalled(paths, home, undefined, undefined, true, undefined, undefined, true); }
+  catch (error) { throw restartFailure("The background service was stopped, and it did not start again.", "RESTART_STOPPED", error); }
+  return { state: "restarted", unit };
+}
+
+async function restartChecked(paths: DaemonPaths, home: string | undefined, running: boolean): Promise<{ state: "restarted"; unit: string }> {
+  assertOwn(paths, home);
   try {
     return { state: "restarted", unit: await restartNative(paths, home, running) };
   } catch (error) {
@@ -457,7 +482,14 @@ async function removeForInstaller(paths: DaemonPaths, home: string | undefined):
 async function removeDesktopService(paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed"; unit?: string }> {
   const { portrait } = await readServicePortrait(paths, home, opts);
   if (portrait.busy) throw serviceBusy();
-  if (portrait.availability === "absent") return { state: "absent" };
+  if (portrait.availability === "absent") {
+    // Nothing is recorded, but a service that lost its record may still be in the way. The person confirmed its removal.
+    const leftover = await uninstallLeftover(paths, home, false);
+    if (leftover) return { state: "removed", unit: leftover.unit };
+    // Another operation may have recorded one while this one waited for its turn. The person was not asked about that one.
+    if (claimedIdentity(paths, home) !== "absent") throw new CommandFailure("refused", "CONFLICT", "The background service changed in the meantime. Nothing was removed.", { native: { code: "PLAN_CHANGED" } });
+    return { state: "absent" };
+  }
   if (!portrait.identityKnown) throw identityUnread();
   if (!portrait.own) return { state: "kept" };
   return withServiceLock(paths, async () => {

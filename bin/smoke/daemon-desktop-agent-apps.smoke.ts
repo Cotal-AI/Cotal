@@ -2223,6 +2223,8 @@ async function standardCells() {
     const end = resultOf(frames);
     check(end.ok === true, `agent-apps answers: ${JSON.stringify(end)}`);
     check(end.result?.management === "local", `an unseeded profile with no service has local management (management=${String(end.result?.management)}${end.error?.native ? `, native=${end.error.native.code}` : ""})`);
+    // The app asks for the list when it opens, so looking must not leave Cotal's folder on a computer it was never set up on.
+    if (process.platform !== "win32") check(!existsSync(daemonPaths(target.env, target.env.COTAL_HOME).state), "listing the apps leaves no background service folder behind");
     const apps = appsOf(frames);
     assert.deepEqual(apps.map(app => app.name).sort(), ["claude", "codex", "hermes", "jcode", "opencode", "pi"]); checks++;
     const claude = apps.find(app => app.name === "claude")!;

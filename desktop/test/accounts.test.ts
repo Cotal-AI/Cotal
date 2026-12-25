@@ -1,0 +1,326 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { failureOf } from "../src/failures.ts";
+import { account, CLOUD, connected, host, listed, nothingSetUp, refused, settle, started, turnedAway, working, type Stage } from "./stage.ts";
+
+const KEY = `account:${CLOUD}`, SELF = "https://cloud.example.com/api/auth";
+const prompt = (code: string) => ({ event: "login-prompt" as const, prompt: { verificationUriComplete: `https://cotal.cloud/device?user_code=${code}`, userCode: code, expiresAt: new Date(Date.now() + 600_000).toISOString() } });
+
+test("signing in sets the service up, opens the browser, and reads the spaces", async context => {
+  const it = await started(context, nothingSetUp()), { accounts, operations, approvals } = it.app;
+  it.replies.install = () => { it.status = { state: "ready", version: "0.230.0", agents: [] }; return {}; };
+  it.replies.login = undefined;
+  const done = accounts.signIn(CLOUD);
+  await settle();
+  assert.deepEqual(it.asked.map(item => item.body.op).filter(op => op === "install" || op === "login"), ["install", "login"]);
+  it.last("login").tell(prompt("ABCD"));
+  await settle();
+  assert.equal(operations.of(KEY)?.line, "Waiting for your approval in the browser.");
+  assert.deepEqual([approvals.of(CLOUD)?.code, approvals.of(CLOUD)?.opened], ["ABCD", true]);
+  it.status = working();
+  it.last("login").answer({ outcome: "signed-in" });
+  assert.equal(await done, true);
+  assert.equal(approvals.of(CLOUD), undefined);
+  assert.deepEqual(it.sent("spaces").at(-1), { op: "spaces", refresh: true });
+  assert.equal(it.state(KEY), undefined);
+});
+
+test("a sign-in can be cancelled while it waits for the browser", async context => {
+  const it = await started(context, working({ account: undefined })), { accounts, operations, approvals } = it.app;
+  it.replies.login = undefined;
+  void accounts.signIn(CLOUD);
+  await settle();
+  it.last("login").tell(prompt("ABCD"));
+  await settle();
+  operations.end(KEY);
+  await settle();
+  assert.equal(it.last("login").stopped, true);
+  assert.deepEqual([it.state(KEY), approvals.of(CLOUD)], [undefined, undefined]);
+});
+
+const BUSY = turnedAway("LOGIN_IN_PROGRESS", "a sign-in is already in progress on this daemon; cancel it or wait for its result");
+
+test("a second sign-in waits for its turn on its own row, and goes ahead by itself once the first is over", async context => {
+  const it = await started(context, working({ account: undefined })), { accounts, operations, approvals } = it.app, other = `account:${SELF}`;
+  // The background service takes one at a time and turns the second away.
+  it.replies.login = () => it.asked.filter(item => item.body.op === "login" && !item.answered).length > 1 ? BUSY : undefined;
+  void accounts.signIn(CLOUD);
+  await settle();
+  it.last("login").tell(prompt("ABCD"));
+  void accounts.signIn(SELF);
+  await settle();
+  assert.deepEqual([it.sent("login").map(item => item.idp), operations.of(other)?.line, it.state(other)], [[CLOUD, SELF], "Waiting for another sign-in to finish.", "running"]);
+  await it.pass(5_000);
+  assert.deepEqual([it.sent("login").length, it.state(other)], [3, "running"], "it asks again after a while, in case the other one runs elsewhere");
+  operations.end(KEY);
+  await settle();
+  assert.deepEqual([it.state(KEY), it.sent("login").length, operations.of(other)?.line], [undefined, 4, "Opening your browser…"], "without waiting for the clock");
+  it.last("login").tell({ event: "login-prompt", prompt: { verificationUriComplete: "https://cloud.example.com/device?user_code=WXYZ", userCode: "WXYZ" } });
+  await settle();
+  assert.equal(approvals.of(SELF)?.code, "WXYZ");
+  operations.end(other);
+  await settle();
+  assert.deepEqual([it.state(other), approvals.of(SELF)], [undefined, undefined], "and waiting or not, it can be cancelled");
+});
+
+test("adding a space waits for a sign-in that runs, and leaves its approval page alone", async context => {
+  const it = await started(context, undefined, given => { given.replies.spaces = { spaces: [listed("acme"), listed("launch", "Launch week")] }; }), { accounts, spaces, approvals } = it.app;
+  it.replies.login = undefined;
+  void accounts.signIn(CLOUD);
+  await settle();
+  it.last("login").tell(prompt("ABCD"));
+  await settle();
+  it.replies.setup = refused("CONFLICT", { message: "busy", native: { code: "LOGIN_IN_PROGRESS" } });
+  void spaces.add(it.app.home.get().rows.find(row => row.space === "launch")!);
+  await settle();
+  assert.deepEqual([it.app.operations.of("space:launch")?.line, approvals.of(CLOUD)?.code], ["Waiting for another sign-in to finish.", "ABCD"]);
+  it.replies.setup = undefined;
+  await it.pass(5_000);
+  assert.deepEqual([it.sent("setup").length, approvals.of(CLOUD)?.code], [2, "ABCD"]);
+  it.app.operations.end("space:launch");
+  await settle();
+  assert.equal(approvals.of(CLOUD)?.code, "ABCD", "a setup that opened no page closes none");
+});
+
+test("a sign-in nobody saw the end of is looked at and not started again", async context => {
+  const it = await started(context, working({ account: undefined })), { accounts, operations } = it.app;
+  it.replies.login = refused("OPERATION_UNKNOWN", { message: "No answer." });
+  await accounts.signIn(CLOUD);
+  assert.equal(it.state(KEY), "failed");
+  operations.again(KEY);
+  await settle();
+  assert.deepEqual([it.state(KEY), it.sent("login").length], [undefined, 1]);
+});
+
+test("a browser that does not open is said, and its page stays to open again", async context => {
+  const it = await started(context, working({ account: undefined }), given => { given.commands.open_browser = () => new Error("no browser"); });
+  it.replies.login = undefined;
+  void it.app.accounts.signIn(CLOUD);
+  await settle();
+  it.last("login").tell(prompt("ABCD"));
+  await settle();
+  assert.equal(it.app.approvals.of(CLOUD)?.opened, false);
+  it.commands.open_browser = () => null;
+  await it.app.approvals.open(CLOUD);
+  assert.equal(it.app.approvals.of(CLOUD)?.opened, true);
+});
+
+test("each way a sign-in ends without one says what to do", async context => {
+  const it = await started(context, working({ account: undefined })), { accounts, operations } = it.app;
+  for (const [reason, title] of [["denied", "Sign-in was declined"], ["expired", "Your code has expired"], ["unreachable", "The sign-in service isn't answering"], ["authorization-refused", "The sign-in service refused the request"]] as const) {
+    it.replies.login = { outcome: "refused", reason, message: "No." };
+    await accounts.signIn(CLOUD);
+    const operation = operations.of(KEY)!;
+    assert.equal(operation.state, "failed", reason);
+    assert.equal(failureOf(operation.error, operation.failure).title, title);
+  }
+});
+
+// Signing out -----------------------------------------------------------------------------------------------------------------------
+
+const review = (...names: string[]) => ({ kind: "logout-review", idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [{ space: "acme", agents: names.map(name => ({ id: `id-${name}`, name, application: "codex" })) }] });
+
+test("signing out says which agents stop, and sends the list that was shown", async context => {
+  const it = await started(context), { accounts } = it.app;
+  it.replies["logout-review"] = review("writer");
+  await accounts.askSignOut(CLOUD);
+  assert.match(accounts.get().questions[CLOUD]!.text, /^Signing out stops 1 running agent \(writer \(Codex\)\)/);
+  assert.deepEqual(it.sent("logout"), [], "nothing changed yet");
+  it.replies.logout = () => { it.status = working({ account: account([], { mode: "signed-out" }) }); return { localLoginCleared: true }; };
+  await accounts.confirm(CLOUD);
+  assert.deepEqual(it.sent("logout"), [{ op: "logout", idp: CLOUD, stopAgents: true, reviewed: { idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [{ space: "acme", agents: ["id-writer"] }] } }]);
+  assert.deepEqual([accounts.get().questions, accounts.get().outcomes, it.state(KEY)], [{}, {}, undefined]);
+});
+
+test("a question belongs to its account however the service writes the address", async context => {
+  const it = await started(context), { accounts } = it.app;
+  it.replies["logout-review"] = review("writer");
+  await accounts.askSignOut(`${CLOUD}/`);
+  assert.deepEqual(Object.keys(accounts.get().questions), [CLOUD]);
+  it.replies.logout = { localLoginCleared: false };
+  await accounts.confirm(`${CLOUD}/`);
+  assert.deepEqual([it.sent("logout").length, accounts.get().questions, Object.keys(accounts.get().outcomes)], [1, {}, [CLOUD]]);
+  accounts.clear(`${CLOUD}/`);
+  assert.deepEqual(accounts.get().outcomes, {});
+});
+
+test("keeping the account asks for nothing, and Cancel ends the check", async context => {
+  const it = await started(context), { accounts, operations } = it.app;
+  it.replies["logout-review"] = review();
+  await accounts.askSignOut(CLOUD);
+  accounts.clear(CLOUD);
+  await accounts.confirm(CLOUD);
+  assert.deepEqual(it.sent("logout"), []);
+  it.replies["logout-review"] = undefined;
+  void accounts.askSignOut(CLOUD);
+  await settle();
+  operations.end(KEY);
+  await settle();
+  assert.equal(it.last("logout-review").stopped, true);
+  assert.deepEqual([accounts.get().questions, accounts.get().outcomes, it.state(KEY)], [{}, {}, undefined]);
+});
+
+test("when other agents run by then, signing out asks again and stops nothing", async context => {
+  const it = await started(context), { accounts } = it.app;
+  it.replies["logout-review"] = review();
+  await accounts.askSignOut(CLOUD);
+  it.replies.logout = refused("REVIEW_REQUIRED", { review: review("writer") });
+  await accounts.confirm(CLOUD);
+  const question = accounts.get().questions[CLOUD]!;
+  assert.equal(question.kind === "sign-out" && question.lead, "Review which agents will stop before you sign out. Nothing was stopped or signed out.");
+  assert.match(question.text, /stops 1 running agent/);
+});
+
+test("a newer sign-in that was kept is said, and never shown as signed out", async context => {
+  const it = await started(context), { accounts } = it.app;
+  it.replies["logout-review"] = review();
+  it.replies.logout = { localLoginCleared: false };
+  await accounts.askSignOut(CLOUD);
+  await accounts.confirm(CLOUD);
+  assert.equal(accounts.get().outcomes[CLOUD]?.text, "You're still signed in. Cotal kept the newer sign-in.");
+});
+
+test("a sign-out that did not finish offers its own next step", async context => {
+  const it = await started(context), { accounts } = it.app;
+  it.replies["logout-review"] = review();
+  it.replies.logout = refused("OPERATION_FAILED", { message: "no", detail: { failedSpace: "acme" } });
+  await accounts.askSignOut(CLOUD);
+  await accounts.confirm(CLOUD);
+  assert.deepEqual(accounts.get().outcomes[CLOUD]?.action, { kind: "retry", label: "Try again" });
+  accounts.next(CLOUD);
+  await settle();
+  assert.equal(accounts.get().questions[CLOUD]?.kind, "sign-out", "it asks again with what is true now");
+  it.replies["logout-review"] = refused("UNKNOWN_OP");
+  await accounts.askSignOut(CLOUD);
+  assert.deepEqual(accounts.get().outcomes[CLOUD]?.action, { kind: "restart-service", label: "Restart background service" });
+  it.replies.restart = undefined;
+  accounts.next(CLOUD);
+  await settle();
+  assert.deepEqual([it.app.window.get().ask, it.sent("restart")], ["restart", []], "a restart is asked about first");
+  it.app.ask();
+  assert.ok(accounts.get().outcomes[CLOUD], "Cancel keeps the way on");
+  accounts.next(CLOUD);
+  it.app.answer();
+  await settle();
+  assert.deepEqual([accounts.get().outcomes[CLOUD], it.sent("restart").length], [undefined, 1]);
+});
+
+// Every space of one account ----------------------------------------------------------------------------------------------------------
+
+const OFF = { observed: "removed on this computer", desired: false }, CUSTODY = "c".repeat(64);
+const two = (acme = {}, launch = {}, managers = [host("acme"), host("launch")]) => working({ account: account([connected("acme", acme), connected("launch", launch)]), managers });
+const agentsOf = (space: string, ...names: string[]) => ({ kind: "service-disconnect-review", space, custody: CUSTODY, agents: names.map(name => ({ id: `id-${name}`, name, application: "codex" })) });
+/** Two spaces of one account, each with an agent, and a computer that shows what was taken off it. */
+const withTwo = async (context: Parameters<typeof started>[0]) => {
+  const it = await started(context, two(), it => { it.replies.spaces = { spaces: [listed("acme", "Acme Research"), listed("launch", "Launch week")] }; });
+  it.replies["service-disconnect-review"] = request => request.space === "acme" ? agentsOf("acme", "writer") : agentsOf("launch");
+  it.replies["service-disconnect"] = request => { it.status = request.space === "acme" ? two(OFF, {}, [host("launch")]) : two(OFF, OFF, []); return { state: "disconnected" }; };
+  return it;
+};
+const asked = (it: Stage) => { const question = it.app.accounts.get().questions[CLOUD]; return question?.kind === "spaces" ? [question.lead, ...question.items] : question?.kind; };
+
+test("every space of an account goes after one question, and the sign-in stays", async context => {
+  const it = await withTwo(context), { accounts } = it.app;
+  await accounts.askSpaces(CLOUD);
+  assert.deepEqual(asked(it), ["Remove your spaces at Cotal Cloud from this computer?", "Acme Research: This stops 1 running agent: writer (Codex).", "Launch week: No agents are running from this space."]);
+  assert.deepEqual(it.sent("service-disconnect"), [], "nothing changed yet");
+  await accounts.confirm(CLOUD);
+  assert.deepEqual(it.sent("service-disconnect"), [
+    { op: "service-disconnect", space: "acme", provider: CLOUD, reviewed: { agents: ["id-writer"], custody: CUSTODY } },
+    { op: "service-disconnect", space: "launch", provider: CLOUD, reviewed: { agents: [], custody: CUSTODY } },
+  ], "one after the other, each only while it is this account's");
+  assert.deepEqual([it.sent("logout"), accounts.get().questions, accounts.get().outcomes, it.state(KEY)], [[], {}, {}, undefined]);
+  assert.equal(it.app.window.get().notices.at(-1)?.text, "Acme Research and Launch week are off this computer. You're still signed in to Cotal Cloud.");
+});
+
+test("agents that started meanwhile are asked about before anything else goes", async context => {
+  const it = await withTwo(context), { accounts } = it.app, removes = it.replies["service-disconnect"] as (request: { op: string }) => Record<string, unknown>;
+  await accounts.askSpaces(CLOUD);
+  it.replies["service-disconnect"] = request => request.space === "acme" ? removes(request) : refused("REVIEW_REQUIRED", { message: "The agents changed.", review: agentsOf("launch", "reader") });
+  await accounts.confirm(CLOUD);
+  assert.deepEqual(asked(it), ["Acme Research is off this computer. The running agents changed. Check the list again.", "Launch week: This stops 1 running agent: reader (Codex)."]);
+  it.replies["service-disconnect"] = removes;
+  await accounts.confirm(CLOUD);
+  assert.deepEqual(it.sent("service-disconnect").at(-1)?.reviewed, { agents: ["id-reader"], custody: CUSTODY });
+  assert.deepEqual([asked(it), it.sent("service-disconnect").length], [undefined, 3]);
+});
+
+test("a space that went to another account, or whose end nobody saw, stops it there and says how far it came", async context => {
+  for (const [name, answer, text] of [
+    ["another account's", refused("CONFLICT", { native: { code: "DISCONNECT_ACCOUNT_CHANGED" } }), /^One of these spaces belongs to another account by now, so Cotal stopped there\. Launch week is still here\.$/],
+    ["nobody saw the end", refused("OPERATION_UNKNOWN", { message: "No answer." }), /^Cotal couldn't confirm that Acme Research is off this computer\. Launch week is still here\.$/],
+    ["the new list can't be read", refused("REVIEW_REQUIRED", { message: "The agents changed." }), /^Acme Research wasn't removed\. .+ Launch week is still here\.$/],
+  ] as const) await context.test(name, async each => {
+    const it = await withTwo(each), { accounts } = it.app;
+    await accounts.askSpaces(CLOUD);
+    it.replies["service-disconnect"] = answer;
+    it.replies["service-disconnect-review"] = refused("UNREACHABLE");
+    await accounts.confirm(CLOUD);
+    const outcome = accounts.get().outcomes[CLOUD]!;
+    assert.match(outcome.text, text);
+    assert.deepEqual([outcome.problem, outcome.action, it.sent("service-disconnect").length], [true, { kind: "spaces", label: "Check again" }, 1], "the second space was left alone");
+    const reviews = it.sent("service-disconnect-review").length;
+    accounts.next(CLOUD);
+    await settle();
+    assert.deepEqual([it.sent("service-disconnect").length, it.sent("service-disconnect-review").length > reviews], [1, true], "the button only reads what is still there");
+  });
+});
+
+test("an account without a space here says so and asks nothing", async context => {
+  const it = await started(context, two(OFF, OFF, []));
+  await it.app.accounts.askSpaces(CLOUD);
+  assert.deepEqual([asked(it), it.app.window.get().notices.at(-1)?.text], [undefined, "None of your spaces at Cotal Cloud is on this computer."]);
+});
+
+test("files this account can't open are named before access to them changes", async context => {
+  const target = { path: "account.json", kind: "file", from: "0000", to: "0600" };
+  const it = await started(context), { accounts } = it.app;
+  it.replies["logout-review"] = refused("REVIEW_REQUIRED", { detail: { file: "session", fix: "permissions" }, repair: { targets: [target] } });
+  await accounts.askSignOut(CLOUD);
+  const question = accounts.get().questions[CLOUD]!;
+  assert.deepEqual(question.kind === "access" && question.items, ["account.json: your account can read and change it again"]);
+  it.replies["logout-repair"] = { kind: "logout-repair", targets: [{ ...target, outcome: "changed" }] };
+  await accounts.confirm(CLOUD);
+  assert.deepEqual(it.sent("logout-repair"), [{ op: "logout-repair", idp: CLOUD, targets: [target] }]);
+  assert.deepEqual(accounts.get().outcomes[CLOUD], { text: "Cotal can read its files again. You’re still signed in.", problem: false, action: { kind: "sign-out", label: "Sign out" } });
+});
+
+test("files that need access by the time the person agrees are asked about, and nothing changes before a new yes", async context => {
+  const target = { path: "account.json", kind: "file", from: "0000", to: "0600" }, folder = { path: "idp", kind: "folder", from: "0000", to: "0700" };
+  const it = await started(context), { accounts } = it.app;
+  it.replies["logout-review"] = refused("REVIEW_REQUIRED", { detail: { file: "session", fix: "permissions" }, repair: { targets: [target] } });
+  await accounts.askSignOut(CLOUD);
+  it.replies["logout-repair"] = refused("REVIEW_REQUIRED", { repair: { targets: [target, folder] } });
+  await accounts.confirm(CLOUD);
+  const asked = accounts.get().questions[CLOUD]!;
+  assert.deepEqual([asked.kind === "access" && asked.targets, asked.lead, asked.kind === "access" && asked.items.length], [[target, folder], "These items changed since you were asked. Nothing was changed.", 2]);
+  assert.deepEqual([accounts.get().outcomes[CLOUD], it.sent("logout-repair").length, it.sent("logout").length], [undefined, 1, 0]);
+  it.replies["logout-repair"] = { kind: "logout-repair", targets: [target, folder].map(item => ({ ...item, outcome: "changed" })) };
+  await accounts.confirm(CLOUD);
+  assert.deepEqual(it.sent("logout-repair").at(-1), { op: "logout-repair", idp: CLOUD, targets: [target, folder] });
+  assert.equal(accounts.get().outcomes[CLOUD]?.action.kind, "sign-out");
+});
+
+test("an older background service that can't change access offers its restart", async context => {
+  const target = { path: "account.json", kind: "file", from: "0000", to: "0600" };
+  const it = await started(context), { accounts } = it.app;
+  it.replies["logout-review"] = refused("REVIEW_REQUIRED", { detail: { file: "session", fix: "permissions" }, repair: { targets: [target] } });
+  await accounts.askSignOut(CLOUD);
+  it.replies["logout-repair"] = refused("UNKNOWN_OP");
+  await accounts.confirm(CLOUD);
+  assert.deepEqual(accounts.get().outcomes[CLOUD]?.action, { kind: "restart-service", label: "Restart background service" });
+});
+
+test("after a failed access change, Check again asks about signing out on this computer only", async context => {
+  const target = { path: "session", kind: "file", from: "0000", to: "0600" };
+  const it = await started(context), { accounts } = it.app;
+  it.replies["logout-review"] = refused("REVIEW_REQUIRED", { detail: { file: "session", fix: "permissions" }, repair: { targets: [target] } });
+  await accounts.askSignOut(CLOUD);
+  assert.equal(accounts.get().questions[CLOUD]?.kind, "access");
+  it.replies["logout-repair"] = refused("OPERATION_FAILED", { message: "no" });
+  await accounts.confirm(CLOUD);
+  assert.equal(accounts.get().outcomes[CLOUD]?.action.kind, "check-access");
+  accounts.next(CLOUD);
+  await settle();
+  assert.deepEqual(it.sent("logout-review"), [{ op: "logout-review", idp: CLOUD }, { op: "logout-review", idp: CLOUD, localOnly: true }]);
+});

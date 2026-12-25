@@ -132,7 +132,7 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   const result = request.op === 'about'
     ? { version: '1.0.0', platform: 'win32', arch: 'x64', machine: 'Login scope test', memoryBytes: 8589934592 }
     : request.op === 'status'
-      ? { version: '1.0.0', state: 'ready', account: { hostSupport: 'supported', mode: 'account', lastRegistration: '2026-01-01T00:00:00Z', spaces: [] } }
+      ? { version: '1.0.0', state: 'ready', account: { idpUrl: 'https://cotal.cloud/api/auth', label: 'login-scope@example.com', hostSupport: 'supported', mode: 'account', lastRegistration: '2026-01-01T00:00:00Z', spaces: [] } }
       : {};
   process.stdout.write(JSON.stringify({ v: 1, event: 'result', ok: true, result }) + '\n', () => process.exit(0));
 });

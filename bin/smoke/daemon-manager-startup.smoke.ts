@@ -200,7 +200,7 @@ try {
       assert.equal(refusal.state, "refused");
       assert.equal(refusal.startupFailure, "connector-generation-mismatch");
       assert.match(refusal.reason ?? "", /no selected connector set/);
-      assert.equal(refusal.next, "Choose Repair in Background service in the app.");
+      assert.equal(refusal.next, "Open the Cotal app on this computer and choose Set up agent apps again.");
       assert.equal(refusal.restarts, 0);
       assert.equal(refusal.pid, undefined);
       assert.equal(readFileSync(repairAttempts, "utf8"), "repair\n");

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
 import { agentApps, agentAppRequest, SIGN_IN_CANCELLED, SIGN_IN_TIMED_OUT, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
@@ -74,6 +75,12 @@ async function route(target: Target): Promise<Route> {
     if (!(error instanceof EndpointRefusal) || error.code !== "NOT_RUNNING") return { management: "unrecorded-service" };
   }
   try {
+    // The app asks for this list when it opens, also on a computer that Cotal was never set up on, and looking leaves nothing behind
+    // there. Without the service's folder there is no lock to hold and no record to read, so only the system itself can name a service.
+    if (process.platform !== "win32" && !existsSync(paths.state)) {
+      const presence = nativeDaemonPresence(paths, home, true);
+      return { management: presence === "absent" ? "local" : presence === "unavailable" ? "no-user-services" : "unrecorded-service" };
+    }
     ensureStateDir(paths);
     const held = excludeLifetime(paths.lock);
     try {
@@ -129,7 +136,7 @@ function exchange(target: Target, service: ServiceRoute, req: AgentAppRequest, p
     const stopNamed = () => { if (change) void stopChange(target, service, change).catch(() => {}); };
     const stop = () => {
       if (req.op === "agent-apps") return finish(cancelled());
-      waiting = setTimeout(() => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal stopped waiting, and can’t tell whether this finished. Check again to see where it stands.")), STOP_ANSWER_MS);
+      waiting = setTimeout(() => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal stopped waiting, and can’t tell whether this finished. Check where it stands before you try again.")), STOP_ANSWER_MS);
       stopNamed();
     };
     const lost = () => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service did not confirm the result. Choose Check again before trying again."));

@@ -301,6 +301,11 @@ await assert.rejects(assertHostedGenerationEmpty(175, "test-space", "test-manage
   console.log("  ✓ an exited hosted child does not refuse generation preparation");
 }
 let pass = 0, fail = 0, unreached = 0;
+/** A computer without an agent app: its registration in the space ends on its own, and the result says how, beside the agent host. */
+const separate = (r: { state?: string; launchReady?: boolean; manager?: { state?: string }; registration?: { outcome?: string }; steps?: { step: string; outcome: string }[] } | undefined): boolean =>
+  r?.launchReady === false && r.manager?.state === "answering" && typeof r.registration?.outcome === "string" && typeof r.state === "string" && r.steps?.find(({ step }) => step === "connect")?.outcome === r.state;
+/** The heading that `cotal daemon setup` prints for that result. Only a registration that connected is called connected. */
+const separateHeading = (out: string, state: string | undefined): boolean => (state === "connected" ? /^Connected$/m : /^Agent host connected$/m).test(out);
 const check = (name: string, cond: boolean, extra?: unknown) => {
   if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ FAIL: ${name}`, JSON.stringify(extra ?? "")?.slice(0, 600)); }
 };
@@ -1412,7 +1417,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
           const archives = () => readdirSync(directory).filter(name => name.startsWith(".damaged-service-identity-"));
           assert.equal(archives().length, 1);
           assert.equal(readFileSync(join(directory, archives()[0]!, "service-identity.json", "marker"), "utf8"), "preserve-me");
-          check("One Repair preserves the damaged entry and replaces the closed request", applied.result.steps[0]?.changed === "Repair set the damaged registration aside and asked the space owner to approve this computer again."
+          check("One Repair preserves the damaged entry and replaces the closed request", applied.result.steps[0]?.changed === "Cotal set the damaged registration aside and asked the space owner to approve this computer again."
             && JSON.parse(readFileSync(request, "utf8")).instanceId !== JSON.parse(original.toString()).instanceId);
           const good = readFileSync(identity);
           renameSync(identity, `${identity}.healthy`);
@@ -3476,9 +3481,18 @@ process.stdin.once('data', () => {
             let unavailable: Record<string, any> = {};
             for (let i = 0; i < 120; i++) {
               unavailable = (await cli("status")).doc.result ?? {};
-              if (unavailable.account?.spaces?.some((row: any) => row.lastRefusal === "no available application")) break;
+              if (unavailable.managers?.some((row: any) => row.space === ON && row.state === "answering" && row.connectors)) break;
               await sleep(500);
             }
+            check("J6 the agent host runs and lists no agent application as available", unavailable.managers?.some((row: any) => row.space === ON && row.state === "answering" && Array.isArray(row.connectors) && !row.connectors.some((c: any) => c.state === "available")), unavailable);
+            if (!process.argv.includes("--account-hosted")) await approve(host, ON, fixture.owner);
+            for (let i = 0; i < 120; i++) {
+              const [service, status] = [(await cli("service-status", "--space", ON)).doc.result, (await cli("status")).doc.result ?? {}];
+              unavailable = { service, row: status.account?.spaces?.find((row: any) => row.space === ON) };
+              if ((process.argv.includes("--account-hosted") || service?.state === "connected") && unavailable.row?.observed === "connected") break;
+              await sleep(500);
+            }
+            check("J6b the computer is connected to its space without an agent application", unavailable.row?.observed === "connected" && unavailable.row.lastRefusal === undefined && (process.argv.includes("--account-hosted") || unavailable.service?.state === "connected"), unavailable);
             const missing = await plainCommand("status");
             check("J6 no-application status provides install and setup Next", /Next:[\s\S]*Install an agent application/.test(missing.out) && missing.out.includes("cotal daemon setup"), missing);
             const hinted = await cli("setup");
@@ -3506,13 +3520,12 @@ process.stdin.once('data', () => {
               await sleep(500);
             }
             check("J8 turned-on hosted Manager sees added application automatically", ready.managers?.some((row: any) => row.space === ON && row.state === "answering" && row.connectors?.some((c: any) => c.state === "available")), ready);
-            if (!process.argv.includes("--account-hosted")) await approve(host, ON, fixture.owner);
             for (let i = 0; i < 120; i++) {
               ready = (await cli("status")).doc.result ?? {};
               if (ready.account?.spaces?.some((row: any) => row.space === ON && row.observed === "connected")) break;
               await sleep(500);
             }
-            check("J9 enabled account space connects", ready.account?.spaces?.some((row: any) => row.space === ON && row.observed === "connected"), ready);
+            check("J9 the account's row says connected again after the service restart, as its agent host reports it", ready.account?.spaces?.some((row: any) => row.space === ON && row.observed === "connected"), ready);
             const used = await plainCommand("setup");
             check("J10 rerun names enabled spaces without zero-space guidance", used.code === 0 && used.out.includes(`Spaces using this computer: ${ON}`) && !used.out.includes("No space uses") && !used.out.includes("\nNext\n"), used);
             const usedJson = await cli("setup");
@@ -3544,11 +3557,11 @@ process.stdin.once('data', () => {
             let status: Record<string, any> = {};
             for (let i = 0; i < 120; i++) {
               status = (await cli("status")).doc.result ?? {};
-              if (status.account?.spaces?.some((row: any) => row.space === ON && row.lastRefusal === "no available application")) break;
+              if (status.managers?.some((row: any) => row.space === ON && row.state === "answering" && row.connectors)) break;
               await sleep(500);
             }
             const human = await plainCommand("status");
-            check("G2 status names unavailable application but has no setup next step", human.out.includes("no available application") && !/Next[\s\S]*install an agent application/i.test(human.out), { status, human });
+            check("G2 status says that an agent application is missing", /Next[\s\S]*Install an agent application/.test(human.out), { status, human });
             const repeated = await cli("setup", "--idp", idpUrl);
             const installed = await cli("install");
             check("G3 account refresh is unavailable and the existing unit is verified", repeated.code !== 0 && repeated.doc.error?.message?.includes("needs --space") && (process.platform === "linux" ? installed.code === 0 && installed.doc.result?.alreadyInstalled === true : installed.code !== 0 && JSON.stringify(installed).includes("already has an installed unit")), { repeated, installed });
@@ -4459,7 +4472,7 @@ process.stdin.once('data', () => {
               writeFileSync(cleanupPath, JSON.stringify({ ...cleanup, storeIdentity: { ...cleanup.storeIdentity, id: "00000000-0000-4000-8000-000000000000" } }), { mode: 0o600 });
               const applied = await bridgeRequest({ op: "repair-apply", digest: plan.digest, consent: ["remove-old-registration"] }) as import("../daemon/repair.js").RepairResult;
               assert.equal(applied.repaired, false);
-              assert.ok(applied.steps.some(step => staleStep(step) && step.failed === "Repair could not remove the old registration." && step.failureReason === "authority"), JSON.stringify(applied));
+              assert.ok(applied.steps.some(step => staleStep(step) && step.failed === "Cotal couldn't remove the old registration." && step.failureReason === "authority"), JSON.stringify(applied));
               assert.ok(applied.remaining?.some(staleStep), JSON.stringify(applied));
               writeFileSync(process.env.GLOBAL_REPAIR_FIXTURE, JSON.stringify({ plan, applied, space: ON }), { mode: 0o600 });
               check("Global Desktop Repair returns the failed removal and the remaining step", true);
@@ -5357,8 +5370,10 @@ process.stdin.once('data', () => {
           return;
         }
         if (pathRecovery) {
-          check("P1 initial setup refuses without applications", setup.code === 2 && setup.doc.error?.cause?.code === "NO_AVAILABLE_CONNECTOR", setup);
-          check("P1 remedy names applications in the setup terminal", setup.doc.error?.remedy?.includes("terminal") && !setup.doc.error?.remedy?.includes("daemon's PATH"), setup.doc.error);
+          const waiting = setup.doc.result?.steps?.find((step: { step: string }) => step.step === "applications");
+          check("P1 initial setup starts the agent host without applications and says that agents wait", setup.code === 0 && setup.doc.result?.launchReady === false && setup.doc.result?.manager?.state === "answering" && waiting?.outcome === "unavailable", setup);
+          check("P1 setup reports the registration in the space apart from the agent host", separate(setup.doc.result), setup);
+          check("P1 the next step names applications in the setup terminal", waiting?.detail?.includes("terminal") && !waiting?.detail?.includes("daemon's PATH"), waiting);
           const daemonBefore = desktopSetupOnly ? resultOf(await ask(paths.socket, { op: "status" })).pid : child.pid;
           const unitBeforePickup = readFileSync(pathUnit, "utf8");
           const pinFromUnit = (source: string): string => JSON.parse(/^Environment=PATH=(.+)$/m.exec(source)![1]!);
@@ -5439,8 +5454,12 @@ process.stdin.once('data', () => {
           return;
         }
         if (process.argv.includes("--setup-no-connectors-repro")) {
-          check("3A setup refuses no available connector", setup.code === 2 && setup.doc.error?.message?.includes("no available connector") && !!setup.doc.error?.remedy, setup);
-          check("setup remedy names the missing agent application", setup.doc.error?.remedy?.includes("cotal-owned-missing-harness"), setup);
+          const waiting = setup.doc.result?.steps?.find((step: { step: string }) => step.step === "applications");
+          check("3A setup starts the agent host without an agent application", setup.code === 0 && setup.doc.result?.launchReady === false && setup.doc.result?.manager?.state === "answering", setup);
+          check("3A setup reports the registration in the space apart from the agent host", separate(setup.doc.result), setup);
+          const printed = await plainCommand("setup", "--space", ON);
+          check("3A the command calls the computer connected only where its registration is", printed.code === 0 && separateHeading(printed.out, setup.doc.result?.state) && printed.out.includes("Agents can't be launched on this computer yet"), printed);
+          check("setup names the missing agent application and the next step", waiting?.outcome === "unavailable" && waiting.detail.includes("cotal-owned-missing-harness") && waiting.detail.includes("run the same setup command again"), setup);
           const before = (await cli("status", "--space", ON)).doc.result?.managers?.[0];
           writeFileSync(join(recoveryBin, "cotal-owned-missing-harness"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
           const recovered = await cli("setup", "--space", ON);

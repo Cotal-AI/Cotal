@@ -12,12 +12,13 @@ import { peerCredentials } from "@cotal-ai/seat";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { homeCotalDir, recordMesh, spaceSegment } from "@cotal-ai/workspace";
 import { daemonPaths } from "../daemon/endpoint.js";
-import { openVerified, readLine } from "../daemon/client.js";
+import { daemonAnswers, openVerified, readLine } from "../daemon/client.js";
+import { installableApplications, withoutAgentApp } from "../daemon/manager-status.js";
 import { exchangeDesktopRequest, parseDesktopRequest, readDesktopRequest, runDesktopBridge } from "../daemon/desktop.js";
 import { holdLifetime } from "../daemon/lifetime.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { serveDaemon, type DaemonRequestWorker, type RunningDaemon, type ServerCounters } from "../daemon/server.js";
-import { createHostedManagers, HostedManagerRefusal } from "../daemon/manager.js";
+import { createHostedManagers, daemonManagerRoot, HostedManagerRefusal } from "../daemon/manager.js";
 import { createDaemonWorker } from "../daemon/worker.js";
 import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
 import { parseRequest } from "../daemon/protocol.js";
@@ -30,6 +31,16 @@ for (const input of [{ op: "exec", command: "sh" }, { op: "status", path: "/tmp/
   assert.throws(() => parseDesktopRequest(input)); checks++;
 }
 check("status admits only its closed shape", parseDesktopRequest({ op: "status" }).op === "status");
+{
+  const missing = { agent: "claude", state: "missing" as const, reason: "the claude harness needs claude on PATH" };
+  const host = (more: Record<string, unknown>) => ({ state: "answering", connectors: [missing], ...more }) as Parameters<typeof withoutAgentApp>[0];
+  const connection = { state: "unreachable", reason: "the space did not answer" };
+  check("an agent host lacks an agent app only when it runs, has its space and none is available", withoutAgentApp(host({})) && !withoutAgentApp(host({ connection })) && !withoutAgentApp(host({ state: "starting" }))
+    && !withoutAgentApp(host({ connectors: undefined })) && !withoutAgentApp(host({ connectors: [missing, { agent: "pi", state: "available" }] })) && !withoutAgentApp(undefined));
+  const names = (...connectors: Record<string, unknown>[]) => installableApplications({ connectors } as unknown as Parameters<typeof installableApplications>[0]).join(", ");
+  check("the apps to install go by their own names, and all of them are named where nothing says which", names(missing, { agent: "codex", state: "missing" }) === "Claude Code, Codex"
+    && names({ agent: "aider", state: "missing", reason: "the aider harness needs aider, uv on PATH" }) === "aider, uv" && names({ agent: "(inventory)", state: "failed" }) === "Claude Code, Codex, Hermes, Jcode, OpenCode, pi");
+}
 check("status-watch admits only its closed shape", parseDesktopRequest({ op: "status-watch" }).op === "status-watch" && parseRequest('{"v":1,"id":"w1","op":"status-watch"}').ok);
 const recover = { op: "space-recover", space: "team", candidate: "b".repeat(64), holder: "https://example.test/api/auth" };
 const recoveryFrame = (request: Record<string, unknown>) => parseRequest(JSON.stringify({ v: 1, id: "recovery", ...request }));
@@ -168,11 +179,18 @@ try {
   const bothLogs = await request({ op: "log" });
   check("the previous and current launches have independent redacted tails", bothLogs.ok === true && bothLogs.result.truncated === true
     && /^Previous launch:\n.*previous launch final reason\n<redacted>\n.*Current launch:\n.*large log final reason\n$/s.test(bothLogs.result.text)
-    && !bothLogs.result.text.includes("older launch output") && Buffer.byteLength(bothLogs.result.text) <= 2 * 8192 + 64);
+    && !bothLogs.result.text.includes("older launch output") && Buffer.byteLength(bothLogs.result.text) <= 8192);
+  const [, previousPart = "", currentPart = ""] = /^Previous launch:\n(.*)\n\nCurrent launch:\n(.*)$/s.exec(bothLogs.result.text) ?? [];
+  check("two long launches share the view evenly", previousPart.length > 4000 && currentPart.length > 4000);
+  writeFileSync(previousLog, "short previous launch\n", { mode: 0o600 });
+  const unevenLogs = await request({ op: "log" });
+  check("a short previous launch leaves its room to the current one", unevenLogs.ok === true && unevenLogs.result.text.startsWith("Previous launch:\nshort previous launch\n\n\nCurrent launch:\n")
+    && Buffer.byteLength(unevenLogs.result.text) === 8192);
   rmSync(previousLog);
   symlinkSync(logFile, previousLog);
   const unsafeHistory = await request({ op: "log" });
-  check("an unsafe previous log does not block the current log", unsafeHistory.ok === true && unsafeHistory.result.text === largeLog.result.text);
+  check("an unsafe previous log is named as unread and does not block the current log", unsafeHistory.ok === true && Buffer.byteLength(unsafeHistory.result.text) <= 8192
+    && unsafeHistory.result.text.startsWith("Previous launch:\nThis log couldn't be read.\n\nCurrent launch:\n") && unsafeHistory.result.text.endsWith("large log final reason\n"));
   rmSync(previousLog);
   writeFileSync(logFile, "service is writing\n", { mode: 0o600 });
   const writer = spawn(process.execPath, ["--input-type=module", "-e", 'import { appendFileSync } from "node:fs"; const file = process.argv[1]; setInterval(() => appendFileSync(file, "concurrent service output\\n".repeat(200)), 1);', logFile], { env: {}, stdio: "ignore" });
@@ -183,6 +201,27 @@ try {
     }
   } finally { writer.kill(); await new Promise(resolve => writer.once("exit", resolve)); }
   rmSync(logFile);
+  const spaceRoot = daemonManagerRoot("team", homeCotalDir()), spaceLog = join(spaceRoot, "manager.log");
+  const noSpaceLog = await request({ op: "log", space: "team" });
+  check("a space without a log is an explicit empty result", noSpaceLog.ok === true && noSpaceLog.result.text === "" && noSpaceLog.result.truncated === false);
+  mkdirSync(spaceRoot, { recursive: true, mode: 0o700 });
+  writeFileSync(spaceLog, `earlier agent host output\n${"z\\".repeat(20_000)}\nagent start failed: test reason\neyJspace.token.signature\n`, { mode: 0o600 });
+  const ofSpace = await request({ op: "log", space: "team" });
+  check("a space's log is its own, bounded and redacted", ofSpace.ok === true && ofSpace.result.truncated === true && ofSpace.result.text.endsWith("agent start failed: test reason\n<redacted>\n")
+    && !ofSpace.result.text.includes("earlier agent host output") && Buffer.byteLength(ofSpace.result.text) <= 24 * 1024);
+  check("a space's log fits one reply line of the app", Buffer.byteLength(JSON.stringify(ofSpace)) <= 64 * 1024);
+  writeFileSync(spaceLog, `${"eyJ ".repeat(8000)}\nagent start failed: last line\n`, { mode: 0o600 });
+  const hidden = await request({ op: "log", space: "team" }), line = Buffer.byteLength(JSON.stringify(hidden));
+  check("a log that grows by what it hides fits too, and keeps its newest part", hidden.ok === true && hidden.result.truncated === true && line <= 64 * 1024 && line > 48 * 1024
+    && hidden.result.text.endsWith("agent start failed: last line\n") && !hidden.result.text.includes("eyJ"));
+  const ownLog = await request({ op: "log" });
+  check("the background service's own log stays apart", ownLog.ok === true && ownLog.result.text === "");
+  const escaped = await request({ op: "log", space: "../team" });
+  check("a space's log never accepts a path", escaped.ok === false && escaped.error.code === "BAD_REQUEST");
+  chmodSync(spaceLog, 0o644);
+  const readable = await request({ op: "log", space: "team" });
+  check("a log that others can read is not shown", readable.ok === false && !JSON.stringify(readable).includes("agent start failed"));
+  rmSync(spaceRoot, { recursive: true });
 
   check("missing daemon is not reported connected", absent.ok === false);
   daemon = await serveDaemon({ paths, version, peerUid: (sock) => peerCredentials(sock).uid });
@@ -657,6 +696,55 @@ try {
     await new Promise<void>((resolve) => oldServer.close(() => resolve()));
     rmSync(paths.socket, { force: true });
     lock.release();
+  }
+
+  // A service that hangs keeps the connection of a watch open. Only asking it again tells that from one that has nothing to say.
+  const hangLock = holdLifetime(paths.lock);
+  let questions = 0, said = "";
+  const hanging = createServer((sock) => {
+    sock.setEncoding("utf8").on("error", () => {}).once("data", (line: string) => {
+      const { id } = JSON.parse(line) as { id: string };
+      // The watch and the two questions after it are answered, and the third question is not.
+      if (++questions <= 3) sock.write(`${JSON.stringify({ v: 1, id, ok: true, event: "status", result: { state: "ready", protocol: 1, version, pid: process.pid, startedAt: new Date().toISOString(), uptimeMs: 10, managers: [], agents: [] } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => hanging.listen(paths.socket, () => resolve()));
+  chmodSync(paths.socket, 0o600);
+  try {
+    const output = new PassThrough();
+    output.setEncoding("utf8").on("data", (chunk: string) => { said += chunk; });
+    await runDesktopBridge({ version, resolveTarget: () => ({ paths }), peerUid: (sock) => peerCredentials(sock).uid, watchCheck: { everyMs: 20, replyMs: 1500 }, input: Readable.from(['{"op":"status-watch"}\n']), output });
+    await new Promise(resolve => setImmediate(resolve));
+    const frames = said.trim().split("\n").map(line => JSON.parse(line) as Record<string, any>);
+    check(`a watch goes on while the service answers, and ends as a failure once it hangs (${questions} questions, ${said.trim()})`,
+      questions === 4 && frames.map(frame => frame.event).join() === "status,result" && frames[1]!.ok === false && frames[1]!.error?.code === "OPERATION_FAILED");
+  } finally {
+    await new Promise<void>((resolve) => hanging.close(() => resolve()));
+    rmSync(paths.socket, { force: true });
+    hangLock.release();
+  }
+  // The right envelope around nothing is no answer. Only a status or a refusal says how the service is.
+  const saysLock = holdLifetime(paths.lock);
+  let body: Record<string, unknown> = {};
+  const saying = createServer((sock) => {
+    sock.setEncoding("utf8").on("error", () => {}).once("data", (line: string) => { sock.write(`${JSON.stringify({ v: 1, id: (JSON.parse(line) as { id: string }).id, ...body })}\n`); });
+  });
+  await new Promise<void>((resolve) => saying.listen(paths.socket, () => resolve()));
+  chmodSync(paths.socket, 0o600);
+  try {
+    const verdicts: string[] = [];
+    for (const next of [
+      { ok: true, event: "status", result: { state: "ready" } }, { ok: false, error: { code: "UNKNOWN_OP", message: "no" } },
+      { ok: true }, { ok: true, event: "status", result: null }, { ok: true, event: "status" }, { ok: true, result: { state: "ready" } }, { ok: false }, { ok: false, error: { message: "no" } }, {},
+    ]) {
+      body = next;
+      verdicts.push(await daemonAnswers({ paths, peerUid: (sock) => peerCredentials(sock).uid }, 1500).then(() => "answers", () => "silent"));
+    }
+    check(`a service counts as answering only with its status or a refusal (${verdicts.join(", ")})`, verdicts.join() === ["answers", "answers", ...Array<string>(7).fill("silent")].join());
+  } finally {
+    await new Promise<void>((resolve) => saying.close(() => resolve()));
+    rmSync(paths.socket, { force: true });
+    saysLock.release();
   }
   const confirmedEmptyRestart = await request({ op: "restart", confirm: true, agents: [] });
   assert.equal(confirmedEmptyRestart.error?.native?.code, "SERVICE_ABSENT",

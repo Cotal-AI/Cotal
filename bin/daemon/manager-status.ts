@@ -11,6 +11,24 @@ export function childIsLive(child: ManagerChild | undefined): boolean {
   return !!child?.pid && (child instanceof ManagerUnit ? child.connected : child.exitCode === null && child.signalCode === null);
 }
 
+/** An agent host that runs and has its space, and says that no agent app is installed here for it. While it has lost the space, that is
+ *  what it is missing, and its list of apps may be older than the loss. */
+export function withoutAgentApp(manager: Pick<HostedManager, "state" | "connectors" | "connection"> | undefined): boolean {
+  return manager?.state === "answering" && manager.connection === undefined && manager.connectors !== undefined && !manager.connectors.some(connector => connector.state === "available");
+}
+
+const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
+
+/** The agent apps that an agent host can run here once they are installed, by the names people know them by. */
+export function installableApplications({ connectors = [] }: Pick<HostedManager, "connectors">): string[] {
+  const named = [...new Set(connectors.flatMap(({ agent, reason }) => {
+    if (APPLICATIONS[agent]) return [APPLICATIONS[agent]!];
+    const missing = / harness needs (.+) on PATH/.exec(reason ?? "");
+    return missing ? missing[1]!.split(", ") : agent === "(inventory)" ? [] : [agent];
+  }))];
+  return named.length ? named : Object.values(APPLICATIONS);
+}
+
 export function accessUnconfirmed(local: Live | undefined): boolean {
   return local?.view.state === "starting" && !local.stopping && childIsLive(local.child) && local.accessObservation?.child === local.child && local.accessObservation?.observedAt === local.view.observedAt;
 }
