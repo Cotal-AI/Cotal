@@ -3,7 +3,7 @@ import { revealInScroller } from "./reveal";
 import { updateScrollThumb } from "./scrollbars";
 
 /** Pure view model for the daemon's local, public agent observations. */
-export interface LocalAgent { name: string; lifecycleUid?: string; application: string; model?: string; space: string; cwd: string; startedAt: string; state: "running" | "exited" }
+export interface LocalAgent { name: string; lifecycleUid?: string; application: string; model?: string; space: string; cwd: string; startedAt: string; state: "running" | "exited"; /** The agent runs without a terminal. */ terminal?: false }
 /** `starting` names the unreadable spaces whose agent host is not running yet, so there is nothing to read. */
 export interface AgentInventory { agents: LocalAgent[]; unreadable: string[]; starting: string[]; tooLong?: string[]; available: boolean }
 export function agentInventory(status: Record<string, unknown>): AgentInventory {
@@ -19,8 +19,8 @@ export function agentInventory(status: Record<string, unknown>): AgentInventory 
     }
     if (raw.state !== "read" || !Array.isArray(raw.agents)) throw new Error("Unsupported agent inventory.");
     for (const a of raw.agents) {
-      if (!a || ["name", "application", "cwd", "startedAt"].some(key => typeof a[key] !== "string") || !Number.isFinite(Date.parse(a.startedAt)) || !["running", "exited"].includes(a.state)) throw new Error("Unsupported agent inventory.");
-      agents.push({ name: a.name, ...(typeof a.lifecycleUid === "string" ? { lifecycleUid: a.lifecycleUid } : {}), application: applicationName(a.application), ...(typeof a.model === "string" ? { model: a.model } : {}), space: raw.space, cwd: a.cwd, startedAt: a.startedAt, state: a.state });
+      if (!a || ["name", "application", "cwd", "startedAt"].some(key => typeof a[key] !== "string") || !Number.isFinite(Date.parse(a.startedAt)) || !["running", "exited"].includes(a.state) || ![undefined, false].includes(a.terminal)) throw new Error("Unsupported agent inventory.");
+      agents.push({ name: a.name, ...(typeof a.lifecycleUid === "string" ? { lifecycleUid: a.lifecycleUid } : {}), application: applicationName(a.application), ...(typeof a.model === "string" ? { model: a.model } : {}), space: raw.space, cwd: a.cwd, startedAt: a.startedAt, state: a.state, ...(a.terminal === false ? { terminal: false as const } : {}) });
     }
   }
   agents.sort((a, b) => a.space.localeCompare(b.space) || a.name.localeCompare(b.name, undefined, { numeric: true }));
@@ -135,7 +135,7 @@ export function renderAgents(status: Record<string, unknown>, root: HTMLElement,
   let index = 0;
   for (const [key, agent] of [...running, ...exited]) {
     const row = previous.get(key) ?? createRow(key, agent, controls);
-    updateRow(row, agent, status.agentTerminal === true, controls?.pending.get(key));
+    updateRow(row, agent, status.agentTerminal === true && agent.terminal !== false, controls?.pending.get(key));
     const current = list.children.item(index);
     // Moving a focused row detaches its button. Move the rows it overtook instead.
     if (row.contains(focused)) {
