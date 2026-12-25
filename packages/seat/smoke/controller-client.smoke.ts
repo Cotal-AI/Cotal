@@ -8,7 +8,7 @@ import { readFileSync, rmSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { FrameReader, encodeFrame } from "../src/protocol.js";
-import { adoptSeatSync, launchSeat, seatId, type SeatHandle, type SeatRecord } from "../src/index.js";
+import { SeatClient, adoptSeatSync, launchSeat, seatId, type SeatHandle, type SeatRecord } from "../src/index.js";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
 
 if (process.platform !== "linux") {
@@ -229,6 +229,24 @@ async function scriptedReplay(): Promise<void> {
   check("E20 a child that exits after the subscription reports it after its output", running === "live", { running });
 }
 
+/** The package exports the client, so `const off = await client.subscribeOutput(fn); off()` has to keep working. */
+async function exportedClient(): Promise<void> {
+  const s = await scripted("exported-client", (m) => plain(m));
+  const client = new SeatClient(s.record);
+  await client.connect();
+  let seen = "";
+  const off: () => void = await client.subscribeOutput((data) => { seen += data.toString("utf8"); });
+  const output = (text: string): void => { s.socks[0]!.write(encodeFrame({ event: "output", sub: 1, data: Buffer.from(text, "utf8").toString("base64") })); };
+  output("before");
+  await until(() => seen === "before", 2_000);
+  off();
+  const told = await until(() => s.frames.some((m) => m.op === "unsubscribe-output" && m.sub === 1), 2_000);
+  output("after");
+  await wait(100);
+  check("E21 the exported client's subscription is the function that gives it up", seen === "before" && told, { seen, told });
+  client.close();
+}
+
 const CHILD = "const fs=require('node:fs');process.stdin.setRawMode(true);process.stdin.on('data',(d)=>fs.appendFileSync(process.env.SINK,d));setInterval(()=>{},1000)";
 const sink = (name: string): string => {
   try {
@@ -304,6 +322,7 @@ try {
   await scriptedCut();
   await scriptedUnassigned();
   await scriptedReplay();
+  await exportedClient();
   await realSeats();
 } finally {
   for (const h of handles) {

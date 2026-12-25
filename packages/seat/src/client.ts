@@ -134,24 +134,23 @@ export class SeatClient {
     return { data: reply.data, cols: reply.cols, rows: reply.rows };
   }
 
-  /** `replayed` settles once the output an already exited child left has arrived. The custodian ends that replay with an
-   *  exit event of the subscription. It settles as well when the replay can no longer end: the custodian reported an
-   *  error, the connection closed, or the subscription was given up. */
-  async subscribeOutput(fn: (data: Buffer) => void): Promise<{ unsubscribe: () => void; replayed: Promise<void> }> {
+  /** Resolves to the function that gives the subscription up. Its `replayed` settles once the output an already exited
+   *  child left has arrived. The custodian ends that replay with an exit event of the subscription. It settles as well
+   *  when the replay can no longer end: the custodian reported an error, the connection closed, or the subscription was
+   *  given up. */
+  async subscribeOutput(fn: (data: Buffer) => void): Promise<(() => void) & { readonly replayed: Promise<void> }> {
     this.pendingSubscribe = fn;
     try {
       const reply = await this.request({ op: "subscribe-output" });
       if (!reply.ok || reply.op !== "subscribe-output") throw new Error(reply.ok ? "unexpected subscribe reply" : reply.error);
       this.output.set(reply.sub, fn);
       const sub = reply.sub;
-      return {
-        replayed: this.replays.get(sub)?.ended ?? Promise.resolve(),
-        unsubscribe: () => {
-          this.output.delete(sub);
-          this.endReplay(sub);
-          void this.request({ op: "unsubscribe-output", sub }).catch(() => undefined);
-        },
+      const unsubscribe = (): void => {
+        this.output.delete(sub);
+        this.endReplay(sub);
+        void this.request({ op: "unsubscribe-output", sub }).catch(() => undefined);
       };
+      return Object.assign(unsubscribe, { replayed: this.replays.get(sub)?.ended ?? Promise.resolve() });
     } finally {
       if (this.pendingSubscribe === fn) this.pendingSubscribe = undefined;
     }
