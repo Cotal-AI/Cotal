@@ -36,31 +36,24 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, openSync, rmSync, writeSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import WebSocket from "ws";
 import type { PresenceCondition, TurnImage } from "@cotal-ai/core";
+import type { OptionWriteLifecycle } from "@cotal-ai/connector-core";
 import { codexCondition } from "./agui-map.js";
+import { AppServerNotRunningError, CompactRefused } from "./app-server-errors.js";
+import { SEAT_ATTRIBUTION_ENV, writeTokenFile } from "./app-server-launch.js";
 import {
   AppServerRpcError,
   type CodexCollaborationMode, type CodexModel, type CodexSkill, type CodexThreadSettings,
   type ModelSelection, type RemoteEndpoint, type ServerRequest, type ThreadItem, type TurnStatus,
 } from "./app-server-contract.js";
 import { WRITABLE_TUI_SETTINGS } from "./native-rows.js";
-import { LateReplies, restoreWidening } from "./late-settings.js";
+import { LateReplies } from "./late-settings.js";
 export * from "./app-server-contract.js";
-
-/** Non-secret launch attribution variables a seat's shell needs for `cotal stop --self` and
- *  other CLI control commands that need to identify the calling seat. */
-export const SEAT_ATTRIBUTION_ENV: ReadonlySet<string> = new Set([
-  "COTAL_SPACE",
-  "COTAL_MANAGER_INSTANCE",
-  "COTAL_NAME",
-  "COTAL_ID",
-  "COTAL_LIFECYCLE_UID",
-  "COTAL_ACCEPTED_TOKEN",
-  "COTAL_HOME",
-]);
+export * from "./app-server-errors.js";
+export { SEAT_ATTRIBUTION_ENV } from "./app-server-launch.js";
 
 interface Pending {
   resolve: (v: unknown) => void;
@@ -128,13 +121,6 @@ interface CompactClaim {
   timer?: ReturnType<typeof setTimeout>;
 }
 
-/** Codex was not asked to compact: a turn runs, or a compaction is already on its way. */
-export class CompactRefused extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "CompactRefused";
-  }
-}
 /** How long a native read waits for Codex: the native lane's own bound, so the read is given up
  *  when the lane gives up on it. */
 export const NATIVE_READ_TIMEOUT_MS = 10_000;
@@ -145,36 +131,6 @@ export const NATIVE_READS_IN_FLIGHT = 8;
 /** Written into the thread at start so a rollout exists on disk for the TUI to resume. It lands
  *  in model-visible history, so it reads as a plain statement of fact rather than an instruction. */
 const PRIMER = "[cotal] This session is a Cotal mesh peer.";
-
-/**
- * Write the capability token fail-closed.
- *
- * A plain write FOLLOWS a symlink. The agent's home sits under agent-writable workspace, so a
- * sibling (or this agent's own workspace-write command) can pre-plant `remote-token` as a link to
- * any path the operator can write: the next launch would then clobber that file AND deposit the
- * live bearer exactly where the planter chose. `prepareCodexHome` already refuses a symlink at
- * every managed DIRECTORY component for this same reason; the credential file needs the same
- * treatment.
- *
- * Unlink first (unlink does not follow), then create with O_EXCL|O_NOFOLLOW so a re-plant racing
- * that window fails the open instead of being followed. Any failure throws — a launch that cannot
- * privately hold its own credential must not start.
- */
-function writeTokenFile(path: string, token: string): void {
-  rmSync(path, { force: true });
-  const flags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW;
-  let fd: number;
-  try {
-    fd = openSync(path, flags, 0o600);
-  } catch (e) {
-    throw new Error(`refusing to write the app-server token at ${path}: ${(e as Error).message}`);
-  }
-  try {
-    writeSync(fd, token);
-  } finally {
-    closeSync(fd);
-  }
-}
 
 /** An approval policy's name: the string, or `granular` for the object form. */
 function approvalName(v: unknown): string | undefined {
@@ -300,6 +256,8 @@ export class AppServerDriver extends EventEmitter {
   private chosenMode?: CodexCollaborationMode;
   /** The approval policy and sandbox the owner chose, by option id, sent again to a restarted thread. */
   private readonly chosenWidening = new Map<string, Record<string, unknown>>();
+  /** Permission writes sent without their own definitive answer, by option id. */
+  private readonly pendingWidening = new Map<string, object>();
   /** Why a thread that started on these settings may not run, set by the host from the seat's
    *  launch (fixed-options.ts). Checked on every start, so a restart is held to it too. */
   startGuard?: (settings: CodexThreadSettings) => string | undefined;
@@ -325,6 +283,21 @@ export class AppServerDriver extends EventEmitter {
   /** The current incarnation's id (see {@link generation}). */
   get gen(): number {
     return this.generation;
+  }
+
+  /** Whether a permission write sent by this runtime has no definitive answer of its own. */
+  get hasUnansweredPermissionWrite(): boolean {
+    return this.pendingWidening.size > 0;
+  }
+
+  /** The settings with an unanswered permission write, without their owner-only values. */
+  get unansweredPermissionSettings(): readonly string[] {
+    return [...this.pendingWidening.keys()];
+  }
+
+  /** Supersede every recovery continuation when this runtime enters its fail-closed hold. */
+  fencePermissionRecovery(): void {
+    this.generation++;
   }
 
   /**
@@ -586,18 +559,44 @@ export class AppServerDriver extends EventEmitter {
     this.emit("settingsChanged");
   }
 
-  /** Write one thread permission and keep the owner's choice for a restarted app-server. */
-  async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[]): Promise<void> {
-    if (!this.threadId) throw new Error("thread not started");
-    const choices = remember === undefined ? [] : Array.isArray(remember) ? remember : [remember], prior = choices.map(({ id }) => [id, this.chosenWidening.get(id)] as const);
-    for (const choice of choices) this.chosenWidening.set(choice.id, choice.fields);
-    try { await this.request("thread/settings/update", { threadId: this.threadId, ...fields }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => { if (error) restoreWidening(this.chosenWidening, choices, prior); } }); }
-    catch (e) { if (e instanceof AppServerRpcError) restoreWidening(this.chosenWidening, choices, prior); throw e; }
+  /** Write one thread permission, keep it for restart, and report a late reply to its lane record. */
+  async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[], lifecycle?: OptionWriteLifecycle): Promise<void> {
+    if (!this.threadId) {
+      lifecycle?.settled();
+      throw new AppServerNotRunningError();
+    }
+    const choices = remember === undefined ? [] : Array.isArray(remember) ? remember : [remember];
+    const token = {};
+    const prior = new Map(choices.map((choice) => [choice.id, this.pendingWidening.get(choice.id)]));
+    for (const choice of choices) this.pendingWidening.set(choice.id, token);
+    const settle = (confirmed: boolean): void => {
+      for (const choice of choices) {
+        if (this.pendingWidening.get(choice.id) !== token) continue;
+        const earlier = prior.get(choice.id);
+        if (!confirmed && earlier) this.pendingWidening.set(choice.id, earlier);
+        else this.pendingWidening.delete(choice.id);
+        if (confirmed) this.chosenWidening.set(choice.id, choice.fields);
+      }
+      lifecycle?.settled();
+    };
+    try {
+      await this.request("thread/settings/update", { threadId: this.threadId, ...fields }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => {
+        if (!error) settle(true);
+      } });
+      settle(true);
+    } catch (e) {
+      if (e instanceof AppServerNotRunningError) {
+        settle(false);
+      } else lifecycle?.unknown();
+      throw e;
+    }
   }
 
   /** Reapply the owner's permission choices before a restarted thread runs. */
   private async reapplyWidening(threadId: string): Promise<void> {
     for (const [id, fields] of this.chosenWidening) {
+      // An unanswered write owns this setting until its own answer or a different runtime.
+      if (this.pendingWidening.has(id)) continue;
       try {
         await this.request("thread/settings/update", { threadId, ...fields });
       } catch (e) {
@@ -1177,7 +1176,7 @@ export class AppServerDriver extends EventEmitter {
     const timeoutMs = o.timeoutMs ?? REQUEST_TIMEOUT_MS;
     return new Promise<unknown>((resolve, reject) => {
       if (!this.writeLine({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) }))
-        return reject(new Error("app-server not running"));
+        return reject(new AppServerNotRunningError());
       if (method === "turn/start") this.pendingStarts.add(id);
       if (method === COMPACT) this.compactClaim = { since: new Set() };
       const timer = setTimeout(() => {

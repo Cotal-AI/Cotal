@@ -14,9 +14,9 @@
  * seat's app-server reports about its MCP servers, plugins and skills, sessions, tasks, account and
  * hooks (see native.ts).
  */
-import { CommandRefused, type CommandDispatcher } from "@cotal-ai/connector-core";
+import { CommandRefused, OptionRefused, trackedWriteNotExecuted, type CommandDispatcher, type OptionWriteLifecycle } from "@cotal-ai/connector-core";
 import type { CommandEntry } from "@cotal-ai/core";
-import { AppServerRpcError, CompactRefused, type AppServerDriver, type CodexSkill } from "./app-server.js";
+import { AppServerRpcError, CompactRefused, isAppServerNotRunningNoSend, type AppServerDriver, type CodexSkill } from "./app-server.js";
 import { listModelChoices } from "./model-choices.js";
 import { switchModel } from "./model-switch.js";
 import { codexNative, type NativeHost } from "./native.js";
@@ -49,7 +49,7 @@ function modelArgs(args: string): { model: string; effort?: string } {
   return { model: words[0]!, ...(words[1] ? { effort: words[1] } : {}) };
 }
 
-async function setPermissions(host: ThreadHost, policy: FixedPolicy, args: string): Promise<string> {
+function permissionArgs(policy: FixedPolicy, args: string): { setting: CodexWideningId; value: string } {
   const [id, value, extra] = args.trim().split(/\s+/).filter(Boolean);
   const setting: CodexWideningId | undefined = id === "approval-policy" || id === "sandbox" ? id : undefined;
   if (!setting || !value || extra)
@@ -59,11 +59,19 @@ async function setPermissions(host: ThreadHost, policy: FixedPolicy, args: strin
     throw new CommandRefused("failed-precondition", "Codex's permissions command takes approval-policy <value> or sandbox <value>");
   const reason = writeRefusal(policy, setting, value);
   if (reason) throw new CommandRefused("failed-precondition", `Codex's ${setting} cannot be set to ${value}: ${reason}`);
+  return { setting, value };
+}
+
+async function setPermissions(host: ThreadHost, setting: CodexWideningId, value: string, lifecycle: OptionWriteLifecycle): Promise<string> {
+  if (!host.thread) {
+    lifecycle.settled();
+    throw new OptionRefused("the Codex thread is not ready", "unimplemented");
+  }
   const fields = settingsWrite(setting, value);
   try {
-    await host.writeSettings(fields, { id: setting, fields });
+    await host.writeSettings(fields, { id: setting, fields }, lifecycle);
   } catch (e) {
-    if (e instanceof AppServerRpcError) throw new CommandRefused("failed-precondition", `Codex refused the permissions: ${e.message}`);
+    if (isAppServerNotRunningNoSend(e)) throw new OptionRefused(`the Codex ${host.thread ? "app-server is not running" : "thread is not ready"}`, "unimplemented");
     throw e;
   }
   return `${setting} ${value}`;
@@ -105,11 +113,12 @@ async function started<T>(start: () => Promise<T>): Promise<T> {
  *  names why Compact is refused now, such as a Codex TUI attached to the thread, which can start a
  *  turn between the idle check and the request, and Codex's compaction would replace that turn.
  *  `tuiAttached` says whether a Codex TUI is attached to the thread, which shows its `[tui]` settings. */
-export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }, compactBlocked: () => string | undefined = () => undefined, tuiAttached: () => boolean = () => false, modelChanged: (model: string, variant?: string) => Promise<void> = async () => {}): CommandDispatcher {
+export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }, compactBlocked: () => string | undefined = () => undefined, tuiAttached: () => boolean = () => false, modelChanged: (model: string, variant?: string) => Promise<void> = async () => {}, unavailable: () => string | undefined = () => undefined): CommandDispatcher {
   const skills = async (): Promise<Map<string, CodexSkill>> => enabledSkills(await host().listSkills());
-  const options = codexOptionDispatcher(host, policy);
+  const options = codexOptionDispatcher(host, policy, unavailable);
   const nativeCommand = <T>(fn: () => Promise<T>): Promise<T> => options.exclusive(fn);
   return {
+    unsupported: unavailable,
     targets: new Set(["skill", "command"]),
     startsTurn: ({ target, name }) => target !== "command" || (name !== CODEX_MODEL.name && name !== CODEX_PERMISSIONS.name),
     async list(): Promise<CommandEntry[]> {
@@ -135,7 +144,15 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
           return { turn: false, output: `Codex now runs ${switched.model}${switched.variant ? ` at ${switched.variant} effort` : ""}.` };
         }
         if (name === CODEX_PERMISSIONS.name) {
-          const set = await nativeCommand(() => setPermissions(host(), policy, args));
+          const { setting, value } = permissionArgs(policy, args);
+          let set: string;
+          try {
+            set = await options.trackedWrite(setting, value, (lifecycle) => setPermissions(host(), setting, value, lifecycle));
+          } catch (error) {
+            if (error instanceof OptionRefused) throw new CommandRefused("failed-precondition", error.message);
+            if (trackedWriteNotExecuted(error)) throw new CommandRefused("failed-precondition", error.message);
+            throw error;
+          }
           return { turn: false, output: `Codex now uses ${set}.` };
         }
         if (name !== CODEX_COMPACT.name) throw new CommandRefused("not-found", `Codex runs no command named "${name}" through its app-server`);

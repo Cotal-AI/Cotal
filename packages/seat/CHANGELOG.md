@@ -1,5 +1,12 @@
 # @cotal-ai/seat
 
+## 0.229.1
+
+### Patch Changes
+
+- 6b2d7bc: An attach to a seat whose program has already exited now gets the saved output before the exit is reported, also on a busy computer. Two attaches that start at the same moment each get their own output, and an attach that is ended early gets nothing more.
+- 66d4bb2: An attach to an agent's terminal no longer shows the oldest saved output again on top of the current screen. When an agent had printed a lot, that also cost live output and showed a false "bytes dropped" notice.
+
 ## 0.229.0
 
 ### Patch Changes

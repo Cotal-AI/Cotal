@@ -1,33 +1,40 @@
 /**
  * Whether the person accepted a folder in Claude Code. `claude -p` shows no trust dialog and runs a folder's
- * hooks and MCP servers at once, so a structured launch reads Claude Code's own record first. It never writes one.
+ * hooks and MCP servers at once, so a structured launch reads Claude Code's own record first, and leaves the
+ * folder's settings out where that has no yes. It never writes one.
  */
-import { closeSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { record } from "./structured-transport.js";
 
 const MAX_CONFIG_BYTES = 8 * 1024 * 1024;
+const MAX_GIT_FILE_BYTES = 4096;
+const GIT_MS = 2_000;
 /** Starts with its drive or a share. Any other path would be completed from this process's own folder or drive. */
 const FULL_WINDOWS_PATH = /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/]+[^\\/])/i;
 
-export interface FolderTrust {
-  /** Only `trusted`, the person's answer for this folder itself, starts a seat. `unknown`: the record could not be read. */
-  readonly state: "trusted" | "untrusted" | "unknown";
-  /** The other folder whose answer Claude Code uses here, so it does not ask in this one. It is for the refusal's words only. */
-  readonly answeredAt?: { readonly folder: string; readonly accepted: boolean };
-}
+/** `accepted`: the person said yes in Claude Code, to this folder or to the repository it is in. `unanswered`: Claude Code's record
+ *  has no yes for it. An entry that says false is not a no either: Claude Code also writes it for a folder it never asked about.
+ *  `unreadable`: the record could not be read, so nothing is known. */
+export type FolderTrust = "accepted" | "unanswered" | "unreadable";
 
 /** A variable as Claude Code finds it in the environment its seat starts with. Windows does not tell upper from lower case. */
 function variable(env: Record<string, string>, name: string): string | undefined {
   return process.platform === "win32" ? Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1] : env[name];
 }
 
+/** A path that names one place whatever folder or drive this process is in. */
+function isFull(path: string): boolean {
+  return process.platform === "win32" ? FULL_WINDOWS_PATH.test(path) : isAbsolute(path);
+}
+
 /** The folder of the `.claude.json` Claude Code reads in its seat. Undefined where it is named without its full path: Claude Code
  *  completes that from the seat's folder, and Cotal checks trust from another one. An empty CLAUDE_CONFIG_DIR counts as none. */
 export function claudeProfile(env: Record<string, string>): string | undefined {
   const dir = variable(env, "CLAUDE_CONFIG_DIR") || (variable(env, process.platform === "win32" ? "USERPROFILE" : "HOME") ?? homedir());
-  return (process.platform === "win32" ? FULL_WINDOWS_PATH.test(dir) : isAbsolute(dir)) ? dir : undefined;
+  return isFull(dir) ? dir : undefined;
 }
 
 /** The folders the person accepted. None where Claude Code has no record yet, undefined where it cannot be read. */
@@ -55,34 +62,47 @@ function isFolder(recorded: string, folder: string): boolean {
   try { return realpathSync.native(recorded) === folder; } catch { return false; }
 }
 
-/** The repository that starts at `dir`, by the folder Claude Code names it: a worktree goes by its main checkout. */
-function repositoryAt(dir: string): string | undefined {
-  try {
-    const git = join(dir, ".git"), stat = statSync(git);
-    if (stat.isDirectory()) return dir;
-    if (!stat.isFile() || stat.size > 4096) return undefined;
-    const main = /^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/][^\\/\r\n]+\s*$/.exec(readFileSync(git, "utf8"))?.[1];
-    return main ? realpathSync.native(resolve(dir, main)) : dir;
-  } catch { return undefined; }
+/** The checkout `folder` is in, and the main checkout of the repository its `.git` names. That is only a claim, because any folder can
+ *  bring such a file. A repository inside another one and a submodule have their own answer in Claude Code, so the nearest one counts. */
+function claimedCheckout(folder: string): { readonly top: string; readonly main: string } | undefined {
+  for (let top = folder; ; top = dirname(top)) {
+    const git = join(top, ".git"), stat = statSync(git, { throwIfNoEntry: false });
+    if (stat?.isDirectory()) return { top, main: top };
+    if (stat) {
+      const main = stat.isFile() && stat.size <= MAX_GIT_FILE_BYTES ? /^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/][^\\/\r\n]+\s*$/.exec(readFileSync(git, "utf8"))?.[1] : undefined;
+      return main ? { top, main: realpathSync.native(resolve(top, main)) } : undefined;
+    }
+    if (dirname(top) === top) return undefined;
+  }
 }
 
-/** The folder Claude Code asks for in one that has no answer of its own: it keeps one for a repository, and outside
- *  a repository an accepted folder covers those inside it. */
-function answerFolder(folder: string, accepted: (path: string) => boolean): string {
-  let around: string | undefined;
-  for (let dir = folder; ; dir = dirname(dir)) {
-    const repository = repositoryAt(dir);
-    if (repository) return repository;
-    if (accepted(dir)) around ??= dir;
-    if (dirname(dir) === dir) return around ?? folder;
-  }
+/** Whether Git counts `top` among the checkouts of the repository at `main`. Git runs only there, in a checkout the person accepted. The
+ *  program comes from a full PATH entry, and no variable of this process points it at another repository. */
+function listsCheckout(main: string, top: string, env: Record<string, string>): boolean {
+  const name = process.platform === "win32" ? "git.exe" : "git";
+  const program = (variable(env, "PATH") ?? "").split(delimiter).filter(isFull).map((dir) => join(dir, name)).find((file) => existsSync(file));
+  if (!program) return false;
+  const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
+  const { status, stdout } = spawnSync(program, ["-C", main, "worktree", "list", "--porcelain", "-z"],
+    { cwd: dirname(program), env: clean, encoding: "utf8", timeout: GIT_MS, maxBuffer: MAX_CONFIG_BYTES, windowsHide: true });
+  if (status !== 0) return false;
+  const checkouts = stdout.split("\0").filter((line) => line.startsWith("worktree ")).flatMap((line) => {
+    try { return [realpathSync.native(line.slice("worktree ".length))]; } catch { return []; }
+  });
+  return checkouts[0] === main && checkouts.includes(top);
+}
+
+/** Claude Code keeps one answer for a whole repository, at its main checkout, and it counts for the worktrees too. */
+function inAcceptedRepository(folder: string, accepted: (path: string) => boolean, env: Record<string, string>): boolean {
+  try {
+    const claimed = claimedCheckout(folder);
+    return claimed !== undefined && accepted(claimed.main) && listsCheckout(claimed.main, claimed.top, env);
+  } catch { return false; }
 }
 
 export function folderTrust(cwd: string, env: Record<string, string>): FolderTrust {
   const folder = realpathSync.native(cwd), paths = acceptedPaths(env);
-  if (!paths) return { state: "unknown" };
+  if (!paths) return "unreadable";
   const accepted = (path: string): boolean => paths.some((recorded) => isFolder(recorded, path));
-  if (accepted(folder)) return { state: "trusted" };
-  const at = answerFolder(folder, accepted);
-  return { state: "untrusted", ...(at === folder ? {} : { answeredAt: { folder: at, accepted: accepted(at) } }) };
+  return accepted(folder) || inAcceptedRepository(folder, accepted, env) ? "accepted" : "unanswered";
 }

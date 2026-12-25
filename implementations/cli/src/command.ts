@@ -1103,7 +1103,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
   const pendingWarnings: OutputWarning[] = [];
   const builtinDuplicate = builtin && duplicate(builtin);
   if (builtinDuplicate) {
-    try { if (opts.extensions && !docsHelp) overlayExtensions(registry, collisionWarning(pendingWarnings)); }
+    try { if (opts.extensions && !docsHelp) await overlayExtensions(registry, collisionWarning(pendingWarnings)); }
     catch { /* An unreadable manifest does not replace the argument refusal. */ }
     return repeatedGlobalFlag(builtinDuplicate, builtin, ownWords(builtin), pendingWarnings);
   }
@@ -1120,7 +1120,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
         if (repeatedLeading) {
           const warnings: OutputWarning[] = [];
           let found: Command | undefined;
-          try { found = findCommand(overlayExtensions(registry, collisionWarning(warnings)), word); }
+          try { found = findCommand(await overlayExtensions(registry, collisionWarning(warnings)), word); }
           catch { /* The current manifest cannot supply refusal context. */ }
           return repeatedGlobalFlag(repeatedLeading, found, ownWords(found), warnings);
         }
@@ -1130,7 +1130,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     }
   }
   if (builtin?.name === "ext") await completeSurface();
-  let commands = surface(pendingWarnings);
+  let commands = await surface(pendingWarnings);
   let cmd = findCommand(commands, word);
   let rest = ownWords(cmd);
   const repeated = duplicate(cmd);
@@ -1190,7 +1190,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     }
     if (!deferred) {
       const warnings: OutputWarning[] = [];
-      commands = surface(warnings);
+      commands = await surface(warnings);
       cmd = findCommand(commands, word);
       if (!cmd) {
         routeCollisionWarnings(warnings, cmd, rest, wantsHelp);
@@ -1256,10 +1256,10 @@ function prepareDispatchSurface(
     return true;
   }
   const configFolder = globalConfigDirProblem();
-  function surface(warnings: OutputWarning[]): Command[] {
+  async function surface(warnings: OutputWarning[]): Promise<Command[]> {
     let commands: Command[];
     try {
-      commands = useExtensionOverlay && !versionRead && !extDiagnostics && !configFolder ? overlayExtensions(registry, collisionWarning(warnings)) : registry.all<Command>("command");
+      commands = useExtensionOverlay && !versionRead && !extDiagnostics && !configFolder ? await overlayExtensions(registry, collisionWarning(warnings)) : registry.all<Command>("command");
     } catch (e) {
       const infrastructureStatus = builtin?.name === "status" && !wantsHelp && !words.includes("--components")
         && metadataPositionals(builtin, words).positionals.length === 0;
