@@ -43,7 +43,7 @@ import type { EntryState, JournalEntry, JournalStore } from "../journal.js";
 import { EffectResultTooLarge, JournalAppendRejected } from "../journal.js";
 import type { StepKey } from "../keys.js";
 import { messageOf, nameOf } from "../errors.js";
-import type { EffectKind } from "../primitives.js";
+import { EFFECT_KINDS, type EffectKind } from "../primitives.js";
 import type { RunOptions } from "../interpret.js";
 import { policyReason } from "../perform.js";
 
@@ -393,7 +393,11 @@ export function serviceBridge(
       return;
     }
     if (m.kind === "before-effect") {
-      const reason = seam.beforeEffect === undefined ? undefined : policyReason(seam.beforeEffect, m.effectKind);
+      if (seam.beforeEffect === undefined || !EFFECT_KINDS.includes(m.effectKind)) {
+        disagree(new Error("cotal-lang effect bridge: the thread asked before-effect for a kind or a policy this host does not have; the thread and the host disagree about the boundary"));
+        return;
+      }
+      const reason = policyReason(seam.beforeEffect, m.effectKind);
       new Int32Array(clock, 4, 1)[0] = reason === undefined ? -1 : new TextEncoder().encodeInto(reason, new Uint8Array(clock, 16)).written;
       Atomics.store(flag, 0, 1);
       Atomics.notify(flag, 0);

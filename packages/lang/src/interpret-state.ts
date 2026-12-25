@@ -244,9 +244,10 @@ export interface RunOptions {
   /**
    * Host policy for the next live effect, asked with its kind after replay and before the effect is
    * counted, recorded or dispatched. Return a reason to release the run through {@link RunReleased},
-   * or undefined to go on. After a reason, every later effect in this activation is refused too. A
-   * policy that throws, or answers anything else, a promise included, releases the run too. It isn't pinned, so a
-   * resume under the same pins may use a different one.
+   * or undefined to go on. After a reason, no further effect is admitted in this activation; one
+   * admitted before goes on to its end. A policy that throws, or answers anything else, a promise
+   * included, releases the run too. It isn't pinned, so a resume under the same pins may use a
+   * different one.
    */
   readonly beforeEffect?: (kind: EffectKind) => string | undefined;
   /** Cooperative root cancellation, distinct from a next-boundary host release. */

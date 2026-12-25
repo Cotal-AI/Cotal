@@ -95,8 +95,9 @@ for (const version of ["1", "2"] as const) {
     raced.error?.name === "RunReleased" && raced.error.message.includes("budget spent") && names(raced) === "race:r:settled sleep:go:settled sleep:first:settled" && raced.dispatched.join() === "sleep,sleep", [raced.error, names(raced), raced.dispatched]);
 
   const long = await drive(version, { source: GUARDED, runId: `long-${version}`, policy: () => "é".repeat(200) });
-  check(`${v}: a reason of 400 bytes arrives whole, and an empty one is a reason too`, long.error?.message.includes("é".repeat(200)) === true
-    && (await drive(version, { source: GUARDED, runId: `empty-${version}`, policy: () => "" })).error?.name === "RunReleased", long.error);
+  check(`${v}: a reason of 400 bytes arrives whole`, long.error?.message.endsWith(`: ${"é".repeat(200)}`) === true, long.error);
+  const empty = await drive(version, { source: GUARDED, runId: `empty-${version}`, policy: () => "" });
+  check(`${v}: an empty reason is a reason too, and stays empty`, empty.error?.name === "RunReleased" && empty.error.message.endsWith("next effect: "), empty.error);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

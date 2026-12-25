@@ -16,6 +16,7 @@ import {
   type EffectKind,
 } from "@cotal-ai/lang";
 import { startRun, driveRun, PauseToken, type DriveRequest } from "../dist/index.js";
+import { runOnHostedEngine } from "../src/engine-host.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
@@ -157,9 +158,9 @@ try {
       let policyCalls = 0;
       const out = await fresh(version, {
         space, endpoint, kv, runId: `v${version}-pause-first`, source, handler: new Counting({}), lease: lease(), pause,
-        beforeEffect: () => { policyCalls++; return undefined; },
+        beforeEffect: () => { policyCalls++; return "policy"; },
       });
-      check(out.status === "released" && policyCalls === 0, `v${version}: pre-existing pause takes priority over policy`);
+      check(out.status === "released" && out.reason instanceof RunReleased && out.reason.reason === "already paused" && policyCalls === 0, `v${version}: pre-existing pause takes priority over policy`);
 
       let horizonCalls = 0;
       const expired = await fresh(version, {
@@ -193,6 +194,17 @@ try {
   } finally {
     await nc.close();
   }
+
+  // Between two effects the thread can still be unaware of a stop the host already has.
+  let stop: string | undefined;
+  const asked: EffectKind[] = [];
+  const late = await runOnHostedEngine({
+    source: 'await sleep("1s", { name: "rest" }); await sleep("1s", { name: "next" });', runId: "late-pause",
+    pins: resolvePins({ runId: "late-pause" }, 0, ENGINE_LANGUAGE_VERSION), handler: new SimHandler({}), entries: [],
+    store: { append: async (entry) => { if (entry.name === "rest" && entry.state === "settled") stop = "paused late"; } },
+    shouldStop: () => stop, beforeEffect: (kind) => { asked.push(kind); return stop && "policy"; },
+  }).then(() => undefined, (e: unknown) => e);
+  check(late instanceof RunReleased && late.reason === "paused late" && asked.join(",") === "sleep", "a pause that arrives while an entry is saved comes before the policy");
 } finally {
   await killAndAwaitExit(broker);
   releaseBroker();

@@ -2999,11 +2999,11 @@ let n = 1;
     // THE BRIDGE'S SIDE OF THE SAME AGREEMENT (#3216). Its listener runs on this process's own
     // stack, so a throw there was uncaught and ended the host with every run on it, before any cell
     // below could grade it. The thread never answers, so only the host refusing the run ends it.
-    for (const [runId, named] of [["odd-bridge", "hello"], ["odd-bind", "bind 99"]] as const) {
+    for (const [runId, named] of [["odd-bridge", "hello"], ["odd-bind", "bind 99"], ["odd-kind", "before-effect"]] as const) {
       const bridged = await caught(() =>
         runInWorker(
           { source: `log("x", 1);\n`, module: `(ctx) => async () => { await ctx.fuel(); return 1; }`, runId, handler: "bridged" },
-          { entry: new URL("./_odd-bridge-entry.mjs", import.meta.url), bridge: { handler: new SimHandler({}), store: { append: async () => {} } } },
+          { entry: new URL("./_odd-bridge-entry.mjs", import.meta.url), bridge: { handler: new SimHandler({}), store: { append: async () => {} }, beforeEffect: () => { throw new Error("asked"); } } },
         ).done,
       );
       ok(`a thread's unexpected bridge message (${named}) fails its own run, and this process lives to say so`, bridged instanceof Error, String(bridged).slice(0, 140));
