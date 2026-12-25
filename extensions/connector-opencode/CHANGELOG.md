@@ -1,5 +1,11 @@
 # @cotal-ai/connector-opencode
 
+## 0.230.0
+
+### Patch Changes
+
+- 5a54b0d: `cotal status` is about a quarter of a second faster once the connectors are installed. The CLI and the Manager load a connector's entry without the tool code that only a running agent uses.
+
 ## 0.229.1
 
 No changes in this release.

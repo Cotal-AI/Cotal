@@ -191,13 +191,15 @@ const EXTERNAL = { readOnlyHint: false, destructiveHint: true, openWorldHint: tr
 // and disconnect, leave and channel mode can remove a connection or subscription. None of those are
 // read-only queries. Sends cannot be recalled, and spawn starts a process on the person's behalf.
 const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
-  cotal_connect: ADDITIVE,
+  // A new request can replace a pending one or lead the host to close an older idle connection.
+  cotal_connect: UPDATING,
   cotal_disconnect: UPDATING,
   cotal_wait: UPDATING,
   cotal_orientation: READ_ONLY,
   cotal_connection_status: READ_ONLY,
   cotal_roster: READ_ONLY,
-  cotal_docs: READ_ONLY,
+  // Refreshing a page can fetch it from the public documentation site.
+  cotal_docs: { ...READ_ONLY, openWorldHint: true },
   cotal_inbox: UPDATING,
   cotal_send: UPDATING,
   cotal_dm: UPDATING,
@@ -208,11 +210,13 @@ const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
   cotal_channel_mode: UPDATING,
   cotal_join: ADDITIVE,
   cotal_leave: UPDATING,
-  cotal_spawn: UPDATING,
+  // Spawned agents can act outside the mesh with the access their host allows.
+  cotal_spawn: EXTERNAL,
   cotal_persona: UPDATING,
   cotal_personas: READ_ONLY,
   cotal_despawn: UPDATING,
-  cotal_run: UPDATING,
+  // Workflow runs can start agents that act with the access their host allows.
+  cotal_run: EXTERNAL,
   cotal_turn_participate: UPDATING,
   cotal_yield: UPDATING,
   cotal_reconnect: ADDITIVE,
