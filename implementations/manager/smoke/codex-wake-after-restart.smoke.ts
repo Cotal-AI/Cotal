@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { AGENT_ENDPOINT, CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, mintCreds, mintLifecycleUid, newIdentity, parsePrincipalKey, provisionAgent, setupSpaceStreams, type AgentHandle, type ControlReply, type EndpointReply, type EpPrincipal, type Runtime, type SpaceAuth } from "@cotal-ai/core";
+import { AGENT_ENDPOINT, CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, EpEnvelopeError, mintCreds, mintLifecycleUid, newIdentity, parsePrincipalKey, provisionAgent, setupSpaceStreams, type AgentHandle, type ControlReply, type EndpointReply, type EpPrincipal, type Runtime, type SpaceAuth } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
@@ -187,7 +187,9 @@ const enableTestSupervise = (manager: Manager): void => {
 
 const permissionUpdates = (value: string): Row[] => starts().flatMap((launch) => launch.recv)
   .filter((row) => row.method === "thread/settings/update" && row.params?.approvalPolicy === value);
-const thrownType = (error: unknown): string => error instanceof Error && error.name ? error.name : typeof error;
+const thrownCode = (error: unknown): string => error instanceof EpEnvelopeError
+  ? `${error.code}/${error.outcome ?? "-"}`
+  : `threw:${error instanceof Error && error.name ? error.name : typeof error}`;
 const commandPrincipal = (row: NonNullable<ReturnType<typeof rosterRow>>): EpPrincipal | undefined => {
   const principal = parsePrincipalKey(row.card.id) ?? { owner: DEV_OWNER, actor: row.card.id };
   return row.lifecycleUid && row.runtime ? { ...principal, uid: row.lifecycleUid, runtimeId: row.runtime.id } : undefined;
@@ -200,11 +202,14 @@ async function endpointReady(mesh: Mesh, seat: string): Promise<{ ready: boolean
   let code = "not-reached";
   for (const end = Date.now() + 20_000; Date.now() < end; await wait(50)) {
     try {
-      const read = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "options", authority: "owner", args: {}, deadlineMs: 1_000 });
+      const read = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "options", authority: "owner", args: {}, deadlineMs: 5_000 });
       code = read.ok ? "ok" : `${read.error.code}/${read.error.outcome ?? "-"}`;
       if (read.ok) return { ready: true, code };
       if (code !== "unavailable/not-executed") return { ready: false, code };
-    } catch (error) { return { ready: false, code: `ready-threw:${thrownType(error)}` }; }
+    } catch (error) {
+      code = thrownCode(error);
+      if (code !== "unavailable/not-executed") return { ready: false, code };
+    }
   }
   return { ready: false, code };
 }
@@ -217,14 +222,14 @@ async function permissionCommand(mesh: Mesh, seat: string, value: string): Promi
   try {
     queued = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command", authority: "owner",
       args: { target: "command", name: "permissions", args: `approval-policy ${value}` }, deadlineMs: 15_000 });
-  } catch (error) { return `command-threw:${thrownType(error)}`; }
+  } catch (error) { return `command:${thrownCode(error)}`; }
   const id = queued?.ok ? (queued.data as { id?: unknown }).id : undefined;
   if (typeof id !== "string") return queued?.ok ? "no-id" : `${queued?.error.code ?? "threw"}`;
   for (const end = Date.now() + 20_000; Date.now() < end; await wait(50)) {
     let read: EndpointReply;
     try {
       read = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command-state", authority: "owner", args: { id }, deadlineMs: 15_000 });
-    } catch (error) { return `state-threw:${thrownType(error)}`; }
+    } catch (error) { return `state:${thrownCode(error)}`; }
     if (!read.ok) return `${read.error.code}/${read.error.outcome ?? "-"}`;
     const state = read.data as { state: { kind: string; code?: string } };
     if (state.state.kind !== "queued" && state.state.kind !== "taken") return state.state.code ? `${state.state.kind}/${state.state.code}` : state.state.kind;
