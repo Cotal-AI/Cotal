@@ -1032,7 +1032,7 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("the JSON watch refusal reports its stream code, with the space name masked in its text",
     watch.status === 2 && records.length === 2 && records[0]?.type === "error" && records[0]?.data?.code === "TARGET_NOT_FOUND" && records[1]?.type === "end"
     && watch.sent.length === 1 && event?.command === "watch" && event.outcome === "refused" && event.errorCode === records[0].data.code
-    && event.errorMessage?.includes('no space named "<value>"') && !JSON.stringify(event).includes("absent-watch-fixture"), watch.sent);
+    && String(event.errorMessage).includes('no space named "<value>"') && !JSON.stringify(event).includes("absent-watch-fixture"), watch.sent);
   const usage = await s.run(["ext", "frobnicate"]);
   await settled();
   check("a usage refusal is an event too: refused, USAGE_INVALID, exit 1", usage.status === 1 && usage.sent.length === 1 && usage.sent[0]?.outcome === "refused" && usage.sent[0]?.errorCode === "USAGE_INVALID" && usage.sent[0]?.subcommand === null, { ...shown(usage), sent: usage.sent });
