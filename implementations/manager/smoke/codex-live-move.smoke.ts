@@ -925,6 +925,10 @@ try {
       const setFirst = await setUnknown;
       const setUpgrade = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
       const setHeldVersion = await sendControl(activeControl, { op: "version" });
+      const setHeldRead = row ? await readOption(mesh, row, "sandbox") : { verdict: "unaddressable" };
+      const setHeldRetry = row ? await setOption(mesh, row, "sandbox", "workspace-write") : "unaddressable";
+      const setHeldWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(settingsAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.sandboxPolicy !== undefined);
       rmSync(settingsHold, { force: true });
       const setAdvanced = await until(async () => (await sendControl(activeControl, { op: "version" }))?.version === V8, 20_000);
       const afterSetUpgrade = rosterRow(mesh, seat);
@@ -933,31 +937,58 @@ try {
         .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.sandboxPolicy !== undefined);
       check("permission set-option late settlement automatically completes its latched upgrade without a duplicate write",
         setSent && setFirst === "internal/unknown" && setUpgrade?.latched === true && setHeldVersion?.version === V2
+        && setHeldRead.verdict === "ok" && setHeldRead.unsettled === "read-only"
+        && setHeldRetry === "failed-precondition/not-executed" && setHeldWrites.length === 1
         && setAdvanced && setWrites.length === 1,
-        `sent=${setSent} first=${setFirst} latched=${String(setUpgrade?.latched)} held=${String(setHeldVersion?.version)} advanced=${setAdvanced} writes=${setWrites.length}`);
+        `sent=${setSent} first=${setFirst} latched=${String(setUpgrade?.latched)} held=${String(setHeldVersion?.version)} read=${JSON.stringify(setHeldRead)} retry=${setHeldRetry} heldWrites=${setHeldWrites.length} advanced=${setAdvanced} writes=${setWrites.length}`);
 
       const beforeRollback = rosterRow(mesh, seat);
       const beforeRollbackFacts = await second.getSeatFacts();
       const rollback = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V9, workerSha256: setV9Fail.workerSha256 }, 25_000);
       const afterRollback = rosterRow(mesh, seat);
       const afterRollbackFacts = await second.getSeatFacts();
+      const rollbackVersion = await sendControl(activeControl, { op: "version" });
+      const rollbackRead = afterRollback ? await readOption(mesh, afterRollback, "sandbox") : { verdict: "unaddressable" };
+      const rollbackMarker = `permission-rollback-${randomUUID().slice(0, 8)}`;
+      if (afterRollback) await mesh.peer.unicastAttributed(afterRollback.card.id, rollbackMarker);
+      const rollbackServed = await until(() => countDelivered(rollbackMarker) === 1 && rosterRow(mesh, seat)?.status === "idle", 15_000);
+      const rollbackError = typeof rollback?.error === "string" ? rollback.error : "";
+      const rolledBack = rollback?.ok === false && rollbackError.includes("live connector swap rolled back:")
+        && rollbackError.includes("simulated transient start failure");
+      check("the failed candidate rolls back to V8 and freshly serves settings and a turn",
+        rolledBack && rollbackVersion?.version === V8 && rollbackRead.verdict === "ok" && rollbackServed,
+        `rolledBack=${rolledBack} version=${String(rollbackVersion?.version)} options=${rollbackRead.verdict} turn=${rollbackServed}`);
       console.log(`OBS F2-runtime-continuity ${JSON.stringify({
         commit: {
           beforeIdDefined: row?.runtime?.id !== undefined, afterIdDefined: afterSetUpgrade?.runtime?.id !== undefined,
           idsEqual: row?.runtime?.id === afterSetUpgrade?.runtime?.id,
-          startsEqual: row?.runtime?.startedAt === afterSetUpgrade?.runtime?.startedAt,
+          beforeStartDefined: row?.runtime?.startedAt !== undefined, afterStartDefined: afterSetUpgrade?.runtime?.startedAt !== undefined,
+          startsEqual: row?.runtime?.startedAt !== undefined && afterSetUpgrade?.runtime?.startedAt !== undefined
+            && row.runtime.startedAt === afterSetUpgrade.runtime.startedAt,
           beforeHostPidDefined: beforeSetFacts.hostPid !== undefined, afterHostPidDefined: afterSetFacts.hostPid !== undefined,
           hostPidsEqual: beforeSetFacts.hostPid === afterSetFacts.hostPid,
-          lifecyclesEqual: row?.lifecycleUid === afterSetUpgrade?.lifecycleUid && beforeSetFacts.lifecycleUid === afterSetFacts.lifecycleUid,
+          beforeLifecycleDefined: row?.lifecycleUid !== undefined, afterLifecycleDefined: afterSetUpgrade?.lifecycleUid !== undefined,
+          lifecyclesEqual: row?.lifecycleUid !== undefined && afterSetUpgrade?.lifecycleUid !== undefined
+            && beforeSetFacts.lifecycleUid !== undefined && afterSetFacts.lifecycleUid !== undefined
+            && row.lifecycleUid === afterSetUpgrade.lifecycleUid && beforeSetFacts.lifecycleUid === afterSetFacts.lifecycleUid,
         },
         rollback: {
-          replyOk: rollback?.ok === false,
+          rolledBack,
+          oldVersionVisible: rollbackVersion?.version === V8,
+          freshOptionsServed: rollbackRead.verdict === "ok",
+          freshTurnServed: rollbackServed,
           beforeIdDefined: beforeRollback?.runtime?.id !== undefined, afterIdDefined: afterRollback?.runtime?.id !== undefined,
           idsEqual: beforeRollback?.runtime?.id === afterRollback?.runtime?.id,
-          startsEqual: beforeRollback?.runtime?.startedAt === afterRollback?.runtime?.startedAt,
+          beforeStartDefined: beforeRollback?.runtime?.startedAt !== undefined, afterStartDefined: afterRollback?.runtime?.startedAt !== undefined,
+          startsEqual: beforeRollback?.runtime?.startedAt !== undefined && afterRollback?.runtime?.startedAt !== undefined
+            && beforeRollback.runtime.startedAt === afterRollback.runtime.startedAt,
           beforeHostPidDefined: beforeRollbackFacts.hostPid !== undefined, afterHostPidDefined: afterRollbackFacts.hostPid !== undefined,
           hostPidsEqual: beforeRollbackFacts.hostPid === afterRollbackFacts.hostPid,
-          lifecyclesEqual: beforeRollback?.lifecycleUid === afterRollback?.lifecycleUid && beforeRollbackFacts.lifecycleUid === afterRollbackFacts.lifecycleUid,
+          beforeLifecycleDefined: beforeRollback?.lifecycleUid !== undefined, afterLifecycleDefined: afterRollback?.lifecycleUid !== undefined,
+          lifecyclesEqual: beforeRollback?.lifecycleUid !== undefined && afterRollback?.lifecycleUid !== undefined
+            && beforeRollbackFacts.lifecycleUid !== undefined && afterRollbackFacts.lifecycleUid !== undefined
+            && beforeRollback.lifecycleUid === afterRollback.lifecycleUid
+            && beforeRollbackFacts.lifecycleUid === afterRollbackFacts.lifecycleUid,
         },
       })}`);
 
@@ -970,14 +1001,22 @@ try {
       const commandFirst = commandRow ? await finalCommandState(mesh, commandRow, commandUnknown.id) : "unaddressable";
       const commandUpgrade = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V10, workerSha256: setV10.workerSha256 }, 25_000);
       const commandHeldVersion = await sendControl(activeControl, { op: "version" });
+      const commandHeldRead = commandRow ? await readOption(mesh, commandRow, "approval-policy") : { verdict: "unaddressable" };
+      const commandHeldRetry = commandRow ? await queueCommand(mesh, commandRow, "permissions", "approval-policy never") : { label: "unaddressable" };
+      const commandHeldRetryState = commandRow ? await finalCommandState(mesh, commandRow, commandHeldRetry.id) : "unaddressable";
+      const commandHeldWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(commandSettingsAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined);
       rmSync(settingsHold, { force: true });
       const commandAdvanced = await until(async () => (await sendControl(activeControl, { op: "version" }))?.version === V10, 20_000);
       const commandWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(commandSettingsAt)
         .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined);
       check("permission command late settlement automatically completes its latched upgrade without a duplicate write",
         commandSent && commandUnknown.label === "queued" && commandFirst === "unknown/internal"
-        && commandUpgrade?.latched === true && commandHeldVersion?.version === V8 && commandAdvanced && commandWrites.length === 1,
-        `sent=${commandSent} command=${commandUnknown.label} first=${commandFirst} latched=${String(commandUpgrade?.latched)} held=${String(commandHeldVersion?.version)} advanced=${commandAdvanced} writes=${commandWrites.length}`);
+        && commandUpgrade?.latched === true && commandHeldVersion?.version === V8
+        && commandHeldRead.verdict === "ok" && commandHeldRead.unsettled === "on-request"
+        && commandHeldRetry.label === "queued" && commandHeldRetryState === "refused/failed-precondition"
+        && commandHeldWrites.length === 1 && commandAdvanced && commandWrites.length === 1,
+        `sent=${commandSent} command=${commandUnknown.label} first=${commandFirst} latched=${String(commandUpgrade?.latched)} held=${String(commandHeldVersion?.version)} read=${JSON.stringify(commandHeldRead)} retry=${commandHeldRetry.label}/${commandHeldRetryState} heldWrites=${commandHeldWrites.length} advanced=${commandAdvanced} writes=${commandWrites.length}`);
 
       writeFileSync(settingsHold, "hold");
       rmSync(settingsApplied, { force: true });
@@ -991,7 +1030,7 @@ try {
       const neverHeldVersion = await sendControl(activeControl, { op: "version" });
       const neverWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(neverSettingsAt)
         .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.sandboxPolicy !== undefined);
-      check("a never-answered permission write keeps the old connector visible and is not sent twice",
+      check("during a 500 ms sample, a never-answered permission write defers the connector upgrade and is not sent twice",
         neverSent && neverFirst === "internal/unknown" && neverUpgrade?.latched === true
         && neverHeldVersion?.version === V10 && neverWrites.length === 1,
         `sent=${neverSent} first=${neverFirst} latched=${String(neverUpgrade?.latched)} held=${String(neverHeldVersion?.version)} writes=${neverWrites.length}`);
