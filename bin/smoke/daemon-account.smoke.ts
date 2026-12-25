@@ -82,7 +82,7 @@ let heldReply: import("node:http").ServerResponse | undefined;
 const isolatedHosts = new Map<string, ReturnType<typeof recordIsolationHost>>();
 const recordUnavailable = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
 function recordIsolationHost() {
-  return { puts: 0, gets: 0, writes: [] as boolean[], revision: 1, desired: true, issuer: "", idpUrl: "", sub: "" };
+  return { puts: 0, gets: 0, writes: [] as boolean[], revision: 1, desired: true, issuer: "", idpUrl: "", sub: "", refuse: undefined as (() => void) | undefined };
 }
 function isolationReply(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse): void {
   const host = isolatedHosts.get(String(req.headers.authorization));
@@ -90,6 +90,7 @@ function isolationReply(req: import("node:http").IncomingMessage, res: import("n
   assert.equal(req.headers.host, new URL(host.issuer).host);
   const intent = req.url?.match(/^\/api\/machines\/([0-9a-f-]+)\/spaces\/fixture-space$/);
   const machine = req.url?.match(/^\/api\/cli\/machines\/([0-9a-f-]+)(\/spaces)?$/);
+  if (host.refuse) { host.refuse(); req.resume(); res.writeHead(503); res.end("{}"); return; }
   if (intent && req.method === "PUT") {
     let body = "";
     req.on("data", chunk => { body += String(chunk); });
@@ -153,6 +154,8 @@ await checkRecordIsolation();
 isolatedHosts.clear();
 await checkQueuedIntent();
 isolatedHosts.clear();
+await checkUnreadableSavedAccounts();
+isolatedHosts.clear();
 if (process.argv.includes("--account-record-isolation")) {
   fixture.closeAllConnections(); await new Promise<void>(resolve => fixture.close(() => resolve()));
   process.exit(0);
@@ -211,6 +214,49 @@ async function checkQueuedIntent(): Promise<void> {
       } finally { release(); await intent; writeFileSync(file, original); }
     }
   } finally { await account.close(); process.env.COTAL_HOME = previous; }
+}
+
+/** One account's check is refused at the moment the file of saved sign-ins becomes unreadable. */
+async function checkUnreadableSavedAccounts(): Promise<void> {
+  const home = mkdtempSync(join(root, "unreadable-accounts-"));
+  const previous = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = home;
+  const [refused, other] = ["refused", "other"].map(sub => {
+    const host = Object.assign(recordIsolationHost(), { issuer, idpUrl: `${issuer}/${sub}/auth`, sub });
+    isolatedHosts.set(`Bearer fixture-${sub}`, host);
+    saveIdpSession(home, host.idpUrl, { token: `fixture-${sub}`, sub, expiresAt: Date.now() / 1000 + 3600 });
+    return host;
+  }) as [ReturnType<typeof recordIsolationHost>, ReturnType<typeof recordIsolationHost>];
+  const file = join(home, "idp-sessions.json"), original = readFileSync(file);
+  const scopedPaths = daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime }), logs: string[] = [];
+  const unread = "Cotal couldn't read the accounts saved on this computer, so changes from them don't reach it. The service log names the file.";
+  const waitFor = async (test: () => boolean, label: string) => {
+    for (const deadline = Date.now() + 16_000; !test() && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.ok(test(), label);
+  };
+  const start = () => serveDaemon({ paths: scopedPaths, version: "0.157.2", sessionDir: home, log: line => logs.push(line) });
+  let scoped = await start();
+  const messages = () => scoped.status().account?.accounts?.map(account => `${account.mode} ${account.message}`);
+  try {
+    await waitFor(() => refused.gets > 0 && other.gets > 0, "both accounts are read");
+    refused.refuse = () => writeFileSync(file, "{");
+    await waitFor(() => logs.some(line => line.startsWith("daemon: saved accounts unavailable:") && line.includes("idp-sessions.json")), "the log names the unreadable file");
+    assert.deepEqual(messages(), [`account ${unread}`, `account ${unread}`]);
+    let timers = 0;
+    const hook = createHook({ init(_id, type) { if (type === "Timeout" && new Error().stack?.includes("/daemon/account.ts:")) timers++; } }).enable();
+    try { await new Promise(resolve => setTimeout(resolve, 1_500)); } finally { hook.disable(); }
+    assert.ok(timers <= 1, `an unreadable file is read again every few seconds, not at once: ${timers} timers in 1.5 seconds`);
+    refused.refuse = undefined;
+    writeFileSync(file, original);
+    const before = [refused.gets, other.gets] as const;
+    await waitFor(() => refused.gets > before[0] && other.gets > before[1], "both accounts are read again once the file is back");
+    await waitFor(() => messages()?.every(message => message === "account undefined") === true, "the message ends with the fault");
+    await scoped.close();
+    writeFileSync(file, "{");
+    scoped = await start();
+    assert.equal(scoped.status().account?.message, unread, "a service that was started with the unreadable file says so too");
+    console.log("ok an unreadable file of saved accounts leaves the service running, and it reads the accounts again once the file is back");
+  } finally { await scoped.close(); process.env.COTAL_HOME = previous; }
 }
 
 async function checkRecordIsolation(): Promise<void> {

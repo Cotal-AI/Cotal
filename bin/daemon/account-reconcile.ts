@@ -63,9 +63,8 @@ function spaceProviders(home: string) {
 }
 
 /** The account each space belongs to, for the space list and for a removal scoped to one account. */
-function spaceAccounts(home: string, saved: Saved) {
+function spaceAccounts(home: string, saved: Saved, providerFor = spaceProviders(home)) {
   const { entries, unusable } = readMeshRegistry(), registered = new Map(entries.map(entry => [entry.space, entry]));
-  const providerFor = spaceProviders(home);
   return { registered, provider: (space: string): string | null => {
     const entry = registered.get(space);
     // A file that can't be read may be this space's own registration, and may name another account than the saved record.
@@ -73,9 +72,15 @@ function spaceAccounts(home: string, saved: Saved) {
   } };
 }
 
+/** A row names no account while the accounts saved here cannot be read. */
+function rowProviders(home: string): ReturnType<typeof spaceProviders> {
+  try { return spaceProviders(home); }
+  catch { return () => null; }
+}
+
 function reconciledSpaceRows(home: string, saved: Saved, desired: Set<string>, connectedHere: (space: string) => boolean,
   spaceView: (space: string, desired: boolean) => AccountComputerStatus["spaces"][number]): AccountComputerStatus["spaces"] {
-  const { registered, provider } = spaceAccounts(home, saved);
+  const { registered, provider } = spaceAccounts(home, saved, rowProviders(home));
   const spaces = new Set([...desired, ...Object.keys(saved.spaces), ...[...registered.keys()].filter(connectedHere)]);
   return [...spaces].map(space => ({ ...spaceView(space, desired.has(space)), provider: provider(space) }));
 }
