@@ -28,7 +28,8 @@ import type { PeerPid, PeerUid } from "./endpoint.js";
 import type { HostedManager, LoginPrompt, LoginResult, RegisterResult, ServiceConnectionState } from "./protocol.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, planInstall, planUninstall, planInstalledPathRefresh, resumeInterruptedServiceChange, startInstalled, restartInstalled, unitReceiptFile } from "./install.js";
 import { answersAsLeftover } from "./install-leftover.js";
-import { withAppMutation } from "./agent-app-admission.js";
+import { withServiceChange } from "./agent-app-admission.js";
+import { pause, stopIfCancelled } from "./cancelled.js";
 import { claimSuspendableDaemonClosure } from "./startup-recovery.js";
 import { fromRegister } from "./service.js";
 import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
@@ -75,6 +76,8 @@ export interface InstallOptions {
   readonly peerUid?: PeerUid;
   readonly peerPid?: PeerPid;
   readonly report: (line: string, progress?: SetupStep) => void;
+  /** Stops at the next step or wait. What is already done stays, and running this again continues from there. */
+  readonly signal?: AbortSignal;
 }
 
 interface SetupOptions extends InstallOptions {
@@ -89,8 +92,6 @@ interface SetupOptions extends InstallOptions {
   /** The device-code prompt, shown the way `cotal daemon login` shows it. */
   readonly onPrompt: (prompt: LoginPrompt) => void;
 }
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** How long setup waits for a service's first word from an account host. One request to it ends sooner. */
 const ACCOUNT_HOST_ANSWER_MS = 30_000;
@@ -115,7 +116,7 @@ async function waitForDaemon(opts: InstallOptions, seconds: number): Promise<voi
         ...(notAnswering ? { native: { code: "NOT_ANSWERING", detail: { waitSeconds: seconds } } } : {}),
       });
     }
-    await sleep(250);
+    await pause(250, opts.signal);
   }
 }
 
@@ -134,7 +135,7 @@ function restartProgress(opts: InstallOptions): (detail: string) => void {
 /** Install the user service unless it is already installed, then wait for the daemon to answer. */
 async function ensureInstalled(opts: InstallOptions, steps: SetupStep[]) {
   const closure = claimSuspendableDaemonClosure();
-  try { return await withAppMutation(opts.paths, () => ensureInstalledUnderClosure(opts, steps)); }
+  try { return await withServiceChange(opts.paths, () => ensureInstalledUnderClosure(opts, steps), { signal: opts.signal }); }
   finally { closure.release(); }
 }
 
@@ -223,6 +224,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
     // second one that the lifetime lock refuses. Say so instead of leaving a unit that cannot run,
     // and do not quietly use the running daemon either, because it is not a persistent service.
     await refuseUnsupervisedDaemon(opts);
+    stopIfCancelled(opts.signal);
     const installed = await applyInstall(opts.paths, opts.daemonHome, opts.omittedRelativePathEntries);
     unit = installed.unit;
     outcome = "installed";
@@ -230,6 +232,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
   }
   let waitVersion = opts.version;
   if (outcome === "already-installed" && !(await daemonAnswers(opts))) {
+    stopIfCancelled(opts.signal);
     // A start failure is not evidence that no installation was recorded.
     const started = await startInstalled(opts.paths, opts.daemonHome, opts.version, restartProgress(opts), true, undefined, opts.resumeAccountInstall);
     if (started.recoveredVersion) waitVersion = started.recoveredVersion;
@@ -252,6 +255,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
         return { unit, activeVersion: reply.result.version, restartedForVersion };
       }
       if (reply.result.version !== opts.version || reply.result.protocol !== DAEMON_PROTOCOL_VERSION) {
+        stopIfCancelled(opts.signal);
         const hosted = (reply.result.managers ?? []).some((manager) => manager.state !== "stopped");
         if (hosted) {
           try { await managerViaDaemon(opts, { op: "managers-prepare-restart" }); }
@@ -430,6 +434,7 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
   if (!signedHere && (!signedIn || opts.discoveryPins)) {
     if (opts.existingSignInOnly) throw new CommandFailure("refused", "AUTH_REQUIRED", `The daemon is not signed in; ${CHOOSE_ACCOUNT}`);
     const signed = await loginFromCli(opts);
+    stopIfCancelled(opts.signal);
     if (!signed.ok) throw new CommandFailure("refused", "AUTH_REQUIRED", signed.message, { native: { code: signed.code } });
     if (signed.result.outcome === "failed") throw loginFailure(signed.result);
     credentialsRemoved(signed.result);
@@ -460,7 +465,7 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
       if (pending) return pending;
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the account did not confirm this computer's registration within 60 seconds; run setup again");
     }
-    await sleep(250);
+    await pause(250, opts.signal);
   }
 }
 
@@ -524,8 +529,9 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<R
     paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, idp: opts.idp,
     discoveryPins: opts.discoveryPins,
     ...(opts.clientId !== undefined ? { clientId: opts.clientId } : {}),
-    onPrompt: opts.onPrompt,
+    onPrompt: opts.onPrompt, signal: opts.signal,
   });
+  stopIfCancelled(opts.signal);
   if (!reply.ok) throw new CommandFailure("failed", "OPERATION_FAILED", `the daemon refused the sign-in: ${reply.code} ${reply.message}`, { native: { code: reply.code } });
   const r = reply.result;
   if (r.outcome === "failed") {
@@ -600,7 +606,7 @@ async function connectWhenApproved(opts: SetupOptions, steps: SetupStep[]): Prom
         ? `connect: waiting up to ${opts.waitSeconds}s for the space owner to approve this machine`
         : `connect: ${r.state}; retrying for up to ${opts.waitSeconds}s`, { step: "connect", outcome: "waiting", detail: r.message });
     }
-    await sleep(Math.min(5000, Math.max(0, deadline - Date.now())));
+    await pause(Math.min(5000, Math.max(0, deadline - Date.now())), opts.signal);
   }
 }
 
@@ -641,7 +647,7 @@ async function refuseAccountHost(opts: SetupOptions): Promise<void> {
     if (!pending || Date.now() >= deadline) {
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the account host has not confirmed whether it manages this computer; check daemon status and retry before using --no-manager");
     }
-    await sleep(250);
+    await pause(250, opts.signal);
   }
 }
 
@@ -668,6 +674,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     throw new CommandFailure("refused", "UNSUPPORTED", NON_USER_AUTH_MESSAGE, { remedy: NON_USER_AUTH_REMEDY, native: { code: "NOT_USER_AUTH" } });
   }
   const steps: SetupStep[] = [];
+  const step = <T>(run: () => Promise<T>) => { stopIfCancelled(opts.signal); return run(); };
   let signedInHere = opts.idp !== undefined && await signInForSpace({ ...opts, idp: opts.idp }, entry, steps);
   const { unit, activeVersion } = await ensureInstalled(opts, steps);
   const effectiveOpts = activeVersion === opts.version ? opts : { ...opts, version: activeVersion };
@@ -680,7 +687,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     }
   }
   if (!opts.noManager) {
-    let discovered = await refreshSpaces(opts);
+    let discovered = await step(() => refreshSpaces(opts));
     const hasSpace = () => discovered.ok && !("event" in discovered) && "spaces" in discovered.result && discovered.result.spaces.some((entry) => entry.space === opts.space);
     const signedInToProvider = () => discovered.ok && !("event" in discovered) && "signedInProviders" in discovered.result && discovered.result.signedInProviders?.includes(opts.idp ?? "");
     if (!hasSpace() && discovered.ok) {
@@ -694,6 +701,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       refuseSignInWithoutInput();
       opts.report("sign-in: approve this machine on another device", { step: "sign-in", outcome: "running", detail: "approve this machine on another device" });
       const signed = await loginFromCli({ ...opts, idp: opts.idp });
+      stopIfCancelled(opts.signal);
       if (!signed.ok) throw new CommandFailure("refused", "AUTH_REQUIRED", `the daemon refused discovery sign-in: ${signed.code} ${signed.message}`, { native: { code: signed.code }, remedy: `run ${codeSpan(daemonCommandCopy("login", opts.daemonHome, [["--idp", opts.idp]]))}` });
       if (signed.result.outcome === "failed") {
         const failed = signed.result;
@@ -718,10 +726,10 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     opts.report("discover: the requested space is registered on this machine", steps.at(-1));
   }
   if (opts.noManager) await refuseAccountHost(opts);
-  const prerequisite = signedInHere ? undefined : await ensureSignedIn(opts, steps);
+  const prerequisite = signedInHere ? undefined : await step(() => ensureSignedIn(opts, steps));
   if (!opts.noManager) {
     opts.report("connect: checking this computer and turning on the space", { step: "connect", outcome: "running", detail: "Checking this computer and turning on the space." });
-    const intent = await exchangeDesktopRequest(opts, { op: "space-intent", space: opts.space, enabled: true });
+    const intent = await step(() => exchangeDesktopRequest(opts, { op: "space-intent", space: opts.space, enabled: true }));
     if (!intent.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", intent.error.message);
     opts.report("connect: starting the agent host", { step: "connect", outcome: "running", detail: "Starting the agent host." });
     let manager = await reportWhileWaiting(opts.report, "connect", "still starting the agent host", () => ensureHostedManager(opts.space, {
@@ -751,7 +759,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       if (claudeSetup?.reason) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", claudeSetup.reason, { native: { code: "NO_AVAILABLE_CONNECTOR" } });
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "no available connector in the hosted Manager's environment", { remedy: `install ${applications.length ? applications.join(" or ") : "Claude Code, Codex, Hermes, Jcode, OpenCode or pi"} and make sure the application runs in this terminal, then run the same setup command again`, native: { code: "NO_AVAILABLE_CONNECTOR" } });
     }
-    const registration = prerequisite ? registrationResult(opts, steps, prerequisite) : await requestRegistration(opts, steps);
+    const registration = prerequisite ? registrationResult(opts, steps, prerequisite) : await step(() => requestRegistration(opts, steps));
     // A pending registration has no service credential yet. Report it without polling its owner.
     let state: ServiceConnectionState = fromRegister(registration);
     let message = registration.message;
@@ -764,7 +772,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     opts.report(`connect: machine service ${state}; Manager launch-readiness is independent`, steps.at(-1));
     return { space: opts.space, launchReady: available.length > 0, state, manager, registration, ...("instanceId" in registration ? { instanceId: registration.instanceId } : {}), steps, ...(unit ? { unit } : {}) };
   }
-  await requestRegistration(opts, steps);
+  await step(() => requestRegistration(opts, steps));
   const end = await connectWhenApproved(opts, steps);
   const result: SetupResult = { space: opts.space, state: end.state, steps, ...(end.instanceId ? { instanceId: end.instanceId } : {}), ...(unit ? { unit } : {}) };
   if (end.state === "connected") return result;

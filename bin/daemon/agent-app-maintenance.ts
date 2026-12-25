@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join, posix, win32 } from "node:path";
 import { writeSecretFileAtomic, type HarnessInstall, type HarnessRemove, type HarnessUpdate } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
+import { cancelled, stopIfCancelled, unlessStopped } from "./cancelled.js";
 import type { DaemonPaths } from "./endpoint.js";
 
 export type MaintainedApp = {
@@ -14,7 +15,7 @@ export type MaintainedApp = {
 };
 
 type FreshApp = { readonly state: string; readonly version?: string };
-type RunResult = { readonly code: number | null; readonly timedOut: boolean };
+type RunResult = { readonly code: number | null; readonly timedOut: boolean; readonly cancelled?: boolean };
 export interface MaintenanceHost {
   readonly paths: DaemonPaths;
   readonly path: string;
@@ -22,6 +23,8 @@ export interface MaintenanceHost {
   rerunInstaller(app: MaintainedApp, path: string): Promise<RunResult>;
   fresh(app: MaintainedApp, path: string): Promise<FreshApp>;
   runningAgents(app: string): Promise<number | undefined>;
+  /** The person stopped the change. It counts until the change itself begins; `run` and `rerunInstaller` take it from there. */
+  readonly signal?: AbortSignal;
 }
 
 interface InstallReceipt {
@@ -73,12 +76,10 @@ export function recordAgentAppInstall(paths: DaemonPaths, app: string, version: 
   if (!NAME.test(app) || !VERSION.test(version) || !system) throw unknownOutcome();
   const root = join(paths.state, "agent-apps"), folder = receipts(paths);
   try {
-    mkdirSync(root, { mode: 0o700 });
-    mkdirSync(folder, { mode: 0o700 });
-    if (!privateDirectory(root) || !privateDirectory(folder)) throw new Error("unsafe receipt folder");
-  } catch (error) {
-    if (!privateDirectory(root) || !privateDirectory(folder)) throw unknownOutcome();
-  }
+    // Two apps can finish at the same moment, so a folder the other one just made is fine.
+    for (const dir of [root, folder]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch { throw unknownOutcome(); }
+  if (!privateDirectory(root) || !privateDirectory(folder)) throw unknownOutcome();
   const receipt: InstallReceipt = { v: 1, app, method: `installer-${system}`, version, installedAt: new Date().toISOString() };
   try { writeSecretFileAtomic(agentAppReceiptFile(paths, app), `${JSON.stringify(receipt)}\n`); }
   catch { throw unknownOutcome(); }
@@ -126,6 +127,7 @@ async function runDeclared(app: MaintainedApp, operation: "update" | "remove", d
   let ran: RunResult;
   try { ran = declaration.kind === "installer" ? await host.rerunInstaller(app, host.path) : await host.run(declaration.argv, host.path); }
   catch { throw failed(app, operation); }
+  if (ran.cancelled) throw cancelled(`You stopped the ${operation === "update" ? "update" : "removal"} of ${app.install?.title ?? app.name}.`);
   if (ran.timedOut) throw unknownOutcome();
   if (ran.code !== 0) throw failed(app, operation);
 }
@@ -136,9 +138,12 @@ export async function maintainAgentApp(app: MaintainedApp, operation: "update" |
   const declaration = app.install?.[operation]?.[system];
   if (!declaration) throw unsupported(app, operation);
   const owned = readReceipt(host.paths, app.name);
+  const readBefore = async (refusal: string): Promise<FreshApp> => {
+    try { return await unlessStopped(host.fresh(app, host.path), host.signal); }
+    catch { stopIfCancelled(host.signal); throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", refusal); }
+  };
   if (operation === "update") {
-    let before: FreshApp;
-    try { before = await host.fresh(app, host.path); } catch { throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Cotal could not read this agent app before updating it. Nothing was changed."); }
+    const before = await readBefore("Cotal could not read this agent app before updating it. Nothing was changed.");
     if (before.state === "missing" || !before.version)
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Cotal could not verify an installed version before updating it. Nothing was changed.");
   }
@@ -146,14 +151,15 @@ export async function maintainAgentApp(app: MaintainedApp, operation: "update" |
     const receipt = owned;
     if (!receipt)
       throw new CommandFailure("refused", "UNSUPPORTED", `This copy of ${app.install?.title ?? app.name} was not installed by Cotal, so Cotal will not remove it.`);
-    let before: FreshApp;
-    try { before = await host.fresh(app, host.path); } catch { throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Cotal could not read this agent app before removing it. Nothing was changed."); }
+    const before = await readBefore("Cotal could not read this agent app before removing it. Nothing was changed.");
     if (before.state === "missing" || before.version !== receipt.version)
       throw new CommandFailure("refused", "CONFLICT", "This agent app no longer matches the copy Cotal installed. Nothing was removed.");
-    const running = await host.runningAgents(app.name);
+    const running = await unlessStopped(host.runningAgents(app.name), host.signal);
     if (running === undefined || running > 0)
       throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Running agents must stop before this app can be removed.", { native: { code: "SEATS_ACTIVE" } });
   }
+  // The last moment at which a stop means that nothing was changed.
+  stopIfCancelled(host.signal);
   await runDeclared(app, operation, declaration, host);
   let fresh: FreshApp;
   try { fresh = await host.fresh(app, host.path); } catch { throw unknownOutcome(); }

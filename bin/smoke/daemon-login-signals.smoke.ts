@@ -181,6 +181,33 @@ try {
       } finally { holdPrompt = false; releasePrompt?.(); releasePrompt = undefined; }
     });
   }
+  // The desktop app stops the same sign-in with a line on its bridge's input.
+  for (const when of ["after", "before"] as const) {
+    await cell(`the desktop app's stop ${when} the prompt`, async () => {
+      holdPrompt = when === "before";
+      const before = { codeRequests, polls };
+      const child = spawn(process.execPath, [cli, "daemon", "desktop", "--daemon-home", daemonHome], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["pipe", "pipe", "ignore"] });
+      children.add(child);
+      let out = "";
+      child.stdout.on("data", (b) => { out += String(b); });
+      const done = new Promise<void>((resolve) => child.once("close", () => { children.delete(child); resolve(); }));
+      try {
+        child.stdin.write(`${JSON.stringify({ op: "login", idp: url })}\n`);
+        await until(() => when === "before" ? codeRequests > before.codeRequests : out.includes("login-prompt") && polls > before.polls, "the sign-in to wait");
+        child.stdin.write('{"cancel":true}\n');
+        await done;
+        const atEnd = polls;
+        const end = JSON.parse(out.trim().split("\n").at(-1)!);
+        console.log(JSON.stringify({ desktop: when, code: end.error?.code, native: end.error?.native?.code, pollsAtEnd: atEnd }));
+        assert.equal(end.ok, false);
+        assert.equal(end.error.code, "USAGE_INVALID");
+        assert.equal(end.error.native.code, "CANCELLED");
+        await sleep(1100);
+        assert.equal(polls, atEnd, "provider polling stopped before the answer");
+        assert.equal(existsSync(sessionFile), false, "no session saved");
+      } finally { holdPrompt = false; releasePrompt?.(); releasePrompt = undefined; }
+    });
+  }
   // With no service yet, the approval comes first, so a person who cancels it is left without a service.
   const freshHome = join(root, "fresh");
   mkdirSync(freshHome, { mode: 0o700 });
@@ -275,23 +302,54 @@ globalThis.fetch = async (input, init) => String(input) === name + "/.well-known
     assert.match(JSON.parse(result.out).error.message, /linger could not be enabled/, result.out);
     assert.equal(codeRequests, before, "no approval was asked for");
   });
-  // The desktop app calls setup without the CLI's own resume, so setup has to finish a saved service change itself.
-  await cell("setup --space finishes an interrupted service change before it looks for the service", async () => {
-    writeFileSync(sourceEditFile(daemonHome), JSON.stringify({ v: 1, receipt: readReceipt(daemonPathsFor(daemonHome)), previousSource: unitBytes, nextSource: unitBytes.replace("Restart=always", "Restart=always\nEnvironment=PATH=/usr/bin") }), { mode: 0o600 });
-    const saved = { ...process.env };
+  // The desktop app calls setup in its own process, with a signal for its stop button. Resolves to the refusal.
+  const setupHere = async (opts: Pick<Parameters<typeof runSetup>[0], "space" | "noManager" | "onPrompt" | "signal"> & { daemonHome: string }): Promise<CommandFailure> => {
+    const saved = { ...process.env }, entry = process.argv[1]!, flags = process.execArgv;
     Object.assign(process.env, env);
+    // The service it would install runs this entry, without the loader of this suite.
+    process.argv[1] = cli;
+    process.execArgv = [];
     try {
-      const refusal = await runSetup({ paths: daemonPathsFor(daemonHome), daemonHome, noManager: true, space: "not-registered-here", idp: url, waitSeconds: 0,
-        report: () => {}, onPrompt: () => assert.fail("no approval is needed") }).then(() => undefined, (error: unknown) => error);
+      const refusal = await runSetup({ ...opts, paths: daemonPathsFor(opts.daemonHome), idp: url, waitSeconds: 0, report: () => {} }).then(() => undefined, (error: unknown) => error);
       assert.ok(refusal instanceof CommandFailure, String(refusal));
-      assert.equal(refusal.code, "TARGET_NOT_FOUND", refusal.message);
-      assert.equal(existsSync(sourceEditFile(daemonHome)), false, "the saved change is finished");
+      return refusal;
     } finally {
+      process.argv[1] = entry;
+      process.execArgv = flags;
       for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
       Object.assign(process.env, saved);
-      rmSync(sourceEditFile(daemonHome), { force: true });
     }
+  };
+  // It has no resume of the CLI's either, so setup has to finish a saved service change itself.
+  await cell("setup --space finishes an interrupted service change before it looks for the service", async () => {
+    writeFileSync(sourceEditFile(daemonHome), JSON.stringify({ v: 1, receipt: readReceipt(daemonPathsFor(daemonHome)), previousSource: unitBytes, nextSource: unitBytes.replace("Restart=always", "Restart=always\nEnvironment=PATH=/usr/bin") }), { mode: 0o600 });
+    try {
+      const refusal = await setupHere({ daemonHome, noManager: true, space: "not-registered-here", onPrompt: () => assert.fail("no approval is needed") });
+      assert.equal(refusal.code, "TARGET_NOT_FOUND", refusal.message);
+      assert.equal(existsSync(sourceEditFile(daemonHome)), false, "the saved change is finished");
+    } finally { rmSync(sourceEditFile(daemonHome), { force: true }); }
   });
+  for (const when of ["after", "before"] as const) {
+    await cell(`the desktop app's stop of a setup with no service ${when} the prompt installs nothing`, async () => {
+      const units = readdirSync(unitDir).join(), stop = new AbortController(), before = codeRequests;
+      let prompts = 0;
+      holdPrompt = when === "before";
+      try {
+        let ended: CommandFailure | undefined;
+        const setup = setupHere({ daemonHome: freshHome, space: "signal-smoke", signal: stop.signal, onPrompt: () => { prompts++; } }).then(refusal => ended = refusal);
+        await until(() => (when === "before" ? codeRequests > before : prompts > 0) || ended !== undefined, "the sign-in to wait");
+        assert.equal(ended, undefined, "the approval is asked for");
+        stop.abort();
+        const refusal = await setup;
+        assert.equal(refusal.native?.code, when === "before" ? "ABANDONED" : "CANCELLED", refusal.message);
+        const atEnd = polls;
+        await sleep(1100);
+        assert.equal(polls, atEnd, "provider polling stopped before the answer");
+        assert.equal(existsSync(join(freshHome, "idp-sessions.json")), false, "no session saved");
+        assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
+      } finally { stop.abort(); holdPrompt = false; releasePrompt?.(); releasePrompt = undefined; }
+    });
+  }
   await cell("setup --space with no service refuses another provider before it asks for an approval", async () => {
     const before = codeRequests, units = readdirSync(unitDir).join();
     const result = await run(["setup", "--space", "signal-smoke", "--idp", url.replace("/api/auth", "/other/auth"), "--json"], freshHome).done;

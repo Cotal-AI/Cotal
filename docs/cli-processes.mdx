@@ -823,9 +823,24 @@ intent and gets no line. After
 such a Manager. The JSON result then carries `waiting: true`. An account's repair report names at most 8 of them.
 
 Every step that changes the service (set-up, start, restart, move, space start and old-registration
-removal) runs while Repair holds the agent-app admission lock (`agent-app.lock`), so no agent-app
-install, sign-in or pickup runs across it. A held lock fails the first such step with
-`LIFECYCLE_BLOCKED` and changes nothing.
+removal) runs while Repair holds the service-change lock (`agent-app.lock`). Another service change
+makes the step wait for up to a minute, then fail with `LIFECYCLE_BLOCKED` and change nothing. No
+agent-app change starts while the lock is held.
+
+Each agent app has its own lock (`agent-app-<name>.lock`), so changes of different apps run side by
+side, and a second change of the same app is refused with `LIFECYCLE_BLOCKED`. The desktop app runs an
+install itself, whatever state the service is in. The service restarts to pick up a new app only when no
+other agent-app change runs; until then the answer carries
+`serviceRefresh: {"state":"pending","reason":"apps-changing"}`.
+
+A desktop request that changes an agent app, checks the agent apps, signs in or sets up this computer
+keeps its input open and accepts the line `{"cancel":true}`. The answer is then `USAGE_INVALID` with the
+native code `CANCELLED`, or the request's own result if it finished first. A change answers once what it
+started has ended. A check only stops waiting, so a version check it started can still run for a moment.
+Stopping a setup undoes nothing: a service that is already installed stays. A change that the background service runs has eight seconds to say how it
+ended; after that the answer is `OPERATION_UNKNOWN`, since it may still finish. The end of the input stops
+nothing. The app itself ends a request that has not answered ten seconds after its stop, and says the same
+of a change.
 
 When a Manager refused because its connector setup failed, the `connectors` step sets the
 connectors up again before the spaces step, including for an eligible first start. The step reads the Manager's
@@ -2019,19 +2034,20 @@ For `daemon login`, any other provider answer fails `OPERATION_FAILED`
 is reported with a fixed sentence; the provider's own error text is never relayed. `status`
 keeps answering while a sign-in waits.
 
-An agent app's sign-in through the background service can be cancelled the same way, by name. The
-service names each such sign-in by an attempt on its first `agent-app-progress` frame, and
+An agent app's sign-in, update, removal or chat setup through the background service can be cancelled
+the same way, by name. The service names each by an attempt on its first `agent-app-progress` frame, and
 `agent-app-sign-in-cancel` with `appVersion` and that `attempt` cancels it. The answer is
 `cancelled`, `completed` or `not-found`, with the attempt it names. It is sent only after the named
-attempt has settled: its provider's login process, if it started, has exited, and the change it
-held is released. On Linux and macOS a cancel that comes before Cotal has seen the ordinary browser
-login exit kills the login's whole process group first. On Windows the answer does not wait for processes the login
-started to end. A cancel
+attempt has settled: the process it runs, if one started, has exited, and the change it
+held is released. On Linux and macOS a cancel that comes before Cotal has seen that process exit
+kills its whole process group first. On Windows the answer does not wait for processes it
+started to end. A chat setup that has begun runs to its end. Closing the connection cancels only a
+sign-in; any other change goes on. A cancel
 naming an attempt that isn't running stops nothing: it answers that attempt's remembered outcome,
 or `not-found`. The outcome is remembered only by the service process that ran the attempt; once
 that process is replaced, a cancel for an attempt that ended there answers `not-found`. A cancel
 for an attempt still running in a process that is being replaced still reaches it. A cancelled
-sign-in refuses `USAGE_INVALID` (`CANCELLED`). A sign-in nobody finishes within 10 minutes is
+change refuses `USAGE_INVALID` (`CANCELLED`). A sign-in nobody finishes within 10 minutes is
 stopped and fails `OPERATION_FAILED` (`TIMED_OUT`).
 
 To sign in to Codex with a browser on another device, use `elsewhere: true` on

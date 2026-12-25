@@ -30,8 +30,9 @@ import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { readLatestRelease } from "./desktop-latest.js";
 import { adoptInstallerCommands, adoptNativeInstallerCommands, linuxAppCommand, observeService } from "./desktop-command-line.js";
 import type { AgentAppRequest } from "./desktop-agent-apps.js";
-import { cancelServiceSignIn, desktopAppRequest } from "./desktop-app-routing.js";
-import { withAppMutation } from "./agent-app-admission.js";
+import { cancelServiceChange, desktopAppRequest } from "./desktop-app-routing.js";
+import { withServiceChange } from "./agent-app-admission.js";
+import { cancelled, isCancelled, pause, stopIfCancelled } from "./cancelled.js";
 
 export type DesktopRequest =
   | AgentRowRequest
@@ -201,20 +202,52 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   return { op: "login", idp: normalizeIdpUrl(o.idp) };
 }
 
-export async function readDesktopRequest(input: Readable): Promise<DesktopRequest> {
+/** The one line the app may send after its request: stop it. The end of the input is not a stop. */
+const CANCEL_LINE = JSON.stringify({ cancel: true });
+
+/** Reads that line from chunks split anywhere. It keeps no more text than the line has: `other` is anything that isn't it. */
+function stopLine(): (chunk: string) => "part" | "stop" | "other" {
+  let line = "";
+  return chunk => {
+    line += chunk;
+    const end = line.indexOf("\n");
+    const said = (end < 0 ? line : line.slice(0, end)).replace(/\r$/, "");
+    if (end < 0 && CANCEL_LINE.startsWith(said)) return "part";
+    return end >= 0 && said === CANCEL_LINE ? "stop" : "other";
+  };
+}
+
+/** Read the one request. `onCancel` keeps the input open after it and is called once if the app then asks to stop. */
+export async function readDesktopRequest(input: Readable, onCancel?: () => void): Promise<DesktopRequest> {
   let bytes = Buffer.alloc(0);
   const timer = setTimeout(() => input.destroy(new Error("request timed out")), 10_000);
   try {
-    for await (const chunk of input) {
+    for await (const chunk of onCancel ? input.iterator({ destroyOnReturn: false }) : input) {
       bytes = Buffer.concat([bytes, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
       if (bytes.length > MAX_LINE_BYTES) throw new Error("request too large");
       const newline = bytes.indexOf(10);
       if (newline < 0) continue;
-      if (bytes.subarray(newline + 1).toString().trim()) throw new Error("only one request is accepted");
-      return parseDesktopRequest(JSON.parse(bytes.subarray(0, newline).toString("utf8")));
+      const rest = bytes.subarray(newline + 1).toString();
+      const after = stopLine();
+      const read = onCancel ? after(rest) : "other";
+      if (read === "other" && rest.trim()) throw new Error("only one request is accepted");
+      const request = parseDesktopRequest(JSON.parse(bytes.subarray(0, newline).toString("utf8")));
+      if (read === "stop") onCancel!(); else if (read === "part") watchForCancel(input, after, onCancel!);
+      return request;
     }
     throw new Error("incomplete request");
   } finally { clearTimeout(timer); }
+}
+
+/** Go on reading the line after the request. Once that is something else, nothing more is read: the request runs to its end. */
+function watchForCancel(input: Readable, after: ReturnType<typeof stopLine>, onCancel: () => void): void {
+  const take = (chunk: Buffer | string) => {
+    const read = after(chunk.toString());
+    if (read === "part") return;
+    input.off("data", take);
+    if (read === "stop") onCancel();
+  };
+  input.on("error", () => {}).on("data", take);
 }
 
 interface DesktopBridgeOptions extends Pick<QueryOptions, "peerUid" | "peerPid"> {
@@ -906,21 +939,31 @@ function desktopCommandLine(opts: DesktopBridgeOptions) {
   return app ? adoptInstallerCommands(homedir(), app, observeService(opts.resolveTarget().paths), process.env.PATH ?? "") : { state: "app" };
 }
 
-/** Run one app operation through the stock local client. Closing the UI never stops the service. */
-export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void> {
+/** Run one app operation through the stock local client. Closing the UI never stops the service. `true`: the person stopped it. */
+export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<boolean> {
   const output = opts.output ?? process.stdout;
   const emit = (frame: unknown) => output.write(`${JSON.stringify(frame)}\n`);
+  const input = opts.input ?? process.stdin;
+  const stop = new AbortController();
   let req: DesktopRequest;
-  try { req = await readDesktopRequest(opts.input ?? process.stdin); }
+  try { req = await readDesktopRequest(input, () => stop.abort()); }
   catch {
+    input.destroy();
     emit({ v: 1, event: "result", ok: false, error: { code: "BAD_REQUEST", message: "The app request was incomplete, oversized or unsupported." } });
-    return;
+    return false;
   }
+  try { await answerDesktopRequest(req, opts, emit, stop.signal); }
+  finally { input.destroy(); }
+  return stop.signal.aborted;
+}
+
+async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOptions, emit: (frame: unknown) => void, signal: AbortSignal): Promise<void> {
   let target: ReturnType<DesktopBridgeOptions["resolveTarget"]> | undefined;
   let startedAt: number | undefined;
   let omittedRelativePathEntries: readonly string[] = [];
   let terminalPathNote: string | undefined;
   try {
+    stopIfCancelled(signal);
     if (req.op === "update-policy") {
       emit(updatePolicyFrame(req));
       return;
@@ -940,13 +983,13 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const { paths, home } = target;
     if (req.op === "log") { emit({ v: 1, event: "result", ok: true, result: readServiceLogTail(paths.state) }); return; }
     if (req.op === "agent-app-sign-in-cancel") {
-      emit({ v: 1, event: "result", ok: true, result: await cancelServiceSignIn({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req.attempt) });
+      emit({ v: 1, event: "result", ok: true, result: await cancelServiceChange({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req.attempt) });
       return;
     }
     if (req.op === "agent-apps" || req.op === "agent-app-install" || req.op === "agent-app-update" || req.op === "agent-app-remove" || req.op === "agent-app-sign-in" || req.op === "agent-app-setup") {
       const result = await desktopAppRequest({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req,
         (line, attempt, approval) => emit({ v: 1, event: "agent-app-progress", ...(req.op === "agent-apps" ? {} : { name: req.name }), line,
-          ...(attempt ? { attempt } : {}), ...(approval ? { approval } : {}) }));
+          ...(attempt ? { attempt } : {}), ...(approval ? { approval } : {}) }), signal);
       emit({ v: 1, event: "result", ok: true, result });
       return;
     }
@@ -972,14 +1015,14 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const omittedResult = omittedRelativePathEntries.length ? { omittedRelativePathEntries } : {};
     if (req.op === "setup") {
       startedAt = Date.now();
-      const result = await runSetup({ ...client, daemonHome: home, space: req.space, idp: req.idp, version: opts.version, waitSeconds: 0, ...omittedResult,
+      const result = await runSetup({ ...client, daemonHome: home, space: req.space, idp: req.idp, version: opts.version, waitSeconds: 0, signal, ...omittedResult,
         report: (line, progress) => emit({ v: 1, event: "setup-progress", line, progress }),
         onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }),
       });
       emit({ v: 1, event: "result", ok: true, result: { ...result, ...omittedResult } });
       return;
     }
-    if (req.op === "install") { const acceptsPending = req.acceptsPending === true; return await withAppMutation(paths, async () => {
+    if (req.op === "install") { const acceptsPending = req.acceptsPending === true; return await withServiceChange(paths, async () => {
       await resumeInterruptedServiceChange(paths, home);
       let existing = false;
       try { planUninstall(paths, home); existing = true; }
@@ -995,6 +1038,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
           emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(answering.result, opts.version), ...omittedResult } });
           return;
         }
+        stopIfCancelled(signal);
         const picked = await pickUpOlderService({ ...client, daemonHome: home, version: opts.version, report: () => {} });
         const read = await queryDaemon(client).catch(() => undefined);
         const status = read?.ok ? read.result : answering.result;
@@ -1002,6 +1046,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
         emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(status, opts.version), serviceRefresh, ...(picked.state === "pending" && picked.owner ? { serviceOwner: picked.owner } : {}), ...omittedResult } });
         return;
       }
+      stopIfCancelled(signal);
       startedAt = Date.now();
       let started;
       if (existing) started = await startInstalled(paths, home, opts.version, detail => emit({ v: 1, event: "setup-progress", line: `service: ${detail}`, progress: { step: "install", outcome: "running", detail } }), true);
@@ -1019,9 +1064,9 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
           if (!(e instanceof EndpointRefusal) || !["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(e.code)) throw e;
           if (Date.now() >= deadline) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the installed daemon did not answer within 15 seconds of being started", { native: { code: "NOT_ANSWERING", detail: { waitSeconds: 15 } } });
         }
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        await pause(250, signal);
       }
-    }); }
+    }, { signal }); }
     if (req.op === "status-watch") { await watchDesktopStatus(client, opts.version, emit); return; }
     if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version, () => emit({ v: 1, event: "logout-cleanup" }))); return; }
     if (req.op === "logout-review") { emit(await desktopLogoutReview(req, client, home, opts.version)); return; }
@@ -1040,13 +1085,22 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result: desktopStatus(await updateViaDaemon(client, req), opts.version) }); return;
     }
     if (req.op === "login") {
-      const result = await loginViaDaemon({ ...client, idp: req.idp, onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }) });
+      const result = await loginViaDaemon({ ...client, idp: req.idp, signal, onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }) });
+      // Before the daemon named the attempt there was no page to approve, and closing the connection ended it.
+      if (signal.aborted && (result.ok ? result.result.outcome === "cancelled" : result.code === "ABANDONED")) throw cancelled("You stopped the sign-in.");
       emit(!result.ok && unsupportedDesktopRequest(result.code) ? desktopUnsupported() : { v: 1, event: "result", ...result });
       return;
     }
     const reply = await exchangeDesktopRequest(client, req);
     emit(req.op === "service-disconnect" || req.op === "service-disconnect-review" ? desktopDisconnectReply(req, reply, opts.version) : desktopReply(reply, opts.version));
   } catch (e) {
+    // Stopped, and its work has ended. Whatever else went wrong keeps its own answer, also after a stop.
+    const stopped = isCancelled(e) ? e : signal.aborted && e instanceof CommandFailure && e.native?.code === "ABANDONED" ? cancelled() : undefined;
+    if (stopped) {
+      const { code, message, native } = stopped;
+      emit({ v: 1, event: "result", ok: false, error: { code, message, native } });
+      return;
+    }
     if (e instanceof CommandFailure && e.native && unsupportedDesktopRequest(e.native.code)) { emit(desktopUnsupported()); return; }
     // The app's Disk full screen. A service that is not running yet cannot report it in its status.
     if (isDiskFull(e)) {
