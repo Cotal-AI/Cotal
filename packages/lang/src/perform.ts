@@ -153,16 +153,11 @@ export function policyReason(policy: NonNullable<RunOptions["beforeEffect"]>, ki
   try {
     const answer: unknown = policy(kind);
     if (answer === undefined || typeof answer === "string") return answer;
-    if (answer instanceof Promise) answer.catch(() => {}); // its own fault must not end the host process
+    Promise.resolve(answer).catch(() => {}); // a promise's own fault must not end the host process
     return `the host's beforeEffect policy answered neither a reason nor undefined before \`${kind}\``;
   } catch (e) {
     return `the host's beforeEffect policy failed before \`${kind}\`: ${messageOf(e)}`;
   }
-}
-
-/** Why the host wants its run back, if it does. */
-function stopReason(host: EffectHost): string | undefined {
-  return host.released ?? host.options.shouldStop?.();
 }
 
 /**
@@ -185,7 +180,7 @@ function admitDispatch(host: EffectHost, frame: EffectFrame, verdict: LookupVerd
   // performed; inside the handler would mean settling a failure for work that really happened.
   // Replays are deliberately unaffected: replaying a recorded prefix performs nothing, and a run
   // that stopped mid-journal has to be able to walk back to where it stopped.
-  const stop = stopReason(host);
+  const stop = host.released ?? host.options.shouldStop?.();
   if (stop !== undefined) {
     throw new RunReleased(stop);
   }
@@ -280,7 +275,7 @@ export async function enterStep(
       await host.journal.settle(key, { status: "cancelled" }, host.options.handler.now());
       throw new Cancelled(frame.signal.reason ?? "cancelled");
     }
-    const stopAfterBegin = stopReason(host);
+    const stopAfterBegin = host.options.shouldStop?.();
     if (stopAfterBegin !== undefined) {
       try {
         await host.journal.settle(

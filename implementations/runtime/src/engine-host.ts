@@ -196,10 +196,6 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
     if (reason !== undefined) publish(reason);
   });
 
-  // The thread reads the stop at most STOP_POLL_MS late, so this host asks it again before the hook.
-  const policy = req.beforeEffect;
-  const beforeEffect: RunOptions["beforeEffect"] = policy && ((kind) => req.shouldStop() ?? policy(kind));
-
   const worker = runInWorker(
     {
       source: req.source,
@@ -215,7 +211,7 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
       ...(req.ceilings !== undefined ? { ceilings: req.ceilings } : {}),
       ...(req.stepBudget !== undefined ? { stepBudget: req.stepBudget } : {}),
     },
-    { entry, bridge: { handler: req.handler, store, ...(beforeEffect !== undefined ? { beforeEffect } : {}) }, ...(req.onLog !== undefined ? { onLog: req.onLog } : {}) },
+    { entry, bridge: { handler: req.handler, store, ...(req.beforeEffect !== undefined ? { beforeEffect: req.beforeEffect } : {}) }, ...(req.onLog !== undefined ? { onLog: req.onLog } : {}) },
   );
   publish = (reason) => worker.stop(reason);
   const unsubscribe = req.cancellation?.subscribe((reason) => worker.cancel(reason));

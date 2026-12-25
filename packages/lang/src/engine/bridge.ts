@@ -326,7 +326,7 @@ export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer): {
       port.postMessage({ kind: "before-effect", effectKind } satisfies ToHost);
       Atomics.wait(flag, 0, 0);
       const length = new Int32Array(clock, 4, 1)[0] as number;
-      return length < 0 ? undefined : new TextDecoder().decode(new Uint8Array(clock, 16).slice(0, length));
+      return length < 0 ? undefined : new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(clock, 16).slice(0, length));
     },
   };
 }
@@ -394,7 +394,7 @@ export function serviceBridge(
     }
     if (m.kind === "before-effect") {
       if (seam.beforeEffect === undefined || !EFFECT_KINDS.includes(m.effectKind)) {
-        disagree(new Error("cotal-lang effect bridge: the thread asked before-effect for a kind or a policy this host does not have; the thread and the host disagree about the boundary"));
+        disagree(new Error("cotal-lang effect bridge: the thread asked the before-effect policy about an unknown kind, or this host has no policy; the thread and the host disagree about the boundary"));
         return;
       }
       const reason = policyReason(seam.beforeEffect, m.effectKind);

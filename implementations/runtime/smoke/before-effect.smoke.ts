@@ -16,7 +16,6 @@ import {
   type EffectKind,
 } from "@cotal-ai/lang";
 import { startRun, driveRun, PauseToken, type DriveRequest } from "../dist/index.js";
-import { runOnHostedEngine } from "../src/engine-host.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
@@ -25,8 +24,10 @@ await sleep("1s", { name: "rest" })
 try {
   await spawn("ops", { name: "worker" })
 } catch (e) {
+  log("caught")
   await sleep("2s", { name: "caught" })
 } finally {
+  log("cleanup")
   await sleep("3s", { name: "cleanup" })
 }
 `;
@@ -89,8 +90,10 @@ try {
         const runId = `v${version}-${refuse ? "release" : "control"}`;
         const handler = new Counting({});
         const seen: EffectKind[] = [];
+        const logged: string[] = [];
         const request: DriveRequest = {
           space, endpoint, kv, runId, source, handler, lease: lease(),
+          onLog: (line) => { logged.push(String(line.values[0])); },
           beforeEffect: (kind) => {
             seen.push(kind);
             return refuse && kind === "spawn" ? "budget before spawn" : undefined;
@@ -105,8 +108,9 @@ try {
         if (refuse) {
           check(out.status === "released" && out.reason instanceof RunReleased && out.reason.reason === "budget before spawn", `${runId}: released with policy reason`);
           check(seen.join(",") === "sleep,spawn", `${runId}: actual live kinds`);
-          check(handler.calls.join(",") === "sleep:1s", `${runId}: refused handler, catch and finally did not run`);
-          check(steps.length === 2 && steps.every((r) => (r.record as { entry: { kind: string } }).entry.kind === "sleep"), `${runId}: only prefix pending and settled records`);
+          check(handler.calls.join(",") === "sleep:1s" && logged.length === 0, `${runId}: refused handler, catch and finally did not run`);
+          const rows = steps.map((r) => (r.record as { entry: { name: string; state: string } }).entry);
+          check(rows.map((e) => `${e.name}:${e.state}`).join(",") === "rest:pending,rest:settled", `${runId}: only the prefix is recorded, first pending, then settled`);
           const resumed = new Counting({});
           const resumedKinds: EffectKind[] = [];
           const next = await driveRun(js, jsm, {
@@ -120,7 +124,7 @@ try {
         } else {
           check(out.status === "completed", `${runId}: permit-all completes`);
           check(seen.join(",") === "sleep,spawn,sleep", `${runId}: permit-all sees each live effect once`);
-          check(handler.calls.join(",") === "sleep:1s,spawn,sleep:3s", `${runId}: permit-all preserves execution`);
+          check(handler.calls.join(",") === "sleep:1s,spawn,sleep:3s" && logged.join(",") === "cleanup", `${runId}: permit-all preserves execution`);
           let replayCalls = 0;
           const replay = await driveRun(js, jsm, {
             ...request, handler: new Counting({}), lease: lease(),
@@ -194,17 +198,6 @@ try {
   } finally {
     await nc.close();
   }
-
-  // Between two effects the thread can still be unaware of a stop the host already has.
-  let stop: string | undefined;
-  const asked: EffectKind[] = [];
-  const late = await runOnHostedEngine({
-    source: 'await sleep("1s", { name: "rest" }); await sleep("1s", { name: "next" });', runId: "late-pause",
-    pins: resolvePins({ runId: "late-pause" }, 0, ENGINE_LANGUAGE_VERSION), handler: new SimHandler({}), entries: [],
-    store: { append: async (entry) => { if (entry.name === "rest" && entry.state === "settled") stop = "paused late"; } },
-    shouldStop: () => stop, beforeEffect: (kind) => { asked.push(kind); return stop && "policy"; },
-  }).then(() => undefined, (e: unknown) => e);
-  check(late instanceof RunReleased && late.reason === "paused late" && asked.join(",") === "sleep", "a pause that arrives while an entry is saved comes before the policy");
 } finally {
   await killAndAwaitExit(broker);
   releaseBroker();

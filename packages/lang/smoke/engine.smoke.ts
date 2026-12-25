@@ -2999,16 +2999,18 @@ let n = 1;
     // THE BRIDGE'S SIDE OF THE SAME AGREEMENT (#3216). Its listener runs on this process's own
     // stack, so a throw there was uncaught and ended the host with every run on it, before any cell
     // below could grade it. The thread never answers, so only the host refusing the run ends it.
-    for (const [runId, named] of [["odd-bridge", "hello"], ["odd-bind", "bind 99"], ["odd-kind", "before-effect"]] as const) {
+    let policyAsked = 0;
+    for (const [runId, named] of [["odd-bridge", "hello"], ["odd-bind", "bind 99"], ["odd-kind", "before-effect policy about an unknown kind"]] as const) {
       const bridged = await caught(() =>
         runInWorker(
           { source: `log("x", 1);\n`, module: `(ctx) => async () => { await ctx.fuel(); return 1; }`, runId, handler: "bridged" },
-          { entry: new URL("./_odd-bridge-entry.mjs", import.meta.url), bridge: { handler: new SimHandler({}), store: { append: async () => {} }, beforeEffect: () => { throw new Error("asked"); } } },
+          { entry: new URL("./_odd-bridge-entry.mjs", import.meta.url), bridge: { handler: new SimHandler({}), store: { append: async () => {} }, beforeEffect: () => { policyAsked++; return undefined; } } },
         ).done,
       );
       ok(`a thread's unexpected bridge message (${named}) fails its own run, and this process lives to say so`, bridged instanceof Error, String(bridged).slice(0, 140));
       ok(`and that refusal names ${named} and says the two sides disagree`,String((bridged as Error).message).includes(named) && String((bridged as Error).message).includes("disagree"), String((bridged as Error).message).slice(0, 160));
     }
+    ok("and the policy was not asked about a kind that does not exist", policyAsked === 0, policyAsked);
 
     const workerData = [...new Set([...hostSrc.matchAll(/workerData: \{ ([^}]+) \}/g)].flatMap((m) => String(m[1]).split(",").map((x) => x.trim())))].sort();
     ok(`and the host hands the thread exactly the ${WORKER_DATA.length} things this table cells`, JSON.stringify(workerData) === JSON.stringify(WORKER_DATA), { declared: WORKER_DATA, found: workerData });
