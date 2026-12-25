@@ -23,6 +23,10 @@ pub async fn app_update_check() -> Result<UpdateView, String> { Ok(UpdateView::d
 #[tauri::command]
 pub async fn app_update_download() -> Result<UpdateView, String> { Ok(UpdateView::disabled()) }
 
+#[cfg(any(not(cotal_updater), target_os = "linux"))]
+#[tauri::command]
+pub fn app_update_cancel() -> bool { false }
+
 #[cfg(all(not(cotal_updater), not(target_os = "linux")))]
 #[tauri::command]
 pub async fn app_update_apply() -> Result<UpdateView, String> { Ok(UpdateView::disabled()) }
@@ -279,7 +283,7 @@ mod configured {
     use super::UpdateView;
     use crate::update_view::{Cache, UpdateReasonCode};
     use crate::update_check_time::{cached_reason, cached_success, last_success};
-    use crate::{app_activity::Activity, read_limit::limited, request_slots::{begin_automatic, Begin, RequestSlots}, DesktopRequest};
+    use crate::{app_activity::Activity, read_limit::limited, request_slots::{begin_automatic, Begin, RequestSlots}, running_requests::{unless_stopped, RunningRequests}, DesktopRequest};
     use std::{fs, io::{Read, Write}, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
     use tauri::{AppHandle, Emitter, Manager};
     use tauri_plugin_updater::{Error, Update, UpdaterBuilder, UpdaterExt};
@@ -290,6 +294,8 @@ mod configured {
     use crate::setup_state::SetupMutex;
     use crate::update_run::{self, Run};
     const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(30);
+    /// The one download, among the requests the person can stop.
+    const DOWNLOAD: u32 = 0;
 
     fn updater_builder(app: &AppHandle) -> Result<UpdaterBuilder, Error> {
         Ok(app.updater_builder().endpoints(vec![ENDPOINT.parse()?])?
@@ -330,6 +336,7 @@ mod configured {
         delivery: Mutex<Delivery<Receipt>>,
         /// The update this process runs for every caller, while it holds the record in `desktop-update-run.json`.
         run: Mutex<Option<Run>>,
+        stoppable: RunningRequests,
         #[cfg(all(windows, feature = "updater-e2e"))]
         receipt_reads: std::sync::atomic::AtomicU64,
     }
@@ -340,6 +347,7 @@ mod configured {
             }), receipt: Mutex::new(None), watch: Mutex::new(None), service: Mutex::new(None),
                 delivery: Mutex::new(Delivery::open(nonce(), None)),
                 run: Mutex::new(None),
+                stoppable: RunningRequests::default(),
                 #[cfg(all(windows, feature = "updater-e2e"))]
                 receipt_reads: std::sync::atomic::AtomicU64::new(0),
             }
@@ -540,6 +548,7 @@ mod configured {
         let mut update = with_pending(&state, |pending| {
             pending.update.clone().ok_or_else(|| "No manifest-verified desktop update is available.".to_string())
         })??;
+        let mut stop = state.stoppable.begin(Some(DOWNLOAD))?;
         // The manifest has a total deadline; the archive uses only the client's connect/read limits.
         update.timeout = None;
         with_pending(&state, |pending| { pending.view.phase = "downloading"; pending.view.downloaded = Some(0); pending.view.total = None; pending.view.reason = None; pending.bytes = None;
@@ -547,13 +556,18 @@ mod configured {
             if matches!(pending.view.reason_code, Some(UpdateReasonCode::AgentsRunning)) { pending.view.reason_code = None; }
         })?;
         publish(&app, &state)?;
-        let result = update.download(|chunk, total| {
+        let mut work = std::pin::pin!(update.download(|chunk, total| {
             if let Ok(mut pending) = state.pending.lock() {
                 pending.view.downloaded = Some(pending.view.downloaded.unwrap_or(0).saturating_add(chunk as u64));
                 pending.view.total = total;
                 let _ = app.emit("desktop-update", &pending.view);
             }
-        }, || {}).await;
+        }, || {}));
+        let Some(result) = unless_stopped(work.as_mut(), &mut stop).await else {
+            // Nothing of it is kept, and the same update is offered again.
+            with_pending(&state, |pending| { pending.view.phase = "available"; pending.view.downloaded = None; pending.view.total = None; })?;
+            return publish(&app, &state);
+        };
         with_pending(&state, |pending| match result {
             Ok(bytes) => { pending.bytes = Some(bytes); pending.view.phase = "ready"; pending.view.reason = None; }
             Err(error) => {
@@ -570,6 +584,9 @@ mod configured {
 
     pub use crate::update_receipt::{Receipt, ServiceRecord};
     use crate::update_receipt::{after_read, not_confirmed, seen, Seen, Step};
+
+    /// Ends a running download. `true` once the download has read that; the download itself says how it ended.
+    pub async fn stop_download(state: &Updates) -> bool { state.stoppable.stop(DOWNLOAD).await }
 
     pub async fn download_only(app: &AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let _gate = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
@@ -1094,6 +1111,10 @@ pub async fn app_update_check(app: tauri::AppHandle, state: tauri::State<'_, con
 pub async fn app_update_download(app: tauri::AppHandle, state: tauri::State<'_, configured::Updates>) -> Result<UpdateView, String> {
     configured::download_only(&app, &state).await
 }
+
+#[cfg(all(cotal_updater, not(target_os = "linux")))]
+#[tauri::command]
+pub async fn app_update_cancel(state: tauri::State<'_, configured::Updates>) -> Result<bool, String> { Ok(configured::stop_download(&state).await) }
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 #[tauri::command]

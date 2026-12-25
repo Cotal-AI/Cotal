@@ -85,10 +85,18 @@ pub enum DesktopRequest {
     Status {},
     #[serde(rename = "status-watch")]
     StatusWatch {},
+    /// The end of the background service's own log, or of one space's agent host.
     #[serde(rename = "log")]
-    Log {},
-    #[serde(rename = "install")]
-    Install {},
+    Log {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<String>,
+    },
+    /// `acceptsPending`: the window can say that a service of another version changes over once its agents have finished.
+    #[serde(rename = "install", rename_all = "camelCase")]
+    Install {
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        accepts_pending: Option<bool>,
+    },
     #[serde(rename = "start")]
     Start {},
     #[serde(rename = "service")]
@@ -354,8 +362,8 @@ impl DesktopRequest {
             Self::CommandLine {} => "command-line",
             Self::Status {} => "status",
             Self::StatusWatch {} => "status-watch",
-            Self::Log {} => "log",
-            Self::Install {} => "install",
+            Self::Log { .. } => "log",
+            Self::Install { .. } => "install",
             Self::Start {} => "start",
             Self::Service {} => "service",
             Self::Restart { .. } => "restart",
@@ -410,6 +418,7 @@ impl DesktopRequest {
                 }
                 browser_url(holder)?;
             }
+            Self::Install { accepts_pending: Some(false) } => return Err("Invalid install request.".into()),
             Self::UpdatePolicy { auto: Some(_), notify: Some(_) } => {
                 return Err("Update one preference at a time.".into());
             }
@@ -425,7 +434,7 @@ impl DesktopRequest {
                     return Err("A provider URL cannot contain a query or fragment.".into());
                 }
             }
-            Self::RepairPlan { space: Some(space), .. } | Self::RepairApply { space: Some(space), .. } => {
+            Self::Log { space: Some(space) } | Self::RepairPlan { space: Some(space), .. } | Self::RepairApply { space: Some(space), .. } => {
                 Self::ConnectCheck { space: space.clone() }.validate()?;
             }
             Self::SpaceIntent { space, .. }
@@ -535,7 +544,7 @@ impl DesktopRequest {
     #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn is_read(&self) -> bool {
         matches!(self, Self::UpdatePolicy { .. } | Self::UpdateRelease { .. } | Self::UpdateLatest {} | Self::UpdateSettings { .. } | Self::About { .. }
-            | Self::CommandLine {} | Self::Status {} | Self::StatusWatch {} | Self::Log {} | Self::Service {} | Self::Name { .. } | Self::Spaces { .. }
+            | Self::CommandLine {} | Self::Status {} | Self::StatusWatch {} | Self::Log { .. } | Self::Service {} | Self::Name { .. } | Self::Spaces { .. }
             | Self::LogoutReview { .. } | Self::ConnectCheck { .. } | Self::DisconnectReview { .. } | Self::ServiceStatus { .. } | Self::AgentApps { .. } | Self::RepairPlan { .. })
     }
 
@@ -555,7 +564,7 @@ impl DesktopRequest {
     /// fresh check of the agent apps may be restarting the service. Stopping any other request ends the bridge.
     #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn stops_itself(&self) -> bool {
-        matches!(self, Self::Install {} | Self::Login { .. } | Self::Setup { .. } | Self::AgentAppInstall { .. } | Self::AgentAppUpdate { .. }
+        matches!(self, Self::Install { .. } | Self::Login { .. } | Self::Setup { .. } | Self::AgentAppInstall { .. } | Self::AgentAppUpdate { .. }
             | Self::AgentAppRemove { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSetup { .. } | Self::AgentApps { refresh: Some(true) })
     }
 
@@ -692,7 +701,22 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"log"}"#).is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"log","path":"/foreign"}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"log","limit":1000000}"#).is_err());
-        assert!(DesktopRequest::Log {}.validate().is_ok());
+        assert!(DesktopRequest::Log { space: None }.validate().is_ok());
+        assert_eq!(serde_json::to_value(DesktopRequest::Log { space: None }).unwrap(), serde_json::json!({"op": "log"}));
+        let space_log = serde_json::from_str::<DesktopRequest>(r#"{"op":"log","space":"team"}"#).unwrap();
+        assert!(space_log.validate().is_ok());
+        assert_eq!(serde_json::to_value(space_log).unwrap(), serde_json::json!({"op": "log", "space": "team"}));
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"log","space":"../team"}"#).unwrap().validate().is_err());
+        // The window's own tests hold every request it sends against the same list (test/stage.ts).
+        let sent: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../test/window-requests.json")).unwrap();
+        assert!(sent.len() > 40, "{}", sent.len());
+        for body in sent {
+            let request: DesktopRequest = serde_json::from_value(body.clone()).unwrap_or_else(|error| panic!("{body}: {error}"));
+            request.validate().unwrap_or_else(|error| panic!("{body}: {error}"));
+            assert_eq!(serde_json::to_value(request).unwrap(), body);
+        }
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"install","acceptsPending":false}"#).unwrap().validate().is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"install","acceptsPending":null}"#).is_err());
         let start = serde_json::from_str::<DesktopRequest>(r#"{"op":"start"}"#).unwrap();
         assert!(start.validate().is_ok());
         assert_eq!(serde_json::to_value(start).unwrap(), serde_json::json!({"op": "start"}));

@@ -376,14 +376,11 @@ function accountDesiredRefusal(space: string, summary: string, account: AccountC
     });
   }
   if (desired.lastRefusal) {
-    const setupArgs = accounts.length > 1 && provider ? [["--idp", provider] as const] : [];
-    const remedy = desired.lastRefusal === "no available application"
-      ? `Install an agent application, then run ${codeSpan(daemonCommandCopy("setup", home, setupArgs))} in a terminal that finds it.`
-      : (desired.lastRefusal === "not-signed-in" || desired.lastRefusal === "credential-expired") && provider
-        ? `Run ${codeSpan(daemonCommandCopy("login", home, [["--idp", provider]]))} to restore sign-in.`
-        : desired.custodyRecovery
-          ? "Open the Cotal app and choose Use signed-in account to confirm moving this connection."
-          : `Inspect ${statusCommand} for the account computer status. The background service retries automatically.`;
+    const remedy = (desired.lastRefusal === "not-signed-in" || desired.lastRefusal === "credential-expired") && provider
+      ? `Run ${codeSpan(daemonCommandCopy("login", home, [["--idp", provider]]))} to restore sign-in.`
+      : desired.custodyRecovery
+        ? "Open the Cotal app and choose Use signed-in account to confirm moving this connection."
+        : `Inspect ${statusCommand} for the account computer status. The background service retries automatically.`;
     return new CommandFailure("refused", "LIFECYCLE_BLOCKED", `Space ${space} is turned on for this computer, but its Manager could not start. Reason: ${oneLine(desired.lastRefusal).replace(/\.$/, "")}. ${summary}`, {
       target: { space },
       remedy,

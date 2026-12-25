@@ -83,10 +83,10 @@ for (const [name, answer, reason] of [["permission-denied", refused("permission-
   });
   const disconnect = await failing("disconnect");
   assert.equal(disconnect.state, "removed-unfinished");
-  assert.equal(disconnect.message, "The old registration in team was removed, but disconnecting the space from this computer didn't finish. Choose Repair again to finish it.");
+  assert.equal(disconnect.message, "The old registration in team was removed, but disconnecting the space from this computer didn't finish. Try again to finish it.");
   const start = await failing("start");
   assert.equal(start.state, "removed-unfinished");
-  assert.equal(start.message, "The old registration in team was removed, but the agent host didn't start again. Choose Repair again to start it.");
+  assert.equal(start.message, "The old registration in team was removed, but the agent host didn't start again. Try again to start it.");
   console.log("PASS removed then a failed finish: says it was removed and names what is left");
 }
 

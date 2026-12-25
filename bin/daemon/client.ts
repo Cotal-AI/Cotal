@@ -315,18 +315,28 @@ type QueryReply = Extract<DaemonResponse, { ok: false }> | { readonly v: DaemonR
  * reply that is not that frame yields nothing. It never sends `status`, which does refresh.
  */
 export async function cachedDaemonStatus(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">): Promise<DaemonStatus | undefined> {
-  let sock: Socket;
-  try { sock = await openVerified({ ...opts, timeoutMs: 1000 }); }
-  catch { return undefined; }
-  const id = randomUUID().replaceAll("-", "");
   try {
-    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status-watch" }));
-    const reply = JSON.parse(await readLine(sock, 1000)) as DaemonResponse;
-    if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || !("event" in reply) || reply.event !== "status") return undefined;
+    const reply = await firstWatchFrame(opts, 1000, 1000);
+    if (!reply.ok || !("event" in reply) || reply.event !== "status") return undefined;
     if (reply.result.account !== undefined && !validAccountComputerStatus(reply.result.account)) return undefined;
     return reply.result;
   } catch { return undefined; }
-  finally { sock.destroy(); }
+}
+
+/** Whether the service still answers, asked as cheaply as `cachedDaemonStatus` asks. A refusal is an answer. Rejects when none comes. */
+export async function daemonAnswers(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">, replyMs: number): Promise<void> {
+  await firstWatchFrame(opts, 5000, replyMs);
+}
+
+async function firstWatchFrame(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">, connectMs: number, replyMs: number): Promise<DaemonResponse> {
+  const sock = await openVerified({ ...opts, timeoutMs: connectMs });
+  try {
+    const id = randomUUID().replaceAll("-", "");
+    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status-watch" }));
+    const reply = JSON.parse(await readLine(sock, replyMs)) as DaemonResponse;
+    if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id) throw new Error("mismatched daemon reply");
+    return reply;
+  } finally { sock.destroy(); }
 }
 
 /** Send one request and return the daemon's parsed reply. */

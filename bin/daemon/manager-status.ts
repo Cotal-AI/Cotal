@@ -11,6 +11,11 @@ export function childIsLive(child: ManagerChild | undefined): boolean {
   return !!child?.pid && (child instanceof ManagerUnit ? child.connected : child.exitCode === null && child.signalCode === null);
 }
 
+/** An agent host that runs, and says that no agent app is installed here for it. */
+export function withoutAgentApp(manager: Pick<HostedManager, "state" | "connectors"> | undefined): boolean {
+  return manager?.state === "answering" && manager.connectors !== undefined && !manager.connectors.some(connector => connector.state === "available");
+}
+
 export function accessUnconfirmed(local: Live | undefined): boolean {
   return local?.view.state === "starting" && !local.stopping && childIsLive(local.child) && local.accessObservation?.child === local.child && local.accessObservation?.observedAt === local.view.observedAt;
 }

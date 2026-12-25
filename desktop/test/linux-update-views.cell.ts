@@ -1,12 +1,11 @@
-// The Linux update views the Rust readers made, read by the window's own parser and renderer. CI runs this file right after
+// The Linux update views the Rust readers made, read by the window's own parser and said on its update row. CI runs this file right after
 // the cargo test linux_update_view_cases::views_for_the_window has written COTAL_LINUX_VIEWS_OUT in the same job; it is not
 // part of `pnpm test`, because it needs that file.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
-import { linuxResolveAction, parseAppUpdate, renderAppUpdate, type AppUpdate } from "../src/app-update";
-const { JSDOM } = createRequire(import.meta.url)("jsdom");
+import { parseAppUpdate, type AppUpdate } from "../src/app-update";
+import { updateView, type UpdateView } from "../src/updates-view";
 
 interface ViewCase { case: string; expect: "rejected" | { phase: string; reason: string | null; unresolved?: true }; action: boolean; view: unknown }
 interface Contract { sentences: Record<string, string>; failureSentences: Record<string, string | null>; unsupportedSentences: Record<string, string>; pausedSentences: Record<string, string> }
@@ -32,13 +31,12 @@ function expectedSentence(phase: string, reason: string | null, paused: string |
   return fixed(contract.sentences[phase], `sentences.${phase}`);
 }
 
-function rendered(state: AppUpdate): string {
-  const dom = new JSDOM('<p aria-live="polite"></p>');
-  try {
-    const node = dom.window.document.querySelector("p")!;
-    renderAppUpdate(node, state, true, false, "linux");
-    return node.textContent ?? "";
-  } finally { dom.window.close(); }
+/** The whole update row for this view, as the window works it out. */
+function row(app: AppUpdate): UpdateView {
+  return updateView({
+    updates: { app, auto: true, policy: app.policy, checking: false, finished: false, slow: false }, facts: { platform: "linux", arch: "x64", version: "0.200.0", hidden: false },
+    service: { phase: "ready", reading: 1, overdue: false }, busy: false,
+  });
 }
 
 const accepted = doc.cases.filter(entry => entry.expect !== "rejected").length;
@@ -67,8 +65,9 @@ for (const { case: name, expect, action, view } of doc.cases) {
     assert.equal(parsed.phase, expect.phase);
     assert.equal(parsed.reason, expect.reason ?? undefined);
     assert.equal(parsed.unresolved, expect.unresolved);
-    compare(rendered(parsed), expectedSentence(expect.phase, expect.reason, expect.unresolved === true ? parsed.policy ?? "unknown" : undefined));
-    assert.equal(linuxResolveAction(parsed) !== undefined, action, action ? "the window offers the administrator install" : "the window offers no administrator install");
+    const shown = row(parsed);
+    compare(shown.summary, expectedSentence(expect.phase, expect.reason, expect.unresolved === true ? parsed.policy ?? "unknown" : undefined));
+    assert.equal(shown.action?.step === "resolve", action, action ? "the window offers the administrator install" : "the window offers no administrator install");
   });
 }
 

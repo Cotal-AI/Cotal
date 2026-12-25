@@ -13,7 +13,9 @@ import { daemonPaths } from "../daemon/endpoint.js";
 import { queryDaemon } from "../daemon/client.js";
 import { excludeLifetime } from "../daemon/lifetime.js";
 import { serveDaemon } from "../daemon/server.js";
-import { refusalView, requireResult, SERVICE_START_SOCKET_IN_USE, type Frame as AppFrame } from "../../desktop/src/model.js";
+import { failureOf } from "../../desktop/src/failures.js";
+import { planButton, readPlan } from "../../desktop/src/fixes-model.js";
+import { requireResult, SERVICE_START_SOCKET_IN_USE, type Frame as AppFrame } from "../../desktop/src/model.js";
 
 if (process.platform !== "linux") skipSuite("daemon-desktop-install: Linux recording systemd fixture only");
 // systemd sets INVOCATION_ID in every unit it runs, and the daemon reads it to tell whether it runs as the native service
@@ -174,13 +176,13 @@ async function checkReceiptRecovery(finding: string): Promise<void> {
         "s4-5 a corrupt receipt with a surviving unit must not look absent");
       const status = await request(target, "status");
       assert.equal(status.error?.native?.code, "SERVICE_RECORD_UNREADABLE");
-      assert.equal(refusalView(status.error.native.code).action, "repair");
       const installRefusal = cliInstall(target);
       assert.notEqual(installRefusal.status, 0);
       assert.match(installRefusal.stdout + installRefusal.stderr, /run `cotal daemon repair`/);
       const frame = await request(target, "repair-plan");
       const plan = frame.result as unknown as { digest: string; steps: { step: string; outcome: string }[] };
       assert.equal(plan.steps.find(step => step.step === "service-owner")?.outcome, "fix");
+      assert.equal(planButton(readPlan(frame.result as unknown as Record<string, unknown>))?.label, "Restore the service record", "the app offers the change by its name");
       const restored = await request(target, { op: "repair-apply", digest: plan.digest, consent: [] });
       assert.equal(restored.ok, true, JSON.stringify(restored));
       assert.ok((restored.result as { steps?: { changed?: string }[] } | undefined)?.steps?.[0]?.changed);
@@ -325,15 +327,17 @@ async function checkRepairReportsLiveConflict(): Promise<void> {
     const before = lstatSync(paths.socket);
     const refused = await request(target, "install");
     assert.equal(refused.error?.native?.code, "SOCKET_IN_USE");
-    assert.throws(() => requireResult(refused as AppFrame), { message: `${SERVICE_START_SOCKET_IN_USE}\nNext: choose Repair.` });
+    assert.throws(() => requireResult(refused as AppFrame), { message: `${SERVICE_START_SOCKET_IN_USE}\nNext: restart this computer, then try again.` });
     const timedOut: AppFrame = { ...refused as AppFrame, error: { ...refused.error!, code: "DEPENDENCY_UNAVAILABLE", native: { code: "NOT_ANSWERING", detail: { startupReason: "SOCKET_IN_USE" } } } };
-    assert.throws(() => requireResult(timedOut), { message: `${SERVICE_START_SOCKET_IN_USE}\nNext: choose Repair.` });
-    assert.equal(refusalView("SOCKET_IN_USE").label, "Repair");
+    assert.throws(() => requireResult(timedOut), { message: `${SERVICE_START_SOCKET_IN_USE}\nNext: restart this computer, then try again.` });
+    const shown = (() => { try { requireResult(refused as AppFrame); } catch (error) { return failureOf(error, "The background service didn't start"); } })();
+    assert.deepEqual([shown?.title, shown?.label], ["The background service can't start", "Try again"], "the app names the cause and never offers a change it can't make");
     const plan = await request(target, "repair-plan");
     const steps = (plan.result as { steps?: { outcome: string; found: string }[] } | undefined)?.steps;
     assert.ok(plan.ok && steps, JSON.stringify(plan));
     assert.ok(steps.some(step => step.outcome === "cannot" && /can't verify|cannot verify/.test(step.found)), JSON.stringify(plan));
     assert.ok(!steps.some(step => step.outcome === "fix"), JSON.stringify(plan));
+    assert.equal(planButton(readPlan(plan.result as unknown as Record<string, unknown>)), undefined, "the app offers no button for it");
     assert.equal(lstatSync(paths.socket).ino, before.ino);
     assert.deepEqual(operations(target.calls).filter(op => nativeChanges.has(op)), []);
     console.log("Repair: identifies a live foreign listener without taking it over or offering another start");
@@ -595,7 +599,7 @@ for (const target of [isolated("timeout"), control]) {
   assert.equal(timedOut.error?.code, "DEPENDENCY_UNAVAILABLE");
   assert.equal(timedOut.error?.native?.code, "NOT_ANSWERING");
   assert.equal(timedOut.error?.message, "Cotal asked the background service on this computer to start, and it did not answer within 15 seconds.");
-  assert.equal(timedOut.error?.remedy, "choose Repair.");
+  assert.equal(timedOut.error?.remedy, "restart the background service.");
   assert.ok(!JSON.stringify(timedOut).includes(target.dir), "fixed app guidance contains no private path or stale launch refusal");
   console.log(`${target === control ? "recorded start (stale log ignored)" : "fresh install"}: readiness timeout passed`);
 }
@@ -615,7 +619,7 @@ try {
     timedOut.error?.message,
     `Cotal asked the background service on this computer to start, and it did not answer within 15 seconds. It refused to start: ${join(refusedStart.dir, "cotal", "daemon", "daemon.lock")} is held by a live process: this daemon is already being served. Nothing was changed`,
   );
-  assert.equal(timedOut.error?.remedy, "choose Repair.");
+  assert.equal(timedOut.error?.remedy, "restart the background service.");
   console.log("refused start: current-attempt daemon.log refusal included");
 } finally {
   heldLock.release();
@@ -664,7 +668,7 @@ try {
     setupTimedOut.error?.message,
     `Cotal asked the background service on this computer to start, and it did not answer within 60 seconds. It refused to start: ${join(setupNonAnswerTarget.dir, "cotal", "daemon", "daemon.lock")} is held by a live process: this daemon is already being served. Nothing was changed`,
   );
-  assert.equal(setupTimedOut.error?.remedy, "choose Repair.");
+  assert.equal(setupTimedOut.error?.remedy, "restart the background service.");
   console.log("setup non-answer: real 60s window, app wording and current-attempt refusal included");
 
   assert.equal(oldVersionReply.ok, false);
