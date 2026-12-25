@@ -769,6 +769,9 @@ try {
     child.kill("SIGTERM");
     await Promise.race([exited, sleep(5_000)]);
     if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; }
+    check("the deliberate stop of the held host was accepted",
+      child.exitCode !== null || child.signalCode !== null,
+      { stopped: child.exitCode !== null || child.signalCode !== null });
     const relaunchedUid = mintLifecycleUid();
     const relaunchedWho = { ...W.cody, uid: relaunchedUid };
     ledger.set(relaunchedUid, relaunchedWho);
@@ -791,10 +794,14 @@ try {
     const relaunchedOptions = cody ? await call("options") : undefined;
     const heldRuntimeId = heldPresence?.runtime?.id;
     const relaunchedRuntimeId = relaunched?.runtime?.id;
-    check("a deliberate stop and relaunch starts a fresh runtime without the held mark",
-      relaunchObserved && heldUid !== relaunchedUid && cody !== undefined && relaunchedOptions !== undefined
-      && heldRuntimeId !== undefined && relaunchedRuntimeId !== undefined && relaunchedRuntimeId !== heldRuntimeId
-      && verdict(relaunchedOptions) === "ok", relaunchedOptions && verdict(relaunchedOptions));
+    check("the deliberate relaunch came up on a fresh runtime",
+      relaunchObserved && heldUid !== relaunchedUid && cody !== undefined
+      && heldRuntimeId !== undefined && relaunchedRuntimeId !== undefined && relaunchedRuntimeId !== heldRuntimeId,
+      { relaunchObserved, heldRuntimeDefined: heldRuntimeId !== undefined, relaunchedRuntimeDefined: relaunchedRuntimeId !== undefined,
+        runtimeChanged: heldRuntimeId !== undefined && relaunchedRuntimeId !== undefined && relaunchedRuntimeId !== heldRuntimeId });
+    check("the fresh runtime serves options after deliberate relaunch",
+      relaunchedOptions !== undefined && verdict(relaunchedOptions) === "ok",
+      { options: relaunchedOptions === undefined ? "not-reached" : verdict(relaunchedOptions) });
     check("a fresh runtime is the existing ordinary-continuation and supervise recovery boundary",
       heldUid !== relaunchedUid && relaunched?.condition?.source !== "permission-write-unresolved", relaunched);
     const earlyWrites = updates().length;
@@ -802,16 +809,19 @@ try {
     const earlyChildren = fakeEntries().filter((entry) => entry.ev === "argv").length;
     writeFileSync(`${fakeLog}.die-permission`, "");
     const earlyHeld = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    check("the pre-timeout permission command was acknowledged as unknown",
+      earlyHeld.label === "unknown/internal", { code: earlyHeld.label });
     const earlyObserved = await until(() => {
       const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid);
       return row?.condition?.source === "permission-write-unresolved";
     }, 20_000);
     const earlyPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid && p.condition?.source === "permission-write-unresolved");
     check("a real host also holds before the write timeout without a replacement child, turn or replay",
-      earlyHeld.label === "unknown/internal" && earlyObserved && earlyPresence !== undefined
+      earlyObserved && earlyPresence !== undefined
       && updates().length === earlyWrites + 1 && fakeTurns().length === earlyTurns
       && fakeEntries().filter((entry) => entry.ev === "argv").length === earlyChildren,
-      [earlyHeld, earlyPresence, updates().slice(earlyWrites)]);
+      { held: earlyObserved && earlyPresence !== undefined, permissionUpdates: updates().length - earlyWrites,
+        turns: fakeTurns().length - earlyTurns, childStarts: fakeEntries().filter((entry) => entry.ev === "argv").length - earlyChildren });
     // A write Codex never answers (unknown, unsettled) is the option lane's, covered with a fake
     // dispatcher in smoke:option-lane.
 

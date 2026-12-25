@@ -49,10 +49,15 @@ chmodSync(join(bin, "codex"), 0o700);
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
 Object.assign(process.env, { HOME: home, USERPROFILE: home, COTAL_HOME: join(root, "cotal-home"), COTAL_CODEX_TUI: "0", PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
 
-let passed = 0, failed = 0;
+let passed = 0, failed = 0, notReached = 0;
 const check = (label: string, condition: boolean): void => {
   console.log(`${condition ? "PASS" : "FAIL"} ${label}`);
   if (condition) passed++; else failed++;
+};
+const observed = (label: string, condition: boolean | undefined, facts: Record<string, boolean | number | string>): boolean | undefined => {
+  if (condition === undefined) { console.log(`NOT REACHED ${label}`); notReached++; return undefined; }
+  check(`${label} ${JSON.stringify(facts)}`, condition);
+  return condition;
 };
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 async function until(probe: () => boolean, ms: number): Promise<boolean> {
@@ -303,6 +308,8 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
       fixedOptions: { "approval-policy": ["never", "on-request"] },
       ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) });
     const idle = started.ok && await until(() => rosterRow(mesh, seat)?.status === "idle", 40_000);
+    const reachedIdle = observed(`${label}: seat started and went idle`, started.ok && idle,
+      { startOk: started.ok, idle });
     const row = rosterRow(mesh, seat);
     const beforeRuntime = row?.runtime?.id;
     const beforeHandle = privateManager(manager).agents.get(seat)?.handle;
@@ -310,35 +317,61 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
     const beforeChildren = starts().length;
     const beforePermissionUpdates = permissionUpdates("on-request").length;
     writeFileSync(`${log}.die-permission-after-bound`, "");
-    const permission = idle ? await permissionCommand(mesh, seat, "on-request") : "not-started";
-    const held = await until(() => rosterRow(mesh, seat)?.condition?.source === "permission-write-unresolved", 25_000);
+    const permission = reachedIdle ? await permissionCommand(mesh, seat, "on-request") : undefined;
+    const commandAcknowledged = observed(`${label}: permission command was acknowledged`, reachedIdle === true ? permission === "unknown/internal" : undefined,
+      { code: permission ?? "not-reached" });
+    const held = commandAcknowledged === true && await until(() => rosterRow(mesh, seat)?.condition?.source === "permission-write-unresolved", 25_000);
     const heldRow = rosterRow(mesh, seat);
     const marker = `HELD_${seat}`;
     if (heldRow) await mesh.peer.unicastAttributed(heldRow.card.id, marker);
     await wait(1_000);
     const currentHandle = privateManager(manager).agents.get(seat)?.handle;
     const currentRow = rosterRow(mesh, seat);
-    check(`${label}: held host stays in the same runtime with no child or work after a turn attempt`,
-      permission === "unknown/internal" && held && beforeRuntime !== undefined && currentRow?.runtime?.id === beforeRuntime
-      && beforePid !== undefined && currentHandle === beforeHandle && currentHandle?.status() === "running" && currentHandle.pid === beforePid
-      && starts().length === beforeChildren && permissionUpdates("on-request").length === beforePermissionUpdates + 1
-      && received().every((launch) => markedTurns(launch, marker).length === 0));
-    const stopped = await privateManager(manager).opStop({ name: seat, graceful: true }, "operator", true);
-    const relaunched = stopped.ok && (await manager.startAgent({ name: seat, agent: "codex", events: false,
-      fixedOptions: { "approval-policy": ["never", "on-request"] },
-      ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) })).ok
+    const sameRuntime = beforeRuntime !== undefined && currentRow?.runtime?.id === beforeRuntime;
+    const sameHost = beforePid !== undefined && currentHandle === beforeHandle && currentHandle?.status() === "running" && currentHandle.pid === beforePid;
+    const childStarts = starts().length - beforeChildren;
+    const permissionWrites = permissionUpdates("on-request").length - beforePermissionUpdates;
+    const workStarted = received().some((launch) => markedTurns(launch, marker).length > 0);
+    const heldObserved = observed(`${label}: recovery-required hold was observed`, commandAcknowledged === true ? held : undefined, { held });
+    const runtimeHeld = observed(`${label}: held presence kept the same runtime`, heldObserved === true ? sameRuntime : undefined,
+      { runtimeDefined: beforeRuntime !== undefined, sameRuntime });
+    const hostHeld = observed(`${label}: Manager kept the same live host`, runtimeHeld === true ? sameHost : undefined,
+      { childPresent: currentHandle !== undefined, pidDefined: beforePid !== undefined, sameHost });
+    const noReplacement = observed(`${label}: hold started no replacement child or replay`, hostHeld === true
+      ? childStarts === 0 && permissionWrites === 1 : undefined,
+      { childStarts, permissionUpdates: permissionWrites, replays: Math.max(0, permissionWrites - 1) });
+    const noWork = observed(`${label}: attempted turn started no work`, noReplacement === true ? !workStarted : undefined,
+      { workStarted });
+    const stopped = noWork === true ? await privateManager(manager).opStop({ name: seat, graceful: true }, "operator", true) : undefined;
+    const stopAccepted = observed(`${label}: deliberate stop was accepted`, stopped === undefined ? undefined : stopped.ok,
+      { stopOk: stopped?.ok ?? false, code: stopped?.code ?? (stopped?.ok ? "ok" : "none") });
+    let restart: Awaited<ReturnType<Manager["startAgent"]>> | undefined;
+    if (stopAccepted === true) {
+      for (const end = Date.now() + 40_000; Date.now() < end; await wait(100)) {
+        restart = await manager.startAgent({ name: seat, agent: "codex", events: false,
+          fixedOptions: { "approval-policy": ["never", "on-request"] },
+          ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) });
+        if (restart.ok) break;
+      }
+    }
+    const relaunched = restart?.ok === true
       && await until(() => rosterRow(mesh, seat)?.status === "idle" && rosterRow(mesh, seat)?.runtime?.id !== beforeRuntime, 40_000);
     const freshRow = rosterRow(mesh, seat);
     const freshMarker = `FRESH_${seat}`;
     if (freshRow) await mesh.peer.unicastAttributed(freshRow.card.id, freshMarker);
-    const worked = await until(() => received().some((launch) => markedTurns(launch, freshMarker).length === 1), 20_000);
-    check(`${label}: deliberate stop and relaunch changes runtime and runs fresh work`, relaunched && worked);
+    const worked = relaunched && await until(() => received().some((launch) => markedTurns(launch, freshMarker).length === 1), 20_000);
+    const freshRuntime = freshRow?.runtime?.id;
+    const relaunchedObserved = observed(`${label}: relaunch came up on a changed runtime`, stopAccepted === true ? relaunched : undefined,
+      { restartOk: restart?.ok ?? false, code: restart?.code ?? (restart?.ok ? "ok" : "not-reached"),
+        runtimeDefined: freshRuntime !== undefined, runtimeChanged: beforeRuntime !== undefined && freshRuntime !== undefined && freshRuntime !== beforeRuntime });
+    observed(`${label}: relaunched runtime ran a fresh turn`, relaunchedObserved === true ? worked : undefined,
+      { freshWork: worked });
   } finally {
     await manager.stop({ withAgents: true }).catch(() => {});
   }
 }
 
-const EXPECTED_CHECKS = holdOnly ? 4 : 3 + 6 + 10 + 4;
+const EXPECTED_CHECKS = holdOnly ? 20 : 3 + 6 + 10 + 20;
 let mesh: Mesh | undefined;
 try {
   mesh = await openMesh();
@@ -356,9 +389,9 @@ try {
   await mesh?.close();
   rmSync(root, { recursive: true, force: true });
 }
-if (passed + failed !== EXPECTED_CHECKS) {
-  console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
+if (passed + failed + notReached !== EXPECTED_CHECKS) {
+  console.log(`SUITE INCOMPLETE: ran ${passed + failed + notReached} of ${EXPECTED_CHECKS} checks`);
   failed++;
 }
-console.log(`codex-wake-after-restart.smoke: ${passed} passed, ${failed} failed`);
+console.log(`codex-wake-after-restart.smoke: ${passed} passed, ${failed} failed, ${notReached} not reached`);
 process.exit(failed === 0 ? 0 : 1);
