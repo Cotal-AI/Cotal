@@ -427,7 +427,8 @@ async function runInstaller(installer: HarnessInstaller, path: string, { emit, r
     const fetch = installer.script === codexWindowsInstaller
       ? `try { $installer = irm '${installer.script}' -ErrorAction Stop } catch { throw "Could not download OpenAI’s Codex installer: $($_.Exception.Message)" }; $installer | iex`
       : `irm '${installer.script}' | iex`;
-    const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { ${fetch} } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+    // Windows PowerShell redraws its progress bar for every block it downloads. Nobody sees it here, and it slows a large download many times over.
+    const command = `$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { ${fetch} } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
     if (replacement) {
       // ConPTY builds its environment block from these entries verbatim, including differently cased Path keys.
       const replaceEnv = Object.fromEntries(Object.entries(windowsEnv).filter(([key]) => key === "PATH" || key.toUpperCase() !== "PATH"));
