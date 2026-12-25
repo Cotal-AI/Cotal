@@ -591,10 +591,13 @@ try {
     try {
       await driver.start();
       detach = lane.attach(codexCommands(() => driver, undefined, undefined, policy).options);
+      const priorAt = updates().length;
+      const prior = await lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
+      const priorReceived = updates().length === priorAt + 1 && updates().at(-1)?.approvalPolicy === "on-request";
       writeFileSync(holdPath, "");
       const before = updates().length;
-      const firstPending = lane.setOption("approval-policy", "on-request", { deadlineMs: 30_000, receivedAt: performance.now() });
-      await until(() => updates().length === before + 1);
+      const firstPending = lane.setOption("approval-policy", "untrusted", { deadlineMs: 30_000, receivedAt: performance.now() });
+      const originalReceived = await until(() => updates().length === before + 1);
       const first = timing === "after-bound" ? await firstPending : undefined;
       const closed = new Promise((resolve) => driver.once("closed", resolve));
       writeFileSync(`${LOG}.crash`, "");
@@ -607,9 +610,9 @@ try {
       const read = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
       const approval = read.ok && read.data.supported ? read.data.options.find((option) => option.id === "approval-policy") : undefined;
       check(`a permission write lost ${timing === "before-bound" ? "before" : "after"} its bound stays unsettled and is not replayed after restart`,
-        !ended.ok && ended.code === "internal" && ended.outcome === "unknown"
-        && approval?.unsettled === "on-request" && restartWrites.every((write) => write?.approvalPolicy === undefined),
-        [ended, read, restartWrites]);
+        prior.ok && priorReceived && originalReceived && !ended.ok && ended.code === "internal" && ended.outcome === "unknown"
+        && approval?.unsettled === "untrusted" && restartWrites.every((write) => write?.approvalPolicy === undefined),
+        [prior, priorReceived, originalReceived, ended, read, restartWrites]);
     } finally {
       rmSync(holdPath, { force: true });
       detach?.();

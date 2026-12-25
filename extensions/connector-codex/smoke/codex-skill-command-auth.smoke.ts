@@ -705,24 +705,34 @@ try {
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
     const permissionsRestartAt = fakeEntries().length;
     writeFileSync(`${fakeLog}.crash`, "");
-    await until(() => fakeEntries().slice(permissionsRestartAt).filter((e) => e.method === "thread/settings/update").length >= 3, 30_000);
+    const permissionsReapplied = await until(() => {
+      const tail = fakeEntries().slice(permissionsRestartAt);
+      const resumed = tail.findIndex((entry) => entry.method === "thread/resume");
+      return resumed >= 0
+        && tail.some((entry, index) => index > resumed && entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "on-request")
+        && tail.some((entry, index) => index > resumed && entry.method === "thread/settings/update" && same(entry.params?.sandboxPolicy, { type: "readOnly" }));
+    }, 30_000);
     const permissionsRestart = fakeEntries().slice(permissionsRestartAt);
     const permissionsResume = permissionsRestart.findIndex((e) => e.method === "thread/resume");
     const permissionsWrites = permissionsRestart
       .map((e, i) => ({ e, i }))
       .filter(({ e, i }) => i > permissionsResume && e.method === "thread/settings/update");
-    const permissionsFirstTurn = permissionsRestart.findIndex((e, i) => i > permissionsResume && e.method === "turn/start");
     const modeAgain = permissionsWrites.find(({ e }) => e.params?.collaborationMode !== undefined);
-    check("after a restart, the host sends the plan mode to the resumed thread before any turn/start",
-      permissionsResume >= 0 && modeAgain !== undefined && (permissionsFirstTurn < 0 || modeAgain.i < permissionsFirstTurn),
-      permissionsRestart.map((e) => ({ method: e.method, params: e.params })));
-    check("after a restart, the host reapplies both permissions settings before any turn starts",
-      permissionsResume >= 0 && permissionsWrites.some(({ e }) => e.params?.approvalPolicy === "on-request")
-      && permissionsWrites.some(({ e }) => same(e.params?.sandboxPolicy, { type: "readOnly" }))
-      && (permissionsFirstTurn < 0 || permissionsWrites.every(({ i }) => i < permissionsFirstTurn)),
-      permissionsRestart.map((e) => ({ method: e.method, params: e.params })));
-    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
     const reborn2 = await optionsNow();
+    const resumedTurn = await ownerTurn("AFTER-PERMISSIONS-RESTART");
+    const permissionsAfterTurn = fakeEntries().slice(permissionsRestartAt);
+    const firstResumedTurn = permissionsAfterTurn.findIndex((e, i) => i > permissionsResume && e.method === "turn/start");
+    check("after a restart, the host sends the plan mode to the resumed thread before any turn/start",
+      permissionsResume >= 0 && modeAgain !== undefined && firstResumedTurn >= 0 && modeAgain.i < firstResumedTurn,
+      permissionsAfterTurn.map((e) => ({ method: e.method, params: e.params })));
+    check("after a restart, the host reapplies both permissions settings before any turn starts",
+      permissionsReapplied && permissionsResume >= 0 && permissionsWrites.some(({ e }) => e.params?.approvalPolicy === "on-request")
+      && permissionsWrites.some(({ e }) => same(e.params?.sandboxPolicy, { type: "readOnly" }))
+      && firstResumedTurn >= 0 && permissionsWrites.every(({ i }) => i < firstResumedTurn)
+      && opt(reborn2, "approval-policy")?.value === "on-request" && opt(reborn2, "sandbox")?.value === "read-only"
+      && resumedTurn?.permissions?.approval === "on-request" && resumedTurn.permissions.sandbox === "readOnly",
+      [permissionsAfterTurn.map((e) => ({ method: e.method, params: e.params })), reborn2, resumedTurn]);
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
     check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
     const badPermissionsAt = updates().length;
     const badPermissions = await run({ target: "command", name: "permissions", args: "anything everywhere" });
