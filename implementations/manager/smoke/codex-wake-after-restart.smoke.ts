@@ -36,6 +36,7 @@ import { bootDeliveryDaemon } from "./_boot-delivery.js";
 if (process.platform !== "linux") skipSuite("the restart cells read the Codex seat on the Linux pty runtime");
 
 const repo = resolve(import.meta.dirname, "../../..");
+const holdOnly = process.env.COTAL_PERMISSION_HOLD_ONLY === "1";
 const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-codex-wake-")));
 const home = join(root, "home"), bin = join(root, "bin"), log = join(root, "fake-codex.jsonl");
 for (const dir of [home, bin, join(home, ".codex"), join(root, ".cotal", "agents")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -148,12 +149,14 @@ const rosterRow = (mesh: Mesh, seat: string) => mesh.peer.getRoster().find((p) =
 const newManager = (mesh: Mesh) => new Manager({ space: mesh.space, servers: mesh.servers, runtime: "pty", workspaceRoot: root });
 const privateManager = (manager: Manager) => manager as unknown as {
   runtime: Runtime;
-  agents: Map<string, { handle: { pid?: number; stop(opts?: { graceful?: boolean }): void; waitForExit?(): Promise<void> } }>;
+  agents: Map<string, { handle: AgentHandle }>;
   opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<{ ok: boolean }>;
 };
 const enableTestSupervise = (manager: Manager): void => {
   const internals = privateManager(manager);
   const base = internals.runtime;
+  // The stock PTY reports only host exit. This adapter lets the real supervision path treat that
+  // signal as work closure for this control; it is not evidence that native PTY observes work closure.
   const runtime = new Proxy(base, {
     get(target, prop, receiver) {
       if (prop === "supportsWorkClosure") return true;
@@ -167,6 +170,9 @@ const enableTestSupervise = (manager: Manager): void => {
   });
   Object.defineProperty(internals, "runtime", { configurable: true, writable: true, value: runtime });
 };
+
+const permissionUpdates = (value: string): Row[] => starts().flatMap((launch) => launch.recv)
+  .filter((row) => row.method === "thread/settings/update" && row.params?.approvalPolicy === value);
 
 async function permissionCommand(mesh: Mesh, seat: string, value: string): Promise<string> {
   const row = rosterRow(mesh, seat);
@@ -286,7 +292,7 @@ async function cellRestart(mesh: Mesh, removeRollout: boolean): Promise<void> {
 }
 
 async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void> {
-  const label = supervised ? "cell 5 supervise" : "cell 4 continuation";
+  const label = supervised ? "cell 5 supervise through the work-closure adapter" : "cell 4 continuation";
   const seat = supervised ? "codex-held-supervised" : "codex-held-continuation";
   const manager = newManager(mesh);
   try {
@@ -299,19 +305,23 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
     const idle = started.ok && await until(() => rosterRow(mesh, seat)?.status === "idle", 40_000);
     const row = rosterRow(mesh, seat);
     const beforeRuntime = row?.runtime?.id;
-    const child = privateManager(manager).agents.get(seat)?.handle;
+    const beforeHandle = privateManager(manager).agents.get(seat)?.handle;
+    const beforePid = beforeHandle?.pid;
     const beforeChildren = starts().length;
+    const beforePermissionUpdates = permissionUpdates("on-request").length;
     writeFileSync(`${log}.die-permission-after-bound`, "");
     const permission = idle ? await permissionCommand(mesh, seat, "on-request") : "not-started";
     const held = await until(() => rosterRow(mesh, seat)?.condition?.source === "permission-write-unresolved", 25_000);
     const heldRow = rosterRow(mesh, seat);
-    const heldPid = child?.pid;
     const marker = `HELD_${seat}`;
     if (heldRow) await mesh.peer.unicastAttributed(heldRow.card.id, marker);
     await wait(1_000);
+    const currentHandle = privateManager(manager).agents.get(seat)?.handle;
+    const currentRow = rosterRow(mesh, seat);
     check(`${label}: held host stays in the same runtime with no child or work after a turn attempt`,
-      permission === "unknown/internal" && held && heldRow?.runtime?.id === beforeRuntime
-      && child?.status() === "running" && child.pid === heldPid && starts().length === beforeChildren
+      permission === "unknown/internal" && held && beforeRuntime !== undefined && currentRow?.runtime?.id === beforeRuntime
+      && beforePid !== undefined && currentHandle === beforeHandle && currentHandle?.status() === "running" && currentHandle.pid === beforePid
+      && starts().length === beforeChildren && permissionUpdates("on-request").length === beforePermissionUpdates + 1
       && received().every((launch) => markedTurns(launch, marker).length === 0));
     const stopped = await privateManager(manager).opStop({ name: seat, graceful: true }, "operator", true);
     const relaunched = stopped.ok && (await manager.startAgent({ name: seat, agent: "codex", events: false,
@@ -328,7 +338,6 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
   }
 }
 
-const holdOnly = process.env.COTAL_PERMISSION_HOLD_ONLY === "1";
 const EXPECTED_CHECKS = holdOnly ? 4 : 3 + 6 + 10 + 4;
 let mesh: Mesh | undefined;
 try {

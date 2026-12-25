@@ -827,9 +827,12 @@ try {
     const relaunched = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid && p.status === "idle");
     if (relaunched?.runtime) cody = { owner: A, actor: "cody", uid: relaunchedUid, runtimeId: relaunched.runtime.id };
     const relaunchedOptions = cody ? await call("options") : undefined;
+    const heldRuntimeId = heldPresence?.runtime?.id;
+    const relaunchedRuntimeId = relaunched?.runtime?.id;
     check("a deliberate stop and relaunch starts a fresh runtime without the held mark",
       relaunchObserved && heldUid !== relaunchedUid && cody !== undefined && relaunchedOptions !== undefined
-      && relaunched?.runtime?.id !== heldPresence.runtime?.id && verdict(relaunchedOptions) === "ok", relaunchedOptions && verdict(relaunchedOptions));
+      && heldRuntimeId !== undefined && relaunchedRuntimeId !== undefined && relaunchedRuntimeId !== heldRuntimeId
+      && verdict(relaunchedOptions) === "ok", relaunchedOptions && verdict(relaunchedOptions));
     check("a fresh runtime is the existing ordinary-continuation and supervise recovery boundary",
       heldUid !== relaunchedUid && relaunched?.condition?.source !== "permission-write-unresolved", relaunched);
     const earlyWrites = updates().length;
