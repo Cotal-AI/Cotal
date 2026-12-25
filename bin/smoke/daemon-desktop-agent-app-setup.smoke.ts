@@ -106,15 +106,16 @@ const last = (frames: Frame[]) => frames.at(-1)!;
 const ran = () => (existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean) : []);
 
 try {
-  // No user-service fixture: on Linux the refusal is the product's, and the provider never runs. Other platforms have no user-service
+  // No user-service fixture: on Linux no service can be asked, so the app runs the provider itself. Other platforms have no user-service
   // stand-in, and the routing's answer there depends on the host's own service manager, so this one cell is skipped there.
   if (process.platform === "linux") {
-    const blocked = last(await request({ op: "agent-app-setup", name: "fakechat" }));
-    check(!blocked.ok && blocked.error?.code === "LIFECYCLE_BLOCKED" && JSON.stringify(blocked).includes("APP_NO_USER_SERVICES"), `with no user services the request is refused, LIFECYCLE_BLOCKED / APP_NO_USER_SERVICES: ${JSON.stringify(blocked)}`);
-    check(ran().length === 0, "a refused request never runs the provider");
+    const alone = last(await request({ op: "agent-app-setup", name: "fakechat" }));
+    check(alone.ok, `with no user services the app sets up the chats itself: ${JSON.stringify(alone)}`);
+    check(ran().length === 1, `the provider ran once: ${ran().length}`);
+    for (const file of [calls, done]) rmSync(file);
     runtimeDir = userServiceFixture(native, config);
     env = baseEnvWithService();
-  } else console.log(`daemon-desktop-agent-app-setup: skipped the no-user-services refusal on ${process.platform}: it is Linux's own refusal, and the routing has no user-service stand-in here`);
+  } else console.log(`daemon-desktop-agent-app-setup: skipped the no-user-services cell on ${process.platform}: the routing has no user-service stand-in here`);
   const listed = last(await request({ op: "agent-apps" }));
   const app = (listed.result?.apps as Array<{ name: string; chats?: { rows?: unknown[] } }> | undefined)?.find(item => item.name === "fakechat");
   check(listed.ok && app, `the list carries the app: ${JSON.stringify(listed)}`);
