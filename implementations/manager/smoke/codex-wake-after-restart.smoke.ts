@@ -415,12 +415,17 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
         if (restart.ok || blocked?.blockedOp !== "retirement" || blocked.remedy !== "retry") break;
       }
     }
-    const relaunched = restart?.ok === true
-      && await until(() => {
-        const row = rosterRow(mesh, seat), runtimeId = row?.runtime?.id;
-        return row?.status === "idle" && beforeRuntime !== undefined && runtimeId !== undefined && runtimeId !== beforeRuntime;
-      }, 40_000);
-    const freshRow = rosterRow(mesh, seat);
+    const relaunched = restart?.ok === true && await until(() => mesh.peer.getRoster().some((row) => {
+      const runtimeId = row.runtime?.id;
+      return row.card.name === seat && row.lifecycleUid !== heldRow?.lifecycleUid && row.status === "idle"
+        && beforeRuntime !== undefined && runtimeId !== undefined && runtimeId !== beforeRuntime;
+    }), 40_000);
+    const freshRow = mesh.peer.getRoster().find((row) => row.card.name === seat && row.lifecycleUid !== heldRow?.lifecycleUid
+      && row.status === "idle" && beforeRuntime !== undefined && row.runtime?.id !== undefined && row.runtime.id !== beforeRuntime);
+    const namedRows = mesh.peer.getRoster().filter((row) => row.card.name === seat);
+    const statuses = [...new Set(namedRows.map((row) => row.status))].sort();
+    const runtimeIds = new Set(namedRows.flatMap((row) => row.runtime?.id ? [row.runtime.id] : []));
+    const hasChangedRuntime = beforeRuntime !== undefined && [...runtimeIds].some((runtimeId) => runtimeId !== beforeRuntime);
     const freshMarker = `FRESH_${seat}`;
     if (relaunched && freshRow) await mesh.peer.unicastAttributed(freshRow.card.id, freshMarker);
     const worked = relaunched && await until(() => received().some((launch) => markedTurns(launch, freshMarker).length === 1), 20_000);
@@ -430,7 +435,8 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
       { restartOk: restart?.ok ?? false, code: restart === undefined ? "not-reached" : restart.code ?? (restart.ok ? "ok" : "no-code"),
         blockedOp: restartBlocked?.blockedOp ?? "none", remedy: restartBlocked?.remedy ?? "none", restartTries,
         firstCode, firstBlockedOp, firstRemedy, retirementRefusals,
-        exitProved, slotRemoved, runtimeDefined: freshRuntime !== undefined,
+        exitProved, slotRemoved, rows: namedRows.length, statuses: statuses.join(","), runtimes: runtimeIds.size,
+        hasChangedRuntime, runtimeDefined: freshRuntime !== undefined,
         runtimeChanged: beforeRuntime !== undefined && freshRuntime !== undefined && freshRuntime !== beforeRuntime });
     observed(`${label}: relaunched runtime ran a fresh turn`, relaunchedObserved === true ? worked : undefined,
       { freshWork: worked });
