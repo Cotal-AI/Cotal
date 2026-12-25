@@ -33,7 +33,7 @@ import { claimSuspendableDaemonClosure } from "./startup-recovery.js";
 import { refuseTemporaryEntry } from "./temporary-copy.js";
 import { fromRegister } from "./service.js";
 import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
-import { daemonCommandCopy, missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
+import { cotalCommandCopy, daemonCommandCopy, missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 
 /** How each step ended, in the order they ran. A reader sees what this did and what it skipped. */
 export interface SetupStep {
@@ -386,13 +386,18 @@ export function listSavedSetupAccounts(dir: string, expired: "with-expired" | "u
 /** On a computer with no Cotal service, ask for the approval before installing one, so a person who declines it is left
  *  without a service. `needed` reads the sign-ins saved in a folder and says whether to ask. True when this signed in. */
 async function signInBeforeInstall(opts: Omit<SetupOptions, "space" | "waitSeconds"> & { idp: string }, needed: (sessionDir: string) => boolean, steps: SetupStep[]): Promise<boolean> {
-  if (installedUnitForSetup(opts.paths, opts.daemonHome) !== undefined) return false;
-  await refuseUnsupervisedDaemon(opts);
-  // The install refuses a temporary copy of the app, so do that before a person approves anything.
-  refuseTemporaryEntry();
-  planInstall(opts.paths, opts.daemonHome);
   const sessionDir = opts.daemonHome ?? homeCotalDir();
-  if (!needed(sessionDir)) return false;
+  // Look as the install will: once no other process is changing the service, and with an unfinished change finished.
+  const ask = await withServiceChange(opts.paths, async () => {
+    await resumeInterruptedServiceChange(opts.paths, opts.daemonHome);
+    if (installedUnitForSetup(opts.paths, opts.daemonHome) !== undefined) return false;
+    await refuseUnsupervisedDaemon(opts);
+    // The install refuses a temporary copy of the app, so do that before a person approves anything.
+    refuseTemporaryEntry();
+    planInstall(opts.paths, opts.daemonHome);
+    return needed(sessionDir);
+  }, { signal: opts.signal });
+  if (!ask) return false;
   const signed = await loginBeforeInstall(opts, sessionDir);
   if (signed.outcome === "failed") throw loginFailure(signed);
   credentialsRemoved(signed);
@@ -462,19 +467,25 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
 /** Whether two provider addresses are one provider. The bundle of a remote space can record one that no sign-in accepts. */
 const sameProvider = (a: string, b: string): boolean => checkIdpUrl(a).ok && checkIdpUrl(b).ok && normalizeIdpUrl(a) === normalizeIdpUrl(b);
 
-/** {@link signInBeforeInstall} for one space, when no sign-in at `idp` is saved here. The service still checks a saved one,
- *  also after its recorded expiry, and still refuses a space that is recorded with another provider. */
+/** {@link signInBeforeInstall} for one space, when no saved sign-in could serve it. The service still checks a saved one,
+ *  also after its recorded expiry, and still refuses a space that is recorded with another provider. A space with no record
+ *  here can be in the catalog of any saved sign-in, so the service looks there first. */
 async function signInForSpace(opts: SetupOptions & { idp: string }, recorded: string | undefined, steps: SetupStep[]): Promise<boolean> {
   if (recorded !== undefined && !sameProvider(recorded, opts.idp)) return false;
-  stopIfCancelled(opts.signal);
-  // The look for the service refuses while a service change is unfinished, so finish one first.
-  await resumeInterruptedServiceChange(opts.paths, opts.daemonHome);
-  return signInBeforeInstall(opts, dir => !listSavedSetupAccounts(dir, "with-expired").some(account => sameProvider(account.idp, opts.idp)), steps);
+  return signInBeforeInstall(opts, dir => !listSavedSetupAccounts(dir, "with-expired").some(account => recorded === undefined || sameProvider(account.idp, opts.idp)), steps);
 }
 
+const nothingDone = (signedHere: boolean): string => `${signedHere ? "" : "no sign-in was started and "}nothing was registered`;
+
 /** The refusal for a space that is pinned to another provider than `--idp`. */
-const otherProviderMessage = (signedHere: boolean): string =>
-  `--idp does not match the space's pinned sign-in provider; ${signedHere ? "" : "no sign-in was started and "}nothing was registered`;
+function otherProvider(opts: SetupOptions, provider: string, signedHere: boolean): CommandFailure {
+  return new CommandFailure("refused", "USAGE_INVALID", `--idp does not match the space's pinned sign-in provider; ${nothingDone(signedHere)}`, {
+    remedy: checkIdpUrl(provider).ok
+      ? `run ${codeSpan(daemonCommandCopy("setup", opts.daemonHome, [["--space", opts.space], ["--idp", provider], ...(opts.noManager ? ["--no-manager" as const] : [])]))}`
+      : `no sign-in accepts the provider address recorded for ${opts.space}; ask who runs the space for a new connection bundle, then replace the registration with ${codeSpan(`${cotalCommandCopy("space", ["add", ["--root", findMesh(opts.space)?.root ?? "."], "--force"])} --file <bundle.json>`)}`,
+    native: { code: "IDP_MISMATCH" },
+  });
+}
 
 /** Sign in when needed. Keep a failed prerequisite for the independent Manager's service report. After a sign-in in this
  *  run, `signedHere`, only the check is left: a second approval would leave a service behind when it is declined. */
@@ -514,17 +525,10 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], signedHere
   const listed = await exchangeDesktopRequest(opts, { op: "spaces" });
   const provider = listed.ok && !("event" in listed) && "spaces" in listed.result
     ? listed.result.spaces.find((entry) => entry.space === opts.space)?.idp : undefined;
-  if (provider === undefined && !signedHere) {
-    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon did not identify the space's sign-in provider; no sign-in was started and nothing was registered");
+  if (provider === undefined) {
+    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the daemon did not identify the space's sign-in provider; ${nothingDone(signedHere)}`);
   }
-  if (provider !== undefined && !sameProvider(provider, opts.idp)) {
-    throw new CommandFailure("refused", "USAGE_INVALID", otherProviderMessage(signedHere), {
-      remedy: !checkIdpUrl(provider).ok
-        ? `no sign-in accepts the provider address recorded for ${opts.space}; ask who runs the space for a new connection bundle, then replace the registration with \`cotal space add --file <bundle.json> --force\``
-        : `run ${codeSpan(daemonCommandCopy("setup", opts.daemonHome, [["--space", opts.space], ["--idp", provider], ...(opts.noManager ? ["--no-manager" as const] : [])]))}`,
-      native: { code: "IDP_MISMATCH" },
-    });
-  }
+  if (!sameProvider(provider, opts.idp)) throw otherProvider(opts, provider, signedHere);
   if (signedHere) {
     throw new CommandFailure("refused", "AUTH_REQUIRED", "the background service is installed and running, but it finds no usable sign-in, although this setup just signed in; no second approval was requested and nothing was registered", {
       remedy: "run the same command again to sign in", native: { code: "NOT_SIGNED_IN" },
@@ -650,9 +654,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     const listed = await exchangeDesktopRequest(opts, { op: "spaces" });
     const provider = listed.ok && !("event" in listed) && "spaces" in listed.result
       ? listed.result.spaces.find(entry => entry.space === opts.space)?.idp : undefined;
-    if (provider !== undefined && !sameProvider(provider, opts.discoveryPins.url)) {
-      throw new CommandFailure("refused", "USAGE_INVALID", otherProviderMessage(signedHere), { native: { code: "IDP_MISMATCH" } });
-    }
+    if (provider !== undefined && !sameProvider(provider, opts.discoveryPins.url)) throw otherProvider(opts, provider, signedHere);
   }
   if (!opts.noManager) {
     let discovered = await step(() => refreshSpaces(opts));

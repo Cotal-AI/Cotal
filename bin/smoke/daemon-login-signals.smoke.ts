@@ -2,16 +2,17 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { saveIdpSession } from "@cotal-ai/auth";
-import { CommandFailure, recordMesh, userAuthStateDir } from "@cotal-ai/workspace";
+import { acquireLock, CommandFailure, recordMesh, userAuthStateDir } from "@cotal-ai/workspace";
 import { emitSentinel, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
-import { daemonPathsFor } from "../daemon/endpoint.js";
+import { withServiceChange } from "../daemon/agent-app-admission.js";
+import { daemonPathsFor, EndpointRefusal } from "../daemon/endpoint.js";
 import { readReceipt } from "../daemon/install-receipt.js";
 import { sourceEditFile } from "../daemon/install-source-edit.js";
 import { runAccountSetup, runSetup } from "../daemon/setup.js";
@@ -245,21 +246,26 @@ try {
   await cell("setup of a space with no service goes on to the install after the approval", async () => {
     const home = join(root, "approved"), before = codeRequests;
     mkdirSync(home, { mode: 0o700 });
+    const waiting = polls, units = readdirSync(unitDir).join(), attempt = run(["setup", "--space", "signal-smoke", "--idp", url, "--json"], home);
+    await until(() => polls > waiting || attempt.child.exitCode !== null, "the provider poll");
+    assert.equal(attempt.child.exitCode, null, "the approval is asked for");
+    assert.deepEqual([readdirSync(unitDir).join(), existsSync(join(home, "service-unit.json"))], [units, false], "no service while the approval waits");
     approved = true;
-    const result = await run(["setup", "--space", "signal-smoke", "--idp", url, "--json"], home).done.finally(() => { approved = false; });
+    const result = await attempt.done.finally(() => { approved = false; });
     reachesInstall(result);
+    assert.notEqual(readdirSync(unitDir).join(), units, "the service is written after the approval");
     assert.equal(codeRequests, before + 1, "one approval was asked for");
     assert.match(result.err, /sign-in: signed in as/);
     assert.ok(existsSync(join(home, "idp-sessions.json")), "the sign-in is saved");
   });
   // The service checks the new sign-in too. When that ends first, a second approval would again leave a service behind if it is declined.
-  // `late-smoke` is registered with another provider while the approval waits. `odd-smoke` records an address no sign-in accepts.
+  // `late-smoke` is registered with another provider when the service starts. `odd-smoke` records an address no sign-in accepts.
   register("odd-smoke", "http://provider.example/api/auth");
   for (const { name, space, ends, code, message, checks, remedy = "", approvals = 1 } of [
     { name: "asks once, installs and checks the space", space: "signal-smoke", ends: false, code: "LIFECYCLE_BLOCKED", message: /could not confirm an answering Manager/, checks: true },
     { name: "asks once, also when the provider ends the new sign-in", space: "signal-smoke", ends: true, code: "AUTH_REQUIRED", message: /background service is installed and running.*no second approval was requested/, checks: false },
     { name: "names the space's own provider when that turns out to be another one", space: "late-smoke", ends: false, code: "USAGE_INVALID", message: /^--idp does not match the space's pinned sign-in provider; nothing was registered$/, checks: false, remedy: url.replace("/api/auth", "/other/auth") },
-    { name: "refuses when the space records an address no sign-in accepts", space: "odd-smoke", ends: false, code: "USAGE_INVALID", message: /^--idp does not match the space's pinned sign-in provider; no sign-in was started and nothing was registered$/, checks: false, approvals: 0, remedy: "cotal space add --file <bundle.json> --force" },
+    { name: "refuses when the space records an address no sign-in accepts", space: "odd-smoke", ends: false, code: "USAGE_INVALID", message: /^--idp does not match the space's pinned sign-in provider; no sign-in was started and nothing was registered$/, checks: false, approvals: 0, remedy: `cotal space add --root ${root} --force --file <bundle.json>` },
   ]) {
     await cell(`setup of a space with no service ${name}`, async () => {
       const home = mkdtempSync(join(root, "installed-")), before = codeRequests, checked = spaceChecks;
@@ -291,22 +297,24 @@ try {
     });
   }
   // The service still comes first where it may need no approval, where one cannot help, and with --no-manager.
-  for (const { name, args, expiresIn } of [
+  for (const { name, args, expiresIn, space = "signal-smoke", savedAt = url } of [
     { name: "a saved sign-in", args: ["--idp", url], expiresIn: 3600 },
     { name: "a saved sign-in past its recorded expiry", args: ["--idp", url], expiresIn: -60 },
+    { name: "a sign-in at another provider, which can list a space this computer does not know,", args: ["--idp", url], expiresIn: 3600, space: "discovery-smoke", savedAt: url.replace("/api/auth", "/other/auth") },
     { name: "a space recorded with another provider", args: ["--idp", url.replace("/api/auth", "/other/auth")] },
     { name: "--no-manager", args: ["--idp", url, "--no-manager", "--wait", "0"] },
   ]) {
     await cell(`setup of a space with no service and ${name} asks for no approval before the install`, async () => {
       const home = mkdtempSync(join(root, "later-")), before = codeRequests;
-      if (expiresIn !== undefined) saveIdpSession(home, url, { token, expiresAt: Math.floor(Date.now() / 1000) + expiresIn, sub: "signal-smoke-user" });
-      reachesInstall(await run(["setup", "--space", "signal-smoke", ...args, "--json"], home).done);
+      if (expiresIn !== undefined) saveIdpSession(home, savedAt, { token, expiresAt: Math.floor(Date.now() / 1000) + expiresIn, sub: "signal-smoke-user" });
+      reachesInstall(await run(["setup", "--space", space, ...args, "--json"], home).done);
       assert.equal(codeRequests, before);
     });
   }
   // The desktop app calls setup in its own process, with a signal for its stop button. Resolves to the refusal.
   const setupHere = async ({ program = cli, space, ...opts }: Pick<Parameters<typeof runSetup>[0], "onPrompt" | "signal"> & { daemonHome: string; space?: string; program?: string }): Promise<CommandFailure> => {
     const saved = { ...process.env }, entry = process.argv[1]!, flags = process.execArgv;
+    for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
     Object.assign(process.env, env);
     // The service it would install runs this entry, without the loader of this suite.
     process.argv[1] = program;
@@ -314,6 +322,7 @@ try {
     try {
       const all = { ...opts, paths: daemonPathsFor(opts.daemonHome), idp: url, report: () => {} };
       const refusal = await (space === undefined ? runAccountSetup(all) : runSetup({ ...all, space, waitSeconds: 0 })).then(() => undefined, (error: unknown) => error);
+      if (refusal instanceof EndpointRefusal) throw refusal;
       assert.ok(refusal instanceof CommandFailure, String(refusal));
       return refusal;
     } finally {
@@ -372,6 +381,35 @@ try {
       assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
     });
   }
+  for (const target of [["--space", "signal-smoke"], []]) {
+    await cell(`setup of ${target.length ? "a space" : "an account"} with a client id the service would refuse asks for no approval`, async () => {
+      const before = codeRequests;
+      const result = await run(["setup", ...target, "--idp", url, "--client-id", "x".repeat(129), "--json"], mkdtempSync(join(root, "client-"))).done;
+      assert.equal(JSON.parse(result.out).error.code, "USAGE_INVALID", result.out);
+      assert.equal(codeRequests, before, "no device request");
+    });
+  }
+  await cell("setup of a space with a state folder others can read refuses before it asks for an approval", async () => {
+    const home = mkdtempSync(join(root, "readable-")), before = codeRequests, stop = new AbortController();
+    chmodSync(home, 0o755);
+    await assert.rejects(setupHere({ daemonHome: home, space: "signal-smoke", signal: stop.signal, onPrompt: () => stop.abort() }), (error: unknown) => error instanceof EndpointRefusal && error.code === "DIR_WRONG_MODE");
+    assert.equal(codeRequests, before, "no device request");
+  });
+  await cell("setup of a space waits for a service change of another process, then goes on to the sign-in", async () => {
+    const before = codeRequests;
+    let attempt!: ReturnType<typeof run>;
+    await withServiceChange(daemonPathsFor(daemonHome), async () => {
+      const repair = acquireLock(join(daemonHome, "service-repair.lock"), { label: "service-restart" });
+      try {
+        attempt = run(["setup", "--space", "signal-smoke", "--idp", url, "--json"]);
+        for (const end = Date.now() + 5000; Date.now() < end && attempt.child.exitCode === null;) await sleep(50);
+      } finally { repair.release(); }
+    });
+    await until(() => codeRequests > before || attempt.child.exitCode !== null, "the sign-in to be asked for", 15_000);
+    attempt.child.kill("SIGINT");
+    const result = await attempt.done;
+    assert.equal(JSON.parse(result.out).error.cause?.code, "CANCELLED", result.out);
+  });
   // The app has no resume of the CLI's, so setup finishes a saved service change before it looks for the service.
   await cell("setup of a space finishes an interrupted service change and goes on to the sign-in", async () => {
     const edit = { v: 1, receipt: readReceipt(daemonPathsFor(daemonHome)), previousSource: unitBytes, nextSource: unitBytes.replace("Restart=always", "Restart=always\nEnvironment=PATH=/usr/bin") };
