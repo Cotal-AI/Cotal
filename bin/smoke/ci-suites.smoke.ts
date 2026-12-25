@@ -50,13 +50,6 @@ check(
   packageScripts["smoke:ci"],
 );
 
-// The hosted job runs a short list, and the whole gate runs elsewhere. A name only on the short list would run nowhere else.
-const gate = new Set(readCiSuites() as string[]);
-const hosted = readCiSuites(join(process.cwd(), "bin/smoke/hosted-suites.txt")) as string[];
-check("every suite of the hosted list is in the gate", hosted.length > 0 && hosted.every((suite) => gate.has(suite)), hosted.filter((suite) => !gate.has(suite)));
-check("the hosted list names no suite the runner skips by policy", hosted.every((suite) => !/^smoke:mutation(?:-|$)/.test(suite)), hosted.filter((suite) => /^smoke:mutation(?:-|$)/.test(suite)));
-check("the hosted list names each suite once", new Set(hosted).size === hosted.length, hosted.filter((suite, i) => hosted.indexOf(suite) !== i));
-
 // ---- Comments and blanks are removed, and are NOT entries --------------------------------------
 const withNoise = ["# a heading", "", "smoke:alpha", "   ", "# trailing note", "smoke:beta", ""].join("\n");
 check(
@@ -127,6 +120,13 @@ check(
   realError === "" && Array.isArray(real) && real.length > 1,
   realError || real?.length,
 );
+
+// The hosted job runs a short list, and the whole gate runs elsewhere. A name only on the short list would run nowhere else.
+const gate = new Set(real);
+const hosted = readCiSuites(join(process.cwd(), "bin/smoke/hosted-suites.txt")) as string[];
+check("every suite of the hosted list is in the gate", hosted.length > 0 && hosted.every((suite) => gate.has(suite)), hosted.filter((suite) => !gate.has(suite)));
+check("the hosted list names no suite the runner skips by policy", hosted.every((suite) => !/^smoke:mutation(?:-|$)/.test(suite)), hosted.filter((suite) => /^smoke:mutation(?:-|$)/.test(suite)));
+check("the hosted list names each suite once", new Set(hosted).size === hosted.length, hosted.filter((suite, i) => hosted.indexOf(suite) !== i));
 
 // ---- Simultaneous tail appends must stop for ordering ------------------------------------------------
 // `merge=union` kept both additions but placed the incoming branch block before main's newer block.

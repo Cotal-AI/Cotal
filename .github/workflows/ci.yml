@@ -57,12 +57,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          # The frozen suite list is compared with an earlier commit.
+          fetch-depth: 0
       - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Frozen suite list
+        env:
+          # A push is compared with the commit it replaced, which may be on no branch any more. An empty BASE selects the
+          # first parent of HEAD, which for a pull request is the commit of the base branch that GitHub merged it with.
+          BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
+          HEAD: ${{ github.sha }}
+        run: |
+          [ -z "${BASE//0/}" ] || git cat-file -e "$BASE^{commit}" || git fetch --no-tags --depth=1 origin "$BASE"
+          pnpm smoke:ci-suites-freeze
       - name: Typecheck
         run: pnpm typecheck
       - name: Windows child process visibility
@@ -198,23 +210,15 @@ jobs:
           SEAT_NATIVE_DARWIN_ARM64: ${{ runner.temp }}/seat-host-native/seat-native-darwin-arm64/peercred.node
           SEAT_NATIVE_WIN32_X64: ${{ runner.temp }}/seat-host-native/seat-native-win32-x64/peercred.node
           SEAT_NATIVE_WIN32_ARM64: ${{ runner.temp }}/seat-host-native/seat-native-win32-arm64/peercred.node
+      - name: The suite lists are valid and unchanged since the checkout
+        run: |
+          git diff --exit-code HEAD -- package.json pnpm-workspace.yaml bin/smoke
+          pnpm smoke:ci-suites
       # As in the platforms job: run every suite of the list and name each one that failed.
       - name: Hosted suites
         env:
           COTAL_CI_SUITES: bin/smoke/hosted-suites.txt
         run: node bin/smoke/shard.mjs 0 1 --keep-going
-      # The checks of the suite lists are steps of their own, so an edit of a list cannot drop them.
-      - name: Suite lists
-        if: ${{ !cancelled() }}
-        run: pnpm smoke:ci-suites
-      - name: Frozen suite list
-        if: ${{ !cancelled() }}
-        env:
-          # A push is compared with the commit it replaced. An empty BASE selects the first parent of HEAD, which
-          # for a pull request is the commit of the base branch that GitHub merged it with.
-          BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
-          HEAD: ${{ github.sha }}
-        run: pnpm smoke:ci-suites-freeze
 
   live:
     if: ${{ github.event_name != 'workflow_dispatch' }}

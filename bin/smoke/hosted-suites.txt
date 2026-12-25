@@ -1,8 +1,8 @@
 # Suites the `smoke` job of the CI workflow runs, one script name per line, in execution order. It runs
 # this list through bin/smoke/shard.mjs, as the `platforms` job runs platform-suites.txt. The whole gate
 # (`ci-suites.txt` and `ci-suites.d/`) takes hours and is run on test machines, not by this workflow.
-# Every name here is also in the gate. The job checks that with `smoke:ci-suites` in a step of its own. The
-# suites that shard-pool.mjs names run together before the rest, wherever they stand in this list.
+# Every name here is also in the gate. The job checks that with `smoke:ci-suites` before it runs the list.
+# The suites that shard-pool.mjs names run together before the rest, wherever they stand in this list.
 #
 # Two kinds belong here: checks of the repository itself, and suites that need a machine Cotal was
 # never installed on. Keep the job well inside its time limit.

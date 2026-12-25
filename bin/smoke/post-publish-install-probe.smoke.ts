@@ -177,15 +177,16 @@ try {
 // ---------------------------------------------------------------- integration: the tarball's own entry
 // runBinary links the workspace's node_modules into the extracted package, so `--version` names the
 // workspace's @cotal-ai/cli whatever the tarball's package.json says, and it cannot tell which entry
-// file ran. An entry that prints one line of its own can: only that line may come out.
+// file ran. An entry that prints one line of its own can: standard output must be that line.
 console.log("\nC. runBinary starts the entry file of an extracted tarball");
 const entryTmp = mkdtempSync(join(tmpdir(), "probe-entry-"));
 try {
   const pkgDir = extractTarball(packPackage(join(ROOT, "bin"), entryTmp), join(entryTmp, "out"));
-  const entry = verifyBinEntry(pkgDir).binPath!;
+  const { binPath, exists } = verifyBinEntry(pkgDir);
+  if (!exists || !binPath) throw new Error("the packed tarball has no entry file to replace");
   const mark = "the extracted entry file";
-  writeFileSync(entry, `console.log(${JSON.stringify(mark)});\n`);
-  const marked = runBinary(entry, ["--version"]);
+  writeFileSync(binPath, `console.log(${JSON.stringify(mark)});\n`);
+  const marked = runBinary(binPath, ["--version"]);
   check("runBinary starts the extracted entry file it is given, not the workspace's", marked.exitCode === 0 && marked.stdout === mark, marked);
 } finally {
   rmSync(entryTmp, { recursive: true, force: true });

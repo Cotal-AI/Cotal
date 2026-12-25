@@ -60,10 +60,13 @@ cases against isolated manifests without executing the audited scripts.
 
 The `smoke` job of the CI workflow runs the suites in `hosted-suites.txt`, in one job and without
 shards: checks of the repository and suites that need a clean machine. The whole gate takes hours,
-so no hosted job of that workflow runs it. The checks of the two lists, `smoke:ci-suites` and
-`smoke:ci-suites-freeze`, are steps of that job and stand in no hosted list. Run the gate on an
-isolated test machine with `pnpm smoke:ci`, and set `BASE` and `HEAD` to the two commits
-`smoke:ci-suites-freeze` compares.
+so no hosted job of that workflow runs it. Run the gate on an isolated test machine with
+`pnpm smoke:ci`, and set `BASE` and `HEAD` to the two commits `smoke:ci-suites-freeze` compares.
+`smoke:gate-inventory` counts a suite as reached when a list or a workflow names it, so it does not
+say which machine runs it.
+
+The workflow checks the lists itself, so an edit of a list cannot drop the check: `unit` runs
+`smoke:ci-suites-freeze`, and `smoke` runs `smoke:ci-suites` before it uses the list.
 
 A new suite goes into `ci-suites.d/`. Add it to the hosted list too only when it is one of the two kinds
 above. `pnpm smoke:ci-suites` checks that every suite of the hosted list is in the gate, named once and
@@ -87,9 +90,9 @@ node bin/smoke/rebalance-shards.mjs shard-*.log
 
 The script takes each suite's median duration across the logs. While the heaviest shard holds a
 suite smaller than its gap to the lightest shard, it moves the suite closest to half that gap.
-Commit the table. A shard stops at its first failing suite, so its log measures only the suites before
-that one. The others keep their recorded cost or get an estimate. The log of the hosted `smoke` job does
-not fit: it times the short list only.
+Commit the table. A shard stops at its first failing suite, so its log measures only the suites
+before that one. The others keep their recorded cost or get an estimate. The script refuses the log
+of the hosted `smoke` job, which times the short list only.
 
 ## Pooled suites
 
