@@ -12,11 +12,11 @@ import { randomBytes } from "node:crypto";
 import type { CancelResult } from "./protocol.js";
 import type { WorkerConnection } from "./worker-protocol.js";
 
-export function watchSignInDisconnect(disconnect: WorkerConnection["disconnect"], cancel: () => Promise<unknown>): (() => void) | undefined {
+/** Stop an app change when the request that asked for it goes away. */
+export function watchDisconnect(disconnect: WorkerConnection["disconnect"], cancel: () => void): (() => void) | undefined {
   if (!disconnect) return;
-  const onClose = () => { void cancel().catch(() => {}); };
-  if (disconnect.closed()) { onClose(); return; }
-  return disconnect.watch(onClose);
+  if (disconnect.closed()) { cancel(); return; }
+  return disconnect.watch(cancel);
 }
 
 /** How many settled attempts this worker remembers, so a late cancel it answers still gets a truthful answer. */

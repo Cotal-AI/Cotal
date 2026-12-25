@@ -34,7 +34,7 @@ import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
 import type { DaemonStatus, HostedAgents, HostedManager } from "./protocol.js";
-import { repairLockHeld, withAppMutation } from "./agent-app-admission.js";
+import { repairLockHeld, withServiceChange } from "./agent-app-admission.js";
 import { StaleCleanupRefusal, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
 import { finishLogoutCleanup, pendingLogoutCleanups, planLogoutCleanupAccess } from "./logout-cleanup.js";
 import type { FileAccessTarget, PlannedFileAccess } from "./logout-entry-permissions.js";
@@ -692,11 +692,11 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   // A repaired service starts with its unit's environment, so an opt-out here reaches it only through the file.
   recordEnvironmentOptOut(process.env);
   let failure: unknown;
-  // The agent-app admission gate covers every step that changes the service, so no agent-app install,
-  // sign-in or pickup runs across a set-up, start, restart, move or space start. The agent-apps step
-  // goes through the agent-app routing, which takes the same gate itself, so it runs between them.
+  // The service-change lock covers every step that changes the service, so no other service change, agent-app pickup included,
+  // and no new agent-app change starts across a set-up, start, restart, move or space start. The agent-apps step goes through
+  // the agent-app routing, which takes the same lock itself, so it runs between them.
   const done = await runSteps(plan.steps, step => fix(opts, step, probe, opts.scope), opts.report, error => { failure = error; },
-    run => withAppMutation(opts.paths, run), step => step.step === "agent-apps");
+    run => withServiceChange(opts.paths, run), step => step.step === "agent-apps");
   // The command line reports a failed step as its refusal; the window reads the partial result.
   if (failure !== undefined) opts.onFailure?.(failure);
   if (failure !== undefined && opts.throwOnFailure) throw failure;

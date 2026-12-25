@@ -26,8 +26,8 @@ import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { logoutConsentRefusal, readDaemonLogoutReview, repairLogoutAccess, runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
-import { APP_CHANGE_RUNNING, AppChangeRunning, withAppMutation } from "./agent-app-admission.js";
-import { createSignInAttempts, watchSignInDisconnect } from "./agent-app-sign-in-attempts.js";
+import { APP_CHANGE_RUNNING, AppChangeRunning, withAppChange } from "./agent-app-admission.js";
+import { createSignInAttempts, watchDisconnect } from "./agent-app-sign-in-attempts.js";
 import { ElsewhereSignInFailure } from "./agent-app-sign-in-elsewhere.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
 import type { ManagerControl } from "./manager-unit.js";
@@ -91,7 +91,11 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
   { write, disconnect }: WorkerConnection): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
   const attempt = req.op === "agent-app-sign-in" ? signIns.begin() : undefined;
-  const stopWatching = attempt && watchSignInDisconnect(disconnect, () => signIns.cancel(attempt.attempt));
+  const change = new AbortController();
+  const stopWatching = watchDisconnect(disconnect, () => {
+    change.abort();
+    if (attempt) void signIns.cancel(attempt.attempt).catch(() => {});
+  });
   const elsewhere = req.op === "agent-app-sign-in" && req.elsewhere;
   try {
     if (req.appVersion !== opts.version) {
@@ -120,14 +124,14 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
         void write({ ...base, ok: true, event: "agent-app-progress", line: "Finish signing in on your other device.", attempt: attempt.attempt, approval });
       } : undefined;
       return agentAppRequest(req, "service", progress, {
-        paths: opts.paths,
+        paths: opts.paths, signal: change.signal,
         runningAgents: async app => {
           const inventory = await managers.agents(false);
           return runningAgentCount(inventory, app);
         },
       }, attempt, approve);
     };
-    const result = await (req.op === "agent-apps" ? run() : withAppMutation(opts.paths, run));
+    const result = await (req.op === "agent-apps" ? run() : withAppChange(opts.paths, req.name, run, attempt?.signal ?? change.signal));
     await write({ ...base, ok: true, result });
   } catch (error) {
     if (error instanceof AppChangeRunning) {

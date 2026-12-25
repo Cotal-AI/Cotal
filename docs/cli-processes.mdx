@@ -823,9 +823,17 @@ intent and gets no line. After
 such a Manager. The JSON result then carries `waiting: true`. An account's repair report names at most 8 of them.
 
 Every step that changes the service (set-up, start, restart, move, space start and old-registration
-removal) runs while Repair holds the agent-app admission lock (`agent-app.lock`), so no agent-app
-install, sign-in or pickup runs across it. A held lock fails the first such step with
-`LIFECYCLE_BLOCKED` and changes nothing.
+removal) runs while Repair holds the service-change lock (`agent-app.lock`). Another service change
+makes the step wait for up to a minute, then fail with `LIFECYCLE_BLOCKED` and change nothing. No
+agent-app change starts while the lock is held.
+
+Each agent app has its own lock (`agent-app-<name>.lock`), so changes of different apps run side by
+side, and a second change of the same app is refused with `LIFECYCLE_BLOCKED`. The desktop app runs an
+install itself, whatever state the service is in. The service restarts to pick up a new app only when no
+other agent-app change runs; until then the answer carries
+`serviceRefresh: {"state":"pending","reason":"apps-changing"}`. Every desktop request keeps its input
+open and accepts the line `{"cancel":true}`: it stops what the request started and answers
+`USAGE_INVALID` with the native code `CANCELLED`. The end of the input stops nothing.
 
 When a Manager refused because its connector setup failed, the `connectors` step sets the
 connectors up again before the spaces step, including for an eligible first start. The step reads the Manager's

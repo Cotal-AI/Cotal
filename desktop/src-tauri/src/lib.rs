@@ -15,6 +15,8 @@ mod read_limit;
 #[cfg(any(test, feature = "desktop"))]
 mod request_slots;
 #[cfg(any(test, feature = "desktop"))]
+mod running_requests;
+#[cfg(any(test, feature = "desktop"))]
 mod update_view;
 pub mod linux_package;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
@@ -185,6 +187,10 @@ pub enum DesktopRequest {
         #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
         replace: Option<bool>,
     },
+    #[serde(rename = "agent-app-update")]
+    AgentAppUpdate { name: String },
+    #[serde(rename = "agent-app-remove")]
+    AgentAppRemove { name: String },
     #[serde(rename = "agent-app-sign-in")]
     AgentAppSignIn { name: String },
     /// Cancels a waiting service sign-in by the attempt the service named on its first progress frame.
@@ -376,6 +382,8 @@ impl DesktopRequest {
             Self::ManagerStart { .. } => "manager-start",
             Self::AgentApps { .. } => "agent-apps",
             Self::AgentAppInstall { .. } => "agent-app-install",
+            Self::AgentAppUpdate { .. } => "agent-app-update",
+            Self::AgentAppRemove { .. } => "agent-app-remove",
             Self::AgentAppSignIn { .. } => "agent-app-sign-in",
             Self::AgentAppSignInCancel { .. } => "agent-app-sign-in-cancel",
             Self::AgentAppSetup { .. } => "agent-app-setup",
@@ -477,7 +485,7 @@ impl DesktopRequest {
             }
         }
         // The bridge owns installer selection; the webview can only name an app and consent to replacing Codex.
-        if let Self::AgentAppInstall { name, .. } | Self::AgentAppSignIn { name } | Self::AgentAppSetup { name, .. } = self {
+        if let Self::AgentAppInstall { name, .. } | Self::AgentAppUpdate { name } | Self::AgentAppRemove { name } | Self::AgentAppSignIn { name } | Self::AgentAppSetup { name, .. } = self {
             let bytes = name.as_bytes();
             if bytes.is_empty()
                 || bytes.len() > 64
@@ -522,9 +530,26 @@ impl DesktopRequest {
         matches!(self, Self::About { ownership: Some(true) })
     }
 
+    /// Reads answer quickly and share a few slots. Everything else is something the person started: it runs in the background for
+    /// as long as it needs, and holds nothing that a read or another action waits for.
+    #[cfg(any(test, feature = "desktop"))]
+    pub(crate) fn is_read(&self) -> bool {
+        matches!(self, Self::UpdatePolicy { .. } | Self::UpdateRelease { .. } | Self::UpdateLatest {} | Self::UpdateSettings { .. } | Self::About { .. }
+            | Self::CommandLine {} | Self::Status {} | Self::StatusWatch {} | Self::Log {} | Self::Service {} | Self::Name { .. } | Self::Spaces { .. }
+            | Self::LogoutReview { .. } | Self::ConnectCheck { .. } | Self::DisconnectReview { .. } | Self::ServiceStatus { .. } | Self::AgentApps { .. } | Self::RepairPlan { .. })
+    }
+
+    /// The bridge ends these itself when the person stops them: an installer or a sign-in page is still running elsewhere.
+    /// Stopping any other request ends the bridge, which is only a client.
+    #[cfg(any(test, feature = "desktop"))]
+    pub(crate) fn stops_itself(&self) -> bool {
+        matches!(self, Self::Install {} | Self::Login { .. } | Self::Setup { .. } | Self::AgentAppInstall { .. } | Self::AgentAppUpdate { .. }
+            | Self::AgentAppRemove { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSetup { .. })
+    }
+
     pub fn timeout_seconds(&self) -> u64 {
         // An installer may run for 15 minutes and a browser sign-in for 10; the service stops either first.
-        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::ManagerStart { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSetup { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
+        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::ManagerStart { .. } | Self::AgentAppInstall { .. } | Self::AgentAppUpdate { .. } | Self::AgentAppRemove { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSetup { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
             1200
         } else if matches!(self, Self::Stop { .. }) {
             300

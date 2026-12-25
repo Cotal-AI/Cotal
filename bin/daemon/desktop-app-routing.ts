@@ -8,7 +8,8 @@ import { installationOwner, installedDaemonIdentity, installedDaemonActivity, na
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { encode, type AgentAppApproval, type CancelResult, type DaemonResponse } from "./protocol.js";
 import { isCodexDeviceApproval } from "./agent-app-sign-in-elsewhere.js";
-import { APP_CHANGE_RUNNING, AppChangeRunning, withAppMutation } from "./agent-app-admission.js";
+import { APP_CHANGE_RUNNING, AppChangeRunning, appChangeRunning, withAppChange, withServiceChange } from "./agent-app-admission.js";
+import { cancelled } from "./cancelled.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
 
@@ -107,14 +108,17 @@ function replyFailure(code: string, message?: string, outcome?: string, appMutat
   return new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");
 }
 
-function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, progress: Progress): Promise<ServiceAppResult> {
+/** One request to the service. `signal` closes the connection, and the service then stops the change it runs for it. */
+function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, progress: Progress, signal?: AbortSignal): Promise<ServiceAppResult> {
   return new Promise((resolve, reject) => {
     const id = randomUUID();
     const finish = (error?: Error, result?: ServiceAppResult) => {
       clearTimeout(timeout);
+      signal?.removeEventListener("abort", stop);
       socket.destroy();
       if (error) reject(error); else resolve(result!);
     };
+    const stop = () => finish(cancelled());
     const lost = () => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service did not confirm the result. Choose Check again before trying again."));
     const timeout = setTimeout(lost, req.op === "agent-apps" ? 90_000 : 1050_000);
     let pending = "";
@@ -167,6 +171,8 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
     socket.once("error", lost);
     socket.once("end", lost);
     socket.once("close", lost);
+    if (signal?.aborted) return stop();
+    signal?.addEventListener("abort", stop, { once: true });
     socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, appVersion, ...req }));
   });
 }
@@ -224,48 +230,59 @@ async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "age
   const result = await exchange(current.socket, req, current.protocolVersion, progress);
   if (!req.refresh) return publicResult(result);
   if (result.serviceRefreshNeeded !== true) return { ...publicResult(result), serviceRefresh: { state: "refreshed" } };
-  // Acquire admission only if a verified daemon actually reports a pickup is needed.
-  let serviceRefresh: AgentAppResult["serviceRefresh"];
-  try {
-    serviceRefresh = await withAppMutation(target.paths, async () =>
-      (await pickup(target, await serviceInventory(target, true, current.generation), progress)) ?? { state: "refreshed" });
-  } catch (error) {
+  // Take the lock only if a verified daemon actually reports a pickup is needed, and never make a check wait for another change.
+  let picked: Pick<AgentAppResult, "serviceRefresh">;
+  try { picked = await withServiceChange(target.paths, () => pickUpApps(target, progress, current.generation), { waitMs: 0 }); }
+  catch (error) {
     if (error instanceof AppOwnerRefusal && error.serviceOwner) throw error;
-    serviceRefresh = { state: "pending", reason: "unconfirmed" };
+    picked = { serviceRefresh: { state: "pending", reason: "unconfirmed" } };
   }
-  return { ...publicResult(result), ...(serviceRefresh ? { serviceRefresh } : {}) };
+  return { ...publicResult(result), serviceRefresh: picked.serviceRefresh ?? { state: "refreshed" } };
 }
 
-async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "agent-app-install" }>, progress: Progress): Promise<AgentAppResult> {
-  // The installer runs in the bridge so admission survives the native service restart.
-  return withAppMutation(target.paths, async () => {
-    const selected = await route(target);
-    if (selected.management === "service") {
-      await exchange(selected.socket, { op: "agent-apps" }, selected.protocolVersion, () => {});
-      assertGeneration(target, selected.generation);
-    } else if (selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
-    const result = publicResult(await agentAppRequest(req, selected.management, progress, { paths: target.paths }));
-    try {
-      const current = selected.management === "service" ? selected.generation : await startedService(target);
-      if (!current) return result;
-      const serviceRefresh = await pickup(target, await serviceInventory(target, true, current), progress);
-      return { ...result, ...(serviceRefresh ? { serviceRefresh } : {}) };
-    } catch (error) {
-      return { ...result, serviceRefresh: { state: "pending", reason: "unconfirmed" },
-        ...(error instanceof AppOwnerRefusal && error.serviceOwner ? { serviceOwner: error.serviceOwner } : {}) };
-    }
-  });
+/** Let the service find new apps, under the service-change lock. The service has to restart for that, which would end another
+ *  app change it runs, so while one runs this only says that the pickup is still to do: the last change to finish does it. */
+async function pickUpApps(target: Target, progress: Progress, expected?: Generation): Promise<Pick<AgentAppResult, "serviceRefresh">> {
+  const inventory = await serviceInventory(target, true, expected);
+  if (inventory.result.serviceRefreshNeeded !== true) return {};
+  if (appChangeRunning(target.paths)) return { serviceRefresh: { state: "pending", reason: "apps-changing" } };
+  const serviceRefresh = await pickup(target, inventory, progress);
+  return serviceRefresh ? { serviceRefresh } : {};
 }
 
-async function startedService(target: Target): Promise<Generation | undefined> {
-  const current = await route(target);
-  if (current.management === "other-copy") throw new AppOwnerRefusal(current.management, current.serviceOwner);
-  if (current.management !== "service") return undefined;
-  current.socket.destroy();
-  return current.generation;
+/** Install in this process, whatever state the service is in. Only the pickup afterwards needs the service. */
+async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "agent-app-install" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
+  const result = await changeHere(target, req, progress, signal);
+  try {
+    return { ...result, ...await withServiceChange(target.paths, async () => {
+      const current = await route(target);
+      if (current.management === "local") return {};
+      if (current.management !== "service") throw new AppOwnerRefusal(current.management, current.serviceOwner);
+      current.socket.destroy();
+      return pickUpApps(target, progress);
+    }) };
+  } catch (error) {
+    return { ...result, serviceRefresh: { state: "pending", reason: "unconfirmed" },
+      ...(error instanceof AppOwnerRefusal && error.serviceOwner ? { serviceOwner: error.serviceOwner } : {}) };
+  }
 }
 
-export async function desktopAppRequest(target: Target, req: AgentAppRequest, progress: Progress): Promise<AgentAppResult> {
+/** Change one app in this process. */
+async function changeHere(target: Target, req: Exclude<AgentAppRequest, { op: "agent-apps" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
+  return await withAppChange(target.paths, req.name, async () => publicResult(await agentAppRequest(req, "local", progress, {
+    paths: target.paths, signal,
+    runningAgents: async () => {
+      const reply = await queryDaemon({ paths: target.paths, peerUid: target.peerUid, peerPid: target.peerPid, timeoutMs: 20_000 })
+        .catch((error: unknown) => error instanceof EndpointRefusal && error.code === "NOT_RUNNING" ? "stopped" as const : undefined);
+      if (reply === "stopped") return 0;
+      const inventory = reply?.ok ? reply.result.agents : undefined;
+      return inventory ? runningAgentCount(inventory, req.name) : undefined;
+    },
+  })), signal);
+}
+
+/** `signal` stops the change: its installer or sign-in ends, and the answer is a refusal with native code CANCELLED. */
+export async function desktopAppRequest(target: Target, req: AgentAppRequest, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
   if (req.op === "agent-apps") {
     try { return await listApps(target, req, progress); }
     catch (error) {
@@ -273,50 +290,20 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
       throw error;
     }
   }
-  if (req.op === "agent-app-install") return installApp(target, req, progress);
-  if (req.op === "agent-app-update" || req.op === "agent-app-remove") {
-    const selected = await route(target);
-    if (selected.management === "service") {
-      assertGeneration(target, selected.generation);
-      return publicResult(await exchange(selected.socket, req, selected.protocolVersion, progress));
-    }
-    if (selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
-    return withAppMutation(target.paths, async () => {
-      const admitted = await route(target);
-      if (admitted.management !== "local") {
-        if (admitted.management === "service") admitted.socket.destroy();
-        throw new AppOwnerRefusal("checking");
-      }
-      return publicResult(await agentAppRequest(req, "local", progress, {
-        paths: target.paths,
-        runningAgents: async () => {
-          const reply = await queryDaemon({ paths: target.paths, peerUid: target.peerUid, peerPid: target.peerPid, timeoutMs: 20_000 }).catch(() => undefined);
-          if (!reply?.ok) return undefined;
-          const inventory = reply.result.agents;
-          return inventory ? runningAgentCount(inventory, req.name) : undefined;
-        },
-      }));
-    });
-  }
+  if (req.op === "agent-app-install") return installApp(target, req, progress, signal);
   const selected = await route(target);
-  // Service sign-in acquires admission inside the service. Never replay it after a lost reply.
+  // A verified service runs the change and takes the app's lock itself. Its request is never sent again after a lost reply.
+  // A service that did not take the request changed nothing, and in every other state of the service there is none to ask.
   if (selected.management === "service") {
     try {
-      await serviceInventory(target, false, selected.generation);
-      return publicResult(await exchange(selected.socket, req, selected.protocolVersion, progress));
+      if (req.op === "agent-app-update" || req.op === "agent-app-remove") assertGeneration(target, selected.generation);
+      else await serviceInventory(target, false, selected.generation);
+      return publicResult(await exchange(selected.socket, req, selected.protocolVersion, progress, signal));
+    } catch (error) {
+      if (!(error instanceof AppOwnerRefusal) || req.op === "agent-app-sign-in" && req.elsewhere) throw error;
     } finally { selected.socket.destroy(); }
   }
-  if (selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
-  return withAppMutation(target.paths, async () => {
-    // Revalidate after admission. The app gate, not the lifetime lock, covers the maker process.
-    const admitted = await route(target);
-    if (admitted.management === "service") {
-      admitted.socket.destroy();
-      throw new AppOwnerRefusal("checking");
-    }
-    if (admitted.management !== "local") throw new AppOwnerRefusal(admitted.management, admitted.serviceOwner);
-    return publicResult(await agentAppRequest(req, "local", progress));
-  });
+  return changeHere(target, req, progress, signal);
 }
 
 /** Cancel a service sign-in by the attempt it named. The answer is the service's own, and only a cancel the service answers

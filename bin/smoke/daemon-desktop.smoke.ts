@@ -149,8 +149,8 @@ try {
     const refused = JSON.parse(await readLine(appPeer, 5000));
     check("the daemon socket never runs an installer directly", refused.ok === false && refused.error.code === "UNKNOWN_OP");
   } finally { appPeer.destroy(); }
-  const refusedApp = await request({ op: "agent-app-install", name: "claude" });
-  check("the actual Desktop bridge refuses install against a foreground daemon without native provenance", refusedApp.ok === false && refusedApp.error.code === "LIFECYCLE_BLOCKED" && refusedApp.error.native?.code === "APP_FOREGROUND");
+  const foregroundApps = await request({ op: "agent-apps" });
+  check("the actual Desktop bridge names a foreground daemon without native provenance", foregroundApps.ok === true && foregroundApps.result.management === "foreground");
   const status = await request({ op: "status" });
   check("kernel-authenticated bridge reaches the actual daemon pid", status.ok === true && status.result.pid === process.pid);
   check("local readiness is explicit", status.result.state === "ready");

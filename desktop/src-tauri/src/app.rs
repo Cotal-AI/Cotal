@@ -1,4 +1,4 @@
-use crate::{browser_url, daemon_env_key, request_slots::{admit, RequestSlots}, DesktopRequest, NODE_SIDECAR};
+use crate::{browser_url, daemon_env_key, request_slots::{admit, RequestSlots}, running_requests::{self, RunningRequests, Stop}, DesktopRequest, NODE_SIDECAR};
 use crate::native_presence;
 use crate::first_paint::{FirstPaint, ShowAction};
 use serde_json::Value;
@@ -125,25 +125,38 @@ pub(crate) fn stop_watch(app: &AppHandle) {
     }
 }
 
+/// `id` is the window's own number for this request, which `cancel_request` names.
 #[tauri::command]
 async fn daemon_request(
     app: AppHandle,
     slots: tauri::State<'_, RequestSlots>,
+    running: tauri::State<'_, RunningRequests>,
     request: DesktopRequest,
+    id: Option<u32>,
     on_event: Channel<Value>,
 ) -> Result<Value, String> {
-    let admitted = admit(&slots, &app.state::<crate::app_activity::Activity>(), &request).await.map_err(|error| error.to_string())?;
+    let mut stop = running.begin(id)?;
+    let activity = app.state::<crate::app_activity::Activity>();
+    let admitted = {
+        let admit = std::pin::pin!(admit(&slots, &activity, &request));
+        let Some(admitted) = running_requests::unless_stopped(admit, &mut stop).await else { return Ok(running_requests::stopped()) };
+        admitted.map_err(|error| error.to_string())?
+    };
     #[cfg(windows)]
     if crate::app_activity::cancellable_read(&request) && admitted.activity.as_ref().is_err_and(|error| error == crate::app_activity::REPLACING) {
         return Ok(cancelled_read());
     }
     let activity = admitted.activity?;
-    run_held(&app, request, Some(on_event), activity).await
+    run_held(&app, request, Some(on_event), activity, stop).await
 }
+
+/// Stop a request the person started. Whether it was still running is the answer; the request itself says how it ended.
+#[tauri::command]
+fn cancel_request(running: tauri::State<'_, RunningRequests>, id: u32) -> bool { running.stop(id) }
 
 /// Runs a request whose slot the caller holds. The caller takes the slot first, so a request that waits for one is
 /// not yet counted as running and its own time limit starts only once it has one.
-pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event: Option<Channel<Value>>, _activity: Option<crate::app_activity::Request>) -> Result<Value, String> {
+pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event: Option<Channel<Value>>, _activity: Option<crate::app_activity::Request>, mut stop: Stop) -> Result<Value, String> {
     let is_watch = request.is_watch();
     request.validate()?;
     #[cfg(target_os = "linux")]
@@ -162,6 +175,7 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
         _ => "other",
     };
     let seconds = request.timeout_seconds();
+    let stops_itself = request.stops_itself();
     let runtime = app
         .path()
         .resource_dir()
@@ -409,9 +423,9 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
             if cancelled.as_mut().poll(cx).is_ready() { return Poll::Ready(Ok(cancelled_read())); }
             receive.as_mut().poll(cx)
         }).await
-    } else { receive.await };
+    } else { running_requests::until_stopped(receive, &mut stop, stops_itself, |line| child.as_mut().is_some_and(|child| child.write(line).is_ok())).await };
     #[cfg(not(windows))]
-    let frame = receive.await;
+    let frame = running_requests::until_stopped(receive, &mut stop, stops_itself, |line| child.as_mut().is_some_and(|child| child.write(line).is_ok())).await;
     if let Some(c) = child.take() {
         let _ = c.kill();
     } else if is_watch {
@@ -599,6 +613,7 @@ pub fn run() {
             if !args.iter().any(|arg| arg == "--background") { show(app); }
         }))
         .manage(RequestSlots::new(4))
+        .manage(RunningRequests::default())
         .manage(PaintState(std::sync::Mutex::new(FirstPaint::default())))
         .manage(ActiveWatch(std::sync::Mutex::new(None)))
         .manage(crate::app_activity::Activity::default())
@@ -608,6 +623,7 @@ pub fn run() {
         .plugin(autostart.build())
         .invoke_handler(tauri::generate_handler![
             daemon_request,
+            cancel_request,
             app_platform,
             app_version,
             open_browser,
