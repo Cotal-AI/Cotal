@@ -142,10 +142,11 @@ check("control: the build holds every daemon module a repeated command must not 
 // The binary itself has to load each package's rows. The comparison below only says that these hold them all.
 const REPEATED_LOADS = ["/cli/dist/repeated.js", "/auth/dist/provider.js", ...["manager", "delivery", "auth"].map((name) => `/${name}/dist/service-adapter.js`)];
 const repeatedAbsent = [...CLI_SURFACE.filter((tail) => !tail.endsWith("/service-presets.js")), ...Object.values(SURFACES).filter((tail) => tail !== SURFACES.unit), ...DAEMON_MODULES];
-for (const word of ["who", "ps", "send", "history", "h", "whoami", "stop", "input"]) {
+const aliases: Record<string, string> = { h: "history", s: "status" };
+for (const word of ["who", "ps", "send", "history", "h", "whoami", "stop", "input", "status", "s"]) {
   const r = loads(word);
   check(`${word} resolves its own command with the auth provider, without the command surface or a listed daemon module`,
-    r.status !== 0 && r.stderr.includes("Unknown option '--not-an-option'") && r.stderr.includes(`cotal ${word === "h" ? "history" : word}`)
+    r.status !== 0 && r.stderr.includes("Unknown option '--not-an-option'") && r.stderr.includes(`cotal ${aliases[word] ?? word}`)
       && REPEATED_LOADS.every((tail) => has(r.loaded, tail)) && !repeatedAbsent.some((tail) => has(r.loaded, tail))
       && r.loaded.length < whole.loaded.length,
     { status: r.status, stderr: r.stderr.slice(0, 300), loaded: r.loaded.length, whole: whole.loaded.length, extra: repeatedAbsent.filter((tail) => has(r.loaded, tail)) });
