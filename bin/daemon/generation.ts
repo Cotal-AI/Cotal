@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, executionIdentity, extensionProvides, hasCurrentConnectorSelection, installationWriter, installedExtensionVersion, isReleaseExtension, isWorkflowUpdateWait, linuxUpdateActivationFenced, loadExtensionsManifest, logicalExecutionEntry, readUpdateRecovery, recordUpdateActivation, recoveryDisposition, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { ManagerStartupError } from "./manager-start-failure.js";
 import { windowsActivationDeferral, windowsActivationDeferred } from "./update-windows-result.js";
 import { daemonCommandCopy } from "./guidance.js";
@@ -105,7 +106,7 @@ async function reconcileInstalledGeneration(): Promise<void> {
 }
 
 /** Repair this home's connector setup with the daemon's own installed CLI: the same repair
- *  `cotal ext seed --repair` runs, with no terminal. Any failure names the CLI's own last line. */
+ *  `cotal ext seed --repair` runs, with no terminal. Any failure names the CLI's own refusal and its next step. */
 export async function repairInstalledConnectors(version: string): Promise<void> {
   assertUpdateFinished();
   const installed = installedGenerationVersion();
@@ -113,13 +114,25 @@ export async function repairInstalledConnectors(version: string): Promise<void> 
   await runInstalledSeed(["--repair"], "connector repair failed");
 }
 
+/** The CLI's refusal as one line: its last message and, when it printed one, the next step below it. A
+ *  service without a UTF-8 locale gets the step's arrow in ASCII, and one with FORCE_COLOR gets colors. */
+export function refusalLine(stderr: string): string | undefined {
+  const lines = stripVTControlCharacters(stderr).trim().split(/\r?\n/).map((line) => line.trim());
+  const step = /^(?:↳|->) (.*)$/.exec(lines.at(-1) ?? "")?.[1];
+  if (step !== undefined) lines.pop();
+  return [lines.at(-1), step && `Next: ${step}`].filter(Boolean).join(". ") || undefined;
+}
+
+/** The end of the CLI's output to keep: room for a refusal and a next step that both name a long path. */
+const MAX_SEED_OUTPUT = 16_384;
+
 async function runInstalledSeed(flags: readonly string[], failure: string): Promise<void> {
   const file = packageFile();
   await new Promise<void>((resolve, reject) => {
     const child = spawn(process.execPath, [join(dirname(file), "dist", "cotal.js"), "ext", "seed", ...flags], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "ignore", "pipe", "ipc"], windowsHide: true });
     let error = "";
     child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => { error = (error + chunk).slice(-1500); });
+    child.stderr?.on("data", (chunk: string) => { error = (error + chunk).slice(-MAX_SEED_OUTPUT); });
     // A cold home reconciles every built-in before Manager readiness is bounded.
     const timeoutMs = 10 * 60_000;
     let timedOut = false;
@@ -130,7 +143,7 @@ async function runInstalledSeed(flags: readonly string[], failure: string): Prom
       if (code === 0) resolve();
       else {
         const cause = timedOut ? `timed out after ${timeoutMs}ms, signal ${signal ?? "unknown"}` : signal ? `signal ${signal}` : `exit ${code}`;
-        const detail = error.trim().split(/\r?\n/).at(-1)?.replace(/\s+/g, " ").trim();
+        const detail = refusalLine(error);
         reject(new Error(`${failure} (${cause})${detail ? `: ${detail}` : ""}`));
       }
     });

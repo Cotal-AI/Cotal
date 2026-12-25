@@ -72,7 +72,7 @@ import { readStamp } from "./seed/authority.js";
 import { seedGeneration } from "./seed/paths.js";
 import { deferSeedToLaunch } from "./seed/launch.js";
 import { isLocalManagedLaunch, localUpLaunch } from "./seed/local-launch.js";
-import { isAuthenticSeedChild, readCursor, reconcileLockActive, recoveryPending, seedChildStatus } from "./seed/lock.js";
+import { readCursor, reconcileLockActive, recoveryPending, seedChildStatus } from "./seed/lock.js";
 import { printHelpPath, printEntry } from "./help.js";
 import { historySetupFailureRecords, membershipSetupFailureRecords, watchSetupFailureRecords } from "./lib/stream-setup-failure.js";
 import { HISTORY_LIMIT_FLAGS } from "./commands/history-limit.js";
@@ -301,9 +301,7 @@ async function extSeedGate(extCmd: Command | undefined, words: string[], configF
  * first-command `ext add` still seeds, and the first command after an upgrade refreshes what is
  * installed), EXCEPT help, version, completion, a read its command declares and the cases below. A
  * read never repairs as a hidden prelude. `name` is the canonical command, `cmd` the command when it
- * resolved, and `sub` its first positional; an AUTHENTIC seed CHILD is an `ext add` whose
- * `COTAL_EXT_SEEDING` nonce + parent PID match the live reconcile lock (a forged marker no longer
- * skips, so it can't bypass the recursive-reconcile guard or the lock).
+ * resolved, and `sub` its first positional.
  */
 function skipsSeed(name: string, sub: string | undefined, argv: readonly string[], cmd?: Command, parsed?: ParsedArgs): boolean {
   const values = parsed?.values;
@@ -346,7 +344,6 @@ function skipsSeed(name: string, sub: string | undefined, argv: readonly string[
   if (process.env.COTAL_SKIP_CONNECTOR_SEED === "1") return true;
   if (name === "ext" && sub === "seed") return true; // the explicit maintenance command self-reconciles
   if (name === "ext" && sub === "remove" && extRemoveKeepsSeed(parsed?.positionals[1])) return true;
-  if (name === "ext" && sub === "add" && isAuthenticSeedChild()) return true; // a seed child must not recurse
   // `agent-bearer` is machine-facing: a spawned seat execs it on EVERY bearer refresh to read one 0600
   // token file, exchange it, print the bearer and exit. It must not depend on or mutate the
   // operator-global store — a newer store generation refused the boot before the token was ever read
@@ -393,7 +390,10 @@ function seedRefusal(error: unknown): void {
   if (error instanceof SeedChildFailure && error.lines.length > 1) {
     stderrLine("✗ ", error.summary, c.red);
     for (const line of error.lines) stderrLine("  ", line, c.red);
-  } else stderrLine("✗ ", error instanceof Error ? error.message : String(error), c.red);
+    return;
+  }
+  stderrLine("✗ ", error instanceof Error ? error.message : String(error), c.red);
+  if (isCommandFailure(error) && error.remedy) stderrLine("  ↳ ", error.remedy, c.dim);
 }
 
 /** Whether the invocation is a mode its command declares as a read ({@link Command.reads}). */

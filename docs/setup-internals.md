@@ -360,8 +360,8 @@ tsx, a re-exec would run that file again with a subcommand it ignores. A file th
 on load would then spawn its own successor (#1629).
 
 The auth, manager, and delivery starters call `selfArgv()` before they touch a pidfile or a log.
-`seedOne` calls it before it writes its cursor, stages a payload, or writes its child marker. A
-refusal on those paths then leaves none of them behind.
+The connector seed calls it before it writes its cursor or stages a payload. A refusal on those paths
+then leaves none of them behind.
 
 ### An npx run offers a global install
 
@@ -385,8 +385,8 @@ The binary does not static-import the first-party connectors (`claude`, `opencod
 `hermes`, `jcode`, `pi`). The composition root (`bin/cotal.ts`) registers no connector. A connector
 self-registers only when imported, and the CLI imports it only once it is installed.
 
-The CLI seeds the connectors before the first command of each boot that is not a read. It uses the
-same `cotal ext add` path a third party uses, so the connectors are ordinary extensions you can
+The CLI seeds the connectors before the first command of each boot that is not a read. It installs
+them through the same code as `cotal ext add`, so the connectors are ordinary extensions you can
 `cotal ext remove`. The first `cotal ext remove` on a machine that has not seeded still seeds,
 because that command is what installs the built-ins. Once a seed has failed and no installer is
 still writing, `cotal ext remove` leaves that seed alone, so taking the recorded extension out is
@@ -448,9 +448,9 @@ After reconciliation, garbage collection removes older generations only when no 
 references them. It makes those generations' directories owner-writable before removal, including
 read-only staging trees left by an older failed seed.
 
-`ext add` passes the physical paths of the seed payload and the extensions folder to npm with
+The seed passes the physical paths of the seed payloads and the extensions folder to npm with
 `--install-links`. This keeps the lock valid when the config folder is a symlink and a later write
-replaces the selected copy. `ext add` then junction-links each `@cotal-ai/*` peer to the binary's own
+replaces the selected copy. It then junction-links each `@cotal-ai/*` peer to the binary's own
 copy, and relinks the peers of every other installed package. It skips a recorded package whose
 directory is gone, with a warning.
 
@@ -598,8 +598,15 @@ inspection does not invoke `ps`. Each inspection reads the owner record once and
 with the observed inode. Reclaim checks both again under its sentinel before it removes the lock
 file it judged.
 
-The reconcile journals a crash cursor before each connector mutation. A verify pass installs the
-built-ins and the optional extensions together, into one stage, and promotes that stage once.
+The reconcile journals a crash cursor before it stages a payload and before it installs. The cursor names
+every package of the set, so a repair after a crash refreshes all of them, also when an earlier repair
+stopped partway. Every mode
+installs the built-ins it has to replace as one set: one npm run into a stage beside the installed
+extensions, then one process that runs this CLI again and checks each built-in in turn. For each it
+checks the package npm recorded, its version, its entry file, its peer dependencies and shared peer
+links, what it registers, and that no other installed extension provides the same name. The stage
+replaces the installed extensions only when every built-in passed. A verify pass adds the optional
+extensions to the same set and checks each of them in a process of its own.
 A missing first-party operator package does not void the proof of a built-in that is already
 identical. The check still includes hoisted dependencies. If only the operator reinstall fails,
 `cotal update` names the package, exits non-zero and leaves no seed cursor. If the same update
@@ -622,21 +629,20 @@ records under both locks. When those records identify an interrupted first insta
 installer is active or ambiguous, setup uses the same verified reinstall as `cotal ext seed
 --repair`. A missing generation stamp alone is not enough.
 When reconcile cannot establish safe recovery, it keeps the cursor and reports the repair command.
-A SIGTERM to the seed command lets the current transaction finish, then stops
-before another starts. If an ordinary install verified, cancellation clears the cursor without
-stamping the generation, so a plain retry can finish seeding.
+A SIGINT or SIGTERM before the seed replaces the built-ins leaves the installed extensions as they
+were. On Linux it also stops npm. A signal that reaches only the seed while the
+check runs is handled when the check ends. An ordinary seed then clears its cursor, so a plain retry can
+finish seeding. A command that seeds first ends the same way and does not start.
+`cotal up` seeds within its start. It gets the signal once the seed has stopped, and then stops as it does
+at any other moment of the start.
 
-A bare environment flag does not authenticate a seed child. Each seed child carries the live lock's
-nonce and the parent PID. It also records a liveness marker, so a repair after a crash refuses to
-race an orphaned installer. A pending marker belongs to a running reconcile only while the
+Earlier releases installed each connector in a child process, which recorded a liveness marker.
+The seed no longer starts such a child, but it still reads the marker, because one of an older release
+can still be installing. A pending marker belongs to a running reconcile only while the
 process-pinned reconcile lock matches its parent PID and nonce. Once that custody ends, recovery
 waits out a ten-second publication grace from the marker's timestamp, then reads the marker again.
-An already-authenticated child can publish its live PID during that grace. A child whose pending
-marker was cleared or replaced refuses before any mutation. A later child cannot authenticate
-against the dead parent's lock and takes the ordinary extension mutation lock instead.
 The next update, repair, or startup clears a stale pending marker, reports recovery in one line,
-and repairs the interrupted connector. This also recovers markers written by released versions on
-all platforms, without inspecting unrelated processes. A live child still blocks by PID and process
-start token. A corrupt marker still refuses.
+and repairs the interrupted connector, without inspecting unrelated processes. A live child still
+blocks by PID and process start token. A corrupt marker still refuses.
 `ext seed --reset` quarantines corrupt manifest and authority state, then
 rebuilds. See [`cotal ext` in the CLI reference](cli-installation.mdx#ext) for the operator-facing flags.
