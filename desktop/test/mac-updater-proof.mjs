@@ -439,7 +439,7 @@ try {
     const nodes = (await ax('dump')).nodes;
     return { description: nodes.find(item => item.id === 'connection-description')?.text, applied: nodes.find(item => item.id === 'applied-update')?.text, installing: nodes.some(item => item.text.startsWith('Installing Cotal')) };
   };
-  // A check that answers "current" retires a failed record (main.ts), so the feed stays in its publication gap for these launches.
+  // A check that answers "current" retires a failed record (state/updates.ts), so the feed stays in its publication gap for these launches.
   mode = 'publication';
   for (const [target, expected] of [['0.164.9', 'Updated to Cotal 0.164.9.'], ['0.164.10', "Cotal 0.164.10 couldn't finish installing."], ['0.164.7', undefined]]) {
     await unfinished(target);

@@ -1,0 +1,165 @@
+/** The app around the window, played by a test. The window's own state runs as shipped; only the native side is a stand-in. */
+import type { TestContext } from "node:test";
+import type { Native } from "../src/lib/native.ts";
+import type { Frame, Request } from "../src/model.ts";
+import { App } from "../src/state/app.ts";
+
+export const NOW = 1_800_000_000_000;
+export const CLOUD = "https://cotal.cloud/api/auth";
+export const VERSION = "0.230.0";
+
+type RefusalBody = NonNullable<Frame["error"]>;
+/** An answer that refuses. */
+export class Refused { constructor(readonly error: RefusalBody) {} }
+export const refused = (code: string, more: Omit<RefusalBody, "code"> = {}): Refused => new Refused({ code, ...more });
+
+type Result = Record<string, unknown>;
+/** `undefined` leaves the request open until the test answers it. */
+type Answer = Result | Refused | undefined;
+type Reply = Answer | ((body: Request) => Answer);
+
+/** One request to the background service. */
+export class Asked {
+  answered = false;
+  /** The person stopped it, and the app was told. */
+  stopped = false;
+  readonly frame: Promise<Frame>;
+  private settle!: (frame: Frame) => void;
+  constructor(readonly id: number, readonly body: Request, private readonly send: (frame: Frame) => void) {
+    this.frame = new Promise(resolve => { this.settle = resolve; });
+  }
+  tell(frame: Omit<Frame, "v">): void { this.send({ v: 1, ...frame }); }
+  answer(result: Result | Refused = {}): void {
+    this.answered = true;
+    this.settle(result instanceof Refused ? { v: 1, event: "result", ok: false, error: result.error } : { v: 1, event: "result", ok: true, result });
+  }
+}
+
+/** What the app answers for a request the person stopped before it had an answer (running_requests.rs). */
+const STOPPED = refused("USAGE_INVALID", { message: "You stopped this.", native: { code: "CANCELLED" } });
+
+export class Stage implements Native {
+  readonly asked: Asked[] = [];
+  readonly invoked: { command: string; args: Record<string, unknown> }[] = [];
+  /** What the background service answers, by request. */
+  readonly replies: Record<string, Reply> = {
+    about: { version: VERSION, machine: "studio", platform: "darwin", arch: "arm64", memoryBytes: 36 * 1024 ** 3 },
+    "command-line": { launchers: [] },
+    spaces: { spaces: [] },
+    "agent-apps": { management: "service", apps: [] },
+    "update-policy": { auto: true, notify: true },
+    "update-latest": { version: VERSION, checkedAt: NOW },
+    "update-release": { assets: [] },
+    service: { availability: "running", version: VERSION, kind: "app", own: true, identityKnown: true, agents: [], lines: [] },
+    "repair-plan": { digest: "0".repeat(64), steps: [] },
+  };
+  /** What the app itself answers, by command. An `Error` refuses. */
+  readonly commands: Record<string, (args: Record<string, unknown>) => unknown> = {
+    app_platform: () => "darwin",
+    app_version: () => VERSION,
+    prepare_command_line: () => null,
+    take_command_line_note: () => false,
+    take_relocated_setup: () => null,
+    linux_package_format: () => "deb",
+    desktop_presence: () => ({ loginEnabled: true, relocationOffer: false, pinOffer: false, pinMessage: "" }),
+    app_update_check: () => ({ phase: "current", checkedAt: NOW }),
+    app_update_receipt: () => null,
+    app_update_service_record: () => null,
+  };
+  /** The links that opened the app. */
+  opened: string[] = [];
+  private readonly listeners = new Map<string, (payload: never) => void>();
+  private link: (urls: string[]) => void = () => {};
+  readonly app: App;
+
+  constructor(private readonly context: TestContext, public status: Result | Refused = working()) { this.app = new App(this); }
+
+  // The native side -----------------------------------------------------------------------------------------------------------------
+
+  async invoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+    if (command === "daemon_request") return this.request(args as never) as Promise<T>;
+    if (command === "cancel_request") return this.stop(Number(args.id)) as T;
+    this.invoked.push({ command, args });
+    const answer = this.commands[command]?.(args) ?? null;
+    if (answer instanceof Error) throw answer;
+    return answer as T;
+  }
+  channel<T>(onMessage: (message: T) => void): unknown { return onMessage; }
+  async listen<T>(event: string, handler: (payload: T) => void): Promise<void> { this.listeners.set(event, handler as never); }
+  async links(handler: (urls: string[]) => void): Promise<string[]> { this.link = handler; return this.opened; }
+
+  private request({ request, id, onEvent }: { request: Request; id: number; onEvent: (frame: Frame) => void }): Promise<Frame> {
+    const asked = new Asked(id, request, onEvent);
+    this.asked.push(asked);
+    if (request.op === "status-watch" && this.replies["status-watch"] === undefined && !(this.status instanceof Refused)) asked.tell({ event: "status", result: this.status });
+    else {
+      const reply = ["status", "status-watch"].includes(request.op) && !(request.op in this.replies) ? this.status : this.replyTo(request);
+      if (reply !== undefined) asked.answer(reply);
+    }
+    return asked.frame;
+  }
+  private replyTo(request: Request): Answer { const reply = this.replies[request.op]; return typeof reply === "function" ? reply(request) : reply; }
+
+  private stop(id: number): boolean {
+    const asked = this.asked.find(item => item.id === id);
+    if (!asked || asked.answered || asked.stopped) return false;
+    asked.stopped = true;
+    asked.answer(STOPPED);
+    return true;
+  }
+
+  // What a test does with it --------------------------------------------------------------------------------------------------------
+
+  /** The background service says how it is now, by itself. */
+  async say(status: Result): Promise<void> {
+    this.status = status;
+    this.last("status-watch").tell({ event: "status", result: status });
+    await settle();
+  }
+  async emit(event: string, payload?: unknown): Promise<void> { this.listeners.get(event)?.(payload as never); await settle(); }
+  async open(...urls: string[]): Promise<void> { this.link(urls); await settle(); }
+  /** Moves the clock, and lets what was waiting for it go on. */
+  async pass(ms: number): Promise<void> { this.context.mock.timers.tick(ms); await settle(); }
+
+  sent(op: string): Request[] { return this.asked.filter(item => item.body.op === op).map(item => item.body); }
+  last(op: string): Asked {
+    const asked = [...this.asked].reverse().find(item => item.body.op === op);
+    if (!asked) throw new Error(`Nothing asked for ${op}.`);
+    return asked;
+  }
+  called(command: string): Record<string, unknown>[] { return this.invoked.filter(item => item.command === command).map(item => item.args); }
+  /** What a row shows: whether something runs on it, and how the last thing ended. */
+  state(key: string): string | undefined { return this.app.operations.of(key)?.state; }
+}
+
+/** Lets everything that waits for an answer, and not for the clock, go on. */
+export async function settle(): Promise<void> { for (let i = 0; i < 40; i++) await new Promise(resolve => setImmediate(resolve)); }
+
+/** A window whose clock stands still unless the test moves it. */
+export function stage(context: TestContext, status?: Result | Refused): Stage {
+  context.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: NOW });
+  return new Stage(context, status);
+}
+
+/** The same, opened, with everything read once. */
+export async function started(context: TestContext, status?: Result | Refused, prepare?: (stage: Stage) => void): Promise<Stage> {
+  const it = stage(context, status);
+  prepare?.(it);
+  await it.app.start();
+  await settle();
+  return it;
+}
+
+// How a background service answers ---------------------------------------------------------------------------------------------------
+
+export const connected = (space: string, more: Result = {}): Result => ({ space, desired: true, observed: "connected", ...more });
+export const account = (spaces: Result[] = [], more: Result = {}): Result => ({ idpUrl: CLOUD, label: "ada@example.com", mode: "account", hostSupport: "supported", spaces, ...more });
+export const host = (space: string, more: Result = {}): Result => ({ space, state: "answering", instanceId: `host-${space}`, connectors: [{ agent: "claude", state: "available" }], ...more });
+export const listed = (space: string, label = space, idp = CLOUD): Result => ({ space, label, idp, mode: "user", kind: "team", catalogId: `catalog-${space}` });
+export const agent = (name: string, more: Result = {}): Result => ({ name, lifecycleUid: `uid-${name}`, application: "claude-code", cwd: "/work", startedAt: "2026-12-24T09:00:00.000Z", state: "running", ...more });
+export const seats = (space: string, ...agents: Result[]): Result => ({ space, state: "read", agents });
+/** A service that serves one space and runs no agent. */
+export const working = (more: Result = {}): Result => ({ state: "ready", version: VERSION, account: account([connected("acme")]), managers: [host("acme")], agents: [seats("acme")], ...more });
+export const nothingSetUp = (): Refused => refused("NOT_RUNNING", { message: "No service.", detail: { installed: false } });
+export const stoppedByYou = (): Refused => refused("NOT_RUNNING", { message: "Stopped.", detail: { installed: true, stopped: "by-you", account: { idpUrl: CLOUD, label: "ada@example.com" } } });
+export const silent = (): Refused => refused("NOT_ANSWERING", { message: "It did not answer." });

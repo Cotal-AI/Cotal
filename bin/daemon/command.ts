@@ -778,11 +778,12 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   const target = { space };
   const warnings = setupAutostartWarnings(paths, home, r.unit, target);
   writeResult(presentation, { command: "daemon setup", target, result: r, warnings }, () => ({ sections: [
-    { title: r.manager?.state === "answering" ? "Ready to launch" : "Connected", blocks: [
+    { title: r.launchReady ? "Ready to launch" : "Connected", blocks: [
       { kind: "fields", rows: [["Space", r.space], ...(r.manager?.instanceId ? [["Manager instance", r.manager.instanceId] as [string, string]] : []), ...(r.instanceId ? [["Instance", r.instanceId] as [string, string]] : []), ...(r.unit ? [["Unit", r.unit] as [string, string]] : [])] },
       { kind: "lines", lines: [
         ...r.steps.map((s) => ({ text: `${s.step}: ${s.outcome}`, tone: "hint" as const })),
-        ...(r.manager ? [{ text: `Agents can now be launched on this computer from space ${r.space} through Manager instance ${r.manager.instanceId}.`, tone: "hint" as const }, { text: `Machine service: ${r.state}.`, tone: "hint" as const }] : []),
+        ...(r.manager ? [{ text: r.launchReady ? `Agents can now be launched on this computer from space ${r.space} through Manager instance ${r.manager.instanceId}.`
+          : `Agents can't be launched on this computer yet: ${r.steps.find(s => s.step === "applications")?.detail ?? r.manager.reason ?? "no agent app is available"}.`, tone: "hint" as const }, { text: `Machine service: ${r.state}.`, tone: "hint" as const }] : []),
         { text: `${warnings.length ? "" : "The daemon runs as a user service, restarts on its own and reconnects after a restart. "}Read it with ${codeSpan(daemonCommandCopy("service-status", home, [["--space", space]]))}, and close the connection with ${codeSpan(daemonCommandCopy("service-disconnect", home, [["--space", space]]))}.`, tone: "hint" as const },
       ] },
     ] },

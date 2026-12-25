@@ -1,17 +1,3 @@
-import { isCotalCloudIdp } from "./model";
-
-export interface UpdateStatus {
-  channel?: "desktop" | "npm";
-  current: string;
-  latest?: string;
-  lastCheck?: string;
-  lastResult: string;
-  checkFailed?: true;
-  installResult?: { kind: "retry" | "stopped" | "setup-incomplete"; version: string };
-  automatic: boolean;
-  notify?: boolean;
-}
-
 export interface ReleaseCheck {
   version?: string;
   failure?: string;
@@ -23,12 +9,6 @@ export function lastChecked(value: string | undefined, now = new Date()): string
   const date = new Date(value);
   const time = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(date);
   return date.toDateString() === now.toDateString() ? `Last checked today at ${time}` : `Last checked ${new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(date)} at ${time}`;
-}
-
-export function accountHost(provider: string | undefined): string {
-  if (!provider) return "No account selected";
-  const host = new URL(provider).host;
-  return isCotalCloudIdp(provider) ? `Cotal Cloud, ${host}` : host;
 }
 
 const repository = "https://github.com/Cotal-AI/Cotal";
@@ -66,45 +46,10 @@ export function installerLink(version: string, platform: string, arch: string, a
   return asset ? { url: asset.url, label: "Download update", available: true } : { url: page, label: "Open release page", available: false };
 }
 
-export function updateNotice(status: Pick<UpdateStatus, "channel" | "notify" | "latest"> | undefined, appVersion: string, dismissed?: string): string | undefined {
-  return status?.channel === "desktop" && status.notify !== false && newerVersion(status.latest, appVersion) && status.latest !== dismissed ? status.latest : undefined;
-}
-
-export function updatePolicy(channel: UpdateStatus["channel"], platform: string, appConfigured = false): { label: string; description: string } {
-  if (appConfigured) return { label: "Install updates automatically", description: "Cotal downloads verified desktop updates when automatic updates are on. Installation waits until it can run safely." };
-  if (channel === "desktop") return { label: "Notify me about updates", description: "Cotal tells you here when a new version is out. Installing it updates the app and its background service." };
-  if (channel === "npm" && platform === "linux") return { label: "Install updates automatically", description: "The background service updates itself for Linux npm installs. This does not replace a desktop app bundle." };
-  return { label: "Notify me about updates", description: "Automatic installation is unavailable for this installation. Install a new version yourself." };
-}
-
 /** A check failure is shown beside Check now, even when a known installer is still available. */
 export function releaseUpdateRow(release: ReleaseCheck, current: string, offered: string | undefined): { summary: string; lastCheck: string } {
   return {
     summary: newerVersion(offered, current) ? `Version ${offered} is available.` : release.failure ? "The update check failed." : "You are up to date.",
     lastCheck: release.failure ?? lastChecked(new Date(release.checkedAt).toISOString()),
   };
-}
-
-export function updateSummary(status: UpdateStatus | undefined, current: string): string {
-  if (!status) return "Update information is unavailable.";
-  const install = daemonInstallResult(status);
-  if (install?.kind === "setup-incomplete") return `Cotal ${install.version} is installed, but setup didn't finish. Choose Repair to check the background service.`;
-  if (install?.kind === "stopped") return `Cotal couldn't install version ${install.version} automatically and won't try this version again. Open the release page to install it yourself.`;
-  if (install?.kind === "retry") return `Cotal couldn't install version ${install.version} automatically. It will try again.`;
-  if (newerVersion(status.latest, current)) return `Version ${status.latest} is available.`;
-  // An older service only has the text a failed npm read leaves behind.
-  if (status.checkFailed || ["registry latest unavailable", "registry check unavailable", "check failed"].includes(status.lastResult)) return "The update check failed. Try again.";
-  return status.lastCheck ? "You are up to date." : "Updates have not been checked yet.";
-}
-
-export function daemonInstallResult(status: UpdateStatus | undefined): UpdateStatus["installResult"] {
-  const install = status?.installResult;
-  if (install && versionPattern.test(install.version) && ["retry", "stopped", "setup-incomplete"].includes(install.kind)) return install;
-  const version = status?.lastResult.match(/^version (\d+\.\d+\.\d+) failed twice; waiting for a newer version or manual update$/)?.[1];
-  if (version && newerVersion(version, status!.current) && (!status!.latest || status!.latest === version)) return { kind: "stopped", version };
-  const installed = status?.lastResult.match(/^automatic updates paused: installed (\d+\.\d+\.\d+); reconcile failed:/)?.[1];
-  if (installed && installed === status?.current) return { kind: "setup-incomplete", version: installed };
-  if (status?.lastResult.startsWith("Windows automatic update refused:") && status.lastResult.endsWith("; retrying automatically") && status.latest && newerVersion(status.latest, status.current)) {
-    return { kind: "retry", version: status.latest };
-  }
 }

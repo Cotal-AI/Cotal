@@ -691,12 +691,14 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       const missing = / harness needs (.+) on PATH/.exec(connector.reason ?? "");
       return missing ? missing[1]!.split(", ") : connector.agent === "(inventory)" ? [] : [connector.agent];
     }))];
-    opts.report(`connectors: ${available.length} available`, { step: "applications", outcome: available.length ? "available" : "unavailable", detail: `${available.length} available`, applications: applications.length ? applications : Object.values(names) });
-    if (!available.length && !isWorkflowUpdateWait(manager.reason)) {
-      const claudeSetup = manager.connectors?.find(connector => connector.agent === "claude" && connector.reason?.startsWith("Claude wake channel setup failed:"));
-      if (claudeSetup?.reason) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", claudeSetup.reason, { native: { code: "NO_AVAILABLE_CONNECTOR" } });
-      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "no available connector in the hosted Manager's environment", { remedy: `install ${applications.length ? applications.join(" or ") : "Claude Code, Codex, Hermes, Jcode, OpenCode or pi"} and make sure the application runs in this terminal, then run the same setup command again`, native: { code: "NO_AVAILABLE_CONNECTOR" } });
-    }
+    const known = applications.length ? applications : Object.values(names);
+    // A computer without an agent app connects all the same. Only its agents wait for the app.
+    const missing = available.length || isWorkflowUpdateWait(manager.reason) ? undefined
+      : manager.connectors?.find(connector => connector.agent === "claude" && connector.reason?.startsWith("Claude wake channel setup failed:"))?.reason
+        ?? `no agent app runs here yet; install ${known.join(" or ")} and make sure it runs in this terminal, then run the same setup command again`;
+    const inventory: SetupStep = { step: "applications", outcome: available.length ? "available" : "unavailable", detail: missing ?? `${available.length} available`, applications: known };
+    if (missing) steps.push(inventory);
+    opts.report(`connectors: ${missing ?? `${available.length} available`}`, inventory);
     const registration = prerequisite ? registrationResult(opts, steps, prerequisite) : await step(() => requestRegistration(opts, steps));
     // A pending registration has no service credential yet. Report it without polling its owner.
     let state: ServiceConnectionState = fromRegister(registration);

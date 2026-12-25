@@ -178,6 +178,12 @@ function Write-Observation($result) {
 }
 
 function Press-Element($root, $element, [string]$id) {
+  # A row further down the page is scrolled to first, as a person would.
+  $scroll = $null
+  if ($element.Current.IsOffscreen -and $element.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$scroll)) {
+    $scroll.ScrollIntoView()
+    Start-Sleep -Milliseconds 300
+  }
   if (!$element.Current.IsEnabled -or $element.Current.IsOffscreen) {
     throw "control '$id' is disabled or offscreen"
   }

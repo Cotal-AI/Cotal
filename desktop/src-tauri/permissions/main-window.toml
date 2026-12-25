@@ -6,6 +6,7 @@ description = "The app's own commands, for its main window."
 commands.allow = [
   "app_platform",
   "app_update_apply",
+  "app_update_cancel",
   "app_update_check",
   "app_update_download",
   "app_update_receipt",

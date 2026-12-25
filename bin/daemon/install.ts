@@ -1312,7 +1312,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
     ? { remedy: uninstallUnconfirmedRemedy(daemonHome) }
     : { native: { code: "MOVE_UNCONFIRMED" } });
   // Approved for a stopped service: one that runs again is not covered, and the lifetime taken below keeps it from starting later.
-  const runsAgain = () => new CommandFailure("refused", "CONFLICT", "the background service runs again; nothing was changed. Look at the Repair plan again", { native: { code: "PLAN_CHANGED" } });
+  const runsAgain = () => new CommandFailure("refused", "CONFLICT", "the background service runs again; nothing was changed. Check it again", { native: { code: "PLAN_CHANGED" } });
   try {
     if (stopped && (socket || owner?.start && processBirth(owner.pid) === owner.start)) throw runsAgain();
     if (socket && (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start))

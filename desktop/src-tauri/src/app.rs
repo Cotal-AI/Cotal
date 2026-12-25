@@ -513,7 +513,7 @@ fn set_update_notice(app: AppHandle, version: Option<String>) -> Result<(), Stri
 }
 
 fn write_tray(app: &AppHandle, frame: &Value) -> Result<(), String> {
-    app.state::<TrayStop>().0.set_enabled(frame["ok"] == true && frame["result"]["state"] == "ready")
+    app.state::<TrayStop>().0.set_enabled(crate::presence::can_stop(frame))
         .map_err(|error| error.to_string())?;
     let agents = crate::presence::agent_count(frame);
     *app.state::<AgentCount>().0.lock().map_err(|_| "The tray state was poisoned.")? = agents.clone();
@@ -642,6 +642,7 @@ pub fn run() {
             crate::native_presence::pin_to_taskbar,
             crate::updater::app_update_check,
             crate::updater::app_update_download,
+            crate::updater::app_update_cancel,
             crate::updater::app_update_apply,
             crate::updater::app_update_resolve,
             crate::updater::app_update_receipt,
@@ -664,7 +665,6 @@ pub fn run() {
             app.manage(native_presence::load(app.handle())?);
             let status = MenuItem::with_id(app, "status", "Reconnecting", false, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
-            let repair = MenuItem::with_id(app, "repair", "Repair…", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop-service", "Stop background service", false, None::<&str>)?;
             let dashboard = MenuItem::with_id(app, "dashboard", "Open dashboard", true, None::<&str>)?;
             let quit = MenuItem::with_id(
@@ -675,7 +675,7 @@ pub fn run() {
                 None::<&str>,
             )?;
             let update = MenuItem::with_id(app, "update", "No desktop update", false, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&status, &update, &settings, &repair, &stop, &dashboard, &quit])?;
+            let menu = Menu::with_items(app, &[&status, &update, &settings, &stop, &dashboard, &quit])?;
             app.manage(TrayStop(stop));
             app.manage(TrayUpdate(update));
             app.manage(TrayStatus(status));
@@ -702,7 +702,6 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "update" => { show(app); let _ = app.emit("desktop-open-settings", ()); }
                     "settings" => { show(app); let _ = app.emit("desktop-open-settings", ()); }
-                    "repair" => { show(app); let _ = app.emit("desktop-open-repair", ()); }
                     "stop-service" => { show(app); let _ = app.emit("desktop-stop-service", ()); }
                     "dashboard" => { show(app); let _ = app.emit("desktop-open-dashboard", ()); }
                     "quit" => { if app.state::<crate::app_activity::Activity>().request_exit() { stop_watch(app); app.exit(0); } },

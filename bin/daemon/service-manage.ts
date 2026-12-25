@@ -17,6 +17,7 @@ import { DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type Da
 import { encode, type DaemonResponse } from "./protocol.js";
 import { applyUninstall, clearPersonStop, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, recordedUnit, restartWindowsInstalled } from "./install.js";
 import { installationRoot } from "./install-identity.js";
+import { uninstallLeftover } from "./install-leftover.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
 import { offlineHostedAgents } from "./manager-unit-offline.js";
@@ -457,7 +458,11 @@ async function removeForInstaller(paths: DaemonPaths, home: string | undefined):
 async function removeDesktopService(paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed"; unit?: string }> {
   const { portrait } = await readServicePortrait(paths, home, opts);
   if (portrait.busy) throw serviceBusy();
-  if (portrait.availability === "absent") return { state: "absent" };
+  if (portrait.availability === "absent") {
+    // Nothing is recorded, but a service that lost its record may still be in the way. The person confirmed its removal.
+    const leftover = await uninstallLeftover(paths, home, false);
+    return leftover ? { state: "removed", unit: leftover.unit } : { state: "absent" };
+  }
   if (!portrait.identityKnown) throw identityUnread();
   if (!portrait.own) return { state: "kept" };
   return withServiceLock(paths, async () => {
