@@ -964,19 +964,26 @@ try {
       const permissionsResult = await observeClosed("permissions");
       console.log(`OBS F1-bundled-closed-socket ${JSON.stringify({ setOptionResult, permissionsResult })}`);
     } else if (observePermissionGap === "3" && activeControl) {
+      const observedAt = Date.now();
+      const step = (ok: boolean) => ({ ok, atMs: Date.now() - observedAt });
       const row = rosterRow(mesh, seat);
       writeFileSync(settingsHold, "hold");
       rmSync(settingsApplied, { force: true });
       const write = row ? setOption(mesh, row, "approval-policy", "on-request") : Promise.resolve("unaddressable");
-      await until(() => existsSync(settingsApplied), 5_000);
-      await write;
-      rmSync(settingsHold, { force: true });
+      const applied = step(await until(() => existsSync(settingsApplied), 5_000));
+      const writeResult = await write;
+      const unknown = step(writeResult === "internal/unknown");
       rmSync(handoffEntered, { force: true }); rmSync(handoffRelease, { force: true });
       const upgrade = sendControl(activeControl, { op: "upgrade-connector", targetVersion: V11, workerSha256: setV11Paused.workerSha256 }, 25_000);
-      const entered = await until(() => existsSync(handoffEntered), 10_000);
+      const entered = step(await until(() => existsSync(handoffEntered), 10_000));
       writeFileSync(crashNow, "");
-      const crashed = await until(() => journal().some((entry) => entry.ev === "crashNow"), 5_000);
+      const crashed = step(await until(() => journal().some((entry) => entry.ev === "crashNow"), 5_000));
+      const recoveryHeld = step(await until(() => {
+        const held = rosterRow(mesh, seat);
+        return held?.status === "waiting" && held.condition?.source === "permission-write-unresolved";
+      }, 10_000));
       writeFileSync(handoffRelease, "");
+      const released = step(true);
       const upgradeReply = await upgrade;
       const after = rosterRow(mesh, seat);
       const options = after ? await readOption(mesh, after, "approval-policy") : { verdict: "unaddressable" };
@@ -986,7 +993,8 @@ try {
       const turnMarker = `handoff-crash-${randomUUID().slice(0, 8)}`;
       if (after) await mesh.peer.unicastAttributed(after.card.id, turnMarker);
       await wait(500);
-      console.log(`OBS F3-crash-during-handoff ${JSON.stringify({ entered, crashed, upgradeReply,
+      console.log(`OBS F3-crash-during-handoff ${JSON.stringify({ applied, unknown, entered, crashed, recoveryHeld, released,
+        writeResult, upgradeReply,
         status: after?.status, activity: after?.activity, condition: after?.condition,
         endpoint: after?.agentEndpoint, presenceOptions: after?.options !== undefined,
         options, optionWrite, command: command.label, commandState: commandStateAfter,
