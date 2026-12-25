@@ -9,6 +9,7 @@ import { ControllerFence, assignmentOf } from "./controller-fence.js";
 import { SeatHold, holdLifecycleOf, holdPath } from "./hold.js";
 import { peerCredentials } from "./peercred.js";
 import { preferSeatForOomKill } from "./oom.js";
+import { keepPtyRest } from "./pty-rest.js";
 import {
   DEFAULT_COLS,
   DEFAULT_ROWS,
@@ -374,6 +375,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     }
     if (confirmGate?.push(d)) proc.write("\r");
   });
+  keepPtyRest(proc, note);
   proc.onExit(({ exitCode, signal }) => {
     markExited({ code: exitCode, ...(signal === undefined ? {} : { signal }) });
   });
