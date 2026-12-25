@@ -185,6 +185,50 @@ async function scriptedUnassigned(): Promise<void> {
   check("E14 a record without an assignment says a v1 hello and claims nothing", hello !== undefined && hello.seat === undefined && !ops(s.frames).includes("claim"), ops(s.frames));
 }
 
+/** One attach to an exited child, whose custodian sends `events` after it granted the subscription. `act` runs once
+ *  they are sent. Returns the output seen when the exit was reported, or undefined if it was not within a second. */
+async function replay(name: string, events: (Msg | "pause")[], act?: (sock: Socket, stop: () => void) => void, status = "exited"): Promise<string | undefined> {
+  const s = await scripted(name, (m, sock) => {
+    if (m.op === "hello") return { ...plain(m), status };
+    if (m.op !== "subscribe-output") return undefined;
+    void (async () => {
+      await wait(50);
+      for (const event of events) {
+        if (event === "pause") await wait(150);
+        else sock.write(encodeFrame(event.ok === false ? { id: m.id, ...event } : event));
+      }
+      act?.(sock, stop);
+    })();
+    return undefined;
+  });
+  const h = adoptSeatSync(s.record);
+  handles.push(h);
+  const session = h.attach();
+  let seen = "";
+  const stop = session.onData((data) => { seen += data.toString("utf8"); });
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), 1_500);
+    session.onExit(() => { clearTimeout(timer); resolve(seen); });
+  });
+}
+
+async function scriptedReplay(): Promise<void> {
+  const output = (text: string): Msg => ({ event: "output", sub: 1, data: Buffer.from(text, "utf8").toString("base64") });
+  const end: Msg = { event: "exit", sub: 1, exit: { code: 3 } };
+  const split = await replay("replay-split", ["pause", output("first "), "pause", output("last"), "pause", end]);
+  check("E15 the exit waits for a replay that arrives in parts after the subscription was granted", split === "first last", { split });
+  const joined = await replay("replay-joined", [output("whole"), end]);
+  check("E16 a replay and its end in one read are not waited for again", joined === "whole", { joined });
+  const refused = await replay("replay-refused", [{ ok: false, error: "frame length exceeds the limit" }]);
+  check("E17 a replay the custodian could not send does not hold back the exit", refused === "", { refused });
+  const closed = await replay("replay-closed", [output("part")], (sock) => sock.destroy());
+  check("E18 a connection that closes during the replay does not hold back the exit", closed === "part", { closed });
+  const given = await replay("replay-cancelled", [output("part")], (_sock, stop) => setTimeout(stop, 100));
+  check("E19 giving up the output during the replay does not hold back the exit", given === "part", { given });
+  const running = await replay("replay-running", [output("live"), "pause", { event: "exit", exit: { code: 0 } }], undefined, "running");
+  check("E20 a child that exits after the subscription reports it after its output", running === "live", { running });
+}
+
 const CHILD = "const fs=require('node:fs');process.stdin.setRawMode(true);process.stdin.on('data',(d)=>fs.appendFileSync(process.env.SINK,d));setInterval(()=>{},1000)";
 const sink = (name: string): string => {
   try {
@@ -259,6 +303,7 @@ try {
   await scriptedRefusal();
   await scriptedCut();
   await scriptedUnassigned();
+  await scriptedReplay();
   await realSeats();
 } finally {
   for (const h of handles) {

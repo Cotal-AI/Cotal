@@ -342,7 +342,7 @@ try {
     // That cuts a four-byte character here, so a reader that decodes each part alone damages the text.
     // Several rounds, because the exit overtook the output in about one of four.
     const text = "\u{1f642}".repeat(2100);
-    const rounds: Array<{ child: string; exited: boolean; length: number; whole: boolean; code?: number }> = [];
+    const rounds: Array<{ custodian: string; child: string; exited: boolean; length: number; whole: boolean; code?: number }> = [];
     for (let round = 0; round < 8; round++) {
       const go = join(root, `late-read-go-${round}`);
       const rec = launchSeat({
@@ -358,8 +358,10 @@ try {
       const h = adoptSeatSync(rec);
       handles.push(h);
       process.kill(rec.custodianPid, "SIGSTOP");
-      let child: string;
+      let custodian: string, child: string;
       try {
+        await until(() => state(rec.custodianPid) === "T", 5_000);
+        custodian = state(rec.custodianPid);
         writeFileSync(go, "");
         await until(() => state(rec.childPid) === "Z", 5_000);
         child = state(rec.childPid);
@@ -378,9 +380,9 @@ try {
           resolve(buf);
         });
       });
-      rounds.push({ child, exited: atExit !== undefined, length: atExit?.length ?? 0, whole: atExit === `${text}\r\nLATE_MARK=1\r\n`, code: h.exitInfo()?.code });
+      rounds.push({ custodian, child, exited: atExit !== undefined, length: atExit?.length ?? 0, whole: atExit === `${text}\r\nLATE_MARK=1\r\n`, code: h.exitInfo()?.code });
     }
-    check("output an exited child left behind reaches onData before onExit", rounds.every((r) => r.child === "Z" && r.exited && r.whole && r.code === 3), rounds);
+    check("output an exited child left behind reaches onData before onExit", rounds.every((r) => r.custodian === "T" && r.child === "Z" && r.exited && r.whole && r.code === 3), rounds);
   }
 
   {

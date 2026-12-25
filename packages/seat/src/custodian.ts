@@ -376,7 +376,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     if (confirmGate?.push(d)) proc.write("\r");
   };
   proc.onData(output);
-  keepPtyRest(proc);
+  keepPtyRest(proc, note);
   proc.onExit(({ exitCode, signal }) => {
     markExited({ code: exitCode, ...(signal === undefined ? {} : { signal }) });
   });
