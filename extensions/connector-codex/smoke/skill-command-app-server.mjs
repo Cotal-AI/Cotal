@@ -33,6 +33,8 @@ const journal = (entry) => {
 const argv = process.argv.slice(2);
 const tokenFile = argv.includes("--ws-token-file") ? argv[argv.indexOf("--ws-token-file") + 1] : undefined;
 const expectedToken = tokenFile ? readFileSync(tokenFile, "utf8").trim() : undefined;
+const instance = process.pid;
+journal({ ev: "argv", pid: instance, argv });
 let sock;
 const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
 wss.on("listening", () => {
@@ -158,7 +160,7 @@ function compact(msg) {
 }
 
 function onMessage(msg) {
-  journal({ ev: "recv", method: msg.method, id: msg.id, ...seen(msg) });
+  journal({ ev: "recv", pid: instance, method: msg.method, id: msg.id, ...seen(msg) });
   if (msg.method === "initialize") {
     reply(msg.id, { userAgent: "fake-skills", codexHome: process.env.CODEX_HOME ?? null });
     notify("mcpServer/startupStatus/updated", { name: "cotal", status: "ready" });
@@ -171,6 +173,7 @@ function onMessage(msg) {
     thread.approval = "never";
     thread.sandbox = "workspaceWrite";
     reply(msg.id, { thread: { id: THREAD }, model: thread.model, reasoningEffort: thread.effort, approvalPolicy: thread.approval, sandbox: { type: thread.sandbox, networkAccess: true } });
+    journal({ ev: "threadOpened", pid: instance, method: msg.method });
   }
   else if (msg.method === "skills/list") reply(msg.id, { data: [{ cwd, skills: SKILLS, errors: [] }] });
   // The native controls' reads, as codex-cli 0.172.0 answers them for this thread.

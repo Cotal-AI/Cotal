@@ -133,6 +133,7 @@ const modelTurns: string[] = [];
 let usersSeen = 0;
 interface FakeEntry {
   ev: string;
+  pid?: number;
   method?: string;
   params?: Record<string, unknown>;
   input?: { type: string; name?: string; path?: string; text?: string }[];
@@ -784,18 +785,28 @@ try {
       fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] },
     });
     Object.assign(relaunchedEnv, { COTAL_LAUNCH_MATERIAL: relaunchedMaterial, COTAL_LIFECYCLE_UID: relaunchedUid });
+    const relaunchedChildrenAt = fakeEntries().filter((entry) => entry.ev === "argv").length;
     host = spawn(tsx, [join(repo, "extensions/connector-codex/src/host-main.ts")], { cwd: work, env: relaunchedEnv, stdio: ["ignore", "pipe", "pipe"] });
     host.stdout?.on("data", (c) => hostOut.push(String(c)));
     host.stderr?.on("data", (c) => hostOut.push(String(c)));
     cody = undefined;
-    const relaunchObserved = await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid && p.status === "idle"), 20_000);
-    const relaunched = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid && p.status === "idle");
+    const relaunchObserved = await until(() => {
+      const entries = fakeEntries(), relaunchedPid = entries.filter((entry) => entry.ev === "argv").slice(relaunchedChildrenAt).at(-1)?.pid;
+      return webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid
+        && p.status === "idle" && p.runtime !== undefined && p.prompts !== undefined)
+        && relaunchedPid !== undefined && entries.some((entry) => entry.pid === relaunchedPid && entry.ev === "threadOpened");
+    }, 20_000);
+    const relaunched = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid
+      && p.status === "idle" && p.runtime !== undefined && p.prompts !== undefined);
     if (relaunched?.runtime) cody = { owner: A, actor: "cody", uid: relaunchedUid, runtimeId: relaunched.runtime.id };
     let relaunchedOptions: Awaited<ReturnType<typeof call>> | undefined;
     if (cody) for (const end = Date.now() + 20_000; Date.now() < end; await sleep(50)) {
       relaunchedOptions = await call("options");
+      if (verdict(relaunchedOptions) === "ok") break;
       if (verdict(relaunchedOptions) !== "unavailable/not-executed") break;
     }
+    const relaunchedPid = fakeEntries().filter((entry) => entry.ev === "argv").slice(relaunchedChildrenAt).at(-1)?.pid;
+    const relaunchedMethods = fakeEntries().filter((entry) => entry.pid === relaunchedPid).map((entry) => entry.method);
     const heldRuntimeId = heldPresence?.runtime?.id;
     const relaunchedRuntimeId = relaunched?.runtime?.id;
     check("the deliberate relaunch came up on a fresh runtime",
@@ -805,7 +816,8 @@ try {
         runtimeChanged: heldRuntimeId !== undefined && relaunchedRuntimeId !== undefined && relaunchedRuntimeId !== heldRuntimeId });
     check("the fresh runtime serves options after deliberate relaunch",
       relaunchedOptions !== undefined && verdict(relaunchedOptions) === "ok",
-      { options: relaunchedOptions === undefined ? "not-reached" : verdict(relaunchedOptions) });
+      { prompts: relaunched?.prompts !== undefined, threadStart: relaunchedMethods.includes("thread/start"),
+        threadResume: relaunchedMethods.includes("thread/resume"), options: relaunchedOptions === undefined ? "not-reached" : verdict(relaunchedOptions) });
     check("a fresh runtime is the existing ordinary-continuation and supervise recovery boundary",
       heldUid !== relaunchedUid && relaunched?.condition?.source !== "permission-write-unresolved", relaunched);
     const earlyOptions = await optionsNow();

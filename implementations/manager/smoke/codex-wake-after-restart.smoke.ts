@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { AGENT_ENDPOINT, CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams, type AgentHandle, type ControlReply, type EndpointReply, type Runtime, type SpaceAuth } from "@cotal-ai/core";
+import { AGENT_ENDPOINT, CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, mintCreds, mintLifecycleUid, newIdentity, parsePrincipalKey, provisionAgent, setupSpaceStreams, type AgentHandle, type ControlReply, type EndpointReply, type EpPrincipal, type Runtime, type SpaceAuth } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
@@ -188,23 +188,30 @@ const enableTestSupervise = (manager: Manager): void => {
 const permissionUpdates = (value: string): Row[] => starts().flatMap((launch) => launch.recv)
   .filter((row) => row.method === "thread/settings/update" && row.params?.approvalPolicy === value);
 const thrownType = (error: unknown): string => error instanceof Error && error.name ? error.name : typeof error;
+const commandPrincipal = (row: NonNullable<ReturnType<typeof rosterRow>>): EpPrincipal | undefined => {
+  const principal = parsePrincipalKey(row.card.id) ?? { owner: DEV_OWNER, actor: row.card.id };
+  return row.lifecycleUid && row.runtime ? { ...principal, uid: row.lifecycleUid, runtimeId: row.runtime.id } : undefined;
+};
 
-async function endpointReady(mesh: Mesh, seat: string): Promise<boolean> {
+async function endpointReady(mesh: Mesh, seat: string): Promise<{ ready: boolean; code: string }> {
   const row = rosterRow(mesh, seat);
-  const principal = row?.runtime && row.lifecycleUid ? { owner: DEV_OWNER, actor: row.card.id, uid: row.lifecycleUid, runtimeId: row.runtime.id } : undefined;
-  if (!principal) return false;
+  const principal = row ? commandPrincipal(row) : undefined;
+  if (!principal) return { ready: false, code: "unaddressable" };
+  let code = "not-reached";
   for (const end = Date.now() + 20_000; Date.now() < end; await wait(50)) {
     try {
       const read = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "options", authority: "owner", args: {}, deadlineMs: 1_000 });
-      if (read.ok || read.error.code !== "unavailable" || read.error.outcome !== "not-executed") return true;
-    } catch { /* endpoint is not ready yet */ }
+      code = read.ok ? "ok" : `${read.error.code}/${read.error.outcome ?? "-"}`;
+      if (read.ok) return { ready: true, code };
+      if (code !== "unavailable/not-executed") return { ready: false, code };
+    } catch (error) { return { ready: false, code: `ready-threw:${thrownType(error)}` }; }
   }
-  return false;
+  return { ready: false, code };
 }
 
 async function permissionCommand(mesh: Mesh, seat: string, value: string): Promise<string> {
   const row = rosterRow(mesh, seat);
-  const principal = row?.runtime && row.lifecycleUid ? { owner: DEV_OWNER, actor: row.card.id, uid: row.lifecycleUid, runtimeId: row.runtime.id } : undefined;
+  const principal = row ? commandPrincipal(row) : undefined;
   if (!principal) return "unaddressable";
   let queued: EndpointReply;
   try {
@@ -339,9 +346,9 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
     const idle = started.ok && await until(() => rosterRow(mesh, seat)?.status === "idle", 40_000);
     const reachedIdle = observed(`${label}: seat started and went idle`, started.ok && idle,
       { startOk: started.ok, idle });
-    const ready = reachedIdle === true && await endpointReady(mesh, seat);
-    const endpointObserved = observed(`${label}: agent endpoint became read-ready`, reachedIdle === true ? ready : undefined,
-      { ready });
+    const readiness = reachedIdle === true ? await endpointReady(mesh, seat) : undefined;
+    const endpointObserved = observed(`${label}: agent endpoint became read-ready`, reachedIdle === true ? readiness?.ready : undefined,
+      { ready: readiness?.ready ?? false, code: readiness?.code ?? "not-reached" });
     const row = rosterRow(mesh, seat);
     const beforeRuntime = row?.runtime?.id;
     const beforeHandle = privateManager(manager).agents.get(seat)?.handle;
