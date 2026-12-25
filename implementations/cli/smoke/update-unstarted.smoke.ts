@@ -631,10 +631,18 @@ try {
   const registryEnv = { PATH: `${tools}${process.platform === "win32" ? ";" : ":"}${ambient.PATH}`, SMOKE_NPM_PATH: ambient.PATH };
   const home = join(other, "home");
   mkdirSync(home, { mode: 0o700 });
-  const cli = (...args: string[]) => spawnSync(process.execPath, [bin, ...args], {
-    cwd: other, env: { ...ambient, ...registryEnv, HOME: home, USERPROFILE: home, COTAL_HOME: join(root, "home"), XDG_CONFIG_HOME: join(home, ".config"), COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_ALLOW_CHECKOUT_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1" },
-    encoding: "utf8", timeout: 120_000,
-  });
+  // A self-update of a current install stops before it looks at any space. A damaged connector makes it go on.
+  const damageForSelfUpdate = (config: string, args: readonly string[]) => {
+    const connector = join(config, "cotal/extensions/node_modules/@cotal-ai/connector-opencode");
+    if (args.includes("--self") && existsSync(connector)) writeFileSync(join(connector, "damage.txt"), "damaged\n");
+  };
+  const cli = (...args: string[]) => {
+    damageForSelfUpdate(join(home, ".config"), args);
+    return spawnSync(process.execPath, [bin, ...args], {
+      cwd: other, env: { ...ambient, ...registryEnv, HOME: home, USERPROFILE: home, COTAL_HOME: join(root, "home"), XDG_CONFIG_HOME: join(home, ".config"), COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_ALLOW_CHECKOUT_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1" },
+      encoding: "utf8", timeout: 120_000,
+    });
+  };
   const deleted = join(other, "project"), space = `deleted-${randomUUID()}`;
   mkdirSync(deleted, { mode: 0o700 });
   assert.equal(cli("space", "create", space, "--root", deleted).status, 0, "the CLI prepares the project");
@@ -717,6 +725,7 @@ try {
     assert.match(output, /records and processes untouched, continuity not checked/, `${mode}: no false continuity claim`);
     assert.doesNotMatch(output, /no manager running/, `${mode}: does not assert absence of custody`);
     for (const args of [["update"], ["update", "--self"]]) {
+      damageForSelfUpdate(env.XDG_CONFIG_HOME, args);
       const result = spawnSync(process.execPath, [resolve(import.meta.dirname, "../../../bin/dist/cotal.js"), ...args], {
         cwd: project, encoding: "utf8", timeout: 120_000, env,
       });
@@ -735,6 +744,7 @@ try {
   const stoppedCli = (...args: string[]) => {
     const options = { cwd: stoppedProject, encoding: "utf8" as const, timeout: 120_000, env };
     assertSmokeSandboxDown(stoppedSandbox, args, options);
+    damageForSelfUpdate(env.XDG_CONFIG_HOME, args);
     return spawnSync(process.execPath, [bin, ...args], options);
   };
   let started = false;
@@ -781,6 +791,7 @@ try {
       env: { ...env, ...(seed ? { COTAL_SKIP_CONNECTOR_SEED: "0" } : {}), ...(temporary ? { TMPDIR: temporary, TMP: temporary, TEMP: temporary } : {}) },
     };
     assertSmokeSandboxDown(controllerSandbox, args, options);
+    damageForSelfUpdate(env.XDG_CONFIG_HOME, args);
     return spawnSync(process.execPath, [bin, ...args], options);
   };
   const expectSuccess = (args: string[], temporary?: string) => {

@@ -48,7 +48,7 @@ try {
   const root = await mint("root", ["root"]), rooted = await observe();
   check("an active root is separately counted while the default verdict stays active", rooted.complete && rooted.state === "active" &&
     rooted.counts.liveAuthorityRows === 1 && rooted.counts.liveRootCredentialRows === 1 && rooted.counts.unsettledAuthorityRows === 0, rooted);
-  const child = await mint("derived", ["root", "session.fixture"]), derived = await observe();
+  const child = await mint("derived", ["session.fixture"]), derived = await observe();
   check("a non-root lineage is not included in the root-only count", derived.complete && derived.counts.liveAuthorityRows === 2 && derived.counts.liveRootCredentialRows === 1, derived);
   await markLedgerRowRevoked(authKv, child.rowKey); await markLedgerRowRevoked(authKv, root.rowKey);
   const revoked = await observe();

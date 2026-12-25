@@ -37,7 +37,7 @@ import type { ManagerStartState } from "./manager-start-state.js";
 import { Preservation, preservationDeps } from "./preservation.js";
 import { PreservedResume, preservedResumeDeps } from "./preserved-resume.js";
 export { PASTE_END, PASTE_START, RUNTIME_NO_TERMINAL_DETAIL } from "./terminal-input.js";
-import { CredentialRenewal, credentialRenewalDeps } from "./credential-renewal.js";
+import { CredentialRenewal, credentialRenewalDeps, REMOTE_STANDING_STOP_WAIT_MS } from "./credential-renewal.js";
 import { SeatLaunch, seatLaunchDeps, type SpawnRun, type StaticSpawnBound } from "./seat-launch.js";
 import { ManagerSleep, type SleepCaller } from "./sleep.js";
 import { ManagerBoot, bootDeps } from "./boot.js";
@@ -356,6 +356,7 @@ export type FreeSlotCause =
   | "supervise-crash-loop"
   | "supervise-recovery-failed"
   | "session-bind-failed"
+  | "idle-wake-unavailable"
   | "resume-session-rebind-failed"
   | "carried-fork-refused"
   | "resume-custody-unrecorded"
@@ -397,7 +398,7 @@ export interface ManagerResumeAgent {
   role?: string;
   identity: ManagerResumeIdentity;
   launch: {
-    connector: string;
+    connector: string; staticManagerInstanceRoutes?: true;
     runtime: string;
     cwd: string;
     source:
@@ -1273,7 +1274,7 @@ export class Manager {
     await this.lease.leaseRenewTask?.catch(() => {});
     // Join the bounded Manager renewal. Its stop/deadline fence refuses late adoption, but the
     // host still owns any submitted issuance and its outcome can remain unknown after timeout.
-    await this.credentialRenewal.remoteBundleRenewal?.catch(() => {});
+    await withTimeout(Promise.resolve(this.credentialRenewal.remoteBundleRenewal), REMOTE_STANDING_STOP_WAIT_MS, "standing renewal still in flight").catch(() => {});
     // A spawn admitted before the fence closed may still be launching. Its seat must be in the
     // snapshot below, or it would outlive a stop that reported success.
     await this.awaitLifecycleDrain();

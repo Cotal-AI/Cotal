@@ -5,7 +5,7 @@ import { lowerCallForbids } from "./call-forbid.js";
 import { observerPermissions } from "./provision-observer-permissions.js";
 import { spacePrefix, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
 import { LIVENESS_PLANES } from "./liveness.js";
-import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow } from "./endpoint-grants.js";
+import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow, pinBaselineSelfLifecycleCapabilities, type EpCapability } from "./endpoint-grants.js";
 import { epcStreamName } from "./endpoint-binding.js";
 import { assertGeneration, epCallerReplyFilter, AUTH_ENDPOINT, EP_CMD_RETIRE_LIFECYCLE, type EpCaller } from "./endpoint-subjects.js";
 import { acceptedReadGrant, issuedHorizon } from "./issued-authority.js";
@@ -665,7 +665,13 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // seam (the IdP-adapter path) that must AGREE, never a second source of truth for the triple: a
   // divergent value would mint two reply rails on one credential, so it fails loud here.
   const epCaller: EpCaller = issuedCallerFor({ owner: pr.owner, actor: pr.actor, uid }, opts);
-  const baseline = epBaselineGrantRows(space, epCaller, seeActivation === "activated" ? agentResolveGeneration(opts) : undefined);
+  const staticManagerInstanceId = pr.readerId === undefined ? opts.managerInstanceId : undefined;
+  const routedCaps = (caps: EpCapability[]): EpCapability[] => staticManagerInstanceId === undefined
+    ? caps
+    : pinBaselineSelfLifecycleCapabilities(caps, staticManagerInstanceId);
+  const baseline = epBaselineGrantRows(space, epCaller,
+    seeActivation === "activated" ? agentResolveGeneration(opts) : undefined,
+    staticManagerInstanceId);
   pubAllow.push(...baseline.pub);
   if (opts.issued) pubAllow.push(acceptedReadGrant(space, opts.issued.acceptedToken));
   const epSub: string[] = [...baseline.sub];
@@ -682,7 +688,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // empty here - the row was computed correctly and discarded one property access short of the
   // credential.
   if (opts.capabilities?.includes("spawn")) {
-    const rows = epCallerGrantRows(space, spawnCallerCapabilities(pr.owner), epCaller);
+    const rows = epCallerGrantRows(space, routedCaps(spawnCallerCapabilities(pr.owner)), epCaller);
     pubAllow.push(...rows.pub);
     for (const s of rows.sub) if (!epSub.includes(s)) epSub.push(s);
   }
@@ -691,7 +697,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // dedupe below folds them; the `sub` half carries the same goal-follow row for the same reason
   // the spawn branch keeps it.
   if (opts.capabilities?.includes("run")) {
-    const rows = epCallerGrantRows(space, runCallerCapabilities(pr.owner), epCaller);
+    const rows = epCallerGrantRows(space, routedCaps(runCallerCapabilities(pr.owner)), epCaller);
     for (const p of rows.pub) if (!pubAllow.includes(p)) pubAllow.push(p);
     for (const s of rows.sub) if (!epSub.includes(s)) epSub.push(s);
   }
@@ -704,7 +710,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     {
       // Same `{pub, sub}` contract as the spawn branch above: an admin instrument's set carries the
       // goal-bearing lifecycle commands, so it earns the same follow row.
-      const rows = epCallerGrantRows(space, operatorInstrumentCapabilities("admin", pr.owner), epCaller);
+      const rows = epCallerGrantRows(space, routedCaps(operatorInstrumentCapabilities("admin", pr.owner)), epCaller);
       pubAllow.push(...rows.pub);
       for (const s of rows.sub) if (!epSub.includes(s)) epSub.push(s);
     }
@@ -714,7 +720,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (opts.endpointCapabilities?.length) {
     if (opts.lifecycleUid !== undefined && assertLifecycleToken(opts.lifecycleUid) !== uid)
       throw new Error(`permissionsFor: opts.lifecycleUid "${opts.lifecycleUid}" disagrees with the principal's lifecycleUid "${uid}" - one credential names ONE incarnation on the caller rail (SPEC 13.1/13.2)`);
-    const rows = epCallerGrantRows(space, opts.endpointCapabilities, epCaller);
+    const rows = epCallerGrantRows(space, routedCaps(opts.endpointCapabilities), epCaller);
     pubAllow.push(...rows.pub);
     for (const s of rows.sub) if (!epSub.includes(s)) epSub.push(s);
   }

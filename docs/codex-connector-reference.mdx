@@ -45,6 +45,16 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   The connector refuses to quiesce while a turn, command, approval or workflow delivery is active.
   On an idle seat it waits for its attached TUI to exit and checks the thread is still idle before
   pausing delivery. Unquiescing restores delivery and reattaches the TUI if the seat uses one.
+  A live connector upgrade waits while a native command or setting write is unresolved. New setting
+  writes are fenced during its final drain check. A late definitive answer wakes the pending upgrade,
+  while a write that never answers keeps the old connector version visible. Before handoff completes,
+  the replacement must have its `agent` endpoint accepted by the broker, so owner commands do not
+  cross into a connected worker that is not serving them yet. A runtime held for recovery from an
+  unresolved permission write keeps its waiting status, failed condition, and old connector version.
+  It defers live connector upgrades until the runtime is deliberately stopped and relaunched.
+  An older host that cannot report this runtime-local decision publishes the replacement worker's ordinary idle status.
+  An upgraded worker cannot learn a permission write's late answer or recovery hold from that host.
+  A write whose result is unknown stays unsettled until the seat is relaunched.
 - **Ready means on the mesh.** The host announces `ready` and hands the terminal to Codex only
   after the app-server, MCP surface, and mesh endpoint are all live (including the initial
   presence publish). If the broker cannot be reached, startup fails within 15 seconds with the
@@ -179,8 +189,48 @@ counts because it can start a turn after the host's idle check, and Codex's comp
 running turn. Use `/compact` in the TUI then. When Codex starts no compaction turn within 10 s, or
 the turn it starts ends without the marker, the command reads `unknown`.
 
+The host also lists `model`. Give it a model ID and an optional reasoning effort, separated by a
+space. It reads `model/list`, checks both values, and sends `thread/settings/update` for this thread.
+The command waits in the command queue while a turn runs, then applies from the next turn. A model
+policy locks it. Codex is asked for `model/list` first. An unlisted model or effort is refused before
+the settings write. The driver keeps the selection for an app-server restart. The agent card records
+it with the `ai.cotal.model-set` marker that a Manager relaunch reads. A model or permission command
+waits in the command queue while a turn runs. An `options`, `set-option` or `set-model` request that
+arrives later can therefore reach Codex first. The settings line orders operations when they enter
+it, which for a queued command is when that command starts. An operation Codex has not answered in
+10 seconds leaves the line so the next one can proceed, and the first operation can still complete
+late.
+If the reply is lost, the command reads `unknown`; the driver keeps the requested state and reconciles
+a later error reply before applying that state to a restarted app-server.
+
 The app-server has no method that lists or runs Codex's other slash commands or custom prompts, so
-any other `command` name is refused as `not-found`.
+any other `command` name is refused as `not-found`. The `model` entry is a bounded native adapter,
+not text sent to Codex's composer.
+
+The host lists `permissions` when the launch allows an approval policy or sandbox value other than
+the one the thread runs. Give it one setting and value, such as `approval-policy on-request` or
+`sandbox read-only`. The connector checks the value against the launch's `fixedOptions`, then sends
+`thread/settings/update` for this thread. Codex reports the updated setting to every attached client,
+and the next turn uses it. The command waits in the command queue while a turn runs. A value the
+launch did not allow is refused before the write. The command does not open the TUI's permissions
+panel. After an app-server restart, the host reapplies a confirmed setting before the resumed thread
+runs another turn. It does not reapply a setting that has an unanswered write. An unanswered
+`permissions` or `set-option` write appears as `unsettled` on `options`.
+Another write to that setting is refused until the first write's own definitive late answer arrives.
+A late success clears the mark and shows the written value. Every answered error after a send is
+`unknown` and leaves the setting unresolved because Codex may already have applied the write. The
+setting can stay unresolved until this runtime is replaced. A write to the other permission setting can proceed. A write that was sent and got
+no answer of its own stays unsettled, and new writes to that setting are refused, until its own
+definitive answer arrives or a different runtime starts. Restarting only the app-server does not clear
+it or send another write for that setting. A write Codex still has not answered after 10 seconds reads
+`unknown` while its unsettled record remains. A write that provably was never sent because the Codex
+thread is not ready or the app-server is not running is refused and is not replayed after a restart.
+The same record rule applies to connector-native permission commands: only a typed refusal proves no
+send, while any other error leaves the setting unsettled.
+If the app-server exits with such a sent write unresolved, this runtime remains online
+in a failed recovery-required state and runs no more turns. Stop and relaunch it deliberately to recover.
+The hold lasts only for this runtime. Host loss, ordinary managed continuation, or supervised Manager
+recovery can start a fresh runtime automatically, and the fresh runtime does not carry the unresolved mark.
 
 ## Model reporting
 

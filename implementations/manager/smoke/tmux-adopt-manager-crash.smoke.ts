@@ -6,7 +6,8 @@
  * manager spawns `keeper`, `lost` and `converted` and accepts a turn for `keeper`, then is killed.
  * While no manager runs, `lost`'s process is killed and its dead pane is kept, and `converted` gets
  * an unlinked v2 live record. The successor adopts the live panes without relaunch, serves the
- * accepted turn and closes `keeper` on despawn. It retires `lost` rather than adopting it.
+  * accepted turn and closes `keeper` on despawn. It retires `lost` rather than adopting it. A
+  * renewal after adoption keeps the seat's recorded instance-only lifecycle routes.
  *
  * Run: pnpm smoke:manager-tmux-adopt   (needs nats-server, tmux and node on PATH)
  */
@@ -20,7 +21,7 @@ import { isDeepStrictEqual } from "node:util";
 import { connect } from "@nats-io/transport-node";
 import {
   DEV_OWNER, createSpaceAuth, epCall, invokeCommand, isReachable, mintConnectionEvictorCreds, mintCreds,
-  mintAgentUid, mintMembershipObserverCreds, newIdentity, readAcceptedRow, resolveService, serverConfig,
+  mintAgentUid, mintMembershipObserverCreds, newIdentity, readAcceptedRow, resolveService, serverConfig, credsClaims,
   setupSpaceStreams, standaloneConnectOpts, type EpCaller, type IssuedCaller,
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, authDir, mintControlInstrument, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -40,6 +41,7 @@ const CELLS = [
   "the successor is the same logical manager instance",
   "the successor adopts the surviving seat",
   "the adopted seat is the same pane process, neither closed nor relaunched",
+  "the adopted seat keeps instance-only lifecycle routes on renewal",
   "an unlinked v2 live seat is adopted without relaunch and refreshed to v1 with every retained field",
   "the adopted seat pulls the turn the dead manager accepted",
   "the adopted seat yields that turn",
@@ -91,19 +93,19 @@ const broker = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "
 let daemon: DeliveryDaemon | undefined; const managers: ChildProcess[] = [];
 let runnerNc: Awaited<ReturnType<typeof connect>> | undefined;
 
-type Host = { child: ChildProcess; manager: { managerPid: number; managerInstanceId: string }; stderr: () => string };
+type Host = { child: ChildProcess; manager: { managerPid: number; managerInstanceId: string }; stderr: () => string; stdout: () => string };
 /** Start one manager process. A successor started while the dead one's lease still stands exits on
  *  the lease refusal, so that one exit is retried until the lease lapses. */
 async function startHost(): Promise<Host> {
   const deadline = Date.now() + 120_000;
   for (;;) {
-    const child = spawn(tsx, [host], { cwd: repo, env: { ...ambientEnv, REPRO_ROOT: root, REPRO_SPACE: space, REPRO_SERVERS: servers, REPRO_OBSERVER_CREDS: observerCreds, REPRO_EVICTOR_CREDS: evictorCreds, REPRO_ACCOUNT_ID: auth.account.pub, COTAL_SERVER: "", COTAL_SERVERS: "", COTAL_CREDS: "", NATS_URL: "" }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(tsx, [host], { cwd: repo, env: { ...ambientEnv, REPRO_ROOT: root, REPRO_SPACE: space, REPRO_SERVERS: servers, REPRO_OBSERVER_CREDS: observerCreds, REPRO_EVICTOR_CREDS: evictorCreds, REPRO_ACCOUNT_ID: auth.account.pub, REPRO_RENEW_ON_STDIN: "1", COTAL_SERVER: "", COTAL_SERVERS: "", COTAL_CREDS: "", NATS_URL: "" }, detached: true, stdio: ["pipe", "pipe", "pipe"] });
     managers.push(child);
     let out = "", err = "";
     child.stdout?.on("data", (b) => out += String(b)); child.stderr?.on("data", (b) => err += String(b));
     while (Date.now() < deadline) {
       const managerLine = out.split("\n").find((x) => x.startsWith("REPRO_MANAGER "))?.slice("REPRO_MANAGER ".length);
-      if (managerLine) return { child, manager: JSON.parse(managerLine), stderr: () => err };
+      if (managerLine) return { child, manager: JSON.parse(managerLine), stderr: () => err, stdout: () => out };
       if (child.exitCode !== null) break;
       await wait(100);
     }
@@ -184,6 +186,12 @@ try {
   check("the successor adopts the surviving seat", adopted, successor.stderr().slice(-3000));
   const after = panes().get(keeperPane ?? "");
   check("the adopted seat is the same pane process, neither closed nor relaunched", after !== undefined && after.pid === keeperPid && !after.dead && alive(keeperPid), { after, keeperPid });
+  successor.child.stdin!.write("RENEW keeper\n");
+  const renewed = await until(() => successor.stdout().includes("REPRO_RENEWED keeper ok"), 30_000);
+  const renewedRows = credsClaims(readFileSync(agentLifecycleSecretFilePaths(root, space, "keeper", keeper.uid).creds, "utf8")).nats?.pub?.allow ?? [];
+  check("the adopted seat keeps instance-only lifecycle routes on renewal",
+    renewed && renewedRows.some((row) => row.includes(`.ep.v1.inst.manager.${successor.manager.managerInstanceId}.turn-pending.self.`)) &&
+      !renewedRows.some((row) => row.includes(".ep.v1.one.manager.turn-pending.self.")), renewedRows);
   const adoptedV2 = await until(() => successor.stderr().includes("converted: adopted the seat its previous manager left"), 15_000);
   const afterV2 = panes().get(convertedPane);
   check("an unlinked v2 live seat is adopted without relaunch and refreshed to v1 with every retained field",

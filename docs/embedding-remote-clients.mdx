@@ -72,8 +72,26 @@ the service endpoint tools `cotal_endpoints`, `cotal_describe` and `cotal_invoke
 tool grants nothing: the endpoint decides each call from its caller grant for the connection's own
 identity. The MCP tool list is shared
 across connections. Each connection can call only the registered tools its host lists in
-`GatewayConnection.tools` (defaults to `GATEWAY_TOOLS`) and its capabilities allow. The briefing
-reflects that narrower set. With `options.selection`, `cotal_connect` takes channels, a role and capabilities,
+`GatewayConnection.tools` (defaults to `GATEWAY_TOOLS`) and its capabilities allow. The separate
+read-only tools below use their parent tool's entry in that list. The briefing
+and spawn results reflect that narrower set. The shared tool descriptions reflect what the gateway
+registers. Without `cotal_invoke`, the conversation cannot read the result of a single-job spawn.
+If a report is needed, the task prompt asks the helper to send a summary to an authorized recipient or
+channel. Starting the job again does not retrieve it.
+
+To offer separate read-only tools, add the names you want from `GATEWAY_READ_TOOLS` to `options.tools`:
+`cotal_inbox_peek`, `cotal_run_status`, `cotal_run_list`, `cotal_anycast_status` or `cotal_get_status`.
+Each call requires an owned `connection_id` and the same tool access and permissions as its parent.
+The inbox preview shows a bounded view of buffered messages and counts available role requests without
+taking them. It leaves messages and notices unread and does not recall messages held back in focus.
+The existing calls still work; `peek: true` on `cotal_inbox` can still take a role request.
+
+A new `cotal_connect` request can replace a pending request, and the host may close an older idle
+connection. `cotal_docs` uses the bundled docs by default; `refresh: true` on a page read can fetch
+from the public documentation site. `cotal_spawn` and `cotal_run` can start agents that act with the
+access their computer allows.
+
+With `options.selection`, `cotal_connect` takes channels, a role and capabilities,
 builds a canonical proposal with core's `conversationSelection`, and hands it to `open`. Its
 description tells the agent to ask in that first call for the channels, role and capabilities it
 already knows it needs, so the person approves one request. Only the

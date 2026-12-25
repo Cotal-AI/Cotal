@@ -378,13 +378,13 @@ affects all interactive Manager verbs, not only `ps`. Select your remote Manager
 spawn, run or terminal operations. Explicit pins and managed-seat launching bindings keep their rules.
 There is no user flag for the policy, and stock `up` and recovery defaults do not enable it.
 
-A connection that the broker refuses, or that does not open within 5 seconds, sends nothing. A manager
-command then connects again, as do `send` and the other commands that open a one-shot connection, up
-to 4 attempts 1 second apart. A view the auth service refused for a moment, or an auth service that
-answered late, then just works. When every attempt fails the command says nothing was sent and is
-refused, exit 2: `PERMISSION_DENIED` when the broker refused each attempt, `TARGET_UNAVAILABLE` when
-none opened in time. The broker's own words stay in the native detail. On a user-auth mesh the space's
-auth service logs why it refused.
+A connection that the broker refuses, or that does not open within 5 seconds, ends before the command
+sends its request. A manager command then connects again, as do `send` and the other commands that
+open a one-shot connection, up to 4 attempts 1 second apart. A view the auth service refused for a
+moment, or an auth service that answered late, then just works. When every attempt fails the command
+says its request was not sent and is refused, exit 2: `PERMISSION_DENIED` when the broker refused each
+attempt, `TARGET_UNAVAILABLE` when none opened in time. The broker's own words stay in the native
+detail. On a user-auth mesh the space's auth service logs why it refused.
 
 A seat is reported as **not found** only when every reachable instance answered for itself. An
 instance that stayed silent past the deadline, or that refused the read rather than answering, said
@@ -707,6 +707,14 @@ receipt retains the inspect error and responding manager. It records local pre-s
 without inventing a native effect outcome. When a manager cannot resolve the agent named by `stop`,
 the suggested `ps` names the space that `stop` resolved, even if you did not pass `--space`. It also
 keeps the broker option, any explicit manager selection, and the output format.
+A lookup that fails or gets no answer is refused the same way, with exit 2, because the request
+itself is sent only after it.
+
+`stop`, `input` and `attach` find a renamed agent by the name the roster shows. The name it was
+launched with also works. If another agent shows that name, an open or static space refuses it as
+ambiguous, and a user sign-in space takes the agent launched with it. With `--on`, the command takes
+the agent that manager runs, even when an agent elsewhere shows the same name. When a user sign-in
+space has several managers, use the launch name or `--on`.
 
 When the manager refuses a stop, terminal input or first attach before anything ran, for example
 because the agent is not running or the caller may not control it, its reply carries

@@ -841,10 +841,12 @@ try {
         }),
       );
 
+      // The emitter refuses to start when the principal's record is behind the log's last acknowledgement,
+      // so the record below starts at the 9 written above.
       const wal = await EventWal.open(walPath, { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: true });
       c("bracket:the-migrated-document-records-NO-bracket-state", wal.brackets === null, wal.brackets);
       const ep = new FakeEndpoint();
-      const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source: new JsonlFileSource<Rec>(src), map: orphan });
+      const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(9), source: new JsonlFileSource<Rec>(src), map: orphan });
       append(src, { run: "r1", msg: "m1", text: "mid-run" });
       const p = await attempt(() => em.pump());
       c(
@@ -869,7 +871,8 @@ try {
     {
       const { wal, source, src, walPath } = await fresh("bracket-restored-but-writer-wrong");
       const ep = new FakeEndpoint();
-      const warm = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source, map: openRunOnly });
+      const subjectFrontier = memorySubjectFrontier();
+      const warm = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier, source, map: openRunOnly });
       await warm.pump();
       append(src, { run: "r1", msg: "m1", text: "opens a run" });
       ep.answers = [{ seq: 4, duplicate: false }];
@@ -878,7 +881,7 @@ try {
       const reopened = await EventWal.open(walPath, { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: true });
       // The run IS open and IS remembered — so content for a message that was never started is the
       // writer being wrong, not us having forgotten.
-      const restarted = await AguiEmitter.start({ endpoint: ep, wal: reopened, subjectFrontier: memorySubjectFrontier(), source: new JsonlFileSource<Rec>(src), map: orphan });
+      const restarted = await AguiEmitter.start({ endpoint: ep, wal: reopened, subjectFrontier, source: new JsonlFileSource<Rec>(src), map: orphan });
       append(src, { run: "r1", msg: "NEVER-STARTED", text: "x" });
       const p = await attempt(() => restarted.pump());
       c(
@@ -919,7 +922,7 @@ try {
           : r.run === "r1"
             ? openRunOnly(r)
             : { runId: "rZ", events: [runFinished({ threadId: THREAD, runId: "rZ", timestamp: 9 })] };
-      const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source: new JsonlFileSource<Rec>(src), map: openThenViolate });
+      const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(9), source: new JsonlFileSource<Rec>(src), map: openThenViolate });
       ep.maxPayload = 80; // smaller than any single unit: validation succeeds, packing refuses
       append(src, { run: "r1", msg: "m1", text: "hello" });
       const packFailed = await attempt(() => em.pump());

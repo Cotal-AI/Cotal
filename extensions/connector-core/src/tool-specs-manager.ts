@@ -4,6 +4,7 @@
 import { execFileSync } from "node:child_process";
 import { z } from "zod";
 import { peerLabel, assertLifecycleToken, isPermissionDenied, renderLifecycleBlocked, LANG_PROBLEM_DETAIL_KIND, parseDuration, type ControlReply, type InlinePersona, type PersonaEndpoint } from "@cotal-ai/core";
+import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { DELEGATION_GUIDANCE } from "./delegation.js";
 import { submitFeedback, type FeedbackInput } from "./feedback.js";
@@ -64,6 +65,80 @@ const managerInstanceArg = z
   .optional()
   .describe("Optional manager instance id for a multi-manager space. When omitted, a seat a manager launched uses that manager and any other caller lets the mesh select one; on a user-auth mesh with several of your managers live, that selection refuses and lists their ids. A pin that cannot be resolved is refused without falling back to another manager.");
 
+const runIdArg = z.string().min(1);
+const runEndpointArg = z.string().min(1).optional();
+const runPageArg = z.strictObject({
+  limit: z.number().int().min(1).max(16).optional(),
+  cursor: z.string().min(1).max(3072).regex(/^[A-Za-z0-9_-]+$/).optional(),
+}).optional();
+
+type RunTarget = { endpoint?: string; instance?: string };
+type RunStatusArgs = RunTarget & { runId: string };
+type RunListArgs = RunTarget & { page?: z.infer<typeof runPageArg> };
+
+async function readRunStatus(agent: MeshAgent, _config: AgentConfig, a: RunStatusArgs): Promise<ToolResult> {
+  try {
+    const reply = await agent.run("status", { runId: a.runId, endpoint: a.endpoint }, a.instance);
+    if (!reply.ok) return err(renderRunRefusal("status", reply));
+    const v = reply.data as { runId: string; endpoint: string; status?: { state: string; holder: string; epoch: number }; journal: Array<{ n: number; kind: string; holder?: string; epoch?: number; replayedTo?: number; step?: string; outcome?: string; asks?: string; addressee?: string; errorCode?: string; errorMessage?: string }> };
+    const head = `run ${v.runId} on ${v.endpoint}: ${v.status ? `${v.status.state}, holder ${v.status.holder}, epoch ${v.status.epoch}` : "(no status)"}`;
+    const lines = v.journal.map((r) => r.kind === "activation"
+      ? `#${r.n}  activation  holder=${r.holder} epoch=${r.epoch} replayedTo=${r.replayedTo}`
+      : `#${r.n}  step  ${r.step}  ${r.outcome}${r.asks !== undefined ? `\n      asks: ${r.asks}${r.addressee !== undefined ? ` (escalates to ${r.addressee})` : ""}` : ""}${r.errorCode || r.errorMessage ? `\n      error: ${r.errorCode && r.errorMessage ? `${r.errorCode}: ${r.errorMessage}` : (r.errorCode ?? r.errorMessage)}` : ""}`);
+    return ok([head, ...(lines.length ? lines : ["(no journal records: never started, or retired)"])].join("\n"));
+  } catch (e) {
+    return runFailure("cotal_run status", e);
+  }
+}
+
+async function readRunList(agent: MeshAgent, config: AgentConfig, a: RunListArgs): Promise<ToolResult> {
+  if (a.page !== undefined && a.instance === undefined && config.managerInstanceId === undefined)
+    return err("cotal_run ps: diagnostic pages require an explicit instance or a bound manager");
+  try {
+    const reply = await agent.run("ps", { endpoint: a.endpoint, ...(a.page !== undefined ? { page: a.page } : {}) }, a.instance);
+    if (!reply.ok) return err(renderRunRefusal("ps", reply));
+    if (a.page !== undefined) {
+      const page = reply.data as { semantics?: unknown; nextCursor?: unknown } | null;
+      if (page === null || typeof page !== "object" || Array.isArray(page) || page.semantics !== "diagnostic")
+        return err("the manager did not return a diagnostic inventory page");
+      const text = JSON.stringify(page);
+      if (a.page.cursor !== undefined && page.nextCursor === a.page.cursor)
+        return err(`Diagnostic inventory made no progress; retain this incomplete observation, do not retry in a loop: ${text}`);
+      return ok(text);
+    }
+    const rows = reply.data as Array<{ runId: string; endpoint: string; state?: string; holder?: string; journalHigh?: number; forkedFrom?: { run: string; step: string } }>;
+    if (rows.length === 0) return ok("No workflow runs are recorded in this space.");
+    return ok(rows.map((r) => `${r.runId}  ${r.endpoint}  ${r.state ?? "(no status)"}  holder=${r.holder ?? "-"}  journal=${r.journalHigh ?? "-"}${r.forkedFrom ? `  forked-from=${r.forkedFrom.run}@${r.forkedFrom.step}` : ""}`).join("\n"));
+  } catch (e) {
+    return runFailure("cotal_run ps", e);
+  }
+}
+
+const readRunTarget = {
+  endpoint: runEndpointArg.describe("The endpoint the run records live under. Omit for runs the manager hosts."),
+  instance: managerInstanceArg,
+};
+
+export const runReadToolSpecs: readonly CotalToolSpecDecl[] = [
+  {
+    name: "cotal_run_status",
+    title: "Cotal: read a workflow run",
+    description: "Read one workflow run's recorded state and step journal from its manager.",
+    schema: { runId: runIdArg.describe("The run id returned by the manager."), ...readRunTarget },
+    run: readRunStatus,
+  },
+  {
+    name: "cotal_run_list",
+    title: "Cotal: list workflow runs",
+    description: "List recorded workflow runs. An optional page returns a bounded diagnostic inventory; a continuation is not a snapshot or proof of absence.",
+    schema: {
+      ...readRunTarget,
+      page: runPageArg.describe("One diagnostic JSON page: limit is a whole number from 1 to 16 (default 8), and cursor continues from the preceding page. Pin the manager with instance unless this session is already bound. A manager from release 0.88.0 or earlier refuses page."),
+    },
+    run: readRunList,
+  },
+];
+
 /** Contact email for keyless feedback: explicit arg → COTAL_FEEDBACK_EMAIL → git config. */
 function resolveFeedbackEmail(explicit: string | undefined, env?: NodeJS.ProcessEnv): string | undefined {
   if (explicit?.trim()) return explicit.trim();
@@ -108,9 +183,60 @@ export function spawnResult(s: {
   return `${lead} on ${on}${about}. Post the brief there, and mention it only when it must act.${s.once ? "" : " Despawn it when its job is done."}`;
 }
 
+function goalResultCall(goalId: string): string {
+  return `cotal_invoke(endpoint="manager", command="goal-result", args={"goalId":${JSON.stringify(goalId)}})`;
+}
+
+const CHECK_SPAWN = "Check the roster for the seat or ask the operator to check the manager.";
+
+function unknownSpawnSubmission(name: string, goalId: string, reason: string | undefined, canInvoke: boolean): ToolResult {
+  const next = canInvoke ? goalResultCall(goalId) : CHECK_SPAWN;
+  const followUp = canInvoke ? `Next: ${next} as this same caller, or inspect 'ps'/'inspect'.` : next;
+  const message = `Spawn submission for ${name} has an unknown outcome for goal "${goalId}". Acceptance has not been confirmed; the seat may appear later. Do NOT retry: another submission could create a second lifecycle. ${reason ?? "The submission wait ended."} ${followUp} A missing result does not prove the submission failed.`;
+  return { text: message, structured: { status: "unknown", name, goalId, next, message } };
+}
+
+type SpawnData = {
+  name?: string; goalId?: string; agent?: string; mode?: string; model?: string; id?: string; actor?: string; executor?: { lifecycleUid: string };
+  pinAudit?: { requested: string; error: string; unreported?: true };
+  once?: { goalId: string; deadlineAt?: number }; waitingFor?: string; startupNotice?: string;
+};
+
+function spawnPinAudit(lead: string, name: string, data: SpawnData, manager: string | undefined, pending: boolean, canInvoke: boolean): ToolResult | undefined {
+  if (!data.pinAudit) return undefined;
+  // Only the pin read failed. Report the allocated seat so the caller does not launch another.
+  const { requested, error: auditError, unreported } = data.pinAudit;
+  const { agent, mode, goalId } = data;
+  const id = data.id ?? data.actor;
+  const state = pending ? "it has not joined the mesh within its readiness window and may still be booting" : "it joined the mesh";
+  const audit = unreported ? "was not reported by this manager" : "could not be audited";
+  const error = pinAuditResultError(auditError);
+  const checkSeat = canInvoke
+    ? "To check on it, inspect it with cotal_invoke on the manager endpoint rather than spawning with different options."
+    : "Check the roster for the seat or ask the operator to inspect it rather than spawning with different options.";
+  const checkModel = canInvoke
+    ? "To check which model it runs, inspect it with cotal_invoke on the manager endpoint."
+    : "The operator can inspect the seat to check which model it runs.";
+  const followUp = pending
+    ? `An identical retry in this session while it is starting returns the same goal. ${checkSeat}`
+    : `It is running, so spawning it again would start a second agent. ${checkModel}`;
+  const message = `${lead} (id ${id}, manager ${manager}${agent ? `, harness ${agent}` : ""}${mode ? `, runtime ${mode}` : ""})${goalId ? `, accepted goal "${goalId}"` : ""}: ${state}, but its model pin ${JSON.stringify(requested)} ${audit} (${error}). ${followUp}`;
+  return {
+    text: message,
+    structured: {
+      status: "partial", name, id, manager, goalId, ...(agent ? { agent } : {}), ...(mode ? { runtime: mode } : {}), joined: !pending,
+      model: { requested, audited: false, reported: !unreported, error }, message,
+    },
+  };
+}
+
 /** The specs of `cotal_spawn`, `cotal_feedback`, `cotal_despawn`, `cotal_yield`, `cotal_run`, `cotal_persona`
  *  and `cotal_personas`, in that order. The parameters are `cotalToolSpecs`'s parameters of the same names. */
-export function managerToolSpecs(config: AgentConfig, source: string, env?: NodeJS.ProcessEnv): CotalToolSpecDecl[] {
+export function managerToolSpecs(config: AgentConfig, source: string, env?: NodeJS.ProcessEnv, tools?: ReadonlySet<string>): CotalToolSpecDecl[] {
+  const canListEndpoints = tools?.has("cotal_endpoints") ?? true;
+  const canDescribe = tools?.has("cotal_describe") ?? true;
+  const canInvoke = tools?.has("cotal_invoke") ?? true;
+  const onceReport = "This connection has no tool to retrieve the goal result. If you need a report, ask the helper in the original prompt to send an appropriate summary only to an authorized recipient or channel. Do not start it again to get a report.";
   return [
     {
       name: "cotal_spawn",
@@ -122,8 +248,12 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
         "To start a saved persona instead, pass its name and no persona; cotal_personas lists them. Pass persona.save: true, or use cotal_persona, only for a persona worth reusing. " +
         'Example: `{name: "reviewer", join: ["review.login-page"], persona: {description: "Reviews login changes for the app lead. Send sign-in bugs here.", prompt: "You review the login page change and report each finding with its file and line.", allowSubscribe: ["review.login-page"], allowPublish: ["review.login-page"]}, prompt: "Read the brief on #review.login-page, post your findings there, then despawn yourself."}` ' +
         "The new agent can read and post wherever its persona allows. A persona you pass here, or an operator's persona, that names no channels gets your read and post grants and no more; one you save with cotal_persona gets only the channels it lists. Give a helper only the channels its job needs. " +
-        "On a mesh that checks grants, a spawn that asks for more than you hold is refused. It gets one of your capabilities only if its persona lists it in capabilities. To let it call an endpoint command you can call, list it in persona.endpoints, such as [{endpoint: \"com.example.orders\", commands: [\"list\"]}]. A per-user auth mesh refuses endpoints in a persona, because the operator grants endpoint access there, so ask the user if the job needs it. cotal_orientation shows what you hold, and cotal_endpoints the endpoint commands you can call. " +
+        "On a mesh that checks grants, a spawn that asks for more than you hold is refused. It gets one of your capabilities only if its persona lists it in capabilities. To let it call an endpoint command you can call, list it in persona.endpoints, such as [{endpoint: \"com.example.orders\", commands: [\"list\"]}]. A per-user auth mesh refuses endpoints in a persona, because the operator grants endpoint access there, so ask the user if the job needs it. " +
+        (canListEndpoints
+          ? "cotal_orientation shows what you hold, and cotal_endpoints the endpoint commands you can call. "
+          : "Your orientation card shows what you hold. The operator can confirm any endpoint access the helper needs. ") +
         "For a single job, pass once: true with the prompt, and the helper is stopped when it ends that turn; or tell it in the prompt to despawn itself when done, as in the example. A standing teammate keeps running until it despawns itself or you call cotal_despawn. " +
+        (canInvoke ? "" : `${onceReport} `) +
         "For work with several steps, a wait on a person, or a need to survive restarts, use cotal_run.",
       schema: {
         name: z.string().describe("With `persona`, the new helper's name (auto-numbered with an underscore, e.g. reviewer_2, if that's taken). Without it, which catalog persona to spawn: the persona FILENAME in .cotal/agents (e.g. `review-critic`), without the .md; the peer joins under the persona's own `name:`, and an unknown name fails."),
@@ -238,22 +368,14 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           const accepted = reply.data as { goalId?: string; submissionUnknown?: boolean } | undefined;
           if (!reply.ok && !pending && reply.outcome === "unknown" && accepted?.goalId && !accepted.submissionUnknown) {
             const goalId = accepted.goalId;
-            const message = `Spawn for ${name} was accepted as goal "${goalId}", but its outcome is not known yet. It may still be starting or may already have succeeded. An identical retry in this session returns the same goal instead of submitting another spawn. Inspect 'ps'/'inspect' or read manager goal-result for this goal as the same caller.`;
+            const followUp = canInvoke ? "Inspect 'ps'/'inspect' or read manager goal-result for this goal as the same caller." : CHECK_SPAWN;
+            const message = `Spawn for ${name} was accepted as goal "${goalId}", but its outcome is not known yet. It may still be starting or may already have succeeded. An identical retry in this session returns the same goal instead of submitting another spawn. ${followUp}`;
             return { text: message, structured: { status: "unknown", name, goalId, manager: reply.instanceId, message } };
           }
-          const submission = reply.data as { goalId?: string; submissionUnknown?: boolean } | undefined;
-          if (!reply.ok && submission?.submissionUnknown && submission.goalId) {
-            const goalId = submission.goalId;
-            const next = `cotal_invoke(endpoint="manager", command="goal-result", args={"goalId":${JSON.stringify(goalId)}})`;
-            const message = `Spawn submission for ${name} has an unknown outcome for goal "${goalId}". Acceptance has not been confirmed; the seat may appear later. Do NOT retry: another submission could create a second lifecycle. ${reply.error ?? "The submission wait ended."} Next: ${next} as this same caller, or inspect 'ps'/'inspect'. A missing result does not prove the submission failed.`;
-            return { text: message, structured: { status: "unknown", name, goalId, next, message } };
-          }
+          if (!reply.ok && accepted?.submissionUnknown && accepted.goalId)
+            return unknownSpawnSubmission(name, accepted.goalId, reply.error, canInvoke);
           if (!reply.ok && !pending) return err(`Couldn't spawn ${name}: ${renderLifecycleBlocked(reply.error ?? "manager refused", reply)}`);
-          const d = reply.data as {
-            name?: string; goalId?: string; agent?: string; mode?: string; model?: string; id?: string; actor?: string; executor?: { lifecycleUid: string };
-            pinAudit?: { requested: string; error: string; unreported?: true };
-            once?: { goalId: string; deadlineAt?: number }; waitingFor?: string; startupNotice?: string;
-          } | undefined;
+          const d = reply.data as SpawnData | undefined;
           const actual = d?.name ?? name; // the manager auto-numbers on a collision — report what it spawned
           const mode = d?.mode;
           const seatId = typeof d?.id === "string" ? d.id : d?.actor;
@@ -262,33 +384,17 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           // `actual`, not silently address the wrong peer later (the tool result is the only channel).
           const lead = actual !== name ? `"${name}" was taken — spawning ${who} instead` : `Spawning ${who}`;
           const pin = d?.model ? ` recorded model ${JSON.stringify(d.model)}` : "";
-          // The seat launched and only its pin read failed: a partial outcome naming the seat, so the
-          // caller knows it is running instead of spawning a second seat.
-          if (d?.pinAudit) {
-            const { requested, error: auditError, unreported } = d.pinAudit;
-            const id = d.id ?? d.actor;
-            const manager = d.executor?.lifecycleUid ?? reply.instanceId;
-            const state = pending ? "it has not joined the mesh within its readiness window and may still be booting" : "it joined the mesh";
-            const audit = unreported ? "was not reported by this manager" : "could not be audited";
-            const error = pinAuditResultError(auditError);
-            const message = `${lead} (id ${id}, manager ${manager}${d.agent ? `, harness ${d.agent}` : ""}${mode ? `, runtime ${mode}` : ""})${d.goalId ? `, accepted goal "${d.goalId}"` : ""}: ${state}, but its model pin ${JSON.stringify(requested)} ${audit} (${error}). ` +
-              (pending ? "An identical retry in this session while it is starting returns the same goal. To check on it, inspect it with cotal_invoke on the manager endpoint rather than spawning with different options." : "It is running, so spawning it again would start a second agent. To check which model it runs, inspect it with cotal_invoke on the manager endpoint.");
-            return {
-              text: message,
-              structured: {
-                status: "partial", name: actual, id, manager, goalId: d.goalId, ...(d.agent ? { agent: d.agent } : {}), ...(mode ? { runtime: mode } : {}), joined: !pending,
-                model: { requested, audited: false, reported: !unreported, error }, message,
-              },
-            };
-          }
+          const partial = d && spawnPinAudit(lead, actual, d, d.executor?.lifecycleUid ?? reply.instanceId, pending, canInvoke);
+          if (partial) return partial;
           if (pending) {
             const goalId = d?.goalId;
             const message = `${lead}${pin} (id ${d?.actor}, manager ${d?.executor?.lifecycleUid}): accepted${goalId ? ` as goal "${goalId}"` : ""}, but its readiness outcome is not known yet. It may still be starting. An identical retry by this caller while it is starting returns this same goal, not another seat. Watch cotal_roster for ${shownSpawnName(actual, seatId)} or inspect it before deciding what to do.`;
             return { text: message, structured: { status: "starting", name: actual, goalId, id: seatId, manager: reply.instanceId, message } };
           }
-          // A once spawn names its task, so the spawner can read how it ended.
+          // A once spawn names its task and says how the result can reach the spawner.
           const task = d?.once
-            ? ` Its task is goal ${JSON.stringify(d.once.goalId)}, ${d.once.deadlineAt !== undefined ? `with a deadline of ${new Date(d.once.deadlineAt).toISOString()}` : "with no deadline"}; it is stopped when the task ends. Read the outcome with cotal_invoke(endpoint="manager", command="goal-result", args={"goalId":${JSON.stringify(d.once.goalId)}}).`
+            ? ` Its task is goal ${JSON.stringify(d.once.goalId)}, ${d.once.deadlineAt !== undefined ? `with a deadline of ${new Date(d.once.deadlineAt).toISOString()}` : "with no deadline"}; it is stopped when the task ends. ` +
+              (canInvoke ? `Read the outcome with ${goalResultCall(d.once.goalId)}.` : onceReport)
             : "";
           // The manager's word that nothing wakes the seat while idle: a DM to it waits for a turn
           // somebody else starts, so the spawner must not hand it work and go idle waiting.
@@ -404,15 +510,12 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
         source: z.string().min(1).optional().describe("start only: the cotal-lang program source, inline. Required for start."),
         file: z.string().min(1).optional().describe("start only: a file name to attribute the source to in error messages. Diagnostic only; nothing is read from disk."),
         timeout: z.string().min(1).optional().describe("start/resume: the default checkpoint timeout for the drive, as a duration (e.g. `1h`, `30m`). Default 1h."),
-        runId: z.string().min(1).optional().describe("Required for status, answer and resume: the run id (`run-<32 hex>`) returned by start or ps."),
+        runId: runIdArg.optional().describe("Required for status, answer and resume: the run id (`run-<32 hex>`) returned by start or ps."),
         stepKey: z.string().min(1).optional().describe("Required for answer: copy the exact open step key from status, e.g. `/checkpoint:approve#0`."),
         value: z.unknown().optional().describe("answer only: supply the value requested by the open checkpoint or ask and match its answer shape. A checkpoint may resolve without a value; an ask must receive its requested record. Use null only when that is the intended answer."),
         artifact: z.string().min(1).optional().describe("answer only: a reference to what you reviewed before answering, recorded beside the answer."),
-        endpoint: z.string().min(1).optional().describe("status/ps/answer: the endpoint the run record lives under. Omit for runs the manager hosts."),
-        page: z.strictObject({
-          limit: z.number().int().min(1).max(16).optional(),
-          cursor: z.string().min(1).max(3072).regex(/^[A-Za-z0-9_-]+$/).optional(),
-        }).optional().describe("ps only: one bounded diagnostic JSON page, default 8 rows. Pin the manager with instance unless this session is already bound. Continuation is not snapshot, absence or ownership proof. A manager from release 0.88.0 or earlier refuses `page`."),
+        endpoint: runEndpointArg.describe("status/ps/answer: the endpoint the run record lives under. Omit for runs the manager hosts."),
+        page: runPageArg.describe("ps only: one bounded diagnostic JSON page, default 8 rows. Pin the manager with instance unless this session is already bound. Continuation is not snapshot, absence or ownership proof. A manager from release 0.88.0 or earlier refuses `page`."),
         instance: managerInstanceArg,
       },
       async run(
@@ -424,8 +527,6 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           a[field] === undefined ? err(`cotal_run ${verb}: \`${String(field)}\` is required`) : undefined;
         try {
           if (a.page !== undefined && a.verb !== "ps") return err("cotal_run: page is supported only for ps");
-          if (a.page !== undefined && a.instance === undefined && config.managerInstanceId === undefined)
-            return err("cotal_run ps: diagnostic pages require an explicit instance or a bound manager");
           if (a.verb === "start") {
             const missing = need("source", "start");
             if (missing) return missing;
@@ -441,33 +542,10 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             if (!reply.ok) return err(renderRunRefusal("resume", reply));
             return ok(`Resumed run ${a.runId} on the manager from its recorded program.${a.instance ? ` Use instance="${a.instance}" for subsequent status and answer calls to this manager.` : ""}`);
           }
-          if (a.verb === "ps") {
-            const reply = await agent.run("ps", { endpoint: a.endpoint, ...(a.page !== undefined ? { page: a.page } : {}) }, a.instance);
-            if (!reply.ok) return err(renderRunRefusal("ps", reply));
-            if (a.page !== undefined) {
-              const page = reply.data as { semantics?: unknown; nextCursor?: unknown } | null;
-              if (page === null || typeof page !== "object" || Array.isArray(page) || page.semantics !== "diagnostic")
-                return err("the manager did not return a diagnostic inventory page");
-              const text = JSON.stringify(page);
-              if (a.page.cursor !== undefined && page.nextCursor === a.page.cursor)
-                return err(`Diagnostic inventory made no progress; retain this incomplete observation, do not retry in a loop: ${text}`);
-              return ok(text);
-            }
-            const rows = reply.data as Array<{ runId: string; endpoint: string; state?: string; holder?: string; journalHigh?: number; forkedFrom?: { run: string; step: string } }>;
-            if (rows.length === 0) return ok("No workflow runs are recorded in this space.");
-            return ok(rows.map((r) => `${r.runId}  ${r.endpoint}  ${r.state ?? "(no status)"}  holder=${r.holder ?? "-"}  journal=${r.journalHigh ?? "-"}${r.forkedFrom ? `  forked-from=${r.forkedFrom.run}@${r.forkedFrom.step}` : ""}`).join("\n"));
-          }
+          if (a.verb === "ps") return readRunList(agent, config, a);
           if (a.verb === "status") {
-            const missing = need("runId", "status");
-            if (missing) return missing;
-            const reply = await agent.run("status", { runId: a.runId, endpoint: a.endpoint }, a.instance);
-            if (!reply.ok) return err(renderRunRefusal("status", reply));
-            const v = reply.data as { runId: string; endpoint: string; status?: { state: string; holder: string; epoch: number }; journal: Array<{ n: number; kind: string; holder?: string; epoch?: number; replayedTo?: number; step?: string; outcome?: string; asks?: string; addressee?: string; errorCode?: string; errorMessage?: string }> };
-            const head = `run ${v.runId} on ${v.endpoint}: ${v.status ? `${v.status.state}, holder ${v.status.holder}, epoch ${v.status.epoch}` : "(no status)"}`;
-            const lines = v.journal.map((r) => r.kind === "activation"
-              ? `#${r.n}  activation  holder=${r.holder} epoch=${r.epoch} replayedTo=${r.replayedTo}`
-              : `#${r.n}  step  ${r.step}  ${r.outcome}${r.asks !== undefined ? `\n      asks: ${r.asks}${r.addressee !== undefined ? ` (escalates to ${r.addressee})` : ""}` : ""}${r.errorCode || r.errorMessage ? `\n      error: ${r.errorCode && r.errorMessage ? `${r.errorCode}: ${r.errorMessage}` : (r.errorCode ?? r.errorMessage)}` : ""}`);
-            return ok([head, ...(lines.length ? lines : ["(no journal records: never started, or retired)"])].join("\n"));
+            if (a.runId === undefined) return err("cotal_run status: `runId` is required");
+            return readRunStatus(agent, config, { ...a, runId: a.runId });
           }
           const missing = need("runId", "answer") ?? need("stepKey", "answer");
           if (missing) return missing;
@@ -485,11 +563,19 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       name: "cotal_persona",
       title: "Cotal: define a persona",
       description:
-        "Save a persona that cotal_spawn can start by name. Most jobs need a persona written for them. For one job, pass persona to cotal_spawn instead, and save one here only when it is worth reusing. Reuse one from cotal_personas only when it really fits, such as a general reviewer. Every persona you save stays in the user's workspace after the helper stops. No cotal_* tool removes one: remove one you own with cotal_invoke, endpoint `manager`, command `remove-persona`, args `{ name }`; the operator removes any with `cotal persona remove <name>`. " +
+        "Save a persona that cotal_spawn can start by name. Most jobs need a persona written for them. For one job, pass persona to cotal_spawn instead, and save one here only when it is worth reusing. Reuse one from cotal_personas only when it really fits, such as a general reviewer. Every persona you save stays in the user's workspace after the helper stops. " +
+        (canInvoke
+          ? "No cotal_* tool removes one: remove one you own with cotal_invoke, endpoint `manager`, command `remove-persona`, args `{ name }`; the operator removes any with `cotal persona remove <name>`. "
+          : "The operator can remove a saved persona with `cotal persona remove <name>`. ") +
         "Name it after what it does, such as review-login-page. For a new persona, include description in the prompt's frontmatter. Say what the agent owns, what to send it and who supervises it if applicable. Keep private details and current activity out of the description. Write the prompt body about the job: what to do, where the brief is, how to report, and when to stop. Point to sources for facts rather than stating them. Set role when others should reach it through a role. " +
         "List its channels and give it only what the job needs: subscribe for where it starts, allowSubscribe for what it may read, and allowPublish for what it may post to. A wildcard works in all three. For example, review.> covers every channel under review, including ones opened later, and review.* covers one level. If you list subscribe alone, it may read just those channels and can't post anywhere. Leave all three out and it can read and post nowhere, so list the channels it needs. A persona you pass to cotal_spawn differs here: with no channel field it takes your own read and post grants. " +
         "To give its agent one of your capabilities, list it in capabilities. cotal_orientation shows the ones you hold. To let it call an endpoint command, list it in endpoints, a per-user auth mesh excepted. You can give only channels, capabilities and endpoint commands you hold, and each later spawn of the persona is checked again against its spawner. A wire save does not keep launch options. Only you or an operator can change a persona you saved.\n\n" +
-        "Before you write one, check what you can give. cotal_orientation shows your own channels and capabilities, and cotal_channels lists the channels in the space. cotal_endpoints lists the endpoints you can call, and cotal_describe shows what one lets a caller do. The agent-files page in cotal_docs lists every persona field.\n\n" +
+        "Before you write one, check what you can give. cotal_orientation shows your own channels and capabilities, and cotal_channels lists the channels in the space. " +
+        (canListEndpoints && canDescribe ? "cotal_endpoints lists the endpoints you can call, and cotal_describe shows what one lets a caller do. "
+          : canListEndpoints ? "cotal_endpoints lists the endpoints you can call. "
+          : canDescribe ? "For an endpoint you know, cotal_describe shows what it lets a caller do. "
+          : "The operator can confirm which endpoint commands the persona may use. ") +
+        "The agent-files page in cotal_docs lists every persona field.\n\n" +
         "Example:\n\n" +
         "```\n" +
         "{\n" +

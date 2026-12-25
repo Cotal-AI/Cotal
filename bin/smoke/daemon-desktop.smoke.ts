@@ -46,6 +46,49 @@ await assert.rejects(readDesktopRequest(Readable.from(["x".repeat(65537)]))); ch
 await assert.rejects(readDesktopRequest(Readable.from(['{"op":"status"}\n{"op":"install"}\n']))); checks++;
 check("one framed request is decoded", (await readDesktopRequest(Readable.from(['{"op":"status"}\n']))).op === "status");
 
+/** The app's input in the given chunks, read one by one: which request it was, if any, and how often it was then stopped. */
+async function readInput(chunks: readonly string[]): Promise<string> {
+  const input = new PassThrough();
+  let stops = 0;
+  const read = readDesktopRequest(input, () => { stops++; }).then(request => request.op, () => "refused");
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  for (const chunk of chunks) { input.write(chunk); await turn(); }
+  input.end();
+  const op = await read;
+  await turn();
+  return `${op} ${stops}`;
+}
+{
+  const bad: string[] = [];
+  let read = 0;
+  const expectInput = async (expected: string, ...chunks: string[]) => {
+    read++;
+    const got = await readInput(chunks);
+    if (got !== expected) bad.push(`${JSON.stringify(chunks)}: ${got}, expected ${expected}`);
+  };
+  for (const eol of ["\n", "\r\n"]) {
+    const whole = `{"op":"status"}${eol}{"cancel":true}${eol}`;
+    for (let at = 1; at < whole.length; at++) await expectInput("status 1", whole.slice(0, at), whole.slice(at));
+    await expectInput("status 1", whole);
+    await expectInput("status 1", ...whole);
+    for (let end = whole.indexOf("\n") + 1; end < whole.length; end++) await expectInput("status 0", ...whole.slice(0, end));
+  }
+  for (const other of ['{"cancel":true}x\n', '{"cancel":false}\n', '{"cancel":true,"id":1}\n', '{"op":"install"}\n']) {
+    await expectInput("refused 0", `{"op":"status"}\n${other}`);
+    await expectInput("status 0", '{"op":"status"}\n', other, '{"cancel":true}\n');
+  }
+  // Nothing before or inside the line is passed over, wherever the chunks end.
+  for (const pad of [" ", "\t", "\n", "\r"]) {
+    const line = `${pad}{"cancel":true}\n`;
+    await expectInput("refused 0", `{"op":"status"}\n${line}`);
+    await expectInput("status 0", `{"op":"status"}\n${pad}`, line.slice(1));
+    await expectInput("status 0", '{"op":"status"}\n', pad, line.slice(1));
+    await expectInput("status 0", ...`{"op":"status"}\n${line}`);
+  }
+  console.log(`  COUNT stop_line inputs=${read}`);
+  check(`the line that stops a request is read however it is split, and nothing else is: ${bad.join("; ")}`, read === 125 && bad.length === 0);
+}
+
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 /** Hides /run/user/<uid> from a bridge child, so a configured runtime that cannot be used is refused as on a machine with no per-user directory. */
 const noPerUserRuntime = new URL("fixtures/no-per-user-runtime.mjs", import.meta.url).href;
@@ -97,7 +140,7 @@ try {
   check("about does not install or start a daemon", !existsSync(paths.socket));
   const noRuntime = await request({ op: "about" }, { runtime: false });
   check("about returns host metadata without a runtime directory", noRuntime.v === 1 && noRuntime.event === "result" && noRuntime.ok === true && noRuntime.result.version === version && typeof noRuntime.result.memoryBytes === "number");
-  const runtimeMessage = "The daemon runtime path is unavailable or too long. On Linux, check XDG_RUNTIME_DIR for the intended operating-system user.";
+  const runtimeMessage = "Cotal can't use the private folder this computer makes for your account when you sign in, so it can't reach its background service.";
   for (const op of ["status", "install", "spaces"]) {
     const refused = await request({ op }, { runtime: join(root, "x".repeat(160)) });
     check(`${op} frames an unavailable runtime directory without raw diagnostics`, refused.v === 1 && refused.event === "result" && refused.ok === false && refused.error.code === "NO_RUNTIME_DIR" && refused.error.message === runtimeMessage);
@@ -149,8 +192,8 @@ try {
     const refused = JSON.parse(await readLine(appPeer, 5000));
     check("the daemon socket never runs an installer directly", refused.ok === false && refused.error.code === "UNKNOWN_OP");
   } finally { appPeer.destroy(); }
-  const refusedApp = await request({ op: "agent-app-install", name: "claude" });
-  check("the actual Desktop bridge refuses install against a foreground daemon without native provenance", refusedApp.ok === false && refusedApp.error.code === "LIFECYCLE_BLOCKED" && refusedApp.error.native?.code === "APP_FOREGROUND");
+  const foregroundApps = await request({ op: "agent-apps" });
+  check("the actual Desktop bridge names a foreground daemon without native provenance", foregroundApps.ok === true && foregroundApps.result.management === "foreground");
   const status = await request({ op: "status" });
   check("kernel-authenticated bridge reaches the actual daemon pid", status.ok === true && status.result.pid === process.pid);
   check("local readiness is explicit", status.result.state === "ready");

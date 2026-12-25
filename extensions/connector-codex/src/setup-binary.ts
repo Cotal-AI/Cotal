@@ -1,5 +1,6 @@
 import { accessSync, constants, lstatSync, statSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
+import { codexProgram } from "./codex-program.js";
 
 const desktopLocations: Partial<Record<NodeJS.Platform, readonly [root: string, engine: string]>> = {
   darwin: ["/Applications/ChatGPT.app", "Contents/Resources/codex-cli/bin/codex"],
@@ -39,7 +40,7 @@ export function resolveChatgptCodex(): SetupCodex | undefined {
 
 /** Resolve personal plugin commands, independently of managed launch requirements. */
 export function resolveSetupCodex(selected?: string, resolvedPath = process.env.PATH): SetupCodex {
-  if (process.platform === "win32") return selected ? { path: selected, source: "Cotal’s selected executable" } : { path: "codex", source: "PATH" };
+  if (process.platform === "win32") return { path: codexProgram(selected ?? "codex", { PATH: resolvedPath }), source: selected ? "Cotal’s selected executable" : "PATH" };
   let problem: unknown;
   const find = (paths: Iterable<string>): string | undefined => {
     for (const path of paths) {

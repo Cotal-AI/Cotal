@@ -290,6 +290,9 @@ export interface AuthProvider extends Extension {
     store: SecretStore;
     dir: string;
     request: RemoteManagerAuthorityRequest;
+    /** The request belongs to a Manager's start, which begins again from nothing if it fails. The provider may
+     * then wait longer for its own sign-in proof. A request without it keeps the ordinary wait. */
+    starting?: boolean;
   }): Promise<RemoteManagerAuthorityMaterial>;
   /** The registered host resolves issued admission and native run state before returning a
    * closed admission or fixed JWT set for a caller-held nkey. No signer reaches the manager. */
@@ -322,6 +325,8 @@ export interface AuthProvider extends Extension {
     store: SecretStore;
     dir: string;
     request: RemoteManagerMaintenanceRequest;
+    /** As in managerServiceAuthority. */
+    starting?: boolean;
   }): Promise<RemoteManagerMaintenanceResult>;
   /** Host-owned manager boot scan. The provider authenticates the human and returns only parsed,
    * owner-scoped manager goal-index entries. No raw records or consumer authority crosses. */

@@ -15,6 +15,7 @@ import {
 } from "@cotal-ai/core";
 import { CustodialPtyRuntime } from "./custodial-pty.js";
 import { LegacyPtyRuntime } from "./pty.js";
+import { ptyPlatformRefusal } from "./pty-platform.js";
 import { HostedPtyRuntime } from "./hosted-pty.js";
 import { unsupportedTransport } from "@cotal-ai/seat";
 import { manifestExtensionNames, materializeFromManifest, runtimeInstallHint } from "@cotal-ai/workspace";
@@ -161,21 +162,6 @@ export function createRuntime(mode: RuntimeMode, session: string, hosted?: { spa
   // A Manager in a service unit of its own keeps its terminal seats under custodians outside it.
   if (hosted && process.platform === "linux" && (mode === "auto" || mode === "pty")) return new HostedPtyRuntime(backend, hosted);
   return backend;
-}
-
-/** The bundled Linux node-pty can import on musl but crash the manager on its first spawn. */
-export function ptyPlatformRefusal(): string | undefined {
-  if (process.platform !== "linux") return undefined;
-  const report = process.report as NodeJS.ProcessReport & { excludeNetwork: boolean };
-  const { excludeNetwork } = report;
-  report.excludeNetwork = true;
-  try {
-    const { header } = report.getReport() as { header: { glibcVersionRuntime?: string; glibcVersionCompiler?: string } };
-    // A statically linked glibc Node may only report the compiler's glibc version.
-    const glibc = header.glibcVersionRuntime ?? header.glibcVersionCompiler;
-    if (typeof glibc === "string" && /^\d+\.\d+(?:\.\d+)*$/.test(glibc)) return undefined;
-  } finally { report.excludeNetwork = excludeNetwork; }
-  return "Cotal's built-in PTY runtime requires glibc on Linux. Alpine and other musl distributions cannot start this runtime. Use a glibc distribution or container such as Debian, Ubuntu, or Fedora.";
 }
 
 function createBackend(mode: RuntimeMode, session: string): Runtime {

@@ -246,9 +246,12 @@ export class AgentSupervision {
       if (this.config.turnRelay === false)
         return { ok: false, error: "this connection belongs to a conversation, not a managed seat, so it has no self to stop; disconnecting retires only this connection" };
       // self-halt: the baseline `stop` command, authz-mode self (the caller triple IS the target)
-      // Open seats can address their launching manager directly. Static credentials retain their
-      // class-only baseline grants; user-auth calls already select their manager through the issuer.
-      const instanceId = !this.config.creds ? this.config.managerInstanceId : undefined;
+      // Open seats and newly issued managed static seats address their launcher directly. A static
+      // credential without the pinned baseline marker retains its class route. User-auth calls
+      // select their manager through the issuer.
+      const instanceId = !this.config.creds || this.config.staticManagerInstancePinned === true
+        ? this.config.managerInstanceId
+        : undefined;
       return this.managerInvoke("stop", { graceful }, {
         target: { mode: "self" },
         ...(instanceId !== undefined ? { instanceId } : {}),
@@ -270,7 +273,10 @@ export class AgentSupervision {
    *  as a manager that did not answer. */
   async run(verb: "start" | "resume" | "answer" | "status" | "ps", args: Record<string, unknown>, instance?: string): Promise<ControlReply> {
     await this.requireConnected();
-    const pin = this.managerPin(instance);
+    const selfInstance = verb === "answer" && instance === undefined && this.config.staticManagerInstancePinned === true
+      ? this.config.managerInstanceId
+      : instance;
+    const pin = this.managerPin(selfInstance);
     if ("error" in pin) return pin.error;
     return this.managerInvoke(`run-${verb}`, args, {
       deadlineMs: RUN_LAUNCH_DEADLINE_MS,

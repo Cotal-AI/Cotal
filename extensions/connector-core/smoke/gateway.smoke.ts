@@ -45,7 +45,9 @@ import { MeshAgent } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import { formatInjection } from "../src/control.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { ApprovalRequired, GATEWAY_ENDPOINT_TOOLS, GATEWAY_INSTRUCTIONS, GATEWAY_TOOLS, NameTaken, WAIT_REPORT_NOW, handleGatewayRequest, registerCotalGatewayTools, serveGatewayStdio, type GatewayConnection, type GatewayHost } from "../src/gateway.js";
+import { ApprovalRequired, GATEWAY_ENDPOINT_TOOLS, GATEWAY_INSTRUCTIONS, GATEWAY_READ_TOOLS, GATEWAY_TOOLS, NameTaken, WAIT_REPORT_NOW, handleGatewayRequest, registerCotalGatewayTools, serveGatewayStdio, type GatewayConnection, type GatewayHost } from "../src/gateway.js";
+import { isCotalPayloadExcludedTool } from "../src/event-payload-policy.js";
+import { checkGatewayReads, readToolOfferings } from "./_gateway-reads.js";
 import { DOCS_VERSION } from "../src/docs.js";
 import { REPLY_ETIQUETTE } from "../src/briefing.js";
 import { pickFreePort } from "./_free-port.js";
@@ -83,6 +85,7 @@ const configFor = (name: string): AgentConfig => {
   space: name.startsWith("overview_") ? "gatewayoverview" : space,
   name,
   ...(name === "overview_reader" ? { role: "overview_review" } : {}),
+  ...(name === "read_preview" ? { role: "read_preview_role" } : {}),
   servers: name.startsWith("severed") ? severedServers : servers,
   subscribe: [channel],
   allowSubscribe: [channel],
@@ -106,8 +109,14 @@ const selections = new Map<string, unknown>();
 const outcomes = new Map<string, never>();
 const outcome = (name: string, value: unknown): void => { outcomes.set(name, value as never); };
 const reserved = new Set<string>();
-const managerTools = new Set([...GATEWAY_TOOLS, "cotal_spawn"]);
-const endpointTools = new Set([...GATEWAY_TOOLS, ...GATEWAY_ENDPOINT_TOOLS]);
+const managerTools = new Set([...GATEWAY_TOOLS, "cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn", "cotal_run"]);
+const endpointTools = new Set([...managerTools, ...GATEWAY_ENDPOINT_TOOLS]);
+// Hosts that offer only part of the endpoint tools.
+const partialTools: Record<string, ReadonlySet<string>> = {
+  "/mcp-endpoints-read": new Set([...managerTools, "cotal_endpoints", "cotal_describe"]),
+  "/mcp-endpoints-list": new Set([...managerTools, "cotal_endpoints"]),
+  "/mcp-endpoints-call": new Set([...managerTools, "cotal_invoke"]),
+};
 const pendingApproval = { requestId: "approval-request-0123456789012345", proposed: null,
   approval: { id: "a".repeat(26), url: `https://authority.example/approve/${"a".repeat(26)}`, expiresAt: "2099-01-01T00:00:00.000Z" } };
 const resumedApprovals: string[] = [];
@@ -154,7 +163,12 @@ const host: GatewayHost = {
       reserved.delete(key);
       throw new Error(`${name} did not connect`);
     }
-    const conn = { id: randomUUID(), agent, config, ...(outcomes.has(name) ? { outcome: outcomes.get(name) } : {}), ...(name === "http_manager_allowed" ? { tools: managerTools } : name === "http_endpoint_allowed" ? { tools: endpointTools } : {}) };
+    const tools = name === "http_manager_allowed" || name === "http_endpoint_restricted" ? managerTools
+      : name === "http_endpoint_allowed" ? endpointTools : name.startsWith("read_auth_") ? managerTools
+        : name === "read_denied" ? GATEWAY_READ_TOOLS : undefined;
+    // The smoke uses the open broker for live inbox traffic and a stand-in for authenticated services.
+    const dispatchConfig = name.startsWith("read_auth_") ? { ...config, creds: "fixture", capabilities: name === "read_auth_allowed" ? ["run"] : [] } : config;
+    const conn = { id: randomUUID(), agent, config: dispatchConfig, ...(outcomes.has(name) ? { outcome: outcomes.get(name) } : {}), ...(tools ? { tools } : {}) };
     live.set(conn.id, { account, conn });
     return conn;
   },
@@ -202,7 +216,8 @@ const http = createServer(async (req, res) => {
     req, res, body: req.method === "POST" ? await readBody(req) : undefined,
     waitSeconds: WAIT, approvalHoldSeconds: 3, approvalResume: true, selection,
     ...(req.url === "/mcp-space" ? { space: true } : {}),
-    ...(req.url === "/mcp-manager" ? { tools: managerTools } : req.url === "/mcp-endpoints" ? { tools: endpointTools } : {}), ...(auth ? { auth } : {}),
+    ...(req.url === "/mcp-manager" ? { tools: managerTools } : req.url === "/mcp-endpoints" ? { tools: endpointTools } : partialTools[req.url ?? ""] ? { tools: partialTools[req.url ?? ""] } : {}),
+    ...readToolOfferings(req.url, managerTools), ...(auth ? { auth } : {}),
   });
 });
 const httpPort = await new Promise<number>((resolve) => http.listen(0, "127.0.0.1", () => resolve((http.address() as { port: number }).port)));
@@ -503,6 +518,84 @@ async function httpEndpointTools(): Promise<void> {
   check("a tool outside both offerable sets is still refused", threw.includes("the gateway cannot offer cotal_feedback"), threw);
 }
 
+async function checkSpawnTextOnGateway(client: Client, name: string, withEndpoints: boolean): Promise<void> {
+  const connected = await call(client, "cotal_connect", { name });
+  const connection_id = idOf(connected);
+  assert(connection_id && !connected.isError, connected.text);
+  const agent = live.get(connection_id)!.conn.agent;
+  const invoke = 'cotal_invoke(endpoint="manager", command="goal-result", args={"goalId":"goal"})';
+  const model = { name: "helper", id: "local.helper", pinAudit: { requested: "test-model", error: "timeout" } };
+  const cases: { label: string; reply: Awaited<ReturnType<MeshAgent["spawn"]>>; withInvoke: string; withoutInvoke: string; once?: boolean }[] = [
+    { label: "unknown submission", reply: { ok: false, outcome: "unknown", data: { goalId: "goal", submissionUnknown: true } },
+      withInvoke: `Next: ${invoke} as this same caller, or inspect 'ps'/'inspect'.`,
+      withoutInvoke: "Check the roster for the seat or ask the operator to check the manager." },
+    { label: "accepted with unknown outcome", reply: { ok: false, outcome: "unknown", data: { goalId: "goal" } },
+      withInvoke: "Inspect 'ps'/'inspect' or read manager goal-result for this goal as the same caller.",
+      withoutInvoke: "Check the roster for the seat or ask the operator to check the manager." },
+    { label: "pin audit while starting", reply: { ok: false, code: "uncertain", data: model },
+      withInvoke: "To check on it, inspect it with cotal_invoke on the manager endpoint rather than spawning with different options.",
+      withoutInvoke: "Check the roster for the seat or ask the operator to inspect it rather than spawning with different options." },
+    { label: "pin audit after join", reply: { ok: true, data: model },
+      withInvoke: "To check which model it runs, inspect it with cotal_invoke on the manager endpoint.",
+      withoutInvoke: "The operator can inspect the seat to check which model it runs." },
+    { label: "single job", reply: { ok: true, data: { name: "helper", once: { goalId: "goal" } } }, once: true,
+      withInvoke: `Read the outcome with ${invoke}.`,
+      withoutInvoke: "This connection has no tool to retrieve the goal result. If you need a report, ask the helper in the original prompt to send an appropriate summary only to an authorized recipient or channel. Do not start it again to get a report." },
+  ];
+  try {
+    for (const cell of cases) {
+      agent.spawn = async () => cell.reply;
+      const result = await call(client, "cotal_spawn", { connection_id, name: "helper", ...(cell.once ? { once: true, prompt: "Send me the outcome." } : {}) });
+      check(`${name}: ${cell.label} gives usable follow-up`, !result.isError && result.text.includes(withEndpoints ? cell.withInvoke : cell.withoutInvoke), result);
+      if (!withEndpoints)
+        check(`${name}: ${cell.label} names no missing endpoint tool`,
+          [...GATEWAY_ENDPOINT_TOOLS].every((tool) => !result.text.includes(tool)), result);
+    }
+    agent.spawn = async () => ({ ok: false, error: 'no persona "helper"' });
+    const refusal = await call(client, "cotal_spawn", { connection_id, name: "helper" });
+    check(`${name}: a real spawn refusal names no endpoint tool`, refusal.isError && refusal.text.includes('no persona "helper"') &&
+      [...GATEWAY_ENDPOINT_TOOLS].every((tool) => !refusal.text.includes(tool)), refusal);
+  } finally {
+    await call(client, "cotal_disconnect", { connection_id });
+  }
+}
+
+async function httpEndpointText(): Promise<void> {
+  for (const [path, withEndpoints, name] of [
+    ["/mcp-manager", false, "http_manager_allowed"],
+    ["/mcp-endpoints", true, "http_endpoint_allowed"],
+  ] as const) {
+    const client = await clientFor("tok-a", new URL(path, url));
+    const { tools } = await client.listTools();
+    const has = (tool: string) => tools.some((t) => t.name === tool);
+    const description = (tool: string) => tools.find((t) => t.name === tool)?.description ?? "";
+    const spawn = description("cotal_spawn");
+    const persona = description("cotal_persona");
+    check(`${path}: tool list matches the endpoint offering`, [...GATEWAY_ENDPOINT_TOOLS].every((tool) => has(tool) === withEndpoints));
+    check(`${path}: spawn and persona descriptions match the endpoint offering`, withEndpoints
+      ? spawn.includes("cotal_endpoints the endpoint commands you can call") && persona.includes("remove one you own with cotal_invoke") &&
+        persona.includes("cotal_endpoints lists the endpoints you can call, and cotal_describe shows what one lets a caller do")
+      : spawn.includes("The operator can confirm any endpoint access the helper needs.") && spawn.includes("This connection has no tool to retrieve the goal result.") &&
+        persona.includes("The operator can remove a saved persona") && persona.includes("The operator can confirm which endpoint commands the persona may use.") &&
+        tools.every((t) => [...GATEWAY_ENDPOINT_TOOLS].every((tool) => !t.description?.includes(tool))), { spawn, persona });
+    for (const tool of ["cotal_spawn", "cotal_run"]) {
+      const hints = tools.find((t) => t.name === tool)?.annotations;
+      check(`${path}: ${tool} declares destructive, open-world effects`, hints?.readOnlyHint === false &&
+        hints.destructiveHint === true && hints.openWorldHint === true, hints);
+    }
+    await checkSpawnTextOnGateway(client, name, withEndpoints);
+    if (withEndpoints) await checkSpawnTextOnGateway(client, "http_endpoint_restricted", false);
+  }
+  for (const [path, offered] of Object.entries(partialTools)) {
+    const { tools } = await (await clientFor("tok-a", new URL(path, url))).listTools();
+    const missing = [...GATEWAY_ENDPOINT_TOOLS].filter((tool) => !offered.has(tool));
+    check(`${path}: lists the endpoint tools it offers and no other`, missing.length > 0 &&
+      [...GATEWAY_ENDPOINT_TOOLS].every((tool) => tools.some((t) => t.name === tool) === offered.has(tool)));
+    const named = tools.flatMap((t) => missing.filter((tool) => JSON.stringify([t.description, t.inputSchema]).includes(tool)).map((tool) => `${t.name} names ${tool}`));
+    check(`${path}: no description or input help names an endpoint tool it does not offer`, named.length === 0, named);
+  }
+}
+
 async function overviewMail(client: Client, conn: GatewayConnection, sender: CotalEndpoint, focus: boolean, total: number): Promise<void> {
   const connection_id = conn.id;
   const mode = focus ? "focus" : "open";
@@ -649,6 +742,9 @@ try {
 
   await overviewTools(a, b);
   await hostedOverviewTools(a);
+  await checkGatewayReads({ call, check, clientAt: (path, token = "tok-a") => clientFor(token, new URL(path, url)), live, sender: observer, sleep });
+  check("opt-in read results are excluded from the event payload rail", [...GATEWAY_READ_TOOLS].every((name) =>
+    isCotalPayloadExcludedTool(name) && isCotalPayloadExcludedTool(`mcp__cotal__${name}`)));
   opened.length = 0;
 
   // ---- the handler ----
@@ -676,19 +772,23 @@ try {
   const tools = (await a.listTools()).tools;
   const names = new Set(tools.map((t) => t.name));
   const readOnly = new Set(["cotal_orientation", "cotal_connection_status", "cotal_roster", "cotal_overview", "cotal_docs", "cotal_channel_info", "cotal_channels"]);
-  const additive = new Set(["cotal_connect", "cotal_join"]);
-  const destructive = new Set(["cotal_disconnect", "cotal_wait", "cotal_inbox", "cotal_send", "cotal_dm", "cotal_anycast", "cotal_status", "cotal_channel_mode", "cotal_leave"]);
+  const additive = new Set(["cotal_join"]);
+  const destructive = new Set(["cotal_connect", "cotal_disconnect", "cotal_wait", "cotal_inbox", "cotal_send", "cotal_dm", "cotal_anycast", "cotal_status", "cotal_channel_mode", "cotal_leave"]);
   check(
-    "every hosted gateway tool declares its read and update effects and closed world",
+    "every default hosted gateway tool declares its read, update and open-world effects",
     tools.length === readOnly.size + additive.size + destructive.size && tools.every((t) =>
       (readOnly.has(t.name) || additive.has(t.name) || destructive.has(t.name)) &&
       t.annotations?.readOnlyHint === readOnly.has(t.name) &&
       t.annotations?.destructiveHint === destructive.has(t.name) &&
-      t.annotations?.openWorldHint === false),
+      t.annotations?.openWorldHint === (t.name === "cotal_docs")),
     tools.map((t) => ({ name: t.name, annotations: t.annotations })),
   );
   check("connect and disconnect are offered", names.has("cotal_connect") && names.has("cotal_disconnect"));
   const plainConnect = tools.find((t) => t.name === "cotal_connect");
+  const docsDescription = tools.find((t) => t.name === "cotal_docs")?.description;
+  check("hosted docs describe offline defaults and the public refresh, without promising instant results",
+    !!docsDescription?.includes("use the bundled docs without a network request") && docsDescription.includes("the public docs.cotal.ai site") &&
+    !docsDescription.includes("instant"), docsDescription);
   check("a hosted gateway does not offer space selection by default", !!plainConnect && plainConnect.inputSchema.properties?.space === undefined);
   check("without selection a hosted connect offers no permission request or automatic replacement name",
     ["channels", "role", "capabilities"].every((k) => plainConnect?.inputSchema.properties?.[k] === undefined) && !plainConnect?.description?.includes("Ask for what") &&
@@ -1278,6 +1378,7 @@ try {
   const stillB = await call(b, "cotal_connection_status", { connection_id: idB });
   check("the other account's connection keeps working", !stillB.isError && stillB.text.includes("ready"), stillB);
 
+  await httpEndpointText();
   await httpManagerTools();
   await httpEndpointTools();
   console.log(`\nGATEWAY TESTS PASSED ✅  (${pass} checks)`);

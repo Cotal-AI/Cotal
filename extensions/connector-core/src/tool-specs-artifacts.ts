@@ -19,13 +19,17 @@
  * session started outside a manager has none, and the tool refuses rather than writing under whatever
  * directory the session happens to run in.
  *
+ * `cotal_artifact_send` sends a file of that workspace. An agent whose Manager started it in another
+ * folder has that folder in `COTAL_SEAT_CWD` and sends from there too. Nothing goes from a `.cotal` folder
+ * in either, because it can hold a sign-in, except the attachments saved under the workspace root.
+ *
  * A personal app conversation has two folders, which its host names ({@link AttachmentFolders}): it
  * saves under its Cotal home, so its attachments go to `~/.cotal/.cotal/attachments/` and never into the
  * person's project, and it sends from the folder the conversation works in.
  */
 import { constants, realpathSync } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
-import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import {
   AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, assertValidChannel, channelInAllow,
@@ -50,8 +54,11 @@ export function attachmentsRoot(env: { COTAL_WORKSPACE_ROOT?: string | undefined
 }
 
 function workspaceRoot(env: { COTAL_WORKSPACE_ROOT?: string | undefined }): string | undefined {
-  const root = env.COTAL_WORKSPACE_ROOT;
-  return typeof root === "string" && root.trim() !== "" && isAbsolute(root) ? root : undefined;
+  return absolute(env.COTAL_WORKSPACE_ROOT);
+}
+
+function absolute(path: string | undefined): string | undefined {
+  return typeof path === "string" && path.trim() !== "" && isAbsolute(path) ? path : undefined;
 }
 
 /** Where a personal app conversation's file tools work, both absolute paths. `save` is the Cotal home,
@@ -173,23 +180,36 @@ function isInside(root: string, path: string): boolean {
   return !(fromRoot === "" || fromRoot === ".." || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot));
 }
 
-/** Refuse a file outside `workspace`. `home` is the Cotal home of a personal app conversation: nothing in
- *  it is sent, although the conversation's folder may contain it, except the attachments it fetched. */
-function requireWorkspaceFile(workspace: string, path: string, home: string | undefined): void {
-  if (home !== undefined && isInside(join(home, ".cotal", "attachments"), path)) return;
-  if (!isInside(workspace, path)) throw new Error("the file must resolve inside your workspace");
-  if (home !== undefined && isInside(home, path)) throw new Error("the file is in the Cotal home, which holds the sign-in for this computer; only fetched attachments are sent from it");
+/** Where a file may be sent from, as real paths. `seat` is the folder an agent was started in. `home` is the
+ *  Cotal home of a personal app conversation. */
+interface SendFolders { workspace: string; seat?: string; home?: string }
+
+/** Refuse a file outside the workspace and the seat's folder, and one in a Cotal folder, which can hold a
+ *  sign-in. For an agent a Cotal folder is any `.cotal` folder, except where one above the workspace root only
+ *  holds that root. For a personal app conversation it is `home`. The folder that fetched attachments are saved in is always
+ *  allowed, whoever put a file there. */
+function requireWorkspaceFile({ workspace, seat, home }: SendFolders, path: string): void {
+  if (isInside(join(home ?? workspace, ".cotal", "attachments"), path)) return;
+  const inWorkspace = isInside(workspace, path);
+  if (!inWorkspace && (seat === undefined || !isInside(seat, path)))
+    throw new Error(`the file must resolve inside your workspace${seat === undefined ? "" : " or the folder you were started in"}`);
+  if (home !== undefined) {
+    if (isInside(home, path)) throw new Error("the file is in the Cotal home, which holds the sign-in for this computer; only fetched attachments are sent from it");
+    return;
+  }
+  if ((inWorkspace ? relative(dirname(workspace), path) : path).split(sep).includes(".cotal"))
+    throw new Error("the file is in a .cotal folder, which can hold a sign-in for this computer; only files in .cotal/attachments of your workspace are sent from there");
 }
 
 /** The checked file, read through one descriptor that stays open until {@link WorkspaceFile.close}. */
 interface WorkspaceFile extends ArtifactSource { close(): Promise<void> }
 
-/** Open the file to send. `cotalHome` is a personal app conversation's {@link AttachmentFolders.save}. */
-async function openWorkspaceFile(root: string, path: string, cotalHome?: string): Promise<WorkspaceFile> {
-  const workspace = await realpath(root);
-  const home = cotalHome === undefined ? undefined : await realpath(cotalHome);
-  const target = await realpath(isAbsolute(path) ? path : `${workspace}${sep}${path}`);
-  requireWorkspaceFile(workspace, target, home);
+/** Open the file to send. A relative path starts at `seat`, or at the workspace where there is none. */
+async function openWorkspaceFile(from: SendFolders, path: string): Promise<WorkspaceFile> {
+  const folders: SendFolders = { workspace: await realpath(from.workspace),
+    ...(from.seat === undefined ? {} : { seat: await realpath(from.seat) }), ...(from.home === undefined ? {} : { home: await realpath(from.home) }) };
+  const target = await realpath(isAbsolute(path) ? path : `${folders.seat ?? folders.workspace}${sep}${path}`);
+  requireWorkspaceFile(folders, target);
   const before = await lstat(target, { bigint: true });
   if (!before.isFile()) throw new Error("the path must name a regular file");
   const file = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -198,7 +218,7 @@ async function openWorkspaceFile(root: string, path: string, cotalHome?: string)
     if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || await realpath(target) !== target)
       throw new Error("the file changed before it could be read");
     // On Linux the descriptor's real path also detects an ancestor swapped during open.
-    if (process.platform === "linux") requireWorkspaceFile(workspace, await realpath(`/proc/self/fd/${file.fd}`), home);
+    if (process.platform === "linux") requireWorkspaceFile(folders, await realpath(`/proc/self/fd/${file.fd}`));
     const size = Number(opened.size);
     if (size === 0) throw new Error("an artifact must hold at least one byte");
     return fileSource(file, size);
@@ -242,20 +262,22 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
     name: "cotal_artifact_send",
     title: "Cotal: send a workspace file to a channel",
     description:
-      "Attach one file from your workspace to a channel you may post to. The tool uploads the file, posts a reference with optional text, " +
+      "Attach one file from your workspace, or from the folder you were started in, to a channel you may post to. The tool uploads the file, posts a reference with optional text, " +
       "and confirms the attachment. The reply gives the digest, channel and chat sequence. If confirmation fails after the post, " +
       "the error includes the sequence; sending again would create another post.",
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
     schema: {
       channel: z.string().min(1).describe("The concrete chat channel to post to. You must be able to post there."),
-      path: z.string().min(1).describe("The file to send, absolute or relative to your workspace root. It must resolve inside that workspace."),
+      path: z.string().min(1).describe("The file to send, absolute or relative to the folder you work in. It must resolve inside that folder or your workspace, and not in a `.cotal` folder, except where your fetched attachments are saved."),
       text: z.string().optional().describe("Optional text to include in the channel post."),
       name: z.string().min(1).max(256).optional().describe("The attachment name. Defaults to the file name."),
       mediaType: z.string().min(1).max(256).optional().describe("The attachment media type. Defaults to `application/octet-stream`."),
     },
     async run(agent, config, { channel, path, text, name = basename(path), mediaType = "application/octet-stream" }: SendArtifactArgs) {
-      const root = workspaceRoot(folders ? { COTAL_WORKSPACE_ROOT: folders.send } : env ?? process.env);
-      if (root === undefined) return err("cotal_artifact_send: this session has no workspace root to send attachments from");
+      const launch = env ?? process.env;
+      const workspace = folders ? workspaceRoot({ COTAL_WORKSPACE_ROOT: folders.send }) : workspaceRoot(launch);
+      const seat = folders ? undefined : absolute(launch.COTAL_SEAT_CWD);
+      if (workspace === undefined) return err("cotal_artifact_send: this session has no workspace root to send attachments from");
       const endpoint = caller(agent, config.space);
       let upload: Awaited<ReturnType<typeof putArtifact>>;
       let file: WorkspaceFile | undefined;
@@ -263,7 +285,7 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
         assertValidChannel(channel);
         if (!isConcreteChannel(channel)) throw new Error("choose one concrete channel to post to");
         if (!channelInAllow(config.allowPublish, channel)) throw new Error(`you may not post to #${channel} (outside allowPublish)`);
-        file = await openWorkspaceFile(root, path, folders?.save);
+        file = await openWorkspaceFile({ workspace, seat, home: folders?.save }, path);
         await agent.whenConnected();
         upload = await putArtifact(endpoint, file, { name, mediaType });
       } catch (e) {

@@ -1,6 +1,7 @@
 /** @module index */
 export * from "./config.js";
 export { setupCommandEnv } from "./setup-command-env.js";
+export { npmProgram } from "./npm-program.js";
 export { controlFromEnv, hasIdentity } from "./session-env.js";
 export * from "./agent.js";
 export type { EventPlanePort } from "./agent-owner-events.js";
@@ -57,7 +58,7 @@ export { TURN_NOW_DEFAULT_DEADLINE_MS, TURN_NOW_KEY_TAIL_MS, TURN_NOW_MIN_BUDGET
 export { SENT_ITEM_REPLY_CEILING, SENT_SEQ_RESERVE, type SentReports } from "./sent-store.js";
 export { STEER_HANDOVER_MS, STEER_MIN_BUDGET_MS, STEER_PENDING_MAX, SteerRefused, type DisplayedRun, type SteerDispatcher, type SteerObserver, type SteerPending, type SteerSettled } from "./steer-lane.js";
 export { SESSION_STEER_SIGNAL_MS, SessionSteerRefused, SessionSteerUnserved, type SessionSteerDispatcher, type SessionSteerSignal } from "./session-steer-lane.js";
-export { OPTION_READ_MS, OPTION_RECORDS_MAX, OPTION_WRITE_MS, OptionLane, OptionRefused, OptionView, optionFlags, type OptionDispatcher, type OptionRead, type OptionValue, type SessionOption } from "./option-lane.js";
+export { OPTION_READ_MS, OPTION_RECORDS_MAX, OPTION_WRITE_MS, OptionLane, OptionRefused, OptionView, optionFlags, trackedWriteNotExecuted, type OptionDispatcher, type OptionRead, type OptionValue, type OptionWriteLifecycle, type SessionOption } from "./option-lane.js";
 export {
   NATIVE_HARNESS_MS, NativeLane, NativeRefused, nativeFlags,
   type NativeActRequest, type NativeActResult, type NativeDispatcher, type NativeReadPage, type NativeReadQuery, type NativeSettlement,
