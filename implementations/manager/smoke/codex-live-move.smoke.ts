@@ -69,10 +69,14 @@ const log = join(seatDir, "fake.log.jsonl");
 const endMark = join(seatDir, "end");
 const settingsHold = join(seatDir, "settings-hold");
 const settingsApplied = join(seatDir, "settings-applied");
+const startupHold = join(seatDir, "startup-hold");
+const crashNow = join(seatDir, "crash-now");
+const handoffEntered = join(seatDir, "handoff-entered");
+const handoffRelease = join(seatDir, "handoff-release");
 const ENTRY_ID = "smoke-live-move";
 const olderHostRoot = process.env.COTAL_SMOKE_CODEX_OLDER_HOST;
 const observeOlderHost = process.env.COTAL_OBSERVE_OLDER_HOST === "1";
-const observePermissionGaps = process.env.COTAL_OBSERVE_CODEX_PERMISSION_GAPS === "1";
+const observePermissionGap = process.env.COTAL_OBSERVE_CODEX_PERMISSION_GAP;
 if (observeOlderHost && !olderHostRoot) throw new Error("COTAL_OBSERVE_OLDER_HOST requires COTAL_SMOKE_CODEX_OLDER_HOST");
 
 for (const dir of [
@@ -124,7 +128,7 @@ const esbuild = codexRequire("esbuild") as {
   build(options: Record<string, unknown>): Promise<unknown>;
 };
 
-async function bundleCodexWorkerForVersion(version: string, outfile: string): Promise<void> {
+async function bundleCodexWorkerForVersion(version: string, outfile: string, pauseHandoff = false): Promise<void> {
   await esbuild.build({
     entryPoints: [join(repo, "extensions", "connector-codex", "src", "host-worker.ts")],
     bundle: true,
@@ -146,6 +150,17 @@ async function bundleCodexWorkerForVersion(version: string, outfile: string): Pr
           }));
         },
       },
+      ...(pauseHandoff ? [{
+        name: "pause-handoff-observation",
+        setup(build: { onLoad(opts: { filter: RegExp }, cb: (args: { path: string }) => { contents: string; loader: string }): void }) {
+          build.onLoad({ filter: /host-worker\.ts$/ }, (args) => ({
+            contents: readFileSync(args.path, "utf8").replace("async startFromHandoff(): Promise<void> {", `async startFromHandoff(): Promise<void> {
+      const entered = process.env.COTAL_SMOKE_HANDOFF_ENTERED, release = process.env.COTAL_SMOKE_HANDOFF_RELEASE;
+      if (entered && release) { const fs = await import("node:fs"); fs.writeFileSync(entered, ""); while (!fs.existsSync(release)) await new Promise(done => setTimeout(done, 25)); }`),
+            loader: "ts",
+          }));
+        },
+      }] : []),
     ],
   });
   chmodSync(outfile, 0o600);
@@ -165,6 +180,7 @@ async function stageSeededSet(
     workerMode: "bundle" | "failing" | "symlink";
     source?: "seeded" | undefined;
     linkCore?: boolean;
+    pauseHandoff?: boolean;
   },
 ): Promise<StagedSet> {
   const verDir = join(setsDir, version);
@@ -189,7 +205,7 @@ async function stageSeededSet(
 
   const workerPath = join(distDir, "host-worker.js");
   if (opts.workerMode === "bundle") {
-    await bundleCodexWorkerForVersion(version, workerPath);
+    await bundleCodexWorkerForVersion(version, workerPath, opts.pauseHandoff === true);
   } else if (opts.workerMode === "failing") {
     const body = [
       "export const WORKER_API_VERSION = 1;",
@@ -286,6 +302,10 @@ const setV6Symlink = await stageSeededSet(V6, { workerMode: "symlink" });
 const setV7Unseeded = await stageSeededSet(V7, { workerMode: "bundle", source: undefined });
 const setV8 = await stageSeededSet(V8, { workerMode: "bundle" });
 const setV9Fail = await stageSeededSet(V9, { workerMode: "failing" });
+const V10 = bumpPatch(V1, 9);
+const V11 = bumpPatch(V1, 10);
+const setV10 = await stageSeededSet(V10, { workerMode: "bundle" });
+const setV11Paused = await stageSeededSet(V11, { workerMode: "bundle", pauseHandoff: true });
 const candidateManagerEntry = stageCandidateManager(V2);
 
 // Register the Codex connector from the real V1 seeded set so `standin` launches with a real seeded trust anchor.
@@ -303,6 +323,10 @@ Object.assign(process.env, {
   FAKE_CODEX_ROLLOUT: "1",
   FAKE_CODEX_SETTINGS_HOLD: settingsHold,
   FAKE_CODEX_SETTINGS_APPLIED: settingsApplied,
+  FAKE_CODEX_STARTUP_HOLD: startupHold,
+  FAKE_CODEX_CRASH_NOW: crashNow,
+  COTAL_SMOKE_HANDOFF_ENTERED: handoffEntered,
+  COTAL_SMOKE_HANDOFF_RELEASE: handoffRelease,
   PATH: [bin, process.env.PATH ?? ""].join(delimiter),
 });
 
@@ -847,43 +871,99 @@ try {
 
     const activeControl = adoptedControl ?? originalControl;
 
-    if (observePermissionGaps && activeControl) {
+    if (observePermissionGap === "2" && activeControl) {
       const row = rosterRow(mesh, seat);
       writeFileSync(settingsHold, "hold");
       rmSync(settingsApplied, { force: true });
-      const unknownWrite = row ? setOption(mesh, row, "sandbox", "read-only") : Promise.resolve("unaddressable");
-      const sent = await until(() => existsSync(settingsApplied), 5_000);
-      const first = await unknownWrite;
-      const upgrade = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
-      const afterUpgrade = rosterRow(mesh, seat);
-      const readAfterUpgrade = afterUpgrade ? await readOption(mesh, afterUpgrade, "sandbox") : { verdict: "unaddressable" };
-      const setAfterUpgrade = afterUpgrade ? await setOption(mesh, afterUpgrade, "sandbox", "workspace-write") : "unaddressable";
-      const commandAfterUpgrade = afterUpgrade ? await queueCommand(mesh, afterUpgrade, "permissions", "sandbox workspace-write") : { label: "unaddressable" };
-      const commandAfterUpgradeState = afterUpgrade ? await finalCommandState(mesh, afterUpgrade, commandAfterUpgrade.id) : "unaddressable";
+      const setUnknown = row ? setOption(mesh, row, "sandbox", "read-only") : Promise.resolve("unaddressable");
+      const setSent = await until(() => existsSync(settingsApplied), 5_000);
+      const setFirst = await setUnknown;
+      const beforeSetUpgrade = rosterRow(mesh, seat);
+      const setUpgrade = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
+      const afterSetUpgrade = rosterRow(mesh, seat);
+      const setRead = afterSetUpgrade ? await readOption(mesh, afterSetUpgrade, "sandbox") : { verdict: "unaddressable" };
+      const setRetry = afterSetUpgrade ? await setOption(mesh, afterSetUpgrade, "sandbox", "workspace-write") : "unaddressable";
       rmSync(settingsHold, { force: true });
-      console.log(`OBS F2-upgrade-unsettled ${JSON.stringify({ sent, first, upgrade, readAfterUpgrade,
-        setAfterUpgrade, commandAfterUpgrade: commandAfterUpgrade.label, commandAfterUpgradeState,
-        receivedSettings: journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(-4).map((entry) => entry.params) })}`);
-
-      const socketRow = rosterRow(mesh, seat);
-      let closedWrite = "unaddressable";
-      let closedCommand = { label: "unaddressable" } as { id?: string; label: string };
-      let closedCommandState = "unaddressable";
-      let closedRead = { verdict: "unaddressable" } as Awaited<ReturnType<typeof readOption>>;
-      if (socketRow) {
-        writeFileSync(`${log}.die-permission`, "");
-        closedWrite = await setOption(mesh, socketRow, "approval-policy", "on-request");
-        closedCommand = await queueCommand(mesh, socketRow, "permissions", "sandbox read-only");
-        closedCommandState = await finalCommandState(mesh, socketRow, closedCommand.id);
-        closedRead = await readOption(mesh, socketRow, "approval-policy");
-      }
-      const [setOptionCode = closedWrite, setOptionOutcome = "none"] = closedWrite.split("/");
-      const [commandKind = closedCommandState, commandCode = "none"] = closedCommandState.split("/");
-      console.log(`OBS F1-bundled-closed-socket ${JSON.stringify({ reached: socketRow !== undefined,
-        setOptionCode, setOptionOutcome, command: closedCommand.label, commandKind, commandCode, option: closedRead })}`);
-
-      console.log(`OBS F3-crash-during-handoff ${JSON.stringify({ reachable: false,
-        needs: "a deterministic pause inside replacement startFromHandoff before commitWorker, then an app-server exit" })}`);
+      await wait(100);
+      writeFileSync(settingsHold, "hold");
+      rmSync(settingsApplied, { force: true });
+      const commandRow = rosterRow(mesh, seat);
+      const commandUnknown = commandRow ? await queueCommand(mesh, commandRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
+      const commandSent = await until(() => existsSync(settingsApplied), 5_000);
+      const commandFirst = commandRow ? await finalCommandState(mesh, commandRow, commandUnknown.id) : "unaddressable";
+      const beforeCommandUpgrade = rosterRow(mesh, seat);
+      const commandUpgrade = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V10, workerSha256: setV10.workerSha256 }, 25_000);
+      const afterCommandUpgrade = rosterRow(mesh, seat);
+      const commandRead = afterCommandUpgrade ? await readOption(mesh, afterCommandUpgrade, "approval-policy") : { verdict: "unaddressable" };
+      const commandRetry = afterCommandUpgrade ? await queueCommand(mesh, afterCommandUpgrade, "permissions", "approval-policy never") : { label: "unaddressable" };
+      const commandRetryState = afterCommandUpgrade ? await finalCommandState(mesh, afterCommandUpgrade, commandRetry.id) : "unaddressable";
+      rmSync(settingsHold, { force: true });
+      console.log(`OBS F2-upgrade-unsettled ${JSON.stringify({ setSent, setFirst, setUpgrade, setRead, setRetry,
+        setSameRuntime: beforeSetUpgrade?.runtime?.id === afterSetUpgrade?.runtime?.id,
+        setSameLifecycle: beforeSetUpgrade?.lifecycleUid === afterSetUpgrade?.lifecycleUid,
+        setActiveVersion: setUpgrade?.version, commandSent, command: commandUnknown.label, commandFirst,
+        commandUpgrade, commandRead, commandRetry: commandRetry.label, commandRetryState,
+        commandSameRuntime: beforeCommandUpgrade?.runtime?.id === afterCommandUpgrade?.runtime?.id,
+        commandSameLifecycle: beforeCommandUpgrade?.lifecycleUid === afterCommandUpgrade?.lifecycleUid,
+        commandActiveVersion: commandUpgrade?.version,
+        receivedSettings: journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(-6).map((entry) => entry.params) })}`);
+    } else if (observePermissionGap === "1" && activeControl) {
+      const observeClosed = async (route: "set-option" | "permissions") => {
+        const beforeCrash = rosterRow(mesh, seat);
+        const crashes = journal().filter((entry) => entry.ev === "crashNow").length;
+        rmSync(`${startupHold}.entered`, { force: true });
+        writeFileSync(startupHold, "");
+        writeFileSync(crashNow, "");
+        const down = await until(() => journal().filter((entry) => entry.ev === "crashNow").length === crashes + 1, 5_000);
+        const restartBlocked = await until(() => existsSync(`${startupHold}.entered`), 5_000);
+        const hostState = await sendControl(activeControl, { op: "session" });
+        const row = rosterRow(mesh, seat) ?? beforeCrash;
+        let result: Record<string, unknown>;
+        if (route === "set-option") {
+          const answer = row ? await setOption(mesh, row, "sandbox", "read-only") : "unaddressable";
+          const read = row ? await readOption(mesh, row, "sandbox") : { verdict: "unaddressable" };
+          result = { route, down, restartBlocked, hostState, answer, read };
+        } else {
+          const command = row ? await queueCommand(mesh, row, "permissions", "approval-policy on-request") : { label: "unaddressable" };
+          const state = row ? await finalCommandState(mesh, row, command.id) : "unaddressable";
+          const read = row ? await readOption(mesh, row, "approval-policy") : { verdict: "unaddressable" };
+          result = { route, down, restartBlocked, hostState, command: command.label, state, read };
+        }
+        rmSync(startupHold, { force: true });
+        return result;
+      };
+      const setOptionResult = await observeClosed("set-option");
+      await until(() => rosterRow(mesh, seat)?.status === "idle", 20_000);
+      const permissionsResult = await observeClosed("permissions");
+      console.log(`OBS F1-bundled-closed-socket ${JSON.stringify({ setOptionResult, permissionsResult })}`);
+    } else if (observePermissionGap === "3" && activeControl) {
+      const row = rosterRow(mesh, seat);
+      writeFileSync(settingsHold, "hold");
+      rmSync(settingsApplied, { force: true });
+      const write = row ? setOption(mesh, row, "approval-policy", "on-request") : Promise.resolve("unaddressable");
+      await until(() => existsSync(settingsApplied), 5_000);
+      await write;
+      rmSync(settingsHold, { force: true });
+      rmSync(handoffEntered, { force: true }); rmSync(handoffRelease, { force: true });
+      const upgrade = sendControl(activeControl, { op: "upgrade-connector", targetVersion: V11, workerSha256: setV11Paused.workerSha256 }, 25_000);
+      const entered = await until(() => existsSync(handoffEntered), 10_000);
+      writeFileSync(crashNow, "");
+      const crashed = await until(() => journal().some((entry) => entry.ev === "crashNow"), 5_000);
+      writeFileSync(handoffRelease, "");
+      const upgradeReply = await upgrade;
+      const after = rosterRow(mesh, seat);
+      const options = after ? await readOption(mesh, after, "approval-policy") : { verdict: "unaddressable" };
+      const optionWrite = after ? await setOption(mesh, after, "sandbox", "read-only") : "unaddressable";
+      const command = after ? await queueCommand(mesh, after, "permissions", "sandbox read-only") : { label: "unaddressable" };
+      const commandStateAfter = after ? await finalCommandState(mesh, after, command.id) : "unaddressable";
+      const turnMarker = `handoff-crash-${randomUUID().slice(0, 8)}`;
+      if (after) await mesh.peer.unicastAttributed(after.card.id, turnMarker);
+      await wait(500);
+      console.log(`OBS F3-crash-during-handoff ${JSON.stringify({ entered, crashed, upgradeReply,
+        status: after?.status, activity: after?.activity, condition: after?.condition,
+        endpoint: after?.agentEndpoint, presenceOptions: after?.options !== undefined,
+        options, optionWrite, command: command.label, commandState: commandStateAfter,
+        turnStarted: countDelivered(turnMarker) > 0 })}`);
     } else {
 
     // Cell 3: mid-turn swap (V2 -> V3) during held WAITEND turn completes same turn and acks once.

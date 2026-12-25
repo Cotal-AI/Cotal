@@ -268,6 +268,16 @@ const serverRequest = (method, params) =>
 
 const SETTINGS_HOLD = process.env.FAKE_CODEX_SETTINGS_HOLD;
 const SETTINGS_APPLIED = process.env.FAKE_CODEX_SETTINGS_APPLIED;
+const STARTUP_HOLD = process.env.FAKE_CODEX_STARTUP_HOLD;
+const CRASH_NOW = process.env.FAKE_CODEX_CRASH_NOW;
+if (STARTUP_HOLD) writeFileSync(`${STARTUP_HOLD}.entered`, "");
+while (STARTUP_HOLD && existsSync(STARTUP_HOLD)) await new Promise((resolve) => setTimeout(resolve, 25));
+if (CRASH_NOW) setInterval(() => {
+  if (!existsSync(CRASH_NOW)) return;
+  rmSync(CRASH_NOW, { force: true });
+  journal({ ev: "crashNow" });
+  process.exit(3);
+}, 25).unref();
 const listedModel = (name, effort = "high") => ({
   id: name, model: name, displayName: name, description: "", hidden: false, isDefault: name === "fake-model",
   supportedReasoningEfforts: ["low", "medium", "high"].map((reasoningEffort) => ({ reasoningEffort, description: reasoningEffort })),
