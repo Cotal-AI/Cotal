@@ -391,6 +391,7 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
       { stopOk: stopped?.ok ?? false, code: stopped?.code ?? (stopped?.ok ? "ok" : "none") });
     let restart: Awaited<ReturnType<Manager["startAgent"]>> | undefined;
     let exitProved = false, slotRemoved = false, restartTries = 0;
+    let firstCode = "none", firstBlockedOp = "none", firstRemedy = "none", retirementRefusals = 0;
     if (stopAccepted === true) {
       exitProved = beforeHandle?.waitForExit ? await Promise.race([
         beforeHandle.waitForExit().then(() => true, () => false),
@@ -403,6 +404,14 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
           fixedOptions: { "approval-policy": ["never", "on-request"] },
           ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) });
         const blocked = lifecycleBlockedFrom(restart);
+        if (!restart.ok) {
+          if (firstCode === "none") {
+            firstCode = restart.code ?? "no-code";
+            firstBlockedOp = blocked?.blockedOp ?? "none";
+            firstRemedy = blocked?.remedy ?? "none";
+          }
+          if (blocked?.blockedOp === "retirement" && blocked.remedy === "retry") retirementRefusals++;
+        }
         if (restart.ok || blocked?.blockedOp !== "retirement" || blocked.remedy !== "retry") break;
       }
     }
@@ -420,6 +429,7 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
     const relaunchedObserved = observed(`${label}: relaunch came up on a changed runtime`, stopAccepted === true ? relaunched : undefined,
       { restartOk: restart?.ok ?? false, code: restart === undefined ? "not-reached" : restart.code ?? (restart.ok ? "ok" : "no-code"),
         blockedOp: restartBlocked?.blockedOp ?? "none", remedy: restartBlocked?.remedy ?? "none", restartTries,
+        firstCode, firstBlockedOp, firstRemedy, retirementRefusals,
         exitProved, slotRemoved, runtimeDefined: freshRuntime !== undefined,
         runtimeChanged: beforeRuntime !== undefined && freshRuntime !== undefined && freshRuntime !== beforeRuntime });
     observed(`${label}: relaunched runtime ran a fresh turn`, relaunchedObserved === true ? worked : undefined,
