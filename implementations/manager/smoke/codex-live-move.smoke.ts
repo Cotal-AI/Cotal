@@ -881,28 +881,35 @@ try {
       const command = liveRow ? await queueCommand(mesh, liveRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
       const held = await until(() => rosterRow(mesh, seat)?.condition?.source === "permission-write-unresolved", 20_000);
       const before = rosterRow(mesh, seat);
-      const beforeVersion = connectorVersionFrom(await askStandIn(["cotal_connection_status"]))?.value;
+      const beforeVersionReply = await sendControl(activeControl, { op: "version" });
+      const beforeVersion = typeof beforeVersionReply?.version === "string" ? beforeVersionReply.version : undefined;
       const swap = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
+      const marker = `held-swap-${randomUUID().slice(0, 8)}`;
+      const swapRow = rosterRow(mesh, seat);
+      if (swapRow) await mesh.peer.unicastAttributed(swapRow.card.id, marker);
       await wait(500);
       const sample500 = rosterRow(mesh, seat);
-      const marker = `held-swap-${randomUUID().slice(0, 8)}`;
-      if (sample500) await mesh.peer.unicastAttributed(sample500.card.id, marker);
+      const sample500Delivered = (await pendingDmCount(mesh, seat)) === 0;
+      const sample500TurnStarted = countDelivered(marker) > 0;
       let afterVersion: string | undefined;
       await until(async () => {
-        afterVersion = connectorVersionFrom(await askStandIn(["cotal_connection_status"]))?.value;
+        const reply = await sendControl(activeControl, { op: "version" });
+        afterVersion = typeof reply?.version === "string" ? reply.version : undefined;
         return afterVersion === V8;
       }, 20_000);
       const sampleFinal = rosterRow(mesh, seat);
+      const finalDelivered = (await pendingDmCount(mesh, seat)) === 0;
+      const finalTurnStarted = countDelivered(marker) > 0;
       console.log(`OBS F2 ${JSON.stringify({ command: command.label, held, swapOk: swap?.ok === true, swapLatched: swap?.latched === true,
         beforeVersion: beforeVersion ?? "none", afterVersion: afterVersion ?? "none", targetVersion: V8,
         beforeStatus: before?.status ?? "none", beforeHeldActivity: before?.activity === "permission recovery required",
         beforeCondition: before?.condition?.code === "failed" && before.condition.source === "permission-write-unresolved",
         sample500Status: sample500?.status ?? "none", sample500HeldActivity: sample500?.activity === "permission recovery required",
         sample500Condition: sample500?.condition?.code === "failed" && sample500.condition.source === "permission-write-unresolved",
-        sample500WorkStarted: countDelivered(marker) > 0,
+        sample500Delivered, sample500TurnStarted,
         finalStatus: sampleFinal?.status ?? "none", finalHeldActivity: sampleFinal?.activity === "permission recovery required",
         finalCondition: sampleFinal?.condition?.code === "failed" && sampleFinal.condition.source === "permission-write-unresolved",
-        finalWorkStarted: countDelivered(marker) > 0 })}`);
+        finalDelivered, finalTurnStarted })}`);
     }
 
     await second.stopWithAgents();
