@@ -196,7 +196,8 @@ const repeatedRows = rows(["@cotal-ai/cli/repeated", "@cotal-ai/manager/service-
 check("the adapters a repeated command loads register every process row and preset of the whole CLI",
   allRows.includes("local-process delivery") && JSON.stringify(repeatedRows) === JSON.stringify(allRows), { allRows, repeatedRows });
 
-// The binary imports the small entry point first and the package's own later. A composition imports only the package's own.
+// The binary imports the small entry point first and the package's own later. A composition imports only the package's
+// own, and code that already holds the package can import the small one after it.
 for (const [pkg, small, own] of [
   ["@cotal-ai/cli", "@cotal-ai/cli/repeated", ["command who", "command up", "local-process nats", "local-process manager", "local-process auth"]],
   ["@cotal-ai/delivery", "@cotal-ai/delivery/service-adapter", ["command deliver", "command __service-delivery", "local-process delivery", "service-preset delivery", "service-preset feedback-intake"]],
@@ -204,6 +205,8 @@ for (const [pkg, small, own] of [
   const alone = registered([pkg]);
   check(`${pkg} after ${small} registers the same entries as ${pkg} alone`, own.every((line) => alone.includes(line)) && JSON.stringify(registered([small, pkg])) === JSON.stringify(alone),
     { missing: own.filter((line) => !alone.includes(line)), alone: alone.length });
+  const reversed = registered([pkg, small]);
+  check(`${small} after ${pkg} is accepted and adds nothing`, JSON.stringify(reversed) === JSON.stringify(alone), { alone: alone.length, reversed: reversed.length, first: reversed[0] });
 }
 // What stays after a refusal: only what modules of the package register for themselves when they load.
 const loading = ["command __service-exec-endpoint", "local-process exec-endpoint-service", "local-process nats-broker", "service-preset broker", "service-preset exec-endpoint", "space-catalog-consumer workspace"];
