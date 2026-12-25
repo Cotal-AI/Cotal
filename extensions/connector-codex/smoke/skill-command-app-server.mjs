@@ -120,6 +120,7 @@ function updateSettings(msg) {
   if (sandboxPolicy?.type !== undefined) thread.sandbox = sandboxPolicy.type;
   if ((approvalPolicy !== undefined || sandboxPolicy !== undefined) && AMBIGUOUS_PERMISSION_ERROR && existsSync(AMBIGUOUS_PERMISSION_ERROR)) {
     rmSync(AMBIGUOUS_PERMISSION_ERROR, { force: true });
+    notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() });
     return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "permission write failed after apply" } });
   }
   if (LATE_PERMISSION && existsSync(LATE_PERMISSION)) { rmSync(LATE_PERMISSION, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
