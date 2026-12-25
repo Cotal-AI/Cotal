@@ -4,10 +4,11 @@ import { Session } from "node:inspector/promises";
 import { decode, encodeAccount, encodeUser, type Account } from "@nats-io/jwt";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
-import { credsFromJwt, mintAccountCensusCreds, mintCreds, newIdentity, observeAccountCensusWithCreds, pushAccountClaim, setupSpaceStreams, wakeAccountClaim } from "@cotal-ai/core";
+import { credsFromJwt, mintAccountCensusCreds, mintCreds, newIdentity, observeAccountCensusWithCreds, pushAccountClaim, setupSpaceStreams, unansweredDial, wakeAccountClaim } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { openAuthAuthorityPlane, type AuthAuthorityPlaneHandle } from "../dist/index.js";
 import { openAuthorityClientInternal } from "../src/authority-client.js";
+import { openAuthAuthorityPlaneWithCustody } from "../src/service.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 
 const { check, finish, passed, failed } = createSuite();
@@ -49,8 +50,8 @@ try {
   check("the first account's real broker census is empty after close", (await census(0)).length === 0);
   check("closing one plane leaves the other account's clients unchanged", await matches(1, b) && JSON.stringify(b.nativeConnections()) === JSON.stringify(bBefore));
 
-  // A real account connection limit interrupts the third construction. Native census observes
-  // acquired clients during the attempt; removing the limit is the same-account positive control.
+  // A real account connection limit interrupts the third construction. The plane reports each client
+  // the broker admitted before it; removing the limit is the same-account positive control.
   const limited = fx.accounts[2]!, sysId = newIdentity(), sysSigner = fromSeed(bytes(limited.auth.sys.signingSeed!));
   let systemJwt: string;
   try { systemJwt = await encodeUser("owned-authority-limit", fromPublic(sysId.id), fromPublic(limited.auth.sys.pub), {
@@ -65,11 +66,12 @@ try {
   try { capped = await encodeAccount(original.name, fromPublic(limited.accountPublicKey), { ...original.nats, limits: { ...original.nats.limits, conn: 2 } }, { signer: operator }); }
   finally { operator.clear(); }
   await pushAccountClaim(system, { accountJwt: capped, expectedServerIds: [serverId], maxWaitMs: 3_000 });
-  let sampling = true, mostConnections = 0;
-  const sampled = (async () => { while (sampling) mostConnections = Math.max(mostConnections, (await census(2)).length); })();
-  try { await assert.rejects(openAuthAuthorityPlane(options(2)), /connection|maximum|limit|timeout/i); }
-  finally { sampling = false; await sampled; }
-  check("late construction failure releases clients observed by the real broker", mostConnections > 0 && (await census(2)).length === 0);
+  const admitted: { nc: NatsConnection; cid?: number }[] = [];
+  await assert.rejects(openAuthAuthorityPlaneWithCustody(options(2), (nc) => { admitted.push({ nc, cid: nc.info?.client_id }); }),
+    (e: Error) => unansweredDial(e) !== undefined || /connection|maximum|limit/i.test(e.message));
+  check("late construction failure releases clients observed by the real broker",
+    admitted.length > 0 && admitted.every(({ nc, cid }) => cid !== undefined && nc.isClosed()) && (await census(2)).length === 0,
+    { admitted: admitted.length, closed: admitted.filter(({ nc }) => nc.isClosed()).length });
   await pushAccountClaim(system, { accountJwt: await wakeAccountClaim(limited.auth, limited.auth.account.jwt, Math.floor(Date.now() / 1000)), expectedServerIds: [serverId], maxWaitMs: 3_000 });
   const recovered = await openAuthAuthorityPlane(options(2)); handles.push(recovered);
   check("the same account opens and matches native census once its limit is removed", await matches(2, recovered));

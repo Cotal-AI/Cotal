@@ -139,7 +139,8 @@ export function endProcessTreeWith(binding: Pick<Win32ProcessBinding, "creationT
   }
   if (tree === undefined) return false;
   try {
-    for (const member of [...tree].reverse()) if (!member.exited()) member.terminate();
+    // Windows refuses to end a process that is already ending, so what counts is whether it is gone below.
+    for (const member of [...tree].reverse()) try { if (!member.exited()) member.terminate(); } catch { continue; }
     const end = Date.now() + deadlineMs;
     while (!tree.every((member) => member.exited()) && Date.now() < end) pause(20);
     return tree.every((member) => member.exited());

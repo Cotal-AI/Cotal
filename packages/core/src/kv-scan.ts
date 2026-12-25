@@ -247,6 +247,8 @@ export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: L
         iter.stop(opts?.signal?.reason ?? new Error("scan aborted"));
       };
       opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      if (opts?.signal?.aborted) onAbort();
+
       // An entry with a lifetime of its own can end before it is delivered, and then no message says that nothing is
       // left behind it. So after a silence the broker is asked. Nothing pending, and everything that this consumer was
       // delivered has arrived here, proves the same.
@@ -267,7 +269,9 @@ export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: L
 
       try {
         for await (const m of iter) {
-          if (opts?.signal?.aborted) break;
+          // The native consumer queues its stop behind buffered messages. Keep reading until
+          // that stop settles, without applying the buffered messages after cancellation.
+          if (opts?.signal?.aborted) continue;
           heard = { consumer: m.info.consumer, sequence: m.info.deliverySequence };
           heardAt = Date.now();
           const e = bucket.jmToWatchEntry(m, false);

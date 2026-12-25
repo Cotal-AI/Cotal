@@ -436,7 +436,7 @@ export type DaemonResponse =
   | (Envelope & { readonly ok: false; readonly error: { readonly code: ProtocolErrorCode | import("@cotal-ai/workspace").CommandFailure["code"]; readonly message: string; readonly file?: string; readonly remedy?: string; readonly outcome?: "failed" | "refused" | "unknown" | "partial"; readonly changed?: readonly LogoutChange[]; readonly agents?: readonly LogoutRunningAgent[]; readonly detail?: Record<string, unknown>; readonly review?: LogoutReview | ServiceDisconnectReview; readonly repair?: { readonly targets: readonly FileAccessTarget[] } } })
   | (Envelope & { readonly ok: true; readonly event: "login-prompt"; readonly attempt: string; readonly prompt: LoginPrompt })
   | (Envelope & { readonly ok: true; readonly event: "login-result"; readonly attempt: string; readonly result: LoginResult })
-  /** `attempt` comes on a service sign-in's first progress frame: the id `agent-app-sign-in-cancel` names. */
+  /** `attempt` comes on the first progress frame of every agent-app change the service runs: the id `agent-app-sign-in-cancel` names. */
   | (Envelope & { readonly ok: true; readonly event: "agent-app-progress"; readonly line: string } & (
     { readonly attempt?: string; readonly approval?: never } | { readonly attempt: string; readonly approval: AgentAppApproval }
   ))
