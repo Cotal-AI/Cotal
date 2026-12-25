@@ -27,6 +27,20 @@ function File-Digest([string]$Path) {
   try { return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
   finally { $algorithm.Dispose(); $stream.Dispose() }
 }
+function Get-TaskUser($task) {
+  Write-SetupStep 'principal-read'
+  $user = $task.Definition.Principal.UserId
+  if ($user -match '^S-1-') { return $user }
+  return ([Security.Principal.NTAccount]::new($user)).Translate([Security.Principal.SecurityIdentifier]).Value
+}
+# This installation's own service whose record is gone, for example because Cotal's data folder was deleted. Setup pauses it for
+# the copy like a recorded one, and the app gives it its record back.
+function Get-UnrecordedTask($task) {
+  $actions = $task.Definition.Actions
+  $principal = $task.Definition.Principal
+  if ($actions.Count -ne 1 -or $actions.Item(1).Arguments -cne '--daemon' -or (Get-TaskUser $task) -cne $sid -or $principal.LogonType -ne 3 -or $principal.RunLevel -ne 0) { throw 'A scheduled task with the name of the Cotal service does something else. Remove it in Task Scheduler, then run setup again.' }
+  return @{ task=$task; receipt=$null; receiptDigest='unrecorded' }
+}
 function Get-OwnedTask {
   $receiptPath = Join-Path $env:LOCALAPPDATA 'Cotal\daemon\service-unit.json'
   Write-SetupStep 'scheduler-create'
@@ -54,24 +68,22 @@ function Get-OwnedTask {
       return @{foreign=$true;task=$tasks[0]}
     }
   }
-  if (!(Test-Path -LiteralPath $receiptPath)) {
-    if ($tasks.Count -ne 0) { throw 'An application task exists without its installation receipt.' }
-    return $null
-  }
+  $recorded = Test-Path -LiteralPath $receiptPath
+  if (!$recorded -and $tasks.Count -eq 0) { return $null }
+  if (!$recorded) { return Get-UnrecordedTask $tasks[0] }
   Write-SetupStep 'receipt-read'
   $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
   $source = Join-Path $env:LOCALAPPDATA 'Cotal\daemon\service-task.xml'
   if ($receipt.v -ne 1 -or $receipt.mechanism -cne 'scheduled-task' -or $receipt.unit -cne $name -or $receipt.unitPath -cne $source -or $receipt.daemonHome) { throw 'The service receipt does not name this user and default daemon.' }
   if ((File-Digest $source) -cne $receipt.unitSha256) { throw 'The recorded task source changed.' }
-  if ($tasks.Count -ne 1) { throw 'The recorded scheduled task is missing or ambiguous.' }
+  # Someone deleted the task and its record stayed. There is no service to pause, and the app's Start adds the task back.
+  if ($tasks.Count -eq 0) { return $null }
   Write-SetupStep 'source-read'
   [xml]$xml = Get-Content -Raw -LiteralPath $source
   $task = $tasks[0]
   $actions = $task.Definition.Actions
   $principal = $task.Definition.Principal
-  $user = $principal.UserId
-  Write-SetupStep 'principal-read'
-  if ($user -notmatch '^S-1-') { $user = ([Security.Principal.NTAccount]::new($user)).Translate([Security.Principal.SecurityIdentifier]).Value }
+  $user = Get-TaskUser $task
   if ($actions.Count -ne 1 -or $actions.Item(1).Path -cne [string]$xml.Task.Actions.Exec.Command -or $actions.Item(1).Arguments -cne [string]$xml.Task.Actions.Exec.Arguments -or $actions.Item(1).WorkingDirectory -cne [string]$xml.Task.Actions.Exec.WorkingDirectory -or $user -cne $sid -or $principal.LogonType -ne 3 -or $principal.RunLevel -ne 0) { throw 'The registered task no longer matches the owned definition.' }
   if (![string]::Equals($actions.Item(1).Path,(Join-Path $root 'cotal-desktop.exe'),[StringComparison]::OrdinalIgnoreCase) -or $actions.Item(1).Arguments -cne '--daemon') { throw 'The service belongs to another installation.' }
   return @{ task=$task; receipt=$receipt; receiptDigest=(File-Digest $receiptPath) }

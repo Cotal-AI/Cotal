@@ -301,13 +301,14 @@ export function nativeStub(scenario) {
         state.stopRequestedAt ??= Date.now();
         if (state.stopNoReply) throw new Error("The daemon client exited without a result.");
         if (state.stopRefusal) return { v: 1, event: "result", ok: false, error: state.stopRefusal };
+        if (state.stopUnread && request.confirm !== true) return ok({ state: "needs-confirm", agents: [], lines: [], unread: true });
         const lines = state.confirmLines ?? (state.confirmNames ?? []).map((label) => ({ id: label, label, kind: String(label).endsWith("'s agent host") ? "host" : "agent" }));
         const ids = lines.map((line) => line.id);
         if (request.confirm !== true || JSON.stringify(request.agents) !== JSON.stringify(ids)) return ok({ state: "needs-confirm", agents: lines.map((line) => line.label), lines, ...(state.servicePortrait?.heldAgents ? { heldAgents: state.servicePortrait.heldAgents } : {}) });
         if (state.stopReadyForMs) return ok({ state: "unconfirmed" });
         state.serviceStopped = true;
         state.stoppedByYou = true;
-        return ok({ state: "stopped", unit: "test-service", agents: lines.map((line) => line.label) });
+        return ok({ state: "stopped", unit: "test-service", agents: lines.map((line) => line.label), ...state.stopLeft });
       }
       if (request.op === "start") {
         (state.startRequests ??= []).push(request);
@@ -4649,6 +4650,34 @@ export const scenarios = [
     assert.equal(await page.locator("#service-confirmation").isVisible(), false);
     await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
   } },
+  { name: "service-stop-agents-unread", state: { installed: true, connected: true, signedIn: true, stopUnread: true,
+    servicePortrait: { availability: "unknown", version: "0.185.3", kind: "app", own: true, agents: null },
+  }, act: async page => {
+    await page.click("#view-settings");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service could not be read.");
+    await page.click("#stop-service");
+    await page.getByRole("heading", { name: "Stop the background service?" }).waitFor();
+    assert.equal(await page.locator("#service-confirm-copy").textContent(), "Cotal couldn\u2019t check which agents are running. Any that are will stop.");
+    assert.equal(await page.locator("#service-confirm-agents li").count(), 0);
+  }, expect: async page => {
+    await page.click("#service-confirm");
+    await page.locator("#settings-panel").waitFor({ state: "hidden" });
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }, { op: "stop", confirm: true, agents: [] }]);
+    await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
+  } },
+  ...[
+    ["agents", { unconfirmed: ["alpha", "beta"] }, "The background service is stopped. Cotal couldn\u2019t confirm that the agents in these spaces stopped, so they may still be running: alpha, beta."],
+    ["agents-and-start", { autostart: "unknown", unconfirmed: ["alpha"] }, "The background service is stopped. Cotal couldn\u2019t check that automatic start is off, so it may start again by itself. Cotal couldn\u2019t confirm that the agents in these spaces stopped, so they may still be running: alpha."],
+  ].map(([name, stopLeft, said]) => ({ name: `service-stopped-unconfirmed-${name}`, state: { installed: true, connected: true, signedIn: true, stopLeft }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#stop-service");
+    await page.click("#service-confirm");
+    await page.locator("#settings-panel").waitFor({ state: "hidden" });
+  }, expect: async page => {
+    await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
+    assert.equal(await page.locator("#notice").isVisible(), true, "what is not confirmed stays on the screen");
+    assert.equal(await page.locator("#notice").textContent(), said);
+  } })),
   { name: "service-stop-distinct-hosts", state: { installed: true, connected: true, signedIn: true, confirmLines: [
     { id: "host:one", label: "space's agent host", kind: "host" },
     { id: "host:two", label: "space's agent host", kind: "host" },
@@ -6041,6 +6070,10 @@ export const scenarios = [
     assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false, "Enter opens no question");
     assert.equal(await changes(), before, "Enter sends nothing");
     await page.keyboard.press("Tab");
+    if (reply === "unreadable") {
+      assert.equal(await active(), "stop-service", "Stop stays available for a service that cannot be read");
+      await page.keyboard.press("Tab");
+    }
     assert.equal(await active(), "service-manage-action", "Tab reaches the button shown instead");
   } }))),
   // The press's one ownership read is held: Home shows "Checking your connection…" once, with the heading focused and

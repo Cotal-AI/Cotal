@@ -157,6 +157,7 @@ try {
   await queueAfterRefusedInitialize();
   checks += 6;
 } finally {
-  rmSync(root, { recursive: true, force: true });
+  // Windows keeps the folder until the controller's stopped process, which ran in it, is gone.
+  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 }
 console.log(`codex-parent-binary smoke: ${checks} passed`);

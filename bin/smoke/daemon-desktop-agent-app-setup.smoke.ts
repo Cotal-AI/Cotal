@@ -1,6 +1,7 @@
 /** The desktop bridge's Set up chats through the built CLI, with a fake installed connector whose setup provider records its calls.
  *  `agent-app-setup` runs that provider's `connector` action once, with the inputs `cotal setup` hands it and no machineHost.
  *  Listing the apps and reading their status read the provider's marked rows and never run it. An unknown supplied space is refused.
+ *  The list also holds a Cotal connector as a version from before it recorded installers wrote it: the app still offers its installer.
  *  Run: tsx bin/smoke/daemon-desktop-agent-app-setup.smoke.ts */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -75,6 +76,9 @@ writeFileSync(join(manifest, "extensions.json"), JSON.stringify({ extensions: [{
     { name: "fakechat", requires: ["fakechat-bin"], eventPlane: false, setup: { kind: "connector-setup", name: "fakechat" } },
     { name: "offchat", requires: ["fakechat-bin"], eventPlane: false, setup: { kind: "connector-setup", name: "offchat" } },
   ],
+}, {
+  pkg: "@cotal-ai/connector-codex", version: "0.182.0", source: "seeded", provides: [{ kind: "connector", name: "codex" }], commands: [],
+  connectors: [{ name: "codex", requires: ["codex"], eventPlane: false }],
 }] }));
 
 const baseEnv: NodeJS.ProcessEnv = {
@@ -116,6 +120,10 @@ try {
   check(listed.ok && app, `the list carries the app: ${JSON.stringify(listed)}`);
   check(JSON.stringify(app?.chats?.rows) === JSON.stringify([{ action: "connector", label: "Chats", state: "off", text: "not set up" }, { label: "Skills", state: "off", text: "not installed" }]), `the list carries the provider's status rows, marked as the provider marks them: ${JSON.stringify(app)}`);
   check(ran().length === 0, "listing the apps never runs the provider");
+  const rows = listed.result?.apps as Array<{ name: string; title: string; maker?: string; state: string; install?: { source: string } }>;
+  const older = rows.find(item => item.name === "codex");
+  check(older?.title === "Codex" && older.maker === "OpenAI" && older.state === "missing" && older.install?.source === "chatgpt.com", `a Cotal connector recorded without its installer still offers it: ${JSON.stringify(older)}`);
+  check(rows.find(item => item.name === "fakechat")?.install === undefined, "another connector recorded without an installer offers none");
   await request({ op: "agent-apps", refresh: true });
   check(ran().length === 0, "a refreshed list never runs the provider");
 

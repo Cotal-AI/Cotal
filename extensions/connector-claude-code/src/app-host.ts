@@ -244,6 +244,28 @@ function createApprovalWatch(
   return { stopWatch, startWatch };
 }
 
+/** Retire one identity, and clear the ones other conversations left behind. */
+function createIdentityCleanup(plumbing: (args: string[]) => Promise<Reply>): { retire: (dir?: string) => Promise<void>; reap: (space?: string) => void } {
+  let reaping: Promise<void> | undefined;
+  let reapAgain = false;
+  let reapSpace: string | undefined;
+  const retire = async (dir?: string): Promise<void> => {
+    if (!dir) return;
+    const reply = await plumbing(["retire", "--dir", dir]);
+    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "identity retirement is unconfirmed");
+  };
+  // Retiring other conversations' dead identities runs after a connection and never delays one. A
+  // request made while a run is in flight starts one more run when it ends.
+  const reap = (space?: string): void => {
+    if (reaping) { reapAgain = true; reapSpace = space; return; }
+    reaping = plumbing(["reap", ...(space === undefined ? [] : ["--space", space])]).then(() => {}, () => {}).finally(() => {
+      reaping = undefined;
+      if (reapAgain) { reapAgain = false; const next = reapSpace; reapSpace = undefined; reap(next); }
+    });
+  };
+  return { retire, reap };
+}
+
 export function createAppHost(o: AppHostOptions): AppHost {
   const held = new Map<string, Held>();
   const bindings = new Map<string, NativeBinding>();
@@ -266,24 +288,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
     opening = next.catch(() => {});
     return next;
   };
-  let reaping: Promise<void> | undefined;
-  let reapAgain = false;
-  let reapSpace: string | undefined;
   const plumbing = (args: string[]) => identityCall(o, args);
-  const retire = async (dir?: string): Promise<void> => {
-    if (!dir) return;
-    const reply = await plumbing(["retire", "--dir", dir]);
-    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "identity retirement is unconfirmed");
-  };
-  // Retiring other conversations' dead identities runs after a connection and never delays one. A
-  // request made while a run is in flight starts one more run when it ends.
-  const reap = (space?: string): void => {
-    if (reaping) { reapAgain = true; reapSpace = space; return; }
-    reaping = plumbing(["reap", ...(space === undefined ? [] : ["--space", space])]).then(() => {}, () => {}).finally(() => {
-      reaping = undefined;
-      if (reapAgain) { reapAgain = false; const next = reapSpace; reapSpace = undefined; reap(next); }
-    });
-  };
+  const { retire, reap } = createIdentityCleanup(plumbing);
   const { stopWatch, startWatch } = createApprovalWatch(o, watches, refusals, serial, plumbing, watch);
   /** Serve this conversation's tool permissions on a control endpoint of its own, which only this
    *  session's hook can read the key of. The desk is read when a permission opens and again when

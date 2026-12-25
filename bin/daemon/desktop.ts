@@ -11,9 +11,10 @@ import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal
 import { daemonConnectionLost, loginViaDaemon, logoutRepairViaDaemon, logoutReviewViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, nativeDaemonPresence, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
+import { answersAsLeftover } from "./install-leftover.js";
 import { InvalidServiceReceipt, readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
-import { holdServiceAgents, manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
+import { manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { heldAgentsForDisplay } from "./held-display.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, logoutConsentRefusal, readStoppedDaemonLogoutReview, repairStoppedLogoutAccess, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
@@ -328,39 +329,21 @@ function observeDesktopOwnership({ paths, home }: ReturnType<DesktopBridgeOption
 }
 
 /**
- * One request each way for the app. `stop` turns automatic start off and then stops the recorded
- * service. While agents are running, or a Manager is still launching, it names them and changes
- * nothing unless `confirm` is true and names that same list. A name that joined after the preview
- * is named again and is not stopped. `start` turns automatic start back on and starts it. Neither
- * removes the installation.
+ * One request each way for the app. A plain `stop` changes nothing: it names the agents that will stop, or says that they could
+ * not be read. With `confirm` it stops the service whatever runs by then. `start` turns automatic start back on and starts it.
+ * Neither removes the installation.
  */
 async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" }>, paths: QueryOptions["paths"], home: string | undefined, opts: Pick<DesktopBridgeOptions, "peerUid" | "peerPid">) {
   if (req.op === "start") {
     const started = await startInstalled(paths, home, undefined, undefined, true, undefined, undefined, true);
     return { state: "start-requested", unit: started.unit };
   }
-  const asked = await runningAgentNames(paths, opts, home);
-  if (asked === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped");
-  const ids = asked.lines.map(line => line.id);
-  const named = req.agents;
-  const same = named !== undefined && named.length === ids.length && named.every((id, index) => id === ids[index]);
-  if (req.confirm !== true || !same) return confirmLines(asked.lines, asked.running, home);
-  const fresh = await runningAgentNames(paths, opts, home);
-  if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped");
-  const freshIds = fresh.lines.map(line => line.id);
-  const unchanged = freshIds.length === ids.length && freshIds.every((id, index) => id === ids[index]);
-  if (!unchanged) return confirmLines(fresh.lines, fresh.running, home);
-  let held: Awaited<ReturnType<typeof holdServiceAgents>> | undefined;
-  try {
-    const stopped = await withAppMutation(paths, () => stopInstalled(paths, home, freshIds, async () => {
-      held = await holdServiceAgents(paths, opts, home, { verb: "stop", runningVersion: fresh.runningVersion });
-      return held.lines.map(line => line.id);
-    }));
-    return { state: "stopped", unit: stopped.unit, agents: stopped.agents };
-  } catch (error) {
-    if (error instanceof CommandFailure && error.code === "CONFLICT" && error.native?.code === "AGENTS_CHANGED" && held) return confirmLines(held.lines, held.running, home);
-    throw error;
-  } finally { held?.release(); }
+  if (req.confirm !== true) {
+    const asked = await runningAgentNames(paths, opts, home);
+    return asked ? confirmLines(asked.lines, asked.running, home) : { state: "needs-confirm", agents: [], lines: [], unread: true };
+  }
+  const { unit, autostart, unconfirmed } = await stopInstalled(paths, home);
+  return { state: "stopped", unit, ...(autostart === "off" ? {} : { autostart }), ...(unconfirmed.length ? { unconfirmed } : {}) };
 }
 
 async function confirmLines(lines: readonly ServiceLine[], running: boolean, home: string | undefined) {
@@ -759,10 +742,7 @@ function desktopActivation(status: import("./protocol.js").DaemonStatus, version
 function servicePowerRefusal(op: "stop" | "start", code: string, error: unknown) {
   if (!(error instanceof CommandFailure)) return { code };
   const native = error.native ? { code: error.native.code } : undefined;
-  const safeText = op === "stop" && (native?.code === "AGENTS_UNREADABLE" || native?.code === "RESTART_ADMISSION_UNSUPPORTED") ? error.message : op === "stop" && code === "TARGET_UNAVAILABLE" && (
-    error.message === "the running agents could not be read, so the background service was not stopped" ||
-    error.message === "the running agents could not be read again, so the background service was not stopped"
-  ) ? error.message : op === "stop" && native?.code === "STOP_NOT_SENT" ? stopNotSentText(error.message)
+  const safeText = op === "stop" && native?.code === "STOP_END_UNCONFIRMED" ? "the background service is still running. Cotal asked it to stop and then could not end its process"
     : op === "start" && code === "CONFLICT" && (
       error.message === "the owned task is disabled; startup did not enable it" ||
       error.message === "the disabled owned task still has native instances; startup was refused" ||
@@ -770,18 +750,6 @@ function servicePowerRefusal(op: "stop" | "start", code: string, error: unknown)
     ) ? error.message : undefined;
   const message = safeText && safeText[0]!.toUpperCase() + safeText.slice(1) + (safeText.endsWith(".") ? "" : ".");
   return { code, ...(native ? { native } : {}), ...(message ? { message } : {}) };
-}
-
-function stopNotSentText(message: string): string | undefined {
-  switch (message) {
-    case "the background service could not be asked to exit, so it was not stopped":
-    case "the daemon changed while its stop was prepared, so it was not stopped": return message;
-    case "the background service was not stopped. Automatic start is still on. Run `cotal daemon stop` again.":
-      return "the background service was not stopped. Automatic start is still on.";
-    case "automatic start was turned off, and it could not be turned back on. The background service is still running. Run `cotal daemon stop` again.":
-      return "automatic start was turned off, and it could not be turned back on. The background service is still running.";
-    default: return undefined;
-  }
 }
 
 /** The named release's downloadable files, read from the public release record with a bounded time and size. */
@@ -1019,7 +987,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       let answering: Awaited<ReturnType<typeof queryDaemon>> | undefined;
       try { answering = await queryDaemon(client); }
       catch (e) { if (!(e instanceof EndpointRefusal) || e.code !== "NOT_RUNNING") throw e; }
-      if (answering !== undefined) {
+      // A service that lost its record answers here too. The install below takes it over.
+      if (answering !== undefined && (existing || !answersAsLeftover(paths, home, answering.ok ? answering.result.pid : undefined))) {
         if (!existing) throw new CommandFailure("refused", "CONFLICT", "an unowned daemon is already running; no service was installed");
         if (!answering.ok || (answering.result.version !== opts.version && !acceptsPending)) throw new CommandFailure("refused", "CONFLICT", "the installed daemon does not match this app; no service was started");
         if (answering.result.version === opts.version) {
