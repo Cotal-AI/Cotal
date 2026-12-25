@@ -1,6 +1,6 @@
 # Suites that must pass on Linux, macOS and Windows, one script name per line. The CI workflow's
-# `platforms` job runs this list on each of the three through bin/smoke/shard.mjs. Each suite also
-# keeps its usual home: an offline suite in its package's `test`, a broker-backed one in `smoke:ci`.
+# `platforms` job runs this list on each of the three through bin/smoke/shard.mjs. A suite that
+# `smoke:ci` or its package's `test` also runs stays there.
 smoke:who-roster
 smoke:cli-pty
 smoke:history-read

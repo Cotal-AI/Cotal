@@ -17,7 +17,9 @@
     "takes it for one records coverage this platform does not have.",
     "",
     "Run it on macOS or a BSD, where the pin actually executes. CI runs the suite on macOS, in the",
-    "`platforms` job of ci.yml, but no job there runs a mutation config."
+    "`platforms` job of ci.yml, but no job there runs a mutation config. scripts/mutation-reproof.mjs",
+    "selects configs by changed file and not by platform, so on Linux it can select this one, and the",
+    "result says nothing about the pin."
   ],
   "mutations": [
     {

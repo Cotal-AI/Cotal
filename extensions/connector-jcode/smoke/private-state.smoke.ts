@@ -192,10 +192,13 @@ try {
   // home's own state alone. The four families are restored so every kind of copy is present.
   for (const mirror of removalCases) writeFileSync(mirror.source, `throwaway-${mirror.family}`, { mode: 0o600 });
   mirrorJcodeCredentials(home, sources);
-  // Counted by file: where names ignore case, as on macOS, the inventory names Cursor's one copy twice.
+  // `Cursor` and `cursor` name one file where the file system ignores case, as on macOS, so files are counted by this name.
+  writeFileSync(join(root, "case-probe"), "");
+  const ignoresCase = existsSync(join(root, "CASE-PROBE"));
+  const fileName = (path: string): string => ignoresCase ? path.toLowerCase() : path;
   const mirrored = () => [...new Map(jcodeCredentialMirrorInventory(home, sources)
     .filter((entry) => existsSync(join(home, entry.destinationRelative)))
-    .map((entry) => [lstatSync(join(home, entry.destinationRelative)).ino, entry])).values()];
+    .map((entry) => [fileName(entry.destinationRelative), entry])).values()];
   const present = mirrored().map((entry) => entry.family);
   const removedCount = removeJcodeCredentials(home, sources);
   check("retirement removes every mirrored credential copy, Cursor state included",
@@ -621,17 +624,19 @@ try {
     check("a partial source publishes only the keys it holds, leaving out a blank one", isExtractOf(partial.destination, partialValues), readExtract(partial.destination));
 
     const everyPath = cursorCase("six-paths");
-    const cursorEntries = jcodeCredentialMirrorInventory(everyPath.home, everyPath.sources).filter((entry) => entry.family === "cursor-state");
-    const distinct = (paths: string[]) => paths.length === 6 && new Set(paths).size === 6;
-    check("the inventory has six Cursor entries, each with a source and a destination of its own",
-      distinct(cursorEntries.map((entry) => entry.source)) && distinct(cursorEntries.map((entry) => entry.destinationRelative)), cursorEntries.map((entry) => entry.destinationRelative));
-    // `Cursor` and `cursor` name one file where the file system ignores case, as on macOS. The first of the two writes it.
-    // Paths that differ in more than case have to be files of their own.
-    cursorEntries.forEach((entry, index) => { if (!existsSync(entry.source)) writeCursorDb(entry.source, cursorValues(`path${index}`)).close(); });
+    // Written out here instead of read from the inventory, so a wrong path there cannot agree with itself.
+    const cursorPaths = [".config", join("Library", "Application Support"), join("AppData", "Roaming")]
+      .flatMap((folder) => ["Cursor", "cursor"].map((app) => join(folder, app, "User", "globalStorage", "state.vscdb")));
+    const inventoried = jcodeCredentialMirrorInventory(everyPath.home, everyPath.sources).filter((entry) => entry.family === "cursor-state")
+      .map((entry) => [entry.source, entry.destinationRelative]);
+    check("the inventory maps the six Cursor paths, each to the same path in the private home",
+      JSON.stringify(inventoried.sort()) === JSON.stringify(cursorPaths.map((path) => [join(everyPath.sources.externalHome, path), join("external", path)]).sort()), inventoried);
+    const databases = [...new Map(cursorPaths.map((path) => [fileName(path), path])).values()];
+    databases.forEach((path, index) => writeCursorDb(join(everyPath.sources.externalHome, path), cursorValues(`path${index}`)).close());
     everyPath.mirror();
-    const writtenBy = (path: string) => cursorEntries.findIndex(({ source }) => source.toLowerCase() === path.toLowerCase() && statSync(source).ino === statSync(path).ino);
-    const publishedPaths = cursorEntries.filter((entry) => isExtractOf(join(everyPath.home, entry.destinationRelative), cursorValues(`path${writtenBy(entry.source)}`)));
-    check("all six Cursor paths are in the inventory and each publishes the extract of its source", cursorEntries.length === 6 && publishedPaths.length === 6, cursorEntries.map((entry) => entry.destinationRelative));
+    const published = databases.filter((path, index) => isExtractOf(join(everyPath.home, "external", path), cursorValues(`path${index}`)));
+    check("each Cursor database is published as the extract of its own source", databases.length === (ignoresCase ? 3 : 6) && published.length === databases.length, { databases, published });
+    console.log(`  .. ${databases.length} Cursor databases for the six paths: file names here ${ignoresCase ? "ignore" : "keep"} case`);
 
     const linked = cursorCase("linked-live");
     const linkedTarget = join(root, "cursor-linked-target", "state.vscdb");
@@ -711,9 +716,17 @@ try {
       { status: hostRun.status, stderr: hostRun.stderr.slice(-2000) },
     );
   } else {
-    // The connector refuses Windows in buildLaunch, so neither the socket alias nor the pin runs
-    // there. Assert that the pin's refusal is named and skip the battery. A `check(name, true)` here
-    // would report a passing cell that cannot fail, which reads as coverage this platform does not have.
+    // Neither the socket alias nor the pin runs on Windows: the connector refuses the launch, and the
+    // pin refuses by itself. Assert both and skip the battery. A `check(name, true)` here would report a
+    // passing cell that cannot fail, which reads as coverage this platform does not have.
+    const { jcodeConnector } = await import("../src/index.js");
+    let launchRefused = false;
+    try {
+      jcodeConnector.buildLaunch({ space: "s", name: "n", events: false });
+    } catch (error) {
+      launchRefused = /not supported on Windows/.test((error as Error).message);
+    }
+    check("the connector refuses a launch on Windows", launchRefused);
     const refuseHome = join(root, "managed");
     mkdirSync(refuseHome, { recursive: true, mode: 0o700 });
     let removalNamed = false;
@@ -723,7 +736,7 @@ try {
       removalNamed = /requires a directory pin to name each parent by inode/.test((error as Error).message);
     }
     check("Windows credential mirror removal names the unavailable directory pin", removalNamed);
-    console.log(`  .. socket alias and credential mirror battery skipped on ${process.platform}: the connector refuses it before launch`);
+    console.log(`  .. socket alias and credential mirror battery skipped on ${process.platform}`);
   }
 
   console.log(`\n${pass} checks passed`);
