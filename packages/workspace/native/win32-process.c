@@ -710,6 +710,38 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
   return refuse(env, "securityInfo could not build its answer");
 }
 
+// One stored PATH, with the variable names in it filled in from this process's environment, as Windows does for a new process.
+// False with a pending exception; a value that is not there leaves *result NULL.
+static bool stored_path(napi_env env, HKEY hive, const wchar_t *key, napi_value *result) {
+  *result = NULL;
+  for (DWORD capacity = 8192; capacity <= 1u << 20; capacity *= 2) {
+    wchar_t *text = HeapAlloc(GetProcessHeap(), 0, capacity);
+    if (text == NULL) { refuse(env, "account PATH allocation failed"); return false; }
+    DWORD size = capacity;
+    // RRF_RT_REG_SZ also takes a value that names other variables and expands it. The text it returns is always ended.
+    LSTATUS status = RegGetValueW(hive, key, L"Path", RRF_RT_REG_SZ, NULL, text, &size);
+    bool made = status != ERROR_SUCCESS || napi_create_string_utf16(env, (const char16_t *)text, NAPI_AUTO_LENGTH, result) == napi_ok;
+    HeapFree(GetProcessHeap(), 0, text);
+    if (!made) return false;
+    if (status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND) return true;
+    if (status != ERROR_MORE_DATA) { SetLastError((DWORD)status); fail(env, "RegGetValueW(Path)"); return false; }
+  }
+  refuse(env, "the stored PATH is longer than Windows allows");
+  return false;
+}
+
+// The PATH Windows keeps for the computer and for this account. A new process gets both, the computer's first.
+static napi_value account_path(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value result, machine, user;
+  if (!stored_path(env, HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", &machine) ||
+      !stored_path(env, HKEY_CURRENT_USER, L"Environment", &user) ||
+      napi_create_object(env, &result) != napi_ok ||
+      (machine != NULL && napi_set_named_property(env, result, "machine", machine) != napi_ok) ||
+      (user != NULL && napi_set_named_property(env, result, "user", user) != napi_ok)) return NULL;
+  return result;
+}
+
 NAPI_MODULE_INIT() {
   napi_property_descriptor properties[] = {
     { "creationToken", NULL, creation_token, NULL, NULL, NULL, napi_enumerable, NULL },
@@ -717,6 +749,7 @@ NAPI_MODULE_INIT() {
     { "processTree", NULL, process_tree, NULL, NULL, NULL, napi_enumerable, NULL },
     { "userSid", NULL, user_sid, NULL, NULL, NULL, napi_enumerable, NULL },
     { "securityInfo", NULL, security_info, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "accountPath", NULL, account_path, NULL, NULL, NULL, napi_enumerable, NULL },
     { "systemId", NULL, system_id, NULL, NULL, NULL, napi_enumerable, NULL },
     { "bootId", NULL, boot_id, NULL, NULL, NULL, napi_enumerable, NULL },
     { "accounting", NULL, accounting, NULL, NULL, NULL, napi_enumerable, NULL },
