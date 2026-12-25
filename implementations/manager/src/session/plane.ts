@@ -349,11 +349,10 @@ export class ManagerSessionPlane {
   /** Record what the PTY exit of one target incarnation MEANS, before the kill that causes it.
    *
    *  A pty exit is the same event whether the agent ended by itself or this manager stopped it, and
-   *  {@link serveSessionBridge} sees only the exit. It used to call every exit `process-exit`, which
-   *  beat the free-slot path's `target-despawn` to an already-ended session: an operator who
-   *  despawned a seat, and a child reaped because its parent left, both told the attached caller the
-   *  agent's own process had exited. The manager knows better synchronously, before it kills, so it
-   *  says so here and the bridge reads it at the exit. */
+   *  {@link serveSessionBridge} sees only the exit. `process-exit` alone would be wrong for a seat an
+   *  operator despawned and for a child reaped because its parent left, and it would end the session
+   *  before the free-slot path reports `target-despawn`. The manager knows the reason synchronously,
+   *  before it kills, so it says so here and the bridge reads it at the exit. */
   expectEnd(name: string, lifecycleUid: string, reason: AttachEndReason): void {
     this.#expectedEnd.set(targetKey(name, lifecycleUid), reason);
   }

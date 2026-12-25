@@ -644,6 +644,7 @@ export class MeshAgent extends EventEmitter {
       policed: this.config.modelPolicy, authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
       mcpConsent: this.options.mcpConsent ?? "off", dispatcher: this.options.commands,
       onQueued: () => { if (!this.quiesced) this.emit("command"); }, first: takeFirstCommand(),
+      onOptionPendingChanged: (pending) => this.emit("option-pending", pending),
     };
   }
   /** Wait until the broker accepted this process's agent endpoint serve. */
@@ -668,6 +669,21 @@ export class MeshAgent extends EventEmitter {
   /** Commands waiting for {@link dispatchNextCommand}. */
   get queuedCommands(): number {
     return this.agentEndpoint?.commands.queued ?? 0;
+  }
+
+  /** Whether this runtime's settings lane holds a reserved, active or unanswered write. */
+  get hasPendingOptionWrite(): boolean {
+    return this.agentEndpoint?.hasPendingOptionWrite() ?? false;
+  }
+
+  /** Fence new settings work before the final live-handoff latch check. */
+  pauseOptionAdmissions(): void {
+    this.agentEndpoint?.pauseOptionAdmissions();
+  }
+
+  /** Remove the handoff fence when a candidate remains latched or the drain is cancelled. */
+  resumeOptionAdmissions(): void {
+    this.agentEndpoint?.resumeOptionAdmissions();
   }
 
   /** Local command availability is independent of mesh liveness. */
