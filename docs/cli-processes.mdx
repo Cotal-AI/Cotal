@@ -1272,8 +1272,9 @@ the declared modes and points to `cotal help daemon`, which works without a runn
 Its closed `setup` request accepts only a space and provider URL, invokes stock setup, streams
 `setup-progress` frames, and returns the same launch-readiness or refusal with its next step.
 The app reads the account's login-shell PATH on Linux and macOS outside the renderer. On Windows
-it reads current machine and user PATH with the system PowerShell. The bundled Node directory is
-added after account directories. Absolute-path validation and the hosted-seat restart fence still apply.
+it reads the current machine and user PATH where Windows stores them. An entry that is not a full
+path, with its drive or share, is left out, and the daemon log says how many were. The bundled Node directory is added after account directories.
+Absolute-path validation and the hosted-seat restart fence still apply.
 No renderer-supplied command, argument, path or credential is accepted.
 Read-only saved-space listing remains available across compatible daemon versions so the app can
 select a space for setup after replacement. Setup uses the stock owned-service reconciliation
@@ -1705,8 +1706,9 @@ an installation record, `status` and `start` direct you to `cotal daemon install
 quote a path with spaces for PowerShell and Command Prompt. If a path needs PowerShell quoting,
 the remedy names PowerShell.
 Install refuses before preparing a task if its launch entry is missing or is not a file.
-Task lookup imports ScheduledTasks and Microsoft.PowerShell.Utility by name before querying the
-task and serializing its result, avoiding automatic module discovery for those commands.
+Task lookup asks the Task Scheduler interface for Cotal's own task, so it neither loads the
+ScheduledTasks module nor reads the other tasks on the computer. It imports Microsoft.PowerShell.Utility
+by name, avoiding automatic module discovery.
 The Windows ownership observer loads only the read-only task and recorded-source checks in its
 worker. It reads the current SID, source digest, registered action and principal afresh on each
 observation. It does not load CLI commands or Manager startup code, and its 65-second observation

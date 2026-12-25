@@ -24,6 +24,8 @@
  *      hook handler; controlShutdown (manager → server) round-trips. [WS3/WS4: the auth boundary]
  *   G. a managed listener whose endpoint is squatted exits(1) — fatal bind, no degraded plane. [WS3,
  *      win32-only: a named pipe is the only transport where a live squatter yields EADDRINUSE]
+ *   J. a seat without a terminal reports its exit once every process it left is gone, and its status says
+ *      the same then. [win32-only: real processes]
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,6 +41,7 @@ import { launchEnv, controlEndpoint, startControlServer, type MeshAgent } from "
 import { quoteCmdArg, buildCmdCommandLine, resolveComspec, preparePtyLaunch } from "../src/runtime/windows-launch.js";
 import { controlShutdown } from "../src/control-shutdown.js";
 import { controlSession } from "../src/control-session.js";
+import { spawnHeadless } from "../src/runtime/headless.js";
 import { WindowsSeatStop } from "../src/runtime/windows-stop.js";
 import type { Win32ProcessPin, Win32TreePin } from "@cotal-ai/workspace";
 import { createRuntime } from "../src/index.js";
@@ -728,6 +731,48 @@ if (isWin) {
   await stopper6().stop(0, 200, async () => {}).catch((error: Error) => { err6 = error.message; });
   check("I6: one that stays is reported with what Windows said", /TerminateProcess retained tree member failed/.test(err6));
   eq("I6: and the others were ended all the same", [...exited6].sort(), [900, 902]);
+}
+
+// =================================================================================================
+// J. a seat without a terminal: its controller and what the controller leaves behind
+// =================================================================================================
+if (!isWin) console.log("  (skip) J — the exit proof of a seat without a terminal is win32-only here");
+else {
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const env = launchEnv();
+  const seat = (script: string, command = process.execPath) => spawnHeadless("smoke", { command, args: ["-e", script], env, headless: true }, process.cwd());
+  // The left process holds the controller's output open, as a program an agent started can.
+  const dir = mkdtempSync(join(tmpdir(), "cotal-headless-")), mark = join(dir, "left");
+  controlDirs.push(dir);
+  const leaves = `const left = require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, windowsHide: true, stdio: ["ignore", "inherit", "inherit"] });
+    require("node:fs").writeFileSync(${JSON.stringify(mark)}, String(left.pid));`;
+
+  // J1: the controller ends by itself.
+  const own = seat(`${leaves} setTimeout(() => process.exit(3), 300);`);
+  await own.waitForExit!();
+  const left = Number(readFileSync(mark, "utf8"));
+  check("J1: the exit of a controller that ended by itself is not reported while a process it left runs", left > 0 && !alive(left));
+  eq("J1: and the status and the exit code are there with it", [own.status(), own.exitInfo?.()?.code], ["exited", 3]);
+  if (alive(left)) process.kill(left);
+
+  // J2: a stop. The status says exited as soon as the wait for it is over.
+  const told: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const stopped = seat("setInterval(() => {}, 1000)");
+    await sleep(150);
+    stopped.stop({ graceful: false });
+    await stopped.waitForExit!();
+    told.push(stopped.status());
+  }
+  eq("J2: a stopped seat is told as exited when its stop is over", told, Array(5).fill("exited"));
+
+  // J3: nothing left, and nothing started.
+  const from = Date.now(), plain = seat("process.exit(0)");
+  await plain.waitForExit!();
+  check("J3: a controller that leaves nothing is reported without the grace", plain.status() === "exited" && Date.now() - from < 3_000);
+  const missing = seat("", join(dir, "no-such-program.exe"));
+  await missing.waitForExit!();
+  eq("J3: a controller that could not start is reported as such", [missing.status(), missing.exitInfo?.()?.diagnostic], ["exited", "The headless connector controller could not start."]);
 }
 
 for (const dir of controlDirs) rmSync(dir, { recursive: true, force: true });
