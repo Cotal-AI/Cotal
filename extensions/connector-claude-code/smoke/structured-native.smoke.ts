@@ -106,6 +106,14 @@ assert.ok(changed.items.some((row) => "connection" in row && row.connection === 
 
 const settings = await native.read({ kind: "settings", limit: 20 });
 assert.deepEqual(settings.items.map((row) => "setting" in row && row.setting), ["permission-mode", "effort"]);
+// A seat that started without the folder's own settings says so in the same list.
+{
+  const without = await structuredNative(async () => replies.get_settings!, () => "default", undefined, undefined, undefined, undefined, false).read({ kind: "settings", limit: 20 });
+  checkRows("settings", without.items);
+  assert.deepEqual(without.items.map((row) => "setting" in row && [row.setting, row.value, row.scope, row.editable]), [
+    ["permission-mode", "default", "session", false], ["folder-settings", false, "project", false], ["effort", "high", "session", false],
+  ]);
+}
 const effective = { autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable",
   customSettings: hidden, env: accountKey };
 replies.get_settings = { ...replies.get_settings, effective, sources: [{ path: `/private/${hidden}`, settings: effective }] };
