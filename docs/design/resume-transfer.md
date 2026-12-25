@@ -205,8 +205,8 @@ shape: `bucket`, `name`, `nuid`, `size`, `chunks` (the last `Cotal-Chunk`), `mti
 `options.max_chunk_size`, and `digest` as `SHA-256=<base64url>` of the whole transcript. The publish
 carries `Nats-Rollup: sub`, as the stock client's does, and `Nats-Expected-Last-Subject-Sequence` set
 to the meta subject's last sequence as the writer's hit check read it: `0` when there was no record,
-or the sequence of the delete marker a previous removal left (the stock `delete` writes one and
-purges the chunks). Only one commit lands.
+or the sequence of the delete marker a completed removal left. While a purge is in progress, the
+writer sends no chunks and returns to `transcript-receive`. Only one commit lands.
 
 Whether its commit lands or is refused, the writer then calls `transcript-receive`, and that answer
 ends the write: `staged` carries a claim, and `upload` means the target removed the transfer without
@@ -233,14 +233,16 @@ A hit is checked twice before any chunk is written:
 A transfer is the chain on `$O.<bucket>.C.<hex>` together with the meta record named `sha256:<hex>`.
 It is removed only whole, and only by the target manager:
 
-- A whole removal is the stock `delete` when the transfer has a live meta record (the delete marker,
-  then one filtered `STREAM.PURGE` of the chunk subject the record names). When the record is a delete
-  marker, or there is none, it is that purge alone, issued only when the chunk subject holds a
-  message. One purge removes every chunk on the subject, so a chain either starts at its first chunk
-  or is empty.
-- A transfer with no live record and no chunk is already removed, and nothing is written for it. The
-  stock `delete` of a deleted record publishes another marker, so repeating it would move the stream
-  on every staged hit (hand test H2).
+- Before purging, the manager writes a record with the `Cotal-Transfer-Purging` header and the
+  sequence it inspected as the publish expectation. If another record replaced it first, that
+  removal stops. This record blocks new writers while the manager purges each affected chunk
+  subject whole. A chain either starts at its first chunk or is empty. The manager then replaces
+  the in-progress record with a stock-format delete marker that lets writers start again.
+- A malformed meta record is logged as invalid during removal. Its fields do not select any subject
+  to purge; only the chunk subject derived from the transcript digest is used. A receive for that
+  digest can then ask for a new upload, and other transfers and manager startup can proceed.
+- An absent record or a completed delete marker with no chunks needs no write. The next sweep
+  finishes a purge marked in progress even if its record is still recent.
 - The manager sweeps its bucket at the start of every `transcript-receive`, when it starts, and at the
   next deadline. It lists the bucket's subjects with `STREAM.INFO` and `subjects_filter`, reads the
   last message of each, and removes a transfer whole when its bytes are already staged or its last
