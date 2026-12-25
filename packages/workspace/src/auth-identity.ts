@@ -67,12 +67,20 @@ const legacyManagerInstanceFile = (root: string, space: string): string => join(
 function managerInstanceFile(root: string, space: string): string {
   return rootIdentityFile(root, space, "manager-instance.json", legacyManagerInstanceFile(root, space));
 }
-/** Whether this root holds a manager instance record for `space`, at its place or where an older build
- *  kept it. It opens neither and moves nothing, so a report can ask it, and a damaged record counts. */
-export function managerInstanceRecorded(root: string, space: string): boolean {
-  return [join(root, ".cotal", spaceSegment(space), "manager-instance.json"), legacyManagerInstanceFile(root, space)].some((path) => {
-    try { return lstatSync(path, { throwIfNoEntry: false }) !== undefined; } catch { return true; }
-  });
+/** The instance this root's manager record for `space` names, for a report: undefined without a record, and
+ *  "unreadable" for a damaged one or two that differ, which every other reader refuses. It moves nothing. */
+export function observeManagerInstance(root: string, space: string): { instanceId: string } | "unreadable" | undefined {
+  const path = join(root, ".cotal", spaceSegment(space), "manager-instance.json"), legacy = legacyManagerInstanceFile(root, space);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      // The older place first: a start links the record to its current place before it removes the older entry.
+      const old = authRecordStat(legacy, MANAGER_INSTANCE), current = authRecordStat(path, MANAGER_INSTANCE);
+      if (old && current && (old.ino !== current.ino || old.dev !== current.dev)) return "unreadable";
+      const record = (old && readManagerInstanceRecord(legacy)) ?? readManagerInstanceRecord(path);
+      return record && { instanceId: record.instanceId };
+    } catch { /* Damaged, or moved between its lstat and its read: then the second attempt finds it. */ }
+  }
+  return "unreadable";
 }
 /** Load this workspace root's persisted manager instance identity for `space`, or undefined if a
  *  manager has never registered here. A present-but-MALFORMED file fails LOUD: minting a fresh id

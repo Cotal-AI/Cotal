@@ -899,15 +899,21 @@ boot identity is refused with or without `--drain`, and is never reported as run
 On a host that publishes no boot identity (`/proc/sys/kernel/random/boot_id`) every record is
 refused the same way, because no record can be tied to this boot.
 
-Without `--drain`, the command also asks the Manager of each space registered on this machine for
-its status, and lists each seat that Manager's next stop ends, under "Seats outside custody":
+Without `--drain`, the command also asks the Managers of the spaces registered on this machine for
+their status, and lists each seat a Manager's next stop ends, under "Seats outside custody":
 
 ```text
 <space>: <name>: not held by a custodian. The Manager's next stop ends it.
 ```
 
-A Manager that does not answer within 3 seconds, also one whose record on disk is damaged, is listed as
+It asks the Manager that the space's folder records, and no other one that serves the space. A folder
+without a Manager record is left out. If the recorded Manager cannot be reached, refuses, or does not
+answer the status request within 3 seconds, the line is
 `<space>: Seats outside custody: unknown. The Manager did not answer.`
+If the record is damaged, or the folder holds two that differ, no Manager is asked for it, and the line is
+`<space>: Seats outside custody: unknown. The Manager record in <folder> could not be read.`
+On a space with sign-in, a Manager reports the agents your grant shows, so the list can leave out seats
+of other owners.
 `cotal doctor auth` prints the same lines under "Seats", a line for each held seat, `<seat-id>: held for the next start of Manager <instance-id> since <released-at>`, and one for each ended seat, `<seat-id>: ended; its authority awaits retirement by the next start of Manager <instance-id>`. When it cannot read the custody store it prints `Held seats: unknown. The local custody store at <path> could not be read.`
 That refusal and an unreadable record signal nothing. A refusal from the reap itself can come after the drain already
 sent `SIGKILL` to the custodian. Its detail names the pid or process group the reap could not prove
