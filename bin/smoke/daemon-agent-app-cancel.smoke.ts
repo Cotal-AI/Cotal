@@ -142,6 +142,22 @@ async function sideBySide() {
   check("a stopped install can be started again at once", retried.ok === true && retried.result?.app?.version === "9.8.7", retried);
 }
 
+async function stopACheck() {
+  writeFileSync(at("home", ".local", "bin", "opencode"), `#!/bin/sh\necho asked > "$HOME/.asked-opencode"\nexec sleep 30\n`, { mode: 0o700 });
+  const asked = () => until(() => existsSync(at("home", ".asked-opencode")) || undefined, "the check to ask OpenCode for its version");
+  const checking = start({ op: "agent-apps", refresh: true });
+  await asked();
+  const stopAsked = Date.now();
+  checking.stop();
+  const end = await checking.result, stopMs = Date.now() - stopAsked;
+  rmSync(at("home", ".asked-opencode"));
+  const again = Date.now();
+  const whole = await start({ op: "agent-apps", refresh: true }, { end: true }).result, wholeMs = Date.now() - again;
+  await asked();
+  console.log(`  COUNT stop_check ms=${stopMs} whole_check_ms=${wholeMs}`);
+  check("a check that waits for an app is stopped at once", stopped(end) && stopMs < 5_000 && whole.ok === true && whole.result?.apps?.length === 6 && wholeMs > 8_000, { end, whole });
+}
+
 async function beforeAnythingStarts() {
   const together = await start(install("jcode"), { then: STOP }).result;
   check("a stop sent with the request starts no download", stopped(together) && curlCalls("jcode.sh") === 0, together);
@@ -166,6 +182,7 @@ async function beforeAnythingStarts() {
 
 try {
   await sideBySide();
+  await stopACheck();
   await beforeAnythingStarts();
 } finally {
   for (const file of [".release-claude", ".release-opencode"]) writeFileSync(at("home", file), "");

@@ -413,6 +413,7 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
   if (!signedHere && (!signedIn || opts.discoveryPins)) {
     if (opts.existingSignInOnly) throw new CommandFailure("refused", "AUTH_REQUIRED", `The daemon is not signed in; ${CHOOSE_ACCOUNT}`);
     const signed = await loginFromCli(opts);
+    stopIfCancelled(opts.signal);
     if (!signed.ok) throw new CommandFailure("refused", "AUTH_REQUIRED", signed.message, { native: { code: signed.code } });
     if (signed.result.outcome === "failed") throw loginFailure(signed.result);
     credentialsRemoved(signed.result);
@@ -500,6 +501,7 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<R
     ...(opts.clientId !== undefined ? { clientId: opts.clientId } : {}),
     onPrompt: opts.onPrompt, signal: opts.signal,
   });
+  stopIfCancelled(opts.signal);
   if (!reply.ok) throw new CommandFailure("failed", "OPERATION_FAILED", `the daemon refused the sign-in: ${reply.code} ${reply.message}`, { native: { code: reply.code } });
   const r = reply.result;
   if (r.outcome === "failed") {
@@ -628,6 +630,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       refuseSignInWithoutInput();
       opts.report("sign-in: approve this machine on another device", { step: "sign-in", outcome: "running", detail: "approve this machine on another device" });
       const signed = await loginFromCli({ ...opts, idp: opts.idp });
+      stopIfCancelled(opts.signal);
       if (!signed.ok) throw new CommandFailure("refused", "AUTH_REQUIRED", `the daemon refused discovery sign-in: ${signed.code} ${signed.message}`, { native: { code: signed.code }, remedy: `run ${codeSpan(daemonCommandCopy("login", opts.daemonHome, [["--idp", opts.idp]]))}` });
       if (signed.result.outcome === "failed") {
         const failed = signed.result;

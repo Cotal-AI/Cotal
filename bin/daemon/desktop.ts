@@ -30,9 +30,9 @@ import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { readLatestRelease } from "./desktop-latest.js";
 import { adoptInstallerCommands, adoptNativeInstallerCommands, linuxAppCommand, observeService } from "./desktop-command-line.js";
 import type { AgentAppRequest } from "./desktop-agent-apps.js";
-import { cancelServiceSignIn, desktopAppRequest } from "./desktop-app-routing.js";
+import { cancelServiceChange, desktopAppRequest } from "./desktop-app-routing.js";
 import { withServiceChange } from "./agent-app-admission.js";
-import { cancelled, isCancelled, pause } from "./cancelled.js";
+import { cancelled, isCancelled, pause, stopIfCancelled } from "./cancelled.js";
 
 export type DesktopRequest =
   | AgentRowRequest
@@ -205,6 +205,18 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
 /** The one line the app may send after its request: stop it. The end of the input is not a stop. */
 const CANCEL_LINE = JSON.stringify({ cancel: true });
 
+/** Reads that line from chunks split anywhere. It keeps no more text than the line has: `other` is anything that isn't it. */
+function stopLine(): (chunk: string) => "part" | "stop" | "other" {
+  let line = "";
+  return chunk => {
+    line += chunk;
+    const end = line.indexOf("\n");
+    const said = (end < 0 ? line : line.slice(0, end)).replace(/\r$/, "");
+    if (end < 0 && CANCEL_LINE.startsWith(said)) return "part";
+    return end >= 0 && said === CANCEL_LINE ? "stop" : "other";
+  };
+}
+
 /** Read the one request. `onCancel` keeps the input open after it and is called once if the app then asks to stop. */
 export async function readDesktopRequest(input: Readable, onCancel?: () => void): Promise<DesktopRequest> {
   let bytes = Buffer.alloc(0);
@@ -215,25 +227,27 @@ export async function readDesktopRequest(input: Readable, onCancel?: () => void)
       if (bytes.length > MAX_LINE_BYTES) throw new Error("request too large");
       const newline = bytes.indexOf(10);
       if (newline < 0) continue;
-      const rest = bytes.subarray(newline + 1).toString().trim();
-      if (rest && (!onCancel || rest !== CANCEL_LINE)) throw new Error("only one request is accepted");
+      const rest = bytes.subarray(newline + 1).toString();
+      const after = stopLine();
+      const read = !rest.trim() ? "part" : onCancel ? after(rest) : "other";
+      if (read === "other") throw new Error("only one request is accepted");
       const request = parseDesktopRequest(JSON.parse(bytes.subarray(0, newline).toString("utf8")));
-      if (rest) onCancel!(); else if (onCancel) watchForCancel(input, onCancel);
+      if (read === "stop") onCancel!(); else if (onCancel) watchForCancel(input, after, onCancel);
       return request;
     }
     throw new Error("incomplete request");
   } finally { clearTimeout(timer); }
 }
 
-function watchForCancel(input: Readable, onCancel: () => void): void {
-  let rest = "";
-  const read = (chunk: Buffer | string) => {
-    rest = (rest + chunk.toString()).slice(-CANCEL_LINE.length - 2);
-    if (!rest.split(/\r?\n/).slice(0, -1).includes(CANCEL_LINE)) return;
-    input.off("data", read);
-    onCancel();
+/** Go on reading the line after the request. Once that is something else, nothing more is read: the request runs to its end. */
+function watchForCancel(input: Readable, after: ReturnType<typeof stopLine>, onCancel: () => void): void {
+  const take = (chunk: Buffer | string) => {
+    const read = after(chunk.toString());
+    if (read === "part") return;
+    input.off("data", take);
+    if (read === "stop") onCancel();
   };
-  input.on("error", () => {}).on("data", read);
+  input.on("error", () => {}).on("data", take);
 }
 
 interface DesktopBridgeOptions extends Pick<QueryOptions, "peerUid" | "peerPid"> {
@@ -925,8 +939,8 @@ function desktopCommandLine(opts: DesktopBridgeOptions) {
   return app ? adoptInstallerCommands(homedir(), app, observeService(opts.resolveTarget().paths), process.env.PATH ?? "") : { state: "app" };
 }
 
-/** Run one app operation through the stock local client. Closing the UI never stops the service. */
-export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void> {
+/** Run one app operation through the stock local client. Closing the UI never stops the service. `true`: the person stopped it. */
+export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<boolean> {
   const output = opts.output ?? process.stdout;
   const emit = (frame: unknown) => output.write(`${JSON.stringify(frame)}\n`);
   const input = opts.input ?? process.stdin;
@@ -936,10 +950,11 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
   catch {
     input.destroy();
     emit({ v: 1, event: "result", ok: false, error: { code: "BAD_REQUEST", message: "The app request was incomplete, oversized or unsupported." } });
-    return;
+    return false;
   }
   try { await answerDesktopRequest(req, opts, emit, stop.signal); }
   finally { input.destroy(); }
+  return stop.signal.aborted;
 }
 
 async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOptions, emit: (frame: unknown) => void, signal: AbortSignal): Promise<void> {
@@ -948,6 +963,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
   let omittedRelativePathEntries: readonly string[] = [];
   let terminalPathNote: string | undefined;
   try {
+    stopIfCancelled(signal);
     if (req.op === "update-policy") {
       emit(updatePolicyFrame(req));
       return;
@@ -967,7 +983,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     const { paths, home } = target;
     if (req.op === "log") { emit({ v: 1, event: "result", ok: true, result: readServiceLogTail(paths.state) }); return; }
     if (req.op === "agent-app-sign-in-cancel") {
-      emit({ v: 1, event: "result", ok: true, result: await cancelServiceSignIn({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req.attempt) });
+      emit({ v: 1, event: "result", ok: true, result: await cancelServiceChange({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req.attempt) });
       return;
     }
     if (req.op === "agent-apps" || req.op === "agent-app-install" || req.op === "agent-app-update" || req.op === "agent-app-remove" || req.op === "agent-app-sign-in" || req.op === "agent-app-setup") {
@@ -1068,16 +1084,18 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     }
     if (req.op === "login") {
       const result = await loginViaDaemon({ ...client, idp: req.idp, signal, onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }) });
-      if (signal.aborted && !(result.ok && result.result.outcome === "signed-in")) throw cancelled("You stopped the sign-in.");
+      // Before the daemon named the attempt there was no page to approve, and closing the connection ended it.
+      if (signal.aborted && (result.ok ? result.result.outcome === "cancelled" : result.code === "ABANDONED")) throw cancelled("You stopped the sign-in.");
       emit(!result.ok && unsupportedDesktopRequest(result.code) ? desktopUnsupported() : { v: 1, event: "result", ...result });
       return;
     }
     const reply = await exchangeDesktopRequest(client, req);
     emit(req.op === "service-disconnect" || req.op === "service-disconnect-review" ? desktopDisconnectReply(req, reply, opts.version) : desktopReply(reply, opts.version));
   } catch (e) {
-    // Whatever broke after the person stopped it broke because they stopped it.
-    if (signal.aborted) {
-      const { code, message, native } = isCancelled(e) ? e : cancelled();
+    // Stopped, and its work has ended. Whatever else went wrong keeps its own answer, also after a stop.
+    const stopped = isCancelled(e) ? e : signal.aborted && e instanceof CommandFailure && e.native?.code === "ABANDONED" ? cancelled() : undefined;
+    if (stopped) {
+      const { code, message, native } = stopped;
       emit({ v: 1, event: "result", ok: false, error: { code, message, native } });
       return;
     }

@@ -46,6 +46,41 @@ await assert.rejects(readDesktopRequest(Readable.from(["x".repeat(65537)]))); ch
 await assert.rejects(readDesktopRequest(Readable.from(['{"op":"status"}\n{"op":"install"}\n']))); checks++;
 check("one framed request is decoded", (await readDesktopRequest(Readable.from(['{"op":"status"}\n']))).op === "status");
 
+/** The app's input in the given chunks, read one by one: which request it was, if any, and how often it was then stopped. */
+async function readInput(chunks: readonly string[]): Promise<string> {
+  const input = new PassThrough();
+  let stops = 0;
+  const read = readDesktopRequest(input, () => { stops++; }).then(request => request.op, () => "refused");
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  for (const chunk of chunks) { input.write(chunk); await turn(); }
+  input.end();
+  const op = await read;
+  await turn();
+  return `${op} ${stops}`;
+}
+{
+  const bad: string[] = [];
+  let read = 0;
+  const expectInput = async (expected: string, ...chunks: string[]) => {
+    read++;
+    const got = await readInput(chunks);
+    if (got !== expected) bad.push(`${JSON.stringify(chunks)}: ${got}, expected ${expected}`);
+  };
+  for (const eol of ["\n", "\r\n"]) {
+    const whole = `{"op":"status"}${eol}{"cancel":true}${eol}`;
+    for (let at = 1; at < whole.length; at++) await expectInput("status 1", whole.slice(0, at), whole.slice(at));
+    await expectInput("status 1", whole);
+    await expectInput("status 1", ...whole);
+    for (let end = whole.indexOf("\n") + 1; end < whole.length; end++) await expectInput("status 0", ...whole.slice(0, end));
+  }
+  for (const other of ['{"cancel":true}x\n', '{"cancel":false}\n', '{"cancel":true,"id":1}\n', '{"op":"install"}\n']) {
+    await expectInput("refused 0", `{"op":"status"}\n${other}`);
+    await expectInput("status 0", '{"op":"status"}\n', other, '{"cancel":true}\n');
+  }
+  console.log(`  COUNT stop_line inputs=${read}`);
+  check(`the line that stops a request is read however it is split, and nothing else is: ${bad.join("; ")}`, read === 109 && bad.length === 0);
+}
+
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 /** Hides /run/user/<uid> from a bridge child, so a configured runtime that cannot be used is refused as on a machine with no per-user directory. */
 const noPerUserRuntime = new URL("fixtures/no-per-user-runtime.mjs", import.meta.url).href;

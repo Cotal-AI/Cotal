@@ -9,7 +9,7 @@ import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js
 import { encode, type AgentAppApproval, type CancelResult, type DaemonResponse } from "./protocol.js";
 import { isCodexDeviceApproval } from "./agent-app-sign-in-elsewhere.js";
 import { APP_CHANGE_RUNNING, AppChangeRunning, appChangeRunning, withAppChange, withServiceChange } from "./agent-app-admission.js";
-import { cancelled } from "./cancelled.js";
+import { cancelled, isCancelled, stopIfCancelled, unlessStopped } from "./cancelled.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
 
@@ -108,17 +108,29 @@ function replyFailure(code: string, message?: string, outcome?: string, appMutat
   return new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");
 }
 
-/** One request to the service. `signal` closes the connection, and the service then stops the change it runs for it. */
-function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, progress: Progress, signal?: AbortSignal): Promise<ServiceAppResult> {
+/** How long a stopped change has to say how it ended. The app ends this process two seconds later. */
+const STOP_ANSWER_MS = 8_000;
+
+/** One request to the service. Stopping a read gives it up. A change is stopped by the name the service gave it, and this request's
+ *  own answer then says how it ended: stopped, or finished first. Without that answer in time the end is unknown. */
+function exchange(target: Target, socket: Socket, req: AgentAppRequest, appVersion: string, progress: Progress, signal?: AbortSignal): Promise<ServiceAppResult> {
   return new Promise((resolve, reject) => {
     const id = randomUUID();
+    let change: string | undefined;
+    let waiting: ReturnType<typeof setTimeout> | undefined;
     const finish = (error?: Error, result?: ServiceAppResult) => {
       clearTimeout(timeout);
+      clearTimeout(waiting);
       signal?.removeEventListener("abort", stop);
       socket.destroy();
       if (error) reject(error); else resolve(result!);
     };
-    const stop = () => finish(cancelled());
+    const stopNamed = () => { if (change) void cancelServiceChange(target, change).catch(() => {}); };
+    const stop = () => {
+      if (req.op === "agent-apps") return finish(cancelled());
+      waiting = setTimeout(() => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal stopped waiting, and can’t tell whether this finished. Check again to see where it stands.")), STOP_ANSWER_MS);
+      stopNamed();
+    };
     const lost = () => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service did not confirm the result. Choose Check again before trying again."));
     const timeout = setTimeout(lost, req.op === "agent-apps" ? 90_000 : 1050_000);
     let pending = "";
@@ -136,8 +148,8 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
         if (frame.ok === false) {
           if (!frame.error || typeof frame.error.code !== "string") return lost();
           if (frame.error.code === "LIFECYCLE_BLOCKED" && frame.error.detail?.cause === APP_CHANGE_RUNNING) return finish(new AppChangeRunning());
-          if (req.op === "agent-app-sign-in" && frame.error.code === "USAGE_INVALID" && frame.error.detail?.cause === "CANCELLED")
-            return finish(new CommandFailure("refused", "USAGE_INVALID", SIGN_IN_CANCELLED, { native: { code: "CANCELLED" } }));
+          if (frame.error.code === "USAGE_INVALID" && frame.error.detail?.cause === "CANCELLED")
+            return finish(cancelled(req.op === "agent-app-sign-in" ? SIGN_IN_CANCELLED : frame.error.message));
           if (req.op === "agent-app-sign-in" && frame.error.code === "OPERATION_FAILED" && frame.error.detail?.cause === "TIMED_OUT")
             return finish(new CommandFailure("failed", "OPERATION_FAILED", SIGN_IN_TIMED_OUT, { native: { code: "TIMED_OUT" } }));
           if (req.op === "agent-app-setup" && (frame.error.code === "OPERATION_FAILED" || frame.error.code === "TARGET_NOT_FOUND") && typeof frame.error.message === "string")
@@ -149,8 +161,10 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
         if (frame.ok !== true) return lost();
         if ("event" in frame) {
           if (frame.event !== "agent-app-progress" || typeof frame.line !== "string") return lost();
-          // Only a sign-in's frames may name its attempt, and only in the form the service mints.
-          const attempt = req.op === "agent-app-sign-in" && typeof frame.attempt === "string" && /^[A-Za-z0-9_-]{22}$/.test(frame.attempt) ? frame.attempt : undefined;
+          // A change's name counts only in the form the service mints. The app itself is told a sign-in's.
+          const minted = req.op !== "agent-apps" && typeof frame.attempt === "string" && /^[A-Za-z0-9_-]{22}$/.test(frame.attempt) ? frame.attempt : undefined;
+          if (minted && !change) { change = minted; if (signal?.aborted) stopNamed(); }
+          const attempt = req.op === "agent-app-sign-in" ? minted : undefined;
           if (elsewhere) {
             if (approved || req.name !== "codex" || !attempt || !isCodexDeviceApproval(frame.approval)) return lost();
             approved = true;
@@ -171,7 +185,7 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
     socket.once("error", lost);
     socket.once("end", lost);
     socket.once("close", lost);
-    if (signal?.aborted) return stop();
+    if (signal?.aborted) return finish(cancelled());
     signal?.addEventListener("abort", stop, { once: true });
     socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, appVersion, ...req }));
   });
@@ -193,13 +207,13 @@ function assertGeneration(target: Target, generation: Generation): void {
     throw new AppOwnerRefusal("checking");
 }
 
-async function serviceInventory(target: Target, refresh: boolean, expected?: Generation): Promise<{ result: ServiceAppResult; generation: Generation }> {
+async function serviceInventory(target: Target, refresh: boolean, expected?: Generation, signal?: AbortSignal): Promise<{ result: ServiceAppResult; generation: Generation }> {
   const current = await route(target);
   if (current.management !== "service") throw new AppOwnerRefusal(current.management === "local" ? "checking" : current.management, current.serviceOwner);
   try {
     if (expected && (current.generation.pid !== expected.pid || current.generation.start !== expected.start || current.generation.receiptKey !== expected.receiptKey))
       throw new AppOwnerRefusal("checking");
-    const result = await exchange(current.socket, { op: "agent-apps", ...(refresh ? { refresh: true } : {}) }, current.protocolVersion, () => {});
+    const result = await exchange(target, current.socket, { op: "agent-apps", ...(refresh ? { refresh: true } : {}) }, current.protocolVersion, () => {}, signal);
     assertGeneration(target, current.generation);
     return { result, generation: current.generation };
   } finally { current.socket.destroy(); }
@@ -224,16 +238,17 @@ async function pickup(target: Target, inventory: Awaited<ReturnType<typeof servi
   return { state: "pending", reason: "unconfirmed" };
 }
 
-async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "agent-apps" }>, progress: Progress): Promise<AgentAppResult> {
+async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "agent-apps" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
   const current = await route(target);
-  if (current.management !== "service") return { apps: await agentApps(), management: current.management, ...(current.serviceOwner ? { serviceOwner: current.serviceOwner } : {}) };
-  const result = await exchange(current.socket, req, current.protocolVersion, progress);
+  if (current.management !== "service") return { apps: await unlessStopped(agentApps(), signal), management: current.management, ...(current.serviceOwner ? { serviceOwner: current.serviceOwner } : {}) };
+  const result = await exchange(target, current.socket, req, current.protocolVersion, progress, signal);
   if (!req.refresh) return publicResult(result);
   if (result.serviceRefreshNeeded !== true) return { ...publicResult(result), serviceRefresh: { state: "refreshed" } };
   // Take the lock only if a verified daemon actually reports a pickup is needed, and never make a check wait for another change.
   let picked: Pick<AgentAppResult, "serviceRefresh">;
-  try { picked = await withServiceChange(target.paths, () => pickUpApps(target, progress, current.generation), { waitMs: 0 }); }
+  try { picked = await withServiceChange(target.paths, () => pickUpApps(target, progress, current.generation, signal), { signal, waitMs: 0 }); }
   catch (error) {
+    if (isCancelled(error)) throw error;
     if (error instanceof AppOwnerRefusal && error.serviceOwner) throw error;
     picked = { serviceRefresh: { state: "pending", reason: "unconfirmed" } };
   }
@@ -241,16 +256,19 @@ async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "age
 }
 
 /** Let the service find new apps, under the service-change lock. The service has to restart for that, which would end another
- *  app change it runs, so while one runs this only says that the pickup is still to do: the last change to finish does it. */
-async function pickUpApps(target: Target, progress: Progress, expected?: Generation): Promise<Pick<AgentAppResult, "serviceRefresh">> {
-  const inventory = await serviceInventory(target, true, expected);
+ *  app change it runs, so while one runs this only says that the pickup is still to do: the last change to finish does it.
+ *  It can be stopped until the restart begins, and never halfway through that. */
+async function pickUpApps(target: Target, progress: Progress, expected?: Generation, signal?: AbortSignal): Promise<Pick<AgentAppResult, "serviceRefresh">> {
+  const inventory = await serviceInventory(target, true, expected, signal);
   if (inventory.result.serviceRefreshNeeded !== true) return {};
   if (appChangeRunning(target.paths)) return { serviceRefresh: { state: "pending", reason: "apps-changing" } };
+  stopIfCancelled(signal);
   const serviceRefresh = await pickup(target, inventory, progress);
   return serviceRefresh ? { serviceRefresh } : {};
 }
 
-/** Install in this process, whatever state the service is in. Only the pickup afterwards needs the service. */
+/** Install in this process, whatever state the service is in. Only the pickup afterwards needs the service, and stopping that
+ *  leaves the app installed and the pickup still to do. */
 async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "agent-app-install" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
   const result = await changeHere(target, req, progress, signal);
   try {
@@ -259,8 +277,8 @@ async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "a
       if (current.management === "local") return {};
       if (current.management !== "service") throw new AppOwnerRefusal(current.management, current.serviceOwner);
       current.socket.destroy();
-      return pickUpApps(target, progress);
-    }) };
+      return pickUpApps(target, progress, undefined, signal);
+    }, { signal }) };
   } catch (error) {
     return { ...result, serviceRefresh: { state: "pending", reason: "unconfirmed" },
       ...(error instanceof AppOwnerRefusal && error.serviceOwner ? { serviceOwner: error.serviceOwner } : {}) };
@@ -281,12 +299,13 @@ async function changeHere(target: Target, req: Exclude<AgentAppRequest, { op: "a
   })), signal);
 }
 
-/** `signal` stops the change: its installer or sign-in ends, and the answer is a refusal with native code CANCELLED. */
+/** `signal` stops the request. The answer is a refusal with native code CANCELLED once its installer or sign-in has ended, the
+ *  change's own result if that finished first, and OPERATION_UNKNOWN if neither could be seen. */
 export async function desktopAppRequest(target: Target, req: AgentAppRequest, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
   if (req.op === "agent-apps") {
-    try { return await listApps(target, req, progress); }
+    try { return await listApps(target, req, progress, signal); }
     catch (error) {
-      if (error instanceof AppOwnerRefusal) return { apps: await agentApps(), management: error.management, ...(error.serviceOwner ? { serviceOwner: error.serviceOwner } : {}) };
+      if (error instanceof AppOwnerRefusal) return { apps: await unlessStopped(agentApps(), signal), management: error.management, ...(error.serviceOwner ? { serviceOwner: error.serviceOwner } : {}) };
       throw error;
     }
   }
@@ -297,8 +316,8 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
   if (selected.management === "service") {
     try {
       if (req.op === "agent-app-update" || req.op === "agent-app-remove") assertGeneration(target, selected.generation);
-      else await serviceInventory(target, false, selected.generation);
-      return publicResult(await exchange(selected.socket, req, selected.protocolVersion, progress, signal));
+      else await serviceInventory(target, false, selected.generation, signal);
+      return publicResult(await exchange(target, selected.socket, req, selected.protocolVersion, progress, signal));
     } catch (error) {
       if (!(error instanceof AppOwnerRefusal) || req.op === "agent-app-sign-in" && req.elsewhere) throw error;
     } finally { selected.socket.destroy(); }
@@ -306,9 +325,9 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
   return changeHere(target, req, progress, signal);
 }
 
-/** Cancel a service sign-in by the attempt it named. The answer is the service's own, and only a cancel the service answers
+/** Cancel a change the service runs by the attempt it named. The answer is the service's own, and only a cancel the service answers
  *  `cancelled` reads as one. A service that does not know the op answers UNKNOWN_OP, which passes through as it is. */
-export async function cancelServiceSignIn(target: Target, attempt: string): Promise<CancelResult> {
+export async function cancelServiceChange(target: Target, attempt: string): Promise<CancelResult> {
   const current = await route(target);
   if (current.management === "local") throw new CommandFailure("refused", "UNSUPPORTED", "The background service is not running this sign-in.");
   if (current.management !== "service") throw new AppOwnerRefusal(current.management, current.serviceOwner);

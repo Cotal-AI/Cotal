@@ -29,7 +29,7 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "rm", "env", "
   if (found) symlinkSync(found, join(sys, tool));
 }
 
-type Frame = { ok?: boolean; event?: string; result?: { app?: { state?: string; version?: string } }; error?: { code?: string; message?: string; outcome?: string } };
+type Frame = { ok?: boolean; event?: string; result?: { app?: { state?: string; version?: string } }; error?: { code?: string; message?: string; outcome?: string; native?: { code?: string } } };
 function fixture(name: string) {
   const dir = join(root, name);
   for (const leaf of ["home", "cotal", "config", "native", "cache", "data", "state", "installers"]) mkdirSync(join(dir, leaf), { recursive: true, mode: 0o700 });
@@ -149,10 +149,80 @@ esac
   } finally { await target.stop(); }
 }
 
+/** An update the service runs, held until `release`. The bridge's input stays open, as the app holds it. */
+async function heldUpdate(target: ReturnType<typeof fixture>, version: string) {
+  const file = (name: string) => join(target.env.HOME!, name);
+  for (const name of [".update-pid", ".release-update"]) rmSync(file(name), { force: true });
+  writeFileSync(file(".next-version"), version);
+  const child = spawn(node, [cli, "daemon", "desktop"], { cwd: target.dir, env: smokeTelemetryEnv(target.env), stdio: ["pipe", "pipe", "ignore"] });
+  let out = "";
+  child.stdout.on("data", chunk => { out += chunk; });
+  child.stdin.on("error", () => {});
+  const ended = new Promise<Frame>(resolve => child.once("close", () => resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame).at(-1) ?? {})));
+  child.stdin.write(`${JSON.stringify({ op: "agent-app-update", name: "claude" })}\n`);
+  await until(() => existsSync(file(".update-pid")) && readFileSync(file(".update-pid"), "utf8").trim() !== "", "the update to start");
+  const pid = Number(readFileSync(file(".update-pid"), "utf8"));
+  return {
+    ended, running: () => { try { process.kill(pid, 0); return true; } catch { return false; } },
+    stop: () => { child.stdin.write('{"cancel":true}\n'); }, quitApp: () => { child.kill("SIGKILL"); }, release: () => writeFileSync(file(".release-update"), ""),
+  };
+}
+
+async function until(done: () => boolean, what: string): Promise<void> {
+  for (const deadline = Date.now() + 30_000; !done(); await delay(50)) if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+}
+
+/** The person stops an update that the service runs: the answer is what became of the update. */
+async function stoppedUpdate(): Promise<void> {
+  const target = fixture("stop"); await ready(target);
+  const installed = () => (JSON.parse(readFileSync(agentAppReceiptFile(target.paths, "claude"), "utf8")) as { version: string }).version;
+  try {
+    await request(target, "agent-app-install");
+    writeFileSync(join(target.env.HOME!, ".local", "bin", "claude"), `#!/bin/sh
+case "$1" in
+ --version) cat "$HOME/.claude-version";;
+ update) echo "$$" > "$HOME/.update-pid"; while [ ! -e "$HOME/.release-update" ]; do sleep 0.1; done; printf '%s (Claude Code)\\n' "$(cat "$HOME/.next-version")" > "$HOME/.claude-version";;
+ auth) [ "$2" = status ] && { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; };;
+esac
+`, { mode: 0o700 });
+
+    const first = await heldUpdate(target, "2.0.0");
+    const wasRunning = first.running(), asked = Date.now();
+    first.stop();
+    const stopped = await first.ended;
+    console.log(`  COUNT stop_update ms=${Date.now() - asked} code=${stopped.error?.code}:${stopped.error?.native?.code}`);
+    assert.deepEqual([stopped.error?.code, stopped.error?.native?.code, stopped.error?.message], ["USAGE_INVALID", "CANCELLED", "You stopped the update of Claude Code."], "a stopped update says so"); checks++;
+    assert.ok(wasRunning && !first.running(), "the update the service ran has ended by then"); checks++;
+    assert.equal(installed(), "1.0.0", "the version Cotal recorded stays"); checks++;
+
+    const second = await heldUpdate(target, "2.0.0");
+    second.quitApp();
+    await second.ended; await delay(500);
+    assert.ok(second.running(), "an update goes on when the app that asked for it goes away"); checks++;
+    second.release();
+    await until(() => installed() === "2.0.0", "that update to finish");
+
+    const third = await heldUpdate(target, "3.0.0");
+    target.service.kill("SIGSTOP");
+    let unheard: Frame, waited: number;
+    try {
+      const from = Date.now();
+      third.stop();
+      unheard = await third.ended; waited = Date.now() - from;
+    } finally { target.service.kill("SIGCONT"); }
+    console.log(`  COUNT stop_update_unheard ms=${waited} code=${unheard.error?.code}`);
+    assert.ok(third.running() && waited < 10_000, "the service did not hear the stop, and the answer came within the app's ten seconds"); checks++;
+    assert.equal(unheard.error?.code, "OPERATION_UNKNOWN", "an update whose end nobody saw is not called stopped"); checks++;
+    third.release();
+    await until(() => installed() === "3.0.0", "the update nobody stopped to finish"); checks++;
+  } finally { await target.stop(); }
+}
+
 try {
   await installedLifecycle();
   await removalRefusals();
   runningAgentGuard();
   await unreadableAfterStart();
+  await stoppedUpdate();
   console.log(`daemon-desktop-agent-app-maintenance: ${checks} reason-named checks passed`);
 } finally { rmSync(root, { recursive: true, force: true }); }

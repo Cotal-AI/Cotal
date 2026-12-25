@@ -27,7 +27,8 @@ import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { logoutConsentRefusal, readDaemonLogoutReview, repairLogoutAccess, runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { APP_CHANGE_RUNNING, AppChangeRunning, withAppChange } from "./agent-app-admission.js";
-import { createSignInAttempts, watchDisconnect } from "./agent-app-sign-in-attempts.js";
+import { createSignInAttempts, watchSignInDisconnect } from "./agent-app-sign-in-attempts.js";
+import { isCancelled } from "./cancelled.js";
 import { ElsewhereSignInFailure } from "./agent-app-sign-in-elsewhere.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
 import type { ManagerControl } from "./manager-unit.js";
@@ -87,15 +88,18 @@ function managerUnavailable(op: string, cause: string) {
   return { code: "MANAGER_UNAVAILABLE" as const, message: `the daemon could not complete ${op}: ${cause}`, remedy: "read \`cotal daemon status\`, restore the Manager connection if needed, then run the same command again" };
 }
 
+/** The first line of a change, which carries its name. A sign-in on another device sends its approval first instead. */
+const STARTING = {
+  "agent-app-sign-in": "Starting the sign-in", "agent-app-update": "Starting the update",
+  "agent-app-remove": "Starting the removal", "agent-app-setup": "Starting the setup",
+} as const;
+
 async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, managers, signIns }: WorkerRequestDependencies,
   { write, disconnect }: WorkerConnection): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
-  const attempt = req.op === "agent-app-sign-in" ? signIns.begin() : undefined;
-  const change = new AbortController();
-  const stopWatching = watchDisconnect(disconnect, () => {
-    change.abort();
-    if (attempt) void signIns.cancel(attempt.attempt).catch(() => {});
-  });
+  // Every change has a name, so the app can stop it, and hear how it ended, while its request goes on.
+  const attempt = req.op === "agent-apps" ? undefined : signIns.begin();
+  const stopWatching = attempt && req.op === "agent-app-sign-in" ? watchSignInDisconnect(disconnect, () => signIns.cancel(attempt.attempt)) : undefined;
   const elsewhere = req.op === "agent-app-sign-in" && req.elsewhere;
   try {
     if (req.appVersion !== opts.version) {
@@ -107,35 +111,40 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       await write({ ...base, ok: false, error: { code: "UNKNOWN_OP", message: "The desktop app must run the installer through its bridge." } });
       return;
     }
+    // The first progress frame names the attempt. It goes out before the change waits for its turn; for another device it waits
+    // for the provider's first approval.
+    let named = attempt === undefined;
+    const progress = (line: string) => {
+      void write({ ...base, ok: true, event: "agent-app-progress", line, ...(named ? {} : { attempt: attempt!.attempt }) });
+      named = true;
+    };
+    if (req.op !== "agent-apps" && !elsewhere) progress(STARTING[req.op]);
     const run = async () => {
       const owner = await opts.stopAllowed?.();
       if (owner !== true && !(typeof owner === "object" && owner.state === "owned")) {
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service could not be confirmed. Nothing was changed.");
       }
-      // The first progress frame of a sign-in names its attempt. On this computer it goes out before the provider's login
-      // starts; for another device it waits for the provider's first approval.
-      let named = attempt === undefined;
-      const progress = (line: string) => {
-        void write({ ...base, ok: true, event: "agent-app-progress", line, ...(named ? {} : { attempt: attempt!.attempt }) });
-        named = true;
-      };
-      if (attempt && !elsewhere) progress("Starting the sign-in");
       const approve = elsewhere && attempt ? (approval: AgentAppApproval) => {
         void write({ ...base, ok: true, event: "agent-app-progress", line: "Finish signing in on your other device.", attempt: attempt.attempt, approval });
       } : undefined;
       return agentAppRequest(req, "service", progress, {
-        paths: opts.paths, signal: change.signal,
+        paths: opts.paths, signal: attempt?.signal,
         runningAgents: async app => {
           const inventory = await managers.agents(false);
           return runningAgentCount(inventory, app);
         },
       }, attempt, approve);
     };
-    const result = await (req.op === "agent-apps" ? run() : withAppChange(opts.paths, req.name, run, attempt?.signal ?? change.signal));
+    const result = await (req.op === "agent-apps" ? run() : withAppChange(opts.paths, req.name, run, attempt?.signal));
     await write({ ...base, ok: true, result });
   } catch (error) {
     if (error instanceof AppChangeRunning) {
       await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: APP_CHANGE_RUNNING } } });
+      return;
+    }
+    if (isCancelled(error) || attempt && isCommandFailure(error) && error.native?.code === "TIMED_OUT") {
+      if (isCancelled(error)) attempt?.stoppedByCancel();
+      await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: error.native!.code } } });
       return;
     }
     if (elsewhere && error instanceof ElsewhereSignInFailure) {
@@ -150,10 +159,6 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
     }
     if (isCommandFailure(error) && error.code === "LIFECYCLE_BLOCKED") {
       await write({ ...base, ok: false, error: { code: error.code, message: "The background service could not be confirmed. Nothing was changed." } });
-      return;
-    }
-    if (attempt && isCommandFailure(error) && (error.native?.code === "CANCELLED" || error.native?.code === "TIMED_OUT")) {
-      await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: error.native.code } } });
       return;
     }
     if (req.op === "agent-app-setup" && isCommandFailure(error) && (error.code === "OPERATION_FAILED" || error.code === "TARGET_NOT_FOUND")) {

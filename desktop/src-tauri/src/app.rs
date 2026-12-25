@@ -150,20 +150,24 @@ async fn daemon_request(
     run_held(&app, request, Some(on_event), activity, stop).await
 }
 
-/// Stop a request the person started. Whether it was still running is the answer; the request itself says how it ended.
+/// Stop a request the person started. `true` once the request has read that; the request's own answer says how it ended.
 #[tauri::command]
-fn cancel_request(running: tauri::State<'_, RunningRequests>, id: u32) -> bool { running.stop(id) }
+async fn cancel_request(running: tauri::State<'_, RunningRequests>, id: u32) -> Result<bool, String> { Ok(running.stop(id).await) }
 
 /// Runs a request whose slot the caller holds. The caller takes the slot first, so a request that waits for one is
 /// not yet counted as running and its own time limit starts only once it has one.
 pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event: Option<Channel<Value>>, _activity: Option<crate::app_activity::Request>, mut stop: Stop) -> Result<Value, String> {
     let is_watch = request.is_watch();
     request.validate()?;
+    let given_up: fn() -> Value = if request.changes_nothing() { running_requests::stopped } else { running_requests::unconfirmed };
     #[cfg(target_os = "linux")]
     if crate::linux_update::packaged() {
         if let DesktopRequest::UpdatePolicy { auto, .. } = &request {
-            let (policy, schedule) = crate::linux_update::preference(*auto).await?;
-            return Ok(serde_json::json!({"v":1,"event":"result","ok":true,"result":{"v":1,"policy":policy.word(),"schedule":schedule.word(),"notify":true}}));
+            let preference = async {
+                let (policy, schedule) = crate::linux_update::preference(*auto).await?;
+                Ok::<Value, String>(serde_json::json!({"v":1,"event":"result","ok":true,"result":{"v":1,"policy":policy.word(),"schedule":schedule.word(),"notify":true}}))
+            };
+            return running_requests::until_stopped(preference, &mut stop, false, given_up, |_| false).await;
         }
     }
     let operation = match &request {
@@ -414,8 +418,9 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
         }
     };
     #[cfg(windows)]
-    let frame = if let Some(cancelled) = cancelled {
-        // Poll cancellation and bridge events together without detaching either future.
+    let receive = async {
+        let Some(cancelled) = cancelled else { return receive.await };
+        // Poll the replacement's cancellation and bridge events together without detaching either future.
         let mut receive = std::pin::pin!(receive);
         let mut cancelled = std::pin::pin!(cancelled);
         std::future::poll_fn(|cx| {
@@ -423,9 +428,8 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
             if cancelled.as_mut().poll(cx).is_ready() { return Poll::Ready(Ok(cancelled_read())); }
             receive.as_mut().poll(cx)
         }).await
-    } else { running_requests::until_stopped(receive, &mut stop, stops_itself, |line| child.as_mut().is_some_and(|child| child.write(line).is_ok())).await };
-    #[cfg(not(windows))]
-    let frame = running_requests::until_stopped(receive, &mut stop, stops_itself, |line| child.as_mut().is_some_and(|child| child.write(line).is_ok())).await;
+    };
+    let frame = running_requests::until_stopped(receive, &mut stop, stops_itself, given_up, |line| child.as_mut().is_some_and(|child| child.write(line).is_ok())).await;
     if let Some(c) = child.take() {
         let _ = c.kill();
     } else if is_watch {

@@ -1,4 +1,5 @@
-/** What the person stopped. It is an answer they asked for, and the app shows it as one, never as a failure. */
+/** What the person stopped: its work has ended, and what it had already done stays. It is an answer they asked for, and the app
+ *  shows it as one, never as a failure. A change whose end nobody saw is never this, but `OPERATION_UNKNOWN`. */
 import { setTimeout as delay } from "node:timers/promises";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
 
@@ -12,6 +13,15 @@ export function isCancelled(error: unknown): error is CommandFailure {
 
 export function stopIfCancelled(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw cancelled();
+}
+
+/** Give up something that only reads once the person stops it. What it was doing ends on its own, and nobody reads the result. */
+export async function unlessStopped<T>(read: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return await read;
+  let stop!: () => void;
+  const stopped = new Promise<never>((_, reject) => { stop = () => reject(cancelled()); });
+  if (signal.aborted) stop(); else signal.addEventListener("abort", stop, { once: true });
+  try { return await Promise.race([stopped, read]); } finally { signal.removeEventListener("abort", stop); }
 }
 
 /** Wait, unless the person stops this first. */
