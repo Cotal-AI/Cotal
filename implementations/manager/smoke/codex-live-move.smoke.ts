@@ -238,6 +238,7 @@ async function stageSeededSet(
   return { verDir, setRoot, pkgDir, workerPath, workerSha256 };
 }
 
+/** A published host and first worker, with only its launch descriptor bound to current core; not a fully stock installation. */
 function stagePublishedSet(packageRoot: string, version: string): StagedSet {
   const sourceDist = join(packageRoot, "dist");
   for (const required of ["host.js", "host-worker.js", "index.js"]) {
@@ -705,16 +706,24 @@ try {
     writeFileSync(settingsHold, "hold");
     rmSync(settingsApplied, { force: true });
     const ambiguousSettingPromise = permissionRow ? setOption(mesh, permissionRow, "sandbox", "read-only") : Promise.resolve("unaddressable");
-    await until(() => existsSync(settingsApplied), 5_000);
+    const ambiguousSettingApplied = await until(() => existsSync(settingsApplied), 5_000);
     const ambiguousSetting = await ambiguousSettingPromise;
-    const ambiguousSettingSecond = permissionRow ? await setOption(mesh, permissionRow, "sandbox", "workspace-write") : "unaddressable";
+    const ambiguousSettingRead = permissionRow ? await readOption(mesh, permissionRow, "sandbox") : { verdict: "unaddressable" };
     rmSync(settingsHold, { force: true });
+    const ambiguousSettingAnswered = await until(() => {
+      try { return (JSON.parse(readFileSync(settingsApplied, "utf8")) as { answered?: unknown }).answered === true; } catch { return false; }
+    }, 5_000);
+    const ambiguousSettingSecond = permissionRow ? await setOption(mesh, permissionRow, "sandbox", "workspace-write") : "unaddressable";
     writeFileSync(settingsHold, "hold");
     rmSync(settingsApplied, { force: true });
     const ambiguousPermission = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
-    await until(() => existsSync(settingsApplied), 5_000);
+    const ambiguousPermissionApplied = await until(() => existsSync(settingsApplied), 5_000);
     const ambiguousPermissionState = permissionRow ? await finalCommandState(mesh, permissionRow, ambiguousPermission.id) : "unaddressable";
+    const ambiguousPermissionRead = permissionRow ? await readOption(mesh, permissionRow, "approval-policy") : { verdict: "unaddressable" };
     rmSync(settingsHold, { force: true });
+    const ambiguousPermissionAnswered = await until(() => {
+      try { return (JSON.parse(readFileSync(settingsApplied, "utf8")) as { answered?: unknown }).answered === true; } catch { return false; }
+    }, 5_000);
     const ambiguousPermissionSecond = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy never") : { label: "unaddressable" };
     const ambiguousPermissionSecondState = permissionRow ? await finalCommandState(mesh, permissionRow, ambiguousPermissionSecond.id) : "unaddressable";
     const afterAmbiguous = rosterRow(mesh, seat);
@@ -722,10 +731,12 @@ try {
     if (afterAmbiguous) await mesh.peer.unicastAttributed(afterAmbiguous.card.id, afterMarker);
     const afterTurnStarted = await until(() => countDelivered(afterMarker) === 1, 15_000);
     const facts = { swap, beforeVersion, afterVersion, status: rosterRow(mesh, seat)?.status ?? "none",
-      descriptorCore: "current", sourceHostSha256, launchedHostSha256, sourceWorkerSha256, launchedWorkerSha256, marker, turnStarted,
+      descriptorCore: "current (not a fully stock installation)", sourceHostSha256, launchedHostSha256, sourceWorkerSha256, launchedWorkerSha256, marker, turnStarted,
       firstSetting, secondSetting, settingsRead, firstPermission: firstPermission.label, firstPermissionState,
       secondPermission: secondPermission.label, secondPermissionState, permissionRead,
-      ambiguousSetting, ambiguousSettingSecond, ambiguousPermission: ambiguousPermission.label, ambiguousPermissionState,
+      ambiguousSettingApplied, ambiguousSetting, ambiguousSettingRead, ambiguousSettingAnswered, ambiguousSettingSecond,
+      ambiguousPermission: ambiguousPermission.label, ambiguousPermissionApplied, ambiguousPermissionState,
+      ambiguousPermissionRead, ambiguousPermissionAnswered,
       ambiguousPermissionSecond: ambiguousPermissionSecond.label, ambiguousPermissionSecondState,
       noHoldCondition: afterAmbiguous?.condition?.source !== "permission-write-unresolved", afterMarker, afterTurnStarted };
     if (observeOlderHost) console.log(`OBS G1 ${JSON.stringify(facts)}`);
@@ -738,8 +749,12 @@ try {
       && firstPermission.label === "queued" && firstPermissionState === "started"
       && secondPermission.label === "queued" && secondPermissionState === "started"
       && permissionRead.verdict === "ok" && permissionRead.value === "never" && permissionRead.unsettled === undefined
-      && ambiguousSetting === "internal/unknown" && ambiguousSettingSecond === "failed-precondition/not-executed"
-      && ambiguousPermission.label === "queued" && ambiguousPermissionState === "unknown/internal"
+      && ambiguousSettingApplied && ambiguousSetting === "internal/unknown"
+      && ambiguousSettingRead.verdict === "ok" && ambiguousSettingRead.unsettled === "read-only"
+      && ambiguousSettingAnswered && ambiguousSettingSecond === "failed-precondition/not-executed"
+      && ambiguousPermission.label === "queued" && ambiguousPermissionApplied && ambiguousPermissionState === "unknown/internal"
+      && ambiguousPermissionRead.verdict === "ok" && ambiguousPermissionRead.unsettled === "on-request"
+      && ambiguousPermissionAnswered
       && ambiguousPermissionSecond.label === "queued" && ambiguousPermissionSecondState === "refused/failed-precondition"
       && facts.noHoldCondition && afterTurnStarted, JSON.stringify(facts));
     console.log("OLDER HOST MODE: cells 1-8 NOT RUN");
