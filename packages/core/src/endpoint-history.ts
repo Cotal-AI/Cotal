@@ -14,6 +14,8 @@ import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { endpointChannelRoute, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS } from "./endpoint-channel-route.js";
 import type { CotalMessage, DmHistoryRead, HistoryMessage, Delivery, MessageMeta, PluginMentionPointer } from "./types.js";
 import type { HistoryPage } from "./endpoint.js";
+import { abortReason } from "./abort-reason.js";
+import { pullWindow } from "./pull-window.js";
 
 type ChatHistoryRead = { untilSeq?: number; limit?: number; visitPage?: (page: readonly JsMsg[]) => Promise<void>; active?: () => boolean };
 type ReplayFilter = { channel: string; subject: string; frontier: number; since: number };
@@ -109,13 +111,6 @@ function subjectLabel(subjects: string[]): string {
 }
 
 
-/** The signal's exact abort reason, or the platform-standard AbortError when none was supplied. */
-function abortReason(signal: AbortSignal | undefined): Error {
-  return signal?.reason instanceof Error
-    ? signal.reason
-    : new DOMException("This operation was aborted", "AbortError");
-}
-
 /** The connection's round trip to its server, measured with one ping and cut short by `signal`. */
 async function roundTripMs(nc: NatsConnection, signal: AbortSignal): Promise<number> {
   signal.throwIfAborted();
@@ -142,8 +137,9 @@ export interface ChannelHistoryPageOptions {
   publisher?: { owner: string; actor: string };
 }
 
-/** Messages one `channelHistoryPage` pull keeps in flight. */
-const CHAT_HIST_PULL = 32;
+/** The messages a round trip is taken to carry when `channelHistoryPage` decides whether to read a
+ *  whole channel. Fewer than a pull asks for, because large messages fill a pull sooner. */
+const CHAT_HIST_PER_TRIP = 32;
 /** How long reading a whole channel may be expected to take before `channelHistoryPage` reads it
  *  from its tail instead. */
 const CHAT_HIST_FULL_READ_MS = 1_000;
@@ -154,7 +150,7 @@ const CHAT_HIST_INACTIVE_MS = 250;
  *  (ping, create, pull, ownership check) inside the ten-second budget, so no read needs more. */
 const CHAT_HIST_INACTIVE_MAX_MS = 5_000;
 /** What every step of one `channelHistoryPage` read shares. */
-type ChatHistRead = { jsm: JetStreamManager; js: JetStreamClient; stream: string; name: string; subject: string; signal: AbortSignal; inactiveMs: number };
+type ChatHistRead = { nc: NatsConnection; jsm: JetStreamManager; js: JetStreamClient; stream: string; name: string; subject: string; signal: AbortSignal; inactiveMs: number };
 /** One `chathist_` consumer this read created, with what its create reported. */
 type ChatHistStep = { consumer: Consumer; pending: number; rttMs: number; owns: (info: ConsumerInfo) => boolean };
 
@@ -240,15 +236,15 @@ export class EndpointHistory {
     // its ownership check, so the threshold is twice the link's round trip, from 250 ms to 5 s.
     const inactiveMs = Math.min(CHAT_HIST_INACTIVE_MAX_MS,
       Math.max(CHAT_HIST_INACTIVE_MS, Math.ceil(2 * await roundTripMs(this.conn.nc, signal))));
-    const reader: ChatHistRead = { jsm, js: this.conn.js, stream, name, subject, signal, inactiveMs };
+    const reader: ChatHistRead = { nc: this.conn.nc, jsm, js: this.conn.js, stream, name, subject, signal, inactiveMs };
     const first = await this.openChatHistStep(reader, { deliver_policy: DeliverPolicy.All });
     const total = first.pending;
-    // Reading the whole channel costs about one round trip per pull, so it is kept while the round
+    // Reading the whole channel costs a round trip for every few messages, so it is kept while the round
     // trip the create just measured puts that under a second. A busier channel or a slower link is
     // read from its tail: its oldest and newest matching sequences bound it, and a window sized from
     // its density holds the page, widened while it holds less. Every step creates its consumer under
     // the same name, so each one waits for native inactivity to reap the one before it.
-    if (total <= limit + 1 || Math.ceil(total / CHAT_HIST_PULL) * first.rttMs <= CHAT_HIST_FULL_READ_MS) {
+    if (total <= limit + 1 || Math.ceil(total / CHAT_HIST_PER_TRIP) * first.rttMs <= CHAT_HIST_FULL_READ_MS) {
       const out = await this.drainChatHistStep(reader, first, limit);
       return { items: out.slice(-limit), complete: out.length <= limit };
     }
@@ -310,12 +306,9 @@ export class EndpointHistory {
     const out: CotalMessage[] = [];
     let delivered = 0;
     if (pending > 0) {
-      const iter = await consumer.consume({ max_messages: Math.min(pending, CHAT_HIST_PULL) });
-      const stop = () => iter.stop(abortReason(signal));
-      signal.addEventListener("abort", stop, { once: true });
-      try {
-        signal.throwIfAborted();
-        for await (const m of iter) {
+      for (let before = -1; delivered < pending && delivered !== before;) {
+        before = delivered;
+        for await (const m of pullWindow(r.nc, consumer, pending - delivered, { expires: 30_000, signal })) {
           signal.throwIfAborted();
           if (!subjectMatches(r.subject, m.subject))
             throw new Error("channelHistoryPage: consumer delivered another channel; ownership was lost");
@@ -325,11 +318,7 @@ export class EndpointHistory {
             out.push(msg);
             if (out.length > limit + 1) out.shift();
           }
-          if (delivered >= pending) break;
         }
-      } finally {
-        signal.removeEventListener("abort", stop);
-        iter.stop();
       }
       signal.throwIfAborted();
       if (delivered !== pending)
@@ -984,23 +973,19 @@ export class EndpointHistory {
       const pending = (await consumer.info(true)).num_pending;
       if (pending === 0) return out;
       signal?.throwIfAborted();
-      // Keep only a small rolling buffer in flight. Stopping a client iterator cannot unsend bytes the
-      // broker already committed to that pull request, so fetching the whole page let an aborted history
-      // read keep filling a constrained shared connection and starve the next dashboard poll. `consume`
-      // replenishes this bounded buffer as it is read, so large pages still complete without committing
-      // all of their bytes to the connection up front.
-      const iter = await consumer.consume({ max_messages: Math.min(pending, 32) });
-      const stop = () => iter.stop(abortReason(signal));
-      signal?.addEventListener("abort", stop, { once: true });
+      // Keep only a small amount in flight. Stopping a client iterator cannot unsend bytes the broker
+      // already committed to a pull request, so fetching the whole page let an aborted history read
+      // keep filling a constrained shared connection and starve the next dashboard poll. Each pull is
+      // bounded by bytes, so a page of large messages is no different.
       // PROVE THE WINDOW COMPLETED. The pull iterator ends cleanly on a dropped connection, so a
       // close after three of ten deliveries would otherwise return a convincing three-message page.
       // The window is done when we have reached its upper bound or consumed everything bind said
       // was pending; anything else is a cut-short read and must say so.
       let delivered = 0;
       let complete = false;
-      try {
-        signal?.throwIfAborted();
-        for await (const m of iter) {
+      while (!complete) {
+        const before = delivered;
+        for await (const m of pullWindow(reader.nc, consumer, pending - delivered, { expires: 30_000, signal })) {
           delivered++;
           // A plain consumer does not rebuild itself the way an ordered one did, so a gap in its
           // delivery sequence is a message this page would silently lack.
@@ -1021,9 +1006,7 @@ export class EndpointHistory {
           }
           if (delivered >= pending) { complete = true; break; }
         }
-      } finally {
-        signal?.removeEventListener("abort", stop);
-        iter.stop();
+        if (delivered === before) break;
       }
       if (!complete)
         throw new Error(`history: read ${delivered} of ${pending} messages on ${subjectLabel(subjects)} before the stream ended early - the window was cut short, not empty`);
@@ -1100,13 +1083,12 @@ export class EndpointHistory {
       const consumer = await js.consumers.get(stream, name);
       let pending = (await consumer.info()).num_pending;
       while (pending > 0 && (opts.active?.() ?? true)) {
-        const want = Math.min(pending, 256);
-        const iter = await consumer.fetch({ max_messages: want, expires: 5_000 });
-        let got = 0;
+        let got = 0, held = 0;
         const page: JsMsg[] = opts.visitPage ? [] : out;
         try {
-          for await (const m of iter) {
+          for await (const m of pullWindow(nc, consumer, pending, { expires: 5_000 })) {
             got++;
+            held = m.info.pending;
             if (opts.untilSeq !== undefined && m.seq > opts.untilSeq) return out;
             // Recheck the subject even when the broker's filter holds the same boundary.
             if (!subjectMatches(subject, m.subject)) continue;
@@ -1116,12 +1098,12 @@ export class EndpointHistory {
         } finally {
           if (page.length && opts.visitPage) await opts.visitPage(page);
         }
-        if (got < want) {
+        if (got === 0) {
           if (stream !== chatStream(this.identity.space)) {
             if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
             const current = (await consumer.info()).num_pending;
             if (current === 0) break;
-            if (got === 0 && current >= pending)
+            if (current >= pending)
               throw new Error("plugin channel history read ended before the requested window was complete");
             pending = current;
             continue;
@@ -1134,7 +1116,8 @@ export class EndpointHistory {
           }
           break; // retention may have removed pending rows
         }
-        pending -= got;
+        // The broker's own count with the last message leaves out rows retention removed meanwhile.
+        pending = Math.min(pending - got, held);
       }
     } finally {
       if (!nc.isClosed() && this.conn.nc === nc) await remove();

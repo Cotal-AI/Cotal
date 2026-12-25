@@ -16,6 +16,7 @@ import { membershipInAllow, isChannelFamily, parsePrincipalKey, lifecycleNameKey
 import type { CotalMessage } from "./types.js";
 import { AckPolicy, DeliverPolicy } from "@nats-io/jetstream";
 import { nanos } from "@nats-io/transport-node";
+import { pullWindow } from "./pull-window.js";
 
 /** What the durable-membership component reads from its endpoint. State is read when it is used, never
  *  copied, and every method is looked up on the endpoint at call time, so a member a caller replaced on
@@ -62,7 +63,8 @@ export class EndpointDurable {
   async catchupCopy(
     owner: string, lifecycleUid: string, channel: string, fromSeqExcl: number, toSeqIncl: number, generation: number,
   ): Promise<number> {
-    if (!this.conn.js || !this.conn.jsm || toSeqIncl <= fromSeqExcl) return 0;
+    const nc = this.conn.nc;
+    if (!nc || !this.conn.js || !this.conn.jsm || toSeqIncl <= fromSeqExcl) return 0;
     const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
     if (route.kind !== "chat") return 0;
     const subject = route.subject("*", "*");
@@ -93,11 +95,10 @@ export class EndpointDurable {
       const consumer = await this.conn.js.consumers.get(route.stream, name);
       let pending = (await consumer.info()).num_pending;
       while (pending > 0) {
-        const want = Math.min(pending, 256);
-        const iter = await consumer.fetch({ max_messages: want, expires: 5_000 });
-        let got = 0;
-        for await (const m of iter) {
+        let got = 0, held = 0;
+        for await (const m of pullWindow(nc, consumer, pending, { expires: 5_000 })) {
           got++;
+          held = m.info.pending;
           if (m.seq > toSeqIncl) return copied;
           if (hasStoredOrigin(m.headers)) continue;
           let msg: CotalMessage;
@@ -112,8 +113,8 @@ export class EndpointDurable {
           });
           copied++;
         }
-        if (got < want) break;
-        pending -= got;
+        if (got === 0) break;
+        pending = Math.min(pending - got, held);
       }
     } finally {
       await this.parts.consumers.deleteConsumerIfPresent(route.stream, name);
