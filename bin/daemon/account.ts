@@ -6,7 +6,7 @@ import { codeSpan, findMesh, isCommandFailure, oneLine } from "@cotal-ai/workspa
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { daemonCommandCopy } from "./guidance.js";
 import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountReadFailure, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, writeAccountSpaceIntent, type AccountCloud, type AccountCloudReason, type AccountRead, type AccountReadFailure } from "./account-retry.js";
-import { IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, signedInMachineAccounts, withIdpSessionDir } from "@cotal-ai/auth";
+import { IdpSessionRejectedError, IdpSessionsUnreadableError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, signedInMachineAccounts, withIdpSessionDir } from "@cotal-ai/auth";
 import type { SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import { accountComputerId, accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
@@ -158,43 +158,35 @@ function accountScope(contexts: ReadonlyMap<string, AccountContext>, reconciler:
   return { spaces: new Set(held.keys()), ...(idpUrl ? { idpUrl } : {}), spaceId: slug => held.get(slug) };
 }
 
-/** Words the note beside a retry. A list of spaces that cannot be read must not end the retry itself. */
+/** Words the notice beside a retry. A list of spaces that can't be read must not end the retry itself. */
 function agentsRunning(reconciler: ReturnType<typeof createAccountReconciler>): boolean {
   try { return reconciler.view().some(row => row.observed === "connected"); }
-  catch { return false; }
+  catch { return true; }
 }
 
-/** Reads the accounts saved on this computer and keeps which file the last read failed on. */
-function savedAccountsReader(home: string, log: (line: string) => void) {
-  const reader = {
-    failure: undefined as string | undefined,
-    read() {
-      try {
-        const accounts = signedInMachineAccounts(home);
-        reader.failure = undefined;
-        return accounts;
-      } catch (error) {
-        const target = isCommandFailure(error) ? error.target as { path?: string } | undefined : undefined;
-        const failure = oneLine(target?.path ?? (error instanceof Error ? error.message : String(error)));
-        if (failure !== reader.failure) log(`daemon: saved accounts unavailable: ${failure}`);
-        reader.failure = failure;
-        throw error;
-      }
-    },
-    unreadable() {
-      try { reader.read(); return false; }
-      catch { return true; }
+/** The check of the accounts saved on this computer. It asks no host, so a failure says nothing about
+ *  Cloud: every followed account names the file, and `alone` takes the message when none is followed. */
+function savedAccountsCheck(contexts: ReadonlyMap<string, AccountContext>, log: (line: string) => void, alone: (message: string) => void) {
+  let failure: string | undefined;
+  const settle = (next: string | undefined) => {
+    for (const { state, recordError } of contexts.values()) {
+      if (failure !== undefined && state.message === failure) delete state.message;
+      if (next !== undefined && !recordError && state.mode === "account") state.message ??= next;
+    }
+    failure = next;
+  };
+  return {
+    failing: () => failure !== undefined,
+    passed: () => settle(undefined),
+    failed(error: unknown) {
+      const file = isCommandFailure(error) ? (error.target as { path?: string } | undefined)?.path : undefined;
+      const message = file ? `Cotal couldn't read ${file}, so it can't check the accounts saved on this computer.`
+        : `Cotal couldn't check the accounts saved on this computer: ${oneLine(error instanceof Error ? error.message : String(error))}`;
+      if (message !== failure) log(`daemon: ${message}`);
+      settle(message);
+      if (!contexts.size) alone(message);
     },
   };
-  return reader;
-}
-
-/** Every followed account, with the spaces of each. Listing a space needs the saved accounts, so while
- *  they cannot be read this throws. A computer with no space to list gets a status that names the file. */
-function accountStatus(contexts: ReadonlyMap<string, AccountContext>, state: AccountComputerStatus, reconciler: ReturnType<typeof createAccountReconciler>, savedAccounts: ReturnType<typeof savedAccountsReader>): AccountComputerStatus {
-  const unread = savedAccounts.unreadable() ? { message: `Cotal couldn't read ${savedAccounts.failure}, so changes from the accounts saved on this computer don't reach it.` } : {};
-  const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
-  return { ...(ordered[0]?.state ?? state), ...unread, accounts: distinctComputers(ordered).map(context => ({ ...context.state, ...unread, spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })), spaces: reconciler.view() };
 }
 
 /** Poll account intent without interpreting transport failure as an empty desired set. `repair`
@@ -229,9 +221,10 @@ export function createAccountComputer(home: string, version: string, reconciler:
     context.logged = next;
     log(`daemon: account computer ${next}`);
   };
-  const savedAccounts = savedAccountsReader(home, log);
+  const runningAgents = () => agentsRunning(reconciler);
+  const saved = savedAccountsCheck(contexts, log, message => { state = { ...signedOutState(), mode: "unavailable", message }; });
   const beginRetry = (context: AccountContext, reason: AccountCloudReason, retryAfterMs?: number, failure?: AccountReadFailure) => {
-    const next = noteAccountRetry(context.cloud, context.failures, Date.now(), reason, agentsRunning(reconciler), retryAfterMs, failure);
+    const next = noteAccountRetry(context.cloud, context.failures, Date.now(), reason, runningAgents(), retryAfterMs, failure);
     context.cloud = next.cloud;
     context.state.cloud = next.cloud;
     context.failures = next.failures;
@@ -263,7 +256,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   const tick = async (scheduled = false) => {
     if (paused || stopped) return;
     void sample();
-    const accounts = savedAccounts.read().filter(account => !pausedLogoutIdps.has(normalizeIdpUrl(account.idpUrl)));
+    const accounts = signedInMachineAccounts(home).filter(account => !pausedLogoutIdps.has(normalizeIdpUrl(account.idpUrl)));
     reconciler.retainAccounts(accounts.map(account => account.ownerKey));
     if (!accounts.length) { state = signedOutState(); for (const context of contexts.values()) context.abort.abort(); contexts.clear(); return; }
     if (signedOutIdp) { signedOutIdp = undefined; clearSignedOutIdp(home); }
@@ -274,7 +267,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       const session = loadIdpSession(home, account.idpUrl);
       Object.assign(context.state, { idpUrl: account.idpUrl, sub: account.sub, label: session?.label, computer: name });
       if (context.cloud?.state === "retrying") {
-        context.cloud.notice = accountCloudNotice(context.cloud, Date.now(), agentsRunning(reconciler));
+        context.cloud.notice = accountCloudNotice(context.cloud, Date.now(), runningAgents());
         context.state.cloud = context.cloud;
         if (context.cloud.notice) context.state.message = context.cloud.notice;
       }
@@ -285,9 +278,8 @@ export function createAccountComputer(home: string, version: string, reconciler:
       if (context.retryAt > now || (scheduled && !context.retryAt && (context.pollAt ?? 0) > now)) return;
       const hooks = { beginRetry, finishRetry, requireSignIn, log };
       context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { reconciler.accountHealth(account.ownerKey, !polled.transient && context.state.mode !== "sign-in-required"); }).catch((error: unknown) => {
-        if (context.abort.signal.aborted || abort.signal.aborted) return;
+        if (context.abort.signal.aborted || abort.signal.aborted || error instanceof IdpSessionsUnreadableError) return;
         if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }
-        if (savedAccounts.unreadable()) return; // A check that fails with these files says nothing about Cloud.
         reconciler.accountHealth(account.ownerKey, false);
         if (error instanceof Error && error.message.startsWith("invalid computer")) {
           finishRetry(context);
@@ -304,22 +296,19 @@ export function createAccountComputer(home: string, version: string, reconciler:
     if (stopped || paused) return;
     if (timer) clearTimeout(timer);
     const now = Date.now();
-    const waits = savedAccounts.failure ? [] : [...contexts.values()].flatMap(context => {
+    const waits = saved.failing() ? [] : [...contexts.values()].flatMap(context => {
       if (context.state.machineId === undefined || context.work || context.state.mode !== "account" || context.abort.signal.aborted) return [];
       const due = [(context.retryAt || context.pollAt || now + ACCOUNT_POLL_MS) - now];
       const since = context.cloud?.state === "retrying" && context.cloud.since ? Date.parse(context.cloud.since) : NaN;
-      if (Number.isFinite(since) && since + ACCOUNT_CLOUD_QUIET_MS > now && !accountCloudNotice(context.cloud, now, agentsRunning(reconciler))) due.push(since + ACCOUNT_CLOUD_QUIET_MS - now);
+      if (Number.isFinite(since) && since + ACCOUNT_CLOUD_QUIET_MS > now && !accountCloudNotice(context.cloud, now, runningAgents())) due.push(since + ACCOUNT_CLOUD_QUIET_MS - now);
       return due;
     });
     timer = setTimeout(run, Math.max(1, Math.min(ACCOUNT_POLL_MS, ...waits)));
     timer.unref();
   }
-  const tickFailed = () => {
-    if (!stopped && !savedAccounts.failure) for (const context of contexts.values()) if (!context.recordError && context.state.mode === "account") beginRetry(context, "unreachable");
-  };
   function run() {
     if (stopped || paused || work) return;
-    work = tick(true).catch(tickFailed).finally(() => {
+    work = tick(true).then(saved.passed, saved.failed).finally(() => {
       work = undefined;
       notify();
       arm();
@@ -354,7 +343,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       }
       // Polling owns network work. Saving a local preference never waits for a host.
       notify();
-      void tick().catch(tickFailed);
+      void tick().catch(saved.failed);
       return name;
     },
     beginLogout: (idpUrl: string) => pauseAccountLogout(idpUrl, pausedLogoutIdps, contexts, async () => { await work; await Promise.all([...tasks]); await reconciler.settled(); }, run),
@@ -371,7 +360,10 @@ export function createAccountComputer(home: string, version: string, reconciler:
       }
       if (timer) clearTimeout(timer); state = signedOutState(); notify(); run();
     },
-    status: (): AccountComputerStatus => accountStatus(contexts, state, reconciler, savedAccounts),
+    status: (): AccountComputerStatus => {
+      const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
+      return { ...(ordered[0]?.state ?? state), accounts: distinctComputers(ordered).map(context => ({ ...context.state, spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })), spaces: reconciler.view() };
+    },
     async close() { stopped = true; if (timer) clearTimeout(timer); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
   };
 }

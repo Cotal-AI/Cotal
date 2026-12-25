@@ -30,6 +30,7 @@ import { createDaemonWorker } from "../daemon/worker.js";
 import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
 import { routeRequests } from "../daemon/worker-owner.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE } from "../daemon/protocol.js";
+import { accountWorker } from "./_account-worker.js";
 
 const root = mkdtempSync(join(tmpdir(), "dacct-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && !["COTAL_TELEMETRY", "COTAL_SKIP_CONNECTOR_SEED"].includes(key)) delete process.env[key];
@@ -217,77 +218,90 @@ async function checkQueuedIntent(): Promise<void> {
   } finally { await account.close(); process.env.COTAL_HOME = previous; }
 }
 
-/** The service outlives local files it cannot read, and blames Cloud for none of them. */
+/** The service outlives files on this computer that it cannot read, and blames Cloud for none of them. */
 async function checkUnreadableSavedAccounts(): Promise<void> {
-  const home = mkdtempSync(join(root, "unreadable-accounts-"));
   const previous = process.env.COTAL_HOME;
-  process.env.COTAL_HOME = home;
-  const [refused, other] = ["refused", "other"].map(sub => {
-    const host = Object.assign(recordIsolationHost(), { issuer, idpUrl: `${issuer}/${sub}/auth`, sub });
+  const setup = (sub: string, desired: boolean) => {
+    const home = mkdtempSync(join(root, `${sub}-`));
+    process.env.COTAL_HOME = home;
+    const host = Object.assign(recordIsolationHost(), { issuer, idpUrl: `${issuer}/${sub}/auth`, sub, desired });
     isolatedHosts.set(`Bearer fixture-${sub}`, host);
     saveIdpSession(home, host.idpUrl, { token: `fixture-${sub}`, sub, expiresAt: Date.now() / 1000 + 3600 });
-    return host;
-  }) as [ReturnType<typeof recordIsolationHost>, ReturnType<typeof recordIsolationHost>];
-  const file = join(home, "idp-sessions.json"), original = readFileSync(file);
-  const scopedPaths = daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime }), logs: string[] = [];
+    const file = join(home, "idp-sessions.json"), original = readFileSync(file);
+    return { home, host, file, damage: () => writeFileSync(file, "{"), restore: () => { host.revision++; writeFileSync(file, original); } };
+  };
   const waitFor = async (test: () => boolean, label: string) => {
     for (const deadline = Date.now() + 25_000; !test() && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 50));
     assert.ok(test(), label);
   };
-  const start = () => serveDaemon({ paths: scopedPaths, version: "0.157.2", sessionDir: home, log: line => logs.push(line) });
-  const named = (path: string) => logs.filter(line => line === `daemon: saved accounts unavailable: ${path}`).length;
-  const refusesStatus = async () => {
-    const reply = await queryDaemon({ paths: scopedPaths });
-    assert.ok(!reply.ok && reply.error.message.includes("idp-sessions.json"), `status names the file it could not read: ${JSON.stringify(reply)}`);
-  };
-  const cloud = () => scoped.status().account?.accounts?.map(account => `${account.mode} ${account.cloud?.reason}`);
+  const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
   const read = fs.readFileSync;
-  let scoped = await start(), reads = 0;
   try {
-    await waitFor(() => refused.gets > 0 && other.gets > 0, "both accounts are read");
-    // The refusal makes the check look at the saved sign-in, which is damaged by then.
-    let refusals = 0;
-    refused.refuse = () => { refusals++; writeFileSync(file, "{"); return 401; };
-    await waitFor(() => refusals > 0 && named(file) > 0, "the log names the damaged file");
-    await refusesStatus();
-    fs.readFileSync = ((...args: Parameters<typeof read>) => { if (args[0] === file) reads++; return read(...args); }) as typeof read;
-    syncBuiltinESMExports();
-    await new Promise(resolve => setTimeout(resolve, 7_000));
-    console.log(`  COUNT damaged_file reads=${reads} in 7 s`);
-    assert.ok(reads >= 1 && reads <= 4, `a damaged file is read again every few seconds: ${reads} reads in 7 seconds`);
-    assert.equal(named(file), 1, "the damaged file is logged once");
-    refused.refuse = undefined;
-    const before = [refused.gets, other.gets] as const;
-    writeFileSync(file, original);
-    assert.deepEqual(cloud(), ["account undefined", "account undefined"], "Cloud is not blamed for a file on this computer");
-    await waitFor(() => refused.gets > before[0] && other.gets > before[1], "both accounts are read again once the file is back");
+    // No space to list: the status answers and names the file.
+    const { home, host, file, damage, restore } = setup("alone", false);
+    const scopedPaths = daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime }), logs: string[] = [];
+    const start = () => serveDaemon({ paths: scopedPaths, version: "0.157.2", sessionDir: home, log: line => logs.push(line) });
+    const message = `Cotal couldn't read ${file}, so it can't check the accounts saved on this computer.`;
+    let scoped = await start(), reads = 0;
+    const account = () => scoped.status().account;
+    const current = () => account()?.desiredRevision === host.revision && account()?.message === undefined;
+    try {
+      await waitFor(current, "the account is read");
+      // The refusal makes the check look at the saved sign-in, which is damaged by then.
+      host.refuse = () => { damage(); return 401; };
+      await waitFor(() => account()?.message === message, "the status names the damaged file");
+      host.refuse = undefined;
+      fs.readFileSync = ((...args: Parameters<typeof read>) => { if (args[0] === file) reads++; return read(...args); }) as typeof read;
+      syncBuiltinESMExports();
+      await pause(12_000);
+      fs.readFileSync = read; syncBuiltinESMExports();
+      console.log(`  COUNT damaged_file reads=${reads} in 12 s`);
+      assert.ok(reads >= 2 && reads <= 6, `a damaged file is read again every few seconds: ${reads} reads in 12 seconds`);
+      assert.equal(logs.filter(line => line === `daemon: ${message}`).length, 1, "the damaged file is logged once");
+      restore();
+      await waitFor(current, "the account's next revision arrives once the file is back");
+      assert.deepEqual(logs.filter(line => line.includes("is retrying")), [], "Cloud is not blamed for a file on this computer");
 
-    // Cloud refuses while the list of spaces cannot be read.
-    const spaces = meshesDir(), kept = `${spaces}.kept`;
-    refusals = 0;
-    refused.refuse = () => { refusals++; return 503; };
-    if (existsSync(spaces)) renameSync(spaces, kept);
-    writeFileSync(spaces, "");
-    await waitFor(() => refusals >= 3, "a refused account is asked again while the spaces cannot be read");
-    unlinkSync(spaces);
-    if (existsSync(kept)) renameSync(kept, spaces);
-    assert.deepEqual(cloud()?.sort(), ["account refused", "account undefined"]);
-    refused.refuse = undefined;
-    await waitFor(() => cloud()?.every(row => row === "account undefined") === true, "the refusal ends with the next answer");
+      // Cloud refuses while the list of spaces cannot be read.
+      const spaces = meshesDir(), kept = `${spaces}.kept`;
+      let refusals = 0;
+      host.refuse = () => { refusals++; return 503; };
+      if (existsSync(spaces)) renameSync(spaces, kept);
+      writeFileSync(spaces, "");
+      await waitFor(() => refusals >= 3, "a refused account is asked again while the spaces cannot be read");
+      unlinkSync(spaces);
+      if (existsSync(kept)) renameSync(kept, spaces);
+      assert.equal(account()?.cloud?.reason, "refused");
+      host.revision++; host.refuse = undefined;
+      await waitFor(() => current() && account()?.cloud === undefined, "the refusal ends with the next answer");
 
-    await scoped.close();
-    writeFileSync(file, "{");
-    scoped = await start();
-    // With no space to list, the status answers and says which file it could not read.
-    const reply = await queryDaemon({ paths: scopedPaths });
-    assert.ok(reply.ok, JSON.stringify(reply));
-    assert.equal(reply.result.account?.message, `Cotal couldn't read ${file}, so changes from the accounts saved on this computer don't reach it.`);
-    const restarted = [refused.gets, other.gets] as const;
-    writeFileSync(file, original);
-    await waitFor(() => refused.gets > restarted[0] && other.gets > restarted[1], "a service started with the damaged file reads both accounts once it is back");
-    assert.equal(scoped.status().account?.message, undefined);
+      await scoped.close();
+      damage();
+      scoped = await start();
+      const reply = await queryDaemon({ paths: scopedPaths });
+      assert.ok(reply.ok, JSON.stringify(reply));
+      assert.deepEqual([reply.result.account?.mode, reply.result.account?.message], ["unavailable", message], "a service started with the damaged file names it");
+      restore();
+      await waitFor(current, "a service started with the damaged file reads the account once it is back");
+    } finally { await scoped.close(); }
+
+    // The Linux service's own process with a space to list: a status is refused, and nothing else ends.
+    if (process.platform === "linux") {
+      const listed = setup("listed", true);
+      const worker = await accountWorker(listed.home, runtime);
+      const shown = () => worker.sent()?.account?.spaces.some(row => row.space === "listed") && worker.sent()?.account?.desiredRevision === listed.host.revision;
+      try {
+        await waitFor(() => shown() === true, "the worker lists the account's space");
+        listed.damage();
+        await pause(12_000);
+        assert.equal(worker.ended(), false, "the worker process keeps running with a damaged file");
+        assert.match(await worker.ask(), /idp-sessions\.json/, "a status request is refused with the file's name");
+        listed.restore();
+        await waitFor(() => shown() === true, "the worker reads the account's next revision once the file is back");
+      } finally { worker.close(); }
+    }
     console.log("ok a damaged file of saved sign-ins or an unreadable list of spaces leaves the service running");
-  } finally { fs.readFileSync = read; syncBuiltinESMExports(); await scoped.close(); process.env.COTAL_HOME = previous; }
+  } finally { fs.readFileSync = read; syncBuiltinESMExports(); process.env.COTAL_HOME = previous; }
 }
 
 async function checkRecordIsolation(): Promise<void> {

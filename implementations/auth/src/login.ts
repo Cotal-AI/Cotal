@@ -204,6 +204,9 @@ export class IdpRateLimitedError extends Error {
  *  is revoked at the IdP, and an approval already given there is left as it is. */
 export class IdpLoginCancelled extends Error {}
 
+/** The saved sign-ins on this computer cannot be read. No provider was asked. */
+export class IdpSessionsUnreadableError extends Error {}
+
 const CANCELLED = "idp login: the sign-in was cancelled on this machine; nothing was saved and nothing was revoked at the IdP";
 
 /** Throw {@link IdpLoginCancelled} when the caller's signal has fired. */
@@ -1142,19 +1145,19 @@ function readSessionsFile(dir: string): SessionsFile {
     parsed = JSON.parse(readFileSync(f, "utf8")) as SessionsFile;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ver: SESSIONS_VER, sessions: {} };
-    throw new Error(`${f}: the session cache is not valid JSON (${e instanceof Error ? e.message : String(e)}) - delete it and run \`cotal login\` again`);
+    throw new IdpSessionsUnreadableError(`${f}: the session cache is not valid JSON (${e instanceof Error ? e.message : String(e)}) - delete it and run \`cotal login\` again`);
   }
   if (parsed === null || typeof parsed !== "object")
-    throw new Error(`${f}: the session cache is not a JSON object - delete it and run \`cotal login\` again`);
+    throw new IdpSessionsUnreadableError(`${f}: the session cache is not a JSON object - delete it and run \`cotal login\` again`);
   if (parsed.ver !== SESSIONS_VER)
-    throw new Error(`${f}: unknown version ${String(parsed.ver)} (expected ${SESSIONS_VER}) - refusing to guess at a credential file`);
+    throw new IdpSessionsUnreadableError(`${f}: unknown version ${String(parsed.ver)} (expected ${SESSIONS_VER}) - refusing to guess at a credential file`);
   if (parsed.sessions === null || typeof parsed.sessions !== "object" || Array.isArray(parsed.sessions))
-    throw new Error(`${f}: malformed sessions map`);
+    throw new IdpSessionsUnreadableError(`${f}: malformed sessions map`);
   for (const [idp, session] of Object.entries(parsed.sessions)) {
     if (normalizeIdpUrl(idp) !== idp || !session || typeof session !== "object" || Array.isArray(session)
       || typeof session.token !== "string" || !session.token
       || typeof session.expiresAt !== "number" || !Number.isFinite(session.expiresAt))
-      throw new Error(`${f}: malformed session record`);
+      throw new IdpSessionsUnreadableError(`${f}: malformed session record`);
   }
   return parsed;
 }
