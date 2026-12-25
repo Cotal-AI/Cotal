@@ -59,9 +59,11 @@ cases against isolated manifests without executing the audited scripts.
 ## Hosted list
 
 The `smoke` job of the CI workflow runs the suites in `hosted-suites.txt`, in one job and without
-shards: checks of the repository and suites that need a clean machine. The whole gate takes hours, so
-no hosted job of that workflow runs it. Run it on an isolated test machine with `pnpm smoke:ci`, and set
-`BASE` and `HEAD` to the two commits `smoke:ci-suites-freeze` compares.
+shards: checks of the repository and suites that need a clean machine. The whole gate takes hours,
+so no hosted job of that workflow runs it. The checks of the two lists, `smoke:ci-suites` and
+`smoke:ci-suites-freeze`, are steps of that job and stand in no hosted list. Run the gate on an
+isolated test machine with `pnpm smoke:ci`, and set `BASE` and `HEAD` to the two commits
+`smoke:ci-suites-freeze` compares.
 
 A new suite goes into `ci-suites.d/`. Add it to the hosted list too only when it is one of the two kinds
 above. `pnpm smoke:ci-suites` checks that every suite of the hosted list is in the gate, named once and
@@ -75,8 +77,8 @@ with no entry keeps its old rule: its index in the frozen `ci-suites.txt`, or a 
 for a fragment. Pins apply only under the shard count the table records.
 
 Once a suite is pinned, only an edit to the table moves it. A new suite has no cost yet, so it
-lands on its hash shard. When the shards drift apart, download the logs of the four `smoke` jobs of the
-Windows workflow and rebalance:
+lands on its hash shard unless the same change pins it. When the shards drift apart, download the
+logs of the four `smoke` jobs of the Windows workflow and rebalance:
 
 ```bash
 gh api repos/Cotal-AI/Cotal/actions/jobs/<job-id>/logs > shard-0.log   # one per Windows shard job

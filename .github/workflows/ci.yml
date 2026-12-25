@@ -202,10 +202,19 @@ jobs:
       - name: Hosted suites
         env:
           COTAL_CI_SUITES: bin/smoke/hosted-suites.txt
-          # The two commits ci-suites-freeze compares.
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          HEAD: ${{ github.sha }}
         run: node bin/smoke/shard.mjs 0 1 --keep-going
+      # The checks of the suite lists are steps of their own, so an edit of a list cannot drop them.
+      - name: Suite lists
+        if: ${{ !cancelled() }}
+        run: pnpm smoke:ci-suites
+      - name: Frozen suite list
+        if: ${{ !cancelled() }}
+        env:
+          # A push is compared with the commit it replaced. An empty BASE selects the first parent of HEAD, which
+          # for a pull request is the commit of the base branch that GitHub merged it with.
+          BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
+          HEAD: ${{ github.sha }}
+        run: pnpm smoke:ci-suites-freeze
 
   live:
     if: ${{ github.event_name != 'workflow_dispatch' }}

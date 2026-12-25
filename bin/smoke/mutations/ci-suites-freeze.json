@@ -27,7 +27,7 @@
     {
       "name": "the committed-list cell is omitted when BASE and HEAD are unset and the inventory shrinks to match",
       "file": "bin/smoke/ci-suites-freeze.smoke.ts",
-      "find": "if (!base || !head || base === zero || head === zero) {\n  check(\n    COMMITTED_LIST_CELL,\n    false,\n    \"BASE and HEAD were unset, so the committed frozen list was not compared\",\n  );\n} else {\n  const show = (sha: string): string => git(\"show\", `${sha}:bin/smoke/ci-suites.txt`);\n  let live: string[] | string;\n  try {\n    live = addedLegacySuites(show(base), show(head), `ci-suites.txt@${base}`, `ci-suites.txt@${head}`);\n  } catch (error) {\n    live = `THREW: ${(error as Error).message}`;\n  }\n  const offenders = Array.isArray(live) ? live : [];\n  check(\n    COMMITTED_LIST_CELL,\n    Array.isArray(live) && offenders.length === 0,\n    Array.isArray(live)\n      ? offenders.map((suite) => `${suite} -> bin/smoke/ci-suites.d/${fragmentFileName(suite)}`).join(\", \")\n      : live,\n  );\n}\n\nconst EXPECTED = 9;",
+      "find": "if (!base || !head || base === zero || head === zero) {\n  check(\n    COMMITTED_LIST_CELL,\n    false,\n    \"BASE or HEAD names no commit, so the committed frozen list was not compared\",\n  );\n} else {\n  const show = (sha: string): string => git(\"show\", `${sha}:bin/smoke/ci-suites.txt`);\n  let live: string[] | string;\n  try {\n    live = addedLegacySuites(show(base), show(head), `ci-suites.txt@${base}`, `ci-suites.txt@${head}`);\n  } catch (error) {\n    live = `THREW: ${(error as Error).message}`;\n  }\n  const offenders = Array.isArray(live) ? live : [];\n  check(\n    COMMITTED_LIST_CELL,\n    Array.isArray(live) && offenders.length === 0,\n    Array.isArray(live)\n      ? offenders.map((suite) => `${suite} -> bin/smoke/ci-suites.d/${fragmentFileName(suite)}`).join(\", \")\n      : live,\n  );\n}\n\nconst EXPECTED = 9;",
       "replace": "if (base && head) {\n  const show = (sha: string): string => git(\"show\", `${sha}:bin/smoke/ci-suites.txt`);\n  let live: string[] | string;\n  try {\n    live = addedLegacySuites(show(base), show(head), `ci-suites.txt@${base}`, `ci-suites.txt@${head}`);\n  } catch (error) {\n    live = `THREW: ${(error as Error).message}`;\n  }\n  const offenders = Array.isArray(live) ? live : [];\n  check(\n    COMMITTED_LIST_CELL,\n    Array.isArray(live) && offenders.length === 0,\n    Array.isArray(live)\n      ? offenders.map((suite) => `${suite} -> bin/smoke/ci-suites.d/${fragmentFileName(suite)}`).join(\", \")\n      : live,\n  );\n}\n\nconst EXPECTED = base && head ? 9 : 8;",
       "command": "pnpm smoke:ci-suites-freeze-drop",
       "completionMarker": "CI SUITES FREEZE DROP SMOKE",
@@ -37,8 +37,8 @@
     {
       "name": "the committed-list cell passes when BASE and HEAD are unset",
       "file": "bin/smoke/ci-suites-freeze.smoke.ts",
-      "find": "    COMMITTED_LIST_CELL,\n    false,\n    \"BASE and HEAD were unset, so the committed frozen list was not compared\",",
-      "replace": "    COMMITTED_LIST_CELL,\n    true,\n    \"BASE and HEAD were unset, so the committed frozen list was not compared\",",
+      "find": "    COMMITTED_LIST_CELL,\n    false,\n    \"BASE or HEAD names no commit, so the committed frozen list was not compared\",",
+      "replace": "    COMMITTED_LIST_CELL,\n    true,\n    \"BASE or HEAD names no commit, so the committed frozen list was not compared\",",
       "command": "pnpm smoke:ci-suites-freeze-drop",
       "completionMarker": "CI SUITES FREEZE DROP SMOKE",
       "expectRed": "ci-suites-freeze is red when BASE and HEAD are unset",

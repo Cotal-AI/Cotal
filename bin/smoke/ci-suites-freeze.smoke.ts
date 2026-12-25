@@ -95,8 +95,9 @@ const git = (...args: string[]): string => execFileSync("git", ["--no-replace-ob
 const head = process.env.HEAD;
 let base = process.env.BASE;
 if (head && (base === "" || base === zero)) {
-  // A push that creates the branch names no commit before it, so its list is compared with the first parent. A commit
-  // that is named and missing from this checkout is not replaced: the cell below is red and names it.
+  // The CI workflow names no commit for a pull request, and a push that creates the branch has none, so the list is
+  // compared with the first parent. A commit that is named and missing from this checkout is not replaced: the cell
+  // below is red and names it.
   try { base = git("rev-parse", "--verify", `${head}^1`).trim(); console.log(`  .. BASE names no commit, so the list is compared with the first parent ${base}`); }
   catch { /* no first parent either, so the cell below is red */ }
 }
@@ -104,7 +105,7 @@ if (!base || !head || base === zero || head === zero) {
   check(
     COMMITTED_LIST_CELL,
     false,
-    "BASE and HEAD were unset, so the committed frozen list was not compared",
+    "BASE or HEAD names no commit, so the committed frozen list was not compared",
   );
 } else {
   const show = (sha: string): string => git("show", `${sha}:bin/smoke/ci-suites.txt`);
