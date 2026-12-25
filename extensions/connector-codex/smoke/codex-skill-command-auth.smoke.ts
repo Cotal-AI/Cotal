@@ -841,8 +841,8 @@ try {
       relaunchedOptions !== undefined && verdict(relaunchedOptions) === "ok",
       { prompts: relaunched?.prompts !== undefined, threadStart: relaunchedMethods.includes("thread/start"),
         threadResume: relaunchedMethods.includes("thread/resume"), options: relaunchedOptions === undefined ? "not-reached" : verdict(relaunchedOptions) });
-    check("a fresh runtime is the existing ordinary-continuation and supervise recovery boundary",
-      heldUid !== relaunchedUid && relaunched?.condition?.source !== "permission-write-unresolved", relaunched);
+    check("the manually relaunched fresh runtime does not inherit the held condition",
+      relaunched !== undefined && heldUid !== relaunchedUid && relaunched.condition?.source !== "permission-write-unresolved", relaunched);
     const earlyOptions = await optionsNow();
     const earlyPending = typeof earlyOptions === "string" ? -1 : earlyOptions.options.filter((option) => option.unsettled !== undefined).length;
     check("the isolated pre-timeout loss starts with no pending permission write",
