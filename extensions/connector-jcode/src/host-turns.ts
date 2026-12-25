@@ -10,6 +10,7 @@ import { softInterruptWithLateReply } from "./steer-replies.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import {
   FALLBACK_INITIAL_MS,
+  arrivalRestartsPacing,
   fallbackStillOwed,
   nextFallbackAction,
   attributionBlockedByOpenRun,
@@ -467,7 +468,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // other way this queue is left unserved: `scheduleErrorRetry` gives up after eight failures
       // (#790) and `hasDriveWork()` reads false for automatic items the previous turn already
       // accepted but never committed. The server re-checks the ledger itself.
-      armQueueFallback();
+      rearmQueueFallback();
     } else {
       hostState.driving = false;
     }
@@ -566,7 +567,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       hostState.steering = false;
       // In the `finally`, so it also arms after a `return` from the loop's own guards: any exit that
       // leaves items unserved must leave the server armed, or the guard becomes the new stall.
-      armQueueFallback();
+      rearmQueueFallback();
     }
   };
 
@@ -859,23 +860,19 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     }
   };
 
-  /** Pacing for the level-triggered server. Reset whenever a delivery is accepted, so a seat that
-   *  recovers does not inherit a minute-long delay from the stall it just left. */
+  /** Pacing for the level-triggered server, reset when a message arrives and when a delivery is accepted. */
   hostState.fallbackDelayMs = FALLBACK_INITIAL_MS;
   hostState.fallbackTimer = undefined;
   hostState.fallbackRunning = false;
 
   /**
-   * Arm the level-triggered server for the automatic queue (#1233).
+   * Keep the level-triggered server for the automatic queue armed (#1233).
    *
-   * Every OTHER path that serves this queue is edge-triggered — an arriving message, an idle
-   * transition — and the defect is that both edges can be absent forever while work is owed. This
-   * one is armed by the state of the queue rather than by an event, so the question it answers is
-   * "is anything still owed", which cannot be missed the way an edge can.
-   *
+   * Every OTHER path that serves this queue is edge-triggered (an arriving message, an idle transition),
+   * and both edges can be absent forever while work is owed. This one is armed by the state of the queue.
    * At most one timer, never while stopping, and unref'd so it can never hold the process open.
    */
-  const armQueueFallback = (): void => {
+  const rearmQueueFallback = (): void => {
     if (hostState.stopping || hostState.fallbackTimer !== undefined) return;
     if (!fallbackStillOwed(fallbackState())) return;
     const delay = hostState.fallbackDelayMs;
@@ -885,6 +882,17 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       void serveQueueFallback();
     }, delay);
     hostState.fallbackTimer.unref?.();
+  };
+
+  /** Arm for a message that just arrived, at the first delay. The pacing so far, up to a minute, belongs to
+   *  attempts made before this message; it doubles again from here if the session still takes nothing. */
+  const armQueueFallback = (): void => {
+    if (arrivalRestartsPacing(hostState.fallbackTimer !== undefined, hostState.fallbackDelayMs)) {
+      clearTimeout(hostState.fallbackTimer);
+      hostState.fallbackTimer = undefined;
+      hostState.fallbackDelayMs = FALLBACK_INITIAL_MS;
+    }
+    rearmQueueFallback();
   };
 
   const serveQueueFallback = async (): Promise<void> => {
@@ -897,14 +905,12 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       if (decision.action === "drive") await drive();
       else if (decision.action === "steer") await steerPending();
       else if (decision.action === "queue-turn") await queueTurnFallback();
-      // A tick that delivered something resets the pacing; one that could not keeps backing off.
-      // Measured on the ledger, not on the action taken: an attempt that returned without accepting
-      // anything has not served the queue, and treating the call itself as progress is how a
-      // retry loop keeps a fast cadence forever against a session that is taking nothing.
+      // A tick that delivered something resets the pacing; one that could not keeps backing off. Measured
+      // on the ledger: an attempt that returned without accepting anything has not served the queue.
       if (unservedAutomatic().length < before.unserved) hostState.fallbackDelayMs = FALLBACK_INITIAL_MS;
     } finally {
       hostState.fallbackRunning = false;
-      armQueueFallback();
+      rearmQueueFallback();
     }
   };
 

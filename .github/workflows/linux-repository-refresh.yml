@@ -1,8 +1,8 @@
 name: Linux repository refresh
 
 # Keeps the published Linux repository's APT metadata valid between releases. Each run checks that the address still serves
-# exactly the last released packages, signed with the pinned key, and re-signs the metadata only when less than the margin
-# of its 14 days is left (see refresh-linux-repository.sh for the margin and the twice-weekly schedule). A scheduled run does
+# exactly the packages of the last release published to it, signed with the pinned key, and re-signs the metadata only when less
+# than the margin of its 14 days is left (see refresh-linux-repository.sh for the margin and the twice-weekly schedule). A scheduled run does
 # nothing until COTAL_LINUX_REPOSITORY_REFRESH is set to true, and fails while repository settings exist without it. Only main is
 # refreshed, in the linux-repository environment, which holds the signing subkey.
 on:
@@ -26,6 +26,7 @@ jobs:
     concurrency:
       group: cotal-linux-repository
       cancel-in-progress: false
+      queue: max
     steps:
       - name: Refuse a refresh of any ref but main
         id: ref
@@ -79,15 +80,25 @@ jobs:
         if: steps.gate.outputs.refresh == 'true'
         with:
           persist-credentials: false
+      # The repository gets a release as soon as its Linux packages are ready, which is before GitHub Latest moves to it. So a repository
+      # ahead of Latest is checked against the release it serves, and one behind Latest against Latest, which the check then refuses. The
+      # version read here only chooses the release; the check reads the signed index itself.
       - name: Download the last released Linux packages
         id: release
         if: steps.gate.outputs.refresh == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
         run: |
           set -euo pipefail
-          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
-          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The latest release tag is not a version: $tag"; exit 1; }
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          served=v$(curl -fsSL --retry 3 --max-time 60 -- "${COTAL_LINUX_REPOSITORY_URL%/}/apt/dists/stable/main/binary-amd64/Packages" | sed -n 's/^Version: //p')
+          for tag in "$latest" "$served"; do
+            [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The latest release tag or the served version is not a version: $tag"; exit 1; }
+          done
+          tag=$(printf '%s\n' "$latest" "$served" | sort -V | tail -n 1)
+          [[ $(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '.isDraft == false and .isPrerelease == false') == true ]] \
+            || { echo "::error::The repository serves $tag, which is not a public release."; exit 1; }
           mkdir -p "$RUNNER_TEMP/released"
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern '*_amd64.deb' --pattern '*.x86_64.rpm' --dir "$RUNNER_TEMP/released"
           (( $(find "$RUNNER_TEMP/released" -name '*.deb' | wc -l) == 1 && $(find "$RUNNER_TEMP/released" -name '*.rpm' | wc -l) == 1 )) \

@@ -70,6 +70,71 @@ mirror_rpm() {
   done <<< "$entries"
 }
 
+# The text of an RPM index file, by the compression its name gives.
+index_text() {
+  case $1 in
+    *.gz) zcat -- "$1" ;; *.zst) zstd -dcq -- "$1" ;; *.xz) xzcat -- "$1" ;; *.bz2) bzcat -- "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+# The Cotal version one part of a repository mirrored under <directory> lists, `apt` or `rpm/<architecture>`, only when its index
+# lists exactly one package, named cotal, with a release version.
+listed_version() {
+  local text names versions
+  if [[ $2 == apt ]]; then
+    text=$(cat -- "$1"/apt/dists/stable/main/binary-*/Packages 2> /dev/null) || return 1
+    names=$(sed -n 's/^Package: //p' <<< "$text") versions=$(sed -n 's/^Version: //p' <<< "$text")
+  else
+    text=$(repomd_entries "$1/$2/repodata/repomd.xml" | awk '$1 == "primary" { print $2 }')
+    text=$(index_text "$1/$2/$text" | tr '\n' ' ' | sed 's/<package type="rpm">/\n&/g') || return 1
+    names=$(sed -n 's:^<package type="rpm">.*<name>\([^<]*\)</name>.*:\1:p' <<< "$text")
+    versions=$(sed -n 's:^<package type="rpm">.*<version epoch="0" ver="\([^"]*\)" rel="[^"]*"/>.*:\1:p' <<< "$text")
+  fi
+  [[ $names == cotal && $versions =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  printf '%s\n' "$versions"
+}
+
+# served_version <directory> <part>...: mirrors the published index files into <directory> and sets `served` to the one Cotal
+# version their signed indexes list. The address must hold every part named and no other: a site is deployed whole, so a part that
+# is left out is gone. `served` stays empty only when the address holds nothing of a repository and none was published before,
+# which COTAL_LINUX_REPOSITORY_REFRESH=true says one was. Anything between the two is refused, because nothing then says which
+# version computers get.
+served_version() {
+  local into=$1 part path signed version
+  local -a parts held=() rest
+  shift
+  parts=("$@") served=
+  for part in apt rpm/x86_64; do [[ " $* " == *" $part "* ]] || parts+=("$part"); done
+  for part in "${parts[@]}"; do
+    if [[ $part == apt ]]; then
+      mirror_apt "$into"
+      signed=$into/apt/dists/stable/InRelease
+      rest=(apt/dists/stable/Release apt/dists/stable/Release.gpg apt/dists/stable/main/binary-amd64/Packages)
+    else
+      mirror_rpm "${part#rpm/}" "$into"
+      signed=$into/$part/repodata/repomd.xml
+      rest=("$part/repodata/repomd.xml.asc")
+    fi
+    if [[ -f $signed ]]; then held+=("$part"); continue; fi
+    for path in "${rest[@]}"; do
+      ! get "$path" "$work/rest" || fail "The published repository has $path but not the signed index it belongs to. $REFUSAL"
+    done
+  done
+  if (( ${#held[@]} == 0 )); then
+    [[ ${COTAL_LINUX_REPOSITORY_REFRESH:-false} != true ]] \
+      || fail "$site_url serves no repository, but one has been published there: its refresh is on. $REFUSAL"
+    return 0
+  fi
+  [[ $(printf '%s\n' "${held[@]}" | sort) == "$(printf '%s\n' "$@" | sort)" ]] \
+    || fail "The published repository holds ${held[*]}, and this needs $*. $REFUSAL"
+  for part in "${held[@]}"; do
+    version=$(listed_version "$into" "$part") || fail "The published $part index does not list one Cotal version. $REFUSAL"
+    [[ -z $served || $served == "$version" ]] || fail "The published repository lists both Cotal $served and Cotal $version. $REFUSAL"
+    served=$version
+  done
+}
+
 # The rules of the site: a package request goes to the release its folder names, and a missing file answers 404, which the
 # host does only for a site that has a 404 page.
 finish_site() {
