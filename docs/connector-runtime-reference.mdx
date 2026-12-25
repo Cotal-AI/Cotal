@@ -44,7 +44,10 @@ presence registration, consumers and readiness. A rejection closes the partial c
 When events are enabled, `MeshAgent.start()` checks the selected root's acknowledged transcript state.
 A zero local frontier with retained events from that principal blocks the event plane. The launch
 refuses only when the space requires events. Where events are optional the seat starts and
-`connectionIssue` keeps the reason, the same outcome as an event plane that stops after startup.
+`connectionIssue` keeps the reason. When the publisher itself fails, `cotal_connection_status` reports
+`eventChannelIssue` with the time and the latest reason until it has recovered. The field holds only what
+this connector process has seen: a replaced process starts without it, and a structured Claude Code seat
+does not report it.
 Reuse the previous state root or choose a new principal to publish again. Successful initial
 validation is retained across reconnects; the emitter's existing compare-and-set checks still detect
 concurrent writers.
