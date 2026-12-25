@@ -1134,7 +1134,7 @@ try {
       const crashes = journal().filter((entry) => entry.ev === "crashNow").length;
       if (admitted) writeFileSync(crashNow, "");
       const crashed = admitted && await until(() => journal().filter((entry) => entry.ev === "crashNow").length === crashes + 1, 5_000);
-      const hostHeld = crashed && await until(async () => (await second.getScreen()).includes("with an unanswered permission write"), 10_000);
+      const hostHeld = crashed && await until(async () => (await second!.getScreen()).includes("with an unanswered permission write"), 10_000);
       const fresh = rosterRow(mesh, seat);
       const furtherCommand = fresh ? await queueCommand(mesh, fresh, "model", "fake-model medium") : { label: "unreadable" };
       const turnMarker = `candidate-held-${randomUUID().slice(0, 8)}`;
@@ -1146,6 +1146,7 @@ try {
       await wait(300);
       const freshPresence = rosterRow(mesh, seat);
       const freshOptions = fresh ? await readOption(mesh, fresh, "approval-policy") : { verdict: "unreadable" };
+      const turnProviderStartedBeforeRelease = countDelivered(turnMarker) > 0;
       const providerWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt)
         .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined).length;
       const visibleVersion = await sendControl(activeControl, { op: "version" });
@@ -1154,7 +1155,8 @@ try {
       rmSync(settingsHold, { force: true });
       console.log(`OBS F3-candidate-admission ${JSON.stringify({ entered, candidateReadable: candidate !== undefined,
         admitted, firstAnswer, providerReceived, crashed, hostHeld,
-        furtherCommand: furtherCommand.label, turnAnswer, turnProviderStarted: countDelivered(turnMarker) > 0,
+        furtherCommandBeforeRelease: furtherCommand.label, turnAnswerBeforeRelease: turnAnswer,
+        turnProviderStartedBeforeRelease,
         presenceReadable: freshPresence !== undefined, advertisesReady: freshPresence?.status === "idle",
         advertisesOptions: freshPresence?.agentEndpoint?.options === true && freshPresence.options !== undefined,
         optionsReadable: freshOptions.verdict === "ok", optionsUnsettled: freshOptions.unsettled !== undefined,
