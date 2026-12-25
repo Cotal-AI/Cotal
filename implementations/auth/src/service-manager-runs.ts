@@ -15,7 +15,8 @@ import type { RunCancelObservations } from "./run-cancel-observation.js";
 import { findActorUnified } from "./ledger.js";
 import { recordIssuedParentAdmission, runParentAdmissionKey } from "./managed-parent-admission.js";
 import { readCancellationAdmission, type RunDelegation } from "@cotal-ai/core";
-import type { managerGateReads } from "./callout-authority.js";
+import { pluginChannelStateResolver, type managerGateReads } from "./callout-authority.js";
+import { snapshotRunChannelRead } from "./run-channel-admission.js";
 import type { AuthorityClient, AuthorityClientOpts } from "./authority-client.js";
 import type { RecordsScanner } from "./records-scanner.js";
 import type { ManagerCluster } from "./manager-contract.js";
@@ -50,6 +51,9 @@ export interface ManagerRunDeps {
  *  submit, admit, cancel and revoke, and run-attempt issuance), over the closure's deps. */
 export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPlane, "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerParticipation" | "submitManagerRun" | "admitManagerRun" | "cancelManagerRun" | "revokeManagerRun" | "issueManagerRunAttempt"> {
   const { server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection } = deps;
+  const resolveRouting = pluginChannelStateResolver(recordsJsm, space, refuseIfFenced);
+  const channelReadOf = (evidence: Parameters<typeof snapshotRunChannelRead>[2], caller: Parameters<typeof snapshotRunChannelRead>[3]) =>
+    snapshotRunChannelRead(opts.dir, space, evidence, caller, resolveRouting);
   return {
     scanManagerGoalIndex: async (holder) => {
       refuseIfFenced();
@@ -90,6 +94,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
         observeManagerGate: observeLegacyManagerGate, issued: session.store, sourceIsLive: composedSourceIsLive(session),
         takeObserved: takeObservedRunRequest,
         delegationOf: ledgerDelegation,
+        channelReadOf,
         recordParentAdmission: (admission, caller) => recordIssuedParentAdmission(opts.dir, space, "run", runParentAdmissionKey(admission), caller),
         registeredCommand: async (instanceId, registrationRevision, command) => {
           const registered = remoteManagerSurface(await registeredManagerCluster(owner, instanceId, { registrationRevision }))[command];
@@ -131,6 +136,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
             sourceIsLive: composedSourceIsLive(session),
             takeObserved: takeObservedRunRequest,
             delegationOf: ledgerDelegation,
+            channelReadOf,
             recordParentAdmission: (admission, caller) => recordIssuedParentAdmission(opts.dir, space, "run", runParentAdmissionKey(admission), caller),
             admissions: await new Kvm(admitterNc).open(admissionBucket(space)),
           });
