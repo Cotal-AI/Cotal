@@ -8,15 +8,22 @@
  * records each native call and a control relay that refuses every frame, as a unit refuses a peer it
  * cannot attest. No systemd, no process is started.
  *
+ * The last part is a person's stop of the service, which ends the retained Managers too. Each step needs the
+ * system's confirmation that this is the recorded Manager, one Manager never keeps the others running, and the
+ * stop returns only when nothing it started is still at work.
+ *
  * Run: pnpm smoke:manager-refused-prepare
  */
 import assertBase from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+import { spaceSegment } from "@cotal-ai/workspace";
 import { hostedManagerChildren } from "../daemon/manager-children.js";
 import { ManagerUnit } from "../daemon/manager-unit.js";
+import { endIndependentManagers } from "../daemon/manager-unit-offline.js";
 import type { Live } from "../daemon/manager.js";
 
 const counted = countedAssert(assertBase);
@@ -76,6 +83,66 @@ function fixture() {
     assert.deepEqual(f.frames, []);
     console.log("PASS positive control: the stop barrier stops a unit without its socket");
   } finally { f.done(); }
+}
+
+/** `confirmed` is how many times the system confirms the Manager before it stops doing so. */
+function retained({ confirmed = Infinity, stop, signalEnds = true, unreadable = false }: { confirmed?: number; stop: "ends" | "waits" | "fails" | "fails later"; signalEnds?: boolean; unreadable?: boolean }) {
+  const events: string[] = [];
+  let alive = true;
+  const host = {
+    alive: () => { if (unreadable) throw new Error("Could not verify hosted Manager process lifetime"); return alive; },
+    verify: async () => { events.push("verify"); if (confirmed-- <= 0) throw new Error("the system did not confirm this Manager"); return "0123456789abcdef0123456789abcdef"; },
+    signal: async () => { events.push("signal"); if (signalEnds) alive = false; },
+    stop: async () => {
+      events.push("stop");
+      if (stop === "fails") throw new Error("the system could not stop it");
+      if (stop === "fails later") { await delay(80); events.push("stop settled"); throw new Error("the system could not stop it"); }
+      if (stop === "waits") { while (alive) await delay(5); await delay(40); }
+      alive = false;
+      events.push("stop settled");
+    },
+    readRecord: () => { throw new Error("no exit record"); },
+  };
+  const unit = new ManagerUnit(host as never, { file: "-", identity: "-", socket: "-", unit: "cotal-manager-stop-test.service" },
+    { v: 1, nonce: "a".repeat(64), version: "0.0.0" }, { pid: 4242, birth: "b", launch: "l" }, async () => ({ ok: true }));
+  return { events, unit, alive: () => alive };
+}
+for (const [what, options, ended, expected] of [
+  ["a Manager that stops when asked is not ended by force", { stop: "ends" }, true, ["verify", "stop", "stop settled"]],
+  ["a Manager that does not stop in time is ended through its system, and the stop still in progress settles first", { stop: "waits" }, true, ["verify", "stop", "verify", "signal", "stop settled"]],
+  ["a Manager whose ordinary stop fails is ended through its system", { stop: "fails" }, true, ["verify", "stop", "verify", "signal"]],
+  ["a process that the system does not confirm is neither stopped nor ended", { stop: "ends", confirmed: 0 }, false, ["verify", "verify"]],
+  ["a Manager that the system no longer confirms by then is not ended by force", { stop: "fails later", confirmed: 1 }, false, ["verify", "stop", "verify", "stop settled", "verify"]],
+  ["a process whose lifetime cannot be read is not touched", { stop: "ends", unreadable: true }, false, []],
+] as const) {
+  const f = retained(options);
+  try {
+    if (ended) await f.unit.stopOrEnd(30);
+    else await assert.rejects(f.unit.stopOrEnd(30));
+    assert.deepEqual(f.events, expected, what);
+    assert.equal(f.alive(), !ended, what);
+    await delay(60);
+    assert.deepEqual(f.events, expected, `${what}: nothing happens after it returned`);
+    console.log(`PASS ${what}`);
+  } finally { f.unit.release(); }
+}
+{
+  const home = mkdtempSync(join(tmpdir(), "end-managers-"));
+  try {
+    for (const space of ["unreadable", "unconfirmed", "slow", "gone"]) mkdirSync(join(home, "daemon", spaceSegment(space)), { recursive: true, mode: 0o700 });
+    const events: string[] = [];
+    const left = await endIndependentManagers({} as never, home, 30, async (_home, space) => {
+      if (space === "unreadable") throw new Error("Invalid hosted Manager unit record");
+      if (space === "gone") return undefined;
+      return {
+        async stopOrEnd() { if (space === "unconfirmed") throw new Error("the system did not confirm this Manager"); await delay(80); events.push(`${space} ended`); },
+        release() { events.push(`${space} released`); },
+      };
+    });
+    assert.deepEqual([...left].sort(), ["unconfirmed", "unreadable"], "only the spaces that are not confirmed are returned");
+    assert.deepEqual(events, ["unconfirmed released", "slow ended", "slow released"], "every other Manager has ended before the stop returns");
+    console.log("PASS a Manager that cannot be read or confirmed does not keep the others running");
+  } finally { rmSync(home, { recursive: true, force: true }); }
 }
 
 emitSentinel({ passed: counted.cells(), failed: 0 });
