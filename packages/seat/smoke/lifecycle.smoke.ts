@@ -386,6 +386,44 @@ try {
   }
 
   {
+    // More output than one protocol frame carries, in characters that an even part length would cut in half.
+    const text = `x${"\u{1f642}".repeat(1_800_000)}`;
+    const want = Buffer.from(`${text}\r\nBIG_MARK=1\r\n`);
+    const rounds: Array<{ exited: boolean; length: number; whole: boolean }> = [];
+    for (const exits of [true, false]) {
+      const rec = launchSeat({
+        root,
+        name: exits ? "big-exited" : "big-running",
+        spec: {
+          command: process.execPath,
+          args: ["-e", `process.stdout.write("x" + "\\u{1f642}".repeat(1_800_000) + "\\nBIG_MARK=1\\n", () => { ${exits ? "process.exit(3)" : `require("node:fs").writeFileSync(${JSON.stringify(join(root, "big-written"))}, ""); setInterval(() => {}, 1000)`} })`],
+          env: { PATH: process.env.PATH ?? "" },
+        },
+        cwd: process.cwd(),
+      });
+      await until(() => exits ? ["Z", "gone"].includes(state(rec.childPid)) : existsSync(join(root, "big-written")), 60_000);
+      const h = adoptSeatSync(rec);
+      handles.push(h);
+      const sess = h.attach();
+      const parts: Buffer[] = [];
+      let length = 0;
+      let exited = false;
+      sess.onData((b) => {
+        if (exited) return;
+        parts.push(b);
+        length += b.length;
+      });
+      sess.onExit(() => { exited = true; });
+      await until(() => exits ? exited : length >= want.length, 20_000);
+      rounds.push({ exited, length, whole: Buffer.concat(parts).equals(want) });
+      if (!exits) h.stop({ graceful: false });
+      await h.waitForExit();
+    }
+    check("a late attach gets output too long for one frame, before the exit", rounds[0]!.exited && rounds[0]!.whole, rounds);
+    check("a late attach to a running child gets output too long for one frame", !rounds[1]!.exited && rounds[1]!.whole, rounds);
+  }
+
+  {
     const leakRoot = makeSeatRoot("sl-");
     try {
       const here = dirname(fileURLToPath(import.meta.url));
