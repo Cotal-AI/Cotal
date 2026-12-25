@@ -320,7 +320,7 @@ export function daemonCommandCopy(op: string, home?: string, args: readonly (str
     : `${word[0]}${word[1].startsWith("-") ? "=" : " "}${shellArg(word[1])}`).join(" ");
 }
 
-export function cotalCommandCopy(op: string, args: readonly (string | readonly [string, string])[] = []): string {
+function cotalCommandCopy(op: string, args: readonly (string | readonly [string, string])[] = []): string {
   const words: (string | readonly [string, string])[] = ["cotal", op, ...args];
   return words.map(word => typeof word === "string" ? shellArg(word)
     : `${word[0]}${word[1].startsWith("-") ? "=" : " "}${shellArg(word[1])}`).join(" ");

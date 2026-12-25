@@ -969,11 +969,10 @@ Connect this computer to Cotal Cloud with `cotal daemon setup --cloud`, or use
 `cotal daemon setup --idp <url>` for another host. With no known provider, bare
 `cotal daemon setup` selects Cotal Cloud in a terminal or a pipe and prints how to choose another host. `--no-browser` keeps approval in the terminal.
 When no daemon service is installed, account setup without `--space` waits for any required device
-approval before it installs or starts the service. `cotal daemon setup --space <s> --idp <url>` does
-the same when this computer has no saved sign-in that could serve the space: none at that provider,
-or, for a space with no registration here, none at all. Cancelled or expired approval
-then leaves no new service, and you can run the same command again. With `--no-manager`, or for a space
-registered with another provider, setup installs the service first. With `--no-input`, setup uses a saved sign-in. If a
+approval before it installs or starts the service. Cancelled or expired approval leaves no new
+service, and you can run the same command again. Setup with `--space` installs the service first and
+signs in through it. If that sign-in ends without a session, the refusal says that the service stays
+installed and running, and names the `cotal daemon uninstall` command that removes it. With `--no-input`, setup uses a saved sign-in. If a
 person must approve one, `daemon setup` and `daemon login` refuse with `AUTH_REQUIRED` before they
 ask the provider. Account setup keeps an existing service and
 registers the computer with your account without turning on a space. If sign-in fails, account
@@ -1370,9 +1369,8 @@ or report it as ready.
 `setup` validates its arguments, including the space name, before installing or starting the service
 or changing connector state. Space names use 1 to 64 letters, digits, underscores or hyphens.
 It makes a computer ready to launch agents from a space with one command. It installs the user
-service, discovers the space through the daemon-held sign-in, and asks the daemon to start the space's
-Manager. When it needs a device-code sign-in, it asks for that before the install on a computer without
-the service, in the cases listed above, and otherwise after it. Before starting it, the daemon reconciles stock
+service, discovers the space through the daemon-held sign-in, signs in by device code when needed,
+and asks the daemon to start the space's Manager. Before starting it, the daemon reconciles stock
 connectors in its own environment, allowing up to ten minutes for a cold home before starting the
 separate Manager readiness wait. If preparation fails, the refusal names the exit code or signal
 on one line. A timeout also names the reconciliation bound. The hosted Manager gets
@@ -1591,9 +1589,7 @@ sign-in refuses `AUTH_REQUIRED` (`NOT_SIGNED_IN`) and names the provider's login
 any registration.
 When a registered space needs sign-in, setup checks `--idp` against its pinned provider before
 starting device approval. A different provider refuses `USAGE_INVALID` (`IDP_MISMATCH`) and names
-the setup command with the pinned provider. If no sign-in accepts the pinned address, the refusal
-names the `space add` command that replaces the space's registration instead. This applies to both Manager and
-`--no-manager` setup.
+the setup command with the pinned provider. This applies to both Manager and `--no-manager` setup.
 An expired or revoked session rejected by the provider needs a new device sign-in, even when a
 cached session remains on disk. A provider outage or unusable response stops setup with
 `DEPENDENCY_UNAVAILABLE`, without asking for a new sign-in or reporting the session as valid.

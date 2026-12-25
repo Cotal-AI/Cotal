@@ -450,7 +450,7 @@ const ENVELOPE_KEYS = new Set(["v", "id", "op", "ack"]);
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 /** An attempt id is daemon-minted: 22 characters of base64url. */
 const ATTEMPT_PATTERN = /^[A-Za-z0-9_-]{22}$/;
-export const MAX_CLIENT_ID = 128;
+const MAX_CLIENT_ID = 128;
 /** A space name as it appears in a subject token. */
 export const SPACE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 

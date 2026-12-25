@@ -51,7 +51,7 @@ import { daemonCommandCopy, daemonEndpointFailure, daemonServiceRequirement, mis
 import { forgetHostedManagerIntents } from "./manager.js";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
-import { DISCONNECT_REVIEW_OLD_SERVICE, isDaemonSpaceName, MAX_CLIENT_ID, SPACE_PATTERN, type ServiceDisconnectReview } from "./protocol.js";
+import { DISCONNECT_REVIEW_OLD_SERVICE, isDaemonSpaceName, SPACE_PATTERN, type ServiceDisconnectReview } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
 import { stoppedMacDaemonFailure } from "./stopped-mac-daemon.js";
 import { readReceipt, unitReceiptFile } from "./install-receipt.js";
@@ -375,7 +375,7 @@ async function login(args: ParsedArgs): Promise<void> {
   if (chosen === undefined) return;
   const idp = normalizeIdpUrl(chosen.url);
   recordOperationContext({ target: { idp } });
-  checkClientId(values["client-id"]);
+  if (values["client-id"] !== undefined && !values["client-id"].trim()) throw new CommandFailure("refused", "USAGE_INVALID", "--client-id cannot be empty");
   const { paths } = resolveTarget(args);
   let reply;
   try {
@@ -676,12 +676,6 @@ function setupAutostartWarnings(paths: DaemonPaths, home: string | undefined, un
   return message ? [{ code: "TARGET_UNAVAILABLE", target, message }] : [];
 }
 
-/** The service refuses a client id beyond these bounds, and setup can sign in before a service is there to refuse. */
-function checkClientId(id: string | undefined): void {
-  if (id === undefined || (id.trim() && id.length <= MAX_CLIENT_ID)) return;
-  throw new CommandFailure("refused", "USAGE_INVALID", id.trim() ? `--client-id takes at most ${MAX_CLIENT_ID} characters` : "--client-id cannot be empty");
-}
-
 /** Connect a headless machine with one command: install, sign in, register, connect. */
 async function setupCommand(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
@@ -690,7 +684,7 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   if (!space && (values["no-manager"] || values.wait !== undefined)) throw new CommandFailure("refused", "USAGE_INVALID", "--no-manager and --wait require --space <s>");
   if (space && !SPACE_PATTERN.test(space)) throw new CommandFailure("refused", "USAGE_INVALID", "space must be 1-64 characters of [A-Za-z0-9_-]", { native: { code: "BAD_FIELD" } });
   if (args.values.cloud && values.idp !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "--cloud and --idp cannot be combined");
-  checkClientId(values["client-id"]);
+  if (values["client-id"] !== undefined && !values["client-id"].trim()) throw new CommandFailure("refused", "USAGE_INVALID", "--client-id cannot be empty");
   const waitSeconds = values.wait === undefined ? 900 : Number(values.wait);
   if (values.wait?.trim() === "" || !Number.isInteger(waitSeconds) || waitSeconds < 0 || waitSeconds > 86400) throw new CommandFailure("refused", "USAGE_INVALID", "--wait takes whole seconds from 0 to 86400", { remedy: "omit --wait to set up a Manager, or use --no-manager with --wait <seconds> to wait for machine approval" });
   if (values.wait !== undefined && values["no-manager"] !== true) throw new CommandFailure("refused", "USAGE_INVALID", "--wait requires --no-manager; Manager setup never waits for machine approval");

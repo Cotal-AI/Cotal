@@ -6,7 +6,6 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rea
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { saveIdpSession } from "@cotal-ai/auth";
 import { peerCredentials } from "@cotal-ai/seat";
 import { killAndAwaitExit, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { filterDesktopApplicationPath, windowsApplicationPath } from "../daemon/desktop-path.js";
@@ -644,9 +643,6 @@ try {
 // Setup-path non-answer gets the 60-second app wording and attempt-scoped refusal, while an answering
 // daemon on an older version does not carry NOT_ANSWERING. Both run over the real 60-second window.
 const setupNonAnswerTarget = isolated("setup-not-answering", true);
-const setupIdp = "https://cotal.cloud/api/auth";
-// Setup of a space with no saved sign-in asks for the approval before it installs. With one, the install comes first.
-saveIdpSession(join(setupNonAnswerTarget.dir, "cotal"), setupIdp, { token: "desktop-install-smoke", expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "desktop-install-smoke-user" });
 const setupHeld = excludeLifetime(join(setupNonAnswerTarget.dir, "cotal", "daemon", "daemon.lock"));
 const oldDaemon = await serveDaemon({
   paths: daemonPaths(control.env, join(control.dir, "cotal")),
@@ -656,8 +652,8 @@ const oldDaemon = await serveDaemon({
 try {
   const setupStarted = Date.now();
   const [setupTimedOut, oldVersionReply] = await Promise.all([
-    request(setupNonAnswerTarget, { op: "setup", space: "team", idp: setupIdp }, 90_000),
-    request(control, { op: "setup", space: "team", idp: setupIdp }, 90_000),
+    request(setupNonAnswerTarget, { op: "setup", space: "team", idp: "https://cotal.cloud/api/auth" }, 90_000),
+    request(control, { op: "setup", space: "team", idp: "https://cotal.cloud/api/auth" }, 90_000),
   ]);
   assert.ok(Date.now() - setupStarted >= 60_000, "real 60s setup readiness window elapsed");
   checkInstallation(setupNonAnswerTarget);

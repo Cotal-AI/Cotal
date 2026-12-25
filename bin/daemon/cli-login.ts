@@ -54,11 +54,9 @@ export async function loginFromCli(opts: LoginOptions) {
 }
 
 /** With no service yet, approve into the same session directory the daemon will use. */
-export async function loginBeforeInstall({ signal: stop, ...opts }: LoginOptions, sessionDir: string) {
+export async function loginBeforeInstall(opts: Omit<LoginOptions, "signal">, sessionDir: string) {
   refuseSignInWithoutInput();
   return withLoginSignals(async signal => {
-    const abandoned = () => new CommandFailure("refused", "USAGE_INVALID", "stopped before the approval prompt; no sign-in was saved", { selfContained: true, native: { code: "ABANDONED" } });
-    if (signal.aborted) throw abandoned();
     const login = createLoginCoordinator({ sessionDir });
     let prompted = false;
     const cancel = () => { void login.close(); };
@@ -66,9 +64,11 @@ export async function loginBeforeInstall({ signal: stop, ...opts }: LoginOptions
     signal.addEventListener("abort", cancel, { once: true });
     try {
       const result = await attempt.settled;
-      if (result.outcome === "cancelled" && !prompted) throw abandoned();
+      if (result.outcome === "cancelled" && !prompted) {
+        throw new CommandFailure("refused", "USAGE_INVALID", "stopped before the approval prompt; no sign-in was saved", { selfContained: true, native: { code: "ABANDONED" } });
+      }
       return completedLogin(result);
     }
     finally { signal.removeEventListener("abort", cancel); }
-  }, stop);
+  });
 }
