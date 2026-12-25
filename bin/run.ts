@@ -14,6 +14,7 @@
  */
 import { registry, type ExtensionRef } from "@cotal-ai/core";
 import { handOverStartupInterrupt, releaseStartupInterrupt } from "./startup-interrupt.js";
+import { flushCliModuleCache } from "./module-cache.js";
 
 // Each surface self-registers when imported. The whole CLI imports them one after another in this
 // order, which is the order the root's static imports evaluated them in; display order is still a
@@ -111,7 +112,11 @@ await runCli(registry, argv, {
     // Handle a closed pipe or a failed file write before any command emits output.
     process.stdout.on("error", stdoutError);
     completeFileWrites();
+    // The selected surfaces are loaded. Remember them before the command surface loads, in case
+    // that load is what the deadline kills.
+    flushCliModuleCache();
   },
+  modulesLoaded: () => flushCliModuleCache(),
   startupNotice: { release: releaseStartupInterrupt, handOver: handOverStartupInterrupt },
 });
 
