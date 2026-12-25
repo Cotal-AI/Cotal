@@ -196,11 +196,13 @@ async function endNatively(paths: DaemonPaths, service: NativeService | undefine
 /** Stop the recorded service because a person asked for it. This does not depend on what the service answers, on its agents or on
  *  another change that is still running: a service that does not end by itself in time has its process ended. It refuses only when
  *  the service registered with the system is not the recorded one. The installation, the sign-in and the spaces stay, and
- *  `cotal daemon start` turns automatic start back on. An update never uses this. */
-export async function stopInstalled(paths: DaemonPaths, daemonHome: string | undefined, serviceOverride?: NativeService): Promise<StoppedService> {
-  const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"), { waitMs: STOP_LOCK_WAIT_MS }).catch(() => undefined);
+ *  `cotal daemon start` turns automatic start back on. An update never uses this. `allowed` may still refuse before anything changes.
+ *  `locked` is a caller that holds the service lock already. */
+export async function stopInstalled(paths: DaemonPaths, daemonHome: string | undefined, serviceOverride?: NativeService, allowed?: () => void, locked = false): Promise<StoppedService> {
+  const lock = locked ? undefined : await acquireLockAsync(join(paths.state, "service-repair.lock"), { waitMs: STOP_LOCK_WAIT_MS }).catch(() => undefined);
   try {
     const recorded = serviceToStop(paths, daemonHome);
+    allowed?.();
     const { receipt, plan } = recorded;
     const service = serviceOverride ?? recorded.service;
     let autostart = turnOffAutostart(service, receipt);

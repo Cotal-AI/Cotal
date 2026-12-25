@@ -117,13 +117,13 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
     });
   } catch (error) {
     if (error instanceof MissingRegisteredServiceIdentity) return { outcome: "local-state-error", space,
-      message: "This computer's registration in this space was lost. Repair registers it again.",
-      remedy: `Choose Repair for this space in the app, or run ${codeSpan(daemonCommandCopy("repair", home))}.` };
+      message: "This computer's registration in this space was lost. Cotal can register it again.",
+      remedy: `Choose Register again on this space in the app, or run ${codeSpan(daemonCommandCopy("repair", home))}.` };
     observe?.(error, join(daemonIdentityFile(space, home), ".."));
     if (isDiskFull(error)) return { outcome: "local-state-error", space, message: diskFullRefusal("connect-check").message };
     try {
       if (serviceIdentityRepairState(space, home)?.kind === "damaged") return { outcome: "local-state-error", space, reason: "saved-service-identity",
-        message: "This computer's saved registration for this space can't be used. Repair registers it again." };
+        message: "This computer's saved registration for this space can't be used. Cotal can register it again." };
     } catch { /* The daemon could not establish that the saved identity can be repaired. */ }
     return { outcome: "local-state-error", space, reason: "saved-service-request",
       message: "Cotal couldn't read this computer's earlier registration request for this space, so it can't safely make a new one." };

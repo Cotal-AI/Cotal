@@ -41,7 +41,7 @@ for (const [state, text] of [
 });
 
 // B: the updater's own record that the new service was started and never answered. The window keys on its two fields, never on text.
-const NOT_CONFIRMED = "Cotal 0.198.0 is installed, but its background service has not answered. Repair starts it.";
+const NOT_CONFIRMED = "Cotal 0.198.0 is installed, but its background service has not answered.";
 const unconfirmed: AppUpdateReceipt = { ...installed, outcome: "started-unconfirmed", code: 23 };
 const answering = { state: "ready", version: "0.198.0", agents: [], managers: [] };
 

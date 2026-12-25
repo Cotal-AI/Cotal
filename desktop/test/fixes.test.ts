@@ -1,0 +1,448 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { applyRequest, cardOnHome, consents, findings, planButton, planButtons, planOutcome, planQuestion, readPlan, readSteps, type PlanStep } from "../src/fixes-model.ts";
+import { account, connected, host, refused, settle, started, working } from "./stage.ts";
+
+const DIGEST = "a".repeat(64);
+const step = (more: Partial<PlanStep> = {}): PlanStep => ({ step: "service-running", outcome: "fix", found: "The background service is stopped.", ...more });
+const plan = (...steps: PlanStep[]) => ({ digest: DIGEST, steps });
+const FILE = { path: "session", kind: "file", from: "0000", to: "0600" };
+/** The answer to a change that went through, with nothing left when Cotal looked again. */
+const applied = (...steps: PlanStep[]) => ({ steps, repaired: true, remaining: [] });
+
+test("a check is trusted only when all of it has a known shape", () => {
+  assert.deepEqual(readPlan(plan(step())).steps, [step()]);
+  for (const value of [{}, { digest: "abc", steps: [] }, { digest: DIGEST }, plan(step({ outcome: "maybe" as never })), plan(null as never), plan(step({ found: 3 as never })),
+    ...[{ consent: "everything" }, { spaces: "acme" }, { spaces: [3] }, { agents: [{ space: "acme", name: "writer" }] }, { agents: "writer" }, { owner: "cli" }, { owner: { kind: "other" } }, { action: "burn" }, { afterRemoval: "later" }, { disconnected: false }, { change: 3 }, { space: null }].map(more => plan(step(more as never)))])
+    assert.throws(() => readPlan(value as never), /unsupported check/, JSON.stringify(value));
+  assert.equal(readPlan(plan({ ...step(), other: 3 } as never)).steps.length, 1, "what the window doesn't read may be anything");
+});
+
+test("a change to a file's access is shown only with a whole target, and never on Windows", () => {
+  const files = step({ step: "sign-out-cleanup", consent: "fix-file-access", access: FILE as never });
+  assert.throws(() => readSteps([files], "win32"), /unsupported file access step/);
+  assert.throws(() => readSteps([{ ...files, access: { path: 3 } }], "linux"), /unsupported file access step/);
+  assert.throws(() => readSteps([{ ...step(), access: FILE }], "linux"), /unsupported file access step/, "another step can't carry one along");
+});
+
+test("the one button names the change it makes", () => {
+  const cases: [PlanStep[], string | undefined, string | undefined][] = [
+    [[step({ consent: "takeover", owner: { kind: "cli" } })], "Use this app", "apply"],
+    [[step({ consent: "takeover", resumesMove: true })], "Finish the move", "apply"],
+    [[step({ consent: "start-stopped" })], "Start background service", "apply"],
+    [[step({ step: "space", consent: "remove-old-registration" })], "Remove old registration", "apply"],
+    [[step({ step: "space", consent: "remove-old-registration", finishDisconnect: true })], "Finish removing", "apply"],
+    [[step({ step: "space", consent: "replace-service-registration" })], "Register again", "apply"],
+    [[step()], "Restart background service", "apply"],
+    [[step({ step: "space-reconnect" })], "Try again", "apply"],
+    [[step({ step: "spaces" })], "Start spaces", "apply"],
+    [[step({ step: "connectors" })], "Set up agent apps again", "apply"],
+    [[step({ step: "sign-out-cleanup" })], "Finish signing out", "apply"],
+    [[step({ step: "service-owner", found: "The background service isn't set up." })], "Set up background service", "apply"],
+    [[step({ step: "service-owner", found: "Cotal's record of it is damaged." })], "Restore the service record", "apply"],
+    [[step({ step: "account", outcome: "needs-you", found: "You are signed out." })], "Sign in", "sign-in"],
+    [[step({ outcome: "cannot", action: "update", found: "This version can't." })], "Check for updates", "update"],
+    [[step({ outcome: "cannot", action: "reinstall", found: "Files are missing." })], "Download installer", "reinstall"],
+    [[step({ outcome: "cannot", action: "move", found: "This copy runs from a disk image." })], "Move to Applications", "move"],
+    [[step({ outcome: "cannot", found: "Another program is in the way." })], undefined, undefined],
+    [[step({ outcome: "ok", found: "It runs." })], undefined, undefined],
+  ];
+  for (const [steps, label, act] of cases) {
+    const button = planButton(plan(...steps));
+    assert.deepEqual([button?.label, button?.act], [label, act], label ?? steps[0]!.found);
+    assert.doesNotMatch(button?.label ?? "", /repair/i);
+  }
+});
+
+test("everything that only the person can do has a button of its own", () => {
+  const signedOut = (space?: string) => step({ step: "account", outcome: "needs-you", found: "You are signed out.", ...(space ? { space } : {}) }), cannot = (action: "update" | "reinstall") => step({ outcome: "cannot", action, found: "No." });
+  const shown = (...steps: PlanStep[]) => planButtons(plan(...steps)).map(({ act, label, provider }) => [act, label, ...provider ? [provider] : []]);
+  assert.deepEqual(shown(step({ consent: "start-stopped" }), signedOut("https://one.example/api/auth"), signedOut("https://two.example/api/auth"), cannot("update"), cannot("update"), cannot("reinstall")), [
+    ["apply", "Start background service"], ["sign-in", "Sign in to one.example", "https://one.example/api/auth"], ["sign-in", "Sign in to two.example", "https://two.example/api/auth"], ["update", "Check for updates"], ["reinstall", "Download installer"]]);
+  assert.deepEqual(shown(signedOut("https://one.example/api/auth")), [["sign-in", "Sign in", "https://one.example/api/auth"]], "one account needs no name");
+  assert.deepEqual(shown(step({ outcome: "ok" })), []);
+});
+
+test("only what somebody has to act on is said, and once", () => {
+  assert.deepEqual(findings([step(), step(), step({ outcome: "ok", found: "Fine." }), step({ outcome: "unchecked", found: "Not looked at." }), step({ outcome: "cannot", found: "No." })]), ["The background service is stopped.", "No."]);
+});
+
+test("moving the service to this app says which agents stop", () => {
+  const takeover = (more: Partial<PlanStep>) => planQuestion(plan(step({ consent: "takeover", owner: { kind: "cli" }, ...more })))?.[0];
+  const writer = { space: "acme", name: "writer", application: "Claude Code" };
+  assert.equal(takeover({ keepsAgents: true }), undefined, "nothing stops, so nothing is asked");
+  assert.equal(takeover({ agents: [] })?.text, "The background service is now run by a command-line install of Cotal. This moves it to this app. Your spaces and sign-in stay as they are.");
+  assert.deepEqual(takeover({ agents: [writer] })?.items, ["writer (Claude Code) in acme"]);
+  assert.match(takeover({ agents: [writer] })!.text, /This agent stops and doesn't start again by itself:$/);
+  assert.match(takeover({ agents: [writer, writer] })!.text, /These 2 agents stop/);
+  assert.match(takeover({ agentsUnknown: true })!.text, /could not list the agents it runs, so any it runs stop/);
+});
+
+const stale = (space: string) => step({ step: "stale-registration", consent: "remove-old-registration", space, found: `An old copy of this computer's agent host is still registered in ${space}.`, change: "Remove the old registration and start the agent host again." });
+const lost = (space: string) => step({ step: "service-registration", consent: "replace-service-registration", space, found: `This computer needs a new registration in ${space}.`, change: "Close the old request and send a new one." });
+const unsaved = (space: string) => step({ step: "space-reconnect", space, found: `Reconnecting to ${space} wasn't saved.`, change: "Save it again." });
+
+test("a plan that makes more than one change shows them all, each with its space, and never under the name of the first", () => {
+  const mixed = plan(step({ outcome: "ok", found: "It runs." }), stale("acme"), lost("lab"), step({ step: "spaces", spaces: ["launch", "acme"], found: "2 spaces have stopped on this computer.", change: "Start those spaces again." }));
+  assert.deepEqual(planButton(mixed), { act: "apply", label: "Review changes", doing: "Making the changes…", confirm: "Make these changes" });
+  assert.deepEqual(planQuestion(mixed, { name: space => space.toUpperCase() }), [{ text: "This makes 3 changes:", items: [
+    "ACME: Remove the old registration and start the agent host again.", "LAB: Close the old request and send a new one.", "LAUNCH, ACME: Start those spaces again."] }]);
+  const alike = plan(stale("acme"), stale("lab"));
+  assert.equal(planButton(alike)?.label, "Remove old registration", "changes of one kind keep their name");
+  assert.equal(planQuestion(alike)?.[0]?.items?.length, 2, "and are listed all the same");
+  const moved = planQuestion(plan(step({ consent: "takeover", change: "Use this app for the background service. 1 agent stops.", agents: [{ space: "acme", name: "writer", application: "Codex" }] }), stale("lab")))!;
+  assert.deepEqual([moved[0]!.items?.length, moved[1]!.items], [2, ["writer (Codex) in acme"]], "with the agents it stops after them");
+});
+
+test("one change asks nothing only when the button that was pressed is named after it", () => {
+  assert.equal(planQuestion(plan(unsaved("acme"))), undefined);
+  assert.equal(planQuestion(plan(unsaved("acme")), { pressed: "Try again" }), undefined);
+  assert.deepEqual(planQuestion(plan(stale("acme")), { pressed: "Try again" }), [{ text: "Cotal checked again, and this is what it would do now:", items: ["acme: Remove the old registration and start the agent host again."] }]);
+  assert.equal(planQuestion(plan(step({ outcome: "cannot" })), { pressed: "Try again" }), undefined, "there is nothing to say yes to");
+});
+
+test("a change that does more than its button can say is told in full first, also when that button was pressed", () => {
+  const cases: [PlanStep, string, string | undefined][] = [
+    [lost("acme"), "Register again", "acme: Close the old request and send a new one."],
+    [stale("acme"), "Remove old registration", "acme: Remove the old registration and start the agent host again."],
+    [step({ consent: "takeover", resumesMove: true, change: "Finish that move, or put the earlier service back." }), "Finish the move", "Finish that move, or put the earlier service back."],
+    [{ ...stale("acme"), finishDisconnect: true }, "Finish removing", undefined],
+    [step({ consent: "start-stopped", change: "Start it." }), "Start background service", undefined],
+  ];
+  for (const [found, pressed, text] of cases) assert.deepEqual([planButton(plan(found))?.label, planQuestion(plan(found), { pressed })], [pressed, text === undefined ? undefined : [{ text }]]);
+  assert.equal(cases.length, 5);
+});
+
+test("what was found says which space it is about", () => {
+  const damaged = { ...lost("acme"), found: "This computer's registration in this space is damaged." };
+  assert.deepEqual(findings([stale("acme"), damaged, step()], space => space.toUpperCase()), [stale("acme").found, "ACME: This computer's registration in this space is damaged.", "The background service is stopped."]);
+});
+
+test("the request says yes to each kind of change once, and to nothing that wasn't shown", () => {
+  const read = plan(step({ consent: "start-stopped" }), step({ consent: "start-stopped" }), step({ outcome: "ok", consent: "takeover" }));
+  assert.deepEqual(consents(read), ["start-stopped"]);
+  assert.deepEqual(applyRequest(read, "acme"), { op: "repair-apply", digest: DIGEST, consent: ["start-stopped"], space: "acme" });
+});
+
+test("a step that failed says why", () => {
+  const failure = (more: Partial<PlanStep>) => planOutcome(applied(step(more))).failed;
+  assert.equal(failure({ changed: "Started." }), undefined);
+  assert.equal(failure({ failed: "It did not start." }), "It did not start.");
+  assert.equal(failure({ failed: "Cotal couldn't finish this step.", detail: "the space refused it\nat x.js:3" }), "Cotal couldn't finish this step. The space refused it.", "in the service's words where it has some");
+  assert.equal(failure({ failed: "Cotal couldn't finish this step.", detail: "run `cotal daemon status`" }), "Cotal couldn't finish this step.");
+  assert.equal(failure({ failed: "x", failureReason: "still-running" }), "The old agent host is still running, so Cotal left its registration in place.");
+  const unfinished = { failed: "x", failureReason: "unfinished", space: "acme" } as const;
+  assert.equal(failure({ ...unfinished, disconnected: true, afterRemoval: "disconnect" }), "Cotal removed the old registration in acme, but couldn't finish disconnecting the space.");
+  assert.equal(failure({ ...unfinished, afterRemoval: "start", detail: "no agent app is ready" }), "Cotal removed the old registration in acme, but its agent host didn't start again. No agent app is ready.");
+  assert.equal(failure({ ...unfinished, disconnected: true }), "Cotal couldn't finish disconnecting acme, so its old registration may still be there.", "nothing is called removed unless the service says so");
+});
+
+test("the end of a change says what was done, what stopped it, what is left, and whether anyone could look again", () => {
+  const started = step({ changed: "Started the background service." }), files = step({ step: "sign-out-cleanup", consent: "fix-file-access", access: FILE as never, failed: "Cotal couldn't change that file." });
+  assert.deepEqual(planOutcome(applied(started)), { done: ["Started the background service."], unchecked: false, more: false, yours: [] });
+  assert.deepEqual(planOutcome({ steps: [started, { ...lost("acme"), failed: "The space refused it." }], repaired: false, remaining: [lost("acme")] }), { done: ["Started the background service."], failed: "The space refused it.", unchecked: false, more: true, yours: [] }, "what was done before the failure still counts");
+  assert.deepEqual(planOutcome({ steps: [started], repaired: false }), { done: ["Started the background service."], unchecked: true, more: false, yours: [] }, "no second look is not the same as nothing left");
+  assert.deepEqual(planOutcome({ ...applied(started), waiting: true }).done, ["Started the background service.", "Some of your spaces are still starting."]);
+  assert.equal(planOutcome({ steps: [files], repaired: false, remaining: [files] }).failed, "Cotal couldn't change that file.", "also where files were opened");
+  assert.deepEqual(planOutcome({ steps: [{ ...unsaved("acme"), changed: "Saved." }], repaired: false, remaining: [unsaved("acme")] }), { done: [], unchecked: false, more: true, yours: [] }, "a change that didn't hold is not called done");
+  const started2 = (...spaces: string[]) => step({ step: "spaces", spaces, found: "2 spaces have stopped.", changed: "Started them." });
+  assert.deepEqual([planOutcome({ steps: [started2("lab", "acme")], repaired: false, remaining: [started2("acme", "lab")] }).done, planOutcome({ steps: [started2("lab")], repaired: false, remaining: [started2("acme")] }).done], [[], ["Started them."]], "what is left counts for the spaces it names");
+  const owner = step({ step: "service-registration", space: "acme", outcome: "needs-you", found: "The space owner in acme must allow this computer." });
+  assert.deepEqual(planOutcome({ steps: [started], repaired: false, remaining: [owner] }), { done: ["Started the background service."], unchecked: false, more: false, yours: [owner.found] }, "what only the person can settle isn't passed over");
+  for (const steps of [[{ ...started, changed: 3 }], [{ step: "x" }], [null]]) assert.throws(() => planOutcome({ steps, repaired: true, remaining: [] }), (error: { code?: string }) => error.code === "OPERATION_UNKNOWN", "an answer nobody can read is not a clean end");
+});
+
+// In the window -------------------------------------------------------------------------------------------------------------------------------
+
+test("when the service is in trouble the window looks once by itself and changes nothing", async context => {
+  const it = await started(context, refused("LOCK_HELD", { message: "Its lock is held." }), it => { it.replies["repair-plan"] = plan(step()); });
+  assert.deepEqual(it.sent("repair-plan"), [{ op: "repair-plan" }]);
+  assert.deepEqual([it.app.fixes.of()?.found, it.app.fixes.of()?.button?.label], [["The background service is stopped."], "Restart background service"]);
+  await it.app.service.read();
+  await settle();
+  assert.equal(it.sent("repair-plan").length, 1, "the same trouble is looked into once");
+  assert.deepEqual(it.sent("repair-apply"), []);
+});
+
+test("the button sends the plan it was read from, shows its progress, and looks again", async context => {
+  const it = await started(context, refused("LOCK_HELD"), it => { it.replies["repair-plan"] = plan(step({ consent: "start-stopped" })); });
+  it.replies["repair-apply"] = undefined;
+  void it.app.fixes.choose();
+  await settle();
+  assert.deepEqual(it.sent("repair-apply"), [{ op: "repair-apply", digest: DIGEST, consent: ["start-stopped"] }]);
+  it.last("repair-apply").tell({ event: "repair-progress", line: "Starting it." });
+  it.last("repair-apply").tell({ event: "repair-progress", line: "Run `cotal daemon start`." });
+  assert.equal(it.app.operations.of("fix")?.line, "Starting it.", "a line for a terminal is not shown");
+  it.status = working();
+  it.replies["repair-plan"] = plan();
+  it.last("repair-apply").answer(applied(step({ changed: "Started." })));
+  await settle();
+  assert.deepEqual([it.state("fix"), it.app.fixes.of(), it.app.service.get().phase, it.app.window.get().notices.map(({ text }) => text)], [undefined, undefined, "ready", ["Started."]]);
+});
+
+test("a change that went only partway says what was done and what wasn't, and one nobody could check after it is not called finished", async context => {
+  const it = await started(context, refused("LOCK_HELD"), it => { it.replies["repair-plan"] = plan(step(), step({ step: "spaces", spaces: ["acme"], found: "1 space has stopped.", change: "Start it again." })); }), message = () => (it.app.operations.of("fix")?.error as Error | undefined)?.message;
+  it.replies["repair-apply"] = { steps: [step({ changed: "Started the background service." }), step({ step: "spaces", failed: "Acme didn't start." })], repaired: false, remaining: [step({ step: "spaces", spaces: ["acme"] })] };
+  await it.app.fixes.choose();
+  await it.app.fixes.choose();
+  assert.deepEqual([it.state("fix"), message()], ["failed", "Started the background service. The next step didn't finish. Acme didn't start."]);
+  it.replies["repair-apply"] = { steps: [step({ changed: "Started the background service." })], repaired: false };
+  await it.app.fixes.choose();
+  await it.app.fixes.choose();
+  assert.deepEqual([it.state("fix"), (it.app.operations.of("fix")?.error as { code?: string }).code, message()], ["failed", "OPERATION_UNKNOWN", "Started the background service. Cotal couldn't check this computer again, so it can't tell whether that was all."]);
+  const sent = it.sent("repair-apply").length;
+  it.app.operations.again("fix");
+  await settle();
+  assert.deepEqual([it.sent("repair-apply").length, it.state("fix")], [sent, undefined], "its button only looks");
+});
+
+test("a look that fails is tried again by itself, and is offered on the page once that doesn't help", async context => {
+  const it = await started(context, refused("LOCK_HELD"), it => { it.replies["repair-plan"] = refused("OPERATION_FAILED"); }), { fixes } = it.app;
+  assert.deepEqual([it.sent("repair-plan").length, fixes.get().unread], [1, undefined]);
+  for (let i = 0; i < 3; i++) await it.pass(10_000);
+  assert.deepEqual([it.sent("repair-plan").length, fixes.get().unread !== undefined], [4, true]);
+  await it.pass(60_000);
+  assert.equal(it.sent("repair-plan").length, 4, "it stops trying");
+  it.replies["repair-plan"] = plan(step());
+  await fixes.check();
+  assert.deepEqual([fixes.get().unread, fixes.of()?.button?.label], [undefined, "Restart background service"], "the button on the page looks once more");
+});
+
+test("a service that answers is looked at once too, so what an earlier move or sign-out left behind is found", async context => {
+  const it = await started(context, working(), it => { it.replies["repair-plan"] = plan(step({ step: "sign-out-cleanup", found: "An earlier sign-out left files behind.", change: "Finish it." })); });
+  assert.deepEqual([it.sent("repair-plan").length, it.app.fixes.of()?.button?.label], [1, "Finish signing out"]);
+  await it.say(working());
+  await it.pass(5 * 60_000);
+  assert.equal(it.sent("repair-plan").length, 1, "and not again while nothing changes");
+});
+
+test("a change that ends agents asks first, and Not now keeps the button", async context => {
+  const it = await started(context, refused("CONFLICT", { native: { code: "ANOTHER_INSTALLATION" } }), it => {
+    it.replies["repair-plan"] = plan(step({ consent: "takeover", owner: { kind: "cli" }, agents: [{ space: "acme", name: "writer", application: "Claude Code" }] }));
+  });
+  await it.app.fixes.choose();
+  assert.equal(it.app.fixes.of()?.asking, true);
+  assert.deepEqual(it.sent("repair-apply"), []);
+  it.app.fixes.dismiss();
+  assert.deepEqual([it.app.fixes.of()?.asking, it.app.fixes.of()?.button?.label], [false, "Use this app"]);
+  it.replies["repair-apply"] = applied();
+  await it.app.fixes.choose();
+  await it.app.fixes.choose();
+  assert.equal(it.sent("repair-apply").length, 1);
+});
+
+test("a change can be cancelled, and one that failed says so with Try again", async context => {
+  const it = await started(context, refused("LOCK_HELD"), it => { it.replies["repair-plan"] = plan(step()); });
+  it.replies["repair-apply"] = undefined;
+  void it.app.fixes.choose();
+  await settle();
+  it.app.operations.end("fix");
+  await settle();
+  assert.deepEqual([it.last("repair-apply").stopped, (it.app.operations.of("fix")?.error as { code?: string } | undefined)?.code], [true, "OPERATION_UNKNOWN"], "it may have changed something, so the row says that nobody saw the end");
+  it.replies["repair-apply"] = { steps: [step({ failed: "It did not start." })], repaired: false, remaining: [step()] };
+  await it.app.fixes.choose();
+  assert.equal(it.state("fix"), "failed");
+  assert.equal((it.app.operations.of("fix")!.error as Error).message, "It did not start.");
+  const sent = it.sent("repair-apply").length;
+  it.replies["repair-plan"] = { ...plan(step({ consent: "takeover", owner: { kind: "cli" }, agents: [{ space: "acme", name: "writer", application: "Claude Code" }] })), digest: "c".repeat(64) };
+  it.app.operations.again("fix");
+  await settle();
+  assert.deepEqual([it.state("fix"), it.app.fixes.of()?.asking, it.sent("repair-apply").length], [undefined, true, sent], "the button on the failure asks about what is wrong now and sends nothing");
+  it.replies["repair-apply"] = applied();
+  await it.app.fixes.choose();
+  assert.deepEqual(it.sent("repair-apply").at(-1), { op: "repair-apply", digest: "c".repeat(64), consent: ["takeover"] });
+});
+
+test("the button on a space whose change failed asks about its plan as it is now", async context => {
+  const it = await started(context);
+  it.replies["repair-plan"] = plan(lost("acme"));
+  it.replies["repair-apply"] = refused("OPERATION_UNKNOWN", { message: "No answer." });
+  await it.app.fixes.settle("acme", "Register again", "Registering this computer again…");
+  await it.app.fixes.choose("acme");
+  assert.equal(it.state("space:acme"), "failed");
+  it.app.operations.again("space:acme");
+  await settle();
+  assert.deepEqual([it.sent("repair-apply").length, it.app.fixes.of("acme")?.asking, it.state("space:acme")], [1, true, undefined]);
+  it.replies["repair-plan"] = plan();
+  it.app.fixes.dismiss("acme");
+  await it.app.fixes.settle("acme", "Register again", "Registering this computer again…");
+  assert.equal(it.state("space:acme"), "failed", "nothing left to change");
+  it.app.operations.again("space:acme");
+  await settle();
+  assert.deepEqual([it.state("space:acme"), it.app.fixes.of("acme"), it.sent("repair-apply").length], [undefined, undefined, 1]);
+});
+
+test("what is left for the person after a space's change is said, since its row has no card", async context => {
+  const it = await started(context), owner = step({ step: "service-registration", space: "acme", outcome: "needs-you", found: "The space owner in acme must allow this computer." });
+  it.replies["repair-plan"] = plan(unsaved("acme"));
+  it.replies["repair-apply"] = { steps: [{ ...unsaved("acme"), changed: "Saved it." }], repaired: false, remaining: [owner] };
+  await it.app.fixes.settle("acme", "Try again", "Trying again…");
+  assert.deepEqual([it.state("space:acme"), it.app.window.get().notices.map(({ text }) => text)], [undefined, [`Saved it. ${owner.found}`]]);
+});
+
+const BUSY = "Cotal is being updated. It restarts the background service itself.";
+const waiting = plan(step({ outcome: "unchecked", found: BUSY }));
+
+test("a check that has to wait says what for and looks again by itself", async context => {
+  const it = await started(context, refused("LOCK_HELD"), it => { it.replies["repair-plan"] = waiting; });
+  assert.deepEqual([it.app.fixes.of()?.found, it.app.fixes.of()?.button, it.app.fixes.of()?.waits], [[BUSY], undefined, true]);
+  await it.pass(5_000);
+  assert.equal(it.sent("repair-plan").length, 2);
+  it.replies["repair-plan"] = plan(step());
+  await it.pass(5_000);
+  assert.deepEqual([it.app.fixes.of()?.found, it.app.fixes.of()?.waits], [["The background service is stopped."], undefined]);
+  await it.pass(60_000);
+  assert.equal(it.sent("repair-plan").length, 3, "nothing is asked once it is known");
+});
+
+test("a button pressed while something else changes the service waits on its row and then goes ahead", async context => {
+  const it = await started(context);
+  it.replies["repair-plan"] = waiting;
+  it.replies["repair-apply"] = applied();
+  void it.app.fixes.settle("acme", "Try again", "Trying again…");
+  await settle();
+  assert.deepEqual([it.state("space:acme"), it.app.operations.of("space:acme")?.line], ["running", BUSY]);
+  it.replies["repair-plan"] = plan(unsaved("acme"));
+  await it.pass(5_000);
+  assert.deepEqual([it.sent("repair-apply").length, it.state("space:acme")], [1, undefined]);
+  it.replies["repair-plan"] = waiting;
+  void it.app.fixes.settle("acme", "Try again", "Trying again…");
+  await settle();
+  it.app.operations.end("space:acme");
+  await settle();
+  assert.deepEqual([it.state("space:acme"), it.sent("repair-apply").length], [undefined, 1], "and the wait can be cancelled");
+});
+
+test("an older check never replaces a newer one", async context => {
+  const it = await started(context, refused("LOCK_HELD"), it => { it.replies["repair-plan"] = plan(step()); }), { fixes } = it.app;
+  it.replies["repair-plan"] = undefined;
+  void fixes.look();
+  const older = it.last("repair-plan");
+  it.replies["repair-plan"] = plan(stale("acme"), lost("lab"));
+  await fixes.look();
+  await fixes.choose();
+  assert.equal(fixes.of()?.asking, true);
+  older.answer(plan(step()));
+  await settle();
+  assert.deepEqual([fixes.of()?.button?.label, fixes.of()?.asking], ["Review changes", true]);
+});
+
+test("trouble that comes up while a fix runs is looked into once that is over", async context => {
+  const it = await started(context, refused("LOCK_HELD", { message: "Its lock is held." }), it => { it.replies["repair-plan"] = plan(step()); });
+  it.replies["repair-apply"] = undefined;
+  void it.app.fixes.choose();
+  await settle();
+  it.replies["repair-plan"] = undefined;
+  it.last("repair-apply").answer(applied());
+  await settle();
+  const checks = it.sent("repair-plan").length;
+  it.status = refused("CONFLICT", { message: "Another program is on its place.", native: { code: "SOCKET_IN_USE" } });
+  await it.app.service.read();
+  await settle();
+  assert.equal(it.sent("repair-plan").length, checks, "the fix still reads its own result");
+  it.replies["repair-plan"] = plan(step({ outcome: "cannot", found: "Another program is on its place." }));
+  it.last("repair-plan").answer(plan());
+  await settle();
+  assert.deepEqual([it.sent("repair-plan").length, it.app.fixes.of()?.found], [checks + 1, ["Another program is on its place."]]);
+});
+
+test("Home leaves out what one of its rows says already, and nothing else", () => {
+  const takeover = step({ step: "service-owner", consent: "takeover", owner: { kind: "cli" } }), connectors = step({ step: "connectors", found: "Agent apps aren't connected." });
+  const said = (steps: PlanStep[], working = true, connectors = false) => !cardOnHome({ plan: plan(...steps), asking: false }, { working, connectors });
+  assert.deepEqual([said([takeover, step({ outcome: "ok" })]), said([takeover], false), said([{ ...takeover, resumesMove: true }])], [true, false, false], "another copy's service is no trouble while it works");
+  assert.deepEqual([said([lost("acme")]), said([lost("acme"), step({ step: "sign-out-cleanup" })]), said([connectors]), said([connectors], true, true), said([step({ consent: "start-stopped" })], false), said([step({ consent: "start-stopped" }), connectors], false)], [true, false, false, true, true, false]);
+  const wait = { plan: plan(step({ outcome: "unchecked" })), asking: false, waits: true } as const;
+  assert.deepEqual([cardOnHome(wait, { working: true, connectors: false }), cardOnHome(wait, { working: false, connectors: false }), cardOnHome({ ...wait, asking: true }, { working: true, connectors: false })], [false, true, true], "a wait is no news while everything works, and an open question always is");
+});
+
+test("a plan that no longer fits is read again and nothing was changed", async context => {
+  const it = await started(context, refused("LOCK_HELD"), it => { it.replies["repair-plan"] = plan(step()); });
+  it.replies["repair-apply"] = refused("CONFLICT", { native: { code: "PLAN_CHANGED" } });
+  it.replies["repair-plan"] = plan(step({ consent: "start-stopped" }));
+  await it.app.fixes.choose();
+  assert.deepEqual([it.state("fix"), it.app.fixes.of()?.button?.label], [undefined, "Start background service"]);
+});
+
+/** Only how the window shows them. The service itself makes such changes one after the other. */
+test("two spaces have a fix on its way at the same time, and each row says only its own progress", async context => {
+  const lost = (space: string) => connected(space, { observed: "not-requested" });
+  const it = await started(context, working({ account: account([lost("acme"), lost("lab")]), managers: [host("acme"), host("lab")], serviceIdentityRepair: [{ space: "acme" }, { space: "lab" }] }));
+  it.replies["repair-plan"] = plan(step({ step: "space", consent: "replace-service-registration" }));
+  it.replies["repair-apply"] = undefined;
+  for (const row of it.app.home.get().rows) { assert.equal(row.fix?.label, "Register again"); void it.app.spaces.fix(row); }
+  await settle();
+  assert.deepEqual([it.app.fixes.of("acme")?.asking, it.app.fixes.of("lab")?.asking, it.sent("repair-apply")], [true, true, []]);
+  for (const space of ["acme", "lab"]) void it.app.fixes.choose(space);
+  await settle();
+  assert.deepEqual(it.sent("repair-apply").map(request => request.space), ["acme", "lab"]);
+  const [acme, lab] = it.asked.filter(item => item.body.op === "repair-apply");
+  acme!.tell({ event: "repair-progress", line: "Asking acme." });
+  lab!.tell({ event: "repair-progress", line: "Asking the lab." });
+  assert.deepEqual(["acme", "lab"].map(space => it.app.operations.of(`space:${space}`)?.line), ["Asking acme.", "Asking the lab."]);
+  lab!.answer(applied());
+  await settle();
+  assert.deepEqual([it.state("space:acme"), it.state("space:lab")], ["running", undefined]);
+});
+
+test("a list of changes is sent only once the person said yes to the list", async context => {
+  const it = await started(context, refused("LOCK_HELD"), it => { it.replies["repair-plan"] = plan(stale("acme"), lost("lab")); });
+  assert.equal(it.app.fixes.of()?.button?.label, "Review changes");
+  it.app.fixes.label = space => ({ acme: "Acme Research" })[space] ?? space;
+  await it.app.fixes.choose();
+  assert.deepEqual(it.app.fixes.of()?.question?.[0]?.items?.map(item => item.split(":")[0]), ["Acme Research", "lab"], "by the names known when it asks");
+  assert.deepEqual([it.app.fixes.of()?.asking, it.app.fixes.of()?.question?.[0]?.items?.length, it.sent("repair-apply")], [true, 2, []]);
+  it.replies["repair-apply"] = applied();
+  await it.app.fixes.choose();
+  assert.deepEqual(it.sent("repair-apply"), [{ op: "repair-apply", digest: DIGEST, consent: ["remove-old-registration", "replace-service-registration"] }]);
+});
+
+test("a press counts only for what was on the page", async context => {
+  const it = await started(context, refused("LOCK_HELD"), it => { it.replies["repair-plan"] = plan(step({ consent: "start-stopped" })); }), { fixes } = it.app;
+  const other = "b".repeat(64), first = fixes.of();
+  it.replies["repair-apply"] = applied();
+  it.replies["repair-plan"] = { ...plan(stale("acme"), lost("lab")), digest: other };
+  await fixes.look();
+  await fixes.choose("", first);
+  assert.deepEqual([fixes.of()?.button?.label, fixes.of()?.asking, it.sent("repair-apply")], ["Review changes", false, []], "a check replaced what was pressed");
+  await fixes.choose("", fixes.of());
+  const asked = fixes.of();
+  assert.equal(asked?.asking, true);
+  await fixes.look();
+  assert.equal(fixes.of(), asked, "a check that finds the same leaves the question open");
+  it.replies["repair-plan"] = plan(step());
+  await fixes.look();
+  await fixes.choose("", asked);
+  assert.deepEqual([fixes.of()?.button?.label, it.sent("repair-apply")], ["Restart background service", []], "a check replaced the question that was answered");
+  await fixes.choose("", fixes.of());
+  assert.deepEqual(it.sent("repair-apply").map(request => request.digest), [DIGEST], "what is on the page still goes ahead");
+});
+
+test("a row whose change is another one by now asks before it does that one", async context => {
+  const it = await started(context);
+  it.replies["repair-plan"] = plan(stale("acme"));
+  it.replies["repair-apply"] = applied();
+  await it.app.fixes.settle("acme", "Register again", "Registering this computer again…");
+  assert.deepEqual([it.app.fixes.of("acme")?.asking, it.app.fixes.of("acme")?.button?.label, it.sent("repair-apply")], [true, "Remove old registration", []]);
+  it.app.fixes.dismiss("acme");
+  assert.deepEqual([it.app.fixes.of("acme"), it.sent("repair-apply")], [undefined, []], "Cancel leaves everything as it is");
+  await it.app.fixes.settle("acme", "Register again", "Registering this computer again…");
+  await it.app.fixes.choose("acme");
+  assert.equal(it.sent("repair-apply").length, 1);
+});
+
+test("a row whose plan changed while it was being applied shows what it would do now", async context => {
+  const it = await started(context);
+  it.replies["repair-plan"] = plan(lost("acme"));
+  it.replies["repair-apply"] = refused("CONFLICT", { native: { code: "PLAN_CHANGED" } });
+  await it.app.fixes.settle("acme", "Register again", "Registering this computer again…");
+  await it.app.fixes.choose("acme");
+  assert.equal(it.sent("repair-apply").length, 1);
+  assert.deepEqual([it.state("space:acme"), it.app.fixes.of("acme")?.asking, it.app.fixes.of("acme")?.question?.[0]?.text], [undefined, true, "Cotal checked again, and this is what it would do now:"]);
+});
+
+test("a row's button that finds nothing to change says so", async context => {
+  const it = await started(context);
+  await it.app.fixes.settle("acme", "Register again", "Registering this computer again…");
+  assert.equal(it.state("space:acme"), "failed");
+  assert.match((it.app.operations.of("space:acme")!.error as Error).message, /found nothing it can change here/);
+});

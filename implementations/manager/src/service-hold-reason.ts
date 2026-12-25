@@ -7,5 +7,5 @@
  * the work itself, so its refusal says how to end it. An older service sends no reason, and an older Manager unit drops it.
  */
 export function serviceHoldRefusal(reason: unknown): string | undefined {
-  return reason === "update" ? "Cotal is being updated or moved on this computer. New agents can start once that finishes. If it stopped partway, run the Cotal installer or Repair again." : undefined;
+  return reason === "update" ? "Cotal is being updated or moved on this computer. New agents can start once that finishes. If it stopped partway, open the Cotal app or run `cotal daemon repair`." : undefined;
 }

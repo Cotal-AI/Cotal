@@ -92,7 +92,8 @@ if (process.platform !== "linux") {
       child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
       child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
       child.stdin.end(`${JSON.stringify(body)}\n`);
-      const timer = setTimeout(() => child.kill(), 30_000);
+      // Reading, holding and asking a service that keeps the connection open and says nothing takes nearly a minute.
+      const timer = setTimeout(() => child.kill(), 90_000);
       child.on("close", (status) => {
         clearTimeout(timer);
         const frames = stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as NonNullable<ReturnType<typeof desktop>["frame"]>);
@@ -164,7 +165,7 @@ if (process.platform !== "linux") {
     const settled = planOf(desktop({ op: "repair-plan" }));
     check("with no change running, Repair reads the service and plans its start", settled?.steps[0]?.step === "service-owner" && settled.steps[0].outcome === "ok"
       && settled.steps[1]?.step === "service-running" && settled.steps[1].outcome === "fix", settled);
-    const changeWords = "Another change to the background service is still running. Repair leaves the service alone until it finishes.";
+    const changeWords = "Another change to the background service is still running. Nothing else changes it until that finishes.";
     const beforeChange = operations().length;
     const changing = acquireLock(repairLock, { waitMs: 0, label: "service-repair" });
     let heldMs: number;
@@ -310,6 +311,8 @@ if (process.platform !== "linux") {
     let admissionHeld = false;
     let admissionError: { code: string; message: string } | undefined;
     let reportedVersion: string | undefined = "0.185.3";
+    const startedAt = "2026-12-25T08:00:00.000Z";
+    let silent: "closes the connection" | "keeps it open" | undefined;
     server = createServer((socket: Socket) => {
       let buffer = "";
       socket.on("data", (chunk) => {
@@ -318,6 +321,7 @@ if (process.platform !== "linux") {
         if (end < 0) return;
         const request = JSON.parse(buffer.slice(0, end)) as { id?: string; op?: string };
         buffer = buffer.slice(end + 1);
+        if (silent) { if (silent === "closes the connection") socket.destroy(); return; }
         if (request.op === "service-hold-admission") {
           if (admissionError) {
             socket.write(`${JSON.stringify({ v: 1, id: request.id, ok: false, error: admissionError })}\n`);
@@ -327,7 +331,7 @@ if (process.platform !== "linux") {
           socket.once("close", () => { admissionHeld = false; });
         }
         const result = {
-          state: "ready", protocol: 1, version: reportedVersion, pid: process.pid, startedAt: "t", uptimeMs: 1,
+          state: "ready", protocol: 1, version: reportedVersion, pid: process.pid, startedAt, uptimeMs: 1,
           managers: liveGone ? [] : [{ space: "s", state: "starting" }, { space: "twin", state: "starting" }, { space: "ghost", state: "starting" }],
           agents: [{ space: "s", state: inventoryState, observedAt: "t", agents: liveGone ? [] : [
             { name: "ada", lifecycleUid: "ada-1", application: "app", cwd: "/", startedAt: "t", state: "running" },
@@ -397,6 +401,41 @@ if (process.platform !== "linux") {
     liveGone = false;
     check("a confirmed restart goes ahead when its agents have already gone", gone.frame?.ok === true && gone.frame.result?.state === "restarted"
       && operations().slice(beforeGone).includes("restart"), gone.frame ?? gone.stderr);
+    // The yes is for the run of the service that was asked about.
+    const thisRun = { version: "0.185.3", pid: process.pid, startedAt }, NATIVE = ["enable", "disable", "start", "stop", "restart", "daemon-reload"];
+    const refusedFor = async (op: string, asked: unknown) => {
+      const before = operations().length;
+      const reply = await desktopLive({ op, confirm: true, agents: ids, run: asked });
+      return { refused: reply.frame?.ok === false && reply.frame.error?.native?.code === "SERVICE_CHANGED" && !operations().slice(before).some(step => NATIVE.includes(step)) && existsSync(unitPath), said: reply.frame ?? reply.stderr };
+    };
+    for (const op of ["restart", "remove-service"]) for (const [what, asked] of [
+      ["an earlier start of it", { ...thisRun, startedAt: "2026-12-25T07:00:00.000Z" }],
+      ["another process", { ...thisRun, pid: process.pid + 1 }],
+      ["another version", { ...thisRun, version: "0.185.2" }],
+      ["a service that didn't answer then", "none"],
+    ] as const) {
+      const { refused, said } = await refusedFor(op, asked);
+      check(`${op}: a yes about ${what} changes nothing on the run that answers now`, refused, said);
+    }
+    admissionError = { code: "UNKNOWN_OP", message: 'unknown op "service-hold-admission"' };
+    const older = await refusedFor("restart", { ...thisRun, startedAt: "2026-12-25T07:00:00.000Z" });
+    admissionError = undefined;
+    check("a service that can't hold new agents back is still told apart from the run that was asked about", older.refused, older.said);
+    const restartFor = async (asked: unknown) => {
+      const before = operations().length;
+      const reply = await desktopLive({ op: "restart", confirm: true, agents: ids, run: asked });
+      return { restarted: reply.frame?.ok === true && reply.frame.result?.state === "restarted" && operations().slice(before).includes("restart"), said: reply.frame ?? reply.stderr };
+    };
+    const same = await restartFor(thisRun);
+    check("a yes about the run that answers restarts it", same.restarted, same.said);
+    for (const how of ["closes the connection", "keeps it open"] as const) {
+      silent = how;
+      const otherProcess = await refusedFor("restart", { ...thisRun, pid: process.pid + 1 }), sameProcess = await restartFor(thisRun);
+      const unnamed = how === "closes the connection" ? await restartFor("none") : sameProcess;
+      silent = undefined;
+      check(`a service that gives no answer and ${how} is known by its process, and another process is asked about first`, otherProcess.refused, otherProcess.said);
+      check(`a service that gives no answer and ${how} is restarted when it is the process that was asked about${how === "closes the connection" ? ", or when none answered then" : ""}`, sameProcess.restarted && unnamed.restarted, { sameProcess, unnamed });
+    }
     const beforeStop = operations().length;
     const askedStop = await desktopLive({ op: "stop" });
     check("stop names the agent host and does not stop", askedStop.frame?.ok === true && askedStop.frame.result?.state === "needs-confirm"
@@ -445,7 +484,7 @@ if (process.platform !== "linux") {
       && !existsSync(unitPath) && !existsSync(receiptPath)
       && ["service-connect.json", "service-store", "register-request.json", "service-identity.json"].every((name) => !existsSync(join(recordDir, name)))
       && readFileSync(keptLog, "utf8") === "preserve Manager log"
-      && after.frame?.ok === true && after.frame.result?.availability === "absent", { removed: removed.frame, after: after.frame, stderr: removed.stderr || after.stderr });
+      && after.frame?.ok === true && after.frame.result?.availability === "absent" && after.frame.result.agents === null && after.frame.result.lines === null, { removed: removed.frame, after: after.frame, stderr: removed.stderr || after.stderr });
 
     check("the service can be installed again for the interrupted removal case", run("install").status === 0);
     patchContext({ failDaemonReload: true });

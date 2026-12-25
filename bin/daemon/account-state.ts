@@ -29,6 +29,16 @@ export const WITHDRAWAL_NEEDED = "An old registration of this computer is still 
 export const SPACE_ACCESS_UNCONFIRMED = "space-access-unconfirmed";
 export const SPACE_ACCESS_ACTION_REFUSAL = "Cotal couldn't confirm this computer's access to this space, so it can't open or stop this agent from here. The agent keeps running.";
 
+/** An agent app that is simply not installed: the agent host names the program it looked for and found nowhere. */
+const NOT_INSTALLED = /^.* harness needs .+ on PATH(?: - not found(?: \(no fallback to another copy on PATH\))?)?$/;
+
+/** Why an agent host can run no agent although that is not a matter of installing an app: its list of apps or its search path couldn't be
+ *  read, or an app that is installed couldn't be set up. */
+export function agentAppFailure(connectors: unknown): string | undefined {
+  if (!Array.isArray(connectors) || connectors.some(connector => connector?.state === "available")) return undefined;
+  return connectors.map(connector => connector?.reason).find((reason): reason is string => typeof reason === "string" && !reason.split("; ").every(part => NOT_INSTALLED.test(part)));
+}
+
 export function validAccountComputerStatus(raw: unknown): raw is AccountComputerStatus {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const r = raw as Record<string, unknown>;
