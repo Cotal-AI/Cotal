@@ -68,7 +68,6 @@ async function setPermissions(host: ThreadHost, setting: CodexWideningId, value:
     await host.writeSettings(fields, { id: setting, fields }, lifecycle);
   } catch (e) {
     if (e instanceof AppServerNotRunningError) throw new OptionRefused(`the Codex ${host.thread ? "app-server is not running" : "thread is not ready"}`, "unimplemented");
-    if (e instanceof AppServerRpcError) throw new CommandRefused("failed-precondition", `Codex refused the permissions: ${e.message}`);
     throw e;
   }
   return `${setting} ${value}`;

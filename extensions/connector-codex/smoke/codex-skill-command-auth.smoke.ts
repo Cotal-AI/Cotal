@@ -691,6 +691,12 @@ try {
     await sleep(1_000);
     const afterLateError = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
     check("a permissions write's own late error releases its setting", afterLateError.label === "started", afterLateError);
+    writeFileSync(`${fakeLog}.refuse-permission`, "");
+    const sentRefusalAt = updates().length;
+    const sentRefusal = await run({ target: "command", name: "permissions", args: "approval-policy never" });
+    check("a permissions command Codex refuses after the send ends unknown rather than not-executed",
+      sentRefusal.label === "unknown/internal" && updates().length === sentRefusalAt + 1
+      && updates().at(-1)?.approvalPolicy === "never", [sentRefusal, updates().slice(sentRefusalAt)]);
     const permissionsOptions = await optionsNow();
     check("Codex's settings event proves the permissions command changed approvals and sandbox",
       opt(permissionsOptions, "approval-policy")?.value === "on-request" && opt(permissionsOptions, "sandbox")?.value === "read-only", permissionsOptions);

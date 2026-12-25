@@ -98,6 +98,10 @@ function updateSettings(msg) {
     const late = setTimeout(() => { journal({ ev: "diedPermissionAfterBound", params: msg.params }); process.exit(3); }, 10_500);
     late.unref(); return;
   }
+  if ((approvalPolicy !== undefined || sandboxPolicy !== undefined) && REFUSE_PERMISSION && existsSync(REFUSE_PERMISSION)) {
+    rmSync(REFUSE_PERMISSION, { force: true });
+    return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "permission write refused" } });
+  }
   if (name === "fake-refused") return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `invalid thread settings override: ${name} is not available here` } });
   if (cm) {
     if (!MODES.has(cm.mode)) return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `Invalid request: unknown variant \`${cm.mode}\`` } });
@@ -131,6 +135,7 @@ const LATE_PERMISSION = logPath ? `${logPath}.late-permission` : undefined;
 const LATE_PERMISSION_ERROR = logPath ? `${logPath}.late-permission-error` : undefined;
 const DIE_PERMISSION = logPath ? `${logPath}.die-permission` : undefined;
 const DIE_PERMISSION_AFTER_BOUND = logPath ? `${logPath}.die-permission-after-bound` : undefined;
+const REFUSE_PERMISSION = logPath ? `${logPath}.refuse-permission` : undefined;
 if (CRASH) setInterval(() => {
   if (!existsSync(CRASH)) return;
   rmSync(CRASH, { force: true });
