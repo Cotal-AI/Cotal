@@ -368,6 +368,7 @@ function createOpenCode2EventHolder(
     newest: async () => newestCompaction(opencodeApi, stream.session),
     warn: log,
   });
+  agent.eventHolder = holder;
   return { holder, stream, compaction };
 }
 
