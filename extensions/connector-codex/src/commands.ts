@@ -67,6 +67,16 @@ async function setPermissions(host: ThreadHost, setting: CodexWideningId, value:
   try {
     await host.writeSettings(fields, { id: setting, fields }, lifecycle);
   } catch (e) {
+    if (host.trackedPermissionLifecycle !== true) {
+      if (!host.thread && (e as Error)?.message === "thread not started") {
+        lifecycle.settled();
+        throw new OptionRefused("the Codex thread is not ready", "unimplemented");
+      }
+      if (e instanceof AppServerRpcError) {
+        lifecycle.settled();
+        throw new OptionRefused(`Codex refused the ${setting}: ${e.message}`);
+      }
+    }
     if (e instanceof AppServerNotRunningError) throw new OptionRefused(`the Codex ${host.thread ? "app-server is not running" : "thread is not ready"}`, "unimplemented");
     throw e;
   }

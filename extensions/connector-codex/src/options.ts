@@ -21,6 +21,10 @@ import { currentValue, settingsWrite, writeRefusal, type CodexWideningId, type F
 export interface SettingsHost {
   readonly thread: string | undefined;
   readonly threadSettings: CodexThreadSettings | undefined;
+  /** Present only when `writeSettings` reports unknown and definitive settlement through its
+   *  lifecycle argument. An explicit capability survives optional/default/rest parameter changes;
+   *  function arity does not. */
+  readonly trackedPermissionLifecycle?: true;
   setCollaborationMode(mode: CodexCollaborationMode): Promise<void>;
   writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[], lifecycle?: OptionWriteLifecycle): Promise<void>;
   on(event: "settingsChanged", listener: () => void): unknown;
@@ -138,6 +142,21 @@ const refused = (what: string) => (e: unknown): never => {
   throw e;
 };
 
+/** Old hosts have no lifecycle callback. Preserve their proven no-send/refusal classes without
+ *  settling generic failures, whose native outcome is unknown. */
+const oldPermissionFailure = (host: SettingsHost, id: CodexWideningId, error: unknown, lifecycle?: OptionWriteLifecycle): never => {
+  if (host.trackedPermissionLifecycle === true) throw error;
+  if (!host.thread && (error as Error)?.message === "thread not started") {
+    lifecycle?.settled();
+    throw new OptionRefused("the Codex thread is not ready", "unimplemented");
+  }
+  if (error instanceof AppServerRpcError) {
+    lifecycle?.settled();
+    throw new OptionRefused(`Codex refused the ${id}: ${error.message}`);
+  }
+  throw error;
+};
+
 /** Write an approval policy or sandbox the launch allows, and keep it for a restarted thread. */
 async function writeWidening(host: SettingsHost, policy: FixedPolicy, id: CodexWideningId, value: unknown, lifecycle?: OptionWriteLifecycle): Promise<void> {
   const names = WIDENING[id].names;
@@ -147,6 +166,7 @@ async function writeWidening(host: SettingsHost, policy: FixedPolicy, id: CodexW
   const fields = settingsWrite(id, value);
   try { await host.writeSettings(fields, { id, fields }, lifecycle); }
   catch (error) {
+    if (host.trackedPermissionLifecycle !== true) oldPermissionFailure(host, id, error, lifecycle);
     if (error instanceof AppServerNotRunningError) throw new OptionRefused(`the Codex ${host.thread ? "app-server is not running" : "thread is not ready"}`, "unimplemented");
     throw error;
   }
