@@ -227,7 +227,13 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
     saveIdpSession(home, host.idpUrl, { token: `fixture-${sub}`, sub, expiresAt: Date.now() / 1000 + 3600 });
     return host;
   }) as [ReturnType<typeof recordIsolationHost>, ReturnType<typeof recordIsolationHost>];
+  // A space held for an account that is known here and signed out, so no account's poll changes the record.
+  const holder = { idpUrl: `${issuer}/holder/auth`, issuer, sub: "holder", ownerKey: createHash("sha256").update(`${issuer}\0holder`).digest("hex"), advertised: true };
+  mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, "daemon", "account-spaces.json"), JSON.stringify({ v: 1, spaces: { "held-space": { owner: holder.ownerKey, id: "held-space", revision: 1 } } }), { mode: 0o600 });
   const file = join(home, "idp-sessions.json"), original = readFileSync(file);
+  const catalogs = join(home, "space-catalogs.json"), originalCatalogs = JSON.stringify({ ver: 1, accounts: { [holder.ownerKey]: holder } });
+  writeFileSync(catalogs, originalCatalogs, { mode: 0o600 });
   const scopedPaths = daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime }), logs: string[] = [];
   const unread = "Cotal couldn't read the accounts saved on this computer, so changes from them don't reach it. The service log names the file.";
   const waitFor = async (test: () => boolean, label: string) => {
@@ -237,17 +243,26 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
   const start = () => serveDaemon({ paths: scopedPaths, version: "0.157.2", sessionDir: home, log: line => logs.push(line) });
   let scoped = await start();
   const messages = () => scoped.status().account?.accounts?.map(account => `${account.mode} ${account.message}`);
+  const held = () => scoped.status().account?.spaces.find(row => row.space === "held-space")?.provider;
+  const named = (name: string) => logs.filter(line => line.startsWith("daemon: saved accounts unavailable:") && line.includes(name)).length;
   try {
     await waitFor(() => refused.gets > 0 && other.gets > 0, "both accounts are read");
+    assert.equal(held(), holder.idpUrl);
     refused.refuse = () => writeFileSync(file, "{");
-    await waitFor(() => logs.some(line => line.startsWith("daemon: saved accounts unavailable:") && line.includes("idp-sessions.json")), "the log names the unreadable file");
+    await waitFor(() => named("idp-sessions.json") > 0, "the log names the unreadable file");
     assert.deepEqual(messages(), [`account ${unread}`, `account ${unread}`]);
+    assert.equal(held(), null, "a saved space is listed without an account");
     let timers = 0;
     const hook = createHook({ init(_id, type) { if (type === "Timeout" && new Error().stack?.includes("/daemon/account.ts:")) timers++; } }).enable();
     try { await new Promise(resolve => setTimeout(resolve, 1_500)); } finally { hook.disable(); }
     assert.ok(timers <= 1, `an unreadable file is read again every few seconds, not at once: ${timers} timers in 1.5 seconds`);
     refused.refuse = undefined;
+    writeFileSync(catalogs, "{");
     writeFileSync(file, original);
+    await waitFor(() => named("space-catalogs.json") > 0, "the log names the second file once that one is what cannot be read");
+    assert.deepEqual([named("idp-sessions.json"), named("space-catalogs.json")], [1, 1], "each file is named once");
+    assert.deepEqual([...messages()!, held()], [`account ${unread}`, `account ${unread}`, null]);
+    writeFileSync(catalogs, originalCatalogs);
     const before = [refused.gets, other.gets] as const;
     await waitFor(() => refused.gets > before[0] && other.gets > before[1], "both accounts are read again once the file is back");
     await waitFor(() => messages()?.every(message => message === "account undefined") === true, "the message ends with the fault");
@@ -255,6 +270,11 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
     writeFileSync(file, "{");
     scoped = await start();
     assert.equal(scoped.status().account?.message, unread, "a service that was started with the unreadable file says so too");
+    assert.equal(held(), null);
+    await scoped.close();
+    writeFileSync(meshesDir(), "");
+    assert.deepEqual(createAccountReconciler(home, createServiceConnections(home), createHostedManagers(home)).disconnectCustody("held-space"), { provider: null },
+      "with the space registrations unreadable as well, a removal that names no account goes on");
     console.log("ok an unreadable file of saved accounts leaves the service running, and it reads the accounts again once the file is back");
   } finally { await scoped.close(); process.env.COTAL_HOME = previous; }
 }

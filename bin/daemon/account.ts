@@ -185,7 +185,7 @@ function savedAccountsReader(home: string, log: (line: string) => void) {
         return accounts;
       } catch (error) {
         const failure = error instanceof Error ? error : new Error(String(error));
-        if (!reader.failure) log(`daemon: saved accounts unavailable: ${oneLine(failure.message)}`);
+        if (reader.failure?.message !== failure.message) log(`daemon: saved accounts unavailable: ${oneLine(failure.message)}`);
         reader.failure = failure;
         throw failure;
       }
