@@ -36,12 +36,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, openSync, rmSync, writeSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import WebSocket from "ws";
 import type { PresenceCondition, TurnImage } from "@cotal-ai/core";
 import type { OptionWriteLifecycle } from "@cotal-ai/connector-core";
 import { codexCondition } from "./agui-map.js";
+import { AppServerNotRunningError, CompactRefused } from "./app-server-errors.js";
+import { SEAT_ATTRIBUTION_ENV, writeTokenFile } from "./app-server-launch.js";
 import {
   AppServerRpcError,
   type CodexCollaborationMode, type CodexModel, type CodexSkill, type CodexThreadSettings,
@@ -50,18 +52,8 @@ import {
 import { WRITABLE_TUI_SETTINGS } from "./native-rows.js";
 import { LateReplies } from "./late-settings.js";
 export * from "./app-server-contract.js";
-
-/** Non-secret launch attribution variables a seat's shell needs for `cotal stop --self` and
- *  other CLI control commands that need to identify the calling seat. */
-export const SEAT_ATTRIBUTION_ENV: ReadonlySet<string> = new Set([
-  "COTAL_SPACE",
-  "COTAL_MANAGER_INSTANCE",
-  "COTAL_NAME",
-  "COTAL_ID",
-  "COTAL_LIFECYCLE_UID",
-  "COTAL_ACCEPTED_TOKEN",
-  "COTAL_HOME",
-]);
+export * from "./app-server-errors.js";
+export { SEAT_ATTRIBUTION_ENV } from "./app-server-launch.js";
 
 interface Pending {
   resolve: (v: unknown) => void;
@@ -129,30 +121,6 @@ interface CompactClaim {
   timer?: ReturnType<typeof setTimeout>;
 }
 
-/** Codex was not asked to compact: a turn runs, or a compaction is already on its way. */
-export class CompactRefused extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "CompactRefused";
-  }
-}
-/** Value-free mark that crosses separately bundled host and worker error instances. */
-const APP_SERVER_NOT_RUNNING_NO_SEND = Symbol.for("ai.cotal.connector-codex.app-server-not-running-no-send");
-/** A request the driver could not put on the app-server socket. */
-export class AppServerNotRunningError extends Error {
-  readonly [APP_SERVER_NOT_RUNNING_NO_SEND] = true;
-  constructor() {
-    super("app-server not running");
-    this.name = "AppServerNotRunningError";
-  }
-}
-
-/** Whether the driver proved it could not send this request, including across host/worker bundles. */
-export function isAppServerNotRunningNoSend(error: unknown): error is AppServerNotRunningError {
-  return error instanceof AppServerNotRunningError
-    || (typeof error === "object" && error !== null
-      && (error as { [APP_SERVER_NOT_RUNNING_NO_SEND]?: unknown })[APP_SERVER_NOT_RUNNING_NO_SEND] === true);
-}
 /** How long a native read waits for Codex: the native lane's own bound, so the read is given up
  *  when the lane gives up on it. */
 export const NATIVE_READ_TIMEOUT_MS = 10_000;
@@ -163,36 +131,6 @@ export const NATIVE_READS_IN_FLIGHT = 8;
 /** Written into the thread at start so a rollout exists on disk for the TUI to resume. It lands
  *  in model-visible history, so it reads as a plain statement of fact rather than an instruction. */
 const PRIMER = "[cotal] This session is a Cotal mesh peer.";
-
-/**
- * Write the capability token fail-closed.
- *
- * A plain write FOLLOWS a symlink. The agent's home sits under agent-writable workspace, so a
- * sibling (or this agent's own workspace-write command) can pre-plant `remote-token` as a link to
- * any path the operator can write: the next launch would then clobber that file AND deposit the
- * live bearer exactly where the planter chose. `prepareCodexHome` already refuses a symlink at
- * every managed DIRECTORY component for this same reason; the credential file needs the same
- * treatment.
- *
- * Unlink first (unlink does not follow), then create with O_EXCL|O_NOFOLLOW so a re-plant racing
- * that window fails the open instead of being followed. Any failure throws — a launch that cannot
- * privately hold its own credential must not start.
- */
-function writeTokenFile(path: string, token: string): void {
-  rmSync(path, { force: true });
-  const flags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW;
-  let fd: number;
-  try {
-    fd = openSync(path, flags, 0o600);
-  } catch (e) {
-    throw new Error(`refusing to write the app-server token at ${path}: ${(e as Error).message}`);
-  }
-  try {
-    writeSync(fd, token);
-  } finally {
-    closeSync(fd);
-  }
-}
 
 /** An approval policy's name: the string, or `granular` for the object form. */
 function approvalName(v: unknown): string | undefined {

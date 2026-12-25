@@ -94,6 +94,19 @@ function prepareCodexHome(space: string, name: string): string {
   return agentHome;
 }
 
+async function requireCodexProgram(
+  codexBin: string,
+  controlServer: ReturnType<typeof startCodexControlServer> | undefined,
+  mcp: DelegatedCotalMcpEndpoint,
+  loadedWorker: LoadedCodexWorker,
+): Promise<void> {
+  if (codexBin.includes(sep) || onPath(codexBin)) return;
+  controlServer?.close();
+  await mcp.close();
+  loadedWorker.cleanup();
+  throw new Error(`the codex connector needs \`${codexBin}\` on PATH — install the Codex CLI and authenticate it`);
+}
+
 function createSupervisorDriver(o: {
   config: ReturnType<typeof configFromEnv>;
   persona: string | undefined;
@@ -357,12 +370,7 @@ export async function runCodexHost(): Promise<void> {
   process.on("SIGTERM", () => void shutdown());
   process.on("SIGHUP", () => void shutdown());
 
-  if (!codexBin.includes(sep) && !onPath(codexBin)) {
-    controlServer?.close();
-    await mcp.close();
-    loadedWorker.cleanup();
-    throw new Error(`the codex connector needs \`${codexBin}\` on PATH — install the Codex CLI and authenticate it`);
-  }
+  await requireCodexProgram(codexBin, controlServer, mcp, loadedWorker);
 
   let gen = -1;
   try {
