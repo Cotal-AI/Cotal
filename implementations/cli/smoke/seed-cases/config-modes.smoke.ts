@@ -1,5 +1,5 @@
 import { readdirSync, realpathSync, renameSync, unlinkSync } from "node:fs";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync, tmpdir, delimiter, join, REPO, HOST_ENV, check, cotal, freshCfg, readJson, track, finishScenario } from "./harness.js";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync, tmpdir, delimiter, join, REPO, HOST_ENV, check, cotal, freshCfg, readJson, rmSync, track, finishScenario } from "./harness.js";
 
 // An earlier seed run under a umask of 0002 left Cotal's config folder and its extension tree
 // group-writable, and the web seed's protected-path check refused them, failing `cotal update`.
@@ -77,6 +77,11 @@ try {
     check("linked extensions folder: the seed refuses, names it and writes nothing through it",
       linked.status === 1 && linked.stderr.includes(`the extensions folder ${extensions} is a symbolic link`) && readdirSync(real).length === 0 &&
         readdirSync(join(cfg, "cotal")).every((name) => !name.startsWith(".extensions")), linked.stderr);
+    writeFileSync(join(real, "extensions.json"), "{ damaged");
+    const damaged = cotal(cfg, ["ext", "seed", "--repair"], env);
+    check("linked extensions folder: a repair refuses before it moves the damaged inventory behind the link", damaged.status === 1 && damaged.stderr.includes("is a symbolic link") &&
+      /in place of the link, then run `[^`]*ext seed --repair`/.test(damaged.stderr) && readdirSync(real).join() === "extensions.json", { stderr: damaged.stderr, left: readdirSync(real) });
+    rmSync(join(real, "extensions.json"));
     unlinkSync(extensions);
     renameSync(real, extensions);
     const repaired = cotal(cfg, ["ext", "seed", "--repair"], env);

@@ -77,7 +77,8 @@ export function readCursor(): ReconcileCursor | undefined {
   if (
     typeof cursor.nonce !== "string" ||
     !SEED_BUILTINS.includes(cursor.package) ||
-    (cursor.packages !== undefined && !(Array.isArray(cursor.packages) && cursor.packages.every((name) => SEED_BUILTINS.includes(name)))) ||
+    (cursor.packages !== undefined && !(Array.isArray(cursor.packages) && cursor.packages.includes(cursor.package) &&
+      cursor.packages.every((name, at, all) => SEED_BUILTINS.includes(name) && all.indexOf(name) === at))) ||
     (cursor.phase !== "copy" && cursor.phase !== "add") ||
     (cursor.failed !== undefined && typeof cursor.failed !== "string")
   ) {

@@ -157,15 +157,20 @@ function createExtensionStage(config: string): string {
   assertPrivateStage(scratch);
   return scratch;
 }
+/** A write replaces the extensions folder by renaming, which would move a link and not the folder it names.
+ *  `then` ends the next step with what to run once the folder is in place. */
+export function refuseLinkedExtensions(then = ""): void {
+  const root = join(connectorConfigDir(), "extensions");
+  if (!lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) return;
+  throw new CommandFailure("refused", "UNSUPPORTED", `the extensions folder ${root} is a symbolic link, and Cotal can only replace a real folder`, {
+    target: { path: root }, remedy: `put the folder it links to at ${root} in place of the link${then}`,
+  });
+}
 /** Copy the prefix once. The caller holds the writer throughout staging, verification and promotion. */
 export function stageExtensions(): ExtensionStage {
   const config = connectorConfigDir(), root = join(config, "extensions");
   if (checkedRecord()) throw new Error("an unfinished extension promotion must be recovered before staging");
-  // A write replaces this folder by renaming, which would move the link and not the folder it names.
-  if (lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink())
-    throw new CommandFailure("refused", "UNSUPPORTED", `the extensions folder ${root} is a symbolic link, and Cotal can only replace a real folder`, {
-      target: { path: root }, remedy: `put the folder it links to at ${root} in place of the link`,
-    });
+  refuseLinkedExtensions();
   mkdirSync(config, { recursive: true, mode: 0o700 });
   protectedLocalDirectory(realpathSync(config));
   const windows = process.platform === "win32";

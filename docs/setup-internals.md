@@ -599,7 +599,8 @@ with the observed inode. Reclaim checks both again under its sentinel before it 
 file it judged.
 
 The reconcile journals a crash cursor before it stages a payload and before it installs. The cursor names
-every package of the set, so a repair after a crash refreshes all of them. Every mode
+every package of the set, so a repair after a crash refreshes all of them, also when an earlier repair
+stopped partway. Every mode
 installs the built-ins it has to replace as one set: one npm run into a stage beside the installed
 extensions, then one process that runs this CLI again and checks each built-in in turn. For each it
 checks the package npm recorded, its version, its entry file, its peer dependencies and shared peer
@@ -628,9 +629,12 @@ records under both locks. When those records identify an interrupted first insta
 installer is active or ambiguous, setup uses the same verified reinstall as `cotal ext seed
 --repair`. A missing generation stamp alone is not enough.
 When reconcile cannot establish safe recovery, it keeps the cursor and reports the repair command.
-A SIGINT or SIGTERM to the seed command before it replaces the built-ins discards the stage, so the
-installed extensions stay as they were. On Linux it also stops npm. An ordinary seed then clears its cursor, so a plain retry can finish
-seeding.
+A SIGINT or SIGTERM before the seed replaces the built-ins discards the stage, so the installed
+extensions stay as they were. On Linux it also stops npm. A signal that reaches only the seed while the
+check runs is handled when the check ends. An ordinary seed then clears its cursor, so a plain retry can
+finish seeding. A command that seeds first ends the same way and does not start.
+`cotal up` seeds within its start. It gets the signal once the stage is discarded, and then stops as it does
+at any other moment of the start.
 
 Earlier releases installed each connector in a child process, which recorded a liveness marker.
 The seed no longer starts such a child, but it still reads the marker, because one of an older release

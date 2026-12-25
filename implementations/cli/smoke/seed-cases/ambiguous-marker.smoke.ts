@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BIN, HOST_ENV, boot, bootArgs, cotal, join, check, freshCfg, seedDir, writeJson, listNames, track, finishScenario, spawn, existsSync, readdirSync, readFileSync, readJson, rmSync, statSync } from "./harness.js";
+import { BIN, HOST_ENV, boot, bootArgs, cotal, join, check, freshCfg, seedDir, writeJson, listNames, track, finishScenario, spawn, existsSync, readdirSync, readFileSync, readJson, rmSync, statSync, writeFileSync } from "./harness.js";
 import { acquireReconcileLock, seedChildStatus, clearChildMarker } from "../../src/seed/lock.js";
 import { processStartToken } from "@cotal-ai/workspace";
 import { randomBytes } from "node:crypto";
+import { renameSync } from "node:fs";
 
 const previousConfig = process.env.XDG_CONFIG_HOME;
 try {
@@ -102,6 +103,46 @@ try {
       retry.stdout.includes("connectors reconciled"), retry);
   }
 
+  // The same seed ahead of another command: the entry's own notice ends the process, so it has to wait until npm is stopped.
+  if (process.platform !== "win32") {
+    const cfg = track(freshCfg());
+    const command = spawn(process.execPath, [BIN, ...bootArgs], {
+      env: { ...HOST_ENV, XDG_CONFIG_HOME: cfg, COTAL_ALLOW_CHECKOUT_SEED: "1", DO_NOT_TRACK: "1" }, stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "", signalled = false;
+    command.stderr.on("data", chunk => {
+      stderr += chunk;
+      if (!signalled && stderr.includes("built-ins with npm")) signalled = command.kill("SIGINT");
+    });
+    const status = await new Promise<number | null>((resolve, reject) => { command.once("error", reject); command.once("close", resolve); });
+    check("SIGINT to a command that seeds first exits 130, says what was interrupted and leaves nothing behind", signalled && status === 130 &&
+      stderr.includes("the install of Cotal's connectors was interrupted\n") && stderr.includes("Interrupted before the command began, so it did nothing. Run it again.") &&
+      readdirSync(join(cfg, "cotal")).every((name) => !name.startsWith(".extensions")) && !existsSync(join(seedDir(cfg), "reconcile.cursor.json")), { status, stderr });
+    // `up` seeds within its start and handles signals itself: it stops a stack it has started, so the seed must not exit for it.
+    const start = track(freshCfg());
+    const program = `process.argv[1] = ${JSON.stringify(BIN)};
+      process.on("SIGINT", () => console.log("the start heard the signal" + (existsSync(${JSON.stringify(join(start, "cotal", ".extensions.lock.npm-child"))}) ? " with npm running" : "")));
+      const { existsSync } = await import("node:fs");
+      const { deferSeedToLaunch, seedBeforeLaunch } = await import(${JSON.stringify(new URL("../../src/seed/launch.ts", import.meta.url).href)});
+      deferSeedToLaunch();
+      try { await seedBeforeLaunch(); console.log("seeded"); } catch (error) { console.log("caught: " + error.message); }`;
+    const launch = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", program], {
+      env: { ...HOST_ENV, XDG_CONFIG_HOME: start, COTAL_ALLOW_CHECKOUT_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"],
+    });
+    let said = "", log = "", asked = false;
+    launch.stdout.on("data", chunk => { said += chunk; });
+    launch.stderr.on("data", chunk => {
+      log += chunk;
+      if (!asked && log.includes("built-ins with npm")) asked = launch.kill("SIGINT");
+    });
+    const ended = await new Promise<number | null>((resolve, reject) => { launch.once("error", reject); launch.once("close", resolve); });
+    check("SIGINT during the seed of a start is left to the start, which gets an error and no recovery to run", asked && ended === 0 &&
+      said.split("the start heard the signal\n").length === 2 && /caught: .*was interrupted/.test(said) && !existsSync(join(seedDir(start), "reconcile.cursor.json")) &&
+      readdirSync(join(start, "cotal")).every((name) => !name.startsWith(".extensions")), { ended, said, log });
+    const again = boot(cfg);
+    check("the same command run again seeds and succeeds", again.status === 0 && existsSync(join(seedDir(cfg), "stamp.json")), again);
+  }
+
   if (process.platform === "linux") for (const signal of ["SIGKILL", "SIGTERM"] as const) {
     const cfg = track(freshCfg());
     const npmMarker = join(cfg, "cotal", ".extensions.lock.npm-child");
@@ -171,8 +212,23 @@ try {
     check("SIGKILL during the check leaves a cursor for the whole set", readJson(cursor).packages?.length === 7, readJson(cursor));
     const refused = boot(cfg);
     check("the next command says how many connectors that seed was installing", refused.status !== 0 && refused.stderr.includes("(7 connectors, phase add;"), refused);
+    // A repair that ends at its first payload still owes the whole set.
+    const store = join(seedDir(cfg), "store"), payloads = join(store, readdirSync(store)[0]!);
+    renameSync(payloads, `${payloads}.aside`);
+    writeFileSync(payloads, "");
+    const blocked = cotal(cfg, ["ext", "seed", "--repair"]);
+    rmSync(payloads);
+    renameSync(`${payloads}.aside`, payloads);
+    check("a repair that ends at its first connector keeps the whole set in the cursor", blocked.status === 1 && !blocked.stderr.includes("Reconciling built-in opencode@") && readJson(cursor).packages?.length === 7, { blocked, cursor: readJson(cursor) });
+    const refreshes = (run: { stderr: string }) => run.stderr.split("Reconciling built-in ").length - 1;
     const repaired = cotal(cfg, ["ext", "seed", "--repair"]);
-    check("repair refreshes every connector of that set, not only the first", repaired.status === 0 && existsSync(plugin) && !existsSync(cursor), repaired);
+    check("repair refreshes every connector of that set, not only the first", repaired.status === 0 && refreshes(repaired) === 7 && existsSync(plugin) && !existsSync(cursor), repaired);
+    for (const packages of [[], ["claude"], ["opencode", "opencode"]]) {
+      rmSync(plugin, { force: true });
+      writeJson(cursor, { nonce: "old", package: "opencode", packages, phase: "add" });
+      const checked = cotal(cfg, ["ext", "seed", "--repair"]);
+      check(`a set cursor that contradicts itself (${JSON.stringify(packages)}) is repaired as a damaged one`, checked.status === 0 && existsSync(plugin) && !existsSync(cursor), checked);
+    }
   }
 } finally {
   if (previousConfig === undefined) delete process.env.XDG_CONFIG_HOME;

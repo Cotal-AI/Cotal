@@ -38,7 +38,7 @@ import { c } from "../ui.js";
 import type { ExtensionInstallRequest } from "../commands/ext.js";
 import { displayCmd, displayRemedy, selfArgv, verifiedCotalExecutables } from "../lib/self-exec.js";
 import { claimExtensionMutation } from "../lib/ext-mutation.js";
-import { recoverExtensionPromotion } from "../lib/extension-stage.js";
+import { recoverExtensionPromotion, refuseLinkedExtensions } from "../lib/extension-stage.js";
 import { exitInterrupted, handOverStartupNotice, INTERRUPT_SIGNALS, type InterruptSignal } from "../lib/interrupt-notice.js";
 import { completeSurface } from "../lib/surface-completion.js";
 import { assertReleasedSeedWriter, entryScript, extensionsInventoryMissing, isValidSemver, parseSemver, SEED_BUILTINS, seedDir, seedGeneration, seedStoreDir, seedStorePath, seedWriterKind, stampPath, writeJsonAtomic } from "./paths.js";
@@ -285,6 +285,14 @@ function steadyState(generation: string): boolean {
   return readWitness() !== undefined && authorityIntact() && builtinsAccounted() && builtinsMetadataCurrent() && !extensionsInventoryMissing() && officialExtensionsCurrent(generation) && readStamp()?.generation === generation && !reconcileLockActive();
 }
 
+/** Hold back the signal listeners of the command an automatic seed runs ahead of or within: one that ends the process
+ *  would leave npm running and the stage behind. `restore` puts them back. */
+function holdSignalListeners(): { restore(): void } {
+  const held = INTERRUPT_SIGNALS.map((signal) => [signal, process.rawListeners(signal) as (() => void)[]] as const);
+  for (const [signal, listeners] of held) for (const listener of listeners) process.off(signal, listener);
+  return { restore: () => { for (const [signal, listeners] of held) for (const listener of listeners.splice(0)) process.on(signal, listener); } };
+}
+
 async function reconcileWriting(mode: Mode, generation: string, automatic: boolean, resumeFirstSeed: boolean, selfUpdate: boolean, retryFailed: boolean, downgrade = false): Promise<ReconcileResult> {
   // Cheap lock-free pre-check: the steady state (stamp current, authority intact) is the common case
   // on EVERY command and must not pay a lock acquire. Health checks run FIRST so a lost authority or a
@@ -334,13 +342,13 @@ async function reconcileWriting(mode: Mode, generation: string, automatic: boole
     }
   }
   const releaseClosure = claimUpdateClosureAccess();
-  let interrupted: InterruptSignal | undefined;
+  let interrupted: InterruptSignal | undefined, held: ReturnType<typeof holdSignalListeners> | undefined;
   const onInterrupt = (signal: InterruptSignal): void => { interrupted ??= signal; };
   const cancelled = new Error("connector seed interrupted");
   let retryMode = mode;
   const checkInterrupted = async (whole: boolean, signal?: InterruptSignal): Promise<void> => {
     if (signal !== undefined) interrupted ??= signal;
-    else if (automatic || mode === "verify") return;
+    else if (mode === "verify") return;
     // Staging a payload cannot dispatch a signal. Poll before looking at it or starting another step.
     for (let turn = 0; turn < 2; turn++) await new Promise((resolve) => setImmediate(resolve));
     if (interrupted === undefined) return;
@@ -373,9 +381,10 @@ async function reconcileWriting(mode: Mode, generation: string, automatic: boole
     // themselves fail fast.
     let releaseMutation = claimExtensionMutation({ waitMs: 30000 });
     try {
-      if (!automatic && mode !== "verify") {
+      if (automatic || mode !== "verify") {
+        if (automatic) held = holdSignalListeners();
         for (const signal of INTERRUPT_SIGNALS) process.on(signal, onInterrupt);
-        handOverStartupNotice();
+        if (!automatic) handOverStartupNotice();
       }
       const result = await runUnderLocks(mode, generation, lock.nonce, async () => {
         // Provider imports take their own extension lock. Keep the reconcile lock and unfinished
@@ -391,7 +400,11 @@ async function reconcileWriting(mode: Mode, generation: string, automatic: boole
         if (JSON.stringify(loadExtensionsManifest()) !== before)
           throw new Error("installed extensions changed during connector refresh; retry the upgrade before committing its generation");
       }, checkInterrupted, resumeFirstSeed, retryFailed, automatic, downgrade);
-      if (automatic && !result.noop) pruneRetainedConnectorConfig();
+      if (automatic) {
+        if (!result.noop) pruneRetainedConnectorConfig();
+        // The invoking command must not go on after a signal that arrived during the commit.
+        await checkInterrupted(true);
+      }
       return result;
     } catch (e) {
       // This process is alive to see the failure, so the cursor it leaves says so: the next run
@@ -411,10 +424,17 @@ async function reconcileWriting(mode: Mode, generation: string, automatic: boole
     if (e !== cancelled || interrupted === undefined) throw e;
   } finally {
     for (const signal of INTERRUPT_SIGNALS) process.off(signal, onInterrupt);
+    held?.restore();
     releaseClosure();
   }
   const retry = retryMode === "auto" ? "cotal ext seed" : `cotal ext seed --${retryMode}`;
-  exitInterrupted(interrupted, `Connector seed interrupted. Run \`${retry}\` to finish seeding.`);
+  if (!automatic) exitInterrupted(interrupted, `Connector seed interrupted. Run \`${retry}\` to finish seeding.`);
+  // Cleaned up, so the command's own listeners decide how it ends. One that only takes note, as `up` does to stop
+  // the stack it started, gets this as the failure of its step.
+  const stopped = "the install of Cotal's connectors was interrupted";
+  console.error(`! ${stopped}`);
+  if (process.emit(interrupted, interrupted)) throw new Error(stopped);
+  exitInterrupted(interrupted, "Run the command again.");
 }
 
 /** A cursor left while the durable stamp still names an older generation is evidence that this
@@ -596,6 +616,8 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   let repairAllSeeded = false;
   const inventoryMissingAtStart = extensionsInventoryMissing();
   if (mode === "repair" || mode === "reset") {
+    // The inventory it may set aside is inside this folder.
+    refuseLinkedExtensions(`, then run \`${displayCmd()} ext seed --${mode}\``);
     ({ manifestRebuilt, repairAllSeeded } = prepareMaintenanceState(mode));
   } else if (mode === "verify" && inventoryMissingAtStart) {
     writeRecovery({ rebuildFromDisk: true });
@@ -648,17 +670,20 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   // A release that installed one package at a time could leave that package torn. A set replaces its
   // packages together, so an interrupted one left each as it was, still to be refreshed.
   const repairTarget = mode === "repair" && !cursor?.packages ? cursor?.package : undefined;
-  const unfinished = new Set(mode === "repair" ? cursor?.packages : undefined);
+  const unfinished = new Set(cursor && (cursor.packages ?? [cursor.package]));
   const seeded: string[] = [];
   const refreshed: string[] = [];
   const verified: string[] = [];
   const removedKept: string[] = [];
   const staged: { name: string; pkg: string; spec: string; version: string; source: "seeded" }[] = [];
+  // What a repair owes if this run ends early: what the cursor it found names, and what it staged itself.
+  const journal = (name: string, phase: ReconcileCursor["phase"]): void =>
+    writeCursor({ nonce, package: name, packages: [...new Set([...unfinished, ...staged.map((entry) => entry.name), name])], phase });
   const install = async (name: string, force: boolean): Promise<void> => {
     // The verifier is this CLI run again. An entry that cannot be refuses before anything is journaled (#1629).
     selfArgv();
     console.error(c.dim(`Reconciling built-in ${name}@${generation}`));
-    writeCursor({ nonce, package: name, packages: [...staged.map((entry) => entry.name), name], phase: "copy" });
+    journal(name, "copy");
     const spec = stageSeedPayload(generation, name, { force, quiet: quietFirstUse });
     staged.push({ name, pkg: SEEDED_EXTENSIONS[name].pkg, spec, version: generation, source: "seeded" });
     await checkInterrupted(!cursor);
@@ -685,7 +710,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   for (const name of SEED_BUILTINS) {
     const entry = installedEntry(name);
     const wasSeeded = everSeeded.has(name) && mode !== "reset";
-    if (canKeep && wasSeeded && name !== repairTarget && (entry ? repairAllSeeded && !connectorMetadataStale(entry) : manifestRebuilt) && canKeep(name, generation, entry)) {
+    if (canKeep && wasSeeded && !unfinished.has(name) && (entry ? repairAllSeeded && !connectorMetadataStale(entry) : manifestRebuilt) && canKeep(name, generation, entry)) {
       if (entry || await (await import("../commands/ext.js")).recordSeededCopy(SEEDED_EXTENSIONS[name].pkg, seedStorePath(generation, name), generation)) {
         verified.push(name);
         continue;
@@ -745,8 +770,8 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     }
   }
 
+  if (staged.length) journal(staged[0]!.name, "add");
   if (mode !== "verify" && staged.length) {
-    writeCursor({ nonce, package: staged[0]!.name, packages: staged.map(({ name }) => name), phase: "add" });
     await seedSet(staged, generation, (signal) => checkInterrupted(!cursor, signal));
     await checkInterrupted(true);
   }
@@ -768,7 +793,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     for (const entry of operators) verifyOperatorInstalled(entry.pkg, generation);
   } else if (operators.length) {
     clearCursor();
-    if (!await reconcileOperators(operators, generation, mode === "auto" && automatic))
+    if (!await reconcileOperators(operators, generation, mode === "auto" && automatic, (signal) => checkInterrupted(true, signal)))
       return { noop: false, seeded, refreshed, verified, removedKept };
     refreshed.push(...operators.map(({ pkg }) => pkg));
   }
@@ -800,7 +825,7 @@ const OPERATOR_RETRY_MS = 60_000;
 
 /** Defer repeat repairs at the same generation. A CLI upgrade makes the old version unusable, so
  * the next launch must retry even if the preceding launch could not reach npm. */
-async function reconcileOperators(requests: readonly (ExtensionInstallRequest & { recordedVersion: string })[], generation: string, automatic: boolean): Promise<boolean> {
+async function reconcileOperators(requests: readonly (ExtensionInstallRequest & { recordedVersion: string })[], generation: string, automatic: boolean, stopIfInterrupted: (signal?: InterruptSignal) => Promise<void>): Promise<boolean> {
   const retry = join(seedDir(), "operator-fetch.retry");
   const versionSkew = requests.some(({ recordedVersion }) => recordedVersion !== generation);
   const key = createHash("sha256").update(JSON.stringify(requests.map(({ pkg, spec, version }) => ({ pkg, spec, version })))).digest("hex");
@@ -814,13 +839,14 @@ async function reconcileOperators(requests: readonly (ExtensionInstallRequest & 
       }
     } catch { /* An absent or unreadable hint does not prevent an attempt. */ }
   }
-  const { installExtensionSet } = await import("../commands/ext.js");
+  const { ExtensionAddInterrupted, installExtensionSet } = await import("../commands/ext.js");
   for (const { pkg } of requests) console.error(c.dim(`Reconciling extension ${pkg}@${generation}`));
   try {
     await installExtensionSet(requests, console.error, { isolate: true, ...(automatic ? { automatic: true } : {}) });
     for (const { pkg } of requests) verifyOperatorInstalled(pkg, generation);
     return true;
   } catch (error) {
+    await stopIfInterrupted(error instanceof ExtensionAddInterrupted ? error.signal : undefined);
     const failure = automatic && error instanceof Error ? error.cause : undefined;
     if (versionSkew && (failure === "timeout" || failure === "transient" || failure === "unreachable" || failure === "uncached")) {
       const pending = requests.map(({ pkg, recordedVersion }) => recordedVersion === generation ? pkg : `${pkg}@${recordedVersion}`).join(", ");
