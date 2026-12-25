@@ -73,7 +73,7 @@ export async function checkPluginJoinReplay(check: Check): Promise<void> {
       if (args[0] !== pluginChannelStream(space)) return consumer;
       const fetch = consumer.fetch.bind(consumer);
       consumer.fetch = (opts) => {
-        if (shortened || !opts?.max_bytes) return fetch(opts);
+        if (shortened || !opts || !("max_bytes" in opts)) return fetch(opts);
         shortened = true;
         return fetch({ max_messages: 1, expires: opts.expires });
       };
