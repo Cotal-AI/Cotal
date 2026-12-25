@@ -679,6 +679,14 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const installJson = s.run(["completion", "install", "bash", "--json"]);
   const bashrc = join(s.home, ".bashrc");
   check("completion install --json is one ok envelope and writes the managed block", installJson.status === 0 && outcomeOf(installJson.stdout) === "ok" && existsSync(bashrc) && readFileSync(bashrc, "utf8").includes(`# >>> cotal completion >>>\nsource '${join(s.xdg, "cotal", "completion.bash")}'\n# <<< cotal completion <<<\n`), shown(installJson));
+  // PowerShell takes several seconds to start on a busy computer, and only it knows where its profile is.
+  if (process.platform !== "win32") {
+    const slow = join(s.home, "slow"), profile = join(s.home, "profile.ps1");
+    mkdirSync(slow);
+    writeFileSync(join(slow, "pwsh"), `#!/bin/sh\nsleep 4\nprintf %s '${profile}'\n`, { mode: 0o755 });
+    const waited = s.json({ PATH: `${slow}:${process.env.PATH ?? ""}` });
+    check("a PowerShell that takes four seconds to start is waited for", waited.status === 0 && s.shellOf(waited.env, "powershell")?.state === "missing", shown(waited));
+  }
   // With no pwsh on PATH there is no profile to wire, so install refuses without guessing one.
   const pwsh = s.run(["completion", "install", "powershell"]);
   check("completion install powershell is refused, naming the supported loading command", pwsh.status === 2 && pwsh.stdout === "" && pwsh.stderr.includes("the supported loading command is: `cotal completion script powershell | Out-String | Invoke-Expression`"), shown(pwsh));
