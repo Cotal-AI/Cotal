@@ -22,6 +22,8 @@ export interface HelloInfo {
 
 interface Pending {
   op: ClientRequest["op"];
+  /** Where the output of the subscription this request asks for goes. */
+  output?: (data: Buffer) => void;
   resolve: (reply: ServerReply) => void;
   reject: (err: Error) => void;
 }
@@ -40,7 +42,6 @@ export class SeatClient {
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private output = new Map<number, (data: Buffer) => void>();
-  private pendingSubscribe: ((data: Buffer) => void) | undefined;
   private exits = new Set<() => void>();
   private helloInfo: HelloInfo | undefined;
   private pendingExit = false;
@@ -133,19 +134,13 @@ export class SeatClient {
   }
 
   async subscribeOutput(fn: (data: Buffer) => void): Promise<() => void> {
-    this.pendingSubscribe = fn;
-    try {
-      const reply = await this.request({ op: "subscribe-output" });
-      if (!reply.ok || reply.op !== "subscribe-output") throw new Error(reply.ok ? "unexpected subscribe reply" : reply.error);
-      this.output.set(reply.sub, fn);
-      const sub = reply.sub;
-      return () => {
-        this.output.delete(sub);
-        void this.request({ op: "unsubscribe-output", sub }).catch(() => undefined);
-      };
-    } finally {
-      if (this.pendingSubscribe === fn) this.pendingSubscribe = undefined;
-    }
+    const reply = await this.request({ op: "subscribe-output" }, fn);
+    if (!reply.ok || reply.op !== "subscribe-output") throw new Error(reply.ok ? "unexpected subscribe reply" : reply.error);
+    const sub = reply.sub;
+    return () => {
+      this.output.delete(sub);
+      void this.request({ op: "unsubscribe-output", sub }).catch(() => undefined);
+    };
   }
 
   /** How the child ended, once the custodian has said so (hello, exit event, or wait-exit). */
@@ -269,13 +264,13 @@ export class SeatClient {
     this.supersededFns.clear();
   }
 
-  private request<T extends Omit<ClientRequest, "id">>(body: T): Promise<ServerReply> {
+  private request<T extends Omit<ClientRequest, "id">>(body: T, output?: Pending["output"]): Promise<ServerReply> {
     if (this.lost) return Promise.reject(this.lost);
     if (!this.sock || this.closed) return Promise.reject(new Error("seat client is closed"));
     const id = this.nextId++;
     const req = { ...body, id } as ClientRequest;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { op: body.op, resolve, reject });
+      this.pending.set(id, { op: body.op, output, resolve, reject });
       try {
         this.sock!.write(encodeFrame(req));
       } catch (e) {
@@ -289,8 +284,7 @@ export class SeatClient {
     const msg = raw as ServerReply | ServerEvent;
     if ("event" in msg) {
       if (msg.event === "output") {
-        const fn = this.output.get(msg.sub) ?? this.pendingSubscribe;
-        if (fn) fn(Buffer.from(msg.data, "base64"));
+        this.output.get(msg.sub)?.(Buffer.from(msg.data, "base64"));
         return;
       }
       if (msg.event === "superseded") {
@@ -313,6 +307,8 @@ export class SeatClient {
     const pending = this.pending.get(msg.id);
     if (!pending) return;
     this.pending.delete(msg.id);
+    // Set here, because the first output can arrive in the same read as this answer.
+    if (msg.ok && msg.op === "subscribe-output" && pending.output) this.output.set(msg.sub, pending.output);
     pending.resolve(msg);
   }
 

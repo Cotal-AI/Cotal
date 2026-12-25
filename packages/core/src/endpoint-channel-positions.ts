@@ -89,7 +89,7 @@ export class EndpointChannelPositions {
    * `replay=off` channel returns no messages, so `focus` can't become a history bypass for a
    * channel that denies replay to everyone else (the read ACL bounds *which* channels recall can
    * touch; this app gate bounds *whether* a permitted channel replays). Ingest still ack-drops
-   * focus-mode ambient/mentions on this channel on the promise that they stay recallable (#977) —
+   * focus-mode ambient/mentions on this channel on the promise that they stay recallable —
    * the gate means that promise cannot be kept, so it reports `dropped: true` rather than pretend
    * the window was empty and complete.
    */
