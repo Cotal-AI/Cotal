@@ -1039,6 +1039,13 @@ try {
   const programs = Object.entries(lock.packages).filter(([key, entry]) =>
     /\/(?:@anthropic-ai\/claude-agent-sdk|@1jehuang\/jcode)-(?!sdk)[^/]+$/.test(key) && entry.resolved !== "file:unused-program.tgz").map(([key]) => key);
   check("the first seed installs no copy of the Claude Code or Jcode program", programs.length === 0, programs);
+  const replaced = Object.entries(lock.packages).filter(([, entry]) => entry.resolved === "file:unused-program.tgz").map(([key]) => {
+    const manifest = join(extensionPrefix, key, "package.json");
+    return { key, onDisk: existsSync(manifest) ? (JSON.parse(readFileSync(manifest, "utf8")) as { name: string }).name : undefined };
+  });
+  const present = replaced.filter(({ onDisk }) => onDisk !== undefined);
+  check(`the lock names the empty package ${replaced.length} times, ${present.length} of them are on disk, and no other package is there`,
+    present.length > 0 && present.every(({ onDisk }) => onDisk === "cotal-unused-program"), replaced);
   const readerDir = join(base, "saved-sessions");
   mkdirSync(readerDir);
   const reader = spawnSync(process.execPath, [join(prefixNow(), "node_modules", "@cotal-ai", "connector-claude-code", "dist", "saved-session-reader.mjs"), realpathSync(readerDir), "1"],
