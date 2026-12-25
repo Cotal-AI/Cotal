@@ -5,6 +5,8 @@ use url::{Host, Url};
 #[cfg(feature = "desktop")]
 pub mod app;
 #[cfg(feature = "desktop")]
+mod announcement;
+#[cfg(feature = "desktop")]
 mod native_presence;
 #[cfg(feature = "desktop")]
 pub mod updater;
@@ -128,6 +130,8 @@ pub enum DesktopRequest {
         #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
         local_only: Option<bool>,
     },
+    #[serde(rename = "logout-repair")]
+    LogoutRepair { idp: String, targets: Vec<AccessTarget> },
     #[serde(rename = "logout", rename_all = "camelCase")]
     Logout {
         idp: String,
@@ -157,7 +161,15 @@ pub enum DesktopRequest {
     #[serde(rename = "service-connect")]
     Connect { space: String },
     #[serde(rename = "service-disconnect")]
-    Disconnect { space: String },
+    Disconnect {
+        space: String,
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        reviewed: Option<ReviewedDisconnect>,
+    },
+    #[serde(rename = "service-disconnect-review")]
+    DisconnectReview { space: String },
     #[serde(rename = "service-status")]
     ServiceStatus { space: String },
     #[serde(rename = "manager-start")]
@@ -211,6 +223,36 @@ pub struct Handover {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AccessKind { File, Folder }
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessTarget {
+    path: String,
+    kind: AccessKind,
+    from: String,
+    to: String,
+}
+
+impl AccessTarget {
+    fn valid(&self) -> bool {
+        let path = &self.path;
+        if path.is_empty() || path.len() > 4096 || path.chars().any(|c| c.is_control() || c == '\\')
+            || matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+            || path != "." && path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return false;
+        }
+        let mode = |value: &str| {
+            if value.len() != 4 || !value.bytes().all(|c| (b'0'..=b'7').contains(&c)) { return None; }
+            u16::from_str_radix(value, 8).ok()
+        };
+        matches!((mode(&self.from), mode(&self.to)), (Some(from), Some(to))
+            if from != to && (from & to) == from && ((from ^ to) & !0o700) == 0)
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum LogoutMode { Ordinary, Local, LocalOnly }
 
@@ -235,6 +277,24 @@ struct ReviewedSpace {
     agents: Option<Vec<String>>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedDisconnect {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    agents: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+    custody: Option<String>,
+}
+
+fn validate_reviewed_agents(agents: &[String]) -> Result<(), String> {
+    let mut ids = std::collections::HashSet::new();
+    if agents.iter().any(|id| id.is_empty() || id.len() > 128
+        || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') || !ids.insert(id)) {
+        return Err("Invalid agent ids in review.".into());
+    }
+    Ok(())
+}
+
 impl ReviewedLogout {
     fn validate(&self) -> Result<(), String> {
         let provider = browser_url(&self.idp)?;
@@ -253,11 +313,7 @@ impl ReviewedLogout {
             DesktopRequest::ConnectCheck { space: row.space.clone() }.validate()?;
             if !spaces.insert(&row.space) { return Err("Duplicate space in sign-out review.".into()); }
             if let Some(agents) = &row.agents {
-                let mut ids = std::collections::HashSet::new();
-                if agents.iter().any(|id| id.is_empty() || id.len() > 128
-                    || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') || !ids.insert(id)) {
-                    return Err("Invalid agent ids in sign-out review.".into());
-                }
+                validate_reviewed_agents(agents)?;
             }
         }
         Ok(())
@@ -303,6 +359,7 @@ impl DesktopRequest {
             Self::Spaces { .. } => "spaces",
             Self::Login { .. } => "login",
             Self::LogoutReview { .. } => "logout-review",
+            Self::LogoutRepair { .. } => "logout-repair",
             Self::Logout { .. } => "logout",
             Self::Setup { .. } => "setup",
             Self::SpaceRecover { .. } => "space-recover",
@@ -314,6 +371,7 @@ impl DesktopRequest {
             Self::RegisterAgain { .. } => "register-again",
             Self::Connect { .. } => "service-connect",
             Self::Disconnect { .. } => "service-disconnect",
+            Self::DisconnectReview { .. } => "service-disconnect-review",
             Self::ServiceStatus { .. } => "service-status",
             Self::ManagerStart { .. } => "manager-start",
             Self::AgentApps { .. } => "agent-apps",
@@ -353,7 +411,7 @@ impl DesktopRequest {
                     return Err("Invalid release version.".into());
                 }
             }
-            Self::Login { idp } | Self::LogoutReview { idp, .. } | Self::Logout { idp, .. } | Self::Setup { idp, .. } => {
+            Self::Login { idp } | Self::LogoutReview { idp, .. } | Self::LogoutRepair { idp, .. } | Self::Logout { idp, .. } | Self::Setup { idp, .. } => {
                 let u = browser_url(idp)?;
                 if u.query().is_some() || u.fragment().is_some() {
                     return Err("A provider URL cannot contain a query or fragment.".into());
@@ -369,7 +427,8 @@ impl DesktopRequest {
             | Self::Register { space }
             | Self::RegisterAgain { space }
             | Self::Connect { space }
-            | Self::Disconnect { space }
+            | Self::Disconnect { space, .. }
+            | Self::DisconnectReview { space }
             | Self::ServiceStatus { space }
             | Self::ManagerStart { space } => {
                 if space.is_empty()
@@ -386,12 +445,36 @@ impl DesktopRequest {
         if let Self::Setup { space, .. } = self {
             Self::ConnectCheck { space: space.clone() }.validate()?;
         }
+        if let Self::Disconnect { reviewed: Some(reviewed), .. } = self {
+            if serde_json::to_vec(self).map_err(|_| "The removal request could not be encoded.")?.len() >= 64 * 1024 {
+                return Err("The removal request is too large.".into());
+            }
+            if let Some(agents) = &reviewed.agents { validate_reviewed_agents(agents)?; }
+            if let Some(custody) = &reviewed.custody {
+                if custody.len() != 64 || !custody.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+                    return Err("Invalid custody in space removal review.".into());
+                }
+            }
+        }
+        if let Self::Disconnect { provider: Some(provider), .. } = self {
+            let url = browser_url(provider)?;
+            if provider.len() > 2048 || url.query().is_some() || url.fragment().is_some() {
+                return Err("Invalid provider in space removal request.".into());
+            }
+        }
         if let Self::Logout { reviewed: Some(reviewed), .. } = self {
             // Same line limit as the bundled command's stdin reader, including its newline.
             if serde_json::to_vec(self).map_err(|_| "The sign-out request could not be encoded.")?.len() >= 64 * 1024 {
                 return Err("The sign-out request is too large.".into());
             }
             reviewed.validate()?;
+        }
+        if let Self::LogoutRepair { targets, .. } = self {
+            let mut paths = std::collections::HashSet::new();
+            if targets.is_empty() || targets.iter().any(|target| !target.valid() || !paths.insert(&target.path))
+                || serde_json::to_vec(self).map_err(|_| "The file access request could not be encoded.")?.len() >= 64 * 1024 {
+                return Err("Invalid file access request.".into());
+            }
         }
         // The bridge owns installer selection; the webview can only name an app and consent to replacing Codex.
         if let Self::AgentAppInstall { name, .. } | Self::AgentAppSignIn { name } | Self::AgentAppSetup { name, .. } = self {
@@ -421,8 +504,8 @@ impl DesktopRequest {
         if let Self::RepairApply { digest, consent, .. } = self {
             if digest.len() != 64
                 || !digest.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                || consent.len() > 4
-                || !consent.iter().all(|item| matches!(item.as_str(), "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration"))
+                || consent.len() > 4 + (consent.iter().any(|item| item == "fix-file-access") as usize)
+                || !consent.iter().all(|item| matches!(item.as_str(), "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration" | "fix-file-access"))
             {
                 return Err("Invalid repair approval.".into());
             }
@@ -509,6 +592,16 @@ pub fn daemon_env_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_app_version_uses_the_package_info_without_the_bridge() {
+        // Windows checks the source out with CRLF line ends.
+        let source = include_str!("app.rs").replace("\r\n", "\n");
+        assert!(source.contains("fn app_version(app: AppHandle) -> String {\n    app.package_info().version.to_string()\n}"));
+        assert!(source.contains("            app_version,"));
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["version"], "../../bin/package.json");
+    }
     #[test]
     fn runtime_sidecar_matches_bundle_configuration() {
         let config: serde_json::Value = serde_json::from_str(if cfg!(windows) {
@@ -682,6 +775,33 @@ mod tests {
     }
 
     #[test]
+    fn service_disconnect_accepts_only_a_closed_review_and_forwards_it() {
+        use serde_json::json;
+        assert_native_logout_forwards(json!({"op":"service-disconnect-review","space":"team"}));
+        assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team"}));
+        assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team","provider":"https://cotal.cloud/api/auth","reviewed":{"agents":[]}}));
+        assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team","provider":"https://cotal.cloud/api/auth","reviewed":{"agents":[],"custody":"a".repeat(64)}}));
+        for agents in [json!(null), json!([]), json!(["uid_writer"])] {
+            assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team","reviewed":{"agents":agents}}));
+        }
+        for input in [
+            json!({"op":"service-disconnect-review","space":"team","reviewed":{}}),
+            json!({"op":"service-disconnect","space":"team","reviewed":null}),
+            json!({"op":"service-disconnect","space":"team","reviewed":{}}),
+            json!({"op":"service-disconnect","space":"team","provider":null}),
+            json!({"op":"service-disconnect-review","space":"team","provider":"https://cotal.cloud/api/auth"}),
+            json!({"op":"service-disconnect","space":"team","reviewed":{"agents":null,"space":"team"}}),
+            json!({"op":"service-disconnect","space":"team","reviewed":{"agents":[],"custody":null}}),
+        ] {
+            assert!(serde_json::from_value::<DesktopRequest>(input).is_err());
+        }
+        for agents in [json!(["uid_writer","uid_writer"]), json!(["bad/id"]), json!(["a".repeat(129)])] {
+            let request = serde_json::from_value::<DesktopRequest>(json!({"op":"service-disconnect","space":"team","reviewed":{"agents":agents}})).unwrap();
+            assert!(request.validate().is_err());
+        }
+    }
+
+    #[test]
     fn agent_app_setup_validates_the_application_name() {
         for (name, valid) in [("claude", true), ("connector-2", true), ("", false), ("-x", false), ("Claude", false), ("a b", false), ("../x", false), (&"a".repeat(65)[..], false)] {
             assert_eq!(DesktopRequest::AgentAppSetup { name: name.into(), space: None }.validate().is_ok(), valid, "{name}");
@@ -768,6 +888,32 @@ mod tests {
             let request = serde_json::from_value::<DesktopRequest>(json!({"op":"logout","idp":idp,"stopAgents":true,"reviewed":reviewed})).unwrap();
             assert!(request.validate().is_err(), "invalid {field}");
         }
+    }
+
+    #[test]
+    fn logout_repair_forwards_only_a_closed_list_of_relative_targets() {
+        use serde_json::json;
+        let target = json!({"path":".","kind":"folder","from":"2010","to":"2510"});
+        let input = json!({"op":"logout-repair","idp":"https://example.com/api/auth","targets":[target]});
+        assert_native_logout_forwards(input.clone());
+        let mut extra = input.clone();
+        extra["localOnly"] = json!(true);
+        assert!(serde_json::from_value::<DesktopRequest>(extra).is_err());
+        let mut extra = input.clone();
+        extra["targets"][0]["owner"] = json!(true);
+        assert!(serde_json::from_value::<DesktopRequest>(extra).is_err());
+        for path in ["", "/etc/a", "a/../b", "..", "a\nb", "C:/a", "a\\b"] {
+            let mut invalid = input.clone();
+            invalid["targets"][0]["path"] = json!(path);
+            assert!(serde_json::from_value::<DesktopRequest>(invalid).unwrap().validate().is_err(), "{path:?}");
+        }
+        let mut invalid = input.clone();
+        invalid["targets"][0]["to"] = json!("2800");
+        assert!(serde_json::from_value::<DesktopRequest>(invalid).unwrap().validate().is_err());
+        let mut invalid = input.clone();
+        invalid["targets"] = json!([target, target]);
+        assert!(serde_json::from_value::<DesktopRequest>(invalid).unwrap().validate().is_err());
+        assert!(serde_json::from_value::<DesktopRequest>(json!({"op":"repair-apply","digest":"a".repeat(64),"consent":["fix-file-access"]})).unwrap().validate().is_ok());
     }
 
     #[test]

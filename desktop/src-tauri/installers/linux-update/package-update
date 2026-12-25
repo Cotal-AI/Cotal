@@ -49,17 +49,19 @@ if [[ $mode == supported ]]; then
   exit "$result"
 fi
 
-case $mode in scheduled|check|install|admin-install|enable|disable) ;; *) exit 2 ;; esac
+case $mode in scheduled|check|install|admin-install|enable|disable|paused) ;; *) exit 2 ;; esac
 # systemd sets the unit's invocation id; the run record is named by it, so nothing runs without one.
-[[ ${INVOCATION_ID:-} =~ ^[0-9a-f]{32}$ ]] || exit 1
-[[ $EUID == 0 && ! -e /run/ostree-booted ]] || exit 1
 can_run() { [[ -d $state && ! -e $state/removing && -f $app/package-update ]]; }
-can_run || exit 0
-run_id=$INVOCATION_ID
-started=$(date +%s%3N)
-stage=lock before='' candidate_version='' after=''
-# Set by record() once this run's record has ended, and by the lock wait when it runs out. work is the run's scratch folder.
-ended_recorded=no lock_timed_out=no work=''
+if [[ $mode != paused ]]; then
+  [[ ${INVOCATION_ID:-} =~ ^[0-9a-f]{32}$ ]] || exit 1
+  [[ $EUID == 0 && ! -e /run/ostree-booted ]] || exit 1
+  can_run || exit 0
+  run_id=$INVOCATION_ID
+  started=$(date +%s%3N)
+  stage=lock before='' candidate_version='' after=''
+  # Set by record() once this run's record has ended, and by the lock wait when it runs out. work is the run's scratch folder.
+  ended_recorded=no lock_timed_out=no work=''
+fi
 
 json_text() { if [[ -n $1 ]]; then printf '"%s"' "$1"; else printf null; fi; }
 
@@ -127,16 +129,65 @@ unresolved() {
   installed=$(pointed_run last-installed.json) || return 0
   [[ -n $install && $install != "$installed" ]]
 }
-# Whether a run of the package worker other than this one could still be live, by systemd's own answer for each unit that
-# installs. An answer that does not read is live.
+install_units=(scheduled install admin-install)
+# 0 live, 1 idle, 2 unknown. Only an exact, non-empty invocation match identifies this run.
+unit_activity() {
+  local out line active='' seen=no invocation=''
+  out=$(timeout -k 5 10 systemctl show --property=ActiveState --property=InvocationID "cotal-package-update@$1.service" 2>/dev/null) || return 2
+  while IFS= read -r line; do
+    case $line in
+      ActiveState=*) [[ $seen == no ]] || return 2; seen=yes; active=${line#ActiveState=} ;;
+      InvocationID=*) invocation=${line#InvocationID=} ;;
+    esac
+  done <<< "$out"
+  case $active in
+    inactive|failed) return 1 ;;
+    active|activating|deactivating|reloading|refreshing)
+      if [[ -n ${run_id:-} && $invocation == "$run_id" ]]; then return 1; fi
+      return 0 ;;
+    *) return 2 ;;
+  esac
+}
+
+# An answer that does not read is live for the administrator's install gate.
 another_live() {
-  local unit out
-  for unit in scheduled install admin-install; do
-    out=$(timeout -k 5 10 systemctl show --property=ActiveState --property=InvocationID "cotal-package-update@$unit.service" 2>/dev/null) || return 0
-    [[ $out =~ ActiveState=(active|activating|deactivating|reloading) && $out != *"InvocationID=$run_id"* ]] && return 0
+  local unit status
+  for unit in "${install_units[@]}"; do
+    status=0; unit_activity "$unit" || status=$?
+    [[ $status == 1 ]] || return 0
   done
   return 1
 }
+
+pause_readable() {
+  can_run && [[ -x $state ]] || return 1
+  local path
+  for path in "$state/last-install.json" "$state/last-installed.json"; do
+    if [[ ! -L $path && -f $path && ! -r $path ]]; then return 1; fi
+  done
+}
+
+report_pause() {
+  local unit status answer=paused
+  pause_readable || return 1
+  if ! unresolved; then printf 'clear\n'; return; fi
+  for unit in "${install_units[@]}"; do
+    status=0; unit_activity "$unit" || status=$?
+    case $status in
+      0) answer=running; break ;;
+      2) answer=unknown ;;
+    esac
+  done
+  pause_readable || return 1
+  if ! unresolved; then answer=clear; fi
+  [[ $answer != unknown ]] || return 1
+  printf '%s\n' "$answer"
+}
+if [[ $mode == paused ]]; then
+  unset run_id
+  report_pause
+  exit $?
+fi
 
 # A run that exits before stage install without an ended record, from a failing command, a signal or its lock wait running out,
 # records its own end on the way out: failed, changed no, at its current stage, as lock-wait when the wait ran out and as stopped

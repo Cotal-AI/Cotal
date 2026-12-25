@@ -78,8 +78,11 @@ if (staged) assert.ok(["app", "cli", "unrecorded", "app-status-unavailable", "ap
 const stagedApp = staged === "app" || staged === "app-status-unavailable" || staged === "app-current-service";
 const refusal = process.argv.find(arg => ["--modified-unit", "--foreign-native", "--unreadable-native", "--occupied"].includes(arg));
 if (process.argv.length === 2) {
-  const regression = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), "--missing-program", "--stopped", "--update-first"], { stdio: "inherit", timeout: 180_000 });
-  if (regression.status !== 0) throw new Error(`stopped missing-program regression failed: ${regression.error ?? regression.status ?? regression.signal}`);
+  // A running service whose user manager was reloaded is repaired too, unless another process is the unit's main process.
+  for (const flags of [["--stopped", "--update-first"], ["--reloaded"], ["--reloaded", "--foreign-native"]]) {
+    const regression = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), "--missing-program", ...flags], { stdio: "inherit", timeout: 180_000 });
+    if (regression.status !== 0) throw new Error(`missing-program regression ${flags.join(" ")} failed: ${regression.error ?? regression.status ?? regression.signal}`);
+  }
 }
 const repo = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const root = mkdtempSync(join(tmpdir(), "dup-"));
@@ -194,6 +197,10 @@ const control = createServer(async (request, response) => {
     } else if (request.url === "/show") {
       calls.pop();
       response.end(String(refusal === "--foreign-native" ? process.pid : mainPid)); return;
+    } else if (request.url === "/exec-pid") {
+      // systemd clears ExecStart's PID when the user manager reloads; a service started afterwards has its own again.
+      calls.pop();
+      response.end(String(process.argv.includes("--reloaded") && mainPid === oldPid ? 0 : refusal === "--foreign-native" ? process.pid : mainPid)); return;
     } else if (request.url === "/daemon-reload") {
       if (existsSync(join(root, "fail-daemon-reload"))) { response.writeHead(500).end("daemon-reload denied"); return; }
       writeFileSync(loadedOomPolicyFile, /^[ \t]*OOMPolicy=continue$/m.test(readFileSync(unitPath, "utf8")) ? "continue\n" : "stop\n", { mode: 0o600 });
@@ -263,7 +270,7 @@ const fs=require('node:fs');
 if(process.argv.slice(-3).join(' ')!=='ExecStartEx ExecStopEx ExecStopPostEx')process.exit(99);
 if(${JSON.stringify(refusal === "--unreadable-native")})process.exit(88);
 const args=[.../^ExecStart=(.*)$/m.exec(fs.readFileSync(${JSON.stringify(unitPath)},'utf8'))[1].matchAll(/"([^"]+)"|([^\\s"]+)/g)].map(m=>m[1]??m[2]);
-fetch('http://127.0.0.1:${port}/show').then(r=>r.text()).then(pid=>{
+fetch('http://127.0.0.1:${port}/exec-pid').then(r=>r.text()).then(pid=>{
   for (const data of [[[args[0],args,[],0,0,0,0,Number(pid),0,0]],[],[]]) console.log(JSON.stringify({type:'a(sasasttttuii)',data}));
 }).catch(()=>process.exit(99));
 `, { mode: 0o700 });

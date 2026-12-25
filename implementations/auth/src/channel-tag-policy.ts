@@ -4,10 +4,10 @@ import type { ChannelTagDecisionEvidence } from "./channel-tag-gates.js";
 import { isChannelTagName, isChannelTagValue } from "./channel-tag-input.js";
 import { isAgentId, isPersonId, nonempty, recordedTagActor, type AbandonedAppend, type ChannelTagEntryStore, type PersonId, type Registration, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
 import { isRuleId, tagPolicyRevision, type StoredTagTerminal } from "./channel-tag-terminal.js";
-import { appendRequestLog, ChannelTagStoreUnavailable, inspectRequestLog, logTime, openRequestLog, provisionRequestLog, readRequestLog,
+import { appendRequestLog, ChannelTagStoreUnavailable, inspectRequestLog, logTime, openRequestLog, provisionRequestLog, readRequestLog, registrationRoom,
   type RequestLogConnection, type RequestLogHistory } from "./channel-tag-log-broker.js";
 import { logChanges, rawTagPolicy } from "./channel-tag-log-records.js";
-import { ownsPreparedTerminal, publishPreparedTerminal, recoverRequestLog } from "./channel-tag-log-write.js";
+import { ownsPreparedTerminal, publishPreparedTerminal, recoverRequestLog, removeForRegistration } from "./channel-tag-log-write.js";
 import { tagSaveHead } from "./channel-tag-save-records.js";
 import type { RequestLogLimits } from "./channel-tag-log-proof.js";
 import type { TagPrerequisiteGenerations } from "./channel-tag-staging.js";
@@ -39,8 +39,10 @@ type PrivateBinding = Pick<PolicyStoreOptions, "withExclusiveSelection" | "decis
 const stores = new WeakMap<ChannelTagEntryStore, PrivateBinding>();
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
-export function provisionChannelTagPolicyStore(options: RequestLogConnection, seed: RegistrationHead, limits: RequestLogLimits): Promise<string> {
-  return provisionRequestLog(options, seed, limits);
+export function provisionChannelTagPolicyStore(options: RequestLogConnection, seed: RegistrationHead, limits: RequestLogLimits,
+  auditMaxBytes: number,
+): Promise<string> {
+  return provisionRequestLog(options, seed, limits, auditMaxBytes);
 }
 
 /** Bind on one broker-attributed connection. Provisioning is outside this reader. */
@@ -94,7 +96,9 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
       if (changes?.length === 1) {
         const [key, row] = changes[0]!;
         if (!Object.hasOwn(snapshot.head.registrations, key)) {
-          return appendRequestLog(bound, history, head, { kind: "registration", epoch: bound.epoch, ref: row.attempt }, undefined, row);
+          const room = registrationRoom(bound, history, head, row), authority = decisionEvidence.gate6;
+          return room === "full" ? authority ? removeForRegistration(bound, history, key, row, authority) : "unavailable"
+            : appendRequestLog(bound, history, head, { kind: "registration", epoch: bound.epoch, ref: row.attempt }, undefined, row);
         }
         if (row.terminal && row.terminal.kind !== "stored") {
           const result = await publishPreparedTerminal(bound, history, head, key, row, false, historyProved);
@@ -138,10 +142,10 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
       const row = snapshot?.head.registrations[key], allocation = rows.get(attempt);
       const marker = allocation?.marker;
       if (row?.attempt !== attempt || allocation?.key !== key || marker?.kind !== "prepare-save") return "unresolved";
-      const successor = points[marker.position];
-      if (!successor) return "unresolved";
-      if (successor.id !== `${identity.incarnation}:${marker.terminalId}`) return "excluded";
-      return row.terminal?.kind === "stored" ? "stored" : "unresolved";
+      const terminal = row.terminal;
+      if (!allocation.recovery && terminal?.kind === "stored" && terminal.predecessor === marker.position) return "stored";
+      const successor = points.find(point => point.seq >= marker.position + 1);
+      return successor ? "excluded" : "unresolved";
     };
   }
   stores.set(store, binding);

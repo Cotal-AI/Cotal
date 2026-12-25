@@ -139,6 +139,7 @@ function pushMcpConfigArgs(
 export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } = {
   kind: "connector",
   name: "claude",
+  staticManagerInstanceRoutes: true,
   setup: { kind: "connector-setup", name: "claude" },
   // The event channel is core's own derivation, exposed through the contract so the grant the
   // manager mints and the subject this session publishes to come from ONE function. Re-deriving it
@@ -193,14 +194,11 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsToolListAnnounce: true, // MCP McpServer.registerTool; SDK fires tools/list_changed
   supportsPrompt: true, // a leading positional is auto-submitted as the first turn — see buildLaunch
   interruptKey: "\x1b", // Escape ends the live turn ("Interrupted · What should Claude do instead?")
-  // A session wakes for a relayed task while idle only with channels on, and Claude reports that only
-  // on its startup screen: the development-channels gate, then its registration notice for this
-  // server (confirmNotice below). A once seat is served its task only when its startup watch saw
-  // both; the hooks hand it over at most once (hooks.ts).
+  // A once task still requires confirmed channels. Standing seats can also wake through the command
+  // mod when its reader attaches; the one wake policy chooses that route over the channel.
   supportsTurnRelay: true,
   onceNeedsConfirmed: "its startup did not show channels on (Claude's development-channels prompt and its notice that server:cotal messages reach the session)",
-  // A plain spawn starts anyway. Its reply and the seat's ps row say that nothing wakes the seat.
-  idleWakeNeedsConfirmed: "channels are off for this session (Claude showed no development-channels prompt), so mesh traffic does not wake it while idle; type into its pane to start a turn, or enable channels for the organization",
+  idleWakeProofRequired: "channels are off for this session, so startup needs an attached command reader to wake it while idle",
   turnFrameLimit: HOOK_CONTEXT_CHARS,
   launchHint: "press Enter at the dev-channels prompt", // Claude Code opens on that one-time gate
   // `--opt resume=` renders a bare `--resume`, which opens Claude's session picker; the session joins
@@ -273,6 +271,8 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     }
     // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
     if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
+    // The folder this seat was started in: the send tool also takes files from there.
+    if (opts.cwd) env.COTAL_SEAT_CWD = opts.cwd;
     // A carried resume needs credentials its private home can use. Managed workspace trust is
     // accepted through the native startup dialog below, without rewriting the manager's config.
     // A once launch starts the absolute real path of `claude` and passes it on, so the seat can tell
@@ -285,6 +285,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
+    if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
     if (opts.backfillFloor !== undefined) env.COTAL_BACKFILL_FLOOR = String(opts.backfillFloor);
     if (opts.acceptedToken) env.COTAL_ACCEPTED_TOKEN = opts.acceptedToken;
 

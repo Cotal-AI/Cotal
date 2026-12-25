@@ -21,8 +21,12 @@ import { currentValue, settingsWrite, writeRefusal, type CodexWideningId, type F
 export interface SettingsHost {
   readonly threadSettings: CodexThreadSettings | undefined;
   setCollaborationMode(mode: CodexCollaborationMode): Promise<void>;
-  writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> }): Promise<void>;
+  writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[]): Promise<void>;
   on(event: "settingsChanged", listener: () => void): unknown;
+}
+
+export interface CodexOptionDispatcher extends OptionDispatcher {
+  exclusive<T>(fn: () => Promise<T>): Promise<T>;
 }
 
 const LOCKED = "Changing this can widen what Codex may do without asking. Its launch did not allow another value.";
@@ -63,6 +67,16 @@ function wideningOption(id: CodexWideningId, value: string, policy: FixedPolicy)
   return { id, name, description, category: "mode", type: "select", applies: "next-turn", value, choices, ...(open ? {} : { locked: LOCKED }) };
 }
 
+/** The widening settings Codex reported, with the launch policy applied to their known choices. */
+export function codexWideningOptions(s: CodexThreadSettings, policy: FixedPolicy): SessionOption[] {
+  const options: SessionOption[] = [];
+  for (const id of ["approval-policy", "sandbox"] as const) {
+    const current = currentValue(s, id);
+    if (current !== undefined) options.push(wideningOption(id, current, policy));
+  }
+  return options;
+}
+
 /** The options a thread's reported settings make. The mode a turn runs is `value`; one Codex took for
  *  the next turn is `pending` until a turn starts with it. */
 export function codexOptions(s: CodexThreadSettings, policy: FixedPolicy = { fixed: undefined }): SessionOption[] {
@@ -74,17 +88,17 @@ export function codexOptions(s: CodexThreadSettings, policy: FixedPolicy = { fix
     id: "collaboration-mode", name: "Collaboration mode", description: "How Codex works with you, from the next turn.",
     category: "mode", type: "select", applies: "next-turn", value, ...(next !== value ? { pending: next } : {}), choices,
   }];
-  for (const id of ["approval-policy", "sandbox"] as const) {
-    const current = currentValue(s, id);
-    if (current !== undefined) options.push(wideningOption(id, current, policy));
-  }
+  options.push(...codexWideningOptions(s, policy));
   return options;
 }
 
 /** `host` is read at each call, because the driver is built after the agent that owns the dispatcher.
  *  `policy` is what the seat's launch allows, read once from its launch material. */
-export function codexOptionDispatcher(host: () => SettingsHost, policy: FixedPolicy = { fixed: undefined }): OptionDispatcher {
+export function codexOptionDispatcher(host: () => SettingsHost, policy: FixedPolicy = { fixed: undefined }): CodexOptionDispatcher {
+  let exclusive = <T>(fn: () => Promise<T>): Promise<T> => fn();
   return {
+    bindExclusive(run) { exclusive = run; },
+    exclusive: (fn) => exclusive(fn),
     async options(): Promise<OptionRead> {
       const s = host().threadSettings;
       // Before the thread starts there is nothing to read; reads fail as `unavailable` rather than

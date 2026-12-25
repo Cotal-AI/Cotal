@@ -52,6 +52,7 @@ export { listJcodeModels } from "./model-catalog.js";
 export const jcodeConnector: Connector = {
   kind: "connector",
   name: "jcode",
+  staticManagerInstanceRoutes: true,
   requires: ["jcode"],
   install: {
     title: "Jcode",
@@ -144,6 +145,7 @@ export const jcodeConnector: Connector = {
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
+    if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
     // A once seat records every native launch under its uid, so its tree can be proved gone after
     // its host exits.
     if (opts.once) {
@@ -170,6 +172,8 @@ export const jcodeConnector: Connector = {
     }
     // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
     if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
+    // The folder this seat was started in: the send tool also takes files from there.
+    if (opts.cwd) env.COTAL_SEAT_CWD = opts.cwd;
 
     if (opts.prompt !== undefined) {
       const prompt = opts.prompt.trim();

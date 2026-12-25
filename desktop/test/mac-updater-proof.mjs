@@ -252,8 +252,13 @@ try {
       await until('signed invalid installer is ready', () => ax('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
       await ax('click', 'restart-update');
     }
-    const refusal = control === 'interrupted' ? 'The download was interrupted.' : control === 'bad-signature' ? 'The downloaded update could not be verified.' : 'failed:';
-    await until(`${control} native refusal`, () => ax('text', 'settings-update-summary'), text => text.includes(refusal));
+    const refusal = {
+      'missing-signature': "Desktop update failed: Cotal couldn't read the update information for this release. Nothing was installed. It will retry at the next check.",
+      'bad-signature': 'The downloaded update could not be verified.',
+      interrupted: 'The download was interrupted.',
+      'install-error': "Desktop update failed: The downloaded update isn't a valid installer. Nothing was installed. It will retry at the next check.",
+    }[control];
+    await until(`${control} native refusal`, () => ax('text', 'settings-update-summary'), text => text === refusal);
     assert.equal(installed(), '0.164.8');
     const healthy = await call('daemon', 'status');
     assert.equal(healthy.ok, true); assert.equal(healthy.result.version, '0.164.8');
@@ -299,7 +304,7 @@ try {
     const failCheck = async () => {
       mode = 'check-error';
       await ax('click', 'check-updates');
-      await until('check fails while the verified update is held', () => ax('text', 'settings-update-summary'), text => text.startsWith('Desktop update failed:'));
+      await until('check fails while the verified update is held', () => ax('text', 'settings-update-summary'), text => text === "Desktop update failed: Cotal couldn't reach the update server. Nothing was installed. It will retry at the next check.");
     };
     // Each leg starts from a held verified candidate and a failed check, then presses Try again. Today an install ends the
     // sequence, so the legs are split by runner to show each one red: Apple silicon re-checks into a second failure, which

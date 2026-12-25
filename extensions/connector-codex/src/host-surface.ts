@@ -77,6 +77,7 @@ export interface CodexWorkerHandle {
   onAppServerRestarted(threadId: string, gen: number): Promise<void>;
   hasPendingPrompts(): boolean;
   hasEmptyIdSurfaced(): boolean;
+  hasOutstandingCommandWork(): boolean;
   hasQueuedCommandsOrQuiesce(): boolean;
   beginSwapDrain(): Promise<void>;
   cancelSwapDrain(): void;

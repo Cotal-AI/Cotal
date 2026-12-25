@@ -278,7 +278,7 @@ pub(crate) mod delivery {
 mod configured {
     use super::UpdateView;
     use crate::update_view::{Cache, UpdateReasonCode};
-    use crate::update_check_time::{cached_success, last_success};
+    use crate::update_check_time::{cached_reason, cached_success, last_success};
     use crate::{app_activity::Activity, read_limit::limited, request_slots::{begin_automatic, Begin, RequestSlots}, DesktopRequest};
     use std::{fs, io::{Read, Write}, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
     use tauri::{AppHandle, Emitter, Manager};
@@ -294,6 +294,32 @@ mod configured {
     fn updater_builder(app: &AppHandle) -> Result<UpdaterBuilder, Error> {
         Ok(app.updater_builder().endpoints(vec![ENDPOINT.parse()?])?
             .configure_client(|client| client.connect_timeout(DOWNLOAD_STALL_LIMIT).read_timeout(DOWNLOAD_STALL_LIMIT)))
+    }
+    /// What a person reads when the updater library's check fails. The library's own words name its parser and the address.
+    fn check_failure(error: &Error) -> String {
+        eprintln!("Desktop update check failed: {error}");
+        match error {
+            Error::Reqwest(cause) if !cause.is_decode() => "Cotal couldn't reach the update server. Nothing was installed.",
+            Error::Reqwest(_) | Error::Serialization(_) => "Cotal couldn't read the update information for this release. Nothing was installed.",
+            _ => "Cotal couldn't check for an update. Nothing was installed.",
+        }.into()
+    }
+    /// What a person reads when the library's install fails. It unpacks a Mac archive before it moves any app, so a damaged
+    /// one is a read error here. Only `PreviousAppNotRestored` leaves the app away from its place.
+    fn install_failure(error: &Error) -> String {
+        use std::io::ErrorKind;
+        eprintln!("Desktop update install failed: {error}");
+        match error {
+            Error::InvalidUpdaterFormat | Error::BinaryNotFoundInArchive => "The downloaded update isn't a valid installer. Nothing was installed.".into(),
+            Error::PreviousAppNotRestored(kept) => format!("The update couldn't be installed, and the previous app couldn't be put back. It is now at {}.", kept.display()),
+            Error::Io(cause) => match cause.kind() {
+                ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::UnexpectedEof => "The downloaded update isn't a valid installer. Nothing was installed.",
+                ErrorKind::StorageFull => "There isn't enough disk space to install the update. Nothing was installed.",
+                ErrorKind::PermissionDenied => "Cotal didn't get permission to replace the app. Nothing was installed.",
+                _ => "Cotal couldn't install the update. Nothing was installed.",
+            }.into(),
+            _ => "Cotal couldn't install the update. Nothing was installed.".into(),
+        }
     }
     struct Pending { view: UpdateView, update: Option<Update>, bytes: Option<Vec<u8>> }
     /// What the start-up wait needs from the receipt it took: the target, and the deadline the guard also uses.
@@ -332,8 +358,8 @@ mod configured {
         if bytes.len() > 262_144 { return Err("Desktop update cache is too large.".into()); }
         let cache: Cache = serde_json::from_slice(&bytes).map_err(|_| "Desktop update cache is invalid.")?;
         if !matches!(cache.v, 1 | 2) || cache.checked_at > now() { return Err("Desktop update cache is unsupported.".into()); }
-        let updater = updater_builder(app).and_then(|builder| builder.build()).map_err(|error| error.to_string())?;
-        let restored = cache.release.map(|release| updater.restore_update(release)).transpose().map_err(|error| error.to_string())?.flatten();
+        let updater = updater_builder(app).and_then(|builder| builder.build()).map_err(|error| check_failure(&error))?;
+        let restored = cache.release.map(|release| updater.restore_update(release)).transpose().map_err(|error| check_failure(&error))?.flatten();
         with_pending(&state, |pending| {
             pending.view.phase = match cache.phase.as_str() {
                 "current" if restored.is_none() => "current",
@@ -342,7 +368,7 @@ mod configured {
                 "failed" => "failed",
                 _ => "idle",
             };
-            pending.view.reason = cache.reason;
+            pending.view.reason = cached_reason(&cache.phase, cache.reason);
             pending.view.version = restored.as_ref().map(|update| update.version.clone());
             pending.view.checked_at = cached_success(cache.v, &cache.phase, cache.checked_at);
             pending.update = restored;
@@ -401,21 +427,12 @@ mod configured {
                         &app.package_info().version.to_string(),
                         setup_result.as_ref().map(|opt| opt.as_ref()).map_err(String::as_str),
                     );
-                    if let Some(reason) = reason {
+                    if reason.is_some() && receipt.phase == "installed" {
                         if let Ok(mut pending) = state.pending.lock() {
-                            if receipt.phase == "installed" {
-                                pending.view.phase = "current";
-                                pending.view.version = None;
-                                pending.update = None;
-                                pending.bytes = None;
-                            }
-                            pending.view.reason = Some(reason);
-                        }
-                        if let Err(save_error) = save(app, &state) {
-                            if let Ok(mut pending) = state.pending.lock() {
-                                pending.view.phase = "failed";
-                                pending.view.reason = Some(format!("Could not save desktop update check: {save_error}"));
-                            }
+                            pending.view.phase = "current";
+                            pending.view.version = None;
+                            pending.update = None;
+                            pending.bytes = None;
                         }
                     }
                     if crate::update_receipt::stopped_partway(&receipt) {
@@ -500,7 +517,7 @@ mod configured {
                 Err(error) => {
                     let preparing = matches!(&error, tauri_plugin_updater::Error::ReleaseNotFound);
                     pending.view.phase = if preparing { "preparing" } else { "failed" };
-                    pending.view.reason = if preparing { None } else { Some(error.to_string()) };
+                    pending.view.reason = if preparing { None } else { Some(check_failure(&error)) };
                     // A publication gap must not erase a previously verified candidate.
                 }
             }
@@ -552,7 +569,7 @@ mod configured {
     }
 
     pub use crate::update_receipt::{Receipt, ServiceRecord};
-    use crate::update_receipt::{after_read, not_confirmed, Seen, Step};
+    use crate::update_receipt::{after_read, not_confirmed, seen, Seen, Step};
 
     pub async fn download_only(app: &AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let _gate = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
@@ -578,21 +595,20 @@ mod configured {
         let slots = app.state::<RequestSlots>();
         let Ok(_permit) = slots.take(&DesktopRequest::Status {}).await else { return Seen::Silent };
         match tokio::time::timeout(Duration::from_secs(5), crate::app::run_held(app, DesktopRequest::Status {}, None, None)).await {
-            Ok(Ok(frame)) if frame["ok"].as_bool() == Some(true) => if frame["result"]["version"].as_str() == Some(target) { Seen::Answered } else { Seen::OtherVersion },
+            Ok(Ok(frame)) => seen(&frame, target),
             _ => Seen::Silent,
         }
     }
     /// After an update this app finished, wait for the new background service to answer. The wait ends at the deadline the
     /// guard uses once the read that holds a slot has finished; a read that waits for a slot counts from when it gets one, so
     /// with every slot held a "did not answer" record is written late, and it is still true. At the deadline, a service that
-    /// never answered is recorded as started but not confirmed.
+    /// never answered is recorded as started but not confirmed. A computer with no service set up ends the wait at once.
     /// One read at a time, a pause between, so the window's own requests always find a slot.
     pub fn watch_service(app: AppHandle) {
         let Some(Watch { target, until }) = app.state::<Updates>().watch.lock().ok().and_then(|mut watch| watch.take()) else { return };
         tauri::async_runtime::spawn(async move {
             loop {
-                let seen = read_status(&app, &target).await;
-                match after_read(seen, now_ms(), until) {
+                match after_read(read_status(&app, &target).await, now_ms(), until) {
                     Step::Done => return,
                     Step::ReadAgain => tokio::time::sleep(Duration::from_secs(1)).await,
                     Step::Record => {
@@ -808,6 +824,11 @@ mod configured {
 
     /// Whether this process was started by `cotal update --self` with no app window of its own.
     pub fn headless() -> bool { std::env::args().any(|arg| arg == "--update") }
+    /// Why the app can't be replaced yet. Nobody can finish anything in a process with no window, so its reason names the command.
+    fn busy() -> &'static str {
+        if headless() { "Cotal was still starting, so nothing was changed. Run `cotal update --self` again." }
+        else { "An app operation is still running. Finish it, then choose Restart to update." }
+    }
     /// The one update every explicit caller runs: the Update button, `cotal update --self`, and a second press of either. The first
     /// caller owns the run record and does the work. A caller that finds a live record waits for that run and does nothing itself.
     /// `check_first` looks for a release before installing, as a caller with no window must. `quiet` keeps this caller's own window
@@ -887,6 +908,14 @@ mod configured {
             if let Some(reason) = reason {
                 return waiting_for_agents(&app, state, reason);
             }
+            // Setup would refuse again for a program that is still open, after another download and restart.
+            let open = match state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?.as_ref() {
+                Some(Ok(receipt)) => crate::update_receipt::still_open(receipt, crate::update_run::process_start),
+                _ => Vec::new(),
+            };
+            if !open.is_empty() {
+                return waiting(&app, state, &format!("The update installs after these programs have closed: {}.", open.join(", ")));
+            }
         }
         drop(slot);
         let recovery_reason = receipt_path(&app).and_then(|path| crate::update_receipt::read(&path))?.filter(crate::update_receipt::stopped_partway).and_then(|receipt| receipt.reason);
@@ -910,7 +939,8 @@ mod configured {
         #[cfg(not(target_os = "windows"))]
         let reason_code = None;
         let result: Result<UpdateView, String> = async {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            // A process with no window waits only for its own start-up requests, which a slow computer needs longer for.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(if headless() { 60 } else { 5 });
             let counted_drained = || -> Result<bool, String> {
                 #[cfg(windows)]
                 if !explicit && !activity.automatic_reads_drained()? { return Ok(false); }
@@ -928,7 +958,7 @@ mod configured {
                         let names = activity.request_names()?;
                         record_drain_timeout(&app, &names)?;
                     }
-                    return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                    return waiting(&app, state, busy());
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
@@ -965,12 +995,12 @@ mod configured {
             #[cfg(windows)]
             {
                 if !activity.terminate_reads(explicit) {
-                    return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                    return waiting(&app, state, busy());
                 }
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 while !activity.reads_exited() {
                     if tokio::time::Instant::now() >= deadline {
-                        return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                        return waiting(&app, state, busy());
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
@@ -1012,7 +1042,7 @@ mod configured {
             if let Err(error) = install {
                 receipt.phase = "failed".into(); receipt.relaunch_pending = false; if !crate::update_receipt::stopped_partway(&receipt) { receipt.reason = Some(error.to_string()); }
                 write_receipt(&app, &receipt)?;
-                return Err(error.to_string());
+                return Err(install_failure(&error));
             }
             receipt.phase = "installed".into();
             let handle = app.clone();

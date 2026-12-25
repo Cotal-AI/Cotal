@@ -132,6 +132,8 @@ try {
   check("ordinary launches arm the event plane", rooted.env?.COTAL_EVENTS === "1" && rooted.env?.COTAL_WORKSPACE_ROOT === dir);
   const optedOut = launch({ space: "space", name: "seat", workspaceRoot: dir, events: false });
   check("--no-events leaves the event plane off, and still carries the workspace root for saved attachments", optedOut.env?.COTAL_EVENTS === undefined && optedOut.env?.COTAL_WORKSPACE_ROOT === dir);
+  check("the folder the seat starts in rides too, and a launch without one names none", optedOut.env?.COTAL_SEAT_CWD === undefined &&
+    launch({ space: "space", name: "seat", workspaceRoot: dir, cwd: "/srv/checkout", events: false }).env?.COTAL_SEAT_CWD === "/srv/checkout");
   {
     // An cotal_artifact_fetch image at its cap still fits the relay's 4 MiB reply, and keeps its image.
     const atCap = { text: `Saved "a.png" (image/png, ${ARTIFACT_FETCH_IMAGE_MAX_BYTES} bytes) to /w/.cotal/attachments/${"0".repeat(64)}/a.png.`,

@@ -40,7 +40,7 @@ import {
   createAttemptClone,
   startIsolatedBroker,
 } from "../../implementations/cli/src/lib/isolated-broker.js";
-import { assertSmokeSandboxDown, freePort, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, freePort, privateUserHome, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
 import { openSigned } from "../../packages/core/smoke/_snapshot-ack.js";
 import { brokerUnavailable } from "../../packages/core/smoke/fixtures/broker-available.js";
 import { startEnabledPluginSpace } from "../../packages/core/smoke/fixtures/enabled-plugin-space.js";
@@ -196,11 +196,12 @@ function assertOverlappingRestoreTarget(root: string, artifact: string, run: Ret
 
 async function checkRestoreTelemetry(root: string, env: NodeJS.ProcessEnv, cases: [string[], number, string][]): Promise<void> {
   const intake = await openTelemetryIntake();
+  const telemetryEnv: NodeJS.ProcessEnv = { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url };
+  privateUserHome(telemetryEnv); // `COTAL_HOME` does not move the telemetry settings.
   try {
     for (const [args, status, code] of cases) {
       const before = intake.received.length;
-      const child = spawn(tsx, [cliPath, ...args], { cwd: root, stdio: "ignore", timeout: 30_000,
-        env: { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url } });
+      const child = spawn(tsx, [cliPath, ...args], { cwd: root, stdio: "ignore", timeout: 30_000, env: telemetryEnv });
       const exit = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
       await intake.waitForCommand(before);
       const events = intake.received.slice(before).filter(body => body.event === "command");

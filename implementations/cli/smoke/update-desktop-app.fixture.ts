@@ -7,7 +7,7 @@ const env = process.env;
 const registry = new Registry();
 const runtime = {
   ...updateRuntime,
-  desktopServiceVersion: async () => env.FAKE_SERVICE || undefined,
+  desktopServiceVersion: async () => env.FAKE_SERVICE === "none" ? null : env.FAKE_SERVICE || undefined,
   desktopApp: {
     platform: env.FAKE_PLATFORM as NodeJS.Platform,
     configDir: env.FAKE_APP_CONFIG,

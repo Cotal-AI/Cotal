@@ -230,7 +230,7 @@ async function refusals(feed: CommandFeed, path: string): Promise<void> {
   const exact = await rawHello(path, { op: "hello", mod: CONNECTOR_VERSION, claude: "2.1.330" });
   check("control: a hello from Claude Code 2.1.330 is taken, and the feed reports that version", JSON.parse(exact.reply).op === "ready" && feed.claudeVersion?.() === "2.1.330", exact.reply);
 
-  const unsubscribe = feed.streamCompactions("connected-session", () => {}, () => {});
+  const unsubscribe = feed.streamBound("connected-session", () => {}, () => {}, () => {});
   const skew = await rawHello(path, { op: "hello", mod: "0.0.1", claude: "2.1.400" });
   const cause = `the mod is 0.0.1 and the server is ${CONNECTOR_VERSION}; reload the plugin or restart the session`;
   check("a reader of another version is refused with its cause", JSON.stringify(JSON.parse(skew.reply)) === JSON.stringify({ op: "refused", reason: cause }), skew.reply);

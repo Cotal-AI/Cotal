@@ -5,13 +5,18 @@ import { updateScrollThumb } from "./scrollbars";
 /** Pure view model for the daemon's local, public agent observations. */
 export interface LocalAgent { name: string; lifecycleUid?: string; application: string; model?: string; space: string; cwd: string; startedAt: string; state: "running" | "exited" }
 /** `starting` names the unreadable spaces whose agent host is not running yet, so there is nothing to read. */
-export interface AgentInventory { agents: LocalAgent[]; unreadable: string[]; starting: string[]; available: boolean }
+export interface AgentInventory { agents: LocalAgent[]; unreadable: string[]; starting: string[]; tooLong?: string[]; available: boolean }
 export function agentInventory(status: Record<string, unknown>): AgentInventory {
   if (!Array.isArray(status.agents)) return { agents: [], unreadable: [], starting: [], available: false };
-  const agents: LocalAgent[] = [], unreadable: string[] = [], starting: string[] = [];
+  const agents: LocalAgent[] = [], unreadable: string[] = [], starting: string[] = [], tooLong: string[] = [];
   for (const raw of status.agents) {
     if (!raw || typeof raw !== "object" || typeof raw.space !== "string") throw new Error("Unsupported agent inventory.");
-    if (raw.state === "unreadable") { unreadable.push(raw.space); if (raw.starting === true) starting.push(raw.space); continue; }
+    if (raw.state === "unreadable") {
+      unreadable.push(raw.space);
+      if (raw.starting === true) starting.push(raw.space);
+      else if (raw.reason === "list-too-long") tooLong.push(raw.space);
+      continue;
+    }
     if (raw.state !== "read" || !Array.isArray(raw.agents)) throw new Error("Unsupported agent inventory.");
     for (const a of raw.agents) {
       if (!a || ["name", "application", "cwd", "startedAt"].some(key => typeof a[key] !== "string") || !Number.isFinite(Date.parse(a.startedAt)) || !["running", "exited"].includes(a.state)) throw new Error("Unsupported agent inventory.");
@@ -19,7 +24,7 @@ export function agentInventory(status: Record<string, unknown>): AgentInventory 
     }
   }
   agents.sort((a, b) => a.space.localeCompare(b.space) || a.name.localeCompare(b.name, undefined, { numeric: true }));
-  return { agents, unreadable, starting, available: true };
+  return { agents, unreadable, starting, ...(tooLong.length ? { tooLong } : {}), available: true };
 }
 export type AgentAction = "agent-stop" | "agent-terminal";
 export type PendingAgentAction = { op: AgentAction; space: string; name: string; end: () => void } | null;
@@ -97,13 +102,18 @@ export function renderAgents(status: Record<string, unknown>, root: HTMLElement,
   const heading = root.querySelector<HTMLElement>("#agents-heading")!;
   let count = heading.querySelector<HTMLElement>(".agent-count");
   if (!count) { count = document.createElement("span"); count.className = "agent-count"; heading.append(" ", count); }
-  const unanswered = inventory.unreadable.filter(space => !inventory.starting.includes(space));
+  const tooLong = inventory.tooLong ?? [];
+  const unanswered = inventory.unreadable.filter(space => !inventory.starting.includes(space) && !tooLong.includes(space));
   // A total is never claimed while a space is unknown: agents started before its host stopped may still be running.
-  count.textContent = unanswered.length || !inventory.available ? "(could not read)" : inventory.starting.length ? `(${running.length || "none"} so far)` : `(${running.length})`;
+  count.textContent = unanswered.length || !inventory.available ? "(could not read)" : tooLong.length ? `(${running.length} shown)` : inventory.starting.length ? `(${running.length || "none"} so far)` : `(${running.length})`;
   const list = root.querySelector<HTMLElement>("#agent-list")!;
   const warning = root.querySelector<HTMLElement>("#agents-unavailable")!;
   warning.hidden = inventory.available && !inventory.unreadable.length;
-  warning.textContent = inventory.available ? [unanswered.length ? `Could not read agents in ${unanswered.join(", ")}.` : "", ...inventory.starting.map(space => `Agents in ${space} show here once it has started.`)].filter(Boolean).join(" ") : "Agent list unavailable.";
+  warning.textContent = inventory.available ? [
+    unanswered.length ? `Could not read agents in ${unanswered.join(", ")}.` : "",
+    ...tooLong.map(space => `The agent list for ${space} is too long to show.`),
+    ...inventory.starting.map(space => `Agents in ${space} show here once it has started.`),
+  ].filter(Boolean).join(" ") : "Agent list unavailable.";
 
   const focused = list.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
   const box = focused?.getBoundingClientRect();
