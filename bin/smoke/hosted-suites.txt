@@ -29,8 +29,12 @@ smoke:broker-migration
 smoke:capability-census
 smoke:user-home-census
 smoke:flag-inventory
+smoke:file-size
+smoke:function-length
+smoke:logic-port-boundary
 
-# A clean machine
+# A clean machine. `post-publish-install-probe` and `seat-installed-dist` pack a release and need the
+# native helpers of every platform, which the hosted workflow builds first, so they pass only there.
 smoke:install
 smoke:installer-selection
 smoke:install-probe-ci
