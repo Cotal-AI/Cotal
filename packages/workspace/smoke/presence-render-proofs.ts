@@ -42,15 +42,15 @@ const smokeProofs: Binding[] = [
   },
   {
     proof: { path: "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts", anchor: 'check("9a a waiting request\'s status names the role\'s holder online now, by name and id"' },
-    sites: [{ path: "extensions/connector-core/src/tool-specs.ts", anchors: ['`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, "now")}). ` +\n      `A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder. Cancel it with seq ${seq} and cancel: true.`'] }],
+    sites: [{ path: "extensions/connector-core/src/tool-specs-status.ts", anchors: ['`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, "now")}). ` +\n      `A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder.${legacy ? ` Cancel it with seq ${seq} and cancel: true.` : ""}`'] }],
   },
   {
     proof: { path: "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts", anchor: 'check("9b with no holder online it says none is"' },
-    sites: [{ path: "extensions/connector-core/src/tool-specs.ts", anchors: ['`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, "now")}). `'] }],
+    sites: [{ path: "extensions/connector-core/src/tool-specs-status.ts", anchors: ['`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, "now")}). `'] }],
   },
   {
     proof: { path: "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts", anchor: 'check("9c a failed roster read reads unknown, not empty"' },
-    sites: [{ path: "extensions/connector-core/src/tool-specs.ts", anchors: ["renderAnycastStatus(status, holders)"] }],
+    sites: [{ path: "extensions/connector-core/src/tool-specs-status.ts", anchors: ["renderAnycastStatus(status, holders, legacy)"] }],
   },
   {
     proof: { path: "implementations/cli/smoke/chat-pure.smoke.ts", anchor: 'check("/who names a working peer\'s progress as unknown"' },

@@ -1372,6 +1372,7 @@
     "smoke:up-restore-reentry:live": "tsx implementations/cli/smoke/up-restore-reentry-live.smoke.ts",
     "smoke:up-reentry-inventory:live": "tsx implementations/cli/smoke/up-reentry-inventory-live.smoke.ts",
     "smoke:down-preserve-refusal:live": "tsx implementations/cli/smoke/down-preserve-refusal-live.smoke.ts",
+    "smoke:down-preserve-view-refused:live": "tsx implementations/cli/smoke/down-preserve-view-refused-live.smoke.ts",
     "smoke:up-private-paths": "tsx implementations/cli/smoke/up-private-paths.smoke.ts",
     "smoke:up-broker-early-exit": "tsx implementations/cli/smoke/up-broker-early-exit.smoke.ts",
     "smoke:private-writers": "tsx bin/smoke/private-writers.smoke.ts",

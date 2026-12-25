@@ -147,7 +147,7 @@
     {
       "path": "implementations/cli/src/commands/ext.ts",
       "kind": "derived-output",
-      "anchor": "`extension set verification failed for ${request.pkg}: ${child.stderr || child.error?.message || child.status}`",
+      "anchor": "`extension set verification failed for ${[first, ...more].map(({ pkg }) => pkg).join(\", \")}: ${child.stderr || child.error?.message || child.status}`",
       "class": "non-render/control",
       "rationale": "Staged package verification failure reports the verifier child's stderr, launch error or numeric process exit status, not a peer's presence or work progress."
     },
@@ -326,7 +326,7 @@
     {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "status-token",
-      "anchor": "progress = p.status === \"working\" ? `working${condition} ",
+      "anchor": "\"working\"",
       "class": "non-render/control"
     },
     {
@@ -371,28 +371,198 @@
       "class": "non-render/control"
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "         .enum([\"idle\", \"working\", \"waiting\"])\n          ",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "num([\"idle\", \"working\", \"waiting\"])\n          .optional()",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
       "kind": "derived-output",
-      "anchor": "`You are now ${agent.status}${activity ? `: ${activity}` : \"\"}.`",
+      "anchor": "`No request seq ${seq} from you is on the queue, and the delivery daemon holds no record of it. ${UNKNOWN_OUTCOME}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Request seq ${seq} on @${status.role} is cancelled. ${removalLine(status)}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "s.role} is cancelled. ${removalLine(status)}`;\n  if (status.state =",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "status-token",
+      "anchor": "\n  if (status.state === \"waiting\")\n    return `Request se",
+      "class": "non-render/control",
+      "rationale": "Comparison on the anycast request record's state: \"waiting\" is one request's place on the queue, not a presence status, and the token picks the reply text without being rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, \"now\")}). ` +\n      `A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder.${legacy ? ` Cancel it with seq ${seq} and cancel: true.` : \"\"}`",
+      "class": "honest-text",
+      "rationale": "Textual presence: a waiting request's status names the role's holders online when it was read, from a fresh roster read, says none is, or says the presence view was not current; it makes no availability or work progress claim. The cited assertion checks that output.",
+      "proof": {
+        "path": "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts",
+        "anchor": "check(\"9a a waiting request's status names the role's holder online now, by name and id\""
+      }
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, \"now\")}). `",
+      "class": "honest-text",
+      "rationale": "Textual presence: a waiting request's status names the role's holders online when it was read, from a fresh roster read, says none is, or says the presence view was not current; it makes no availability or work progress claim. The cited assertion checks that output.",
+      "proof": {
+        "path": "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts",
+        "anchor": "check(\"9b with no holder online it says none is\""
+      }
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder.${legacy ? ` Cancel it with seq ${seq} and cancel: true.` : \"\"}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "` Cancel it with seq ${seq} and cancel: true.`",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "` Before that, ${holderLabel(status.previous)} took it and did not confirm it before its ack wait ran out, so ${attributionSafe(status.previous.name)} may also have started it.`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Request seq ${seq} on @${status.role} was taken by ${holderLabel(status.taker)} at ${new Date(status.at).toISOString()}.${before} ` +\n    `${TAKEN_MEANS} ${takenFollowUp(status.taker)}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Request seq ${seq} on @${status.role} was taken by ${holderLabel(status.taker)} at ${new Date(status.at).toISOString()}.${before} `",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`${TAKEN_MEANS} ${takenFollowUp(status.taker)}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Cancelled request seq ${seq} on @${status.role}. ${removalLine(status)}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "} on @${status.role}. ${removalLine(status)}`;\n  if (status.state =",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Not cancelled: request seq ${seq} on @${status.role} was already taken by ${holderLabel(status.taker)}. ${TAKEN_MEANS} ${takenFollowUp(status.taker)}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Not cancelled: no request seq ${seq} from you is on the queue, and the delivery daemon holds no record of it. ${UNKNOWN_OUTCOME}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Not cancelled: request seq ${seq} on @${status.role} is still waiting. Try the cancel again.`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "status-token",
+      "anchor": "ders = status.state === \"waiting\" ? await agent.roleHolde",
+      "class": "non-render/control",
+      "rationale": "Comparison on the anycast request record's state: \"waiting\" is one request's place on the queue, not a presence status, and the token picks the reply text without being rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "renderAnycastStatus(status, holders, legacy)",
+      "class": "honest-text",
+      "rationale": "Textual presence: a waiting request's status names the role's holders online when it was read, from a fresh roster read, says none is, or says the presence view was not current; it makes no availability or work progress claim. The cited assertion checks that output.",
+      "proof": {
+        "path": "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts",
+        "anchor": "check(\"9c a failed roster read reads unknown, not empty\""
+      }
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "status-token",
+      "anchor": "   if (status.state === \"waiting\") await agent.roleHolder",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "renderAnycastCancel(status)",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Status: ${agent.status}. Attention: ${ATTENTION_DESC[agent.attention]}.`",
       "class": "command-ack",
       "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "status-token",
+      "anchor": "\"idle\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "status-token",
+      "anchor": "\"working\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "status-token",
+      "anchor": "num([\"idle\", \"working\", \"waiting\"])\n      .optional()\n   ",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
       "kind": "derived-output",
-      "anchor": "`Status: ${agent.status}. Attention: ${ATTENTION_DESC[agent.attention]}.`",
+      "anchor": "agent.resetStatus(status, activity)",
+      "class": "non-render/control",
+      "rationale": "Connector lifecycle: publishes status and activity to the mesh; no rendering."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`You are now ${agent.status}${activity ? `: ${activity}` : \"\"}.`",
       "class": "command-ack",
       "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
     },
@@ -4038,13 +4208,6 @@
       "rationale": "Connector lifecycle: hands the status to the embedded endpoint, which owns the wire protocol; no rendering."
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "agent.resetStatus(status, activity)",
-      "class": "non-render/control",
-      "rationale": "Connector lifecycle: publishes status and activity to the mesh; no rendering."
-    },
-    {
       "path": "packages/workspace/src/view/mesh-view.ts",
       "kind": "derived-output",
       "anchor": "pe.lastTs = Math.max(pe.lastTs, c.last)",
@@ -4285,151 +4448,6 @@
       "anchor": "\"offline\"",
       "class": "non-render/control",
       "rationale": "Comparison that chooses whether the DM acknowledgement appends the offline-delivery note; the token itself is not rendered."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`No request seq ${seq} from you is on the queue, and the delivery daemon holds no record of it. ${UNKNOWN_OUTCOME}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Request seq ${seq} on @${status.role} is cancelled. ${removalLine(status)}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "s.role} is cancelled. ${removalLine(status)}`;\n  if (status.state =",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "\n  if (status.state === \"waiting\")\n    return `Request se",
-      "class": "non-render/control",
-      "rationale": "Comparison on the anycast request record's state: \"waiting\" is one request's place on the queue, not a presence status, and the token picks the reply text without being rendered."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, \"now\")}). ` +\n      `A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder. Cancel it with seq ${seq} and cancel: true.`",
-      "class": "honest-text",
-      "rationale": "Textual presence: a waiting request's status names the role's holders online when it was read, from a fresh roster read, says none is, or says the presence view was not current; it makes no availability or work progress claim. The cited assertion checks that output.",
-      "proof": {
-        "path": "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts",
-        "anchor": "check(\"9a a waiting request's status names the role's holder online now, by name and id\""
-      }
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, \"now\")}). `",
-      "class": "honest-text",
-      "rationale": "Textual presence: a waiting request's status names the role's holders online when it was read, from a fresh roster read, says none is, or says the presence view was not current; it makes no availability or work progress claim. The cited assertion checks that output.",
-      "proof": {
-        "path": "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts",
-        "anchor": "check(\"9b with no holder online it says none is\""
-      }
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder. Cancel it with seq ${seq} and cancel: true.`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "` Before that, ${holderLabel(status.previous)} took it and did not confirm it before its ack wait ran out, so ${attributionSafe(status.previous.name)} may also have started it.`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Request seq ${seq} on @${status.role} was taken by ${holderLabel(status.taker)} at ${new Date(status.at).toISOString()}.${before} ` +\n    `${TAKEN_MEANS} ${takenFollowUp(status.taker)}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Request seq ${seq} on @${status.role} was taken by ${holderLabel(status.taker)} at ${new Date(status.at).toISOString()}.${before} `",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`${TAKEN_MEANS} ${takenFollowUp(status.taker)}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Cancelled request seq ${seq} on @${status.role}. ${removalLine(status)}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "} on @${status.role}. ${removalLine(status)}`;\n  if (status.state =",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Not cancelled: request seq ${seq} on @${status.role} was already taken by ${holderLabel(status.taker)}. ${TAKEN_MEANS} ${takenFollowUp(status.taker)}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Not cancelled: no request seq ${seq} from you is on the queue, and the delivery daemon holds no record of it. ${UNKNOWN_OUTCOME}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Not cancelled: request seq ${seq} on @${status.role} is still waiting. Try the cancel again.`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "ders = status.state === \"waiting\" ? await agent.roleHolde",
-      "class": "non-render/control",
-      "rationale": "Comparison on the anycast request record's state: \"waiting\" is one request's place on the queue, not a presence status, and the token picks the reply text without being rendered."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "renderAnycastCancel(status)",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "renderAnycastStatus(status, holders)",
-      "class": "honest-text",
-      "rationale": "Textual presence: a waiting request's status names the role's holders online when it was read, from a fresh roster read, says none is, or says the presence view was not current; it makes no availability or work progress claim. The cited assertion checks that output.",
-      "proof": {
-        "path": "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts",
-        "anchor": "check(\"9c a failed roster read reads unknown, not empty\""
-      }
     },
     {
       "path": "implementations/cli/src/chat/chat-view.tsx",
@@ -5285,20 +5303,6 @@
       "anchor": "`  source: ${storeDir}`",
       "class": "non-render/control",
       "rationale": "Preserve report line: prints the preserved source store path; a registration record, not presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/down-preserve.ts",
-      "kind": "derived-output",
-      "anchor": "`preservation attempt ${attemptId} no longer matches its manager's inventory (${(cause as Error).message}); the stale cut intent was aborted - rerun \\`cotal down --preserve-state\\``",
-      "class": "non-render/control",
-      "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/down-preserve.ts",
-      "kind": "derived-output",
-      "anchor": "`${cause instanceof Error ? cause.message : String(cause)}; the delivery daemon stopped for the cut could not be started again (${notRestarted})`",
-      "class": "non-render/control",
-      "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
     },
     {
       "path": "implementations/cli/src/commands/endpoint-deregister.ts",
@@ -6715,11 +6719,11 @@
       "rationale": "Manager choice: keeps only present manager presences as pin candidates; the status is a filter predicate, not rendered."
     },
     {
-      "path": "implementations/cli/src/seed/reconcile.ts",
+      "path": "implementations/cli/src/commands/ext.ts",
       "kind": "derived-output",
-      "anchor": "`the seed child exited with status ${r.status}`",
+      "anchor": "`the connector verifier exited with status ${r.status}`",
       "class": "non-render/control",
-      "rationale": "Connector seed failure: the seed child's exit status; process state, not agent presence."
+      "rationale": "Connector verification failure: the verifier child's exit status; process state, not agent presence."
     },
     {
       "path": "implementations/cli/src/seed/store.ts",
@@ -8113,9 +8117,9 @@
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",
       "kind": "derived-output",
-      "anchor": "he manager */ }\n        clearPreservationPrepareIntent(lock);\n        // The deliver",
+      "anchor": "undoCut(target, holder, attemptId, restartDelivery, () => clearPreservationPrepareIntent(lock), cause)",
       "class": "non-render/control",
-      "rationale": "Preserve control flow: clears the prepare intent through the maintenance lock handle; a local lock, not presence, and no rendering."
+      "rationale": "Preserve control flow: undoes a cut the manager has not committed and returns the failure to report; local operational state, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",
@@ -8500,12 +8504,6 @@
       "path": "implementations/tui/src/screen.ts",
       "kind": "status-token",
       "anchor": "ffline\" && p.status !== \"asleep\" && p.runtime\n      ? du",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "\"idle\"",
       "class": "non-render/control"
     },
     {

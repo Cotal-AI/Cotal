@@ -280,7 +280,7 @@ async function repairPackedOffline(assert: typeof strictAssert, repo: string, ve
     closure = thirdPartyRoutes(repo, home, () => origin);
     // The seed installs the built-in connectors' own dependencies, so it reads this registry too, not the public one.
     const seeded = await success("ext", "seed");
-    assert.match(seeded.output, /built-in claude reconciled/);
+    assert.match(seeded.output, /7 built-ins reconciled/);
     await success("ext", "add", `${pkg}@latest`);
     await new Promise<void>(close => registry.close(() => close()));
     env.npm_config_offline = "true";
