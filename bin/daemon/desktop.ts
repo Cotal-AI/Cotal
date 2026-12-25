@@ -229,10 +229,10 @@ export async function readDesktopRequest(input: Readable, onCancel?: () => void)
       if (newline < 0) continue;
       const rest = bytes.subarray(newline + 1).toString();
       const after = stopLine();
-      const read = !rest.trim() ? "part" : onCancel ? after(rest) : "other";
-      if (read === "other") throw new Error("only one request is accepted");
+      const read = onCancel ? after(rest) : "other";
+      if (read === "other" && rest.trim()) throw new Error("only one request is accepted");
       const request = parseDesktopRequest(JSON.parse(bytes.subarray(0, newline).toString("utf8")));
-      if (read === "stop") onCancel!(); else if (onCancel) watchForCancel(input, after, onCancel);
+      if (read === "stop") onCancel!(); else if (read === "part") watchForCancel(input, after, onCancel!);
       return request;
     }
     throw new Error("incomplete request");
@@ -1038,6 +1038,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
           emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(answering.result, opts.version), ...omittedResult } });
           return;
         }
+        stopIfCancelled(signal);
         const picked = await pickUpOlderService({ ...client, daemonHome: home, version: opts.version, report: () => {} });
         const read = await queryDaemon(client).catch(() => undefined);
         const status = read?.ok ? read.result : answering.result;
@@ -1045,6 +1046,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
         emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(status, opts.version), serviceRefresh, ...(picked.state === "pending" && picked.owner ? { serviceOwner: picked.owner } : {}), ...omittedResult } });
         return;
       }
+      stopIfCancelled(signal);
       startedAt = Date.now();
       let started;
       if (existing) started = await startInstalled(paths, home, opts.version, detail => emit({ v: 1, event: "setup-progress", line: `service: ${detail}`, progress: { step: "install", outcome: "running", detail } }), true);

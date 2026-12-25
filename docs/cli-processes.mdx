@@ -833,10 +833,13 @@ install itself, whatever state the service is in. The service restarts to pick u
 other agent-app change runs; until then the answer carries
 `serviceRefresh: {"state":"pending","reason":"apps-changing"}`.
 
-Every desktop request keeps its input open and accepts the line `{"cancel":true}`, which stops what the
-request started. The answer comes once that has ended: `USAGE_INVALID` with the native code `CANCELLED`,
-or the request's own result if it finished first. A change that doesn't say how it ended within ten
-seconds answers `OPERATION_UNKNOWN`, since it may still finish. The end of the input stops nothing.
+A desktop request that changes an agent app, checks the agent apps, signs in or sets up this computer
+keeps its input open and accepts the line `{"cancel":true}`, which stops what the request started. The
+answer comes once that has ended: `USAGE_INVALID` with the native code `CANCELLED`, or the request's own
+result if it finished first. A change that the background service runs has eight seconds to say how it
+ended; after that the answer is `OPERATION_UNKNOWN`, since it may still finish. The end of the input stops
+nothing. The app itself ends a request that has not answered ten seconds after its stop, and says the same
+of a change.
 
 When a Manager refused because its connector setup failed, the `connectors` step sets the
 connectors up again before the spaces step, including for an eligible first start. The step reads the Manager's

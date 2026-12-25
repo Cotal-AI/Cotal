@@ -77,8 +77,16 @@ async function readInput(chunks: readonly string[]): Promise<string> {
     await expectInput("refused 0", `{"op":"status"}\n${other}`);
     await expectInput("status 0", '{"op":"status"}\n', other, '{"cancel":true}\n');
   }
+  // Nothing before or inside the line is passed over, wherever the chunks end.
+  for (const pad of [" ", "\t", "\n", "\r"]) {
+    const line = `${pad}{"cancel":true}\n`;
+    await expectInput("refused 0", `{"op":"status"}\n${line}`);
+    await expectInput("status 0", `{"op":"status"}\n${pad}`, line.slice(1));
+    await expectInput("status 0", '{"op":"status"}\n', pad, line.slice(1));
+    await expectInput("status 0", ...`{"op":"status"}\n${line}`);
+  }
   console.log(`  COUNT stop_line inputs=${read}`);
-  check(`the line that stops a request is read however it is split, and nothing else is: ${bad.join("; ")}`, read === 109 && bad.length === 0);
+  check(`the line that stops a request is read however it is split, and nothing else is: ${bad.join("; ")}`, read === 125 && bad.length === 0);
 }
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");

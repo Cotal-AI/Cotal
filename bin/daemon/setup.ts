@@ -220,6 +220,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
     // second one that the lifetime lock refuses. Say so instead of leaving a unit that cannot run,
     // and do not quietly use the running daemon either, because it is not a persistent service.
     await refuseUnsupervisedDaemon(opts);
+    stopIfCancelled(opts.signal);
     const installed = await applyInstall(opts.paths, opts.daemonHome, opts.omittedRelativePathEntries);
     unit = installed.unit;
     outcome = "installed";
@@ -227,6 +228,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
   }
   let waitVersion = opts.version;
   if (outcome === "already-installed" && !(await daemonAnswers(opts))) {
+    stopIfCancelled(opts.signal);
     // A start failure is not evidence that no installation was recorded.
     const started = await startInstalled(opts.paths, opts.daemonHome, opts.version, restartProgress(opts), true, undefined, opts.resumeAccountInstall);
     if (started.recoveredVersion) waitVersion = started.recoveredVersion;
@@ -249,6 +251,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
         return { unit, activeVersion: reply.result.version, restartedForVersion };
       }
       if (reply.result.version !== opts.version || reply.result.protocol !== DAEMON_PROTOCOL_VERSION) {
+        stopIfCancelled(opts.signal);
         const hosted = (reply.result.managers ?? []).some((manager) => manager.state !== "stopped");
         if (hosted) {
           try { await managerViaDaemon(opts, { op: "managers-prepare-restart" }); }

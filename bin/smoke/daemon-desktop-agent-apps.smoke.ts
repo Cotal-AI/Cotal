@@ -146,11 +146,10 @@
  *      is aborted. The run reports code 3, not cancelled and not timed out, and the holder's file appears. The control is a
  *      looping login aborted 100 ms in: the run reports cancelled, and the holder's file never appears. COUNT
  *      `exit_seen_before_stop code=3 cancelled=0 timed_out=0 holder_finished=1 control_cancelled=1 control_holder_finished=0`;
- *  R3: a signal already aborted when run() starts. The login prints `started` and loops. The cancel is made before the login's
- *      exit can be seen, so it kills the group at once: the run reports cancelled with no exit code, and the holder's file never
- *      appears. The control is the same login with a signal that is never aborted and a 300 ms limit: the run reports timed out
- *      and not cancelled. COUNT
- *      `already_aborted_cancels cancelled=1 code=null holder_finished=0 control_cancelled=0 control_timed_out=1`;
+ *  R3: a signal already aborted when run() starts. The login prints `started` and loops. Nothing is started: the run reports
+ *      cancelled with no exit code and no output, and the login wrote no pid. The control is the same login with a signal that
+ *      is never aborted and a 300 ms limit: it wrote its pid, and the run reports timed out and not cancelled. COUNT
+ *      `already_aborted_cancels cancelled=1 code=null started=0 lines=0 control_cancelled=0 control_timed_out=1 control_started=1`;
  *  R4: after the settle, a line is neither kept nor emitted. A login whose holder waits for a file the cell writes after the
  *      settle, then prints `late line` and touches its file; the login exits 0 at once, with a 300 ms limit. Half a second after
  *      the holder's file appears, the tail the run returned has no `late line`, and no emitted line is `late line`. The
@@ -1011,16 +1010,16 @@ async function stopDecidedWhenItComes() {
     console.log(`  COUNT ${fields}`);
     check(own.code === 3 && !own.cancelled && !own.timedOut && finished("r2") && control.cancelled === true && !finished("r2c"), `R2: ${fields}`);
   }
-  // R3: a signal already aborted when run() starts cancels and kills the group.
+  // R3: a signal already aborted when run() starts starts nothing.
   {
     const aborted = new AbortController();
     aborted.abort();
     const own = await runChild(login("r3", groupHolder("r3"), loops, "echo started\n"), [], { env, timeoutMs: 60_000, signal: aborted.signal });
     const control = await runChild(login("r3c", groupHolder("r3c"), loops, "echo started\n"), [], { env, timeoutMs: 300, signal: new AbortController().signal });
-    await delay(3_000);
-    const fields = `already_aborted_cancels cancelled=${own.cancelled ? 1 : 0} code=${own.code} holder_finished=${finished("r3") ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`;
+    const started = existsSync(file("r3.pid")), controlStarted = existsSync(file("r3c.pid"));
+    const fields = `already_aborted_cancels cancelled=${own.cancelled ? 1 : 0} code=${own.code} started=${started ? 1 : 0} lines=${own.tail.length} control_cancelled=${control.cancelled ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_started=${controlStarted ? 1 : 0}`;
     console.log(`  COUNT ${fields}`);
-    check(own.cancelled === true && own.code === null && !finished("r3") && !control.cancelled && control.timedOut, `R3: ${fields}`);
+    check(own.cancelled === true && own.code === null && !started && own.tail.length === 0 && !control.cancelled && control.timedOut && controlStarted, `R3: ${fields}`);
   }
   // R4: a line written after the settle is neither in the tail nor emitted.
   {

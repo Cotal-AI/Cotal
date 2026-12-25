@@ -149,22 +149,28 @@ esac
   } finally { await target.stop(); }
 }
 
-/** An update the service runs, held until `release`. The bridge's input stays open, as the app holds it. */
-async function heldUpdate(target: ReturnType<typeof fixture>, version: string) {
-  const file = (name: string) => join(target.env.HOME!, name);
-  for (const name of [".update-pid", ".release-update"]) rmSync(file(name), { force: true });
-  writeFileSync(file(".next-version"), version);
+/** One request whose input stays open, as the app holds it. */
+function open(target: ReturnType<typeof fixture>, op: string) {
   const child = spawn(node, [cli, "daemon", "desktop"], { cwd: target.dir, env: smokeTelemetryEnv(target.env), stdio: ["pipe", "pipe", "ignore"] });
   let out = "";
   child.stdout.on("data", chunk => { out += chunk; });
   child.stdin.on("error", () => {});
   const ended = new Promise<Frame>(resolve => child.once("close", () => resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame).at(-1) ?? {})));
-  child.stdin.write(`${JSON.stringify({ op: "agent-app-update", name: "claude" })}\n`);
+  child.stdin.write(`${JSON.stringify({ op, name: "claude" })}\n`);
+  return { ended, stop: () => { child.stdin.write('{"cancel":true}\n'); }, quitApp: () => { child.kill("SIGKILL"); } };
+}
+
+/** An update the service runs, held until `release`. */
+async function heldUpdate(target: ReturnType<typeof fixture>, version: string) {
+  const file = (name: string) => join(target.env.HOME!, name);
+  for (const name of [".update-pid", ".release-update"]) rmSync(file(name), { force: true });
+  writeFileSync(file(".next-version"), version);
+  const update = open(target, "agent-app-update");
   await until(() => existsSync(file(".update-pid")) && readFileSync(file(".update-pid"), "utf8").trim() !== "", "the update to start");
   const pid = Number(readFileSync(file(".update-pid"), "utf8"));
   return {
-    ended, running: () => { try { process.kill(pid, 0); return true; } catch { return false; } },
-    stop: () => { child.stdin.write('{"cancel":true}\n'); }, quitApp: () => { child.kill("SIGKILL"); }, release: () => writeFileSync(file(".release-update"), ""),
+    ...update, running: () => { try { process.kill(pid, 0); return true; } catch { return false; } },
+    release: () => writeFileSync(file(".release-update"), ""),
   };
 }
 
@@ -218,11 +224,54 @@ esac
   } finally { await target.stop(); }
 }
 
+/** The person stops a removal or an update while Cotal still reads the app before it. Nothing is changed after that. */
+async function stoppedBeforeItBegan(): Promise<void> {
+  const target = fixture("stop-early"); await ready(target);
+  const file = (...name: string[]) => join(target.env.HOME!, ...name);
+  const program = file(".local", "bin", "claude"), data = file(".local", "share", "claude", "owned"), receipt = agentAppReceiptFile(target.paths, "claude");
+  try {
+    await request(target, "agent-app-install");
+    writeFileSync(program, `#!/bin/sh
+case "$1" in
+ --version) if [ -e "$HOME/.hold-version" ]; then touch "$HOME/.version-held"; while [ ! -e "$HOME/.release-version" ]; do sleep 0.1; done; fi; cat "$HOME/.claude-version";;
+ update) touch "$HOME/.update-started"; printf '2.0.0 (Claude Code)\\n' > "$HOME/.claude-version";;
+ auth) [ "$2" = status ] && { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; };;
+esac
+`, { mode: 0o700 });
+    const seen: { op: string; answered: boolean; answer: Frame; state: Record<"app" | "receipt" | "started", boolean> }[] = [];
+    for (const op of ["agent-app-update", "agent-app-remove"]) {
+      const recorded = readFileSync(receipt, "utf8");
+      for (const name of [".version-held", ".release-version", ".update-started"]) rmSync(file(name), { force: true });
+      writeFileSync(file(".hold-version"), "");
+      const change = open(target, op);
+      await until(() => existsSync(file(".version-held")), `${op} to read the version`);
+      const asked = Date.now();
+      change.stop();
+      const answered = await Promise.race([change.ended.then(() => true), delay(3_000, false)]), waited = Date.now() - asked;
+      writeFileSync(file(".release-version"), "");
+      const answer = await change.ended;
+      await delay(1_000);
+      const state = { app: existsSync(program) && existsSync(data), receipt: existsSync(receipt) && readFileSync(receipt, "utf8") === recorded, started: existsSync(file(".update-started")) };
+      console.log(`  COUNT stop_before_${op.slice(10)} ms=${waited} during_read=${Number(answered)} code=${answer.error?.code}:${answer.error?.native?.code} app=${Number(state.app)} receipt=${Number(state.receipt)} started=${Number(state.started)}`);
+      seen.push({ op, answered, answer, state });
+    }
+    for (const { op, answered, answer, state } of seen) {
+      assert.deepEqual(state, { app: true, receipt: true, started: false }, `${op} that was stopped before it began changes nothing`); checks++;
+      assert.deepEqual([answer.error?.code, answer.error?.native?.code], ["USAGE_INVALID", "CANCELLED"], `${op} that was stopped before it began says so`); checks++;
+      assert.ok(answered, `${op} is stopped without waiting for the app to say its version`); checks++;
+    }
+  } finally {
+    writeFileSync(file(".release-version"), "");
+    await target.stop();
+  }
+}
+
 try {
   await installedLifecycle();
   await removalRefusals();
   runningAgentGuard();
   await unreadableAfterStart();
   await stoppedUpdate();
+  await stoppedBeforeItBegan();
   console.log(`daemon-desktop-agent-app-maintenance: ${checks} reason-named checks passed`);
 } finally { rmSync(root, { recursive: true, force: true }); }

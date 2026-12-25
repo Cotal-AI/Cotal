@@ -114,6 +114,8 @@ export function shownLine(raw: string): string {
 const OUTPUT_GRACE_MS = 1_000;
 
 interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly cancelled?: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string; readonly codexRoot?: string }
+/** What was stopped before it was started. */
+const NOT_STARTED: Ran = { code: null, timedOut: false, cancelled: true, tail: [] };
 
 /** Run a child with no terminal and report each output line. A failed spawn rejects with Node's error without reading streams,
  *  piping input or starting any watches. On POSIX the child leads its own session, so a script that looks for
@@ -126,8 +128,9 @@ interface Ran { readonly code: number | null; readonly timedOut: boolean; readon
  *  had already exited. Once a stop has come and the child has exited, the run settles when its output closes, or OUTPUT_GRACE_MS
  *  later with what it has read, whichever is first; with no stop, it settles once the child has exited and closed its output.
  *  This side of the child's output is never closed: after the settle, output that arrives is read and dropped, so a process the
- *  child started keeps running and can keep writing. Exported for the smoke only. */
+ *  child started keeps running and can keep writing. A cancel that is already there starts no child. Exported for the smoke only. */
 export function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal }): Promise<Ran> {
+  if (opts.signal?.aborted) return Promise.resolve(NOT_STARTED);
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
@@ -212,7 +215,7 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
     };
     child.once("exit", code => { exited = true; exitCode = code; if (stoppedBy) armGrace(); });
     child.once("close", code => settle(code));
-    if (opts.signal?.aborted) cancel(); else opts.signal?.addEventListener("abort", cancel, { once: true });
+    opts.signal?.addEventListener("abort", cancel, { once: true });
   });
 }
 
@@ -402,6 +405,7 @@ export function serviceAgentAppBinDirs(os: "darwin" | "linux", home = userHome()
  *  curl and the shell are still found on the account's own PATH.
  *  `signal` ends the installer and its download at once. */
 async function runInstaller(installer: HarnessInstaller, path: string, { emit, replacement, alternate, signal }: { emit?: Emit; replacement?: Emit; alternate?: string; signal?: AbortSignal } = {}): Promise<Ran> {
+  if (signal?.aborted) return NOT_STARTED;
   const env = { ...process.env, PATH: path, ...installer.env };
   const dir = folder(installer.binDir);
   const installerEnv = { ...env, PATH: process.platform === "win32" ? `${path.replace(/;+$/, "")};${dir}` : `${dir}:${path}` };
@@ -698,7 +702,7 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean, attemp
 }
 
 /** Run the connector's own personal setup once, then read the app again. A failure keeps the provider's message and remedy. */
-async function setUpChats(name: string, space: string | undefined, emit: Emit): Promise<AgentApp> {
+async function setUpChats(name: string, space: string | undefined, emit: Emit, signal: AbortSignal | undefined): Promise<AgentApp> {
   const app = declared(name);
   if (!app.setup) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no chat setup the app can run`);
   // The one resolution of the supplied space: the run below uses this entry and never looks the space up again.
@@ -707,6 +711,7 @@ async function setUpChats(name: string, space: string | undefined, emit: Emit): 
   const path = await accountPath();
   try {
     const provider = await setupProvider(app.setup);
+    stopIfCancelled(signal);
     emit(`Setting up chats for ${app.install?.title ?? name}`);
     await runConnectorPersonalSetup(provider, entry, what => emit(shownLine(what)), path);
   } catch (error) {
@@ -797,14 +802,14 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     ? await signInAgentAppElsewhere(req.name, attempt, approve)
     : await signInAgentApp(req.name, progress, management === "service", attempt, attempt?.signal ?? mutation?.signal) };
   stopIfCancelled(mutation?.signal);
-  if (req.op === "agent-app-setup") return { app: await setUpChats(req.name, req.space, progress) };
+  if (req.op === "agent-app-setup") return { app: await setUpChats(req.name, req.space, progress, mutation?.signal) };
   if (req.op === "agent-app-update" || req.op === "agent-app-remove") {
     if (!mutation) throw new CommandFailure("refused", "UNSUPPORTED", "This agent app operation requires the background service.");
     const app = declared(req.name);
     const path = await accountPath();
     let started = false;
     const fresh = await maintainAgentApp(app, req.op === "agent-app-update" ? "update" : "remove", {
-      paths: mutation.paths, path,
+      paths: mutation.paths, path, signal: mutation.signal,
       run: (argv, runPath) => { started = true; return runFound(desktopAppBinary(app, argv[0]!), argv.slice(1), runPath, installerTimeoutMs, undefined, undefined, mutation.signal); },
       rerunInstaller: async (target, runPath) => {
         const installer = system ? target.install?.installers[system] : undefined;
