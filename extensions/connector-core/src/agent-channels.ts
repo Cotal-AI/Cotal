@@ -4,7 +4,6 @@
 import {
   channelInAllow,
   patternInAllow,
-  PLUGIN_CHANNEL_ROOT,
   subjectMatches,
   isConcreteChannel,
   isChannelFamily,
@@ -13,8 +12,9 @@ import {
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import type { LogicPort } from "./agent-port.js";
+import { channelAccessNotice, hasPluginRoot, outsideChannelAccess } from "./channel-access.js";
+export { hasPluginRoot } from "./channel-access.js";
 
-export const hasPluginRoot = (channel: string) => channel === PLUGIN_CHANNEL_ROOT || channel.startsWith(`${PLUGIN_CHANNEL_ROOT}.`);
 export const ROUTING_UNKNOWN = "The channel route is unknown. Check the connection and the channel registry read grant.";
 
 /** Whether the configured broker is one the caller could actually start themselves. Matches the
@@ -36,6 +36,7 @@ export interface AgentChannelsDeps {
   inboxState: () => MeshAgent["inboxState"];
   joinedChannels: (...args: Parameters<MeshAgent["joinedChannels"]>) => ReturnType<MeshAgent["joinedChannels"]>;
   requireConnected: (...args: Parameters<MeshAgent["requireConnected"]>) => ReturnType<MeshAgent["requireConnected"]>;
+  settledChannelAccess: () => ReturnType<MeshAgent["settledChannelAccess"]>;
 }
 
 /** The channel members of a mesh agent, over the agent's own inputs. */
@@ -236,7 +237,11 @@ export class AgentChannels {
   async joinChannel(
     channel: string,
   ): Promise<{ joined: boolean; backfilled: number; durable: boolean; reason?: string }> {
-    await this.requireConnected();
+    const access = await this.deps.settledChannelAccess();
+    const route = this.port.read.channelRoutingMode();
+    if (access.state !== "open" && hasPluginRoot(channel) && route === undefined) throw new Error(ROUTING_UNKNOWN);
+    if (access.state !== "open" && !access.canRead(channel, route === "isolated"))
+      throw new Error(`cannot join #${channel}: ${outsideChannelAccess("read", access)}.${channelAccessNotice(access)}`);
     return this.port.call.joinChannel(channel);
   }
 

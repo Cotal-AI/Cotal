@@ -32,6 +32,7 @@ import { briefing } from "./briefing.js";
 import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortfall.js";
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
+import { channelAccessLine } from "./channel-access.js";
 import type { AttachmentFolders } from "./tool-specs-artifacts.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
 import { GATEWAY_READ_TOOLS, gatewayReadHelp, gatewayReadParent } from "./tool-specs-gateway-reads.js";
@@ -419,13 +420,6 @@ export const WAIT_REPORT_NOW =
 const fromChatGpt = (meta: unknown): boolean =>
   typeof meta === "object" && meta !== null && typeof (meta as Record<string, unknown>)["openai/session"] === "string";
 
-/** What a new connection may read and post, from the configuration its grant produced, so the
- *  conversation learns its real access before it tries a channel. */
-function accessLine(config: AgentConfig): string {
-  const list = (cs: readonly string[]) => (cs.length ? cs.map((c) => `#${c}`).join(", ") : "none");
-  return `Reads ${list(config.subscribe)}; may join ${list(config.allowSubscribe)}; may post to ${list(config.allowPublish)}.`;
-}
-
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
@@ -762,9 +756,10 @@ export function registerCotalGatewayTools(
               // is where it is handed its bearings: the orientation card, then the shared briefing.
               const tools = toolsOf(c);
               const card = await orientationCard(c.agent, c.config, source, undefined, tools);
-              const missing = leftOut(selection, c.config);
+              const access = c.agent.channelAccess();
+              const missing = leftOut(selection, c.config, access);
               return toContent({
-                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${accessLine(c.config)}${renderLeftOut(missing, annotate(missing, selection, c.outcome))}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
+                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${channelAccessLine(c.agent.joinedChannels?.() ?? c.config.subscribe, access)}${renderLeftOut(missing, annotate(missing, selection, c.outcome))}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
               });
             } catch (e) {
               if (!(e instanceof ApprovalRequired)) throw e;

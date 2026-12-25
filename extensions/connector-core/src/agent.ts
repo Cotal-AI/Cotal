@@ -59,6 +59,7 @@ import { holdLogicPort } from "./agent-port-held.js";
 import type { EventPlanePort } from "./agent-owner-events.js";
 import {
   AUTOMATIC_QUEUE_STALL_MS,
+  awaitEdge,
   buildMeta,
   CONNECT_GRACE_MS,
   ENDPOINT_ERROR_LOG_WINDOW_MS,
@@ -212,8 +213,9 @@ export class MeshAgent extends EventEmitter {
       tls: config.tls,
       ackWaitMs: config.ackWaitMs, // undefined → endpoint default (60s); shortened in tests to observe redelivery
       readChannelRoutingProjection: true,
-      channels: config.subscribe, // the endpoint's live filter = the active read set
-      allowSubscribe: config.allowSubscribe, // the complete ACL decides whether a DLV durable exists
+      channels: [...config.subscribe], // boot intent; endpoint joins and leaves edit the live set
+      allowSubscribe: config.allowSubscribe,
+      allowPublish: config.allowPublish,
       channelModes: this.channelModeEntries(), // seed presence so file defaults are visible at boot
       // A seat reads the roster when it acts (readRoster) instead of watching it: a watch delivers
       // every member's heartbeat to every member, K² per heartbeat in a space of K (SPEC §6).
@@ -1238,6 +1240,11 @@ export class MeshAgent extends EventEmitter {
     return this.logicPort.read.joinedChannels();
   }
 
+  /** The channel access and its currency on this agent's own connection. */
+  channelAccess(): ReturnType<CotalEndpoint["channelAccess"]> {
+    return this.logicPort.read.channelAccess();
+  }
+
   // ---- internals -----------------------------------------------------------
 
   /** The connectedness gate every mesh op goes through. Waits out the initial connect window
@@ -1259,27 +1266,22 @@ export class MeshAgent extends EventEmitter {
     if (!(await this.awaitConnection(timeoutMs))) throw new Error(this.notConnectedMessage());
   }
 
+  /** The channel rights a post, a join or a spawn is checked against. A static session has them only from
+   *  the connection the broker accepted, so once that one ends or its credential expires they are not known,
+   *  which is no refusal: the call waits for the next bind, and otherwise fails as not connected. */
+  async settledChannelAccess(): Promise<ReturnType<CotalEndpoint["channelAccess"]>> {
+    do {
+      await this.whenConnected();
+      if (!(await awaitEdge(this, "transport", () => !this.channelAccess().ended, CONNECT_GRACE_MS))) throw new Error(this.notConnectedMessage());
+    } while (!this._connected); // a rebuild raises the transport before its bind ends
+    return this.channelAccess();
+  }
+
   /** Resolves true on the endpoint's real post-bind connection signal, false if the window closes
    *  first. Listens on the ENDPOINT because its (re)binds are the single source of truth (see the
-   *  constructor), and re-checks after binding the listener so a connection that lands between the
-   *  guard above and the subscription cannot be missed. */
+   *  constructor). */
   private awaitConnection(timeoutMs: number): Promise<boolean> {
-    return new Promise<boolean>((resolve) => {
-      let settled = false;
-      const finish = (ok: boolean): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.ep.off("connection", onConnection);
-        resolve(ok);
-      };
-      const onConnection = (e: { connected: boolean }): void => {
-        if (e.connected) finish(true);
-      };
-      const timer = setTimeout(() => finish(false), Math.max(1, timeoutMs));
-      this.ep.on("connection", onConnection);
-      if (this._connected) finish(true); // closes the check→listen race
-    });
+    return awaitEdge(this.ep, "connection", (e) => e?.connected ?? this._connected, timeoutMs);
   }
 
   /** `cotal up` starts a broker on THIS machine, so it is only advice when the configured one is
@@ -1332,6 +1334,7 @@ export class MeshAgent extends EventEmitter {
     listManagerEndpoints: (input, instance) => this.managerCalls.listManagerEndpoints(input, instance),
     managerInvoke: (...args) => this.managerInvoke(...args),
     requireConnected: (...args) => this.requireConnected(...args),
+    settledChannelAccess: () => this.settledChannelAccess(),
     send: (...args) => this.send(...args),
   });
 
@@ -1370,6 +1373,7 @@ export class MeshAgent extends EventEmitter {
     inboxState: () => this.inboxState,
     joinedChannels: (...args) => this.joinedChannels(...args),
     requireConnected: (...args) => this.requireConnected(...args),
+    settledChannelAccess: () => this.settledChannelAccess(),
   });
 
   channelBriefing(): string | undefined { return this.channels.channelBriefing(); }
@@ -1400,6 +1404,7 @@ export class MeshAgent extends EventEmitter {
     id: () => this.id,
     readRoster: (...args) => this.readRoster(...args),
     requireConnected: (...args) => this.requireConnected(...args),
+    settledChannelAccess: () => this.settledChannelAccess(),
     roleHolders: (...args) => this.roleHolders(...args),
     unanswered: () => this.unanswered,
   });

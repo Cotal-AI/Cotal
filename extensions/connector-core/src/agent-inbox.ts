@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { channelInAllow, isConcreteChannel, partsToText, type AnycastTakeOutcome, type AttentionMode, type ChannelMode, type CotalMessage, type Delivery, type MessageMeta, type PluginMentionPointer } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
+import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
 import { CHANNEL_CATCHUP_AGE_MS, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
 import { InboxCommits, safeAck } from "./agent-inbox-commits.js";
 import { RecallWalk } from "./recall-walk.js";
@@ -1207,11 +1208,13 @@ export class AgentInbox {
   async setChannelMode(channel: string, mode: ChannelMode | "normal"): Promise<void> {
     if (!isConcreteChannel(channel))
       throw new Error(`"${channel}" must be a concrete channel (no wildcard) to set its attention`);
-    const route = this.port.read.channelRoutingMode();
-    if (reserved(channel) && route === undefined) throw new Error(ROUTING_UNKNOWN);
-    if (!channelInAllow(this.config.allowSubscribe, channel, route === "isolated"))
-      throw new Error(`"${channel}" is not within your read ACL (allowSubscribe) [${this.config.allowSubscribe.join(", ")}]`);
     await this.inOrder(() => {
+      const route = this.port.read.channelRoutingMode();
+      if (reserved(channel) && route === undefined) throw new Error(ROUTING_UNKNOWN);
+      const access = this.port.read.channelAccess();
+      // The setting is this session's own and permits no read, so the rights it last had decide while it redials.
+      if (!access.knownRead(channel, route === "isolated"))
+        throw new Error(`cannot set the attention of #${channel}: ${outsideChannelAccess("read", access)}.${channelAccessNotice(access)}`);
       if (mode === "normal") this.channelModes.delete(channel);
       else {
         this.channelModes.set(channel, mode);
