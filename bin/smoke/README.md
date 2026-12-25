@@ -64,7 +64,8 @@ no hosted job of that workflow runs it. Run it on an isolated test machine with 
 `BASE` and `HEAD` to the two commits `smoke:ci-suites-freeze` compares.
 
 A new suite goes into `ci-suites.d/`. Add it to the hosted list too only when it is one of the two kinds
-above. `pnpm smoke:ci-suites` checks that every suite of the hosted list is in the gate and named once.
+above. `pnpm smoke:ci-suites` checks that every suite of the hosted list is in the gate, named once and
+not one the runner skips by policy.
 
 ## Shard assignment
 
@@ -74,16 +75,19 @@ with no entry keeps its old rule: its index in the frozen `ci-suites.txt`, or a 
 for a fragment. Pins apply only under the shard count the table records.
 
 Once a suite is pinned, only an edit to the table moves it. A new suite has no cost yet, so it
-lands on its hash shard. When the shards drift apart, download the latest smoke job logs and rebalance:
+lands on its hash shard. When the shards drift apart, download the logs of the four `smoke` jobs of the
+Windows workflow and rebalance:
 
 ```bash
-gh api repos/Cotal-AI/Cotal/actions/jobs/<job-id>/logs > shard-0.log   # one per smoke shard job
+gh api repos/Cotal-AI/Cotal/actions/jobs/<job-id>/logs > shard-0.log   # one per Windows shard job
 node bin/smoke/rebalance-shards.mjs shard-*.log
 ```
 
 The script takes each suite's median duration across the logs. While the heaviest shard holds a
 suite smaller than its gap to the lightest shard, it moves the suite closest to half that gap.
-Commit the table.
+Commit the table. A shard stops at its first failing suite, so its log measures only the suites before
+that one. The others keep their recorded cost or get an estimate. The log of the hosted `smoke` job does
+not fit: it times the short list only.
 
 ## Pooled suites
 

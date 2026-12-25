@@ -71,6 +71,8 @@ const legacy = parseCiSuites(readFileSync(listPath, "utf8"), listPath);
 const fragments = listPath === CI_SUITES_PATH ? readCiSuiteFragments() : [];
 const all = [...legacy, ...fragments].map((s) => `pnpm ${s}`);
 if (all.length === 0) { console.error(`no suites in ${listPath}`); process.exit(2); }
+// A run of another list ends in the same words as one of the gate, so it says which list it ran.
+const listNote = listPath === CI_SUITES_PATH ? "" : `\n  the suites of ${listPath}, not the whole gate`;
 const mine = suitesForShard(legacy, fragments, shard, count).map((s) => `pnpm ${s}`);
 // Keep inventory and shard assignments stable while honoring the repository's no-mutation policy.
 // These infrastructure suites can invoke mutation-proof transitively, even without its workflow.
@@ -124,7 +126,7 @@ if (offline) {
   console.log("");
 }
 console.log(
-  `smoke:ci ${offline ? "OFFLINE " : ""}${keepGoing ? "KEEP-GOING " : ""}shard ${shard}/${count} — ${planned.length} of ${all.length} smokes:\n  ${planned.join("\n  ")}\n`,
+  `smoke:ci ${offline ? "OFFLINE " : ""}${keepGoing ? "KEEP-GOING " : ""}shard ${shard}/${count} — ${planned.length} of ${all.length} smokes:${listNote}\n  ${planned.join("\n  ")}\n`,
 );
 console.log(`[seat-reaper] this run is named ${RUN_MARKER}; custodians it leaves behind are reaped by that marker\n`);
 
@@ -255,7 +257,7 @@ function finishKeepGoing() {
   if (failures.length === 0 && failure !== undefined) return failure;
   if (failures.length === 0) {
     const excl = offline ? `; ${excluded.length} live-shaped suite(s) excluded` : "";
-    console.log(`\n✓ ${mode} passed (${totals}${excl})`);
+    console.log(`\n✓ ${mode} passed (${totals}${excl})${listNote}`);
     for (const { cmd, reason } of skipped) console.log(`  skipped ${cmd} (${reason})`);
     return 0;
   }

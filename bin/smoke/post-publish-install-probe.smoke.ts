@@ -177,8 +177,9 @@ try {
 // ---------------------------------------------------------------- integration: the tarball's own entry
 // runBinary links the workspace's node_modules into the extracted package, so `--version` names the
 // workspace's @cotal-ai/cli whatever the tarball's package.json says. A mark in the extracted entry
-// file shows that the probe starts the tarball's file and not the workspace's.
-console.log("\nC. The entry file of the tarball runs");
+// file shows that runBinary starts the file it is given and not the workspace's. The probe gives it the
+// entry verifyBinEntry finds in the extracted tarball.
+console.log("\nC. runBinary starts the entry file of an extracted tarball");
 const entryTmp = mkdtempSync(join(tmpdir(), "probe-entry-"));
 try {
   const pkgDir = extractTarball(packPackage(join(ROOT, "bin"), entryTmp), join(entryTmp, "out"));
@@ -186,8 +187,8 @@ try {
   const mark = "the extracted entry file";
   writeFileSync(entry, readFileSync(entry, "utf8").replace("\n", `\nconsole.log(${JSON.stringify(mark)});\n`));
   const marked = runBinary(entry, ["--version"]);
-  check("the probe runs the entry file of the extracted tarball",
-    marked.exitCode === 0 && marked.stdout.startsWith(`${mark}\n`) && marked.stdout.includes(version), marked);
+  check("runBinary starts the extracted entry file it is given, which prints the version",
+    marked.exitCode === 0 && marked.stdout.startsWith(`${mark}\n`) && marked.stdout.split(/\r?\n/).includes(`cotal-ai ${version}`), marked);
 } finally {
   rmSync(entryTmp, { recursive: true, force: true });
 }
