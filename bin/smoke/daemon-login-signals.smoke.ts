@@ -35,6 +35,8 @@ mkdirSync(working, { mode: 0o700 });
 let polls = 0, approved = false, holdPrompt = false;
 /** Runs when the working service manager starts the service. */
 let startService: (() => Promise<void>) | undefined;
+/** Runs before the working service manager names its environment, which an install asks for before it reads the service record. */
+let beforeEnvironment: (() => Promise<void>) | undefined;
 let releasePrompt: (() => void) | undefined;
 let codeRequests = 0;
 const token = "signal-smoke-session-marker";
@@ -55,6 +57,10 @@ const idp = createServer(async (req, res) => {
     await startService?.();
     return void send(startService ? 200 : 500, {});
   }
+  if (route === "/environment") {
+    await beforeEnvironment?.();
+    return void send(200, {});
+  }
   if (route === "/api/auth/token") {
     const jwt = `${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from('{"sub":"signal-smoke-user"}').toString("base64url")}.sig`;
     return void send(200, { token: jwt });
@@ -66,7 +72,7 @@ const url = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/api/auth`;
 writeFileSync(join(working, "loginctl"), `#!${process.execPath}\nif (process.argv[2] === "show-user") console.log("Linger=yes");\n`, { mode: 0o700 });
 writeFileSync(join(working, "systemctl"), `#!${process.execPath}
 const args = process.argv.slice(2);
-if (args.includes("show-environment")) console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});
+if (args.includes("show-environment")) fetch(${JSON.stringify(new URL("/environment", url).href)}).then(() => console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)}));
 else if (args.includes("--property=UnitFileState")) console.log("enabled");
 else if (args.includes("start")) fetch(${JSON.stringify(new URL("/start-service", url).href)}).then(reply => { process.exitCode = reply.ok ? 0 : 1; }, () => { process.exitCode = 1; });
 `, { mode: 0o700 });
@@ -243,6 +249,29 @@ try {
       }
     });
   }
+  // Setup finds no service, and another command installs one before setup does. That service is not this setup's to mention.
+  await cell("setup beside an install that finishes first does not claim its service", async () => {
+    const home = mkdtempSync(join(root, "beside-"));
+    let service: ReturnType<typeof run> | undefined, installed: Awaited<ReturnType<typeof run>["done"]> | undefined, asked = 0;
+    startService = async () => {
+      service = run(["serve"], home);
+      await until(() => service!.stdout().includes("daemon ready at "), "the installed service answers");
+    };
+    beforeEnvironment = async () => { if (++asked === 2) installed = await run(["install", "--json"], home, working).done; };
+    try {
+      const result = await run(["setup", "--space", "discovery-smoke", "--no-input", "--idp", url, "--json"], home, working).done, { error } = JSON.parse(result.out);
+      console.log(JSON.stringify({ beside: installed?.code, code: error.code, message: error.message, remedy: error.remedy }));
+      assert.equal(installed?.code, 0, "control: the other command installed the service");
+      assert.equal(error.code, "AUTH_REQUIRED");
+      assert.doesNotMatch(`${error.message} ${error.remedy}`, /background service|uninstall/);
+      assert.equal(JSON.parse(installed.out).result.created, true);
+      assert.equal(JSON.parse((await run(["status", "--json"], home).done).out).result.state, "ready");
+    } finally {
+      startService = undefined; beforeEnvironment = undefined;
+      service?.child.kill("SIGTERM");
+      await service?.done;
+    }
+  });
   // `--no-input` never waits for a person, so it refuses where the command would ask for an approval.
   const freshHome = join(root, "fresh");
   mkdirSync(freshHome, { mode: 0o700 });

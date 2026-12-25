@@ -209,7 +209,7 @@ async function refuseUnsupervisedDaemon(opts: InstallOptions): Promise<void> {
 async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupStep[]) {
   await resumeInterruptedServiceChange(opts.paths, opts.daemonHome);
   let unit = installedUnitForSetup(opts.paths, opts.daemonHome);
-  let restartedForVersion = false;
+  let restartedForVersion = false, created = false;
   let outcome: string, detail: string;
   if (unit !== undefined) {
     outcome = "already-installed";
@@ -223,6 +223,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
     stopIfCancelled(opts.signal);
     const installed = await applyInstall(opts.paths, opts.daemonHome, opts.omittedRelativePathEntries);
     unit = installed.unit;
+    created = installed.created === true;
     outcome = "installed";
     detail = `${installed.unit} installed${installed.mechanism === "systemd-user" ? `, ${installed.lingerAlready ? "linger was already enabled" : "linger enabled"}` : ""}, restart ${installed.restart}, started by ${installed.wantedBy}`;
   }
@@ -282,7 +283,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
   opts.report(`service: ${detail}`, steps.at(-1));
   await waitForDaemon(waitVersion === opts.version ? opts : { ...opts, version: waitVersion }, 60);
   opts.report(`service: the daemon answers at ${opts.paths.socket}`, { step: "install", outcome: "ready", detail: `the daemon answers at ${opts.paths.socket}` });
-  return { unit, activeVersion: waitVersion, restartedForVersion };
+  return { unit, activeVersion: waitVersion, restartedForVersion, created };
 }
 
 function hasNewApplications(manager: HostedManager): boolean {
@@ -451,11 +452,11 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
   }
 }
 
-/** The service was installed before this sign-in. When the sign-in does not finish, whether or not a session was saved,
- *  the refusal says that the service stays and names the command that removes it. A service from an earlier run is not
- *  mentioned. */
-function withInstalledService(opts: InstallOptions, steps: readonly SetupStep[], error: unknown): unknown {
-  if (!(error instanceof CommandFailure) || !steps.some(({ step, outcome }) => step === "install" && outcome === "installed")) return error;
+/** `created` says that this setup wrote the service before the sign-in. When the sign-in does not finish, whether or not
+ *  a session was saved, the refusal then says that the service stays and names the command that removes it. A service
+ *  that this setup found, recovered or took over is not mentioned. */
+function withInstalledService(opts: InstallOptions, created: boolean, error: unknown): unknown {
+  if (!created || !(error instanceof CommandFailure)) return error;
   const remove = `to remove the service, run ${codeSpan(daemonCommandCopy("uninstall", opts.daemonHome))}`;
   return new CommandFailure(error.outcome, error.code, `${error.message}; the background service this setup installed is still installed and running`, {
     remedy: error.remedy ? `${error.remedy}; ${remove}` : remove, native: error.native, cause: error.cause, selfContained: error.selfContained,
@@ -480,7 +481,7 @@ async function signInToDiscover(opts: SetupOptions & { idp: string }, steps: Set
 }
 
 /** Sign in when needed. Keep a failed prerequisite for the independent Manager's service report. */
-async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<RegisterResult | undefined> {
+async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], created: boolean): Promise<RegisterResult | undefined> {
   const check = await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider",
     () => connectCheckViaDaemon({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, space: opts.space }));
   if (!check.ok) throw new CommandFailure("refused", "USAGE_INVALID", `the daemon refused the connection check: ${check.code} ${check.message}`, { native: { code: check.code } });
@@ -524,7 +525,7 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<R
       native: { code: "IDP_MISMATCH" },
     });
   }
-  await signInToSpace({ ...opts, idp: opts.idp }, steps).catch(error => { throw withInstalledService(opts, steps, error); });
+  await signInToSpace({ ...opts, idp: opts.idp }, steps).catch(error => { throw withInstalledService(opts, created, error); });
 }
 
 /** Ask a person to approve the sign-in a registered space needs. */
@@ -641,7 +642,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   const steps: SetupStep[] = [];
   const step = <T>(run: () => Promise<T>) => { stopIfCancelled(opts.signal); return run(); };
   let discoveredSignIn = false;
-  const { unit, activeVersion } = await ensureInstalled(opts, steps);
+  const { unit, activeVersion, created = false } = await ensureInstalled(opts, steps);
   const effectiveOpts = activeVersion === opts.version ? opts : { ...opts, version: activeVersion };
   if (opts.discoveryPins) {
     const listed = await exchangeDesktopRequest(opts, { op: "spaces" });
@@ -663,7 +664,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       }
     }
     if (!hasSpace() && opts.idp && !signedInToProvider()) {
-      await signInToDiscover({ ...opts, idp: opts.idp }, steps).catch(error => { throw withInstalledService(opts, steps, error); });
+      await signInToDiscover({ ...opts, idp: opts.idp }, steps).catch(error => { throw withInstalledService(opts, created, error); });
       discoveredSignIn = true;
       discovered = await exchangeDesktopRequest(opts, { op: "spaces", refresh: true });
     }
@@ -691,7 +692,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       });
     }
   }
-  const prerequisite = discoveredSignIn ? undefined : await step(() => ensureSignedIn(opts, steps));
+  const prerequisite = discoveredSignIn ? undefined : await step(() => ensureSignedIn(opts, steps, created));
   if (!opts.noManager) {
     opts.report("connect: checking this computer and turning on the space", { step: "connect", outcome: "running", detail: "Checking this computer and turning on the space." });
     const intent = await step(() => exchangeDesktopRequest(opts, { op: "space-intent", space: opts.space, enabled: true }));
