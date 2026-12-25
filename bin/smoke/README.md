@@ -56,18 +56,25 @@ smoke target must exist in its package; it does not make a same-named root scrip
 Build-only filtered commands do not name smoke targets. `pnpm smoke:gate-invocations` checks these
 cases against isolated manifests without executing the audited scripts.
 
+## Hosted list
+
+The `smoke` job of the CI workflow runs the suites in `hosted-suites.txt`, in one job and without
+shards: checks of the repository and suites that need a clean machine. The whole gate takes hours, so
+no hosted job of that workflow runs it. Run it on an isolated test machine with `pnpm smoke:ci`, and set
+`BASE` and `HEAD` to the two commits `smoke:ci-suites-freeze` compares.
+
+A new suite goes into `ci-suites.d/`. Add it to the hosted list too only when it is one of the two kinds
+above. `pnpm smoke:ci-suites` checks that every suite of the hosted list is in the gate and named once.
+
 ## Shard assignment
 
-The hosted `smoke` job divides `hosted-suites.txt` between its two shards. A suite's shard is its
-position in that list modulo two, so add a new suite at the end. `ci-suite-costs.json` can pin a
-suite to a shard and records its measured duration. Pins apply only under the shard count the table
-records.
+`node bin/smoke/shard.mjs <i> <n>` runs one of `n` parts of the whole gate, as the Windows workflow does.
+`ci-suite-costs.json` records each suite's measured CI duration and pins it to a shard. A suite
+with no entry keeps its old rule: its index in the frozen `ci-suites.txt`, or a hash of its name
+for a fragment. Pins apply only under the shard count the table records.
 
 Once a suite is pinned, only an edit to the table moves it. A new suite has no cost yet, so it
-lands on the shard of its position. `pnpm check:shard-stability` names that shard and prints the
-measured minutes per shard. It fails when an edit moves a suite to the other shard or takes one off
-the list, so such a change is always a deliberate one.
-When the shards drift apart, download the latest smoke job logs and rebalance:
+lands on its hash shard. When the shards drift apart, download the latest smoke job logs and rebalance:
 
 ```bash
 gh api repos/Cotal-AI/Cotal/actions/jobs/<job-id>/logs > shard-0.log   # one per smoke shard job
@@ -76,16 +83,7 @@ node bin/smoke/rebalance-shards.mjs shard-*.log
 
 The script takes each suite's median duration across the logs. While the heaviest shard holds a
 suite smaller than its gap to the lightest shard, it moves the suite closest to half that gap.
-Commit the table. The stability check reports each pinned move as `REBALANCED` and still fails
-any move the table does not pin.
-
-## Hosted list
-
-The hosted `smoke` job runs only the suites in `hosted-suites.txt`: checks of the repository and suites
-that need a clean machine. The whole gate takes several hours on a hosted runner, so it runs on the test
-machines with `pnpm smoke:ci`. A new suite goes into `ci-suites.d/` as before. Add it to the hosted list
-too, at its end, only when it is one of those two kinds. `pnpm smoke:ci-suites` checks that the gate has
-every suite of the hosted list.
+Commit the table.
 
 ## Pooled suites
 
@@ -219,7 +217,7 @@ some package tests also rebuild their own outputs.
 `pnpm test` includes deterministic unit checks and integration checks using files,
 sockets, processes, PTYs, native modules and bundles. It needs no `nats-server` on
 PATH. Broker-backed suites belong in `smoke:ci`, with root scripts and CI fragments.
-Both Linux and Windows smoke jobs install the broker before running those shards.
+Both the Linux smoke job and the Windows shards install the broker first.
 
 ## Packing seat from a checkout
 

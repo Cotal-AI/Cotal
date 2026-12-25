@@ -8,13 +8,19 @@
  * A suite's cost is the median of its observed durations. A serial suite runs from its
  * `===== pnpm <suite> =====` banner to the next banner, or to the shard's pass line; a pooled suite
  * reports its own seconds. A suite that never finished in any log keeps its recorded cost, and one
- * with no cost at all keeps the shard of its position in the hosted list. Then, while the heaviest shard holds a suite
+ * with no cost at all keeps its index or hash shard. Then, while the heaviest shard holds a suite
  * smaller than its gap to the lightest, the suite closest to half that gap moves. Every move is a
  * pin change in the table, so the reviewer of a rebalance reads the reassignment in its diff.
  */
 import { readFileSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { CI_SUITE_COSTS_PATH, readCiSuites, readShardCosts, suiteShard } from "./ci-suites.mjs";
+import {
+  CI_SUITES_PATH,
+  CI_SUITE_COSTS_PATH,
+  parseCiSuites,
+  readCiSuiteFragments,
+  readShardCosts,
+  suiteShard,
+} from "./ci-suites.mjs";
 
 const logs = process.argv.slice(2);
 if (logs.length === 0) {
@@ -65,7 +71,8 @@ const median = (/** @type {number[]} */ values) => {
 
 const previous = readShardCosts();
 const count = previous.count;
-const registry = readCiSuites(fileURLToPath(new URL("./hosted-suites.txt", import.meta.url))).map((suite, index) => ({ suite, index }));
+const legacy = parseCiSuites(readFileSync(CI_SUITES_PATH, "utf8"), CI_SUITES_PATH);
+const registry = [...legacy.map((suite, index) => ({ suite, index })), ...readCiSuiteFragments().map((suite) => ({ suite, index: -1 }))];
 
 /** @type {Map<string, number>} */
 const seconds = new Map();

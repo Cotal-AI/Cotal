@@ -6,7 +6,6 @@
  *
  * This suite grades the scan in `ci-suites.mjs`, not a copy of the rule. The positive control
  * appends a suite line onto the real file and asserts the SET of names the scan returns.
- * The required unit job reaches the same scan through `pnpm check:shard-stability`.
  *
  * The committed-list cell always runs. BASE and HEAD select the two revisions. When they are
  * absent the cell is red by name; it is not omitted, and the inventory count does not shrink to

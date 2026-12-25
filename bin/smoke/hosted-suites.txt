@@ -1,11 +1,10 @@
-# Suites the hosted `smoke` job of the CI workflow runs, one script name per line, in execution order.
-# The whole gate (`ci-suites.txt` and `ci-suites.d/`) takes far longer than a hosted job may, and runs
-# on the test machines with `pnpm smoke:ci`. Every name here is also in that gate, which
-# `smoke:ci-suites` checks, so leaving a suite off this list never leaves it untested.
+# Suites the `smoke` job of the CI workflow runs, one script name per line, in execution order. It runs
+# this list through bin/smoke/shard.mjs, as the `platforms` job runs platform-suites.txt. The whole gate
+# (`ci-suites.txt` and `ci-suites.d/`) takes hours and is run on test machines, not by this workflow.
+# Every name here is also in the gate, which `smoke:ci-suites` checks.
 #
-# Two kinds belong here: checks of the repository itself, which start nothing, and suites that need a
-# machine Cotal was never installed on. Keep the job well inside its time limit. Add a new suite at the
-# end: its position decides its shard, and `check:shard-stability` fails when another suite moves.
+# Two kinds belong here: checks of the repository itself, and suites that need a machine Cotal was
+# never installed on. Keep the job well inside its time limit.
 
 # The repository
 smoke:dist-freshness
@@ -17,7 +16,6 @@ smoke:ci-declarations
 smoke:ci-suites-freeze
 smoke:ci-suites-freeze-drop
 smoke:ci-policy
-smoke:shard-stability
 smoke:shard-sentinel
 smoke:shard-never-ran
 smoke:dep-pins
@@ -35,7 +33,7 @@ smoke:function-length
 smoke:logic-port-boundary
 
 # A clean machine. `post-publish-install-probe` and `seat-installed-dist` pack a release and need the
-# native helpers of every platform, which the hosted workflow builds first, so they pass only there.
+# native helpers of every platform. The workflow builds and assembles those first.
 smoke:install
 smoke:installer-selection
 smoke:install-probe-ci
