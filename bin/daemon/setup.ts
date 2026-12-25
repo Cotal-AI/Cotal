@@ -15,7 +15,7 @@ import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
  * stay separate commands; this one does not absorb them.
  */
 import { lstatSync } from "node:fs";
-import { checkIdpUrl, codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
+import { checkIdpUrl, codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, loginRecoveryCommand, resolveOnPath } from "@cotal-ai/workspace";
 import { fetchIdpJwt, IdpSessionRejectedError, listIdpAccounts, loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
@@ -386,13 +386,21 @@ export function listSavedSetupAccounts(dir: string) {
   }
 }
 
-/** Whether this computer holds a sign-in at `idp` that the provider still accepts. Only its refusal, a 401 or a 403, ends
- *  one here. A provider that is busy, failing or cannot be reached keeps it, as the account poll does. */
+/** Whether this computer holds a sign-in at `idp` that the provider has not ended. A provider that is busy, failing or cannot
+ *  be reached has not ended it, as in the account poll. Any other refusal, such as a 403, says neither that the sign-in ended
+ *  nor that it works. Setup then stops before it installs, asks for no new approval and leaves the sign-in as it is. */
 async function savedSignInStands(opts: Pick<SetupOptions, "report"> & { idp: string }, sessionDir: string): Promise<boolean> {
   const session = listSavedSetupAccounts(sessionDir).some(account => account.idp === opts.idp) ? loadIdpSession(sessionDir, opts.idp) : undefined;
   if (!session) return false;
   try { await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider", () => fetchIdpJwt(opts.idp, session.token)); }
-  catch (error) { if (error instanceof IdpSessionRejectedError || (error as { httpStatus?: number } | null)?.httpStatus === 403) return false; }
+  catch (error) {
+    if (error instanceof IdpSessionRejectedError) return false;
+    const status = (error as { httpStatus?: number } | null)?.httpStatus;
+    if (status !== undefined && status >= 400 && status < 500) {
+      const replace = sessionDir === homeCotalDir() ? `. If it keeps refusing, sign in again with ${codeSpan(loginRecoveryCommand(opts.idp))} first` : "";
+      throw new CommandFailure("refused", "PERMISSION_DENIED", `the sign-in provider refused the saved sign-in with HTTP ${status}; no new approval was requested, the sign-in is kept and no service was installed`, { remedy: `run this setup again later${replace}` });
+    }
+  }
   return true;
 }
 

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -230,9 +230,8 @@ try {
   const endedHome = join(root, "ended");
   mkdirSync(endedHome, { mode: 0o700 });
   saveIdpSession(endedHome, url, { token: endedToken, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
-  for (const { name, args } of fresh) for (const status of [401, 403]) {
-    await cell(`${name} and a sign-in the provider refuses with ${status}: a cancelled approval installs nothing`, async () => {
-      endedStatus = status;
+  for (const { name, args } of fresh) {
+    await cell(`${name} and a sign-in the provider has ended: a cancelled approval installs nothing`, async () => {
       const before = polls, units = readdirSync(unitDir).join();
       const attempt = run([...args, "--json"], endedHome);
       await until(() => (attempt.stderr().includes("Approve this machine") && polls > before) || attempt.child.exitCode !== null, "prompt and provider poll");
@@ -240,6 +239,20 @@ try {
       attempt.child.kill("SIGINT");
       assert.equal(JSON.parse((await attempt.done).out).error.cause.code, "CANCELLED");
       assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
+    });
+  }
+  // A 403 says neither that the sign-in ended nor that it works.
+  for (const { name, args } of fresh) for (const input of [[], ["--no-input"]]) {
+    await cell(`${[name, ...input].join(" ")} and a provider that answers 403: no approval, no service, and the sign-in is kept`, async () => {
+      endedStatus = 403;
+      const before = codeRequests, units = readdirSync(unitDir).join(), saved = readFileSync(join(endedHome, "idp-sessions.json"));
+      const { code, out } = await run([...args, ...input, "--json"], endedHome).done.finally(() => { endedStatus = 401; });
+      const { error } = JSON.parse(out);
+      assert.deepEqual([code, error.code], [2, "PERMISSION_DENIED"], out);
+      assert.match(error.message, /HTTP 403/);
+      assert.equal(codeRequests, before, "no approval was requested");
+      assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
+      assert.deepEqual(readFileSync(join(endedHome, "idp-sessions.json")), saved, "the saved sign-in is unchanged");
     });
   }
   await cell("setup --no-manager with no service refuses an unregistered space before it asks for an approval", async () => {
