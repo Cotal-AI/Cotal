@@ -121,11 +121,12 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
     },
     write: async (data) => (await whenReady()).write(data),
     attach: () => {
-      const sessionUnsubs = new Set<() => void>();
       // Fast-exit children print and die before hello. onData must replay the
       // screen, and onExit must wait for that replay so a dump-then-exit spawn
       // is not observed as an empty attach (env-isolate printenv).
       let pendingOutput = Promise.resolve();
+      // Above 0 while a snapshot waits for that replay. What arrives until then is in the snapshot, so onData skips it.
+      let snapshotsWaiting = 0;
       return {
         get cols() {
           return cols;
@@ -135,6 +136,9 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
         },
         backlog: async () => {
           const c = await whenReady();
+          snapshotsWaiting++;
+          await pendingOutput;
+          snapshotsWaiting--;
           const snap = await c.snapshot();
           cols = snap.cols;
           rows = snap.rows;
@@ -150,10 +154,9 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
           pendingOutput = pendingOutput.then(() => outputReady);
           later(async (c) => {
             try {
-              const u = await c.subscribeOutput((chunk) => { if (!cancelled) fn(chunk); });
+              const u = await c.subscribeOutput((chunk) => { if (!cancelled && snapshotsWaiting === 0) fn(chunk); });
               unsub = u;
               if (cancelled) return u();
-              sessionUnsubs.add(u);
               liveUnsubs.add(u);
               // The saved output follows the answer to the subscription, so the answer to a later request says it is through.
               await c.health();
@@ -164,7 +167,6 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
           return () => {
             cancelled = true;
             unsub();
-            sessionUnsubs.delete(unsub);
             liveUnsubs.delete(unsub);
           };
         },
@@ -175,13 +177,11 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
             await pendingOutput;
             if (cancelled) return;
             unsub = c.onExit(fn);
-            sessionUnsubs.add(unsub);
             liveUnsubs.add(unsub);
           });
           return () => {
             cancelled = true;
             unsub();
-            sessionUnsubs.delete(unsub);
             liveUnsubs.delete(unsub);
           };
         },
