@@ -34,6 +34,7 @@ import {
   getSoleSpaceAuth,
   getSpaceAuth,
   hasUserAuthState,
+  isMeshRegistryError,
   isGenuineSpace,
   legacyRenewalRecord,
   legacyStackOtherHome,
@@ -67,7 +68,6 @@ import {
   workspaceSecretStore,
   writeRenewalRecord,
   recordOperationSpace,
-  isMeshRegistryError,
   agentGrants,
   grantMintFlags,
   pluginGrantRefusal,
@@ -170,32 +170,28 @@ function refuseSeveralSpaces(root: string, values: FlagValues<typeof doctorFlags
 }
 
 /** The space recorded as open at this root, in its stack journal or registration. Missing signing
- *  trust alone is never read as an open space. */
+ *  trust alone is never read as an open space. Only the registration is read: resolving a target
+ *  would load the signing trust of the folder it is registered at. */
 function recordedOpenSpace(root: string, space: string | undefined, cwd?: string): { root: string; space: string; checked: boolean } | undefined {
   const stack = readStackJournal(root)?.journal;
-  // Bare, the scope is the one space registered at this root, not a selection made for other
-  // commands: resolving the selection names another folder's space, and the open branch is missed.
-  const here = space === undefined ? meshesForRoot(root) : [];
   if (stack?.mode === "open" && (space === undefined || space === stack.space)) return { root, space: stack.space, checked: true };
-  const named = space ?? (here.length === 1 ? here[0]!.space : undefined);
-  try {
-    const target = resolveMeshTarget(root, { ...(named === undefined ? {} : { space: named }), readOnly: true });
-    if (target.mode !== "open" || target.origin === undefined) return undefined;
-    const registered = canonicalRoot(target.root), local = canonicalRoot(root);
-    const child = relative(registered, local);
-    if (child) {
-      if (cwd === undefined) return undefined;
-      const fromRoot = relative(registered, canonicalRoot(cwd));
-      if (isAbsolute(fromRoot) || fromRoot === ".." || fromRoot.startsWith(`..${sep}`)) return undefined;
-      // Do not cross a nearer project boundary on the way to the named registration.
-      if (existsSync(join(root, ".cotal")) && !isAbsolute(child) && child !== ".." && !child.startsWith(`..${sep}`)) return undefined;
-    }
-    const entry = here.find((m) => m.space === target.space) ?? findMesh(target.space);
-    return { root: child ? target.root : root, space: target.space, checked: entry !== undefined && entry.unchecked !== true };
-  } catch (error) {
-    if (isMeshRegistryError(error)) throw error;
-    return undefined;
+  // Bare, the scope is the open space registered at this root, not a selection made for other commands.
+  const entry = space === undefined ? meshesForRoot(root).find((mesh) => mesh.mode === "open") : findMesh(space);
+  if (entry === undefined && space !== undefined) {
+    // Nothing is registered under this name, so this reads its prepared record. A damaged one refuses.
+    try { resolveMeshTarget(root, { space, readOnly: true }); } catch (error) { if (isMeshRegistryError(error)) throw error; }
   }
+  if (entry?.mode !== "open") return undefined;
+  const registered = canonicalRoot(entry.root), local = canonicalRoot(root);
+  const child = relative(registered, local);
+  if (child) {
+    if (cwd === undefined) return undefined;
+    const fromRoot = relative(registered, canonicalRoot(cwd));
+    if (isAbsolute(fromRoot) || fromRoot === ".." || fromRoot.startsWith(`..${sep}`)) return undefined;
+    // Do not cross a nearer project boundary on the way to the named registration.
+    if (existsSync(join(root, ".cotal")) && !isAbsolute(child) && child !== ".." && !child.startsWith(`..${sep}`)) return undefined;
+  }
+  return { root: child ? entry.root : root, space: entry.space, checked: entry.unchecked !== true };
 }
 
 /** A stopped unprepared open root can retain its mode and name in the rendered broker file. */
@@ -217,7 +213,12 @@ function trustRootStep(root: string, space: string | undefined, fix: boolean, mi
   if (named === undefined) try { const held = folderSpaceHeld(root); if (held?.state === "prepared") named = held.space; } catch { /* the general step */ }
   let registered: string | undefined, prepared: string | undefined;
   if (named !== undefined) {
-    try { const target = resolveMeshTarget(root, { space: named, readOnly: true }); if (space !== undefined && canonicalRoot(target.root) !== canonicalRoot(root)) registered = target.root; }
+    try {
+      // The registration names the folder. Resolving it would load that folder's signing trust.
+      const entry = findMesh(named);
+      if (entry === undefined) resolveMeshTarget(root, { space: named, readOnly: true });
+      else if (space !== undefined && canonicalRoot(entry.root) !== canonicalRoot(root)) registered = entry.root;
+    }
     catch (error) {
       if (space !== undefined && error instanceof MeshTargetError && error.code === "unknown-space") {
         if (missingModeStep) return missingModeStep;

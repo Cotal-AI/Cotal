@@ -37,7 +37,7 @@ import {
   revokeAccountUser,
 } from "@cotal-ai/core";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { agentCredsDir, authDir, isCommandFailure, readRenewalRecord, recordMesh, removeMesh, saveSpaceAuth, spaceMaterialDir, userAuthStateDir, type CommandFailure } from "@cotal-ai/workspace";
+import { agentCredsDir, authDir, isCommandFailure, readRenewalRecord, recordMesh, removeMesh, saveSpaceAuth, spaceAccountPath, spaceMaterialDir, userAuthStateDir, type CommandFailure } from "@cotal-ai/workspace";
 import { doctor } from "../src/commands/doctor.js";
 import { credentialExportStore, recordCredentialExport } from "../src/lib/credential-exports.js";
 import { STACK_ROLES, stackJournalPath, writeStackJournal } from "../src/lib/stack-journal.js";
@@ -341,6 +341,13 @@ try {
     const remote = await refusal({ space: "remote" }, ["auth"]);
     assert.equal(remote.code, "AUTH_REQUIRED", "a --space registered at another root refuses here");
     assert.equal(remote.remedy, `run \`cotal doctor auth --space remote\` in the folder space remote is registered at: ${elsewhere}`, "its step names that root");
+    // The step comes from the registration, so that folder's trust is not read, usable or not.
+    mkdirSync(authDir(elsewhere), { recursive: true, mode: 0o700 });
+    const damaged = spaceAccountPath(authDir(elsewhere), "remote");
+    writeFileSync(damaged, "{", { mode: 0o600 });
+    const unread = await refusal({ space: "remote" }, ["auth"]);
+    assert.deepEqual([unread.code, unread.remedy], [remote.code, remote.remedy], "a damaged trust record at that root changes nothing here");
+    unlinkSync(damaged);
 
     // One root can hold the trust of one space and be the root of another, open one.
     const beside = "open-beside", ts = new Date().toISOString();
