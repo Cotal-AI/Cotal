@@ -1257,9 +1257,8 @@ export class SeatStart {
       }
       // A once seat whose connector needs a confirmed startup is served only on that outcome. Any
       // other ends it like a seat that never joined: stopped before the failed terminal, and its
-      // task, never served, cancelled with the verdict. A headless seat draws no startup screen: it
-      // takes its turns itself and joins only once its harness answers, so its presence is the proof.
-      if (onceTask && !managed.handle.headless && connector.onceNeedsConfirmed !== undefined) {
+      // task, never served, cancelled with the verdict.
+      if (onceTask && connector.onceNeedsConfirmed !== undefined) {
         const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
         if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
         if (startup !== "confirmed") {
@@ -1271,7 +1270,7 @@ export class SeatStart {
           return { ok: false, error };
         }
       }
-      if (!onceTask && !managed.handle.headless && (connector.idleWakeNeedsConfirmed ?? connector.idleWakeProofRequired) !== undefined && runtime.reportsStartupOutcome) {
+      if (!onceTask && (connector.idleWakeNeedsConfirmed ?? connector.idleWakeProofRequired) !== undefined && runtime.reportsStartupOutcome) {
         const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
         if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
         if (startup === "failed" || startup === "exited") {

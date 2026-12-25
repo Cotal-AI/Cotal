@@ -792,7 +792,7 @@ try {
         `const { claudeConnector } = await import(${JSON.stringify(pathToFileURL(join(here, "..", "src", "extension.ts")).href)}); process.stdout.write(String(claudeConnector.prompts));`],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     check("the Claude connector declares prompts off Windows", declared([]) === "true");
-    check("Windows: it declares them too, since a managed seat there runs without the terminal this hook belongs to", declared([AS_WINDOWS]) === "true");
+    check("H3, Windows: the Claude connector does not declare prompts, so the Manager fact is false", declared([AS_WINDOWS]) === "undefined");
   }
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

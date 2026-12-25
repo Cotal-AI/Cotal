@@ -8,8 +8,6 @@ export const STRUCTURED_FLOOR = `2.1.${FLOOR_PATCH}`;
 export const STRUCTURED_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_REQUESTS = 16;
 const CONTROL_MS = 8_000;
-/** Claude Code answers its first request once it has started, which on a computer that has never run it can take much longer. */
-const START_MS = 30_000;
 const STOP_MS = 1_000;
 
 export function structuredArgs(): string[] {
@@ -25,24 +23,21 @@ export function structuredVersionRefusal(version: unknown): string | undefined {
   if (typeof version !== "string") return "Claude Code did not report a version";
   const match = /^2\.1\.(0|[1-9]\d{0,5})$/.exec(version);
   if (!match) return "Claude Code did not report a 2.1.x version";
-  if (Number(match[1]) < FLOOR_PATCH) return `Claude Code ${version} is below ${STRUCTURED_FLOOR}, so update Claude Code and launch again`;
+  if (Number(match[1]) < FLOOR_PATCH) return `Claude Code ${version} is below ${STRUCTURED_FLOOR}`;
   return undefined;
 }
 
 /** Raised when Claude Code's initialization is not the session protocol structured mode speaks. The message names the failed check. */
 export class StructuredRefused extends Error {}
 
-/** The checks on Claude's reply to the initialize request. Returns the failed check's message, or undefined. `fallback` is the mode
- *  Claude may start in instead, for a launch that did not choose one. */
-export function structuredHandshakeRefusal(reply: Record<string, unknown>, permissionMode: string, fallback?: string): string | undefined {
+/** The checks on Claude's reply to the initialize request. Returns the failed check's message, or undefined. */
+export function structuredHandshakeRefusal(reply: Record<string, unknown>, permissionMode: string): string | undefined {
   const version = structuredVersionRefusal(reply.claude_code_version);
   if (version) return `Claude Code's initialization failed the version check: ${version}.`;
-  if (reply.current_permission_mode !== permissionMode && (fallback === undefined || reply.current_permission_mode !== fallback)) {
-    return "Claude Code's initialization failed the permission-mode check: it did not confirm its starting permission mode. Your Claude Code settings may not allow that mode. Choose another one, then launch again.";
-  }
+  if (reply.current_permission_mode !== permissionMode) return "Claude Code's initialization failed the permission-mode check: it did not confirm its starting permission mode.";
   const account = record(reply.account);
   if (account?.tokenSource === "none" && (!account.apiKeySource || account.apiKeySource === "none")) {
-    return "Claude Code's initialization failed the credential check: it has no configured provider credential for this seat. Sign in to Claude Code on this computer, for example with `claude auth login`, then launch again.";
+    return "Claude Code's initialization failed the credential check: it has no configured provider credential for this seat.";
   }
   return undefined;
 }
@@ -88,14 +83,7 @@ export class ClaudeStructuredTransport {
     this.child.stderr.resume();
   }
 
-  readonly ask: AskClaude = (request) => this.control(request, CONTROL_MS);
-
-  /** Open the session: the first request, which waits for Claude Code to start. */
-  initialize(appendSystemPrompt: string): Promise<Frame> {
-    return this.control({ subtype: "initialize", appendSystemPrompt }, START_MS);
-  }
-
-  private control(request: Parameters<AskClaude>[0], boundMs: number): Promise<Frame> {
+  readonly ask: AskClaude = (request) => {
     if (this.ended) return Promise.reject(this.ended);
     if (this.pending.size >= MAX_REQUESTS) return Promise.reject(new Error("Claude Code has too many pending control requests."));
     const id = `${this.incarnation}-${++this.seq}`;
@@ -103,7 +91,7 @@ export class ClaudeStructuredTransport {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error("Claude Code did not answer its control request in time."));
-      }, boundMs);
+      }, CONTROL_MS);
       this.pending.set(id, { timer, resolve, reject });
       void this.send(claudeControlRequest(id, request)).catch((error: Error) => {
         clearTimeout(timer);
@@ -111,7 +99,7 @@ export class ClaudeStructuredTransport {
         reject(error);
       });
     });
-  }
+  };
 
   send(frame: Frame): Promise<void> {
     if (this.ended) return Promise.reject(this.ended);

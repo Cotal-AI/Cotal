@@ -334,33 +334,21 @@ See [Startup confirmation](claude-connector-reference.mdx#startup-confirmation) 
 
 ### Open a structured session
 
-A structured session runs Claude Code without its terminal: Cotal and `claude` exchange JSON, so nothing waits at a startup dialog. It needs Claude Code 2.1.332 or later.
-
-| System | Default | To choose the other one |
-| --- | --- | --- |
-| Windows | Structured | `--opt seat-mode=interactive` |
-| Linux | Interactive terminal | `--opt seat-mode=structured` |
-| macOS | Interactive terminal | Not available |
+Managed Claude Code sessions use an interactive terminal by default. On Linux with Claude Code 2.1.332 or later, when the session protocol matches, set `seat-mode=structured` to use the session controls instead:
 
 ```bash
 cotal spawn --harness claude --detach --opt seat-mode=structured
 ```
 
-A launch in your own terminal, without `--detach` or `--on`, keeps Claude's terminal on every system. Sign in to Claude Code or configure its provider on that machine before you launch. A structured session does not switch to the interactive mode if it cannot start.
+Trust the working directory in Claude Code and configure the provider on that machine before you launch. The structured seat does not answer setup dialogs or switch to the interactive mode if it cannot start.
 
-Send text and images, stop a running turn, send words now in place of the running turn with `turn-now`, or answer an approval through the agent's session controls. It can start with a prompt, a first command, a once task, or a copy of an earlier conversation (`--resume`). A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, and it takes no native option but `permission-mode`.
-
-#### The folder it starts in
-
-Claude Code asks whether you trust a folder before it runs the hooks and servers that folder brings. A structured session cannot show that question, so it starts only in a folder you have accepted in Claude Code before. Cotal reads that answer and never writes one.
-
-If there is no such answer for the folder, the launch is refused. Open Claude Code in that folder once, choose **Yes, I trust this folder**, then launch again. The answer must be for the folder the session starts in. Claude Code keeps one answer for a whole repository, at its root, so start the session there. For a worktree, that is the main checkout. The launch is also refused when Cotal cannot read Claude Code's record.
+Send text and images, stop a running turn, send words now in place of the running turn with `turn-now`, or answer an approval through the agent's session controls. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, resuming a saved conversation, or starting with a kickoff prompt, first command, or once task.
 
 Incoming messages use the structured seat's own prompt path. They do not use the interactive seat's Channel or command-reader startup proof.
 
 The owner can search the model aliases and effort levels that the running structured session reported at initialization with `model-choices`. Searching does not switch the model or start a turn. Launch policies that lock model switching also lock this search. Change the model or effort between turns. Leaving effort out of a model switch lets Claude Code choose the level.
 
-Pass `--opt permission-mode=` with `default`, `acceptEdits`, `auto` or `plan` to choose how a structured session asks. Without it, a session you set to `seat-mode=structured` starts in `default`, and one that is structured because it runs on Windows starts in Auto, as a managed terminal does. Where Claude Code does not allow Auto, for example because of your company's settings, that one starts in `default`. Full access is refused: Claude Code asks you to accept it yourself, and there is no terminal to ask in. The launcher's `fixedOptions.permission-mode` controls which of the four values the owner may select later. If the launcher does not list values, the mode stays as launched. Approvals allow one tool call and do not update permission rules.
+Structured sessions start in `default` permission mode. You can launch in `plan` mode with `--opt permission-mode=plan`. The launcher's `fixedOptions.permission-mode` controls which of those two values the owner may select later. If the launcher does not list values, the mode stays as launched. Approvals allow one tool call and do not update permission rules.
 
 On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP
 connection status and selected applied settings without starting a model turn. MCP rows can show the

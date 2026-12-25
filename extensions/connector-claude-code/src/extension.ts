@@ -146,11 +146,10 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   // here would be a second place the subject is decided, and the two would drift the first time
   // either changed.
   eventChannel,
-  // A launched session serves Claude's tool permissions on the agent endpoint: a structured seat, which
-  // is what Windows starts unless a launch asks for the terminal, in structured-prompts.ts, and a
-  // terminal seat in prompts.ts. A terminal seat on Windows does not (hook.ts), so it refuses askPermissions.
-  prompts: true as const,
-  supportsAskPermissions: true,
+  // A launched session serves Claude's tool permissions on the agent endpoint (prompts.ts), except on
+  // Windows, where the hook answers each one itself until serving there is built (hook.ts).
+  // askPermissions launches in the mode that asks, so it is declared only where the prompts are served.
+  ...(process.platform === "win32" ? {} : { prompts: true as const, supportsAskPermissions: true }),
   supportsReasoningEvents: true, // thinking summaries on, and the mapper's reasoning option
   // The seat's command mod runs every listed entry as a `command` (commands.ts). Windows seats run
   // none yet (command-feed.ts).
@@ -211,12 +210,11 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   fixedOptions: [PERMISSION_MODE_ID],
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     assertClaudeSavedSessionFork(opts);
-    if (claudeSeatMode(opts) === "structured") {
+    if (claudeSeatMode(opts.launchOptions?.["seat-mode"]) === "structured") {
       if (opts.model) assertServableModel(opts.model);
       return buildStructuredLaunch(opts, STRUCTURED_ENTRY);
     }
     if (opts.fixedOptions && Object.keys(opts.fixedOptions).length) throw new Error("Claude Code permission-mode policy requires a structured seat.");
-    if (opts.askPermissions && process.platform === "win32") throw new Error("Claude Code's terminal on Windows cannot send its permission requests to Cotal. Launch without seat-mode=interactive to be asked.");
     if (opts.variant !== undefined && !CLAUDE_EFFORT_LEVELS.includes(opts.variant))
       throw new Error(`claude connector: effort level ${JSON.stringify(opts.variant)} is not one claude accepts (${CLAUDE_EFFORT_LEVELS.join(", ")})`);
     // Operator MCP servers shared with this agent: the cotal config's list (see the --mcp-config block).
