@@ -896,6 +896,7 @@ try {
       const rollbackVersionReply = await sendControl(activeControl, { op: "version" });
       const rollbackVersion = typeof rollbackVersionReply?.version === "string" ? rollbackVersionReply.version : undefined;
       const sampleFinal = rosterRow(mesh, seat);
+      const rollbackError = typeof rollback?.error === "string" ? rollback.error : "";
       check("permission-held-runtime-keeps-condition-through-upgrade-and-rollback",
         command.label === "queued" && held && swap?.ok === true && swap.latched !== true
         && beforeVersion === V4 && swap.version === V8 && afterVersion === V8
@@ -903,10 +904,11 @@ try {
         && before.condition?.code === "failed" && before.condition.source === "permission-write-unresolved"
         && sample500?.status === "waiting" && sample500.activity === "permission recovery required"
         && sample500.condition?.code === "failed" && sample500.condition.source === "permission-write-unresolved"
-        && rollback?.ok === false && rollbackVersion === V8
+        && rollback?.ok === false && rollbackError.includes("live connector swap rolled back:")
+        && rollbackError.includes("simulated transient start failure") && rollbackVersion === V8
         && sampleFinal?.status === "waiting" && sampleFinal.activity === "permission recovery required"
         && sampleFinal.condition?.code === "failed" && sampleFinal.condition.source === "permission-write-unresolved",
-        `held=${held} swapOk=${swap?.ok === true} latched=${swap?.latched === true} beforeVer=${beforeVersion ?? "none"} swapVer=${String(swap?.version ?? "none")} afterVer=${afterVersion ?? "none"} before=${before?.status ?? "none"}/${before?.condition?.source ?? "none"} sample500=${sample500?.status ?? "none"}/${sample500?.condition?.source ?? "none"} rolledBack=${rollback?.ok === false} rollbackVer=${rollbackVersion ?? "none"} final=${sampleFinal?.status ?? "none"}/${sampleFinal?.condition?.source ?? "none"}`);
+        `held=${held} swapOk=${swap?.ok === true} latched=${swap?.latched === true} beforeVer=${beforeVersion ?? "none"} swapVer=${String(swap?.version ?? "none")} afterVer=${afterVersion ?? "none"} before=${before?.status ?? "none"}/${before?.condition?.source ?? "none"} sample500=${sample500?.status ?? "none"}/${sample500?.condition?.source ?? "none"} rollback=${JSON.stringify(rollback)} rollbackVer=${rollbackVersion ?? "none"} final=${sampleFinal?.status ?? "none"}/${sampleFinal?.condition?.source ?? "none"}`);
     }
 
     await second.stopWithAgents();
