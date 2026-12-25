@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BIN, HOST_ENV, boot, bootArgs, cotal, join, check, freshCfg, seedDir, writeJson, listNames, track, finishScenario, spawn, existsSync, readdirSync, readFileSync, readJson, rmSync, statSync, writeFileSync } from "./harness.js";
+import { BIN, HOST_ENV, boot, bootArgs, cotal, join, check, chmodSync, delimiter, freshCfg, mkdirSync, seedDir, writeJson, listNames, track, finishScenario, spawn, existsSync, readdirSync, readFileSync, readJson, rmSync, statSync, writeFileSync } from "./harness.js";
 import { acquireReconcileLock, seedChildStatus, clearChildMarker } from "../../src/seed/lock.js";
 import { processStartToken } from "@cotal-ai/workspace";
 import { randomBytes } from "node:crypto";
@@ -179,6 +179,34 @@ try {
       if (command.exitCode === null && command.signalCode === null) command.kill("SIGTERM");
       await closed;
     }
+  }
+
+  // npm ends at the signal, but something it started ignores it and lives on. A plain "run it again" would send the person into a refusal.
+  if (process.platform === "linux") {
+    const cfg = track(freshCfg()), stub = join(cfg, "npm-stub"), survivor = join(stub, "survivor");
+    mkdirSync(stub);
+    writeFileSync(join(stub, "npm"), `#!/bin/sh
+case "$*" in *install*) (trap "" INT TERM; exec sleep 300) >/dev/null 2>&1 & echo $! > '${survivor}'; sleep 300;; esac
+echo 11.0.0
+`);
+    chmodSync(join(stub, "npm"), 0o755);
+    const env = { ...HOST_ENV, PATH: `${stub}${delimiter}${HOST_ENV.PATH}`, XDG_CONFIG_HOME: cfg, COTAL_ALLOW_CHECKOUT_SEED: "1" };
+    const command = spawn(process.execPath, [BIN, ...bootArgs], { env, stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "";
+    command.stderr.on("data", chunk => { stderr += chunk; });
+    const ended = new Promise<number | null>((resolve, reject) => { command.once("error", reject); command.once("close", resolve); });
+    let pid = 0;
+    try {
+      for (const deadline = Date.now() + 60_000; pid === 0 && Date.now() < deadline && command.exitCode === null; await sleep(20))
+        if (existsSync(survivor)) pid = Number(readFileSync(survivor, "utf8"));
+      assert.ok(pid > 0, `the seed did not start npm: ${stderr}`);
+      command.kill("SIGINT");
+      const status = await ended, held = /! (extension npm mutation has a running process group \(\d+\)\. Retry once it exits\.)/.exec(stderr)?.[1];
+      const next = boot(cfg);
+      check("SIGINT while a process of npm lives on says what the next command refuses with", status === 130 && held !== undefined && next.status === 1 && next.stderr.includes(held), { status, stderr, next });
+    } finally { if (pid > 0) process.kill(pid, "SIGKILL"); }
+    const after = boot(cfg);
+    check("once that process is gone the next command seeds", after.status === 0 && existsSync(join(seedDir(cfg), "stamp.json")), after);
   }
 
   // The seed waits for its verifier without handling events, so a signal to the seed alone is seen only once that ends.

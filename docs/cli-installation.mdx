@@ -1432,7 +1432,8 @@ that no installer is active or ambiguous.
 
 If `cotal ext seed` receives SIGINT or SIGTERM while it installs the built-ins, it leaves the installed
 ones as they were and exits 130 or 143. On Linux it also stops npm. On other systems it waits for npm to
-end, and a Ctrl-C in the terminal ends npm too. Run the command it names to finish.
+end. Run the command it names to finish. If Cotal cannot tell that everything npm started has ended, it prints
+what has to end first, or the marker to remove, and refuses the next command that seeds until then.
 
 When a newer `cotal` advances the operator-global seed store to its generation, it prints one
 migration line naming the old and new generations, the exact CLI entry that wrote the store, the

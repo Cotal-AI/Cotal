@@ -2,9 +2,11 @@ import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, statSync 
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { globalConfigDir } from "@cotal-ai/core";
 import {
   CommandFailure,
   assertConnectorWriteGeneration,
+  assertExtensionPrefixIdle,
   claimUpdateClosureAccess,
   waitForUpdateClosure,
   waitForLocalLaunchClosure,
@@ -358,6 +360,10 @@ async function reconcileWriting(mode: Mode, generation: string, automatic: boole
       if (whole) clearCursor();
       else retryMode = "repair";
     }
+    // npm can end while something it started still runs, or without proof that nothing does. The next command then
+    // refuses, so say here what it will say.
+    try { assertExtensionPrefixIdle(globalConfigDir()); }
+    catch (error) { console.error(`! ${error instanceof Error ? error.message : String(error)}`); }
     throw cancelled;
   };
   try {
