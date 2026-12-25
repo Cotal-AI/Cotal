@@ -66,8 +66,8 @@ const handles: SeatHandle[] = [];
 const servers: Server[] = [];
 const seats: SeatRecord[] = [];
 
-/** A scripted custodian: records every frame and answers from `script`, or a plain ok. */
-async function scripted(name: string, script: (m: Msg, sock: Socket) => Msg | undefined): Promise<{ record: SeatRecord; frames: Msg[]; connections: () => number; socks: Socket[] }> {
+/** A scripted custodian: records every frame and answers from `script`, or a plain ok. `null` says the script wrote the answer itself. */
+async function scripted(name: string, script: (m: Msg, sock: Socket) => Msg | null | undefined): Promise<{ record: SeatRecord; frames: Msg[]; connections: () => number; socks: Socket[] }> {
   const id = seatId();
   const path = join(root, `${name}.sock`);
   const frames: Msg[] = [];
@@ -82,7 +82,8 @@ async function scripted(name: string, script: (m: Msg, sock: Socket) => Msg | un
       for (const raw of reader.push(chunk)) {
         const m = raw as Msg;
         frames.push(m);
-        const reply = script(m, sock) ?? plain(m);
+        const scriptedReply = script(m, sock);
+        const reply = scriptedReply === undefined ? plain(m) : scriptedReply;
         if (reply && sock.writable) sock.write(encodeFrame({ id: m.id, ...reply }));
       }
     });
@@ -185,12 +186,17 @@ async function scriptedUnassigned(): Promise<void> {
   check("E14 a record without an assignment says a v1 hello and claims nothing", hello !== undefined && hello.seat === undefined && !ops(s.frames).includes("claim"), ops(s.frames));
 }
 
-/** One attach to an exited child, whose custodian sends `events` after it granted the subscription. `act` runs once
- *  they are sent. Returns the output seen when the exit was reported, or undefined if it was not within a second. */
-async function replay(name: string, events: (Msg | "pause")[], act?: (sock: Socket, stop: () => void) => void, status = "exited"): Promise<string | undefined> {
+/** One attach to an exited child, whose custodian sends `events` after it granted the subscription, or in one write with
+ *  that answer if `together`. `act` runs once they are sent. Returns the output seen when the exit was reported, or
+ *  undefined if it was not within 1.5 seconds. */
+async function replay(name: string, events: (Msg | "pause")[], { act, status = "exited", together = false }: { act?: (sock: Socket, stop: () => void) => void; status?: string; together?: boolean } = {}): Promise<string | undefined> {
   const s = await scripted(name, (m, sock) => {
     if (m.op === "hello") return { ...plain(m), status };
     if (m.op !== "subscribe-output") return undefined;
+    if (together) {
+      sock.write(Buffer.concat([{ id: m.id, ...plain(m) }, ...events].map(encodeFrame)));
+      return null;
+    }
     void (async () => {
       await wait(50);
       for (const event of events) {
@@ -217,15 +223,15 @@ async function scriptedReplay(): Promise<void> {
   const end: Msg = { event: "exit", sub: 1, exit: { code: 3 } };
   const split = await replay("replay-split", ["pause", output("first "), "pause", output("last"), "pause", end]);
   check("E15 the exit waits for a replay that arrives in parts after the subscription was granted", split === "first last", { split });
-  const joined = await replay("replay-joined", [output("whole"), end]);
-  check("E16 a replay and its end in one read are not waited for again", joined === "whole", { joined });
+  const joined = await replay("replay-joined", [output("whole"), end], { together: true });
+  check("E16 a replay and its end in one write with the answer are not waited for again", joined === "whole", { joined });
   const refused = await replay("replay-refused", [{ ok: false, error: "frame length exceeds the limit" }]);
   check("E17 a replay the custodian could not send does not hold back the exit", refused === "", { refused });
-  const closed = await replay("replay-closed", [output("part")], (sock) => sock.destroy());
+  const closed = await replay("replay-closed", [output("part")], { act: (sock) => sock.destroy() });
   check("E18 a connection that closes during the replay does not hold back the exit", closed === "part", { closed });
-  const given = await replay("replay-cancelled", [output("part")], (_sock, stop) => setTimeout(stop, 100));
+  const given = await replay("replay-cancelled", [output("part")], { act: (_sock, stop) => setTimeout(stop, 100) });
   check("E19 giving up the output during the replay does not hold back the exit", given === "part", { given });
-  const running = await replay("replay-running", [output("live"), "pause", { event: "exit", exit: { code: 0 } }], undefined, "running");
+  const running = await replay("replay-running", [output("live"), "pause", { event: "exit", exit: { code: 0 } }], { status: "running" });
   check("E20 a child that exits after the subscription reports it after its output", running === "live", { running });
 }
 
