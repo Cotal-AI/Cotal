@@ -714,7 +714,9 @@ try {
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
     check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
     const ordinaryRestartPermissionWindow = async () => {
-      const beforeRow = webEp.getRoster().find((row) => row.card.id === `${A}.cody`);
+      const currentRow = (row: Presence) => row.card.id === `${A}.cody` && row.lifecycleUid === relaunchedUid
+        && row.runtime?.id === cody?.runtimeId;
+      const beforeRow = webEp.getRoster().find(currentRow);
       const approvalBefore = opt(await optionsNow(), "approval-policy")?.value;
       const hostAt = hostOut.join("").length;
       writeFileSync(`${fakeLog}.hold-mcp-ready`, "");
@@ -753,13 +755,13 @@ try {
           && tail.some((entry, index) => index > resumed && entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "on-request")
           && tail.some((entry, index) => index > resumed && entry.method === "thread/settings/update" && same(entry.params?.sandboxPolicy, { type: "readOnly" }));
       }, 20_000);
-      const during = webEp.getRoster().find((row) => row.card.id === `${A}.cody`);
+      const during = webEp.getRoster().find(currentRow);
       rmSync(`${fakeLog}.hold-permission-write`, { force: true });
       const writeAnswer = writeDuring ? await writeDuring : undefined;
       const writeDuringUnknown = writeAnswer !== undefined && verdict(writeAnswer) === "internal/unknown";
       const restartLine = await until(() => hostOut.join("").slice(hostAt).includes("app-server restarted — thread"), 20_000);
-      const completed = restartLine && await until(() => webEp.getRoster().some((row) => row.card.id === `${A}.cody` && row.status === "idle"), 20_000);
-      const after = webEp.getRoster().find((row) => row.card.id === `${A}.cody`);
+      const completed = restartLine && await until(() => webEp.getRoster().some((row) => currentRow(row) && row.status === "idle"), 20_000);
+      const after = webEp.getRoster().find(currentRow);
       const sameRow = beforeRow !== undefined && after?.card.id === beforeRow.card.id && after.lifecycleUid === beforeRow.lifecycleUid;
       const settingsAfter = completed && sameRow ? await call("options") : undefined;
       const freshMarker = `permission-restart-fresh-${randomUUID().slice(0, 8)}`;
@@ -775,14 +777,14 @@ try {
         && optionsDuring !== undefined && verdict(optionsDuring) === "ok" && !optionsHeld
         && concurrentOptions !== undefined && verdict(concurrentOptions) === "ok"
         && otherWrite !== undefined && verdict(otherWrite) === "ok" && !otherWriteHeld
-        && writeDuringUnknown && during?.condition === undefined && restartLine && completed && sameRow && after?.status === "idle"
+        && writeDuringUnknown && during !== undefined && during.condition === undefined && restartLine && completed && sameRow && after?.status === "idle"
         && after.agentEndpoint?.options === true && after.agentEndpoint?.setOption === true
         && after.agentEndpoint?.turn === true && after.agentEndpoint?.interrupt === true
         && after.options !== undefined && settingsAfter !== undefined && verdict(settingsAfter) === "ok"
         && freshTurnAnswer !== undefined && verdict(freshTurnAnswer) === "ok" && freshTurnStarted,
         { approvalBefore, approvalWrites: approvalWrites.length, resumed, replacementLive, writeSent,
           traceBeforeLift, traceFinal, optionsDuring: optionsDuring ? verdict(optionsDuring) : "not-called",
-          writeDuringUnknown,
+          writeDuring: writeAnswer ? verdict(writeAnswer) : "not-called", writeDuringUnknown,
           optionsHeld, otherWriteHeld, restartLine, completed, sameRow,
           settingsAfter: settingsAfter ? verdict(settingsAfter) : "not-called", freshTurnStarted,
           condition: during?.condition, endpoint: after?.agentEndpoint, presenceOptions: after?.options !== undefined });

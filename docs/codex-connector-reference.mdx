@@ -50,6 +50,8 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   cross into a connected worker that is not serving them yet. A runtime held for recovery from an
   unresolved permission write keeps its waiting status and failed condition through an upgrade or rollback.
   An older host that cannot report this runtime-local decision publishes the replacement worker's ordinary idle status.
+  An upgraded worker cannot learn a permission write's late answer or recovery hold from that host.
+  A write whose result is unknown stays unsettled until the seat is relaunched.
 - **Ready means on the mesh.** The host announces `ready` and hands the terminal to Codex only
   after the app-server, MCP surface, and mesh endpoint are all live (including the initial
   presence publish). If the broker cannot be reached, startup fails within 15 seconds with the

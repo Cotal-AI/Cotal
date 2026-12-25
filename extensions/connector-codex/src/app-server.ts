@@ -612,7 +612,7 @@ export class AppServerDriver extends EventEmitter {
   }
 
   /** Write one thread permission, keep it for restart, and report a late reply to its lane record. */
-  async writeSettings(fields: Record<string, unknown>, remember: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[] | undefined, lifecycle?: OptionWriteLifecycle): Promise<void> {
+  async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[], lifecycle?: OptionWriteLifecycle): Promise<void> {
     if (!this.threadId) {
       lifecycle?.settled();
       throw new AppServerNotRunningError();
