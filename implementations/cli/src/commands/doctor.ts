@@ -303,8 +303,7 @@ export async function doctor(args: ParsedArgs): Promise<void> {
   }
   if (!auth) {
     const missingModeStep = legacy && legacy.space === undefined ? `restore ${codeSpan(legacy.path)} with its recorded space name to diagnose a stopped open stack here` : undefined;
-    const step = trustRootStep(root, values.space, values.fix === true, missingModeStep);
-    const remedy = args.positionals.length || values.space ? step : `${step.replace(/\.$/, "")}. To see this machine and its spaces, run \`cotal status\``;
+    const remedy = trustRootStep(root, values.space, values.fix === true, missingModeStep);
     if (values.fix || values.space) throw new CommandFailure("refused", "AUTH_REQUIRED", "no validated signing trust for the named local diagnostic scope is present; no open mode or broader authority was inferred", { target: { root, space: values.space ?? null }, remedy });
     recordTelemetryError("no local credential scope was established");
     writeResult(presentationOf(values), { command: "doctor auth", target: { root }, result: { kind: "credential-health", update: cachedUpdateSummary(cliVersion()), root, space: null, localFindings: null, credentialScope: "not-established", brokerAuthorization: "not-checked", repair }, completeness: "not-checked", partial: { message: "No local static authority was established. This is not proof of an open or healthy mesh.", remedy } }, () => ({ sections: [{ title: "Local credential scope not established", blocks: [{ kind: "fields", rows: [["Root", root], ["Space", "not established"], ["Live authorization", "not checked"], ["Repair", "not requested"]] }] }] }));

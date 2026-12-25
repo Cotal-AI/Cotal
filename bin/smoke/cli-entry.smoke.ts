@@ -511,11 +511,18 @@ const envelopes = (r: Run) => {
     refusedJson(`cotal ${argv.join(" ")} --json is refused`, r, /^Unknown option '--(yes|bogus)'$/);
     check(`  as one USAGE_INVALID envelope`, envelopes(r).length === 1 && envelopes(r)[0]?.error?.code === "USAGE_INVALID", shown(r));
   }
-  // `auth` is the only check `doctor` has, so a refusal carries that name whatever was typed after it.
-  for (const argv of [["doctor", "--fix"], ["doctor", "\u2013fix"], ["doctor", "bogus"], ["doctor", "bogus", "--bogus"], ["--no-color", "doctor", "bogus"]]) {
+  // A usage error ran no check, so it carries the command that was typed.
+  for (const [command, ...argv] of [["doctor", "doctor", "--fix"], ["doctor", "doctor", "\u2013fix"], ["doctor", "doctor", "bogus"], ["doctor", "doctor", "bogus", "--bogus"], ["doctor", "--no-color", "doctor", "bogus"],
+    ["doctor auth", "doctor", "auth", "extra"], ["doctor auth", "doctor", "auth", "--bogus"], ["doctor auth", "doctor", "auth", "\u2013fix"]]) {
     const r = cotal([...argv, "--json"], undefined, noSeed);
-    check(`cotal ${argv.join(" ")} --json is one USAGE_INVALID envelope of doctor auth`, r.status === 1 && envelopes(r).length === 1 && envelopes(r)[0]?.error?.code === "USAGE_INVALID" && envelopes(r)[0]?.command === "doctor auth", shown(r));
+    check(`cotal ${argv.join(" ")} --json is one USAGE_INVALID envelope of ${command}`, r.status === 1 && envelopes(r).length === 1 && envelopes(r)[0]?.error?.code === "USAGE_INVALID" && envelopes(r)[0]?.command === command, shown(r));
   }
+  // Both forms run the same check, so they report under one name and give the same next step.
+  const checks = [["doctor"], ["doctor", "auth"]].map((argv) => cotal([...argv, "--json"], undefined, noSeed));
+  check("`cotal doctor` and `cotal doctor auth` without a local space give the same report",
+    checks.every((r) => r.status === 4 && envelopes(r).length === 1 && envelopes(r)[0]?.command === "doctor auth") && JSON.stringify(envelopes(checks[0]!)[0]?.error) === JSON.stringify(envelopes(checks[1]!)[0]?.error), checks.map(shown));
+  const unknown = cotal(["doctor", "--space", "no-such-space", "--json"], undefined, noSeed);
+  check("a check that refuses reports as doctor auth when `auth` was not typed", envelopes(unknown)[0]?.error?.code === "AUTH_REQUIRED" && envelopes(unknown)[0]?.command === "doctor auth", shown(unknown));
   const extra = cotal(["version", "-j", "extra"]);
   refusedJson("an unexpected argument under -j is refused", extra, /Unexpected argument 'extra'/);
   check("an unexpected argument under -j is a USAGE_INVALID envelope", envelopes(extra)[0]?.error?.code === "USAGE_INVALID", shown(extra));

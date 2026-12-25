@@ -235,12 +235,12 @@ function failureExit(cmd: Command, failure: CommandFailure, json: boolean, plain
   if (!json) writeReport();
   else try {
     const recognize = cmd.name === "backup" ? typographicOptions(cmd) : undefined;
-    const subcommand = cmd.name === "backup" || cmd.name === "auth" || cmd.name === "endpoint"
+    const subcommand = cmd.name === "backup" || cmd.name === "auth" || cmd.name === "doctor" || cmd.name === "endpoint"
       ? findSubcommand(cmd, metadataPositionals(cmd, words, recognize && { optionSpelling: (word) => recognize(word)?.spelling }).positionals[0]?.value)?.name
       : undefined;
-    // `auth` is the only check `doctor` has, so every `doctor` report carries that name.
-    const command = cmd.name === "doctor" ? "doctor auth" : subcommand && (cmd.name === "backup" ||
-      (cmd.name === "auth" && subcommand === "mint") ||
+    // Bare `doctor` runs `doctor auth`, so its check refuses under that name. A usage error ran no check.
+    const command = cmd.name === "doctor" && failure.code !== "USAGE_INVALID" ? "doctor auth" : subcommand && (cmd.name === "backup" ||
+      (cmd.name === "auth" && subcommand === "mint") || (cmd.name === "doctor" && subcommand === "auth") ||
       (cmd.name === "endpoint" && (subcommand === "init" || subcommand === "check")))
       ? `${cmd.name} ${subcommand}` : cmd.name;
     const follow = validationArgs?.values.follow === true && validationArgs.values.plain !== true && !plain;
