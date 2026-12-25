@@ -201,7 +201,7 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
         commit = () => { mcpIds = next; savedIds = nextSaved; };
         break;
       }
-      case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), permissionMode(), salt); break;
+      case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), await permissionMode(), salt); break;
       case "rules": items = claudeRuleRows(await ask({ subtype: "list_permission_rules" }), (key) => rowId(salt, "rules", key)); break;
       case "hooks": items = claudeHookRows(await ask({ subtype: "get_hooks_listing" }), (key) => rowId(salt, "hooks", key)); break;
       case "extensions": {

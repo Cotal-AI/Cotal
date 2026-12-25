@@ -40,15 +40,16 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
   const structured = { name: "structured", space: "smoke", cwd, resolvedBinaries, events: false, launchOptions: { "seat-mode": "structured" } };
   try {
     const modes = (): string => claudeSeatModes({ resolvedBinaries }).map((s) => s.id).join(",");
-    check("qualified Claude exposes interactive and structured choices, the default first", modes() === (windows ? "structured,interactive" : "interactive,structured"), modes());
+    check(windows ? "both seat modes are listed without starting Claude, structured first" : "a Claude at the floor lists both seat modes, interactive first", modes() === (windows ? "structured,interactive" : "interactive,structured"), modes());
     const refusal = (extra: object): string => {
       try { claudeConnector.buildLaunch({ ...structured, ...extra, validateOnly: true }); return ""; }
       catch (e) { return (e as Error).message; }
     };
     type Plan = { args: string[]; permissionMode: string; permissionFallback?: string; prompt?: string; sessionId?: string; model?: string };
-    const planOf = (extra: object): { plan: Plan; env: Record<string, string | undefined> } => {
+    const planOf = (extra: object): { plan: Plan; env: Record<string, string | undefined>; first?: unknown } => {
       const built = claudeConnector.buildLaunch({ ...structured, ...extra });
-      try { return { plan: JSON.parse(readFileSync(built.env![STRUCTURED_PLAN_ENV]!, "utf8")) as Plan, env: { ...built.env } }; }
+      const first = built.env!.COTAL_FIRST_COMMAND_FILE;
+      try { return { plan: JSON.parse(readFileSync(built.env![STRUCTURED_PLAN_ENV]!, "utf8")) as Plan, env: { ...built.env }, ...(first ? { first: JSON.parse(readFileSync(first, "utf8")) as unknown } : {}) }; }
       finally { discardLaunchArtifacts(built.artifacts); }
     };
     const valueOf = (plan: Plan, flag: string): string | undefined => plan.args.includes(flag) ? plan.args[plan.args.indexOf(flag) + 1] : undefined;
@@ -87,6 +88,8 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
     check("a repository inside it needs its own answer", untrusted(submodule), refusal({ cwd: submodule }));
     record("{}");
     check("a folder inside a repository nobody accepted is told where Claude Code asks", answerAt(inner, project) && answerAt(worktree, project), refusal({ cwd: inner }));
+    record(answers(inner));
+    check("a folder inside a repository starts where Claude Code recorded an answer for that folder itself", refusal({ cwd: inner }) === "" && untrusted(project), refusal({ cwd: inner }));
     record(answers(plain));
     check("outside a repository, a folder inside an accepted one is told to use that one", useInstead(deep, plain), refusal({ cwd: deep }));
     record(answers(project.toUpperCase()));
@@ -104,15 +107,38 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
       } finally { process.chdir(here); }
     }
     record(answers(cwd));
+    // Claude Code completes a profile without its full path from the seat's folder, and Cotal runs in another one.
+    {
+      const here = process.cwd(), away = join(cwd, "away"), home = join(cwd, "home"), said = "Set CLAUDE_CONFIG_DIR to a full path before launching";
+      const names = windows ? ["USERPROFILE"] : ["HOME"], kept = names.map((name) => process.env[name]);
+      for (const folder of [join(away, "profile"), home]) { mkdirSync(folder, { recursive: true }); writeFileSync(join(folder, ".claude.json"), answers(project)); }
+      process.chdir(away);
+      try {
+        process.env.CLAUDE_CONFIG_DIR = "profile";
+        check("a profile named without its full path is refused, though Cotal would find an answer in it from its own folder", refusal({ cwd: project }).startsWith(said), refusal({ cwd: project }));
+        for (const name of names) process.env[name] = home;
+        process.env.CLAUDE_CONFIG_DIR = "";
+        check("an empty CLAUDE_CONFIG_DIR is none, so the record in the person's home counts", refusal({ cwd: project }) === "", refusal({ cwd: project }));
+      } finally {
+        process.chdir(here);
+        process.env.CLAUDE_CONFIG_DIR = cwd;
+        names.forEach((name, i) => { if (kept[i] === undefined) delete process.env[name]; else process.env[name] = kept[i]; });
+      }
+    }
 
     // The first turn, and the conversation a launch keeps.
     const first = planOf({ prompt: "  Read the notes  " });
-    check("the launch's first message travels in the private plan, never in the arguments or the environment", first.plan.prompt === "Read the notes" &&
+    check("the first message of a launch with a name travels in the private plan, not in Claude's arguments or the seat's environment", first.plan.prompt === "Read the notes" &&
       !first.plan.args.some((a) => a.includes("Read the notes")) && !Object.values(first.env).some((v) => v?.includes("Read the notes")));
+    const unnamed = planOf({ prompt: "Read the notes", autoName: true });
+    check("a seat that names itself also gets it in its own environment, which Claude does not", unnamed.env.COTAL_CLAUDE_PROMPT === "Read the notes" && !unnamed.plan.args.some((a) => a.includes("Read the notes")) &&
+      !Object.values(structuredChildEnv({ childEnvAllow: [], sharedServers: {} }, unnamed.env)).some((v) => v.includes("Read the notes")));
     check("a first message with no text, or that Claude would read as a command, is refused",
       /it is empty/.test(refusal({ prompt: "  " })) && /cannot start with a slash command/.test(refusal({ prompt: " /compact" })));
-    check("a first command reaches the seat in its own private file", existsSync(cwd) && typeof planOf({ firstCommand: { target: "command", name: "compact" } }).env.COTAL_FIRST_COMMAND_FILE === "string");
-    check("a once task starts", refusal({ once: true }) === "");
+    const command = { id: "a".repeat(26), target: "command", name: "compact" };
+    check("a first command is written whole to a private file of the launch", JSON.stringify(planOf({ firstCommand: command }).first) === JSON.stringify(command));
+    check("a launch for a once task is not refused", refusal({ once: true }) === "");
+    check("a seat on Windows is not offered as one that can sleep", claudeConnector.supportsSleep === !windows);
     const source = "11111111-2222-4333-8444-555555555555";
     const forked = planOf({ resume: source, workspaceRoot: cwd, lifecycleUid: "c".repeat(32) }).plan;
     check("a resumed conversation is forked under this seat's own session id", valueOf(forked, "--resume") === source && forked.args.includes("--fork-session") &&
@@ -120,15 +146,20 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
     check("a session id that Claude would read as an option is refused", /cannot start with '-'/.test(refusal({ resume: "--help" })));
     check("a conversation with no transcript here is refused, not started empty", /refusing rather than start an empty conversation/.test(refusal({ reopenSession: source })), refusal({ reopenSession: source }));
 
+    // A saved conversation that only a terminal seat can take over, by the mode the seat gets and not only by one its launch names.
+    for (const [what, saved] of [["a listed one", { resume: source, resumeFromHandle: true }], ["a kept copy", { resume: `cfr1_${"A".repeat(24)}` }]] as const) {
+      check(`a saved conversation is refused for a structured seat (${what})`, /requires an interactive seat/.test(refusal(windows ? { ...saved, launchOptions: {} } : saved)), refusal(windows ? { ...saved, launchOptions: {} } : saved));
+    }
+
     // The permission mode, the modes and the options.
     const option = (mode: string) => ({ launchOptions: { "seat-mode": "structured", "permission-mode": mode } });
-    check("structured seat starts in each mode that asks or checks",
+    check("a structured launch asks Claude for each mode that asks or checks",
       ["default", "acceptEdits", "auto", "plan"].every((mode) => valueOf(planOf(option(mode)).plan, "--permission-mode") === mode));
     if (windows) {
       const unsaid = planOf({ launchOptions: {} }).plan;
-      check("a managed seat on Windows is structured and starts in Auto when its launch says neither", unsaid.permissionMode === "auto" && unsaid.args.includes("stdio"), unsaid);
+      check("a managed seat on Windows is structured and asks for Auto when its launch says neither", unsaid.permissionMode === "auto" && unsaid.args.includes("stdio"), unsaid);
     }
-    check("structured seat starts in the mode that asks when its launch says no other", planOf({}).plan.permissionMode === "default" && planOf({ askPermissions: true }).plan.permissionMode === "default");
+    check("a launch that names only structured asks for the mode that asks", planOf({}).plan.permissionMode === "default" && planOf({ askPermissions: true }).plan.permissionMode === "default");
     check("structured seat refuses to accept Full access for the person", /accept Full access yourself/.test(refusal(option("bypassPermissions"))));
     check("structured seat refuses a mode it does not know, by the ones it does", /default, acceptEdits, auto, plan/.test(refusal(option("dontAsk"))), refusal(option("dontAsk")));
     check("only a launch that says nothing about the mode may start in another one", [option("auto"), option("default"), { askPermissions: true }].every((opts) => planOf(opts).plan.permissionFallback === undefined));
@@ -169,7 +200,7 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
     if (!windows) for (const version of ["2.1.331", "2.1.0", "2.0.999", "2.2.0", "3.0.0", "2.1.348-beta", "2.1.0348"]) {
       writeFileSync(claude, `#!/bin/sh\necho '${version} (Claude Code)'\n`);
       check(`Claude Code ${version} is refused with the reason, not started in the terminal`,
-        modes() === "interactive" && refusal({}).includes(`requires Claude Code ${STRUCTURED_FLOOR} or later`) && /below 2\.1\.332|did not report a 2\.1\.x version/.test(refusal({})), refusal({}));
+        modes() === "interactive" && refusal({}).includes(`requires Claude Code ${STRUCTURED_FLOOR} or a later 2.1 release`) && /below 2\.1\.332|did not report a 2\.1\.x version/.test(refusal({})), refusal({}));
     }
     if (!windows) {
       writeFileSync(claude, "#!/bin/sh\necho '2.1.331 (Claude Code)'\n");

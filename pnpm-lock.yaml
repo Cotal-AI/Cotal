@@ -340,9 +340,9 @@ importers:
 
   extensions/connector-claude-code:
     dependencies:
-      '@anthropic-ai/claude-agent-sdk':
-        specifier: 0.3.332
-        version: 0.3.332(@anthropic-ai/sdk@1.14.0(zod@4.4.3))(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(zod@4.4.3)
+      claude-agent-sdk-files:
+        specifier: npm:@anthropic-ai/claude-agent-sdk@0.3.332
+        version: '@anthropic-ai/claude-agent-sdk@0.3.332(@anthropic-ai/sdk@1.14.0(zod@4.4.3))(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(zod@4.4.3)'
     devDependencies:
       '@cotal-ai/connector-core':
         specifier: workspace:*
@@ -463,16 +463,13 @@ importers:
 
   extensions/connector-jcode:
     dependencies:
-      '@1jehuang/jcode-sdk':
-        specifier: ^1.1.0
-        version: 1.1.0
-      '@modelcontextprotocol/sdk':
-        specifier: ^1.29.0
-        version: 1.29.0(zod@4.4.3)
       semver:
         specifier: 7.8.5
         version: 7.8.5
     devDependencies:
+      '@1jehuang/jcode-sdk':
+        specifier: ^1.1.0
+        version: 1.1.0
       '@cotal-ai/connector-core':
         specifier: workspace:*
         version: link:../connector-core
@@ -482,6 +479,9 @@ importers:
       '@cotal-ai/smoke-kit':
         specifier: workspace:*
         version: link:../../packages/smoke-kit
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.29.0
+        version: 1.29.0(zod@4.4.3)
       '@nats-io/jetstream':
         specifier: 3.5.0
         version: 3.5.0

@@ -60,6 +60,19 @@ test("the folder line keeps the last segment apart from the head that is cut fir
     }
   } finally { globalThis.document = prior; dom.window.close(); }
 });
+test("an agent without a terminal offers Stop and no terminal, beside one that has one", () => {
+  const dom = new JSDOM('<section class="connection-card"><section id="running-agents"><h2 id="agents-heading"></h2><p id="agents-empty"></p><p id="agents-unavailable"></p><ul id="agent-list"></ul></section></section>');
+  const prior = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    const root = dom.window.document.getElementById("running-agents")!;
+    const rows = [{ ...agent, lifecycleUid: "a" }, { ...agent, name: "quiet", lifecycleUid: "b", terminal: false }];
+    renderAgents({ agentTerminal: true, agents: [{ space: "team", state: "read", agents: rows }] }, root, { pending: new Map(), act: () => {} });
+    const offered = [...root.querySelectorAll(".agent-row")].map(row => [...row.querySelectorAll("button")].filter(button => !button.hidden).map(button => button.getAttribute("aria-label")));
+    assert.deepEqual(offered.sort((a, b) => a.length - b.length), [["Stop quiet"], ["Stop writer", "Open in Terminal writer"]]);
+  } finally { globalThis.document = prior; dom.window.close(); }
+  assert.throws(() => agentInventory({ agents: [{ space: "team", state: "read", agents: [{ ...agent, terminal: "false" }] }] }), /Unsupported agent inventory/);
+});
 test("one records public application and pinned model", () => {
   const result = agentInventory({ agents: [read("team", [{ ...agent, model: "model-pin" }])] });
   assert.equal(result.agents[0]?.application, "Codex");

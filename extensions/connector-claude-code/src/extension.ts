@@ -184,10 +184,11 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsModes: true, // fast and ultracode, rendered as claude's `--settings`
   supportsResume: true, // renders `--resume <id> --fork-session` (fork-from, never hijack) — see buildLaunch
   // A seat's launch pins its session id and records it; sleep and a crash relaunch reopen that same
-  // conversation by its transcript (session-reopen.ts), and refuse when it is missing.
+  // conversation by its transcript (session-reopen.ts), and refuse when it is missing. On Windows a
+  // transcript cannot be proven the seat's own yet, so a seat there does not sleep.
   supportsSessionContinuation: true,
   supportsSessionReopen: true,
-  supportsSleep: true,
+  supportsSleep: process.platform !== "win32",
   sessions: { list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER) },
   // A live seat can be forked into a new one through the Manager (fork-source.ts).
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),

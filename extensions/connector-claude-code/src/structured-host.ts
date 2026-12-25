@@ -90,7 +90,7 @@ async function runStructuredHost(): Promise<void> {
   const native = structuredNative(async (request) => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);
-  }, () => seat?.options.permissionMode, sessions, extensions, tasks, seatFile);
+  }, async () => seat?.options.permissionMode(), sessions, extensions, tasks, seatFile);
   const askSeat = async (request: { subtype: string } & Record<string, unknown>): Promise<Record<string, unknown>> => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);

@@ -4,7 +4,7 @@
  */
 import { closeSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { record } from "./structured-transport.js";
 
 const MAX_CONFIG_BYTES = 8 * 1024 * 1024;
@@ -18,12 +18,25 @@ export interface FolderTrust {
   readonly answeredAt?: { readonly folder: string; readonly accepted: boolean };
 }
 
+/** A variable as Claude Code finds it in the environment its seat starts with. Windows does not tell upper from lower case. */
+function variable(env: Record<string, string>, name: string): string | undefined {
+  return process.platform === "win32" ? Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1] : env[name];
+}
+
+/** The folder of the `.claude.json` Claude Code reads in its seat. Undefined where it is named without its full path: Claude Code
+ *  completes that from the seat's folder, and Cotal checks trust from another one. An empty CLAUDE_CONFIG_DIR counts as none. */
+export function claudeProfile(env: Record<string, string>): string | undefined {
+  const dir = variable(env, "CLAUDE_CONFIG_DIR") || (variable(env, process.platform === "win32" ? "USERPROFILE" : "HOME") ?? homedir());
+  return (process.platform === "win32" ? FULL_WINDOWS_PATH.test(dir) : isAbsolute(dir)) ? dir : undefined;
+}
+
 /** The folders the person accepted. None where Claude Code has no record yet, undefined where it cannot be read. */
 function acceptedPaths(env: Record<string, string>): string[] | undefined {
+  const profile = claudeProfile(env);
+  if (profile === undefined) return undefined;
   let fd: number | undefined;
   try {
-    const home = (process.platform === "win32" ? env.USERPROFILE : env.HOME) ?? homedir();
-    fd = openSync(join(env.CLAUDE_CONFIG_DIR ?? home, ".claude.json"), "r");
+    fd = openSync(join(profile, ".claude.json"), "r");
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES) return undefined;
     const config = record(JSON.parse(readFileSync(fd, "utf8")));
@@ -53,7 +66,8 @@ function repositoryAt(dir: string): string | undefined {
   } catch { return undefined; }
 }
 
-/** Claude Code keeps one answer for a repository, and outside one an accepted folder covers those inside it. */
+/** The folder Claude Code asks for in one that has no answer of its own: it keeps one for a repository, and outside
+ *  a repository an accepted folder covers those inside it. */
 function answerFolder(folder: string, accepted: (path: string) => boolean): string {
   let around: string | undefined;
   for (let dir = folder; ; dir = dirname(dir)) {

@@ -40,7 +40,11 @@ export class StructuredSeat implements CommandDispatcher {
   private ready = false;
   private dead = false;
   private driving = false;
+  /** A wake that came while the seat was already looking for its next turn, which may have missed it. */
+  private woken = false;
   private changing = false;
+  /** The last turn's end is still being recorded. That ends every run turn handed over by then, so no other one starts before it. */
+  private ending = false;
   private turnState?: Turn;
   private entries: CommandEntry[] = [];
   private models: ModelChoice[] | undefined;
@@ -287,18 +291,19 @@ export class StructuredSeat implements CommandDispatcher {
     if (!this.dead) {
       // A turn that did not end well yields its run turns blocked with the reason, not done.
       const why = outcome === "success" ? undefined : outcome === "interrupted" ? "The turn was stopped." : target.failure ?? "Claude Code ended the turn with an error.";
-      void this.agent.setStatus("idle", undefined, why).catch(() => {});
-      this.kick();
+      this.ending = true;
+      void this.agent.setStatus("idle", undefined, why).catch(() => {}).finally(() => { this.ending = false; this.kick(); });
     }
   }
 
   private readonly mention = (): void => { this.pullHint = true; this.kick(); };
   private readonly kick = (): void => {
-    if (!this.ready || this.dead || this.turnState || this.driving || this.changing) return;
+    this.woken = this.driving;
+    if (!this.ready || this.dead || this.turnState || this.driving || this.changing || this.ending) return;
     this.driving = true;
     void this.drive().then((progress) => {
       this.driving = false;
-      if (!this.turnState && (this.agent.queuedCommands || progress)) this.kick();
+      if (!this.turnState && (this.agent.queuedCommands || progress || this.woken)) this.kick();
     }, this.fatal);
   };
 
@@ -306,7 +311,6 @@ export class StructuredSeat implements CommandDispatcher {
     if (this.agent.queuedCommands && await this.agent.dispatchNextCommand() !== "empty") return true;
     if (this.first !== undefined && !await this.startFirst()) return false;
     if (this.turnState || this.dead || (!this.pullHint && !this.agent.pendingWake())) return false;
-    const turns = this.agent.peekPendingTurns();
     const items = await this.agent.takeChosen("automatic", (pending) => {
       const fitting: InboxItem[] = [];
       for (const item of pending) {
@@ -315,6 +319,8 @@ export class StructuredSeat implements CommandDispatcher {
       }
       return fitting;
     });
+    // Read once nothing is waited for any more: a run turn can end or pass its deadline during the wait above.
+    const turns = this.agent.peekPendingTurns();
     const hint = this.pullHint ? "A Cotal mention is waiting. Read it with cotal_inbox." : "";
     const text = [turns?.text, formatInjection(items), hint].filter(Boolean).join("\n\n");
     if (!text || this.turnState || this.dead) return false;

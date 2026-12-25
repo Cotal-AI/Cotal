@@ -111,9 +111,9 @@ export function auditPackage(directory) {
       // The bundled broker selects one of the manifest's platform-specific optional dependencies.
       if (key === '@cotal-ai/cli/dist/lib/nats-bin.js/pkg' &&
           Object.keys(manifest.optionalDependencies ?? {}).some(name => name.startsWith('@eplightning/nats-server-'))) continue;
-      // Bundled @1jehuang/jcode-sdk probes its own optional platform binary package via createRequire.
-      if (key === '@cotal-ai/connector-jcode/dist/host.js/`${packageName}/package.json`' &&
-          declared.has('@1jehuang/jcode-sdk')) continue;
+      // The bundled @1jehuang/jcode-sdk looks for its own platform program only when a launch names none, and
+      // the connector always names the person's `jcode`, so that program is not a dependency.
+      if (key === '@cotal-ai/connector-jcode/dist/host.js/`${packageName}/package.json`') continue;
       violations.push({ package: manifest.name, file: builtFile, ...item, specifier: item.expression, dependency: '<computed load requires classification>' });
       continue;
     }
