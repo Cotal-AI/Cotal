@@ -95,6 +95,20 @@ test('the shipped detector grades the hosted list, which is what the smoke job d
   assert.match(pinned.output, /REBALANCED smoke:topology-2: shard 0 -> 1/);
   expect(run(workflow, workflow, registry, { headHosted: baseHosted }), 1, 'RESHARD');
 });
+test('the shipped detector refuses a hosted list the smoke job would not run as it reads', () => {
+  const names = Array.from({ length: 7 }, (_, i) => `smoke:topology-${i}`);
+  const baseHosted = names.join('\n') + '\n';
+  const hosted = line => run(workflow, workflow, registry, { baseHosted, headHosted: `${baseHosted}${line}\n` });
+  for (const line of ['not-a-suite', 'pnpm smoke:topology-7', 'smoke:']) {
+    const refused = hosted(line);
+    expect(refused, 2, 'ABORT');
+    assert.ok(refused.output.includes(`hosted-suites.txt at '`) && refused.output.includes(`:8: `) && refused.output.includes(JSON.stringify(line)), refused.output);
+  }
+  // The last name is on shard 0. Its second copy would run on shard 1 as well.
+  const repeated = hosted(names[6]);
+  expect(repeated, 2, 'ABORT');
+  assert.match(repeated.output, /hosted-suites\.txt at '[^']+' names smoke:topology-6 more than once/);
+});
 test('the shipped detector refuses unsupported smoke job conditions instead of inventing topology', () => {
   for (const condition of ['${{ false }}', '${{ true }}',
     "${{ github.event_name == 'pull_request' }}",

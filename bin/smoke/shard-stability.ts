@@ -86,7 +86,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { changedSuiteIndices } from "./shard-stability.mjs";
-import { addedLegacySuites, fragmentFileName, parseShardCosts, suiteShard } from "./ci-suites.mjs";
+import { addedLegacySuites, fragmentFileName, parseCiSuites, parseShardCosts, suiteShard } from "./ci-suites.mjs";
 
 // FIRST LINE OF OUTPUT, BEFORE ANY WORK: a gate can grep for this to prove the detector
 // actually ran. `npx tsx <missing-file>` exits 1, which is indistinguishable from
@@ -363,15 +363,21 @@ const readBlob = (sha: string, path: string): string => {
 const GATE_LIST = "bin/smoke/ci-suites.txt", HOSTED_LIST = "bin/smoke/hosted-suites.txt";
 const readRaw = (sha: string): string => readBlob(sha, GATE_LIST);
 
+// The runner's own parser, so a line it refuses gets no shard here. A repeated name is refused too: the runner
+// starts every copy, and a map by name keeps only the first.
 const read = (sha: string, path = GATE_LIST): string[] => {
-  const raw = readBlob(sha, path);
-  const list = raw
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith("#"));
-  if (list.length === 0) {
-    verdict("ABORT", `${path} at '${sha}' parsed to 0 suites; refusing to compare an empty chain`, 2);
+  const raw = readBlob(sha, path), label = `${path} at '${sha}'`;
+  let list: string[];
+  try {
+    list = parseCiSuites(raw, label);
+  } catch (error) {
+    verdict("ABORT", (error as Error).message, 2);
   }
+  if (list.length === 0) {
+    verdict("ABORT", `${label} parsed to 0 suites; refusing to compare an empty chain`, 2);
+  }
+  const repeated = list.find((suite, index) => list.indexOf(suite) !== index);
+  if (repeated !== undefined) verdict("ABORT", `${label} names ${repeated} more than once`, 2);
   return list;
 };
 
