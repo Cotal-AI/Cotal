@@ -791,7 +791,11 @@ try {
     const relaunchObserved = await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid && p.status === "idle"), 20_000);
     const relaunched = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid && p.status === "idle");
     if (relaunched?.runtime) cody = { owner: A, actor: "cody", uid: relaunchedUid, runtimeId: relaunched.runtime.id };
-    const relaunchedOptions = cody ? await call("options") : undefined;
+    let relaunchedOptions: Awaited<ReturnType<typeof call>> | undefined;
+    if (cody) for (const end = Date.now() + 20_000; Date.now() < end; await sleep(50)) {
+      relaunchedOptions = await call("options");
+      if (verdict(relaunchedOptions) !== "unavailable/not-executed") break;
+    }
     const heldRuntimeId = heldPresence?.runtime?.id;
     const relaunchedRuntimeId = relaunched?.runtime?.id;
     check("the deliberate relaunch came up on a fresh runtime",

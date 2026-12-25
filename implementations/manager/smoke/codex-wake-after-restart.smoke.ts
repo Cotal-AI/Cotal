@@ -187,27 +187,37 @@ const enableTestSupervise = (manager: Manager): void => {
 
 const permissionUpdates = (value: string): Row[] => starts().flatMap((launch) => launch.recv)
   .filter((row) => row.method === "thread/settings/update" && row.params?.approvalPolicy === value);
+const thrownType = (error: unknown): string => error instanceof Error && error.name ? error.name : typeof error;
+
+async function endpointReady(mesh: Mesh, seat: string): Promise<boolean> {
+  const row = rosterRow(mesh, seat);
+  const principal = row?.runtime && row.lifecycleUid ? { owner: DEV_OWNER, actor: row.card.id, uid: row.lifecycleUid, runtimeId: row.runtime.id } : undefined;
+  if (!principal) return false;
+  for (const end = Date.now() + 20_000; Date.now() < end; await wait(50)) {
+    try {
+      const read = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "options", authority: "owner", args: {}, deadlineMs: 1_000 });
+      if (read.ok || read.error.code !== "unavailable" || read.error.outcome !== "not-executed") return true;
+    } catch { /* endpoint is not ready yet */ }
+  }
+  return false;
+}
 
 async function permissionCommand(mesh: Mesh, seat: string, value: string): Promise<string> {
   const row = rosterRow(mesh, seat);
   const principal = row?.runtime && row.lifecycleUid ? { owner: DEV_OWNER, actor: row.card.id, uid: row.lifecycleUid, runtimeId: row.runtime.id } : undefined;
   if (!principal) return "unaddressable";
-  let queued: EndpointReply | undefined;
-  for (const end = Date.now() + 20_000; Date.now() < end; await wait(50)) {
-    try {
-      queued = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command", authority: "owner",
-        args: { target: "command", name: "permissions", args: `approval-policy ${value}` }, deadlineMs: 15_000 });
-    } catch (error) { return `threw:${(error as Error).message}`; }
-    if (queued.ok || queued.error.code !== "unavailable" || queued.error.outcome !== "not-executed") break;
-  }
-  if (!queued) return "endpoint-not-ready";
+  let queued: EndpointReply;
+  try {
+    queued = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command", authority: "owner",
+      args: { target: "command", name: "permissions", args: `approval-policy ${value}` }, deadlineMs: 15_000 });
+  } catch (error) { return `command-threw:${thrownType(error)}`; }
   const id = queued?.ok ? (queued.data as { id?: unknown }).id : undefined;
   if (typeof id !== "string") return queued?.ok ? "no-id" : `${queued?.error.code ?? "threw"}`;
   for (const end = Date.now() + 20_000; Date.now() < end; await wait(50)) {
     let read: EndpointReply;
     try {
       read = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command-state", authority: "owner", args: { id }, deadlineMs: 15_000 });
-    } catch (error) { return `threw:${(error as Error).message}`; }
+    } catch (error) { return `state-threw:${thrownType(error)}`; }
     if (!read.ok) return `${read.error.code}/${read.error.outcome ?? "-"}`;
     const state = read.data as { state: { kind: string; code?: string } };
     if (state.state.kind !== "queued" && state.state.kind !== "taken") return state.state.code ? `${state.state.kind}/${state.state.code}` : state.state.kind;
@@ -329,6 +339,9 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
     const idle = started.ok && await until(() => rosterRow(mesh, seat)?.status === "idle", 40_000);
     const reachedIdle = observed(`${label}: seat started and went idle`, started.ok && idle,
       { startOk: started.ok, idle });
+    const ready = reachedIdle === true && await endpointReady(mesh, seat);
+    const endpointObserved = observed(`${label}: agent endpoint became read-ready`, reachedIdle === true ? ready : undefined,
+      { ready });
     const row = rosterRow(mesh, seat);
     const beforeRuntime = row?.runtime?.id;
     const beforeHandle = privateManager(manager).agents.get(seat)?.handle;
@@ -336,8 +349,8 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
     const beforeChildren = starts().length;
     const beforePermissionUpdates = permissionUpdates("on-request").length;
     writeFileSync(`${log}.die-permission-after-bound`, "");
-    const permission = reachedIdle ? await permissionCommand(mesh, seat, "on-request") : undefined;
-    const commandAcknowledged = observed(`${label}: permission command was acknowledged`, reachedIdle === true ? permission === "unknown/internal" : undefined,
+    const permission = endpointObserved === true ? await permissionCommand(mesh, seat, "on-request") : undefined;
+    const commandAcknowledged = observed(`${label}: permission command was acknowledged`, endpointObserved === true ? permission === "unknown/internal" : undefined,
       { code: permission ?? "not-reached" });
     const held = commandAcknowledged === true && await until(() => rosterRow(mesh, seat)?.condition?.source === "permission-write-unresolved", 25_000);
     const heldRow = rosterRow(mesh, seat);
@@ -365,12 +378,16 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
     const stopAccepted = observed(`${label}: deliberate stop was accepted`, stopped === undefined ? undefined : stopped.ok,
       { stopOk: stopped?.ok ?? false, code: stopped?.code ?? (stopped?.ok ? "ok" : "none") });
     let restart: Awaited<ReturnType<Manager["startAgent"]>> | undefined;
+    let exitProved = false, slotRemoved = false;
     if (stopAccepted === true) {
-      await beforeHandle?.waitForExit?.();
-      await until(() => !privateManager(manager).agents.has(seat), 40_000);
-      restart = await manager.startAgent({ name: seat, agent: "codex", events: false,
-        fixedOptions: { "approval-policy": ["never", "on-request"] },
-        ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) });
+      exitProved = beforeHandle?.waitForExit ? await Promise.race([
+        beforeHandle.waitForExit().then(() => true, () => false),
+        wait(40_000).then(() => false),
+      ]) : false;
+      slotRemoved = exitProved && await until(() => !privateManager(manager).agents.has(seat), 40_000);
+      if (slotRemoved) restart = await manager.startAgent({ name: seat, agent: "codex", events: false,
+          fixedOptions: { "approval-policy": ["never", "on-request"] },
+          ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) });
     }
     const relaunched = restart?.ok === true
       && await until(() => {
@@ -379,12 +396,13 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
       }, 40_000);
     const freshRow = rosterRow(mesh, seat);
     const freshMarker = `FRESH_${seat}`;
-    if (freshRow) await mesh.peer.unicastAttributed(freshRow.card.id, freshMarker);
+    if (relaunched && freshRow) await mesh.peer.unicastAttributed(freshRow.card.id, freshMarker);
     const worked = relaunched && await until(() => received().some((launch) => markedTurns(launch, freshMarker).length === 1), 20_000);
     const freshRuntime = freshRow?.runtime?.id;
     const relaunchedObserved = observed(`${label}: relaunch came up on a changed runtime`, stopAccepted === true ? relaunched : undefined,
       { restartOk: restart?.ok ?? false, code: restart?.code ?? (restart?.ok ? "ok" : "not-reached"),
-        runtimeDefined: freshRuntime !== undefined, runtimeChanged: beforeRuntime !== undefined && freshRuntime !== undefined && freshRuntime !== beforeRuntime });
+        exitProved, slotRemoved, runtimeDefined: freshRuntime !== undefined,
+        runtimeChanged: beforeRuntime !== undefined && freshRuntime !== undefined && freshRuntime !== beforeRuntime });
     observed(`${label}: relaunched runtime ran a fresh turn`, relaunchedObserved === true ? worked : undefined,
       { freshWork: worked });
   } finally {
@@ -392,7 +410,7 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
   }
 }
 
-const EXPECTED_CHECKS = holdOnly ? 20 : 3 + 6 + 10 + 20;
+const EXPECTED_CHECKS = holdOnly ? 22 : 3 + 6 + 10 + 22;
 let mesh: Mesh | undefined;
 try {
   mesh = await openMesh();
