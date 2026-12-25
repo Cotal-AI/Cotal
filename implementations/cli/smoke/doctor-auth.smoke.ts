@@ -115,7 +115,7 @@ interface Envelope {
 
 /** One `doctor auth` run in the staged root: its JSON envelope when asked for, its text and its
  *  exit code. */
-async function runDoctor(values: Record<string, string | boolean>, positionals = ["auth"]): Promise<{ envelope?: Envelope; text: string; code: number | undefined }> {
+async function runDoctor(values: Record<string, string | boolean>, positionals = ["auth"], at = root): Promise<{ envelope?: Envelope; text: string; code: number | undefined }> {
   const out: string[] = [];
   const lines: string[] = [];
   const write = process.stdout.write.bind(process.stdout);
@@ -125,7 +125,7 @@ async function runDoctor(values: Record<string, string | boolean>, positionals =
   console.log = (...a: unknown[]) => { lines.push(a.join(" ")); };
   console.error = (...a: unknown[]) => { lines.push(a.join(" ")); };
   process.exitCode = undefined;
-  process.chdir(root);
+  process.chdir(at);
   try {
     await doctor({ values: { space: SPACE, ...values }, positionals, raw: [] });
     const code = process.exitCode as number | undefined;
@@ -140,8 +140,8 @@ async function runDoctor(values: Record<string, string | boolean>, positionals =
 }
 
 /** The refusal one `doctor` invocation in the staged root ends with. */
-async function refusal(values: Record<string, string | boolean>, positionals: string[]): Promise<CommandFailure> {
-  process.chdir(root);
+async function refusal(values: Record<string, string | boolean>, positionals: string[], at = root): Promise<CommandFailure> {
+  process.chdir(at);
   try {
     await doctor({ values, positionals, raw: [] });
   } catch (error) {
@@ -384,6 +384,20 @@ try {
     unlinkSync(unreadable);
     assert.deepEqual((await refusal({}, ["auth"])).target, { root, space: null, candidates: [SPACE, beside, "open-third"] }, "control: without it the three spaces are named");
     for (const space of [beside, "open-third"]) removeMesh(space);
+
+    // The older layout keeps one space's trust in a single file. That file is no damage to a space it does not name.
+    const older = join(root, "older"), single = join(authDir(older), "auth.json"), named = "older-space";
+    mkdirSync(authDir(older), { recursive: true, mode: 0o700 });
+    writeFileSync(single, JSON.stringify(await createSpaceAuth(named)), { mode: 0o600 });
+    recordMesh({ space: beside, server: "nats://127.0.0.1:9", root: older, mode: "open", ts, origin: "up" });
+    assert.deepEqual((await refusal({}, ["auth"], older)).target, { root: older, space: null, candidates: [named, beside] }, "a single-file trust record and an open space are both named");
+    assert.equal((await runDoctor({ json: true, space: beside }, ["auth"], older)).envelope?.outcome, "no-op", "the open space beside a single-file record is a no-op by name");
+    const away = await refusal({ space: "remote" }, ["auth"], older);
+    assert.deepEqual([away.code, away.remedy], [remote.code, remote.remedy], "a space of another folder gets that folder as its next step there too");
+    assert.equal((await runDoctor({ json: true, space: named }, ["auth"], older)).envelope?.error?.code, "OPERATION_FAILED", "control: the space the file names is still checked, and its missing files are findings");
+    writeFileSync(single, "{", { mode: 0o600 });
+    assert.equal((await refusal({ space: beside }, ["auth"], older)).code, "SCHEMA_INVALID", "a damaged single-file record still refuses for every name");
+    removeMesh(beside);
 
     // Legacy export records have no provisioning field. New records preserve it for both
     // same-key and fresh-key repairs without adding provisioning to legacy files.

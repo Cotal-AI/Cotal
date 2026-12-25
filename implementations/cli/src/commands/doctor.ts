@@ -24,6 +24,7 @@ import {
   CommandFailure, accountInventory, canonicalRoot, codeSpan, credentialFileExposure, isCommandFailure, jsonFlag, plainFlag, preparedNeverStarted, presentationOf, readLocalRecordSource, renewalRecordPath, upCommand, writeResult,
   agentCredsDir,
   authDir,
+  brokerAuthPath,
   cotalDirLink,
   CONNECTION_EVICTOR_CREDS_KIND,
   DELIVERY_CREDS_KIND,
@@ -274,6 +275,22 @@ function doctorUserAuthMode(root: string, space: string): boolean {
   }
 }
 
+/** The signing trust this root holds for the named space, or for its only one. The older single-file record names one
+ *  space, and its reader refuses it for any other name as if it were damaged. Here that other space has no trust. */
+async function localTrust(root: string, space: string | undefined): Promise<Awaited<ReturnType<typeof getSpaceAuth>>> {
+  try { return space ? await getSpaceAuth(workspaceSecretStore(root), space) : await getSoleSpaceAuth(workspaceSecretStore(root), authDir(root)); }
+  catch (error) {
+    if (isCommandFailure(error)) throw error;
+    let files: string[] = [];
+    try {
+      const { spaces, corrupt } = accountInventory(authDir(root));
+      if (space && !corrupt.length && spaces.length && !spaces.includes(space) && !existsSync(brokerAuthPath(authDir(root)))) return undefined;
+      files = corrupt.map((file) => join(authDir(root), file));
+    } catch { /* the trust folder itself could not be read */ }
+    throw new CommandFailure("refused", "SCHEMA_INVALID", `the local authority inventory under ${authDir(root)} could not be validated${files.length ? ` (${files.join(", ")})` : ""}; no repair was attempted`, { target: { root, space: space ?? null }, remedy: `restore ${files.length ? files.join(", ") : "the trust records in that folder"} from backup; do not remove other account records, then re-run \`cotal up\`` });
+  }
+}
+
 /** Local credential observations only; native repair remains an explicit, separately labeled phase. */
 export async function doctor(args: ParsedArgs): Promise<void> {
   validateDoctorArguments(args);
@@ -282,14 +299,7 @@ export async function doctor(args: ParsedArgs): Promise<void> {
   const cwd = process.cwd(), root = findCotalRoot(cwd);
   const repair: RepairObservation = { requested: values.fix === true, attempted: false, authority: null, results: [], migrationAttempted: false, migrations: [], coordinationCleanup: "not-opened" };
   if (!values.space) refuseSeveralSpaces(root, values);
-  let auth: Awaited<ReturnType<typeof getSpaceAuth>>;
-  try { auth = values.space ? await getSpaceAuth(workspaceSecretStore(root), values.space) : await getSoleSpaceAuth(workspaceSecretStore(root), authDir(root)); }
-  catch (error) {
-    if (isCommandFailure(error)) throw error;
-    let files: string[] = [];
-    try { files = accountInventory(authDir(root)).corrupt.map((file) => join(authDir(root), file)); } catch { /* the trust folder itself could not be read */ }
-    throw new CommandFailure("refused", "SCHEMA_INVALID", `the local authority inventory under ${authDir(root)} could not be validated${files.length ? ` (${files.join(", ")})` : ""}; no repair was attempted`, { target: { root, space: values.space ?? null }, remedy: `restore ${files.length ? files.join(", ") : "the trust records in that folder"} from backup; do not remove other account records, then re-run \`cotal up\`` });
-  }
+  const auth = await localTrust(root, values.space);
   const registeredOpen = recordedOpenSpace(root, values.space ?? auth?.space, values.space && !auth ? cwd : undefined);
   const legacy = !registeredOpen && !auth ? legacyOpenRecord(root) : undefined;
   const retained = legacy?.space !== undefined && (values.space === undefined || values.space === legacy.space)
