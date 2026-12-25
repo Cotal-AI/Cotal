@@ -125,7 +125,7 @@ export class StartupConfirmSequence {
       return { done: true };
     }
     let index = this.#step;
-    while (this.#before[index]?.optional && !matches(this.#before[index].prompt)) index++;
+    while (this.#before[index]?.optional && !matches(this.#before[index].prompt)) index += this.#before[index].key === "Down" ? 2 : 1;
     const step = this.#before[index];
     if (!step || !matches(step.prompt)) {
       this.#seen = undefined;

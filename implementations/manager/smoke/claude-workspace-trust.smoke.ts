@@ -50,7 +50,7 @@ const edit = (text: string, find: string, replace: string): string => {
   return text.replace(find, replace);
 };
 // Raw Claude Code output captured in a pty before any key: 2.1.232 at 80 columns, 2.1.301 at 120.
-// Only the user name in each trust dialog's path is renamed, to one of the same length.
+// Only the user name in those two trust dialogs' paths is renamed, to one of the same length.
 const CLAUDE_TRUST = fixture("claude-2.1.232-trust.bin");
 const CLAUDE_TRUST_PATH = /\/[^\x1b\r\n]+/.exec(CLAUDE_TRUST)?.[0]
   ?? assert.fail("captured trust dialog has no workspace path");
@@ -64,15 +64,29 @@ const CLAUDE_READY_DEFAULT = fixture("claude-2.1.301-ready-default.bin");
 const CLAUDE_TRUST_NO_FIRST_ON_YES = edit(edit(CLAUDE_TRUST_NO_FIRST,
   "\x1b[2G\x1b[38;5;153m❯\x1b[4GNo,", "\x1b[4GNo,"),
   "\x1b[4GYes,", "\x1b[2G\x1b[38;5;153m❯\x1b[4GYes,");
+// Claude 2.1.358 at 120 columns. An untrusted folder under a trusted parent, whose own settings carry a
+// permission allow list: the dialog as it first paints, then what a real Down repaints.
+const CLAUDE_TRUST_INHERITED = fixture("claude-2.1.358-trust-inherited.bin");
+const CLAUDE_TRUST_INHERITED_DOWN = fixture("claude-2.1.358-trust-inherited-down.bin");
+// Its dialogs whose Yes trusts more than the folder, for three folders: a linked worktree of an
+// untrusted repository, a folder in such a repository that was accepted on its own before, and a
+// folder in a repository that is the home folder.
+const CLAUDE_TRUST_REPOSITORY = fixture("claude-2.1.358-trust-repository.bin");
+const CLAUDE_TRUST_REPOSITORY_INHERITED = fixture("claude-2.1.358-trust-repository-inherited.bin");
+const CLAUDE_TRUST_HOME_REPOSITORY = fixture("claude-2.1.358-trust-home-repository.bin");
 // The same dialog with the cursor moved to No, and a workspace path that repeats the Yes row.
 const TRUST_ON_NO = edit(edit(edit(CLAUDE_TRUST,
   "\x1b[2G\x1b[38;2;177;185;249m❯\x1b[4G", "\x1b[4G"),
   "\x1b[4G\x1b[38;2;153;153;153m2.", "\x1b[2G❯\x1b[4G\x1b[38;2;153;153;153m2."),
   CLAUDE_TRUST_PATH, "/tmp/❯ 1. Yes, I trust this folder");
 const CLEAR = "\x1b[2J\x1b[H";
+// The every-worktree dialog, from the texts in Claude 2.1.358's program. No launch has drawn it yet.
+const CLAUDE_TRUST_WORKTREES = CLEAR + " Trust every worktree listed in this folder, now or later?\r\n\r\n /tmp/projects/app\r\n\r\n ❯ No, exit\r\n   Yes, trust every listed worktree\r\n\r\n enter to confirm · esc to cancel";
 // Startup dialogs the launch does not know. None may get a key or end the watch.
 const UNKNOWN_DIALOGS: [string, string][] = [
   ["a trust layout nobody recognises", edit(CLAUDE_TRUST_NO_FIRST, "\x1b[22Gfolder", "\x1b[22Gplace")],
+  ["the inherited trust layout with an unknown No row", edit(CLAUDE_TRUST_INHERITED, "\x1b[29Gpermissions", "\x1b[29Gplugins")],
+  ["the inherited trust layout with an unknown Yes row", edit(CLAUDE_TRUST_INHERITED, "\x1b[22Gfolder", "\x1b[22Gfolder and its repository")],
   ["a login prompt", CLEAR + "Select login method:\r\n\r\n ❯ 1. Claude account with subscription\r\n   2. Anthropic Console account\r\n\r\n Enter to confirm · Esc to cancel"],
   ["the bypass permissions acceptance", CLEAR + " WARNING: Claude Code running in Bypass Permissions mode\r\n\r\n ❯ 1. No, exit\r\n   2. Yes, I accept\r\n\r\n Enter to confirm · Esc to cancel"],
 ];
@@ -86,6 +100,9 @@ const BLOCKER_SCREENS: [string, string, string][] = [
   ["the login method choice", CLAUDE_LOGIN, "Select login method:"],
   ["the Bypass Permissions warning", CLAUDE_BYPASS, "WARNING: Claude Code running in Bypass Permissions mode"],
   ["the Auto preference", CLEAR + "Make auto mode your default permission mode", "Make auto mode your default permission mode"],
+  ["the real Claude 2.1.358 repository trust dialog", CLAUDE_TRUST_REPOSITORY, "Trust this repository?"],
+  ["the real Claude 2.1.358 home repository trust dialog", CLAUDE_TRUST_HOME_REPOSITORY, "Trust this repository and your home folder?"],
+  ["the every-worktree trust dialog", CLAUDE_TRUST_WORKTREES, "Trust every worktree listed in this folder, now or later?"],
 ];
 
 /** The pty runtime's screen mirror: @xterm/headless at that runtime's default size or a narrower pane, read as it reads. */
@@ -148,6 +165,42 @@ async function choiceCells(final: string, replies: readonly StartupReply[], read
       ]);
       await screen.write(CLEAR + CLAUDE_CHANNELS);
       assert.deepEqual(sequence.observe(screen.read()), { key: "Enter", done: true });
+    });
+    await cell(`${impl}: real Claude 2.1.358 inherited trust dialog gets Down, then Enter once Yes is selected`, async () => {
+      const screen = new Screen();
+      await screen.write(CLAUDE_TRUST_INHERITED);
+      const sequence = new Sequence(final, replies, ready, blockers);
+      const keys: unknown[] = [];
+      const observe = (): void => {
+        const action = sequence.observe(screen.read());
+        if (action) keys.push({ ...action, on: screen.selected() });
+      };
+      // The dialog stays on No for as long as Claude has not repainted it, and gets nothing more.
+      for (let i = 0; i < 6; i++) observe();
+      assert.deepEqual(keys, [{ key: "Down", done: false, on: "❯ No, continue without its permissions" }]);
+      await screen.write(CLAUDE_TRUST_INHERITED_DOWN);
+      for (let i = 0; i < 4; i++) observe();
+      assert.deepEqual(keys.slice(1), [{ key: "Enter", done: false, on: "❯ Yes, I trust this folder" }]);
+      await screen.write(CLEAR + CLAUDE_CHANNELS);
+      assert.deepEqual(sequence.observe(screen.read()), { key: "Enter", done: true });
+    });
+    await cell(`${impl}: a No-first trust layout already on Yes gets no Enter before its Down`, () => {
+      for (const no of ["No, exit", "No, continue without its permissions"]) {
+        const sequence = new Sequence(final, replies, ready, blockers);
+        for (let i = 0; i < 4; i++) assert.equal(sequence.observe(`${no}\n❯ Yes, I trust this folder`), undefined, no);
+      }
+    });
+    await cell(`${impl}: the inherited No row above a Yes for the whole repository gets no key and is named as the blocker`, async () => {
+      const reason = blockers.find((blocker) => blocker.prompt === "Trust this repository?")?.reason ?? assert.fail("no repository blocker declared");
+      const screen = new Screen();
+      await screen.write(CLAUDE_TRUST_REPOSITORY_INHERITED);
+      assert.equal(screen.selected(), "❯ No, continue without its permissions");
+      const sequence = new Sequence(final, replies, ready, blockers);
+      for (let i = 0; i < 6; i++) assert.equal(sequence.observe(screen.read()), undefined);
+      assert.equal(sequence.blocked, reason);
+      // The rows alone get no key either, so the title is not all that keeps Cotal from answering.
+      const rows = new Sequence(final, replies, ready);
+      for (let i = 0; i < 6; i++) assert.equal(rows.observe(screen.read()), undefined);
     });
     await cell(`${impl}: numbered trust layout with the cursor on No, exit gets no key`, async () => {
       const screen = new Screen();
@@ -262,7 +315,8 @@ async function choiceCells(final: string, replies: readonly StartupReply[], read
   }
 
   // Both watches poll the screen on their own timers. Each test answers a key as Claude does:
-  // Enter on the trust dialog paints the next screen, the channel warning or the input screen.
+  // Down repaints the inherited dialog with Yes selected, and Enter on a trust dialog paints the next
+  // screen, the channel warning or the input screen.
   const watch = async (next: string, presses: number, arm: (read: () => string, key: (key: "Down" | "Enter") => void) => () => void, first = CLAUDE_TRUST) => {
     const screen = new Screen();
     await screen.write(first);
@@ -270,7 +324,8 @@ async function choiceCells(final: string, replies: readonly StartupReply[], read
     let reads = 0;
     const stop = arm(() => { reads++; return screen.read(); }, (key) => {
       pressed.push(`${key} on ${screen.selected()}`);
-      if (pressed.length === 1 && key === "Enter") void screen.write(CLEAR + next);
+      if (key === "Down") void screen.write(CLAUDE_TRUST_INHERITED_DOWN);
+      else if (pressed.filter((press) => press.startsWith("Enter")).length === 1) void screen.write(CLEAR + next);
     });
     for (let waited = 0; waited < 4_000 && pressed.length < presses; waited += 50) await sleep(50);
     await sleep(1_000); // no key once the watch is done, and no further screen reads
@@ -300,6 +355,13 @@ async function choiceCells(final: string, replies: readonly StartupReply[], read
       assert.equal(polling, false, "the watch stops after the final confirmation");
       assert.deepEqual(failures, []);
     });
+    await cell(`${name}: real Claude 2.1.358 inherited trust dialog gets Down on No, Enter on Yes, then the channel Enter`, async () => {
+      const failures: string[] = [];
+      const { pressed, polling } = await watch(CLAUDE_CHANNELS, 3, arm(failures), CLAUDE_TRUST_INHERITED);
+      assert.deepEqual(pressed, ["Down on ❯ No, continue without its permissions", "Enter on ❯ Yes, I trust this folder", "Enter on ❯ 1. I am using this for local development"]);
+      assert.equal(polling, false, "the watch stops after the final confirmation");
+      assert.deepEqual(failures, []);
+    });
     await cell(`${name}: real Claude 2.1.232 trust, then the 2.1.301 ready screen, gets one Enter and stops`, async () => {
       const failures: string[] = [];
       const { pressed, polling } = await watch(CLAUDE_READY, 1, arm(failures));
@@ -317,23 +379,23 @@ async function choiceCells(final: string, replies: readonly StartupReply[], read
       assert.deepEqual(failures, []);
     });
   }
-  await cell("seat gate and core watch: a Bypass Permissions warning left on screen gets no key and fails at the bound naming it", async () => {
-    const reason = blockers.find((blocker) => blocker.prompt === BLOCKER_SCREENS[2][2])?.reason ?? assert.fail("no Bypass Permissions blocker declared");
+  await Promise.all([BLOCKER_SCREENS[2]!, BLOCKER_SCREENS[4]!].map(([what, bytes, prompt]) => cell(`seat gate and core watch: ${what} left on screen gets no key and fails at the bound naming it`, async () => {
+    const reason = blockers.find((blocker) => blocker.prompt === prompt)?.reason ?? assert.fail(`no blocker declared for ${prompt}`);
     const runs = [seatGate, coreWatch].map(async (arm) => {
       const failures: string[] = [];
       const pressed: string[] = [];
       const screen = new Screen();
-      await screen.write(CLAUDE_BYPASS);
+      await screen.write(bytes);
       const stop = arm(failures)(() => screen.read(), (key) => pressed.push(key));
       for (let waited = 0; waited < 17_000 && failures.length === 0; waited += 100) await sleep(100);
       stop();
       return { failures, pressed };
     });
     for (const { failures, pressed } of await Promise.all(runs)) {
-      assert.deepEqual(pressed, [], "the warning is never answered");
+      assert.deepEqual(pressed, [], "the screen is never answered");
       assert.deepEqual(failures, [`Cotal startup confirmation failed: ${reason}`]);
     }
-  });
+  })));
 }
 
 /** A once launch's channel notice in both sequence copies and both watches. The gate's Enter does not
@@ -553,26 +615,37 @@ try {
       ["tmux", new TmuxRuntime(tmuxSession)],
     ];
     const failures: string[] = [];
-    for (const [name, runtime] of runtimes) {
-      const work = join(root, name, "WARNING: Loading development channels"); mkdirSync(work, { recursive: true });
+    const trustedIn = (dir: string): boolean => JSON.parse(readFileSync(state, "utf8")).projects?.[dir]?.hasTrustDialogAccepted === true;
+    for (const [name, runtime] of runtimes) for (const inherited of [false, true]) {
+      const parent = join(root, name, inherited ? "inherited" : "new");
+      const work = join(parent, "WARNING: Loading development channels"); mkdirSync(join(work, ".claude"), { recursive: true });
+      if (inherited) {
+        // The parent is trusted and the folder brings a permission allow list, which that Yes does not
+        // cover. Claude 2.1.358 asks for the folder again; an older Claude may not, and then fails here.
+        const saved = JSON.parse(readFileSync(state, "utf8"));
+        writeFileSync(state, JSON.stringify({ ...saved, projects: { ...saved.projects, [parent]: { hasTrustDialogAccepted: true } } }));
+        writeFileSync(join(work, ".claude", "settings.json"), JSON.stringify({ permissions: { allow: ["Bash(ls:*)"] } }));
+      }
       const native = claudeConnector.buildLaunch({ ...opts, cwd: work, resolvedBinaries: { claude: binary } });
       // Dummy auth cannot enable development channels. This native-only probe stops after trust;
       // no initial prompt/model request is sent, and it never claims a mesh join or channel approval.
-      if (name === "tmux") {
+      if (name === "tmux" && !ownsTmuxSession) {
         assert.throws(() => execFileSync("tmux", ["has-session", "-t", tmuxSession], { stdio: "ignore" }), "test session must not exist before this launch");
         ownsTmuxSession = true;
       }
-      const handle = runtime.spawn(`trust-${name}`, native, work);
+      assert.equal(trustedIn(work), false, `${name}: the folder is not trusted before its launch`);
+      const handle = runtime.spawn(`trust-${name}${inherited ? "-inherited" : ""}`, native, work);
       let trusted = false;
       try {
         const deadline = Date.now() + 12_000;
         while (Date.now() < deadline && handle.status() === "running") {
-          const saved = JSON.parse(readFileSync(state, "utf8"));
-          if (saved.projects?.[work]?.hasTrustDialogAccepted === true) { trusted = true; break; }
+          if (trustedIn(work)) { trusted = true; break; }
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
-        assert.ok(trusted, `${name}: native Claude accepts managed workspace trust automatically`);
-        console.log(`PASS ${name}: real Claude persisted trust through its own dialog; no model request`);
+        assert.ok(trusted, inherited
+          ? `${name}: native Claude accepts a folder whose permissions its trusted parent does not cover`
+          : `${name}: native Claude accepts managed workspace trust automatically`);
+        console.log(`PASS ${name}: real Claude persisted trust ${inherited ? "for a folder under a trusted parent " : ""}through its own dialog; no model request`);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         failures.push(message);
@@ -588,7 +661,9 @@ try {
   }
   emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
-  if (ownsTmuxSession) execFileSync("tmux", ["kill-session", "-t", tmuxSession], { stdio: "ignore" });
+  // The session ends by itself with its last window.
+  if (ownsTmuxSession) try { execFileSync("tmux", ["kill-session", "-t", tmuxSession], { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8" }); }
+  catch (error) { if (!/^(?:can't find session: |no server running on )/.test((error as { stderr?: string }).stderr ?? "")) throw error; }
   for (const key of Object.keys(process.env)) if (!(key in original)) delete process.env[key];
   Object.assign(process.env, original);
   for (const [key, value] of cotalOriginal) process.env[key] = value;

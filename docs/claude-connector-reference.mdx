@@ -133,16 +133,23 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   later. Confirmation ends before the stop begins, so later child output receives no startup
   response. The other runtimes write the error to the manager's log.
 - **Trusted directory.** An authorized supervised spawn accepts the selected workspace through
-  Claude's native trust dialog, which Claude draws in one of two layouts. When a numbered list
-  shows Yes first and selected, the runtime confirms it with Enter. When No comes first and is
-  selected, the runtime moves to Yes and confirms only after seeing Yes selected. It never confirms
-  while No is selected, sends each response once, and stops watching after the
-  development-channel confirmation or on the input screen. A changed or unsupported dialog receives no guessed input
-  and still fails within the startup bound. Claude saves trust with its own repository and linked
-  worktree rules; Cotal does not rewrite the manager's configuration. Accepting trust enables the
-  workspace's hooks and settings, which can select a tool permission mode when no launch flag
-  overrides it. Cotal adds no tool-permission bypass flag. Review the checkout before authorizing
-  a spawn there. A foreground `cotal spawn` keeps the trust dialog in your terminal.
+  Claude's native trust dialog, which Claude draws in one of three layouts. When a numbered list
+  shows Yes first and selected, the runtime confirms it with Enter. The other two show No first and
+  selected: **No, exit**, or **No, continue without its permissions** when you trusted a parent
+  folder before and this folder brings permissions of its own. There the runtime moves to **Yes, I
+  trust this folder** and confirms only after seeing it selected. It never confirms while No is
+  selected, sends each response once, and stops watching after the development-channel confirmation
+  or on the input screen. A changed or unsupported dialog receives no guessed input and still fails
+  within the startup bound. Claude saves trust with its own repository and linked worktree rules;
+  Cotal does not rewrite the manager's configuration. Accepting trust enables the workspace's hooks
+  and settings, which can select a tool permission mode when no launch flag overrides it. Cotal adds
+  no tool-permission bypass flag. Review the checkout before authorizing a spawn there. A foreground
+  `cotal spawn` keeps the trust dialog in your terminal.
+- **Trust beyond the directory.** Cotal never accepts a trust dialog whose Yes covers more than the
+  selected folder. Claude Code 2.1.358 asks **Trust this repository?** for a linked worktree and for
+  a folder inside a repository, and names your home folder too when that is the repository. The
+  launch fails at the startup bound and says which question Claude asked. Run `claude` once in that
+  folder, answer it yourself, then launch again. A repository you trusted before asks nothing.
 
 Inbound mesh messages arrive in context as
 `<channel source="cotal" from="bob (unverified name)" from_id="local.bob" kind="dm" …>…</channel>`: each meta key a tag

@@ -264,7 +264,8 @@ export interface LaunchSpec {
    *  is refused before the seat starts. */
   confirm?: string;
   /** Optional native startup choices, answered in order before confirm. A choice marked
-   * `optional` may be passed over for the next one. Only the startup watch may answer them;
+   * `optional` may be passed over for the next one, a Down together with the choice that confirms
+   * its dialog. Only the startup watch may answer them;
    * ordinary tool permissions remain the harness's responsibility. */
   confirmBefore?: readonly StartupReply[];
   /** Optional texts that show the harness reached its input screen without showing confirm, for a
