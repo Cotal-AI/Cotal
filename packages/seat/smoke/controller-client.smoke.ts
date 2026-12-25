@@ -223,8 +223,20 @@ async function scriptedReplay(): Promise<void> {
   const end: Msg = { event: "exit", sub: 1, exit: { code: 3 } };
   const split = await replay("replay-split", ["pause", output("first "), "pause", output("last"), "pause", end]);
   check("E15 the exit waits for a replay that arrives in parts after the subscription was granted", split === "first last", { split });
-  const joined = await replay("replay-joined", [output("whole"), end], { together: true });
-  check("E16 a replay and its end in one write with the answer are not waited for again", joined === "whole", { joined });
+  // One write need not arrive as one read, so look at what each read of a socket here parsed.
+  const reads: string[] = [], push = FrameReader.prototype.push;
+  FrameReader.prototype.push = function (chunk) {
+    const frames = push.call(this, chunk);
+    reads.push(frames.map((f) => (f as Msg).event ?? (f as Msg).op).join(" "));
+    return frames;
+  };
+  let joined: string | undefined;
+  try {
+    joined = await replay("replay-joined", [output("whole"), end], { together: true });
+  } finally {
+    FrameReader.prototype.push = push;
+  }
+  check("E16 a replay and its end that arrive in one read with the answer are not waited for again", joined === "whole" && reads.some((frames) => frames.endsWith("subscribe-output output exit")), { joined, reads });
   const refused = await replay("replay-refused", [{ ok: false, error: "frame length exceeds the limit" }]);
   check("E17 a replay the custodian could not send does not hold back the exit", refused === "", { refused });
   const closed = await replay("replay-closed", [output("part")], { act: (sock) => sock.destroy() });
