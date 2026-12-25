@@ -108,7 +108,7 @@ export {
   wsServers,
   defaultProbeTimeoutMs,
   dialerFor, withBrokerStartupDial,
-  isAuthRejection,
+  isAuthRejection, unansweredDial,
   isReachable,
   type ProbeResult,
   probeConnect,

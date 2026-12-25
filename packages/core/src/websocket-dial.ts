@@ -1,3 +1,5 @@
+import { ConnectionError, wsconnect, type WsConnectionOptions, type NatsConnection } from "@nats-io/nats-core";
+
 /** How long a close waits for the peer to answer the websocket closing handshake. */
 export const CLOSE_ANSWER_MS = 5_000;
 
@@ -43,8 +45,8 @@ function givenReason(event: unknown): string {
 class DialedWebSocket {
   onopen: Handler = null;
   onmessage: Handler = null;
-  onerror: Handler = null;
   onclose: Handler = null;
+  errorMessage?: string;
   private readonly socket: WebSocket;
   /** The URL without credentials or query, for messages. */
   private readonly target: string;
@@ -52,6 +54,9 @@ class DialedWebSocket {
   private openedAt?: number;
   private closeTimer?: ReturnType<typeof setTimeout>;
   private finished = false;
+  private errorHandler: Handler = null;
+  private pendingError?: { type: "error"; message: string; error: unknown };
+  private pendingClose?: CloseFields;
 
   constructor(url: string) {
     this.socket = new WebSocket(url);
@@ -64,11 +69,15 @@ class DialedWebSocket {
     };
     this.socket.onmessage = (event) => this.onmessage?.(event);
     this.socket.onerror = (event) => {
+      if (this.finished) return;
       const reason = givenReason(event) || "the runtime gave no reason";
       const message = this.openedAt === undefined
         ? `could not open a websocket to ${this.target}: it failed after ${duration(Date.now() - this.startedAt)}; ${reason}`
         : `the websocket to ${this.target} failed after ${duration(Date.now() - this.openedAt)} open; ${reason}`;
-      this.onerror?.({ type: "error", message, error: (event as { error?: unknown }).error });
+      this.errorMessage = message;
+      const failure = { type: "error" as const, message, error: (event as { error?: unknown }).error };
+      if (this.errorHandler) this.errorHandler(failure);
+      else this.pendingError = failure;
     };
     this.socket.onclose = (event) => {
       const { wasClean, code, reason } = event as unknown as CloseFields;
@@ -79,8 +88,31 @@ class DialedWebSocket {
       // The transport turns an unclean close into an error only when it has a reason, and with no
       // error it first waits for the send buffer to drain on a socket that has already closed.
       const when = this.openedAt === undefined ? "before it opened" : `after ${duration(Date.now() - this.openedAt)} open`;
-      this.finish({ wasClean, code, reason: `the websocket to ${this.target} closed with code ${code} ${when}${reason === "" ? "" : `: ${reason}`}` });
+      const message = `the websocket to ${this.target} closed with code ${code} ${when}${reason === "" ? "" : `: ${reason}`}`;
+      this.errorMessage ??= message;
+      this.finish({ wasClean, code, reason: message });
     };
+  }
+
+  set onerror(handler: Handler) {
+    this.errorHandler = handler;
+    if (!handler) return;
+    // Node can reject a URL before nats-core resumes from awaiting its socket factory.
+    // At this point nats-core has installed both handlers; the error can clear the close handler.
+    const error = this.pendingError;
+    const close = this.pendingClose;
+    this.pendingError = undefined;
+    this.pendingClose = undefined;
+    if (error) handler(error);
+    if (close) this.onclose?.({ type: "close", ...close });
+  }
+
+  get opened(): boolean {
+    return this.openedAt !== undefined;
+  }
+
+  get url(): string {
+    return this.socket.url;
   }
 
   get binaryType(): WebSocket["binaryType"] {
@@ -102,12 +134,16 @@ class DialedWebSocket {
   close(): void {
     this.socket.close();
     if (this.finished || this.closeTimer !== undefined) return;
+    if (this.openedAt === undefined) {
+      // An opening socket has no WebSocket closing handshake to wait for.
+      this.finish({ wasClean: false, code: 1006, reason: `the websocket to ${this.target} was closed before it opened` });
+      return;
+    }
     this.closeTimer = setTimeout(() => this.finish({
       wasClean: false,
       code: 1006,
       reason: `the websocket to ${this.target} did not answer its closing handshake within ${duration(CLOSE_ANSWER_MS)}`,
     }), CLOSE_ANSWER_MS);
-    this.closeTimer.unref?.();
   }
 
   /** Deliver one close to the transport: the runtime's, or the one {@link close} supplies when the
@@ -117,12 +153,30 @@ class DialedWebSocket {
     this.finished = true;
     clearTimeout(this.closeTimer);
     this.closeTimer = undefined;
-    this.onclose?.({ type: "close", ...event });
+    if (this.onclose) this.onclose({ type: "close", ...event });
+    else if (!this.errorHandler && this.openedAt === undefined) this.pendingClose = event;
   }
 }
 
-/** nats-core's `wsFactory` for a websocket dial: `url` is the server address as listed. nats-core
- *  passes its connection options as a second argument, which this does not read. */
-export function dialWebSocket(url: string): Promise<{ socket: WebSocket; encrypted: boolean }> {
-  return Promise.resolve({ socket: new DialedWebSocket(url) as unknown as WebSocket, encrypted: url.startsWith("wss://") });
+export async function connectWebSocket(options: WsConnectionOptions): Promise<NatsConnection> {
+  let socket: DialedWebSocket | undefined;
+  // The native handshake can see the transport close before it sees the socket error.
+  // Recover the diagnostic from the latest attempt; other errors keep their native type and cause.
+  // Only a socket that opened keeps the native error as its cause, which unansweredDial reads.
+  const describe = <T>(error: T): T | ConnectionError => {
+    if (error instanceof ConnectionError && error.message === "connection closed" && socket?.errorMessage)
+      return new ConnectionError(socket.errorMessage, socket.opened ? { cause: error } : undefined);
+    return error;
+  };
+  const nc = await wsconnect({
+    ...options,
+    wsFactory: async (url) => {
+      socket = undefined;
+      socket = new DialedWebSocket(url);
+      return { socket: socket as unknown as WebSocket };
+    },
+  }).catch((error: unknown) => { throw describe(error); });
+  const closed = nc.closed().then(describe);
+  nc.closed = () => closed;
+  return nc;
 }
