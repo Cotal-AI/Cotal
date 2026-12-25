@@ -681,11 +681,17 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("completion install --json is one ok envelope and writes the managed block", installJson.status === 0 && outcomeOf(installJson.stdout) === "ok" && existsSync(bashrc) && readFileSync(bashrc, "utf8").includes(`# >>> cotal completion >>>\nsource '${join(s.xdg, "cotal", "completion.bash")}'\n# <<< cotal completion <<<\n`), shown(installJson));
   // PowerShell takes several seconds to start on a busy computer, and only it knows where its profile is.
   if (process.platform !== "win32") {
-    const slow = join(s.home, "slow"), profile = join(s.home, "profile.ps1");
+    const slow = join(s.home, "slow"), profile = join(s.home, "profile.ps1"), waitedOut = join(s.home, "waited-out");
     mkdirSync(slow);
-    writeFileSync(join(slow, "pwsh"), `#!/bin/sh\nsleep 4\nprintf %s '${profile}'\n`, { mode: 0o755 });
+    // It answers only the question cotal asks, and leaves a file once it has slept to the end.
+    writeFileSync(join(slow, "pwsh"), `#!/bin/sh
+[ "$*" = '-NoLogo -NoProfile -NonInteractive -Command [Console]::Out.Write($PROFILE.CurrentUserAllHosts)' ] || exit 9
+sleep 4 || exit 8
+: > '${waitedOut}'
+printf %s '${profile}'
+`, { mode: 0o755 });
     const waited = s.json({ PATH: `${slow}:${process.env.PATH ?? ""}` });
-    check("a PowerShell that takes four seconds to start is waited for", waited.status === 0 && s.shellOf(waited.env, "powershell")?.state === "missing", shown(waited));
+    check("a PowerShell that takes four seconds to start is waited for", waited.status === 0 && existsSync(waitedOut) && s.shellOf(waited.env, "powershell")?.state === "missing", { waitedOut: existsSync(waitedOut), ...shown(waited) });
   }
   // With no pwsh on PATH there is no profile to wire, so install refuses without guessing one.
   const pwsh = s.run(["completion", "install", "powershell"]);
