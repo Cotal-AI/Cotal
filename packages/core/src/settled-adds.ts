@@ -11,9 +11,9 @@ const LEFT_OUT_WHEN_OFF = new Set(["no_ack", "discard_new_per_subject"]);
 /** Whether `actual` is the whole of `desired`: every declared field is in the read and equal, and every
  *  other field is at the first-party baseline. The validator fills a field the read leaves out with the
  *  expected value, which suits a read of a config it already knows, but here it would take an option the
- *  broker omitted for one that is on. So a declared field missing from the read counts as different,
- *  except the two a broker omits when they are off. */
-export function holdsConfig(actual: StreamConfig, desired: Desired): boolean {
+ *  broker omitted for one that is on. So a declared field missing from the read is not settled, except
+ *  the two a broker omits when they are off, and the add decides. */
+function settled(actual: StreamConfig, desired: Desired): boolean {
   const read = actual as unknown as Record<string, unknown>;
   for (const [key, want] of Object.entries(desired)) {
     if (read[key] !== undefined) continue;
@@ -34,6 +34,6 @@ export function holdsConfig(actual: StreamConfig, desired: Desired): boolean {
  *  fails is thrown and never taken for an absent stream. Nothing is kept between calls. */
 export async function addUnlessSettled(jsm: JetStreamManager, desired: Desired): Promise<void> {
   const found = await readStream(jsm, desired.name);
-  if (found !== undefined && holdsConfig(found.config, desired)) return;
+  if (found !== undefined && settled(found.config, desired)) return;
   await jsm.streams.add(desired);
 }

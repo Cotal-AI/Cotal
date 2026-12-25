@@ -188,11 +188,10 @@ export function provisionerPermissions(space: string, pr: MintPrincipal, opts: P
         `$JS.API.DIRECT.GET.KV_${aclBucket(space)}.>`, // keyed get: `.>` (the key rides the subject)
         `$JS.API.STREAM.MSG.GET.KV_${channelBucket(space)}`,
         `$JS.API.DIRECT.GET.KV_${channelBucket(space)}.>`, // keyed get: `.>` (the key rides the subject)
-        // The static-manager start path: `ensureAuthorityStores` may finish a records store that a
-        // release up to 0.221.0 left without its deny-flags, and the boot
-        // reconciliation sweep enumerates the manager's slot rows (`keys()` → an ordered consumer)
-        // then reads each slot BODY (phase/uid/actor) to plan resume — the reads ride the
-        // stream-scoped MSG.GET residual named below (records lifecycle metadata, no secrets).
+        // The static-manager start path: the boot reconciliation sweep enumerates the manager's slot
+        // rows (`keys()` → an ordered consumer) then reads each slot BODY (phase/uid/actor) to plan
+        // resume — the reads ride the stream-scoped MSG.GET residual named below (records lifecycle
+        // metadata, no secrets).
         // One list in core names the stores these UPDATE rows cover, for every seam that creates them.
         ...hardenedAuthorityStreamNames(space).map((s) => `$JS.API.STREAM.UPDATE.${s}`),
         `$JS.API.CONSUMER.CREATE.KV_${recordsBucket(space)}.>`,

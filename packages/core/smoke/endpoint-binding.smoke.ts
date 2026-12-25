@@ -718,7 +718,7 @@ try {
   })();
 
   // Releases up to 0.221.0 created an authority store in one request and added its protections in a
-  // second. A start that ended or timed out between the two left a store every later start refused.
+  // second. A start that ended or timed out between the two left a store that every start refuses.
   {
     const updates: string[] = [];
     const watch = nc.subscribe("$JS.API.STREAM.UPDATE.>", { callback: (_error, m) => { updates.push(m.subject); } });
@@ -732,13 +732,8 @@ try {
       return { allow_rollup_hdrs, deny_delete, deny_purge };
     };
     const start = (space: string) => createEndpointStreams(jsm, kvm, space).then(() => "started", (e: Error) => e.message);
-    const half = `${SPACE}-half`;
-    await kvm.create(recordsBucket(half), { allow_direct: true });
-    const halfStart = await start(half);
-    c("a start finishes an empty records store that an interrupted start left without its protections",
-      halfStart === "started" && isDeepStrictEqual(await protections(half), { allow_rollup_hdrs: false, deny_delete: true, deny_purge: true }), { halfStart, now: await protections(half) });
-
     for (const [what, space, options, row] of [
+      ["that is empty", `${SPACE}-half`, {}, false],
       ["that holds a row", `${SPACE}-used`, {}, true],
       ["that differs in anything else", `${SPACE}-aged`, { ttl: 60_000 }, false],
     ] as const) {
