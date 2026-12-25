@@ -731,7 +731,7 @@ try {
       updates().at(-1));
     const holdRuntimeWrites = updates().length;
     const holdRuntimeTurns = fakeTurns().length;
-    const holdRuntimeChildren = fakeEntries().filter((entry) => entry.ev === "argv").length;
+    const holdRuntimeChildren = fakeEntries().filter((entry) => entry.ev === "child-start").length;
     writeFileSync(`${fakeLog}.die-permission-after-bound`, "");
     const heldRuntime = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
     const heldObserved = await until(() => {
@@ -755,11 +755,11 @@ try {
       && heldPresence.options === undefined && heldAfterReconnect.runtime?.id === cody!.runtimeId
       && verdict(heldOptions) === "unimplemented/not-executed" && verdict(heldCommand) === "unimplemented/not-executed"
       && updates().length === holdRuntimeWrites + 1 && fakeTurns().length === holdRuntimeTurns
-      && fakeEntries().filter((entry) => entry.ev === "argv").length === holdRuntimeChildren,
+      && holdRuntimeChildren > 0 && fakeEntries().filter((entry) => entry.ev === "child-start").length === holdRuntimeChildren,
       [heldRuntime, heldPresence, heldAfterTimeout, verdict(heldOptions), verdict(heldCommand), updates().slice(holdRuntimeWrites)]);
     check("the post-timeout child loss also holds before any replacement child, turn or replay",
       fakeEntries().some((entry) => entry.ev === "diedPermissionAfterBound")
-      && fakeEntries().filter((entry) => entry.ev === "argv").length === holdRuntimeChildren
+      && holdRuntimeChildren > 0 && fakeEntries().filter((entry) => entry.ev === "child-start").length === holdRuntimeChildren
       && fakeTurns().length === holdRuntimeTurns && updates().length === holdRuntimeWrites + 1,
       fakeEntries().slice(-8));
     check("the recovery-required presence discloses no permission value",
@@ -785,7 +785,7 @@ try {
       fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] },
     });
     Object.assign(relaunchedEnv, { COTAL_LAUNCH_MATERIAL: relaunchedMaterial, COTAL_LIFECYCLE_UID: relaunchedUid });
-    const relaunchedChildrenAt = fakeEntries().filter((entry) => entry.ev === "argv").length;
+    const relaunchedChildrenAt = fakeEntries().filter((entry) => entry.ev === "child-start").length;
     host = spawn(tsx, [join(repo, "extensions/connector-codex/src/host-main.ts")], { cwd: work, env: relaunchedEnv, stdio: ["ignore", "pipe", "pipe"] });
     host.stdout?.on("data", (c) => hostOut.push(String(c)));
     host.stderr?.on("data", (c) => hostOut.push(String(c)));
@@ -801,7 +801,7 @@ try {
       if (verdict(relaunchedOptions) === "ok") break;
       if (verdict(relaunchedOptions) !== "unavailable/not-executed") break;
     }
-    const relaunchedPid = fakeEntries().filter((entry) => entry.ev === "argv").slice(relaunchedChildrenAt).at(-1)?.pid;
+    const relaunchedPid = fakeEntries().filter((entry) => entry.ev === "child-start").slice(relaunchedChildrenAt).at(-1)?.pid;
     const relaunchedMethods = fakeEntries().filter((entry) => entry.pid === relaunchedPid).map((entry) => entry.method);
     const heldRuntimeId = heldPresence?.runtime?.id;
     const relaunchedRuntimeId = relaunched?.runtime?.id;
@@ -822,7 +822,7 @@ try {
       earlyPending === 0, { pending: earlyPending });
     const earlyWrites = updates().length;
     const earlyTurns = fakeTurns().length;
-    const earlyChildren = fakeEntries().filter((entry) => entry.ev === "argv").length;
+    const earlyChildren = fakeEntries().filter((entry) => entry.ev === "child-start").length;
     writeFileSync(`${fakeLog}.die-permission`, "");
     const earlyHeld = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
     check("the pre-timeout permission command was acknowledged as unknown",
@@ -835,9 +835,9 @@ try {
     check("a real host also holds before the write timeout without a replacement child, turn or replay",
       earlyObserved && earlyPresence !== undefined
       && updates().length === earlyWrites + 1 && fakeTurns().length === earlyTurns
-      && fakeEntries().filter((entry) => entry.ev === "argv").length === earlyChildren,
+      && earlyChildren > 0 && fakeEntries().filter((entry) => entry.ev === "child-start").length === earlyChildren,
       { held: earlyObserved && earlyPresence !== undefined, permissionUpdates: updates().length - earlyWrites,
-        turns: fakeTurns().length - earlyTurns, childStarts: fakeEntries().filter((entry) => entry.ev === "argv").length - earlyChildren });
+        turns: fakeTurns().length - earlyTurns, childStarts: fakeEntries().filter((entry) => entry.ev === "child-start").length - earlyChildren });
     // A write Codex never answers (unknown, unsettled) is the option lane's, covered with a fake
     // dispatcher in smoke:option-lane.
 

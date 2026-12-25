@@ -34,7 +34,7 @@ const argv = process.argv.slice(2);
 const tokenFile = argv.includes("--ws-token-file") ? argv[argv.indexOf("--ws-token-file") + 1] : undefined;
 const expectedToken = tokenFile ? readFileSync(tokenFile, "utf8").trim() : undefined;
 const instance = process.pid;
-journal({ ev: "argv", pid: instance, argv });
+journal({ ev: "child-start", pid: instance });
 let sock;
 const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
 wss.on("listening", () => {
