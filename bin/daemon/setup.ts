@@ -15,12 +15,11 @@ import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
  * stay separate commands; this one does not absorb them.
  */
 import { lstatSync } from "node:fs";
-import { checkIdpUrl, codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, loginRecoveryCommand, resolveOnPath } from "@cotal-ai/workspace";
-import { fetchIdpJwt, IdpSessionRejectedError, listIdpAccounts, loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
+import { codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
+import { listIdpAccounts, normalizeIdpUrl } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { CHOOSE_ACCOUNT, loginBeforeInstall, loginFailure, loginFromCli, refuseSignInWithoutInput } from "./cli-login.js";
-import { connectCheck } from "./connect.js";
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { exchangeDesktopRequest } from "./desktop.js";
 import { reportWhileWaiting } from "./setup-wait.js";
@@ -92,9 +91,6 @@ interface SetupOptions extends InstallOptions {
   /** The device-code prompt, shown the way `cotal daemon login` shows it. */
   readonly onPrompt: (prompt: LoginPrompt) => void;
 }
-
-/** How long setup waits for a service's first word from an account host. One request to it ends sooner. */
-const ACCOUNT_HOST_ANSWER_MS = 30_000;
 
 /** Wait for the daemon to answer its endpoint after a start, so the steps below reach a live one. */
 async function waitForDaemon(opts: InstallOptions, seconds: number): Promise<void> {
@@ -376,9 +372,9 @@ function credentialsRemoved(r: LoginResult): void {
   throw new CommandFailure("partial", "OPERATION_PARTIAL", message, { remedy: `${remedy}, then run this setup again` });
 }
 
-export function listSavedSetupAccounts(dir: string) {
+export function listSavedSetupAccounts(dir: string, expired: "with-expired" | "unexpired" = "unexpired") {
   const now = Math.floor(Date.now() / 1000);
-  try { return listIdpAccounts(dir).filter(account => account.expiresAt > now); }
+  try { return listIdpAccounts(dir).filter(account => expired === "with-expired" || account.expiresAt > now); }
   catch {
     throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the local sign-in cache (idp-sessions.json) could not be read; no approval was requested", {
       native: { code: "LOCAL-STATE-ERROR" }, remedy: "inspect and restore the sign-in cache before retrying; its contents were not printed or replaced",
@@ -386,32 +382,14 @@ export function listSavedSetupAccounts(dir: string) {
   }
 }
 
-/** Whether this computer holds a sign-in at `idp` that the provider has not ended. A provider that is busy, failing or cannot
- *  be reached has not ended it, as in the account poll. Any other refusal, such as a 403, says neither that the sign-in ended
- *  nor that it works. Setup then stops before it installs, asks for no new approval and leaves the sign-in as it is. */
-async function savedSignInStands(opts: Pick<SetupOptions, "report"> & { idp: string }, sessionDir: string): Promise<boolean> {
-  const session = listSavedSetupAccounts(sessionDir).some(account => account.idp === opts.idp) ? loadIdpSession(sessionDir, opts.idp) : undefined;
-  if (!session) return false;
-  try { await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider", () => fetchIdpJwt(opts.idp, session.token)); }
-  catch (error) {
-    if (error instanceof IdpSessionRejectedError) return false;
-    const status = (error as { httpStatus?: number } | null)?.httpStatus;
-    if (status !== undefined && status >= 400 && status < 500) {
-      const replace = sessionDir === homeCotalDir() ? `. If it keeps refusing, sign in again with ${codeSpan(loginRecoveryCommand(opts.idp))} first` : "";
-      throw new CommandFailure("refused", "PERMISSION_DENIED", `the sign-in provider refused the saved sign-in with HTTP ${status}; no new approval was requested, the sign-in is kept and no service was installed`, { remedy: `run this setup again later${replace}` });
-    }
-  }
-  return true;
-}
-
-/** On a computer with no Cotal service, ask for the approval before installing one, so that a person who declines it is left
- *  without a service. `again` asks even with a saved sign-in. True when this signed in. */
-async function signInBeforeInstall(opts: Omit<SetupOptions, "space" | "waitSeconds"> & { idp: string }, again: boolean, steps: SetupStep[]): Promise<boolean> {
+/** On a computer with no Cotal service, ask for the approval before installing one, so a person who declines it is left
+ *  without a service. `needed` reads the sign-ins saved in a folder and says whether to ask. True when this signed in. */
+async function signInBeforeInstall(opts: Omit<SetupOptions, "space" | "waitSeconds"> & { idp: string }, needed: (sessionDir: string) => boolean, steps: SetupStep[]): Promise<boolean> {
   if (installedUnitForSetup(opts.paths, opts.daemonHome) !== undefined) return false;
   await refuseUnsupervisedDaemon(opts);
   planInstall(opts.paths, opts.daemonHome);
   const sessionDir = opts.daemonHome ?? homeCotalDir();
-  if (!again && await savedSignInStands(opts, sessionDir)) return false;
+  if (!needed(sessionDir)) return false;
   const signed = await loginBeforeInstall(opts, sessionDir);
   if (signed.outcome === "failed") throw loginFailure(signed);
   credentialsRemoved(signed);
@@ -429,7 +407,8 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
     steps.push(step);
     opts.report(`sign-in: ${detail}`, step);
   };
-  const signedHere = !opts.existingSignInOnly && await signInBeforeInstall(opts, opts.discoveryPins !== undefined, steps);
+  const signedHere = !opts.existingSignInOnly && await signInBeforeInstall(opts,
+    dir => opts.discoveryPins !== undefined || !listSavedSetupAccounts(dir).some(account => account.idp === opts.idp), steps);
   const { unit, activeVersion, restartedForVersion } = await ensureInstalled(opts, steps);
   const effectiveOpts = activeVersion === opts.version ? opts : { ...opts, version: activeVersion };
   const beforeRefresh = await queryDaemon(effectiveOpts);
@@ -477,22 +456,23 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
   }
 }
 
-/** Refuse a sign-in at `idp` when the space records another provider. A remote space's bundle can record an
- *  address that no sign-in accepts, and then only registering the space again helps. */
-function refuseOtherProvider(opts: SetupOptions, idp: string, provider: string): void {
-  if (idp === provider) return;
-  const usable = checkIdpUrl(provider).ok;
-  if (usable && normalizeIdpUrl(idp) === normalizeIdpUrl(provider)) return;
-  throw new CommandFailure("refused", "USAGE_INVALID", "--idp does not match the space's pinned sign-in provider; no sign-in was started and nothing was registered", {
-    remedy: usable
-      ? `run ${codeSpan(daemonCommandCopy("setup", opts.daemonHome, [["--space", opts.space], ["--idp", provider], ...(opts.noManager ? ["--no-manager" as const] : [])]))}`
-      : "the recorded provider is not an address a sign-in can use, so register the space again with a corrected bundle",
-    native: { code: "IDP_MISMATCH" },
-  });
+/** {@link signInBeforeInstall} for one space, when no sign-in at `idp` is saved here. The service still checks a saved one,
+ *  also after its recorded expiry, and still refuses a space that is recorded with another provider. */
+async function signInForSpace(opts: SetupOptions & { idp: string }, recorded: string | undefined, steps: SetupStep[]): Promise<boolean> {
+  const sameProvider = (url: string) => {
+    try { return normalizeIdpUrl(url) === normalizeIdpUrl(opts.idp); }
+    catch { return false; } // the bundle of a remote space can record an address no sign-in accepts
+  };
+  if (recorded !== undefined && !sameProvider(recorded)) return false;
+  stopIfCancelled(opts.signal);
+  // The look for the service refuses while a service change is unfinished, so finish one first.
+  await resumeInterruptedServiceChange(opts.paths, opts.daemonHome);
+  return signInBeforeInstall(opts, dir => !listSavedSetupAccounts(dir, "with-expired").some(account => sameProvider(account.idp)), steps);
 }
 
-/** Sign in when needed. Keep a failed prerequisite for the independent Manager's service report. */
-async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<RegisterResult | undefined> {
+/** Sign in when needed. Keep a failed prerequisite for the independent Manager's service report. After a sign-in in this
+ *  run, `signedHere`, only the check is left. */
+async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], signedHere: boolean): Promise<RegisterResult | undefined> {
   const check = await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider",
     () => connectCheckViaDaemon({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, space: opts.space }));
   if (!check.ok) throw new CommandFailure("refused", "USAGE_INVALID", `the daemon refused the connection check: ${check.code} ${check.message}`, { native: { code: check.code } });
@@ -510,6 +490,7 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<R
     // Service-only setup cannot proceed past a failed check. Use the registration refusal
     // mapping without sending a registration request or claiming a successful sign-in.
     if (prerequisite && opts.noManager) registrationResult(opts, steps, prerequisite);
+    if (signedHere) return prerequisite;
     // These outcomes occur only after connect-check has validated the daemon's provider session.
     const signedIn = hostingPrerequisite(check.result.outcome);
     steps.push({ step: "sign-in", outcome: signedIn ? "already-signed-in" : "not-needed-here", detail: `the connection check answered ${check.result.outcome}` });
@@ -530,7 +511,12 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<R
   if (provider === undefined) {
     throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon did not identify the space's sign-in provider; no sign-in was started and nothing was registered");
   }
-  refuseOtherProvider(opts, opts.idp, provider);
+  if (normalizeIdpUrl(opts.idp) !== normalizeIdpUrl(provider)) {
+    throw new CommandFailure("refused", "USAGE_INVALID", "--idp does not match the space's pinned sign-in provider; no sign-in was started and nothing was registered", {
+      remedy: `run ${codeSpan(daemonCommandCopy("setup", opts.daemonHome, [["--space", opts.space], ["--idp", provider], ...(opts.noManager ? ["--no-manager" as const] : [])]))}`,
+      native: { code: "IDP_MISMATCH" },
+    });
+  }
   refuseSignInWithoutInput();
   opts.report("sign-in: approve this machine on another device", { step: "sign-in", outcome: "running", detail: "approve this machine on another device" });
   const reply = await loginFromCli({
@@ -632,47 +618,6 @@ export function managerNotAnswering(manager: HostedManager, unit: string, space:
   });
 }
 
-/** Refuse `--no-manager` where an account manages this computer, or where its host has not said so. A service that
- *  just started has not heard from the host yet, so wait for that first answer. A host that failed to answer is not
- *  waited for: the service asks it again on its own schedule. */
-async function refuseAccountHost(opts: SetupOptions): Promise<void> {
-  const deadline = Date.now() + ACCOUNT_HOST_ANSWER_MS;
-  for (;;) {
-    const status = await queryDaemon(opts);
-    if (!status.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon could not check whether an account manages this computer");
-    const account = status.result.account;
-    const accounts = account?.accounts ?? (account ? [account] : []);
-    if (accounts.some(row => row.hostSupport === "supported")) {
-      throw new CommandFailure("refused", "UNSUPPORTED", "an account manages this computer's spaces from the dashboard; --no-manager applies only to per-space hosts", {
-        remedy: "manage this computer's spaces from the account dashboard, or use --no-manager on a per-space host",
-      });
-    }
-    const listed = account?.sessions ?? accounts;
-    const missing = signedInMachineAccounts(opts.daemonHome ?? homeCotalDir()).some(saved => !listed.some(row => row.idpUrl === saved.idpUrl));
-    const unknown = accounts.filter(row => row.hostSupport === "unknown");
-    if (!missing && !unknown.length) return;
-    const pending = missing || unknown.some(row => row.mode === "account" && row.cloud === undefined && row.message === undefined);
-    if (!pending || Date.now() >= deadline) {
-      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the account host has not confirmed whether it manages this computer; check daemon status and retry before using --no-manager");
-    }
-    await pause(250, opts.signal);
-  }
-}
-
-/** {@link signInBeforeInstall} for one space: refuse first what an approval cannot change. */
-async function signInForSpace(opts: SetupOptions & { idp: string }, entry: ReturnType<typeof findMesh>, steps: SetupStep[]): Promise<boolean> {
-  // The look for the service refuses while a service change is unfinished, so finish one first.
-  await resumeInterruptedServiceChange(opts.paths, opts.daemonHome);
-  if (installedUnitForSetup(opts.paths, opts.daemonHome) !== undefined) return false;
-  if (opts.noManager && !entry) {
-    // Only the Manager's setup discovers a space. This check reads local records.
-    const check = await connectCheck(opts.space, opts.daemonHome);
-    if (check.outcome !== "ready-to-register") registrationResult(opts, steps, check);
-  }
-  if (entry?.userAuth) refuseOtherProvider(opts, opts.idp, entry.userAuth.idp.url);
-  return signInBeforeInstall(opts, false, steps);
-}
-
 /** Run setup through an answering Manager, or a connected machine service with the opt-out. */
 export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   // As in connect-check, a stopped local stack is recorded as prepared, not registered.
@@ -683,7 +628,9 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   }
   const steps: SetupStep[] = [];
   const step = <T>(run: () => Promise<T>) => { stopIfCancelled(opts.signal); return run(); };
-  let signedInHere = opts.idp !== undefined && await signInForSpace({ ...opts, idp: opts.idp }, entry, steps);
+  // With --no-manager the service comes first: a sign-in saved before its start leaves the account host's answer open.
+  const signedHere = opts.idp !== undefined && !opts.noManager && await signInForSpace({ ...opts, idp: opts.idp }, entry?.userAuth?.idp.url, steps);
+  let discoveredSignIn = false;
   const { unit, activeVersion } = await ensureInstalled(opts, steps);
   const effectiveOpts = activeVersion === opts.version ? opts : { ...opts, version: activeVersion };
   if (opts.discoveryPins) {
@@ -705,7 +652,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
         throw new CommandFailure("refused", "UNSUPPORTED", NON_USER_AUTH_MESSAGE, { remedy: NON_USER_AUTH_REMEDY, native: { code: "NOT_USER_AUTH" } });
       }
     }
-    if (!hasSpace() && opts.idp && !signedInToProvider()) {
+    if (!hasSpace() && opts.idp && !signedHere && !signedInToProvider()) {
       refuseSignInWithoutInput();
       opts.report("sign-in: approve this machine on another device", { step: "sign-in", outcome: "running", detail: "approve this machine on another device" });
       const signed = await loginFromCli({ ...opts, idp: opts.idp });
@@ -719,7 +666,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       credentialsRemoved(signed.result);
       steps.push({ step: "sign-in", outcome: "signed-in", detail: `signed in as ${signed.result.label || signed.result.sub}` });
       opts.report(`sign-in: signed in as ${signed.result.label || signed.result.sub}`, steps.at(-1));
-      signedInHere = true;
+      discoveredSignIn = true;
       discovered = await exchangeDesktopRequest(opts, { op: "spaces", refresh: true });
     }
     if (!hasSpace()) {
@@ -733,8 +680,20 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     steps.push({ step: "discover", outcome: "registered", detail: "the daemon discovered the requested space" });
     opts.report("discover: the requested space is registered on this machine", steps.at(-1));
   }
-  if (opts.noManager) await refuseAccountHost(opts);
-  const prerequisite = signedInHere ? undefined : await step(() => ensureSignedIn(opts, steps));
+  if (opts.noManager) {
+    const status = await queryDaemon(opts);
+    if (!status.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon could not check whether an account manages this computer");
+    const accounts = status.result.account?.accounts ?? (status.result.account ? [status.result.account] : []);
+    if (accounts.some(account => account.hostSupport === "unknown")) {
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the account host has not confirmed whether it manages this computer; check daemon status and retry before using --no-manager");
+    }
+    if (accounts.some(account => account.hostSupport === "supported")) {
+      throw new CommandFailure("refused", "UNSUPPORTED", "an account manages this computer's spaces from the dashboard; --no-manager applies only to per-space hosts", {
+        remedy: "manage this computer's spaces from the account dashboard, or use --no-manager on a per-space host",
+      });
+    }
+  }
+  const prerequisite = discoveredSignIn ? undefined : await step(() => ensureSignedIn(opts, steps, signedHere));
   if (!opts.noManager) {
     opts.report("connect: checking this computer and turning on the space", { step: "connect", outcome: "running", detail: "Checking this computer and turning on the space." });
     const intent = await step(() => exchangeDesktopRequest(opts, { op: "space-intent", space: opts.space, enabled: true }));

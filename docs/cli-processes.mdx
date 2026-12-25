@@ -968,11 +968,11 @@ For a first install with `--daemon-home`, create the directory with mode 0700 fi
 Connect this computer to Cotal Cloud with `cotal daemon setup --cloud`, or use
 `cotal daemon setup --idp <url>` for another host. With no known provider, bare
 `cotal daemon setup` selects Cotal Cloud in a terminal or a pipe and prints how to choose another host. `--no-browser` keeps approval in the terminal.
-When no daemon service is installed, account setup and `daemon setup --space <s> --idp <url>` wait for
-any required device approval before they install or start the service. They ask for one when no sign-in
-is saved, or when the provider has ended the saved one. If it refuses the saved one for another reason,
-such as HTTP 403, setup stops with `PERMISSION_DENIED`, keeps the sign-in and installs nothing.
-Cancelled or expired approval leaves no new service, and you can run the same command again. With `--no-input`, setup uses a saved sign-in. If a
+When no daemon service is installed, account setup without `--space` waits for any required device
+approval before it installs or starts the service. `cotal daemon setup --space <s> --idp <url>` does
+the same when no sign-in at that provider is saved on this computer. Cancelled or expired approval
+then leaves no new service, and you can run the same command again. With `--no-manager`, setup
+installs the service before it asks for an approval. With `--no-input`, setup uses a saved sign-in. If a
 person must approve one, `daemon setup` and `daemon login` refuse with `AUTH_REQUIRED` before they
 ask the provider. Account setup keeps an existing service and
 registers the computer with your account without turning on a space. If sign-in fails, account
@@ -1421,12 +1421,9 @@ registered Manager at `manager.instanceId`, its `manager` status and the separat
 The human report prints `Manager instance: <id>` and the machine-service connection state using
 the same words as `service-status`. A space without machine-service endpoints reports `unsupported`
 while the sign-in step retains the session check's result.
-With `--no-manager`, a failed connection prerequisite stops setup before registration.
-An unregistered space must be added first, and setup refuses it before any sign-in. The check for
-service endpoints needs a sign-in, so a space without them refuses as unsupported after it.
+With `--no-manager`, a failed connection prerequisite stops setup before sign-in or registration.
+An unregistered space must be added first, and a space without service endpoints refuses as unsupported.
 Setup reports that check's refusal without repeating it through registration.
-`--no-manager` applies only where no account manages the computer. Right after the service starts,
-setup waits up to 30 seconds for the account host to say which applies, and refuses while it has not.
 Progress goes to stderr in every presentation, including `--json`, which writes one document on
 stdout. With `--no-manager`, the connect stage reports its final state even when it connects on the
 first attempt or `--wait 0` stops at pending approval. When approval arrives during a wait, the final

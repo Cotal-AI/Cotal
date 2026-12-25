@@ -358,7 +358,7 @@ async function daemonAccountChoice(args: ParsedArgs) {
   const idp = args.values.idp;
   if (typeof idp === "string" && isDiscoveryName(idp)) {
     const discoveryPins = await resolveDiscoveryLogin(idp);
-    return { url: normalizeIdpUrl(discoveryPins.url), discoveryPins };
+    return { url: discoveryPins.url, discoveryPins };
   }
   if (typeof idp === "string") {
     try { return { url: normalizeIdpUrl(cloudAuthUrl(idp)) }; }

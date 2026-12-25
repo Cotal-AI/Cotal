@@ -57,6 +57,8 @@ export async function loginFromCli(opts: LoginOptions) {
 export async function loginBeforeInstall({ signal: stop, ...opts }: LoginOptions, sessionDir: string) {
   refuseSignInWithoutInput();
   return withLoginSignals(async signal => {
+    const abandoned = () => new CommandFailure("refused", "USAGE_INVALID", "stopped before the approval prompt; no sign-in was saved", { selfContained: true, native: { code: "ABANDONED" } });
+    if (signal.aborted) throw abandoned();
     const login = createLoginCoordinator({ sessionDir });
     let prompted = false;
     const cancel = () => { void login.close(); };
@@ -64,9 +66,7 @@ export async function loginBeforeInstall({ signal: stop, ...opts }: LoginOptions
     signal.addEventListener("abort", cancel, { once: true });
     try {
       const result = await attempt.settled;
-      if (result.outcome === "cancelled" && !prompted) {
-        throw new CommandFailure("refused", "USAGE_INVALID", "stopped before the approval prompt; no sign-in was saved", { selfContained: true, native: { code: "ABANDONED" } });
-      }
+      if (result.outcome === "cancelled" && !prompted) throw abandoned();
       return completedLogin(result);
     }
     finally { signal.removeEventListener("abort", cancel); }
