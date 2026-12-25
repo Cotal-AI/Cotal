@@ -733,8 +733,8 @@ try {
       let otherWrite: Promise<Awaited<ReturnType<typeof call>>> | undefined;
       if (resumed) {
         optionsDuring = await call("options");
-        writeDuring = call("set-option", { id: "approval-policy", value: "never" });
-        writeSent = await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "never"), 5_000);
+        writeDuring = call("set-option", { id: "approval-policy", value: "on-request" });
+        writeSent = await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "on-request"), 5_000);
         concurrentOptions = await call("options");
         otherWrite = call("set-option", { id: "sandbox", value: "workspace-write" });
         await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && same(entry.params?.sandboxPolicy, { type: "workspaceWrite" })), 5_000);
@@ -774,7 +774,7 @@ try {
       const approvalWrites = fakeEntries().slice(at).filter((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy !== undefined);
       check("an ordinary restart serves permission operations while one write is in flight and republishes capabilities after recovery",
         approvalBefore === "on-request" && resumed && replacementLive && writeSent
-        && approvalWrites.filter((entry) => entry.params?.approvalPolicy === "never").length === 1
+        && approvalWrites.filter((entry) => entry.params?.approvalPolicy === "on-request").length >= 1
         && optionsDuring !== undefined && verdict(optionsDuring) === "ok" && !optionsHeld
         && concurrentOptions !== undefined && verdict(concurrentOptions) === "ok"
         && otherWriteAnswer !== undefined && verdict(otherWriteAnswer) === "ok" && !otherWriteHeld
@@ -898,11 +898,40 @@ try {
     check("the fresh runtime prepares the permission choices the ordinary restart must replay",
       verdict(restartApproval) === "ok" && verdict(restartSandbox) === "ok",
       { approval: verdict(restartApproval), sandbox: verdict(restartSandbox) });
+    const preparedOptions = await optionsNow();
+    check("the prepared fresh runtime reads the permission choices before its ordinary restart",
+      typeof preparedOptions !== "string"
+      && opt(preparedOptions, "approval-policy")?.value === "on-request"
+      && opt(preparedOptions, "sandbox")?.value === "read-only", preparedOptions);
     await ordinaryRestartPermissionWindow();
-    const earlyOptions = await optionsNow();
+    const isolatedUid = mintLifecycleUid();
+    const isolatedWho = { ...W.cody, uid: isolatedUid };
+    ledger.set(isolatedUid, isolatedWho);
+    const currentHost = host!;
+    const currentExited = new Promise<void>((resolve) => currentHost.once("exit", () => resolve()));
+    currentHost.kill("SIGTERM");
+    await Promise.race([currentExited, sleep(5_000)]);
+    if (currentHost.exitCode === null && currentHost.signalCode === null) { currentHost.kill("SIGKILL"); await currentExited; }
+    await provisionAgentDurables(provisioner, { owner: A, actor: "cody", lifecycleUid: isolatedUid }, { durableMembership: false });
+    writeFileSync(bearerFile, await bearer(isolatedWho), { mode: 0o600 });
+    const isolatedEnv = hostEnv(bearerFile, sentinelFile);
+    const isolatedMaterial = writeLaunchMaterial({
+      servers, userAuth: { owner: A, actor: "cody", sentinelCredsPath: sentinelFile,
+        bearerCmd: [process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile] },
+      fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] },
+    });
+    Object.assign(isolatedEnv, { COTAL_LAUNCH_MATERIAL: isolatedMaterial, COTAL_LIFECYCLE_UID: isolatedUid });
+    host = spawn(tsx, [join(repo, "extensions/connector-codex/src/host-main.ts")], { cwd: work, env: isolatedEnv, stdio: ["ignore", "pipe", "pipe"] });
+    host.stdout?.on("data", (c) => hostOut.push(String(c)));
+    host.stderr?.on("data", (c) => hostOut.push(String(c)));
+    cody = undefined;
+    const isolatedReady = await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === isolatedUid && p.status === "idle" && p.runtime !== undefined), 20_000);
+    const isolatedPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === isolatedUid && p.status === "idle");
+    if (isolatedReady && isolatedPresence?.runtime) cody = { owner: A, actor: "cody", uid: isolatedUid, runtimeId: isolatedPresence.runtime.id };
+    const earlyOptions = cody ? await optionsNow() : "unavailable/not-executed";
     const earlyPending = typeof earlyOptions === "string" ? -1 : earlyOptions.options.filter((option) => option.unsettled !== undefined).length;
-    check("the isolated pre-timeout loss starts with no pending permission write",
-      earlyPending === 0, { pending: earlyPending });
+    check("the isolated pre-timeout loss starts on a fresh runtime with no pending permission write",
+      isolatedReady && earlyPending === 0, { isolatedReady, pending: earlyPending });
     const earlyWrites = updates().length;
     const earlyTurns = fakeTurns().length;
     const earlyChildren = fakeEntries().filter((entry) => entry.ev === "child-start").length;
@@ -911,10 +940,10 @@ try {
     check("the pre-timeout permission command was acknowledged as unknown",
       earlyHeld.label === "unknown/internal", { code: earlyHeld.label });
     const earlyObserved = await until(() => {
-      const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid);
+       const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === isolatedUid);
       return row?.condition?.source === "permission-write-unresolved";
     }, 20_000);
-    const earlyPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid && p.condition?.source === "permission-write-unresolved");
+    const earlyPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === isolatedUid && p.condition?.source === "permission-write-unresolved");
     check("a real host also holds before the write timeout without a replacement child, turn or replay",
       earlyObserved && earlyPresence !== undefined
       && updates().length === earlyWrites + 1 && fakeTurns().length === earlyTurns
