@@ -4,8 +4,8 @@
  * in its place. These cells run real npm against a small registry on this computer: the connector
  * gets the SDK without the program, npm does not ask the registry for the program, and another
  * package that needs the same SDK still gets it, whichever of the two is installed last. The empty
- * package itself has to be on disk where the lock says, in a new folder, on a repeat and over a
- * program that was there before.
+ * package itself has to be on disk where the lock says, in a new folder, on a repeat, over a program
+ * that was there before, after its archive was damaged and in a folder named by a relative path.
  * Broker-free, no public registry. Run: pnpm smoke:unused-programs
  */
 import { execFile } from "node:child_process";
@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
@@ -52,8 +52,9 @@ const registry = createServer((request, response) => {
 
 try {
   await new Promise<void>((done) => registry.listen(0, "127.0.0.1", done));
+  let cache = join(root, "cache");
   const npm = (cwd: string, ...args: string[]) => run("npm", [...args, `--registry=http://127.0.0.1:${(registry.address() as AddressInfo).port}/`,
-    `--cache=${join(root, "cache")}`, `--userconfig=${join(root, "none")}`, "--no-audit", "--no-fund", "--update-notifier=false"], { cwd, env, shell: windows });
+    `--cache=${cache}`, `--userconfig=${join(root, "none")}`, "--no-audit", "--no-fund", "--update-notifier=false"], { cwd, env, shell: windows });
   const source = (manifest: Manifest) => {
     const dir = join(root, "src", manifest.name.replace("/", "_"));
     mkdirSync(dir, { recursive: true });
@@ -135,6 +136,26 @@ try {
     check(`${what} has the SDK and the empty package, and asks for no program`,
       sdkOfConnector() && locked().length === 1 && emptyPackages().length === 1 && askedForPrograms().length === 0, { locked: locked(), asked: askedForPrograms() });
   }
+
+  const archive = join(prefix, "unused-program.tgz"), whole = readFileSync(archive);
+  for (const [what, bytes] of [["cut short", whole.subarray(0, 40)], ["empty", Buffer.alloc(0)]] as const) {
+    writeFileSync(archive, bytes);
+    rmSync(join(prefix, "node_modules"), { recursive: true });
+    cache = join(root, `cache ${what}`); // npm keeps a copy of an archive it installed before
+    leaveOutUnusedPrograms(prefix);
+    const failure = await install(connectorDir).then(() => undefined, (error: Error) => error.message.slice(-600));
+    check(`an archive that was left ${what} is written again, and the install has the empty package`,
+      failure === undefined && readFileSync(archive).equals(whole) && emptyPackages().length === 1, failure ?? locked());
+  }
+
+  const cwd = process.cwd();
+  process.chdir(root);
+  try { leaveOutUnusedPrograms(relative(root, prefix)); } finally { process.chdir(cwd); }
+  const named = Object.values((JSON.parse(readFileSync(join(prefix, "package.json"), "utf8")) as { overrides: Record<string, Record<string, string>> }).overrides[CONNECTOR]!);
+  await install(source({ name: "local-extension", version: "1.0.0" }));
+  const relativeFailure = await npm(prefix, "remove", "--install-links", "--include=optional", "--legacy-peer-deps", "local-extension").then(() => undefined, (error: Error) => error.message.slice(-600));
+  check("a prefix given by a relative path still names the archive by its full path, and npm finds it",
+    named.length > 0 && named.every((spec) => spec === `file:${archive}`) && relativeFailure === undefined && emptyPackages().length === 1, { named: named.slice(0, 1), failure: relativeFailure });
 } finally {
   registry.close();
   rmSync(root, { recursive: true, force: true });

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 
 const CLAUDE_CONNECTOR = "@cotal-ai/connector-claude-code";
@@ -22,7 +22,8 @@ export function withoutUnusedPrograms(overrides: Readonly<Record<string, unknown
   } };
 }
 
-/** An npm package archive: a tar with one short `package/package.json`. */
+/** An npm package archive: a tar with one short `package/package.json`. Stored and not compressed, so every Node writes
+ *  the same bytes, which npm's lock file records. */
 function emptyPackage(): Buffer {
   const manifest = Buffer.from(JSON.stringify({ name: "cotal-unused-program", version: "0.0.0", private: true }));
   const entry = Buffer.alloc(4 * 512); // the header, one block of content and the two empty blocks that end a tar
@@ -34,18 +35,18 @@ function emptyPackage(): Buffer {
   field(257, "ustar\u000000");
   field(148, entry.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, "0") + "\0");
   manifest.copy(entry, 512);
-  return gzipSync(entry);
+  return gzipSync(entry, { level: 0 });
 }
 
 /** Write those overrides and the empty package into an npm prefix before npm changes it. The caller owns the prefix.
  *  The overrides name the archive by its full path: npm looks for a relative one in the folder of the SDK when the SDK
- *  was installed before. */
+ *  was installed before. An archive that a stopped run left incomplete is written again. */
 export function leaveOutUnusedPrograms(prefix: string): void {
   const path = join(prefix, "package.json");
   if (!existsSync(path)) return;
   const manifest = JSON.parse(readFileSync(path, "utf8")) as { overrides?: Record<string, unknown> };
-  const empty = join(prefix, EMPTY_PACKAGE);
+  const empty = resolve(prefix, EMPTY_PACKAGE), archive = emptyPackage();
+  if (!existsSync(empty) || !readFileSync(empty).equals(archive)) writeFileSync(empty, archive);
   const overrides = withoutUnusedPrograms(manifest.overrides ?? {}, empty);
   if (JSON.stringify(overrides) !== JSON.stringify(manifest.overrides)) writeFileSync(path, JSON.stringify({ ...manifest, overrides }, null, 2) + "\n");
-  if (!existsSync(empty)) writeFileSync(empty, emptyPackage());
 }

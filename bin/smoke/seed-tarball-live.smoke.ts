@@ -1044,7 +1044,7 @@ try {
   });
   const present = replaced.filter(({ onDisk }) => onDisk !== undefined);
   check(`the lock names the empty package ${replaced.length} times, ${present.length} of them are on disk, and no other package is there`,
-    replaced.length > 0 && present.every(({ onDisk }) => onDisk === "cotal-unused-program"), replaced);
+    present.length > 0 && present.every(({ onDisk }) => onDisk === "cotal-unused-program"), replaced);
   const readerDir = join(base, "saved-sessions");
   mkdirSync(readerDir);
   const reader = spawnSync(process.execPath, [join(prefixNow(), "node_modules", "@cotal-ai", "connector-claude-code", "dist", "saved-session-reader.mjs"), realpathSync(readerDir), "1"],
