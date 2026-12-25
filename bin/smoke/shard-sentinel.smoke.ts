@@ -42,7 +42,7 @@ const fixtureFiles: Record<string, string> = {
     `writeFileSync(process.env.FIXTURE_USER_FILE, process.env.FIXTURE_USER_TEXT);\nconsole.log(${JSON.stringify(SENTINEL)});\n`,
 };
 
-function runShippedShard(scripts: Record<string, string>, extraArgs: string[] = [], extraEnv: NodeJS.ProcessEnv = {}) {
+function runShippedShard(scripts: Record<string, string>, extraArgs: string[] = [], extraEnv: NodeJS.ProcessEnv = {}, position = ["0", "1"]) {
   const dir = mkdtempSync(join(tmpdir(), "cotal-shard-sentinel-"));
   try {
     const names = Object.keys(scripts);
@@ -52,7 +52,7 @@ function runShippedShard(scripts: Record<string, string>, extraArgs: string[] = 
     writeFileSync(listPath, `${names.join("\n")}\n`);
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
-    const r = spawnSync(process.execPath, [SHARD, "0", "1", ...extraArgs], {
+    const r = spawnSync(process.execPath, [SHARD, ...position, ...extraArgs], {
       cwd: dir,
       env: { ...env, ...extraEnv, COTAL_CI_SUITES: listPath },
       encoding: "utf8",
@@ -133,6 +133,9 @@ check(
   green.out.slice(-400),
 );
 check("the green banner names cells, not only suites", /3 cells/.test(green.out), green.out.slice(-300));
+
+const noSuite = runShippedShard({ "smoke:with-cells": `node -e ${JSON.stringify(`console.log(${JSON.stringify(SENTINEL)})`)}` }, [], {}, ["1", "2"]);
+check("a shard the list leaves without a suite is refused", !noSuite.timedOut && noSuite.status === 2 && /shard 1\/2 of .* has no suite/.test(noSuite.out), noSuite.out.slice(-300));
 
 // The user-folder guard, through the shipped runner. A suite that writes the OS user's Cotal folder
 // fails by name; the control leaves an existing entry as it found it and passes. The runner watches
@@ -414,7 +417,7 @@ try {
 }
 check("serial and pooled runners refuse a deferred post-tally assertion and certify its awaited control", finalityHeld, finality);
 
-const EXPECTED = 78;
+const EXPECTED = 79;
   check(
     `every cell ran - ${EXPECTED} before this sentinel cell, so a cell that stops existing is not mistaken for one that passed`,
     passed() + failed() === EXPECTED,

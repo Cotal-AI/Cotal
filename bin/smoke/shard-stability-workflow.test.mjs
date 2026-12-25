@@ -20,7 +20,7 @@ for (const key of ['BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS']) delete env[key];
 const registry = Array.from({ length: 24 }, (_, i) => `smoke:topology-${i}`).join('\n') + '\n';
 const withCondition = condition => workflow.replace(header,
   `  smoke:\n${condition === null ? '' : `    if: ${condition}\n`}`);
-const run = (baseWorkflow, headWorkflow, headRegistry = registry) => {
+const run = (baseWorkflow, headWorkflow, headRegistry = registry, { baseHosted, headHosted, headCosts } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'shard-workflow-regression-'));
   const git = (...args) => execFileSync('git', ['--no-replace-objects', ...args],
     { cwd: root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -31,7 +31,8 @@ const run = (baseWorkflow, headWorkflow, headRegistry = registry) => {
     write('.github/workflows/ci.yml', baseWorkflow);
     write('bin/smoke/verify-shard-inputs.sh', verifier);
     write('bin/smoke/ci-suites.txt', registry);
-    write('bin/smoke/ci-suite-costs.json', '{"count":4,"suites":{}}\n');
+    write('bin/smoke/ci-suite-costs.json', '{"count":2,"suites":{}}\n');
+    if (baseHosted) write('bin/smoke/hosted-suites.txt', baseHosted);
     git('init', '-q');
     git('add', '.');
     git('-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Topology control',
@@ -39,6 +40,8 @@ const run = (baseWorkflow, headWorkflow, headRegistry = registry) => {
     const base = git('rev-parse', 'HEAD');
     write('.github/workflows/ci.yml', headWorkflow);
     write('bin/smoke/ci-suites.txt', headRegistry);
+    if (headHosted) write('bin/smoke/hosted-suites.txt', headHosted);
+    if (headCosts) write('bin/smoke/ci-suite-costs.json', headCosts);
     git('add', '.');
     git('-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Topology control',
       '-c', 'user.email=topology-control@example.invalid', 'commit', '--allow-empty', '-qm', 'test: head topology');
@@ -72,6 +75,25 @@ test('the shipped detector still detects a real index move with the manual exclu
   const result = run(workflow, workflow, changed);
   expect(result, 1, 'RESHARD');
   assert.match(result.output, /frozen legacy suites CHANGING INDEX: 2 of 24 examined/);
+});
+test('the shipped detector grades the hosted list, which is what the smoke job divides', () => {
+  const list = names => names.map(name => `smoke:topology-${name}`).join('\n') + '\n';
+  const baseHosted = list([0, 1, 2, 3, 4, 5]);
+  const hosted = (headHosted, headCosts) => run(workflow, workflow, registry, { baseHosted, headHosted, headCosts });
+  expect(hosted(baseHosted), 0, 'STABLE');
+  const appended = hosted(list([0, 1, 2, 3, 4, 5, 6]));
+  expect(appended, 0, 'STABLE');
+  assert.match(appended.output, /new suites run on: smoke:topology-6 -> shard 0/);
+  const inserted = hosted(list([0, 1, 6, 2, 3, 4, 5]));
+  expect(inserted, 1, 'RESHARD');
+  assert.match(inserted.output, /pre-existing suites CHANGING SHARD: 4 of 6/);
+  const gutted = hosted(list([0]));
+  expect(gutted, 1, 'RESHARD');
+  assert.match(gutted.output, /suites the smoke job runs: 6 -> 1 · added 0 · removed 5/);
+  const pinned = hosted(baseHosted, '{"count":2,"suites":{"smoke:topology-2":{"seconds":1,"shard":1}}}\n');
+  expect(pinned, 0, 'REBALANCED');
+  assert.match(pinned.output, /REBALANCED smoke:topology-2: shard 0 -> 1/);
+  expect(run(workflow, workflow, registry, { headHosted: baseHosted }), 1, 'RESHARD');
 });
 test('the shipped detector refuses unsupported smoke job conditions instead of inventing topology', () => {
   for (const condition of ['${{ false }}', '${{ true }}',

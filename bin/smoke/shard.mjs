@@ -72,6 +72,7 @@ const fragments = listPath === CI_SUITES_PATH ? readCiSuiteFragments() : [];
 const all = [...legacy, ...fragments].map((s) => `pnpm ${s}`);
 if (all.length === 0) { console.error(`no suites in ${listPath}`); process.exit(2); }
 const mine = suitesForShard(legacy, fragments, shard, count).map((s) => `pnpm ${s}`);
+if (mine.length === 0) { console.error(`shard ${shard}/${count} of ${listPath} has no suite`); process.exit(2); }
 // Keep inventory and shard assignments stable while honoring the repository's no-mutation policy.
 // These infrastructure suites can invoke mutation-proof transitively, even without its workflow.
 const mutationExcluded = mine.filter((cmd) => /^pnpm smoke:mutation(?:-|$)/.test(cmd));

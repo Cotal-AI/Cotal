@@ -58,13 +58,15 @@ cases against isolated manifests without executing the audited scripts.
 
 ## Shard assignment
 
-`ci-suite-costs.json` records each suite's measured CI duration and pins it to a shard. A suite
-with no entry keeps its old rule: its index in the frozen `ci-suites.txt`, or a hash of its name
-for a fragment. Pins apply only under the shard count the table records.
+The hosted `smoke` job divides `hosted-suites.txt` between its two shards. A suite's shard is its
+position in that list modulo two, so add a new suite at the end. `ci-suite-costs.json` can pin a
+suite to a shard and records its measured duration. Pins apply only under the shard count the table
+records.
 
 Once a suite is pinned, only an edit to the table moves it. A new suite has no cost yet, so it
-lands on its hash shard, and `pnpm check:shard-stability` names that shard and prints the measured
-minutes per shard.
+lands on the shard of its position. `pnpm check:shard-stability` names that shard and prints the
+measured minutes per shard. It fails when an edit moves a suite to the other shard or takes one off
+the list, so such a change is always a deliberate one.
 When the shards drift apart, download the latest smoke job logs and rebalance:
 
 ```bash
@@ -82,8 +84,8 @@ any move the table does not pin.
 The hosted `smoke` job runs only the suites in `hosted-suites.txt`: checks of the repository and suites
 that need a clean machine. The whole gate takes several hours on a hosted runner, so it runs on the test
 machines with `pnpm smoke:ci`. A new suite goes into `ci-suites.d/` as before. Add it to the hosted list
-too only when it is one of those two kinds. `pnpm smoke:ci-suites` checks that the gate has every suite
-of the hosted list.
+too, at its end, only when it is one of those two kinds. `pnpm smoke:ci-suites` checks that the gate has
+every suite of the hosted list.
 
 ## Pooled suites
 

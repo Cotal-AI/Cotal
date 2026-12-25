@@ -8,11 +8,11 @@ Do not append to `../ci-suites.txt`; that list is frozen to preserve its positio
 on the two committed blobs, which is how the required unit job reaches it. Deletions and
 comment edits stay legal.
 
-Fragment suites use a stable hash of the script name for sharding, so concurrent file additions and
-filename ordering cannot move another suite between runners. A suite pinned in
-`../ci-suite-costs.json` runs on its pinned shard instead; see `../README.md`.
+When the gate is divided into shards, a fragment suite uses a stable hash of the script name, so
+concurrent file additions and filename ordering cannot move another suite between runners. The hosted
+`smoke` job divides only the short list in `../hosted-suites.txt`; see `../README.md`.
 
 Run `pnpm smoke:ci-fragments`, `pnpm smoke:gate-inventory`, and
-`pnpm check:shard-stability <base-sha> <head-sha>`. The shard verifier compares the frozen
-positional list, fragment hash assignments and cost-table pins. CI also checks every committed
+`pnpm check:shard-stability <base-sha> <head-sha>`. That check compares the order of the frozen list,
+the suites of the gate and the shards of the hosted list. CI also checks both lists, every committed
 fragment blob and the cost table immediately before the shard runner starts.

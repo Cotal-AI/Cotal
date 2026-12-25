@@ -4,7 +4,8 @@
 # `smoke:ci-suites` checks, so leaving a suite off this list never leaves it untested.
 #
 # Two kinds belong here: checks of the repository itself, which start nothing, and suites that need a
-# machine Cotal was never installed on. Keep the job well inside its time limit.
+# machine Cotal was never installed on. Keep the job well inside its time limit. Add a new suite at the
+# end: its position decides its shard, and `check:shard-stability` fails when another suite moves.
 
 # The repository
 smoke:dist-freshness

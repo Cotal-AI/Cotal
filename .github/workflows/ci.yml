@@ -37,7 +37,7 @@ concurrency:
 # cancelling every job on a tenki-* label 0 to 5 seconds after start, with no successful Linux job
 # for over an hour, so every Linux job is back on GitHub-hosted runners. bin/smoke/verify-shard-inputs.sh
 # still accepts both runner homes, so a later move back is a label change only.
-# Same coverage as before, fanned across parallel jobs so wall-clock is the slowest job, not the sum:
+# Parallel jobs, so wall-clock is the slowest job, not the sum:
 #   • unit  — typecheck + build + unit tests + the broker-free view/pack checks (fast).
 #   • smoke — the suites in bin/smoke/hosted-suites.txt: checks of the repository, and suites that
 #             need a clean machine. The whole gate (smoke:ci) runs on the test machines, because one
@@ -60,7 +60,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          # The shard-stability check reads ci-suites.txt at the base commit, which a
+          # The shard-stability check reads the suite lists at the base commit, which a
           # depth-1 clone does not contain.
           fetch-depth: 0
       - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
@@ -69,7 +69,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # ci-suites.txt is round-robin `index % count`. Inserting a line mid-file moves every
+      # hosted-suites.txt is round-robin `index % count`. Inserting a line mid-file moves every
       # suite below it while membership, count, and duplicate checks stay green.
       - name: Smoke chain shard stability
         env:
@@ -159,7 +159,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          # ci-suites-freeze and shard-stability compare the suite lists with an earlier commit.
+          # ci-suites-freeze compares the frozen suite list with an earlier commit.
           fetch-depth: 0
       - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
         with:

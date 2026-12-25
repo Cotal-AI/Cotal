@@ -19,6 +19,11 @@
  *   smoke:artifact-store     idx 234 -> 232   shard 2 -> 0   (matched live CI)
  *   smoke:cross-path-dedup   idx 179 -> 177   shard 3 -> 1   (matched live CI)
  *
+ * WHAT IS COMPARED. The hosted smoke job divides `bin/smoke/hosted-suites.txt`, by position in the same
+ * way, so the shards and removals judged here are that list's. A commit from before the list divided
+ * the whole gate, `ci-suites.txt` and `ci-suites.d`. The gate now runs whole on the test machines, and
+ * its frozen order, additions and removals are still compared.
+ *
  * NOTE THE EVIDENCE CLASS: this static computation predicted a remote runner's observed
  * behaviour on two independent data points. The computation and runner logs are independent
  * evidence.
@@ -208,8 +213,8 @@ const shardCountFromWorkflow = (yml: string, requireCommittedInputs = true, requ
       [
         "      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6",
         "        with:",
-        // The shards need real history: egress-guard-differential resolves the egress
-        // classifier's predecessor commit, which a depth-1 clone does not reach.
+        // ci-suites-freeze compares the frozen list with an earlier commit, which a depth-1 clone does
+        // not hold.
         "          fetch-depth: 0",
       ],
       [
@@ -355,16 +360,17 @@ const readBlob = (sha: string, path: string): string => {
   }
 };
 
-const readRaw = (sha: string): string => readBlob(sha, "bin/smoke/ci-suites.txt");
+const GATE_LIST = "bin/smoke/ci-suites.txt", HOSTED_LIST = "bin/smoke/hosted-suites.txt";
+const readRaw = (sha: string): string => readBlob(sha, GATE_LIST);
 
-const read = (sha: string): string[] => {
-  const raw = readRaw(sha);
+const read = (sha: string, path = GATE_LIST): string[] => {
+  const raw = readBlob(sha, path);
   const list = raw
     .split("\n")
     .map((l) => l.trim())
     .filter((l) => l.length > 0 && !l.startsWith("#"));
   if (list.length === 0) {
-    verdict("ABORT", `chain at '${sha}' parsed to 0 suites; refusing to compare an empty chain`, 2);
+    verdict("ABORT", `${path} at '${sha}' parsed to 0 suites; refusing to compare an empty chain`, 2);
   }
   return list;
 };
@@ -518,19 +524,21 @@ const replaceRefRuntimeControl = (): boolean => {
   }
 };
 
-// A commit before the cost table existed pins nothing; any other unreadable table aborts.
-const costsAt = (sha: string): ShardCosts => {
-  const path = "bin/smoke/ci-suite-costs.json";
-  let listed: string;
+const isCommitted = (sha: string, path: string): boolean => {
   try {
-    listed = execFileSync("git", ["--no-replace-objects", "ls-tree", "--name-only", sha, "--", path], {
+    return execFileSync("git", ["--no-replace-objects", "ls-tree", "--name-only", sha, "--", path], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
+    }).trim() !== "";
   } catch {
     verdict("ABORT", `cannot list ${path} at '${sha}'`, 2);
   }
-  if (listed === "") return { count: 0, suites: new Map() };
+};
+
+// A commit before the cost table existed pins nothing; any other unreadable table aborts.
+const costsAt = (sha: string): ShardCosts => {
+  const path = "bin/smoke/ci-suite-costs.json";
+  if (!isCommitted(sha, path)) return { count: 0, suites: new Map() };
   try {
     return parseShardCosts(readBlob(sha, path), `${path}@${sha}`);
   } catch (error) {
@@ -541,8 +549,11 @@ const costsAt = (sha: string): ShardCosts => {
 const A = read(base), B = read(head);
 const AF = fragments(base), BF = fragments(head);
 const baseCosts = costsAt(base), headCosts = costsAt(head);
-const baseAssignment = assignment(A, AF, baseCount, baseCosts);
-const headAssignment = assignment(B, BF, headCount, headCosts);
+// The smoke job divides the hosted list, or the whole gate at a commit from before that list.
+const jobAssignment = (sha: string, legacy: string[], fragmentSuites: string[], count: number, costs: ShardCosts) =>
+  isCommitted(sha, HOSTED_LIST) ? assignment(read(sha, HOSTED_LIST), [], count, costs) : assignment(legacy, fragmentSuites, count, costs);
+const baseAssignment = jobAssignment(base, A, AF, baseCount, baseCosts);
+const headAssignment = jobAssignment(head, B, BF, headCount, headCosts);
 const changed = movedRegistry(baseAssignment, headAssignment);
 // A move the head table pins is a reviewed edit to the table, read in its diff. Every other move,
 // including one made by deleting a pin, is a re-shard nobody wrote down.
@@ -810,6 +821,8 @@ if (
 const allA = [...A, ...AF], allB = [...B, ...BF];
 const added = allB.filter((suite) => !allA.includes(suite));
 const removed = allA.filter((suite) => !allB.includes(suite));
+const jobAdded = [...headAssignment.keys()].filter((suite) => !baseAssignment.has(suite));
+const jobRemoved = [...baseAssignment.keys()].filter((suite) => !headAssignment.has(suite));
 const claimViolations = appendedClaimViolations(A, readRaw(head));
 let freezeAdds: string[];
 try {
@@ -822,18 +835,20 @@ try {
   );
 }
 console.log(`\n${base.slice(0, 8)} -> ${head.slice(0, 8)}  @${baseCount}->${headCount} shards`);
-console.log(`  suites: ${allA.length} -> ${allB.length} · added ${added.length} · removed ${removed.length}`);
+console.log(`  suites in the gate: ${allA.length} -> ${allB.length} · added ${added.length} · removed ${removed.length}`);
+console.log(`  suites the smoke job runs: ${baseAssignment.size} -> ${headAssignment.size} · added ${jobAdded.length} · removed ${jobRemoved.length}`);
+if (jobRemoved.length > 0) console.log(`  first few no longer run there: ${jobRemoved.slice(0, 5).join(", ")}`);
 console.log(`  frozen legacy suites CHANGING INDEX: ${indices.changed.length} of ${indices.examined} examined`);
 if (indices.changed.length > 0) console.log(`  first few reindexed: ${indices.changed.slice(0, 5).join(", ")}`);
-console.log(`  pre-existing suites CHANGING SHARD: ${changed.length} of ${allA.length}, ${rebalanced.length} pinned by the cost table`);
+console.log(`  pre-existing suites CHANGING SHARD: ${changed.length} of ${baseAssignment.size}, ${rebalanced.length} pinned by the cost table`);
 if (unpinned.length > 0) {
   console.log(`  first few: ${unpinned.slice(0, 5).join(", ")}`);
 }
 for (const suite of rebalanced) {
   console.log(`  REBALANCED ${suite}: shard ${baseAssignment.get(suite)} -> ${headAssignment.get(suite)}`);
 }
-if (added.length > 0) {
-  console.log(`  new suites run on: ${added.map((suite) => `${suite} -> shard ${headAssignment.get(suite)}`).join(", ")}`);
+if (jobAdded.length > 0) {
+  console.log(`  new suites run on: ${jobAdded.map((suite) => `${suite} -> shard ${headAssignment.get(suite)}`).join(", ")}`);
 }
 if (headCosts.count === headCount) {
   const load = Array.from({ length: headCount }, () => 0), unmeasured = Array.from({ length: headCount }, () => 0);
@@ -853,9 +868,9 @@ if (freezeAdds.length > 0) {
     `  FROZEN LIST APPENDED: ${freezeAdds.map((suite) => `${suite} -> bin/smoke/ci-suites.d/${fragmentFileName(suite)}`).join(", ")}`,
   );
 }
-if (indices.changed.length > 0 || removed.length > 0 || unpinned.length > 0 || claimViolations.length > 0 || freezeAdds.length > 0) {
+if (indices.changed.length > 0 || removed.length > 0 || jobRemoved.length > 0 || unpinned.length > 0 || claimViolations.length > 0 || freezeAdds.length > 0) {
   const remedy = baseCount === headCount
-    ? "Keep ci-suites.txt frozen; add new suites as one-file fragments under ci-suites.d."
+    ? "Keep ci-suites.txt frozen; add new suites as one-file fragments under ci-suites.d, and a hosted one at the end of hosted-suites.txt too."
     : `The shard matrix changed ${baseCount} -> ${headCount}; review every reassignment as deliberate.`;
   const claimNote = claimViolations.length > 0
     ? ` FALSE "Appended" CLAIM on ${claimViolations.join(", ")}: the sentence is validated against position (#1011); a new entry carrying it must sit after every pre-existing suite.`
@@ -863,7 +878,7 @@ if (indices.changed.length > 0 || removed.length > 0 || unpinned.length > 0 || c
   const freezeNote = freezeAdds.length > 0
     ? ` FROZEN LIST APPENDED ${freezeAdds.map((suite) => `${suite} -> bin/smoke/ci-suites.d/${fragmentFileName(suite)}`).join(", ")}. A CONFLICTING PR gets zero CI.`
     : "";
-  const headline = indices.changed.length > 0 || removed.length > 0 || unpinned.length > 0
+  const headline = indices.changed.length > 0 || removed.length > 0 || jobRemoved.length > 0 || unpinned.length > 0
     ? `RE-SHARD DETECTED. ${remedy}`
     : freezeAdds.length > 0
       ? `FROZEN LIST APPENDED. ${remedy}`
