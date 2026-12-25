@@ -355,8 +355,9 @@ The connector or launcher sets these variables for the spawned child. Sessions r
 
 On an open mesh, nameless `cotal_despawn` addresses `COTAL_MANAGER_INSTANCE` so both resolve and
 stop reach the launching manager. It still uses self authorization and accepts no instance override.
-An unbound open session keeps the class route. Static credentials keep their class-only baseline
-grants, so this direct routing does not apply to static-auth sessions. User-auth calls keep the
+An unbound open session keeps the class route. A newly issued managed static credential pins its
+six baseline self commands and manager describe to this instance. An older class-only credential
+keeps its existing route across renewal and does not infer authority from the variable. User-auth calls keep the
 issuer-authorized selection described above.
 
 A spawned agent receives these environment names:
@@ -522,7 +523,7 @@ It is gitignored because it holds secrets and local process state.
 | `config.json` | Space-local connector config |
 | `nats.pid` · `nats.log` | Background nats-server PID and log |
 | `manager.<key>.pid` · `manager.<key>.log` | Per-space supervisor PID and log. Console entries begin with their UTC write time in ISO 8601. A multiline entry stamps its first line |
-| `space.<key>/interrupted-run-recovery.json` | Released runs this manager is still retrying. The next boot continues them |
+| `space.<key>/interrupted-run-recovery.json` | Released runs this manager is still retrying. The next boot continues them. A file it cannot read stays as it is, and the manager log says why |
 | `space.<key>/interrupted-run-recovery.lock` | Held while that note is rewritten, so two processes cannot drop each other's rows |
 | `space.<key>/interrupted-run-recovery.json.<pid>.<ms>.tmp` | The private temporary file the note is rewritten through. It is removed when the rewrite finishes |
 | `delivery.<key>.pid` · `delivery.<key>.log` · `space.<key>/delivery.creds` | Per-space delivery daemon PID, log, and scoped credential in auth mode |

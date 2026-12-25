@@ -33,6 +33,10 @@ test("a running or failed action replaces the row's state", () => {
   assert.deepEqual(rowView(claude, { kind: "installing", line: "Installing native build latest…" }, "darwin"), { tone: "busy", status: "Installing from claude.ai…", line: "Installing native build latest…" });
   assert.deepEqual(rowView(claude, { kind: "signing-in" }, "darwin"), { tone: "busy", status: "Finish signing in in your browser" });
   assert.deepEqual(rowView(claude, { kind: "signing-in", url: "https://claude.ai/oauth/authorize?x=1" }, "darwin").action, { kind: "open-page", label: "Open sign-in page" });
+  // A link the app printed is never shown: the button opens it. A line printed before the link still shows.
+  const link = "https://claude.ai/oauth/authorize?x=1";
+  assert.equal(rowView(claude, { kind: "signing-in", line: link, url: link }, "darwin").line, "If the page didn’t open, choose Open sign-in page.");
+  assert.equal(rowView(claude, { kind: "signing-in", line: "Opening browser to sign in…" }, "darwin").line, "Opening browser to sign in…");
   assert.deepEqual(rowView(claude, { kind: "failed", action: "install", message: "The installer stopped with exit code 1", detail: "curl: (56)" }, "darwin"),
     { tone: "failed", status: "Couldn’t install: The installer stopped with exit code 1", action: { kind: "install", label: "Try again" }, detail: "curl: (56)" });
   assert.equal(rowView(claude, { kind: "failed", action: "sign-in", message: "x" }, "darwin").status, "Couldn’t sign in: x");

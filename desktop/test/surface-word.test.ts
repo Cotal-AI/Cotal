@@ -135,6 +135,9 @@ test("a request beside a working Manager leaves the computer Working and the sam
     const label = JSON.stringify(row);
     assert.equal(spacePresentation(row, true).word, "Needs you", `${label}: the row asks for the person`);
     assert.equal(surfaceState(reading([row], readyTeam)).word, "Working", `${label}: beside a working Manager`);
+    const says = (ready: boolean) => spacePresentation(row, ready).text.startsWith("Connected. ");
+    assert.equal(says(true), row.lastRefusal !== undefined, `${label}: a closed approval says the space is connected`);
+    assert.equal(says(false), false, `${label}: with no working Manager the row does not say so`);
     assert.equal(surfaceState(reading([team, { ...row, space: "second" }], new Set(["team", "second"]))).word, "Working", `${label}: a second space with a working Manager`);
     assert.equal(surfaceState(reading([row])).word, "Needs you", `${label}: with no working Manager`);
     assert.equal(surfaceState(reading([team, { ...row, space: "second" }], readyTeam)).word, "Needs you", `${label}: the second space has no working Manager`);
@@ -258,6 +261,7 @@ const REFUSALS: { name: string; row: ComputerSpace; word: Word; ready?: boolean;
   { name: "approval request expired", row: { ...seen("starting"), lastRefusal: "proposal-expired" }, word: "Needs you", label: "Ask again" },
   { name: "approval request declined", row: { ...seen("starting"), lastRefusal: "proposal-refused" }, word: "Needs you", label: "Ask again" },
   { name: "approval expired beside a working Manager", row: { ...team, lastRefusal: "proposal-expired" }, word: "Needs you", ready: true, label: "Ask again" },
+  { name: "approval declined beside a working Manager", row: { ...team, lastRefusal: "proposal-refused" }, word: "Needs you", ready: true, label: "Ask again" },
   { name: "a lost registration", row: { ...seen("not-requested"), serviceIdentityNeedsRepair: "lost" }, word: "Needs you", label: "Repair" },
   { name: "a damaged registration", row: { ...seen("not-requested"), serviceIdentityNeedsRepair: "damaged" }, word: "Needs you", label: "Repair" },
   { name: "a registration the space could not confirm closed", row: { ...seen("not-requested"), serviceIdentityNeedsRepair: "unconfirmed" }, word: "Needs you", label: "Repair" },
@@ -390,7 +394,7 @@ test("a Reconnecting row offers no fix button, and the other words keep the one 
   assert.equal(spaceRowRefusal({ ...seen("not-requested"), lastRefusal: "Manager is not answering" })?.label, "Check again", "the label table itself is unchanged");
 });
 
-const SPAWN_SENTENCE = "The space owner needs to allow this computer to start agents in this space. Cotal starts it as soon as they do.";
+const SPAWN_SENTENCE = "The space owner needs to allow this computer to start agents in this space. When they have, choose Check again.";
 const SPAWN_ROW: ComputerSpace = { space: "owner", desired: true, observed: "refused", lastRefusal: SPAWN_SCOPE };
 
 test("a space the space owner must allow is Needs you on its row, with Check again and the Manager-start retry", async () => {

@@ -27,6 +27,7 @@ export const neutralSave = {
   extraEvidence: { gate6: {
     generations: () => ({ authority: "a1", sources: "s1", effect: "e1" }), register: async () => true,
     acquire: async () => assert.fail("neutral selection has no controls"), inspect: () => assert.fail("neutral selection has no controls"),
+    close: async () => true,
     pathGeneration: () => assert.fail("neutral selection has no paths"), retire: async () => assert.fail("neutral selection has no controls"),
     intents: async () => "absent" as const,
   } },

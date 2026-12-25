@@ -2863,6 +2863,9 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]
   assert.match(external, new RegExp(`${cmd()} send -t worker`), "and gives the agent work over it");
   assert.match(external, /attach is not available here: the orca runtime streams no terminal\./, "and says once that attach is not available");
   assert.doesNotMatch(external, new RegExp(`${cmd()} attach worker`), "never offering the attach command itself");
+  const quiet = renderReport(managedLaunchView({ ...result, acl: null, detached: false, streamsTerminal: false }), "plain");
+  assert.match(quiet, /View:\s+not attached; this agent runs without a terminal\n/, "on the built-in runtime it is the agent that has no terminal");
+  assert.match(quiet, /attach is not available here: this agent runs without a terminal\./, "and the runtime is not blamed for it");
   const streaming = renderReport(managedLaunchView({ ...result, acl: null, detached: false }), "plain");
   assert.match(streaming, /View:\s+attaching to the allocated incarnation\n/, "a streaming runtime still attaches in this terminal");
   assert.match(renderReport(managedLaunchView({ ...result, acl: null, streamsTerminal: null }), "plain"), /Runtime:\s+pty\n/, "a manager too old to report it is shown as before");

@@ -1,5 +1,181 @@
 # @cotal-ai/cli
 
+## 0.230.0
+
+### Patch Changes
+
+- 5bb3c1d: `cotal up` on a computer that has only Cotal Desktop now says that the app does not include `nats-server` and to put one on PATH. It blamed an old Node version and told the person to reinstall with npm.
+- 1575ff8: `cotal doctor auth` and `cotal manager seats` no longer fail when the Manager record of another space on this computer is damaged. That space is listed as unknown, with its folder, and the rest of the report is printed. Both commands now ask only the Manager the folder records, so another Manager that serves the same space is not reported in its place. Looking for the Managers no longer moves a record from its older place or removes a registration.
+- 965d9fd: `cotal doctor` without `--space` now asks which space to check when a folder holds the signing trust of one space and is also the registered folder of an open one. Before, it checked the first and did not mention the other.
+  
+  In a folder that still keeps one space's signing trust in the older single file `auth.json`, `cotal doctor --space <name>` for another space no longer says that the trust is damaged.
+- 7e2ac3e: `cotal service start <preset> --help` and `cotal manager start --help` show the range each numeric option takes, for example `0 to 65535` for `--console-port`. Before, a port outside the range was refused and the help that refusal pointed to did not say what the range is.
+- 0d40c8e: `cotal status` starts a third faster. It no longer loads the CLI's other commands or the code that runs the daemons.
+- Updated dependencies [1575ff8]
+  - @cotal-ai/workspace@0.230.0
+  - @cotal-ai/core@0.230.0
+  - @cotal-ai/owner-session@0.230.0
+  - @cotal-ai/seat@0.230.0
+
+## 0.229.1
+
+### Patch Changes
+
+- 18eb69c: `cotal who`, `ps`, `send`, `history`, `whoami`, `stop` and `input` start more than a third faster. They no longer load most of the CLI's other commands, the Manager, the delivery and feedback servers, the workflow engine or the computer service. With an installed extension that adds a command of its own, such as `linear`, they load all of these as before.
+- Updated dependencies [6b2d7bc]
+- Updated dependencies [66d4bb2]
+  - @cotal-ai/seat@0.229.1
+  - @cotal-ai/core@0.229.1
+  - @cotal-ai/owner-session@0.229.1
+  - @cotal-ai/workspace@0.229.1
+
+## 0.229.0
+
+### Patch Changes
+
+- 5f0024f: Installing or updating the Claude connector no longer downloads a second copy of the Claude Code program, about 400 MB. The connector only reads saved sessions with the Agent SDK that brings it, and still starts the `claude` on your `PATH`.
+- Updated dependencies [e6a4673]
+  - @cotal-ai/seat@0.229.0
+  - @cotal-ai/core@0.229.0
+  - @cotal-ai/owner-session@0.229.0
+  - @cotal-ai/workspace@0.229.0
+
+## 0.228.1
+
+### Patch Changes
+
+- 40cb28d: `cotal doctor` on its own now runs the same credential check as `cotal doctor auth`. It used to refuse and ask for the word `auth`. A repair still has to be asked for with `cotal doctor auth --fix`.
+- b6e0bb0: `cotal completion` and `cotal update` no longer report the PowerShell profile as unreadable when PowerShell takes longer than three seconds to start. They now wait up to 15 seconds for it.
+- be910f8: A first `cotal up` that is interrupted or times out no longer leaves a space that can never start. The records store used to get its delete protections in a second request. A start that ended before that request left the store without them, and every later `cotal up` stopped with "has a drifted shape". Each authority store now gets its protections in the request that creates it. A space that an earlier release already left this way is still refused.
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+- 2c5f8b8: On Windows, removing, moving or restarting the background service could stop with "timed out connecting" while the service was still ending, and leave its local files behind. The command now keeps waiting until the service has ended.
+- Updated dependencies [be910f8]
+- Updated dependencies [9aac466]
+- Updated dependencies [43fc42c]
+- Updated dependencies [28f485c]
+  - @cotal-ai/core@0.228.1
+  - @cotal-ai/workspace@0.228.1
+  - @cotal-ai/owner-session@0.228.1
+  - @cotal-ai/seat@0.228.1
+
+## 0.228.0
+
+### Patch Changes
+
+- Updated dependencies [ee2389d]
+- Updated dependencies [f974793]
+  - @cotal-ai/workspace@0.228.0
+  - @cotal-ai/core@0.228.0
+  - @cotal-ai/owner-session@0.228.0
+  - @cotal-ai/seat@0.228.0
+
+## 0.227.1
+
+### Patch Changes
+
+- c07a36d: On a Mac with no background service set up, `cotal update --self` in the desktop app finishes as soon as the new version is installed and exits 0. It no longer waits two minutes for a background service that isn't there and then reports the update as not confirmed.
+- @cotal-ai/core@0.227.1
+  - @cotal-ai/owner-session@0.227.1
+  - @cotal-ai/seat@0.227.1
+  - @cotal-ai/workspace@0.227.1
+
+## 0.227.0
+
+### Patch Changes
+
+- 3dd94b1: On Windows, restoring the connectors saved before an interrupted update now checks who can write every file in the saved copy, not only its folders. If another account can change one, nothing is moved, and the message names the file.
+- 67236e2: On Windows, finishing an interrupted update now checks that no other account can write the saved copy it puts back. If one can, the update names the folder and restores nothing.
+- 7c58647: On Windows, the Cotal app can update while a Claude Code, Claude Desktop or Codex chat is connected. Before, an open chat stopped every update until you closed it. Chats you connected earlier still have to be closed for the first update. After it, the next `cotal` command or agent start moves them over, and new chats stay open from then on. If Cotal can't move your chats over, it tells you why.
+- Updated dependencies [e212804]
+- Updated dependencies [3dd94b1]
+- Updated dependencies [0ceaf10]
+- Updated dependencies [7c58647]
+  - @cotal-ai/workspace@0.227.0
+  - @cotal-ai/core@0.227.0
+  - @cotal-ai/owner-session@0.227.0
+  - @cotal-ai/seat@0.227.0
+
+## 0.226.0
+
+### Patch Changes
+
+- 9f4407f: Interactive managed Claude Code agents now wake from idle messages when Channels are unavailable. The connector uses one command-module or Channel wake per delivery, and a reported input-screen start fails with a specific remedy when neither path is available. Structured headless seats keep using their own incoming-message prompt path.
+- Updated dependencies [9f4407f]
+- Updated dependencies [b559c93]
+  - @cotal-ai/core@0.226.0
+  - @cotal-ai/workspace@0.226.0
+  - @cotal-ai/owner-session@0.226.0
+  - @cotal-ai/seat@0.226.0
+
+## 0.225.0
+
+### Patch Changes
+
+- cb082b4: Automatic updates can repair a damaged extensions list when Cotal can leave the connector files used by running agents untouched. Cotal keeps the damaged list and tells you to add any lost third-party extensions again.
+- f0423ae: An automatic update that stops now says what stopped it. It used to say it was waiting for agents to stop, even when no agent was running.
+- Updated dependencies [cb082b4]
+  - @cotal-ai/workspace@0.225.0
+  - @cotal-ai/core@0.225.0
+  - @cotal-ai/owner-session@0.225.0
+  - @cotal-ai/seat@0.225.0
+
+## 0.224.7
+
+### Patch Changes
+
+- ccfecbc: The records of deleted artifact rows no longer stay for good. Each deleted row of the artifact index left a small marker behind, and nothing removed it. The markers now expire after a day, and the delivery daemon gives the markers from before a lifetime too. A new or restored space has the setting for this from the start. In a space that exists already, `cotal up` turns it on when it starts the space's broker, except where it resumes a preserved stop such as `cotal down --preserve-state` makes, and on a running mesh that no service stack manages. Until then a space works as before and its markers stay. A bucket scan also no longer waits for good when the last entry it was to read expires first.
+- 4d20356: `cotal daemon status`, `cotal update --auto` and the update notice now say that Cotal Desktop updates its own copy on macOS and Windows. They used to say that automatic updates were off or had no effect there.
+- Updated dependencies [ccfecbc]
+  - @cotal-ai/core@0.224.7
+  - @cotal-ai/owner-session@0.224.7
+  - @cotal-ai/workspace@0.224.7
+  - @cotal-ai/seat@0.224.7
+
+## 0.224.6
+
+### Patch Changes
+
+- Updated dependencies [6d074e1]
+  - @cotal-ai/core@0.224.6
+  - @cotal-ai/owner-session@0.224.6
+  - @cotal-ai/workspace@0.224.6
+  - @cotal-ai/seat@0.224.6
+
+## 0.224.5
+
+### Patch Changes
+
+- a071967: On Linux, Cotal no longer trusts an update record that says a check for updates reached the install step. A check never gets that far, so the record is damaged, and Cotal says it couldn’t check.
+- deebdb6: On Linux app packages, `cotal update --check` and `cotal update --self` now say when installs are paused and name the command an administrator runs to resume them. With `--json`, the result has it as `installs`.
+- 74d35e0: `cotal stop`, `cotal input` and `cotal attach` answer correctly in three cases they got wrong. When the manager's answer to the name lookup is lost, the command now says the request was not sent and exits 2; `stop` and `input` exited 3, as if something might have happened. An agent that was renamed is found by the name the roster shows. With `--on <instance>`, the command takes the agent that manager runs, even when an agent elsewhere shows the same name.
+- Updated dependencies [98ec88b]
+- Updated dependencies [e44289b]
+- Updated dependencies [74d35e0]
+  - @cotal-ai/core@0.224.5
+  - @cotal-ai/workspace@0.224.5
+  - @cotal-ai/owner-session@0.224.5
+  - @cotal-ai/seat@0.224.5
+
+## 0.224.4
+
+### Patch Changes
+
+- @cotal-ai/core@0.224.4
+  - @cotal-ai/owner-session@0.224.4
+  - @cotal-ai/seat@0.224.4
+  - @cotal-ai/workspace@0.224.4
+
+## 0.224.3
+
+### Patch Changes
+
+- Updated dependencies [464d1f0]
+- Updated dependencies [d1556c8]
+  - @cotal-ai/core@0.224.3
+  - @cotal-ai/owner-session@0.224.3
+  - @cotal-ai/workspace@0.224.3
+  - @cotal-ai/seat@0.224.3
+
 ## 0.224.2
 
 ### Patch Changes

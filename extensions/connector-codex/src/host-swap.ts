@@ -26,6 +26,13 @@ export function createCodexSwapCoordinator(deps: SwapCoordinatorDeps) {
   let swapInFlight: Promise<Record<string, unknown>> | undefined;
   let latched: LatchedUpgrade | undefined;
 
+  function hold(targetVersion: string, workerSha256: string, staged: LoadedCodexWorker, oldWorker: CodexWorkerHandle): Record<string, unknown> {
+    latched?.staged.cleanup();
+    latched = { targetVersion, workerSha256, staged };
+    deps.log(`live connector swap to ${targetVersion} latched until active hold clears`);
+    return { ok: true, version: oldWorker.version, targetVersion, latched: true };
+  }
+
   async function rollbackToPrevious(
     oldLoaded: LoadedCodexWorker,
     handoff: CodexHandoffState,
@@ -56,6 +63,7 @@ export function createCodexSwapCoordinator(deps: SwapCoordinatorDeps) {
       releaseGate();
     };
     try {
+      if (oldWorker.hasOutstandingCommandWork()) return hold(targetVersion, workerSha256, staged, oldWorker);
       await oldWorker.beginSwapDrain();
       if (deps.isStopping()) {
         oldWorker.cancelSwapDrain();
@@ -64,10 +72,7 @@ export function createCodexSwapCoordinator(deps: SwapCoordinatorDeps) {
       }
       if (hasActiveLatch(oldWorker)) {
         oldWorker.cancelSwapDrain();
-        latched?.staged.cleanup();
-        latched = { targetVersion, workerSha256, staged };
-        deps.log(`live connector swap to ${targetVersion} latched until active hold clears`);
-        return { ok: true, version: oldWorker.version, targetVersion, latched: true };
+        return hold(targetVersion, workerSha256, staged, oldWorker);
       }
       const handoff = await oldWorker.suspendForHandoff();
       let nextWorker: CodexWorkerHandle | undefined;
@@ -98,9 +103,26 @@ export function createCodexSwapCoordinator(deps: SwapCoordinatorDeps) {
 
   async function runSerialized(fn: () => Promise<Record<string, unknown>>): Promise<Record<string, unknown>> {
     while (swapInFlight) await swapInFlight.catch(() => {});
-    const task = fn().finally(() => { if (swapInFlight === task) swapInFlight = undefined; });
+    const task = fn().finally(() => {
+      if (swapInFlight !== task) return;
+      swapInFlight = undefined;
+      queueMicrotask(runLatchedIfClear);
+    });
     swapInFlight = task;
     return task;
+  }
+
+  function runLatchedIfClear(): void {
+    if (!latched || swapInFlight || deps.isStopping()) return;
+    if (hasActiveLatch(deps.getWorker())) {
+      deps.getWorker().cancelSwapDrain();
+      return;
+    }
+    const pending = latched;
+    latched = undefined;
+    void runSerialized(() => executeCutover(pending.targetVersion, pending.workerSha256, pending.staged)).catch((error) => {
+      deps.log(`latched connector swap failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
   }
 
   return {
@@ -118,13 +140,7 @@ export function createCodexSwapCoordinator(deps: SwapCoordinatorDeps) {
       });
     },
     onLatchCleared(): void {
-      if (!latched || swapInFlight || deps.isStopping()) return;
-      if (hasActiveLatch(deps.getWorker())) return;
-      const pending = latched;
-      latched = undefined;
-      void runSerialized(() => executeCutover(pending.targetVersion, pending.workerSha256, pending.staged)).catch((error) => {
-        deps.log(`latched connector swap failed: ${error instanceof Error ? error.message : String(error)}`);
-      });
+      runLatchedIfClear();
     },
     cleanup(): void {
       latched?.staged.cleanup();

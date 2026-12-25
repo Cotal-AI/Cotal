@@ -1,7 +1,6 @@
 import { isAbsolute } from "node:path";
 import type { Command, ParsedArgs } from "@cotal-ai/core";
 import { colorEnabled, CommandFailure, DELIVERY_CREDS_KIND, DELIVERY_PROCESS, localProcessPath, observeServiceStartup, protectedCredentialReference, publishServiceStartup, readPidfile, readProcessRecord, resolveNativeServiceTarget, serviceOperationId, serviceStartupPath, validateServiceStartupPath, type LocalProcess, type ServicePreset } from "@cotal-ai/workspace";
-import { runDelivery } from "./delivery.js";
 import { SERVED_ENDPOINT_NAMES } from "./served-endpoints.js";
 
 export const deliveryPreset: ServicePreset = {
@@ -62,6 +61,7 @@ export const nativeDeliveryCommand: Command = {
     protectedCredentialReference(String(args.values.creds));
     const path = String(args.values["ready-file"]), instanceId = serviceOperationId(args.values["service-instance"]), launchRequestId = serviceOperationId(args.values["service-request"]);
     validateServiceStartupPath(path, instanceId, launchRequestId);
+    const { runDelivery } = await import("./delivery.js");
     await runDelivery({ ...args, values: { root: args.values.root, space: args.values.space, server: args.values.server, creds: args.values.creds, ...(args.values.tls ? { tls: true } : {}), ...(typeof args.values.serve === "string" ? { serve: args.values.serve } : {}) } }, undefined, async (started) => {
       try {
         if (started.status().state !== "ready") throw new Error("native delivery did not report ready");

@@ -239,6 +239,12 @@ test("expired credentials and pending approval refusals map to their recovery ac
     action: "refresh",
     label: "Check again",
   });
+  assert.deepEqual(refusalView("SERVICE_CHANGE_RUNNING"), {
+    title: "The background service is being changed",
+    description: "Another change to the background service is still running, so Repair changed nothing. Check again once it finishes.",
+    action: "refresh",
+    label: "Check again",
+  });
   assert.deepEqual(refusalView("NOT_RUNNING"), {
     title: "The background service is not running",
     description: "Start it again to continue.",
@@ -356,6 +362,19 @@ test("another user's background service says why it can't be stopped and offers 
   });
 });
 
+test("account Disconnect uses current provider evidence before an older catalog mapping", () => {
+  const provider = COTAL_CLOUD_IDP;
+  const other = "https://example.com/api/auth";
+  const spaces = [
+    { space: "own", provider }, { space: "foreign", provider: other }, { space: "unknown", provider: null },
+    { space: "older-own" }, { space: "older-foreign" }, { space: "older-unknown" },
+  ].map(row => ({ ...row, desired: false, observed: "connected" }));
+  const account = { idpUrl: provider, mode: "account", hostSupport: "supported", spaces };
+  const connections = new Map(spaces.map(row => [row.space, "launch-ready"]));
+  const catalog = new Map([["own", other], ["foreign", provider], ["unknown", provider], ["older-own", provider], ["older-foreign", other]]);
+  assert.deepEqual(disconnectSpacesForProvider(provider, account, connections, catalog), ["own", "older-own"]);
+});
+
 test("signed-out account detection and sign-out recovery copy", () => {
   assert.equal(sameProvider("https://cotal.cloud", "https://cotal.cloud/api/auth/"), true);
   assert.equal(sameProvider("https://cotal.cloud/api/auth", "https://example.com/api/auth"), false);
@@ -372,7 +391,7 @@ test("signed-out account detection and sign-out recovery copy", () => {
       ],
     },
     new Map([["direct-space", "launch-ready"], ["other-idp-space", "launch-ready"]]),
-    new Map([["direct-space", "https://cotal.cloud/api/auth"], ["other-idp-space", "https://example.com/api/auth"]]),
+    new Map([...["acme-team", "drifted", "direct-space"].map(space => [space, "https://cotal.cloud/api/auth"] as const), ["other-idp-space", "https://example.com/api/auth"]]),
   );
   assert.equal(spaces.length, 3);
   assert.deepEqual(spaces, ["acme-team", "drifted", "direct-space"]);

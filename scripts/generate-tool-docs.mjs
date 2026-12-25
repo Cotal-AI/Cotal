@@ -183,7 +183,7 @@ const ANNOTATIONS = {
   cotal_artifact_send: {
     effect: "uploads a file and posts one attachment reference",
     availability: "requires the `artifacts` capability, a workspace root, and permission to post to the named chat channel. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
-    notes: "Paths that resolve outside the workspace are refused, including symlink escapes. A chat's workspace is the folder it works in. A chat can also send an attachment it fetched, by its saved path, and nothing else from the Cotal home. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case.",
+    notes: "Paths that resolve outside the workspace and the folder the agent was started in are refused, including symlink escapes. So is a file in a `.cotal` folder, except in `.cotal/attachments` of the workspace, where fetched attachments are saved. A chat's workspace is the folder it works in. A chat can also send an attachment it fetched, by its saved path, and nothing else from the Cotal home. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case.",
   },
 };
 
@@ -242,13 +242,11 @@ lines.push(
 );
 lines.push("");
 lines.push(
-  "The conversation MCP gateway, including the personal Codex plugin, declares `openWorldHint: false` for every tool it lists. The annotations below apply when the gateway offers the tool.",
+  "These annotations apply when the conversation MCP gateway offers the tool, including in the personal Codex plugin. The gateway marks `cotal_docs`, `cotal_spawn`, `cotal_run` and `cotal_invoke` with `openWorldHint: true`. Docs refresh reaches the public documentation site, spawned agents and workflow runs can act with the access their host allows, and endpoint commands can act outside the mesh.",
   "",
-  "| Tools | `readOnlyHint` | `destructiveHint` |",
-  "|---|---|---|",
-  "| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas` | `true` | `false` |",
-  "| `cotal_connect`, `cotal_join`, `cotal_reconnect` | `false` | `false` |",
-  "| `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` | `false` | `true` |",
+  "* Read-only: `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas`, `cotal_endpoints` and `cotal_describe`.",
+  "* Non-destructive writes: `cotal_join` and `cotal_reconnect`.",
+  "* Destructive writes: `cotal_connect`, `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` and `cotal_invoke`.",
   "",
   "With default Codex MCP approval mode (`auto`), the last group requires a Codex prompt unless an approval already applies. Channel posts and direct messages cannot be unsent, and spawning starts a process on the person's behalf. A signed-in space still asks the person to approve its Cotal connection separately.",
 );

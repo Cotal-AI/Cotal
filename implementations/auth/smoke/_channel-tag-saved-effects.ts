@@ -150,7 +150,9 @@ async function controllerAdmission(broker: HostedAuthFixture, account: HostedAut
   }
 }
 
-const privatePath = /(?:^|\/)_?channel-tag-[^/]+$/;
+// Auth sources that reach the private tag files and do not carry their prefix. They are private too: only a private source may import one.
+const privateNames = ["cut-fence-reads"];
+const privatePath = new RegExp(`(?:^|/)(?:_?channel-tag-[^/]+|(?:${privateNames.join("|")})(?:\\.[^/]+)?)$`);
 
 type Loads = { literals: string[]; computed: string[] };
 
@@ -196,7 +198,7 @@ export function privateReaches(files: readonly string[], read: (file: string) =>
   let scanned = 0;
   for (const file of files) {
     if (file.startsWith("implementations/auth/smoke/")) continue;
-    const text = read(file), inAuth = file.startsWith("implementations/auth/"), own = file.startsWith("implementations/auth/src/channel-tag-");
+    const text = read(file), inAuth = file.startsWith("implementations/auth/"), own = file.startsWith("implementations/auth/src/") && privatePath.test(file);
     const { literals, computed } = loads(text);
     if (!own) {
       scanned++;
@@ -220,6 +222,7 @@ function composition() {
   assert.deepEqual(Object.keys(auth.exports).sort(), [".", "./agent-bearer", "./provider"]);
   const files = tracked("*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs");
   assert(files.length > 1000, "the scan sees the repository");
+  assert.deepEqual(privateNames.filter(name => !files.includes(`implementations/auth/src/${name}.ts`)), [], "every private name is a source of the auth package");
   const found = privateReaches(files, file => readFileSync(join(root, file), "utf8"), manifests);
   assert(found.scanned > 1000, "the scan reads the repository sources");
   assert(Object.keys(manifests).length > 30, "the scan reads every package manifest");
@@ -243,6 +246,7 @@ const refused: Record<string, string> = {
   "implementations/manager/src/computed-private.ts": "export const load = (name: string) => import(`../../auth/src/channel-tag-${name}.js`);",
   "implementations/manager/src/created.ts": 'import { createRequire } from "node:module"; export const x = createRequire(import.meta.url)("../../auth/src/channel-tag-policy.js");',
   "implementations/auth/src/channel-tag-loads.ts": "export const load = (name: string) => import(name);",
+  "implementations/auth/src/provider.ts": 'export * from "./cut-fence-reads.js";',
 };
 const passing: Record<string, string> = {
   "implementations/auth/src/clean.ts": 'import { x } from "./store.js"; export const y = x; export const z = import("./store.js");',
@@ -251,6 +255,7 @@ const passing: Record<string, string> = {
   "implementations/manager/src/created-computed.ts": 'import { createRequire } from "node:module"; export const x = (name: string) => createRequire(import.meta.url)(name);',
   "implementations/auth/src/channel-tag-own.ts": 'export * from "./channel-tag-policy.js";',
   "implementations/auth/src/channel-tag-own-load.ts": 'export const load = () => import("./channel-tag-policy.js");',
+  "implementations/auth/src/cut-fence-reads.ts": 'import { x } from "./channel-tag-policy.js"; export const y = x;',
   "implementations/auth/smoke/own.smoke.ts": 'import "../src/channel-tag-policy.js"; import "./_channel-tag-join.js";',
 };
 
@@ -259,7 +264,7 @@ function assertSamples() {
     "./provider": { types: "./dist/provider.d.ts", import: "./dist/channel-tag-policy.js" } } },
   "implementations/manager/package.json": { bin: { x: "../auth/dist/channel-tag-entry.js" } },
   "implementations/web/package.json": { main: "./dist/index.js", scripts: { smoke: "tsx smoke/_channel-tag-join.ts" } } };
-  assert.deepEqual(privateReaches(Object.keys(refused), file => refused[file]!, manifests), { scanned: 14, reaches: [
+  assert.deepEqual(privateReaches(Object.keys(refused), file => refused[file]!, manifests), { scanned: 15, reaches: [
     "implementations/auth/src/dynamic.ts -> ./x/channel-tag-policy.js",
     "implementations/auth/src/index.ts -> ./channel-tag-save-records.js",
     "implementations/manager/src/legacy.cjs -> ./channel-tag-entry",
@@ -275,6 +280,7 @@ function assertSamples() {
     "implementations/manager/src/computed-private.ts -> non-literal load",
     "implementations/manager/src/created.ts -> ../../auth/src/channel-tag-policy.js",
     "implementations/auth/src/channel-tag-loads.ts -> non-literal load",
+    "implementations/auth/src/provider.ts -> ./cut-fence-reads.js",
     "implementations/auth/package.json -> ./dist/channel-tag-policy.js",
     "implementations/manager/package.json -> ../auth/dist/channel-tag-entry.js",
   ] });

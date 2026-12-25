@@ -23,9 +23,11 @@ const timer = setInterval(async () => {
   if (busy || !existsSync(path)) return;
   const raw = readFileSync(path, "utf8");
   if (seen === raw) return;
+  let task;
+  // The suite may still be writing the file. The next poll reads it whole.
+  try { task = JSON.parse(raw); } catch { return; }
   seen = raw;
   busy = true;
-  const task = JSON.parse(raw);
   try {
     const spec = cotalToolSpecs(config).find((s) => s.name === task.name);
     if (!spec) throw new Error("tool not advertised: " + task.name);

@@ -245,3 +245,20 @@ updates." (exit 5). A run that never recorded its end stays unconfirmed (exit 3)
 line older than the updater that wrote it, except that an older app shows that it couldn’t check the updater."
 
 The changeset names "cotal-ai" as a patch.
+
+## No check is at the install stage (R1): 90 parse cases, wrong 0
+
+Written before any run. A check ends before the install command, so a file in check mode at stage install is damaged or was
+not written by the worker. Both readers refused it when it ended installed, busy, or failed with changed no. They accepted it
+while running, when it failed with changed maybe, and when it was interrupted. One rule now refuses all of them.
+
+| new parse case, expects `unreadable` | its control at mode install, still `valid` |
+| --- | --- |
+| rule check-never-at-install: breach while running | rule running-at-install-maybe: valid |
+| rule check-never-at-install: breach that failed | rule install-code-at-install: valid |
+| rule check-never-at-install: breach that was interrupted | parse: interrupted, resolved by a later run |
+
+- `EXPECTED_KINDS.parse` goes from 87 to 90. The Rust parse test prints `ran 90 of 90 parse cases, 0 disagree`.
+- The run result "check killed at install" keeps its command-line answer, exit 3 and "Cotal couldn’t check for updates." The
+  window now says "Cotal couldn’t check the updater." instead of unconfirmed, because the file does not read.
+- The other cells don't change.

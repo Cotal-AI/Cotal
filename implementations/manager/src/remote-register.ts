@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { Kvm } from "@nats-io/kv";
-import { ConnectionError, TimeoutError, UserAuthenticationExpiredError, type NatsConnection } from "@nats-io/transport-node";
+import { AuthorizationError, ConnectionError, TimeoutError, UserAuthenticationExpiredError, type NatsConnection } from "@nats-io/transport-node";
 import {
   accountFromCreds,
   credsClaims,
@@ -24,13 +24,14 @@ import {
   registerServingInstance,
   serveIssuanceGateKv,
   standaloneConnectOpts,
+  unansweredDial,
   type EpServeGrant,
 } from "@cotal-ai/core";
 import { MANAGER_ENDPOINT, managerAuthorityContractSource, managerClusterArtifacts } from "./manager-service-contract.js";
-import { registrationProgress } from "./registration-progress.js";
+import { registrationProgress, watchFamilyRead } from "./registration-progress.js";
 
 function brokerDialFailed(error: unknown, server: string): boolean {
-  if (error instanceof TimeoutError) return true;
+  if (unansweredDial(error)) return true;
   const cause = error instanceof ConnectionError ? error.cause : error;
   const code = (cause as NodeJS.ErrnoException | undefined)?.code;
   return /^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|ENOTFOUND|EAI_AGAIN)$/.test(code ?? "") ||
@@ -52,47 +53,85 @@ async function registerAfterContention<T>(register: () => Promise<T>, deadline: 
   }
 }
 
-/** After this long, a read of the batch that times out is not asked again. An attempt already under way still ends by its own
- *  timeout. That leaves room before the background service stops a start that reports nothing new for 90 seconds. */
-const CONTRACT_REREAD_MS = 60_000;
+/** After this long, a batch of contract reads that times out is not asked again, and a connection that was left is not dialed
+ *  anew. An attempt already under way still ends by its own timeout. That leaves room before the background service stops a
+ *  start that reports nothing new for 90 seconds. */
+const RECONNECT_MS = 60_000;
+
+/** How often one start leaves a connection on which the credential rows crawl. A link that is slow on every connection
+ *  finishes on the last one. */
+const SLOW_READ_REDIALS = 3;
+
+/** The contracts read so far, over every connection of one start: `verified` counts whole batches, `since` is when the batch
+ *  after them began, and `failure` is how its reads ended on the last connection it was asked on. */
+type ContractProgress = { readonly read: Set<string>; verified: number; since?: number; failure?: unknown };
+
+const inTime = (since: number | undefined): boolean => since !== undefined && Date.now() - since < RECONNECT_MS;
+
+const unanswered = (error: unknown): boolean => error instanceof EpEnvelopeError && error.cause instanceof TimeoutError;
+
+/** A new connection did not come about: no answer in time, a refused or lost connection, a host name that can't be looked up,
+ *  any failure to open a WebSocket, or a broker that closed it because the sign-in on it took too long to arrive. */
+const unopened = (error: unknown, server: string): boolean =>
+  brokerDialFailed(error, server) || (error instanceof AuthorizationError && /authentication timeout/i.test(error.message));
+
+/** The stores a registration reads and writes, over one connection. */
+async function openStores(nc: NatsConnection, space: string) {
+  const kvm = new Kvm(nc);
+  return { recordsKv: await kvm.open(recordsBucket(space)), authKv: await kvm.open(epAuthBucket(space)), store: await contractStoreContext(nc, space) };
+}
 
 async function verifyContractArtifacts(
   store: Awaited<ReturnType<typeof contractStoreContext>>,
   all: Parameters<typeof contractArtifactCanonicalBytes>[0][],
-  progress: { verified: number },
+  progress: ContractProgress,
 ): Promise<void> {
   // A restart usually finds the same immutable artifacts. Read and verify them instead of
   // spending a failed create before each read. Publish only on an observed miss, using the
   // same create-only fence in case another Manager publishes the artifact first.
-  for (let offset = 0; offset < all.length; offset += 32) {
-    const deadline = Date.now() + CONTRACT_REREAD_MS;
-    let rereading = false;
-    // The store is addressed by content and every read verifies its bytes, so a read that got no answer in time can be
-    // asked again. No other failure is, and a timeout is never taken for an absent artifact.
-    const read = async (digestHex: string): Promise<Uint8Array | undefined> => {
-      for (;;) {
-        try {
-          return await fetchContractArtifact(store, digestHex);
-        } catch (error) {
-          if (!(error instanceof EpEnvelopeError && error.cause instanceof TimeoutError) || Date.now() >= deadline) throw error;
-          if (!rereading) console.error("manager registration: contract reads got no answer in time; asking again");
-          rereading = true;
-        }
-      }
-    };
+  while (progress.verified < all.length) {
+    // The time of a batch can run out while a new connection opens. It is then not asked again.
+    if (progress.failure !== undefined && !inTime(progress.since)) throw progress.failure;
+    progress.since ??= Date.now();
     // Settle all work in the batch before closing a failed connection.
-    const results = await Promise.allSettled(all.slice(offset, offset + 32).map(async value => {
+    const results = await Promise.allSettled(all.slice(progress.verified, progress.verified + 32).map(async value => {
       const bytes = contractArtifactCanonicalBytes(value);
-      if (await read(contractArtifactDigestHex(bytes)) === undefined)
+      const digestHex = contractArtifactDigestHex(bytes);
+      if (progress.read.has(digestHex)) return;
+      if (await fetchContractArtifact(store, digestHex) === undefined)
         await publishContractArtifact(store, bytes);
+      progress.read.add(digestHex);
     }));
-    for (const result of results) if (result.status === "rejected") throw result.reason;
-    const done = offset + results.length;
-    if (done > progress.verified) {
-      progress.verified = done;
-      console.error(`manager registration: verified ${done} of ${all.length} contract artifacts`);
-    }
+    // A failure that asking again cannot change ends the start, also beside reads that only got no answer.
+    const failed = results.flatMap(result => result.status === "rejected" ? [result.reason as unknown] : []);
+    if (failed.length) throw failed.find(error => !unanswered(error)) ?? failed[0];
+    progress.since = progress.failure = undefined;
+    progress.verified += results.length;
+    console.error(`manager registration: verified ${progress.verified} of ${all.length} contract artifacts`);
   }
+}
+
+type Evict = (holders: readonly string[]) => Promise<boolean[]>;
+
+/** The host's eviction for the registration's barrier. `refused` keeps what the host refused, and `verified` the holders it proved gone. */
+function hostEviction(evict: Evict, verified: Set<string>, refused: (error: unknown) => void): Evict {
+  return async holders => {
+    try {
+      const gone = await evict(holders);
+      if (gone.length !== holders.length || holders.some((_, i) => gone[i] !== true))
+        refused(new Error("host eviction did not verify every requested holder"));
+      if (gone.length === holders.length) {
+        const before = verified.size;
+        for (const [index, holder] of holders.entries()) if (gone[index] === true) verified.add(holder);
+        if (verified.size > before) console.error(`manager registration: verified eviction for ${verified.size} superseded holders`);
+      }
+      // Core still records successful verdicts before reporting any unverified holders.
+      return gone;
+    } catch (error) {
+      refused(error);
+      throw error;
+    }
+  };
 }
 
 /**
@@ -124,7 +163,9 @@ export async function registerRemoteManagerAuthority(args: {
   const identity = credsClaims(prepareCreds).sub;
   const account = accountFromCreds(prepareCreds);
   let contentionDeadline: number | undefined;
-  const artifactProgress = { verified: 0 };
+  const contracts: ContractProgress = { read: new Set(), verified: 0 };
+  let slowReads = 0;
+  let leftAt: number | undefined;
   const verifiedHolders = new Set<string>();
   const progress = registrationProgress();
   for (;;) {
@@ -143,29 +184,28 @@ export async function registerRemoteManagerAuthority(args: {
       await refresh();
       continue;
     }
-    let nc: NatsConnection | undefined;
+    let nc: NatsConnection | undefined, opened = false;
     // Host maintenance runs on a separate authority connection. Its refusal must survive even
     // when the prepare connection expires before core can save a partial eviction verdict.
     let maintenanceFailure: { error: unknown } | undefined;
+    // A connection can stay silent or crawl while a new one to the same broker is fast: after lost packets, the old one
+    // waits longer and longer before it sends again. Reads move to a new connection. The registration resumes its own freeze.
+    let left = false;
+    const leave = (why: string) => { left = true; leftAt = contracts.since ?? Date.now(); console.error(`manager registration: ${why}; connecting again`); };
+    const slowRead = () => {
+      if (left || slowReads++ >= SLOW_READ_REDIALS) return;
+      leave("the retained credential rows arrive too slowly on this connection");
+      void nc?.close().catch(() => {});
+    };
     try {
       // Follow the recorded URL, including ws/wss edges, without widening the executor's grants.
-      nc = await dialerFor(args.server)({
-        servers: args.server,
-        ...standaloneConnectOpts({ creds: prepareCreds, tls: args.tlsRequired }),
-        reconnect: false,
-        maxReconnectAttempts: 0,
-      }).catch(async error => {
-        if (args.onBrokerUnavailable && brokerDialFailed(error, args.server)) await args.onBrokerUnavailable();
-        throw error;
-      });
-      const kvm = new Kvm(nc);
-      const recordsKv = await kvm.open(recordsBucket(args.space));
-      const authKv = await kvm.open(epAuthBucket(args.space));
-      const store = await contractStoreContext(nc, args.space);
+      nc = await dialerFor(args.server)({ servers: args.server, ...standaloneConnectOpts({ creds: prepareCreds, tls: args.tlsRequired }), reconnect: false, maxReconnectAttempts: 0 });
+      const { recordsKv, authKv, store } = await openStores(nc, args.space);
+      opened = true;
       const artifacts = managerClusterArtifacts();
       const all = [...managerAuthorityContractSource().artifacts, artifacts.document, artifacts.manifest];
       console.error(`manager registration: verifying ${all.length} contract artifacts and publishing any that are missing`);
-      await verifyContractArtifacts(store, all, artifactProgress);
+      await verifyContractArtifacts(store, all, contracts);
       console.error("manager registration: contract artifacts verified; acquiring the serving registration");
       const readClusterArtifact = async (digest: string): Promise<unknown> => {
         // Manifest references include sha256:, but the store uses the bare hex digest.
@@ -180,23 +220,7 @@ export async function registerRemoteManagerAuthority(args: {
         endpoint: MANAGER_ENDPOINT,
         instanceId: args.instanceId,
         opId: args.instanceId,
-        evict: async holders => {
-          try {
-            const gone = await args.evict(holders);
-            if (gone.length !== holders.length || holders.some((_, i) => gone[i] !== true))
-              maintenanceFailure = { error: new Error("host eviction did not verify every requested holder") };
-            if (gone.length === holders.length) {
-              const before = verifiedHolders.size;
-              for (const [index, holder] of holders.entries()) if (gone[index] === true) verifiedHolders.add(holder);
-              if (verifiedHolders.size > before) console.error(`manager registration: verified eviction for ${verifiedHolders.size} superseded holders`);
-            }
-            // Core still records successful verdicts before reporting any unverified holders.
-            return gone;
-          } catch (error) {
-            maintenanceFailure = { error };
-            throw error;
-          }
-        },
+        evict: hostEviction(args.evict, verifiedHolders, error => { maintenanceFailure = { error }; }),
       });
       const register = () => registerServingInstance(recordsKv, {
         space: args.space,
@@ -204,7 +228,8 @@ export async function registerRemoteManagerAuthority(args: {
         instanceId: args.instanceId,
         registrant: { owner: args.owner },
         authority,
-        barrier: { ...barrier, ...progress },
+        barrier: { ...barrier, ...progress,
+          enumerate: report => watchFamilyRead(row => barrier.enumerate(read => { report?.(read); row(read); }), slowRead) },
         readClusterArtifact,
         // A foreign slot is reclaimed only after its gate provably reopens past the slot stamp.
         observeHolderGeneration: (holderInstanceId) =>
@@ -231,6 +256,15 @@ export async function registerRemoteManagerAuthority(args: {
       return { registrationRevision, processEpoch, serveGrant: grant };
     } catch (error) {
       if (maintenanceFailure) throw maintenanceFailure.error;
+      if (unanswered(error) && inTime(contracts.since)) { contracts.failure = error; leave("contract reads got no answer in time"); }
+      // While the path itself is down, the connection after one that was left fails too.
+      if (!opened && unopened(error, args.server) && inTime(leftAt)) {
+        await delay(1_000);
+        left = inTime(leftAt);
+        if (left) console.error("manager registration: the new connection failed; trying again");
+      }
+      if (!nc && !left && brokerDialFailed(error, args.server)) await args.onBrokerUnavailable?.();
+      if (left) { contentionDeadline = undefined; continue; }
       // Retry only an authentication-expiry error or an elapsed credential on a closed connection.
       // Completed row CASes and verified-holder progress belong to the same freeze.
       // Some transports close without retaining the broker's expiry error. In that case require
@@ -245,7 +279,10 @@ export async function registerRemoteManagerAuthority(args: {
     } finally {
       // This executor serves no inbound work. Every request and revoke batch has settled, so
       // close directly rather than draining through a PING that expiry can leave unanswered.
-      if (nc) await nc.close();
+      // A connection that was left may not finish closing, so the next one does not wait for it.
+      const closed = nc?.close();
+      if (left) closed?.catch(() => {});
+      else await closed;
     }
   }
 }
