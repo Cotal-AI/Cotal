@@ -2,9 +2,9 @@
  * The `cotal_orientation` card — a structured, versioned self/context snapshot an agent reads to
  * orient: who it is, what it may read/post, what it can do, and what's around it.
  *
- * Built from the SAME {@link AgentConfig} (+ the gated tool list the connector exposes) that gates the
- * tools, so it can never drift from what's actually enforced. Connector-local introspection — an agent
- * reading its own minted grants — NOT a wire/SPEC capability handshake.
+ * Built from the {@link AgentConfig}, the live channel rights and the gated tool list that also gate the
+ * tools. Connector-local introspection — an agent reading its own minted grants — NOT a wire/SPEC
+ * capability handshake.
  *
  * The typed {@link Orientation} object is the source of truth; {@link renderOrientation} is one view of
  * it (the text the model reads). A future MCP resource can JSON-stringify the object directly.
@@ -15,6 +15,7 @@ import { presenceReadCondition } from "./agent-messaging.js";
 import { isAuthed, type AgentConfig } from "./config.js";
 import { DELEGATION_GUIDANCE } from "./delegation.js";
 import { connectorVersion } from "./connector-version.js";
+import { channelAccessList, channelAccessNotice, partialChannelAccessNotice } from "./channel-access.js";
 
 /** One-line connector bootstrap that points a joining agent at `cotal_orientation`. Folded into each
  *  connector's system prompt / MCP instructions so every agent — Claude Code, OpenCode, Hermes — is
@@ -91,8 +92,8 @@ export interface OrientationTool {
 export interface Orientation {
   /** Schema version — bump on a breaking shape change so future renderers/resources can adapt. */
   v: 1;
-  /** Snapshot stamp. The live fields below (peers / status / attention / unread) are as of this time;
-   *  the identity/access/capabilities/tools fields are static for the session. */
+  /** Snapshot stamp. The live fields below (peers / status / attention / unread, and the access of a
+   *  static credential) are as of this time; identity, capabilities and tools are static for the session. */
   generatedAt: number;
   identity: {
     /** Whether this endpoint has completed its mesh bind. Configured labels are not a bound identity. */
@@ -119,12 +120,17 @@ export interface Orientation {
   access: {
     /** auth mode → these grants are broker-enforced; open mode → advisory (host-trusted) only. */
     authMode: boolean;
+    state?: "open" | "current" | "last-known" | "unknown";
+    notice?: string;
     /** Active read set — channels you currently receive. */
     read: string[];
     /** Read ACL — channels you MAY join (equals `read` when no creds). */
     readAcl: string[];
-    /** Post ACL — channels you may broadcast to. Empty ⇒ read-only (default-deny). */
+    /** Post ACL — channels you may broadcast to. Empty with a known `state` and no `partialPost` ⇒ read-only (default-deny). */
     post: string[];
+    /** Families you may read or post in only partly, because some of their channels are excluded. */
+    partialRead?: string[];
+    partialPost?: string[];
     /** Concrete channels in the read ACL you are NOT on yet, each with its registry note when the
      *  registry has one: where to look before the first send, without a second call. */
     joinable: { channel: string; note?: string }[];
@@ -215,6 +221,10 @@ export function buildOrientation(
     ? shown.join(", ") + (peers.length > shown.length ? `, +${peers.length - shown.length} more` : "")
     : "no other peers present";
   const principal = parsePrincipalKey(agent.id);
+  const access = agent.channelAccess();
+  const joined = agent.joinedChannels?.() ?? config.subscribe;
+  const active = access.state === "current" ? joined.filter((channel) => access.knownRead(channel)) : joined;
+  const accessNotice = (channelAccessNotice(access) + partialChannelAccessNotice(access)).trim();
 
   return {
     v: 1,
@@ -240,11 +250,15 @@ export function buildOrientation(
       // are broker-enforced, so `!!config.creds` told every agent on one that its grants were
       // advisory and host-trusted. Nothing on the wire corrects a card that misstates the posture.
       authMode: isAuthed(config),
-      read: config.subscribe,
-      readAcl: config.allowSubscribe,
-      post: config.allowPublish,
-      joinable: config.allowSubscribe
-        .filter((c) => isConcreteChannel(c) && !config.subscribe.includes(c))
+      state: access.state,
+      ...(accessNotice ? { notice: accessNotice } : {}),
+      read: active,
+      readAcl: [...access.read],
+      post: [...access.post],
+      ...(access.partialRead?.length ? { partialRead: [...access.partialRead] } : {}),
+      ...(access.partialPost?.length ? { partialPost: [...access.partialPost] } : {}),
+      joinable: access.read
+        .filter((c) => isConcreteChannel(c) && !active.includes(c))
         .map((channel) => {
           const note = agent.channelInfo(channel).description?.trim();
           return note ? { channel, note } : { channel };
@@ -268,6 +282,7 @@ export function renderOrientation(o: Orientation): string {
   const tools = new Set([...o.tools.core, ...o.tools.more].map((t) => t.name));
   const who = peerLabel(o.identity);
   const aclDiffers =
+    !!o.access.partialRead?.length ||
     o.access.readAcl.length !== o.access.read.length ||
     o.access.readAcl.some((c) => !o.access.read.includes(c));
 
@@ -289,7 +304,8 @@ export function renderOrientation(o: Orientation): string {
     `Access — ${o.access.authMode ? "auth mode (grants are broker-enforced)" : "open mode (grants advisory, host-trusted)"}:`,
     `  • read: ${fmt(o.access.read)}`,
   ];
-  if (aclDiffers) lines.push(`  • may join (read ACL): ${fmt(o.access.readAcl)}`);
+  if (o.access.notice) lines.push(`  • ${o.access.notice}`);
+  if (aclDiffers) lines.push(`  • may join (read ACL): ${channelAccessList(o.access.state, o.access.readAcl, o.access.partialRead, "—")}`);
   if (o.access.joinable.length)
     lines.push(`  • not on yet: ${o.access.joinable.map((j) => `#${j.channel}${j.note ? ` (${j.note})` : ""}`).join(", ")}${tools.has("cotal_join") ? " · join one with cotal_join" : ""}`);
   const endpointHelp = tools.has("cotal_endpoints") ? "cotal_endpoints lists what your credential's grants cover" : "";
@@ -297,7 +313,7 @@ export function renderOrientation(o: Orientation): string {
     ? "pass a command's instance to cotal_describe and cotal_invoke as instance" : "";
   const endpointAdvice = [endpointHelp, pinHelp].filter(Boolean).join("; ");
   lines.push(
-    `  • post: ${o.access.post.length ? fmt(o.access.post) : "— (read-only; no post channels)"}`,
+    `  • post: ${channelAccessList(o.access.state, o.access.post, o.access.partialPost, "— (read-only; no post channels)")}`,
     `  • capabilities: ${o.capabilities.length ? o.capabilities.join(", ") : "none beyond defaults"}`,
     ...(o.endpoints.length ? [`  • endpoint commands handed at launch: ${o.endpoints.join(", ")}${endpointAdvice ? ` (${endpointAdvice})` : ""}`] : []),
     "",

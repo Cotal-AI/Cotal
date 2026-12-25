@@ -27,7 +27,7 @@
  * No broker: the MeshAgent constructor builds an endpoint but never connects, so `ep` is swapped for
  * one that throws. Run: pnpm smoke:manager-invoke-verdict
  */
-import { EpEnvelopeError, EP_UNANSWERED, EP_UNBOUND_RESPONDER, EP_UNDECLARED_ARG, managerCallerBinding, submitAndFollowGoal } from "@cotal-ai/core";
+import { declaredChannelAccess, EpEnvelopeError, EP_UNANSWERED, EP_UNBOUND_RESPONDER, EP_UNDECLARED_ARG, managerCallerBinding, submitAndFollowGoal } from "@cotal-ai/core";
 import { MeshAgent } from "../src/agent.js";
 import { DOCS_VERSION } from "../src/docs.js";
 import type { AgentConfig } from "../src/config.js";
@@ -49,6 +49,9 @@ const cfg: AgentConfig = {
   subscribe: [], allowSubscribe: [], allowPublish: [],
 };
 
+const openChannelAccess = () => declaredChannelAccess([], [], "open");
+const legacyChannelRoute = () => "legacy" as const;
+
 /** Render one failure through the real `managerInvoke`. `purgeHistory` is the shortest public path
  *  to it: no target block, no goal follow, so nothing between the throw and the rendering. */
 async function render(thrown: unknown): Promise<string> {
@@ -57,7 +60,7 @@ async function render(thrown: unknown): Promise<string> {
     invokeService: () => Promise.reject(thrown),
     principal: { owner: "local", actor: "caller" },
   };
-  (a as unknown as { _connected: boolean })._connected = true;
+  Object.assign(a, { _connected: true, _transportConnected: true });
   const r = await a.purgeHistory();
   return r.ok === false ? (r.error ?? "") : `UNEXPECTED ok:true`;
 }
@@ -135,6 +138,8 @@ check("manager control refuses an unparseable bearer", malformedRefused);
 const spawning = new MeshAgent(managerConfig);
 let followedOnMain = false;
 const standing = {
+  channelAccess: () => declaredChannelAccess([], [], "last-known"),
+  channelRoutingMode: legacyChannelRoute,
   principal: { owner, actor: "caller" },
   followServiceGoal: async (endpoint: string, submit: unknown, deadlineMs: number) => {
     followedOnMain = endpoint === "manager" && typeof submit === "function" && deadlineMs >= 40_000;
@@ -142,7 +147,7 @@ const standing = {
   },
 };
 (spawning as unknown as { ep: unknown }).ep = standing;
-(spawning as unknown as { _connected: boolean })._connected = true;
+Object.assign(spawning, { _connected: true, _transportConnected: true });
 const spawned = await spawning.spawn("reviewer");
 check("user spawn delegates follow to its standing endpoint before executing the bearer helper",
   followedOnMain && spawned.ok && (spawned.data as { name?: string })?.name === "followed" &&
@@ -153,13 +158,15 @@ const selfCalls: Array<{ command: string; args: unknown; opts: { instanceId?: st
 function selfAgent(config: AgentConfig): MeshAgent {
   const agent = new MeshAgent(config);
   (agent as unknown as { ep: unknown }).ep = {
+    channelAccess: () => declaredChannelAccess(config.allowSubscribe, config.allowPublish, config.creds ? "last-known" : "open"),
+    channelRoutingMode: legacyChannelRoute,
     principal: { owner: "local", actor: "caller" },
     invokeService: async (_endpoint: string, command: string, args: unknown, opts: { instanceId?: string; target?: unknown }) => {
       selfCalls.push({ command, args, opts });
       return { reply: { ok: true, data: { stopped: true } } };
     },
   };
-  (agent as unknown as { _connected: boolean })._connected = true;
+  Object.assign(agent, { _connected: true, _transportConnected: true });
   return agent;
 }
 const openSelf = selfAgent({ ...cfg, managerInstanceId: instanceId });
@@ -281,7 +288,7 @@ for (const [label, config, expected] of [
       return { reply: { ok: true, data: {} }, responder: { instanceId, epoch: 0 } };
     },
   };
-  (agent as unknown as { _connected: boolean })._connected = true;
+  Object.assign(agent, { _connected: true, _transportConnected: true });
   const tool = cotalToolSpecs(config).find(t => t.name === "cotal_invoke")!;
   const describe = cotalToolSpecs(config).find(t => t.name === "cotal_describe")!;
   const explicitInstance = "p".repeat(26);
@@ -312,7 +319,7 @@ for (const [label, config, expected] of [
     principal: { owner: "local", actor: "caller" },
     invokeService: async () => { throw new EpEnvelopeError("unavailable", "no responder", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "turn-pending" }], "not-executed"); },
   };
-  (agent as unknown as { _connected: boolean })._connected = true;
+  Object.assign(agent, { _connected: true, _transportConnected: true });
   const tool = cotalToolSpecs(config).find(t => t.name === "cotal_invoke")!;
   const result = await tool.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true });
   check("a gone static launcher is reported unavailable without a class fallback",
@@ -334,9 +341,11 @@ for (const [label, config, expected] of [
     const agent = new MeshAgent(cfg);
     let calls = 0;
     (agent as unknown as { ep: unknown }).ep = {
+      channelAccess: openChannelAccess,
+      channelRoutingMode: legacyChannelRoute,
       invokeService: async () => { calls++; throw error; }, principal: { owner: "local", actor: "caller" },
     };
-    (agent as unknown as { _connected: boolean })._connected = true;
+    Object.assign(agent, { _connected: true, _transportConnected: true });
     const result = await spawnTool.run(agent, cfg, { name: "reviewer", ...(model ? { model } : {}) });
     return { result, calls };
   };
@@ -379,7 +388,7 @@ for (const [label, config, expected] of [
     (agent as unknown as { ep: unknown }).ep = {
       invokeService: async () => { calls++; throw error; }, principal: { owner: "local", actor: "caller" },
     };
-    (agent as unknown as { _connected: boolean })._connected = true;
+    Object.assign(agent, { _connected: true, _transportConnected: true });
     const active = (agent as unknown as { activeTurns: Map<string, unknown> }).activeTurns;
     active.set(goalId, { goalId, payload: "owned diagnostic", acceptedAt: Date.now(), deadlineAt: Date.now() + 60_000, surfaced: true });
     const result = await yieldTool.run(agent, cfg, { status: "blocked", turn: goalId });
@@ -427,7 +436,7 @@ for (const [label, config, expected] of [
       },
       principal: { owner: "local", actor: "caller" },
     };
-    (agent as unknown as { _connected: boolean })._connected = true;
+    Object.assign(agent, { _connected: true, _transportConnected: true });
     const r = await agent.purgeHistory();
     return { text: r.ok === false ? (r.error ?? "") : "UNEXPECTED ok:true", calls };
   };
@@ -452,6 +461,8 @@ for (const [label, config, expected] of [
   let launches = 0;
   let state: "starting" | "unavailable" | "joined" = "starting";
   (agent as unknown as { ep: unknown }).ep = {
+    channelAccess: openChannelAccess,
+    channelRoutingMode: legacyChannelRoute,
     principal: { owner: "local", actor: "caller" },
     invokeService: async (_endpoint: string, command: string) => {
       if (command === "ps") {

@@ -8,13 +8,14 @@
  * truth, so the cotal_* surface can't drift across adapters.
  */
 import { z } from "zod";
-import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, channelInAllow, patternInAllow, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, sleepingDmNotice, isBaselineSelfLifecycleCommand, type PresenceStatus } from "@cotal-ai/core";
+import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, sleepingDmNotice, isBaselineSelfLifecycleCommand, type ChannelAccess, type PresenceStatus } from "@cotal-ai/core";
 import type { MeshAgent, InboxItem } from "./agent.js";
 // The neutralization and the per-item rendering live in `framing.ts`, one convention shared with
 // the auto-injected block, and are used here rather than restated. See that file for the rule.
 import { attributionSafe, fmtFrom, shownParticipant } from "./framing.js";
 import { isAuthed, type AgentConfig } from "./config.js";
 import { logicPortOf } from "./agent-port-held.js";
+import { channelAccessNotice, defaultPostChannel, outsideChannelAccess, partialChannelAccessNotice } from "./channel-access.js";
 import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
 import { buildOrientation, presenceLiveness, renderOrientation, type OrientationTool } from "./orientation.js";
 import { runDocs } from "./docs.js";
@@ -192,38 +193,34 @@ export function channelMeta(i: InboxItem): Record<string, string> {
 }
 
 /**
- * The channel a send with none goes to, from the channels the agent reads. A mesh that enforces
- * ACLs refuses a post outside `allowPublish`, so there the default is the first concrete channel
- * the agent reads AND may post to: a read-only channel such as an announcements feed is never it.
- * An open mesh enforces no post ACL, so there it is the first concrete channel read, as the
- * endpoint resolves it. A wildcard subscription like `team.>` is not a destination. Undefined when
- * no channel qualifies; a send without a channel is then refused.
- */
-export function defaultSendChannel(config: Pick<AgentConfig, "allowPublish" | "creds" | "userAuth">, reading: readonly string[], isolated = false): string | undefined {
-  const concrete = reading.filter(isConcreteChannel);
-  return isAuthed(config) ? concrete.find((c) => channelInAllow(config.allowPublish, c, isolated)) : concrete[0];
-}
-
-/**
  * Why a send with no channel has nowhere to go, and the exact next call. Built from the channels
  * the agent reads now and the channels its ACL lets it post to, so the refusal names a channel the
  * agent can use rather than pointing at another tool. Two shapes: on no channel at all, or on
  * channels it may post to none of. `postable` is empty where the ACL grants no concrete post
  * channel the agent could name (an operator widens that; nothing here can).
  */
-export function sendNoDefaultRemedy(config: Pick<AgentConfig, "allowSubscribe" | "allowPublish" | "creds" | "userAuth">, reading: readonly string[], isolated = false): string {
+function sendNoDefaultRemedy(access: ChannelAccess, reading: readonly string[], isolated = false): string {
+  if (access.state === "unknown") return "there is no default channel, because this connection cannot tell which channels you may post to";
   const concrete = reading.filter(isConcreteChannel);
-  const authed = isAuthed(config);
-  const named = [...new Set([...config.allowPublish, ...config.allowSubscribe, ...reading].filter(isConcreteChannel))];
-  const postable = authed ? named.filter((c) => channelInAllow(config.allowPublish, c, isolated)) : named;
+  const named = [...new Set([...access.post, ...access.read, ...reading].filter(isConcreteChannel))];
+  const postable = named.filter((c) => access.state === "open" || access.canPost(c, isolated));
   const where = concrete.length
     ? `you may post to none of the channels you read (${concrete.map((c) => `#${c}`).join(", ")})`
     : "you are on no channel";
+  if (!postable.length && access.partialPost?.length)
+    return `${where}, so there is no default and an omitted channel is refused; name a concrete channel you may post to under ${access.partialPost.map((c) => `#${c}`).join(", ")}, where some channels are excluded`;
   if (!postable.length)
     return `${where}, so there is no default and an omitted channel is refused; your post ACL names no channel you could use, so ask an operator to widen it, and reach peers with cotal_dm or cotal_anycast meanwhile`;
   const first = postable[0]!;
   const list = postable.map((c) => `#${c}`).join(", ");
-  return `${where}, so there is no default and an omitted channel is refused. You may post to ${list}: call cotal_send with channel: "${first}", or cotal_join ${first} first to make it your default`;
+  const join = access.canRead(first, isolated) ? `, or cotal_join ${first} first to make it your default` : "";
+  return `${where}, so there is no default and an omitted channel is refused. You may post to ${list}: call cotal_send with channel: "${first}"${join}`;
+}
+
+/** The channel a post that names none goes to, for a surface that shows the call. */
+export function defaultSendChannel(agent: MeshAgent): string | undefined {
+  const joined = agent.joinedChannels();
+  return defaultPostChannel(agent.channelAccess(), joined, joined.some(hasPluginRoot) ? logicPortOf(agent).read.channelRoutingMode() : "legacy");
 }
 
 /** The orientation card as the model reads it, over the SAME gated tool list the connector exposes
@@ -441,11 +438,6 @@ export function cotalToolSpecs(
   // The same rule for the workflow-run door (SPEC 14.3): the `run` capability mints the manager's
   // run-* rows, so cotal_run is advertised only where the wire would admit it.
   const canRun = !isAuthed(config) || (config.capabilities?.includes("run") ?? false);
-  const defaultChannel = defaultSendChannel(config, config.subscribe);
-  // Tool schemas can be built before any connection has admitted a route.
-  const sendHint = isAuthed(config) && [...config.subscribe, ...config.allowSubscribe, ...config.allowPublish].some(hasPluginRoot)
-    ? "defaults to the first concrete channel you follow and may post to on the current route"
-    : defaultChannel ? `default: ${defaultChannel}` : `REQUIRED: ${sendNoDefaultRemedy(config, config.subscribe)}`;
   const specs: CotalToolSpecDecl[] = [
     {
       name: "cotal_orientation",
@@ -686,7 +678,7 @@ export function cotalToolSpecs(
           .string()
           .optional()
           .describe(
-            `Channel to send on (${sendHint}). ${PATTERN_SEND_HELP} Reply on the channel you received a message on.`,
+            `Channel to send on. If omitted, uses the first concrete channel you follow and may post to. ${PATTERN_SEND_HELP} Reply on the channel you received a message on.`,
           ),
         mentions: z
           .array(z.string())
@@ -698,23 +690,30 @@ export function cotalToolSpecs(
       async run(agent, config, { text: msg, channel, mentions }: { text: string; channel?: string; mentions?: string[] }) {
         const refusal = channel === undefined ? undefined : sendChannelRefusal(channel);
         if (refusal !== undefined) return err(`Couldn't send: ${refusal}`);
+        const rights = () => agent.settledChannelAccess().catch((e: unknown) => {
+          throw new Error(`${(e as Error).message}. The message was not sent.`, { cause: e });
+        });
         try {
+          const access = await rights();
           const joined = agent.joinedChannels();
           const needsRoute = channel === undefined
-            ? joined.some(hasPluginRoot) || config.allowSubscribe.some(hasPluginRoot) || config.allowPublish.some(hasPluginRoot)
+            ? joined.some(hasPluginRoot) || access.read.some(hasPluginRoot) || access.post.some(hasPluginRoot)
             : hasPluginRoot(channel);
           const route = needsRoute && isAuthed(config) ? logicPortOf(agent).read.channelRoutingMode() : "legacy";
           const isolated = route === "isolated";
-          const target = channel ?? defaultSendChannel(config, joined, isolated);
+          const target = channel ?? defaultPostChannel(access, joined, route);
           if (route === undefined && (target === undefined || hasPluginRoot(target))) return err(`Couldn't send: ${ROUTING_UNKNOWN}`);
-          if (target === undefined) return err(`Couldn't send: ${sendNoDefaultRemedy(config, joined, isolated)}.`);
+          if (target === undefined) return err(`Couldn't send: ${sendNoDefaultRemedy(access, joined, isolated)}.${channelAccessNotice(access)}`);
           // Bound by the post ACL before touching the mesh, as cotal_join is by the read ACL. Only a
           // mesh that enforces ACLs refuses the post, so only there is it refused here.
-          if (isAuthed(config) && !channelInAllow(config.allowPublish, target, isolated))
+          if (isAuthed(config) && !access.canPost(target, isolated))
             return err(
-              `Can't post to #${target}: it's outside your post ACL (allowPublish: ${config.allowPublish.length ? config.allowPublish.map((c) => `#${c}`).join(", ") : "none"}). Nothing was sent.`,
+              `Can't post to #${target}: ${outsideChannelAccess("post", access)}. Nothing was sent.${channelAccessNotice(access)}`,
             );
           const receipt = await agent.describeSendChannel(target);
+          const now = await rights();
+          if (isAuthed(config) && !now.canPost(target, isolated))
+            return err(`Can't post to #${target}: ${outsideChannelAccess("post", now)}. Nothing was sent.${channelAccessNotice(now)}`);
           const m = await agent.send(msg, target, mentions);
           return ok(sendResult(m.channel ?? target, m.mentions ?? [], receipt, agent.channelInfo(m.channel ?? target).replay) + `\nmessage_id: ${m.id}`);
         } catch (e) {
@@ -809,9 +808,10 @@ export function cotalToolSpecs(
       async run(agent, _config, { filter, all, after }: { filter?: string; all?: boolean; after?: string }) {
         if (!agent.connected) return ok(`Not connected to the mesh yet (${config.servers}).`);
         const list = await agent.listChannels();
+        const access = agent.channelAccess();
         const isolated = list.some((c) => hasPluginRoot(c.channel)) && isAuthed(config) &&
           logicPortOf(agent).read.channelRoutingMode() === "isolated";
-        if (!list.length) return ok(`No channels in "${config.space}" yet.`);
+        if (!list.length) return ok(`No channels in "${config.space}" yet.${channelAccessNotice(access)}`);
         const want = filter?.trim().toLowerCase();
         let events = 0;
         let outside = 0;
@@ -820,7 +820,7 @@ export function cotalToolSpecs(
           .filter((c) => {
             if (all || c.joined || c.durableUnclosed) return true;
             if (c.event) events++;
-            else if (!(isConcreteChannel(c.channel) ? channelInAllow : patternInAllow)(config.allowSubscribe, c.channel, isolated)) outside++;
+            else if (access.state !== "unknown" && !access.knownRead(c.channel, isolated)) outside++;
             else return true;
             return false;
           })
@@ -870,6 +870,10 @@ export function cotalToolSpecs(
           outside ? `${outside} channel${outside === 1 ? "" : "s"} outside your read ACL` : "",
         ].filter(Boolean);
         if (left.length) notes.push(`Not listed: ${left.join(" and ")}. Pass all: true to list them too.`);
+        const notice = channelAccessNotice(access).trim();
+        if (notice) notes.push(notice);
+        const partial = partialChannelAccessNotice(access).trim();
+        if (partial) notes.push(partial);
         if (rest.length > page.length)
           notes.push(
             `Listed ${page.length} of ${rest.length}${after === undefined ? "" : ` after #${after}`}. To continue, call cotal_channels with after: ${JSON.stringify(page[page.length - 1].channel)} and the same filter and all.`,
@@ -928,12 +932,15 @@ export function cotalToolSpecs(
         // Bound by the read ACL before touching the mesh — a clear refusal beats a broker/manager
         // rejection. (Auth mode also enforces this server-side; this is the friendly client gate.) A
         // pattern must lie inside one entry, so every channel it matches is readable.
+        let access: ChannelAccess;
+        try { access = await agent.settledChannelAccess(); }
+        catch (e) { return err(`Couldn't join #${channel}: ${(e as Error).message}`); }
         const route = hasPluginRoot(channel) && isAuthed(config) ? logicPortOf(agent).read.channelRoutingMode() : "legacy";
         if (route === undefined) return err(`Couldn't join: ${ROUTING_UNKNOWN}`);
         const isolated = route === "isolated";
-        if (!(isConcreteChannel(channel) ? channelInAllow : patternInAllow)(config.allowSubscribe, channel, isolated))
+        if (!access.canRead(channel, isolated))
           return err(
-            `Can't join #${channel}: it's outside your read ACL (allowSubscribe: ${config.allowSubscribe.map((c) => `#${c}`).join(", ")}).`,
+            `Can't join #${channel}: ${outsideChannelAccess("read", access)}.${channelAccessNotice(access)}`,
           );
         try {
           const r = await agent.joinChannel(channel);
