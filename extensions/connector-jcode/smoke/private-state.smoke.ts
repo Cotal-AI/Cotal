@@ -622,11 +622,14 @@ try {
 
     const everyPath = cursorCase("six-paths");
     const cursorEntries = jcodeCredentialMirrorInventory(everyPath.home, everyPath.sources).filter((entry) => entry.family === "cursor-state");
+    const distinct = (paths: string[]) => paths.length === 6 && new Set(paths).size === 6;
+    check("the inventory has six Cursor entries, each with a source and a destination of its own",
+      distinct(cursorEntries.map((entry) => entry.source)) && distinct(cursorEntries.map((entry) => entry.destinationRelative)), cursorEntries.map((entry) => entry.destinationRelative));
     // `Cursor` and `cursor` name one file where the file system ignores case, as on macOS. The first of the two writes it.
+    // Paths that differ in more than case have to be files of their own.
     cursorEntries.forEach((entry, index) => { if (!existsSync(entry.source)) writeCursorDb(entry.source, cursorValues(`path${index}`)).close(); });
     everyPath.mirror();
-    const fileOf = (path: string) => statSync(path).ino;
-    const writtenBy = (path: string) => cursorEntries.findIndex((entry) => fileOf(entry.source) === fileOf(path));
+    const writtenBy = (path: string) => cursorEntries.findIndex(({ source }) => source.toLowerCase() === path.toLowerCase() && statSync(source).ino === statSync(path).ino);
     const publishedPaths = cursorEntries.filter((entry) => isExtractOf(join(everyPath.home, entry.destinationRelative), cursorValues(`path${writtenBy(entry.source)}`)));
     check("all six Cursor paths are in the inventory and each publishes the extract of its source", cursorEntries.length === 6 && publishedPaths.length === 6, cursorEntries.map((entry) => entry.destinationRelative));
 
