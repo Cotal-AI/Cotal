@@ -16,14 +16,14 @@ const failures = {
   "space-unavailable": { message: "Cotal cannot use this space from this computer right now.", action: "none" },
   "permission-denied": { message: "This space has not allowed this computer to start a Manager.", action: "none" },
   "local-state-error": { message: "Cotal cannot use its saved setup for this space on this computer.", action: "none" },
-  "manager-cleanup-repair-required": { message: "This space's agent host can't start until Repair removes an old registration.", action: "repair" },
+  "manager-cleanup-repair-required": { message: "This space's agent host can't start until an old registration is removed.", action: "repair" },
   "start-failed": { message: "Cotal could not start the Manager on this computer.", action: "repair" },
   "service-manager-silent": { message: (computer: string) => `${computer}'s service manager didn't answer in time, so Managers can't start there yet.`, action: "none" },
 } as const;
 
 export type ManagerStartFailureCode = keyof typeof failures;
 
-export const repairConnectorGeneration = "Choose Repair in Background service in the app.";
+export const repairConnectorGeneration = "Restart the background service in the app.";
 
 export function isManagerStartFailureCode(code: unknown): code is ManagerStartFailureCode {
   return typeof code === "string" && Object.hasOwn(failures, code);

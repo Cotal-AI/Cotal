@@ -1,0 +1,104 @@
+import { DaemonRefusal } from "../model";
+import { Store } from "./store";
+
+export type Page = "home" | "apps" | "settings";
+
+/** One thing the person started. It belongs to what it changes, so it never blocks anything else. */
+export interface Operation {
+  readonly key: string;
+  readonly label: string;
+  /** What to call it when it fails. */
+  readonly failure: string;
+  readonly state: "running" | "stopping" | "failed";
+  readonly startedAt: number;
+  readonly line?: string;
+  readonly percent?: number;
+  /** How the person gets out of it. `cancel` stops it. `leave` stops waiting for a change that goes on by itself. */
+  readonly way: "cancel" | "leave";
+  readonly error?: unknown;
+}
+
+export interface Handle {
+  readonly signal: AbortSignal;
+  update(patch: Pick<Partial<Operation>, "label" | "line" | "percent" | "way">): void;
+}
+
+export interface Start { label: string; failure: string; way?: "leave" }
+
+/** Runs what the person starts: one operation per thing, any number of things at once, each with its own way out. */
+export class Operations extends Store<{ readonly all: Readonly<Record<string, Operation>> }> {
+  private readonly open = new Map<string, { stop: AbortController; leave: () => void }>();
+  /** Does again what failed, as it was asked for. */
+  private readonly failed = new Map<string, () => void>();
+  constructor(private readonly now: () => number = Date.now) { super({ all: {} }); }
+
+  of(key: string): Operation | undefined { return this.get().all[key]; }
+  busy(key: string): boolean { return this.open.has(key); }
+  running(): Operation[] { return Object.values(this.get().all).filter(operation => operation.state !== "failed"); }
+
+  /** Answers what `work` returned, or nothing when it failed, was stopped or was left: a failure stays on the operation until it is
+   *  dismissed or started again, and the others leave nothing behind. An end that isn't the stop itself is a failure even after
+   *  Cancel, so a change that failed by itself, or whose end nobody saw, is never passed over in silence. */
+  async run<T>(key: string, start: Start, work: (handle: Handle) => Promise<T>): Promise<T | undefined> {
+    if (this.busy(key)) return undefined;
+    this.failed.delete(key);
+    const stop = new AbortController();
+    let leave = () => {};
+    const leaving = new Promise<undefined>(resolve => { leave = () => resolve(undefined); });
+    const mine = { stop, leave };
+    this.open.set(key, mine);
+    this.put({ key, label: start.label, failure: start.failure, state: "running", startedAt: this.now(), way: start.way ?? "cancel" });
+    const update: Handle["update"] = patch => {
+      const current = this.of(key);
+      if (current && this.open.get(key) === mine) this.put({ ...current, ...patch });
+    };
+    const working = work({ signal: stop.signal, update });
+    working.catch(() => undefined);
+    try {
+      const result = await Promise.race([working, leaving]);
+      this.drop(key);
+      return result;
+    } catch (error) {
+      if (stop.signal.aborted && error === stop.signal.reason || error instanceof DaemonRefusal && error.native === "CANCELLED") this.drop(key);
+      else {
+        this.failed.set(key, () => void this.run(key, start, work));
+        this.put({ ...this.of(key)!, state: "failed", error, line: undefined, percent: undefined });
+      }
+      return undefined;
+    } finally { this.open.delete(key); }
+  }
+
+  /** The person wants out. */
+  end(key: string): void {
+    const mine = this.open.get(key), current = this.of(key);
+    if (!mine || mine.stop.signal.aborted || !current) return;
+    if (current.way === "leave") return mine.leave();
+    this.put({ ...current, state: "stopping" });
+    mine.stop.abort(new DOMException("You stopped this.", "AbortError"));
+  }
+
+  /** Try once more what failed. */
+  again(key: string): void { if (!this.busy(key)) this.failed.get(key)?.(); }
+
+  /** Clears a failure the person has read, or that no longer applies. */
+  dismiss(key: string): void { if (this.of(key)?.state === "failed") this.drop(key); }
+
+  private put(operation: Operation): void { this.set({ all: { ...this.get().all, [operation.key]: operation } }); }
+  private drop(key: string): void {
+    const { [key]: _, ...all } = this.get().all;
+    this.failed.delete(key);
+    this.set({ all });
+  }
+}
+
+/** The pages whose own rows show an operation. The sidebar counts it on those pages, so it is never out of sight. */
+export function pagesOf(key: string): readonly Page[] {
+  const [kind] = key.split(":");
+  switch (kind) {
+    case "service": case "account": case "fix": return ["home", "settings"];
+    case "space": case "spaces": case "agent": return ["home"];
+    case "app": case "apps": return ["apps"];
+    case "move": return ["home", "settings"];
+    default: return ["settings"];
+  }
+}

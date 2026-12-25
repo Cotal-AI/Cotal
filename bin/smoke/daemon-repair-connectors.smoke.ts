@@ -76,15 +76,15 @@ await cell("applying runs the connector repair once, then starts the stopped spa
   assert.equal(done.filter(step => step.changed).length, 2);
 });
 
-await cell("a connector repair that fails stops the run, says so plainly and keeps the service's words for Details", async () => {
+await cell("a connector repair that fails stops the run, says so plainly and keeps the service's words", async () => {
   const plan = planFrom(probe([refused("team", SEED)]), VERSION);
   const daemonRefusal = Object.assign(new Error("the daemon refused connectors-repair: MANAGER_UNAVAILABLE connector repair failed (exit 1): npm is not on PATH"), { code: "LIFECYCLE_BLOCKED", native: { code: "MANAGER_UNAVAILABLE" } });
   let starts = 0;
   const done = await runSteps(plan.steps, async (step: RepairStep) => { if (step.step === "connectors") throw daemonRefusal; starts++; return "started"; });
   const connectors = done.find(step => step.step === "connectors")!;
   assert.equal(starts, 0, "the space is not started on connectors that failed");
-  assert.equal(connectors.failed, "Cotal couldn't set up the agent app connectors. Details shows what the background service said.");
-  assert.match(connectors.detail ?? "", /npm is not on PATH/, "Details keeps the cause");
+  assert.equal(connectors.failed, "Cotal couldn't set up the agent app connectors.");
+  assert.match(connectors.detail ?? "", /npm is not on PATH/, "the cause is kept");
 });
 
 if (failed.length) { console.log(`${failed.length} of ${cells} cells failed`); process.exit(1); }

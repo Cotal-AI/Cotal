@@ -5,9 +5,9 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 
-// The app's own periods (desktop/src/main.ts): a recheck five minutes after a check that found no release, a 60 s
+// The app's own periods (desktop/src/state/updates.ts): a recheck five minutes after a check that found no release, a 60 s
 // poll, and automatic apply attempts ten minutes apart. After a check that found an update the next check is an
-// hour away (APP_CHECK_INTERVAL). The hour is read from the source and is not measured here. The verdict waits
+// hour away (CHECK_MS). The hour is read from the source and is not measured here. The verdict waits
 // for the shorter observable: after a check that found the update, a healthy page asks for the update file at once.
 const CHECK_RETRY_MS = 5 * 60_000;
 const POLL_MS = 60_000;
@@ -109,7 +109,7 @@ async function settingsAfterVerdict({ run, app, ax, diagnostic }, note) {
     await ax('settings');
     await delay(1000);
   } catch (error) { text.window = { error: diagnostic(error) }; }
-  for (const id of ['settings-update-summary', 'settings-last-check', 'settings-message', 'notice']) {
+  for (const id of ['settings-update-summary', 'settings-last-check']) {
     try { text[id] = await ax('text', id); } catch (error) { text[id] = { error: diagnostic(error) }; }
   }
   return text;
@@ -126,13 +126,13 @@ async function settingsAfterVerdict({ run, app, ax, diagnostic }, note) {
  * is an hour away, so the case waits for the shorter observable: the update file is not requested in the apply gap
  * plus a poll plus slack. It shows what follows a failed preference read. It does not show that busy request slots
  * happen on a person's Mac. After the close nothing here presses, retries or closes again.
- * The proof opens Settings before the close, and the page's other read of the preference, while Settings is open, is in selectView only (desktop/src/main.ts:2245), which runs when a view is selected and not on a timer or a status frame, so a Settings view left selected behind a closed window does not read the preference again.
+ * After a failed read every later poll reads the preference again before it installs. Opening Settings does not read it.
  */
 export async function closedPreferenceCase(ctx) {
   const { requests, record, ax, setMode, installed, target, out, run, call, node, cli, cotalHome } = ctx;
   const evidence = { schema: 1, case: 'closed-window-preference', source: ctx.source, target, timeline: {}, savedState: {}, stateSamples: [], hops: {}, invalidWindow: {}, restore: {}, daemonControl: {},
     scope: 'shows what follows a failed preference read; does not show that busy request slots happen on a person\'s Mac',
-    hour: 'the one-hour recheck is read from desktop/src/main.ts (APP_CHECK_INTERVAL and the gate set after a check), not measured' };
+    hour: 'the one-hour recheck is read from desktop/src/state/updates.ts (CHECK_MS and the gate set after a check), not measured' };
   const file = join(cotalHome, 'update-settings.json');
   const write = () => writeFileSync(join(out, 'closed-window-preference.json'), JSON.stringify(evidence, null, 2));
   const mark = (name, at = Date.now()) => { evidence.timeline[name] = stamp(at); write(); };
@@ -256,7 +256,7 @@ export async function closedPreferenceCase(ctx) {
     evidence.appAtVerdict = await ax('describe').catch(failure => ({ error: ctx.diagnostic(failure) }));
     evidence.installedVersion = (() => { try { return installed(); } catch { return null; } })();
     evidence.requests = requests.map(({ at, path, mode }) => ({ at: stamp(at), path, mode }));
-    evidence.settingsAfterVerdict = await settingsAfterVerdict(ctx, 'read after reopening the window. Opening Settings reads the automatic update preference again, and the file is healthy by then, so this text may already show the healed state');
+    evidence.settingsAfterVerdict = await settingsAfterVerdict(ctx, 'read after reopening the window. A poll reads the automatic update preference again, and the file is healthy by then, so this text may already show the healed state');
     evidence.verdict = error.message;
     write();
     throw error;

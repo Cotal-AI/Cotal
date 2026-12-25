@@ -1,0 +1,122 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Operations, pagesOf, type Handle } from "../src/lib/operations.ts";
+import { DaemonRefusal } from "../src/model.ts";
+import { settle } from "./stage.ts";
+
+/** Work that goes on until the test ends it. */
+function work<T = void>() {
+  let answer!: (value: T) => void, fail!: (error: unknown) => void, handle!: Handle;
+  const promise = new Promise<T>((resolve, reject) => { answer = resolve; fail = reject; });
+  return { run: (given: Handle) => { handle = given; return promise; }, answer, fail, get handle() { return handle; } };
+}
+const start = { label: "Installing…", failure: "It wasn't installed" };
+
+test("any number of things run at once, and one thing only once", async () => {
+  const operations = new Operations(), claude = work(), codex = work(), again = work();
+  void operations.run("app:claude", start, claude.run);
+  void operations.run("app:codex", start, codex.run);
+  assert.equal(await operations.run("app:claude", start, again.run), undefined);
+  assert.equal(again.handle, undefined, "the second press starts nothing");
+  assert.deepEqual(operations.running().map(item => item.key), ["app:claude", "app:codex"]);
+  codex.answer();
+  await settle();
+  assert.equal(operations.of("app:codex"), undefined, "a finished one leaves its row");
+  assert.equal(operations.of("app:claude")?.state, "running", "the other goes on");
+});
+
+test("progress is kept on its own row, and nothing is written after the end", async () => {
+  const operations = new Operations(), claude = work(), codex = work();
+  void operations.run("app:claude", start, claude.run);
+  void operations.run("app:codex", start, codex.run);
+  claude.handle.update({ line: "Downloading", percent: 40 });
+  assert.deepEqual([operations.of("app:claude")?.line, operations.of("app:claude")?.percent, operations.of("app:codex")?.line], ["Downloading", 40, undefined]);
+  claude.answer();
+  await settle();
+  claude.handle.update({ line: "Too late" });
+  assert.equal(operations.of("app:claude"), undefined);
+});
+
+test("a failure stays on its row until it is read, and Try again does the same work", async () => {
+  const operations = new Operations();
+  let runs = 0;
+  const failing = async () => { runs++; throw new Error("no network"); };
+  assert.equal(await operations.run("app:claude", start, failing), undefined);
+  assert.equal(operations.of("app:claude")?.state, "failed");
+  assert.equal((operations.of("app:claude")?.error as Error).message, "no network");
+  assert.deepEqual(operations.running(), [], "a failure is not running");
+  operations.again("app:claude");
+  await settle();
+  assert.equal(runs, 2);
+  operations.dismiss("app:claude");
+  assert.equal(operations.of("app:claude"), undefined);
+  operations.again("app:claude");
+  await settle();
+  assert.equal(runs, 2, "a failure that was read is not started again");
+});
+
+test("Cancel stops the work at once, says so while it ends, and leaves no failure", async () => {
+  const operations = new Operations(), claude = work();
+  const done = operations.run("app:claude", start, claude.run);
+  operations.end("app:claude");
+  assert.equal(claude.handle.signal.aborted, true);
+  assert.equal(operations.of("app:claude")?.state, "stopping");
+  operations.end("app:claude");
+  claude.fail(new DaemonRefusal("USAGE_INVALID", "You stopped this.", "CANCELLED"));
+  assert.equal(await done, undefined);
+  assert.equal(operations.of("app:claude"), undefined);
+});
+
+test("work that waits in the window ends with the stop itself, which is no failure either", async () => {
+  const operations = new Operations();
+  const done = operations.run("service", start, ({ signal }) => new Promise((_, reject) => { signal.addEventListener("abort", () => reject(signal.reason)); }));
+  operations.end("service");
+  await done;
+  assert.equal(operations.of("service"), undefined);
+});
+
+test("any other end after Cancel stays on its row: nobody saw the end, or the work failed by itself", async () => {
+  for (const error of [new DaemonRefusal("OPERATION_UNKNOWN", "Cotal stopped waiting."), new Error("the disk is full")]) {
+    const operations = new Operations(), claude = work();
+    const done = operations.run("app:claude", start, claude.run);
+    operations.end("app:claude");
+    claude.fail(error);
+    assert.equal(await done, undefined);
+    assert.equal(operations.of("app:claude")?.state, "failed", error.message);
+    assert.equal(operations.of("app:claude")?.error, error);
+  }
+});
+
+test("a refusal that says the person stopped it is not a failure", async () => {
+  const operations = new Operations();
+  await operations.run("app:claude", start, async () => { throw new DaemonRefusal("USAGE_INVALID", "You stopped this.", "CANCELLED"); });
+  assert.equal(operations.of("app:claude"), undefined);
+});
+
+test("what can't be stopped can be left: the row is free at once and its end comes back to nobody", async () => {
+  const operations = new Operations(), stop = work();
+  const done = operations.run("service", { ...start, way: "leave" }, stop.run);
+  operations.end("service");
+  assert.equal(await done, undefined);
+  assert.equal(stop.handle.signal.aborted, false, "nothing is stopped");
+  assert.equal(operations.busy("service"), false);
+  const next = work();
+  void operations.run("service", start, next.run);
+  stop.fail(new Error("late"));
+  await settle();
+  assert.equal(operations.of("service")?.state, "running", "the late end belongs to what was left, not to what runs now");
+});
+
+test("dismissing touches only a failure", () => {
+  const operations = new Operations(), claude = work();
+  void operations.run("app:claude", start, claude.run);
+  operations.dismiss("app:claude");
+  assert.equal(operations.of("app:claude")?.state, "running");
+});
+
+test("each kind of operation is counted on the page that shows it", () => {
+  for (const [key, pages] of [
+    ["app:claude", ["apps"]], ["apps", ["apps"]], ["space:acme", ["home"]], ["spaces", ["home"]], ["agent:uid", ["home"]], ["service", ["home", "settings"]],
+    ["account:https://cotal.cloud/api/auth", ["home", "settings"]], ["fix", ["home", "settings"]], ["move", ["home", "settings"]], ["update", ["settings"]], ["log", ["settings"]], ["name", ["settings"]],
+  ] as const) assert.deepEqual([...pagesOf(key)], [...pages], key);
+});

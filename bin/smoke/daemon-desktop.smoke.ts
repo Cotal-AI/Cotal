@@ -17,7 +17,7 @@ import { exchangeDesktopRequest, parseDesktopRequest, readDesktopRequest, runDes
 import { holdLifetime } from "../daemon/lifetime.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { serveDaemon, type DaemonRequestWorker, type RunningDaemon, type ServerCounters } from "../daemon/server.js";
-import { createHostedManagers, HostedManagerRefusal } from "../daemon/manager.js";
+import { createHostedManagers, daemonManagerRoot, HostedManagerRefusal } from "../daemon/manager.js";
 import { createDaemonWorker } from "../daemon/worker.js";
 import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
 import { parseRequest } from "../daemon/protocol.js";
@@ -183,6 +183,23 @@ try {
     }
   } finally { writer.kill(); await new Promise(resolve => writer.once("exit", resolve)); }
   rmSync(logFile);
+  const spaceRoot = daemonManagerRoot("team", homeCotalDir()), spaceLog = join(spaceRoot, "manager.log");
+  const noSpaceLog = await request({ op: "log", space: "team" });
+  check("a space without a log is an explicit empty result", noSpaceLog.ok === true && noSpaceLog.result.text === "" && noSpaceLog.result.truncated === false);
+  mkdirSync(spaceRoot, { recursive: true, mode: 0o700 });
+  writeFileSync(spaceLog, `earlier agent host output\n${"z\\".repeat(20_000)}\nagent start failed: test reason\neyJspace.token.signature\n`, { mode: 0o600 });
+  const ofSpace = await request({ op: "log", space: "team" });
+  check("a space's log is its own, bounded and redacted", ofSpace.ok === true && ofSpace.result.truncated === true && ofSpace.result.text.endsWith("agent start failed: test reason\n<redacted>\n")
+    && !ofSpace.result.text.includes("earlier agent host output") && Buffer.byteLength(ofSpace.result.text) <= 24 * 1024);
+  check("a space's log fits one reply line of the app", Buffer.byteLength(JSON.stringify(ofSpace)) <= 64 * 1024);
+  const ownLog = await request({ op: "log" });
+  check("the background service's own log stays apart", ownLog.ok === true && ownLog.result.text === "");
+  const escaped = await request({ op: "log", space: "../team" });
+  check("a space's log never accepts a path", escaped.ok === false && escaped.error.code === "BAD_REQUEST");
+  chmodSync(spaceLog, 0o644);
+  const readable = await request({ op: "log", space: "team" });
+  check("a log that others can read is not shown", readable.ok === false && !JSON.stringify(readable).includes("agent start failed"));
+  rmSync(spaceRoot, { recursive: true });
 
   check("missing daemon is not reported connected", absent.ok === false);
   daemon = await serveDaemon({ paths, version, peerUid: (sock) => peerCredentials(sock).uid });

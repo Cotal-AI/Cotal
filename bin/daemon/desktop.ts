@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
 import { arch, homedir, platform, release, totalmem } from "node:os";
+import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMeshRegistry, readUpdateChoices, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
 import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "./update-settings-refusals.js";
@@ -22,6 +23,7 @@ import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } fro
 import { logTimePrefix, nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, isReviewedLogout, LOGOUT_REVIEW_CHANGED, LOGOUT_REVIEW_MISSING, type AgentRowRequest, type DaemonGenerationState, type DaemonResponse, type LogoutReview, type ReviewedLogout } from "./protocol.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE, DISCONNECT_REVIEW_UNREADABLE, isReviewedServiceDisconnect, readServiceDisconnectReview, type ReviewedServiceDisconnect, type ServiceDisconnectReview } from "./protocol.js";
+import { daemonManagerRoot } from "./manager-root.js";
 import { pickUpOlderService, runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent, type RepairHandover } from "./repair.js";
 import type { ServiceOwner } from "./repair.js";
@@ -41,7 +43,9 @@ export type DesktopRequest =
   | { readonly op: "update-latest" }
   | { readonly op: "update-release"; readonly version: string }
   | { readonly op: "about"; readonly ownership?: boolean }
-  | { [K in "command-line" | "status" | "status-watch" | "log" | "service" | "start"]: { readonly op: K } }["command-line" | "status" | "status-watch" | "log" | "service" | "start"]
+  | { [K in "command-line" | "status" | "status-watch" | "service" | "start"]: { readonly op: K } }["command-line" | "status" | "status-watch" | "service" | "start"]
+  /** The end of the background service's own log, or of one space's agent host. */
+  | { readonly op: "log"; readonly space?: string }
   | { readonly op: "install"; readonly acceptsPending?: true }
   | { readonly op: "stop"; readonly confirm?: boolean; readonly agents?: readonly string[] }
   | { readonly op: "restart"; readonly confirm?: boolean; readonly agents?: readonly string[] }
@@ -117,7 +121,11 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     return o.op === "agent-app-install" ? { op: o.op, name: o.name, ...(o.replace === true ? { replace: true } : {}) }
       : { op: o.op, name: o.name };
   }
-  const simple = ["command-line", "status", "status-watch", "log", "service", "update-latest", "start"].includes(String(o.op));
+  if (o.op === "log") {
+    if (Object.keys(o).some(key => !["op", "space"].includes(key)) || (o.space !== undefined && !isDaemonSpaceName(o.space))) throw new Error("invalid log request");
+    return { op: "log", ...(o.space !== undefined ? { space: o.space as string } : {}) };
+  }
+  const simple = ["command-line", "status", "status-watch", "service", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "register-again", "service-connect", "service-status", "manager-start"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
   const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "install" ? ["op", "acceptsPending"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout-review" ? ["op", "idp", "localOnly"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly", "reviewed"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-sign-in" ? ["op", "name", "elsewhere"] : o.op === "agent-app-setup" ? ["op", "name", "space"] : [];
@@ -164,7 +172,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (Object.hasOwn(o, "acceptsPending") && o.acceptsPending !== true) throw new Error("invalid install request");
     return o.acceptsPending === true ? { op: "install", acceptsPending: true } : { op: "install" };
   }
-  if (simple) return { op: o.op as "command-line" | "status" | "status-watch" | "log" | "service" | "update-latest" | "start" };
+  if (simple) return { op: o.op as "command-line" | "status" | "status-watch" | "service" | "update-latest" | "start" };
   if (scoped) {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
     return { op: o.op as "connect-check" | "register" | "register-again" | "service-connect" | "service-status" | "manager-start", space: o.space };
@@ -319,7 +327,7 @@ function attemptStartupRefusal(state: string, attemptStartedAt: number): { messa
 }
 
 /** Read a bounded tail without requiring an active writer to stop appending. */
-function serviceLogTail(file: string): { text: string; truncated: boolean } {
+function logTail(file: string, limit = 8192): { text: string; truncated: boolean } {
   let fd: number;
   try { fd = openSync(file, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK)); }
   catch (error) {
@@ -328,9 +336,9 @@ function serviceLogTail(file: string): { text: string; truncated: boolean } {
   }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || process.platform !== "win32" && (stat.uid !== process.getuid!() || (stat.mode & 0o077) !== 0)) throw new Error("The background service log is not a private regular file.");
-    const start = Math.max(0, stat.size - 8192);
-    const bytes = Buffer.alloc(Math.min(8192, stat.size));
+    if (!stat.isFile() || process.platform !== "win32" && (stat.uid !== process.getuid!() || (stat.mode & 0o077) !== 0)) throw new Error("The log is not a private regular file.");
+    const start = Math.max(0, stat.size - limit);
+    const bytes = Buffer.alloc(Math.min(limit, stat.size));
     let length = 0;
     while (length < bytes.length) { const count = readSync(fd, bytes, length, bytes.length - length, start + length); if (!count) break; length += count; }
     const text = bytes.subarray(0, length).toString("utf8")
@@ -345,11 +353,17 @@ function serviceLogTail(file: string): { text: string; truncated: boolean } {
 function readServiceLogTail(state: string): { text: string; truncated: boolean } {
   let previous = { text: "", truncated: false };
   if (process.platform !== "darwin") {
-    try { previous = serviceLogTail(previousNativeDaemonLog(state)); } catch { /* Unreadable history must not block the current log. */ }
+    try { previous = logTail(previousNativeDaemonLog(state)); } catch { /* Unreadable history must not block the current log. */ }
   }
-  const current = serviceLogTail(nativeDaemonLog(state));
+  const current = logTail(nativeDaemonLog(state));
   const text = previous.text ? `Previous launch:\n${previous.text}${current.text ? `\n\nCurrent launch:\n${current.text}` : ""}` : current.text;
   return { text, truncated: previous.truncated || current.truncated };
+}
+
+/** The end of what one space's agent host wrote. It hides credentials and console links before it writes a line. The limit leaves
+ *  room for the escapes of one reply line, which the app reads up to 64 KB of. */
+function readSpaceLogTail(space: string, home: string | undefined): { text: string; truncated: boolean } {
+  return logTail(join(daemonManagerRoot(space, home ?? homeCotalDir()), "manager.log"), 24 * 1024);
 }
 
 /** An app-relative display observation. An interrupted Linux recovery must finish before it can answer. */
@@ -981,7 +995,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     if (req.op === "status" || req.op === "status-watch" || req.op === "install" || req.op === "setup") assertDesktopSetupComplete();
     target = opts.resolveTarget();
     const { paths, home } = target;
-    if (req.op === "log") { emit({ v: 1, event: "result", ok: true, result: readServiceLogTail(paths.state) }); return; }
+    if (req.op === "log") { emit({ v: 1, event: "result", ok: true, result: req.space === undefined ? readServiceLogTail(paths.state) : readSpaceLogTail(req.space, home) }); return; }
     if (req.op === "agent-app-sign-in-cancel") {
       emit({ v: 1, event: "result", ok: true, result: await cancelServiceChange({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req.attempt) });
       return;
@@ -1127,7 +1141,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     const notAnswering = e instanceof CommandFailure && (req.op === "setup" || req.op === "install") && e.code === "DEPENDENCY_UNAVAILABLE" && e.native?.code === "NOT_ANSWERING";
     const endpointConflict = (req.op === "setup" || req.op === "install") && e instanceof EndpointRefusal && ["SOCKET_WRONG_OWNER", "PEER_UID_MISMATCH", "PEER_NOT_LOCK_OWNER"].includes(e.code);
     if (endpointConflict) {
-      emit({ v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: e.message, native: { code: "SOCKET_IN_USE" }, remedy: "choose Repair." } });
+      emit({ v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: e.message, native: { code: "SOCKET_IN_USE" }, remedy: "restart this computer, then try again." } });
       return;
     }
     const refusal = notAnswering && target && startedAt !== undefined ? attemptStartupRefusal(target.paths.state, startedAt) : undefined;
@@ -1150,7 +1164,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     const pathNotes = [omittedRelativePathEntries.length ? `Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.` : undefined, terminalPathNote].filter(Boolean);
     const message = pathNotes.length ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} ${pathNotes.join(" ")}` : baseMessage;
     emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : noService ? { detail: { installed: false } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),
-      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native } : {}),
+      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "restart the background service." : e.remedy, native } : {}),
     } });
   }
 }

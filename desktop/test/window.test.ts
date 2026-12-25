@@ -1,0 +1,232 @@
+/** Opening the app, and what reaches the window from outside it. */
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { account, agent, CLOUD, connected, host, listed, nothingSetUp, refused, seats, settle, silent, stage, started, stoppedByYou, VERSION, working, type Stage } from "./stage.ts";
+
+const texts = (it: Stage) => it.app.window.get().notices.map(notice => notice.text);
+const browsed = (it: Stage) => it.called("open_browser").map(args => args.url);
+
+test("opening reads everything once and changes nothing", async context => {
+  const it = await started(context);
+  assert.equal(it.app.window.get().started, true);
+  const { computer, version, details } = it.app.facts.get();
+  assert.deepEqual([computer, version, details], ["studio", VERSION, "macOS · Apple silicon · 36 GB"]);
+  const READS = ["about", "status-watch", "status", "update-latest", "update-policy", "spaces", "agent-apps", "command-line"];
+  assert.deepEqual([...new Set(it.asked.map(item => item.body.op))].filter(op => !READS.includes(op)), []);
+  assert.deepEqual(it.sent("spaces").map(request => request.refresh), [false, true], "the saved list first, then the accounts are asked");
+});
+
+test("a service that doesn't answer holds nothing back", async context => {
+  const it = stage(context, silent());
+  it.replies.status = undefined;
+  void it.app.start();
+  await settle();
+  assert.equal(it.app.home.get().surface.title, "The background service is restarting", "its watch says so already");
+  it.app.open("settings");
+  it.app.ask("stop");
+  it.app.answer();
+  await settle();
+  assert.equal(it.sent("stop").length, 1, "Stop goes out while the first read is still waiting");
+});
+
+test("the list of agent apps waits for nothing else the window reads as it opens", async context => {
+  const it = stage(context, undefined);
+  for (const op of ["about", "status-watch", "spaces", "update-policy"]) it.replies[op] = undefined;
+  it.replies["status-watch"] = () => undefined;
+  void it.app.start();
+  await settle();
+  assert.deepEqual(it.asked.filter(item => !item.answered).map(item => item.body.op).sort(), ["about", "status-watch"]);
+  assert.ok(it.app.apps.get().apps, "the list is there");
+  it.replies["agent-apps"] = undefined;
+  it.app.open("apps");
+  it.app.open("apps");
+  await settle();
+  assert.equal(it.sent("agent-apps").length, 2, "opening its page again waits for the reading that is on its way");
+  assert.equal(it.app.facts.get().version, VERSION, "and so is the version");
+  assert.deepEqual(it.sent("status"), [], "the watch is the first reading");
+});
+
+test("a window whose computer could not be read asks again on the next tick", async context => {
+  const it = await started(context, undefined, it => { it.replies.about = refused("OPERATION_FAILED"); });
+  assert.deepEqual([it.app.facts.get().version, it.app.facts.get().computer], [VERSION, undefined], "the app knows its own version all the same");
+  it.replies.about = { version: VERSION, machine: "studio", platform: "darwin", arch: "arm64", memoryBytes: 1024 ** 3 };
+  await it.pass(60_000);
+  assert.equal(it.app.facts.get().computer, "studio");
+});
+
+// Connection links -------------------------------------------------------------------------------------------------------------------------------
+
+test("a connection link fills in whose sign-in it is and signs nobody in", async context => {
+  const it = await started(context, nothingSetUp());
+  it.app.open("settings");
+  await it.open("cotal://connect?idp=https%3A%2F%2Fcotal.cloud%2Fapi%2Fauth&space=acme");
+  const { page, link } = it.app.window.get();
+  assert.deepEqual([page, link], ["home", { provider: CLOUD, space: "acme" }]);
+  assert.deepEqual([it.sent("login"), it.sent("setup"), browsed(it)], [[], [], []]);
+});
+
+test("a link that opened the app counts too, and one for an account that is here refreshes its spaces", async context => {
+  const it = await started(context, undefined, it => { it.opened = ["cotal://connect?idp=https%3A%2F%2Fcotal.cloud%2Fapi%2Fauth"]; });
+  assert.deepEqual(it.app.window.get().link, { provider: CLOUD });
+  const before = it.sent("spaces").length;
+  await it.open("cotal://connect?idp=https%3A%2F%2Fcotal.cloud%2Fapi%2Fauth&space=new-one");
+  assert.equal(it.sent("spaces").length, before + 1);
+});
+
+test("a link that is not one, or two at once, is said and does nothing", async context => {
+  const it = await started(context);
+  await it.open("https://cotal.cloud/connect");
+  await it.open("cotal://connect?idp=https%3A%2F%2Fcotal.cloud%2Fapi%2Fauth", "cotal://connect?idp=https%3A%2F%2Fid.example%2Fapi%2Fauth");
+  assert.equal(it.app.window.get().link, undefined);
+  assert.equal(texts(it).at(-1), "Open one connection link at a time.");
+  assert.equal(texts(it).length, 2);
+});
+
+// The tray, the menu and notices -------------------------------------------------------------------------------------------------------------------
+
+test("the menu opens Settings, asks before a stop, and says what the app has to say", async context => {
+  const it = await started(context);
+  await it.emit("desktop-open-settings");
+  assert.equal(it.app.window.get().page, "settings");
+  it.app.open("home");
+  await it.emit("desktop-stop-service");
+  assert.deepEqual([it.app.window.get().page, it.app.window.get().ask], ["settings", "stop"]);
+  assert.deepEqual(it.sent("stop"), []);
+  await it.emit("desktop-close-explained", "Cotal keeps running in the menu bar.");
+  await it.emit("desktop-presence-error", "Cotal couldn't add its menu.");
+  assert.deepEqual(it.app.window.get().notices.map(({ text, problem }) => [text, problem]), [["Cotal keeps running in the menu bar.", false], ["Cotal couldn't add its menu.", true]]);
+});
+
+test("notices don't pile up", async context => {
+  const { app } = await started(context);
+  for (const text of ["one", "two", "three", "two", "four"]) app.tell(text);
+  assert.deepEqual(app.window.get().notices.map(notice => notice.text), ["three", "two", "four"]);
+  app.untell(app.window.get().notices[0]!.id);
+  assert.equal(app.window.get().notices.length, 2);
+});
+
+test("each answered question does its one thing, and a question that is closed does nothing", async context => {
+  const it = await started(context);
+  it.replies.stop = it.replies.restart = it.replies["remove-service"] = undefined;
+  it.app.ask("remove");
+  it.app.ask(undefined);
+  it.app.answer();
+  await settle();
+  assert.deepEqual(["stop", "restart", "remove-service"].map(op => it.sent(op).length), [0, 0, 0]);
+  it.app.ask("remove");
+  it.app.answer();
+  await settle();
+  assert.deepEqual(it.sent("remove-service"), [{ op: "remove-service", confirm: true, agents: [] }]);
+  assert.equal(it.app.window.get().ask, undefined);
+});
+
+test("the dashboard opens for the account that is signed in, and without one the person is told", async context => {
+  const it = await started(context);
+  await it.emit("desktop-open-dashboard");
+  assert.deepEqual(browsed(it), ["https://cotal.cloud/machines"]);
+  it.status = nothingSetUp();
+  await it.app.service.read();
+  it.app.openDashboard();
+  assert.equal(browsed(it).length, 1);
+  assert.equal(texts(it).at(-1), "Sign in first. The dashboard opens with your account.");
+});
+
+test("a page that doesn't open is said", async context => {
+  const it = await started(context, undefined, it => { it.commands.open_browser = () => new Error("No browser is set up."); });
+  it.app.openDashboard();
+  await settle();
+  assert.match(texts(it)[0]!, /No browser is set up\./);
+});
+
+test("a hidden window checks nothing by itself except when the tray is opened", async context => {
+  const it = await started(context);
+  await it.emit("desktop-hidden");
+  const reads = it.sent("status").length;
+  await it.emit("desktop-tray-open");
+  assert.equal(it.sent("status").length, reads + 1);
+  await it.emit("desktop-shown");
+  assert.equal(it.app.facts.get().hidden, false);
+  await it.emit("desktop-tray-open");
+  assert.equal(it.sent("status").length, reads + 1, "an open window already follows the service");
+});
+
+test("the terminal command is brought up, and a shell Cotal can't set up is said once", async context => {
+  const it = await started(context, undefined, it => { it.commands.prepare_command_line = () => "fish"; it.commands.take_command_line_note = () => true; });
+  assert.equal(it.sent("command-line").length, 1);
+  assert.deepEqual(texts(it), ["The cotal terminal command isn't set up for your shell (fish). Everything in Cotal works without it."]);
+});
+
+// Where the app runs from --------------------------------------------------------------------------------------------------------------------------
+
+test("after the app moved to Applications it goes on with the space the person had chosen", async context => {
+  const it = await started(context, stoppedByYou(), it => {
+    it.commands.take_relocated_setup = () => "lab";
+    it.replies.spaces = { spaces: [listed("acme"), listed("lab")] };
+    it.replies.start = () => { it.status = working({ account: account([connected("acme")]) }); return {}; };
+    it.replies.setup = undefined;
+  });
+  assert.equal(it.sent("start").length, 1);
+  assert.deepEqual(it.sent("setup"), [{ op: "setup", space: "lab", idp: CLOUD }]);
+});
+
+test("a move that can't be confirmed twice in a row offers the installer instead of the same move", async context => {
+  const it = await started(context, undefined, it => { it.commands.move_to_applications = () => new Error("MOVE_QUARANTINE_KEPT: kept"); });
+  const step = async () => { await it.app.presence.move(); return (it.app.operations.of("move")?.error as { native?: string }).native; };
+  assert.equal(await step(), "MOVE_QUARANTINE_KEPT");
+  it.app.operations.dismiss("move");
+  assert.equal(await step(), "MOVE_QUARANTINE_REPEATED");
+});
+
+test("opening at login shows what the computer has, also after a change that failed", async context => {
+  const it = await started(context, undefined, it => { it.commands.set_login_preference = () => new Error("The computer refused."); });
+  await it.app.presence.setLogin(false);
+  assert.deepEqual([it.state("autostart"), it.app.presence.get().loginEnabled], ["failed", true]);
+});
+
+test("another copy's service is moved here by one button, which asks only when agents would stop", async context => {
+  const it = await started(context, refused("CONFLICT", { native: { code: "ANOTHER_INSTALLATION" } }), it => {
+    it.replies["repair-plan"] = { digest: "b".repeat(64), steps: [{ step: "service-owner", outcome: "fix", found: "Another copy runs it.", consent: "takeover", owner: { kind: "cli" }, keepsAgents: true }] };
+    it.replies["repair-apply"] = () => { it.status = working(); return { steps: [] }; };
+  });
+  const lists = it.sent("agent-apps").length;
+  it.app.takeOver();
+  await settle();
+  assert.deepEqual(it.sent("repair-apply"), [{ op: "repair-apply", digest: "b".repeat(64), consent: ["takeover"] }]);
+  assert.equal(it.app.service.get().phase, "ready");
+  assert.equal(it.sent("agent-apps").length, lists + 1, "the apps can be changed from here now, so their list is read again");
+});
+
+// The agents on this computer and the logs -------------------------------------------------------------------------------------------------------------
+
+test("one agent is stopped and its terminal opened by its own id, beside everything else", async context => {
+  const it = await started(context, working({ agents: [seats("acme", agent("writer"), agent("reader"))] }));
+  const [reader, writer] = it.app.agents.inventory()!.agents;
+  assert.deepEqual([reader!.name, writer!.name], ["reader", "writer"]);
+  it.replies["agent-stop"] = undefined;
+  void it.app.agents.stop(writer!);
+  it.replies["agent-terminal"] = { started: true };
+  await it.app.agents.terminal(reader!);
+  await settle();
+  assert.deepEqual([it.sent("agent-stop"), it.sent("agent-terminal")], [[{ op: "agent-stop", space: "acme", lifecycleUid: "uid-writer" }], [{ op: "agent-terminal", space: "acme", lifecycleUid: "uid-reader" }]]);
+  assert.deepEqual([it.state("agent:uid-writer"), it.state("agent:uid-reader")], ["running", undefined]);
+  it.replies["agent-terminal"] = {};
+  await it.app.agents.terminal(reader!);
+  assert.equal(it.state("agent:uid-reader"), "failed", "an answer that doesn't say it opened is not one");
+});
+
+test("the end of a log is read for the service or for one space, and can be cancelled", async context => {
+  const it = await started(context, working({ managers: [host("acme")] }));
+  it.replies.log = request => ({ text: request.space ? "host line" : "service line", truncated: !request.space });
+  await it.app.logs.read();
+  assert.deepEqual(it.app.logs.get(), { of: "", text: "service line", truncated: true });
+  await it.app.logs.read("acme");
+  assert.deepEqual(it.app.logs.get(), { of: "acme", text: "host line", truncated: false });
+  it.replies.log = undefined;
+  void it.app.logs.read();
+  await settle();
+  it.app.operations.end("log");
+  await settle();
+  assert.deepEqual([it.last("log").stopped, it.state("log"), it.app.logs.get().text], [true, undefined, "host line"]);
+  it.app.logs.close();
+  assert.equal(it.app.logs.get().text, undefined);
+});
