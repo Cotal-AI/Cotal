@@ -1,5 +1,16 @@
 # @cotal-ai/auth
 
+## 0.230.0
+
+### Patch Changes
+
+- d50e974: A computer that hosts about a hundred spaces for one account keeps following that account after a Repair request. Before, a long Repair answer could make the computer's report to the account too large to send, and the computer then stopped reading the account's spaces, also after a restart. Now it leaves the answer out and says so in its log.
+- 0d40c8e: `cotal status` starts a third faster. It no longer loads the CLI's other commands or the code that runs the daemons.
+- Updated dependencies [1575ff8]
+  - @cotal-ai/workspace@0.230.0
+  - @cotal-ai/core@0.230.0
+  - @cotal-ai/lang@0.230.0
+
 ## 0.229.1
 
 ### Patch Changes

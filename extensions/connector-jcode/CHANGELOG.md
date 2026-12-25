@@ -1,5 +1,12 @@
 # @cotal-ai/connector-jcode
 
+## 0.230.0
+
+### Patch Changes
+
+- f89106e: A message to a busy Jcode agent no longer waits for a retry that earlier failed attempts had put up to a minute ahead. Each new message is tried again within about a second.
+- 5a54b0d: `cotal status` is about a quarter of a second faster once the connectors are installed. The CLI and the Manager load a connector's entry without the tool code that only a running agent uses.
+
 ## 0.229.1
 
 No changes in this release.
