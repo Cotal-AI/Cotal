@@ -35,7 +35,7 @@ for (const name of ["systemctl", "loginctl", "launchctl", "schtasks"]) {
 
 let polls = 0, approved = false, holdPrompt = false;
 let releasePrompt: (() => void) | undefined;
-let codeRequests = 0;
+let codeRequests = 0, endedStatus = 401;
 const token = "signal-smoke-session-marker", endedToken = "signal-smoke-ended-session";
 const idp = createServer(async (req, res) => {
   const route = new URL(req.url!, "http://127.0.0.1").pathname;
@@ -51,7 +51,7 @@ const idp = createServer(async (req, res) => {
     return void (approved ? send(200, { access_token: token, expires_in: 3600 }) : send(400, { error: "authorization_pending" }));
   }
   if (route === "/api/auth/token") {
-    if (req.headers.authorization === `Bearer ${endedToken}`) return void send(401, {});
+    if (req.headers.authorization === `Bearer ${endedToken}`) return void send(endedStatus, {});
     const jwt = `${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from('{"sub":"signal-smoke-user"}').toString("base64url")}.sig`;
     return void send(200, { token: jwt });
   }
@@ -190,8 +190,9 @@ try {
   const endedHome = join(root, "ended");
   mkdirSync(endedHome, { mode: 0o700 });
   saveIdpSession(endedHome, url, { token: endedToken, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
-  for (const { name, args } of fresh) {
-    await cell(`${name} and a sign-in the provider has ended: a cancelled approval installs nothing`, async () => {
+  for (const { name, args } of fresh) for (const status of [401, 403]) {
+    await cell(`${name} and a sign-in the provider refuses with ${status}: a cancelled approval installs nothing`, async () => {
+      endedStatus = status;
       const before = polls, units = readdirSync(unitDir).join();
       const attempt = run([...args, "--json"], endedHome);
       await until(() => (attempt.stderr().includes("Approve this machine") && polls > before) || attempt.child.exitCode !== null, "prompt and provider poll");

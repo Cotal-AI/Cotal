@@ -376,13 +376,13 @@ export function listSavedSetupAccounts(dir: string) {
   }
 }
 
-/** Whether this computer holds a sign-in at `idp` that the provider still accepts. Only the provider's own refusal ends
- *  one. A provider that cannot be reached keeps it, as the account poll does. */
+/** Whether this computer holds a sign-in at `idp` that the provider still accepts. Only its refusal, a 401 or a 403, ends
+ *  one here. A provider that is busy, failing or cannot be reached keeps it, as the account poll does. */
 async function savedSignInStands(opts: Pick<SetupOptions, "report"> & { idp: string }, sessionDir: string): Promise<boolean> {
   const session = listSavedSetupAccounts(sessionDir).some(account => account.idp === opts.idp) ? loadIdpSession(sessionDir, opts.idp) : undefined;
   if (!session) return false;
   try { await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider", () => fetchIdpJwt(opts.idp, session.token)); }
-  catch (error) { if (error instanceof IdpSessionRejectedError) return false; }
+  catch (error) { if (error instanceof IdpSessionRejectedError || (error as { httpStatus?: number } | null)?.httpStatus === 403) return false; }
   return true;
 }
 
