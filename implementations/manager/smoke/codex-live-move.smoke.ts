@@ -485,14 +485,14 @@ async function readOptionIds(mesh: Mesh, row: Presence): Promise<{ verdict: stri
   } catch (error) { return { verdict: `threw:${(error as Error).message}`, ids: [] }; }
 }
 
-async function readOption(mesh: Mesh, row: Presence, id: string): Promise<{ verdict: string; value?: string | boolean; unsettled?: string | boolean }> {
+async function readOption(mesh: Mesh, row: Presence, id: string): Promise<{ verdict: string; present?: boolean; value?: string | boolean; unsettled?: string | boolean }> {
   const principal = commandPrincipal(row);
   if (!principal) return { verdict: "unaddressable" };
   try {
     const reply = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "options", authority: "owner", args: {}, deadlineMs: 15_000 });
     if (!reply.ok) return { verdict: `${reply.error.code}/${reply.error.outcome ?? "-"}` };
     const option = (reply.data as { options?: Array<{ id: string; value: string | boolean; unsettled?: string | boolean }> }).options?.find((entry) => entry.id === id);
-    return { verdict: "ok", ...(option ? { value: option.value, ...(option.unsettled !== undefined ? { unsettled: option.unsettled } : {}) } : {}) };
+    return { verdict: "ok", present: option !== undefined, ...(option ? { value: option.value, ...(option.unsettled !== undefined ? { unsettled: option.unsettled } : {}) } : {}) };
   } catch (error) { return { verdict: `threw:${(error as Error).message}` }; }
 }
 
@@ -1160,8 +1160,9 @@ try {
       const visibleVersion = await sendControl(activeControl, { op: "version" });
       writeFileSync(handoffRelease, "");
       const upgradeReply = await upgrade;
-      const committed = rosterRow(mesh, seat);
-      const readinessAfterCommit = committed ? await readOption(mesh, committed, "approval-policy") : { verdict: "unreadable" };
+      const upgradeCompleted = upgradeReply?.version === V13;
+      const committed = upgradeCompleted ? rosterRow(mesh, seat) : undefined;
+      const readinessAfterCommit = upgradeCompleted && committed ? await readOption(mesh, committed, "approval-policy") : { verdict: "not-committed" };
       const providerWritesAfterRelease = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt)
         .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined).length;
       rmSync(settingsHold, { force: true });
@@ -1173,7 +1174,7 @@ try {
         advertisesOptions: freshPresence?.agentEndpoint?.options === true && freshPresence.options !== undefined,
         optionsReadable: freshOptions.verdict === "ok", optionsUnsettled: freshOptions.unsettled !== undefined,
         oldVersionVisible: visibleVersion?.version === V2, providerWritesBeforeRelease,
-        upgradeCompleted: upgradeReply?.version === V13,
+        upgradeCompleted,
         presenceReadableAfterCommit: committed !== undefined, advertisesReadyAfterCommit: committed?.status === "idle",
         advertisesOptionsAfterCommit: committed?.agentEndpoint?.options === true && committed.options !== undefined,
         readinessReadableAfterCommit: readinessAfterCommit.verdict === "ok",
@@ -1186,23 +1187,23 @@ try {
         writeFileSync(startupHold, "");
         writeFileSync(closeSocket, "");
         const socketClosed = await until(() => journal().filter((entry) => entry.ev === "socketClosed").length === closes + 1, 5_000);
+        const hostObservedClose = socketClosed && await until(async () => (await second!.getScreen()).includes("app-server websocket closed unexpectedly"), 5_000);
         const threadPresent = (await sendControl(activeControl, { op: "session" }))?.ok === true;
         let answer: string;
-        let unsettled = false;
+        let read: Awaited<ReturnType<typeof readOption>>;
         if (route === "set-option") {
           answer = row ? await setOption(mesh, row, "sandbox", "read-only") : "unreadable";
-          const read = row ? await readOption(mesh, row, "sandbox") : { verdict: "unreadable" };
-          unsettled = read.unsettled !== undefined;
+          read = row ? await readOption(mesh, row, "sandbox") : { verdict: "unreadable" };
         } else {
           const command = row ? await queueCommand(mesh, row, "permissions", "approval-policy on-request") : { label: "unreadable" };
           answer = row ? `${command.label}/${await finalCommandState(mesh, row, command.id)}` : command.label;
-          const read = row ? await readOption(mesh, row, "approval-policy") : { verdict: "unreadable" };
-          unsettled = read.unsettled !== undefined;
+          read = row ? await readOption(mesh, row, "approval-policy") : { verdict: "unreadable" };
         }
         const providerWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
         rmSync(startupHold, { force: true });
         await until(() => rosterRow(mesh, seat)?.status === "idle", 20_000);
-        return { route, socketClosed, threadPresent, answer, unsettled, providerWrites };
+        return { route, socketClosed, hostObservedClose, threadPresent, answer,
+          readVerdict: read.verdict, settingPresent: read.present === true, unsettled: read.unsettled !== undefined, providerWrites };
       };
       const setOptionResult = await observeNoSend("set-option");
       const permissionsResult = await observeNoSend("permissions");
