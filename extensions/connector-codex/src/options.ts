@@ -14,7 +14,7 @@
  *   `locked`. Codex answers such a write and takes it from the next turn (measured on 0.170.0).
  */
 import { OptionRefused, type OptionDispatcher, type OptionRead, type OptionWriteLifecycle, type SessionOption } from "@cotal-ai/connector-core";
-import { AppServerNotRunningError, AppServerRpcError, CODEX_COLLABORATION_MODES, type CodexCollaborationMode, type CodexThreadSettings } from "./app-server.js";
+import { AppServerNotRunningError, AppServerRpcError, CODEX_COLLABORATION_MODES, isAppServerNotRunningNoSend, type CodexCollaborationMode, type CodexThreadSettings } from "./app-server.js";
 import { currentValue, settingsWrite, writeRefusal, type CodexWideningId, type FixedPolicy } from "./fixed-options.js";
 
 /** The driver as the settings need it. */
@@ -151,7 +151,7 @@ async function writeWidening(host: SettingsHost, policy: FixedPolicy, id: CodexW
   const fields = settingsWrite(id, value);
   try { await host.writeSettings(fields, { id, fields }, lifecycle); }
   catch (error) {
-    if (error instanceof AppServerNotRunningError) throw new OptionRefused(`the Codex ${host.thread ? "app-server is not running" : "thread is not ready"}`, "unimplemented");
+    if (isAppServerNotRunningNoSend(error)) throw new OptionRefused(`the Codex ${host.thread ? "app-server is not running" : "thread is not ready"}`, "unimplemented");
     throw error;
   }
 }

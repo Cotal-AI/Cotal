@@ -137,11 +137,20 @@ export class CompactRefused extends Error {
   }
 }
 /** A request the driver could not put on the app-server socket. */
+const APP_SERVER_NOT_RUNNING_NO_SEND = Symbol.for("ai.cotal.connector-codex.app-server-not-running-no-send");
 export class AppServerNotRunningError extends Error {
+  readonly [APP_SERVER_NOT_RUNNING_NO_SEND] = true;
   constructor() {
     super("app-server not running");
     this.name = "AppServerNotRunningError";
   }
+}
+
+/** Whether the driver proved it could not send this request, including across host/worker bundles. */
+export function isAppServerNotRunningNoSend(error: unknown): error is AppServerNotRunningError {
+  return error instanceof AppServerNotRunningError
+    || (typeof error === "object" && error !== null
+      && (error as { [APP_SERVER_NOT_RUNNING_NO_SEND]?: unknown })[APP_SERVER_NOT_RUNNING_NO_SEND] === true);
 }
 /** How long a native read waits for Codex: the native lane's own bound, so the read is given up
  *  when the lane gives up on it. */
