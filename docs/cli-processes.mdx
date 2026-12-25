@@ -725,6 +725,10 @@ On Linux, Settings and `cotal daemon status` report agents that are still runnin
 
 If setup on macOS or Windows, removal on Linux, or an application search path update on macOS is interrupted, Setup or Repair can finish it from the saved record of the operation. A source or receipt that does not match that record is left in place.
 
+On macOS and Windows, setting up the background service also takes over one that has no record, for example because Cotal's folder was deleted. If it is the service this copy of Cotal would set up, it gets its record back. Otherwise its job is ended and removed and a new one is registered. The job and its file each have to be the ones Cotal writes for your user and this daemon home. Anything else of that name is left alone and the command refuses. It also refuses while that service is running, unless the service lists its agents, none of them is running, and it keeps new ones out until it has ended.
+
+`cotal daemon uninstall` also removes a service that has no record. Like any uninstall, it ends the service and its agent hosts without asking about running agents. Use it when setup refuses, for example when Cotal's folder was deleted on macOS while the service was running.
+
 On Linux, daemon installation and setup require a systemd host and `systemctl` on PATH.
 A default install, with no `--daemon-home`, refuses before it writes a unit, task or receipt when
 this shell resolves a different directory from the one the background service resolves.
@@ -1287,7 +1291,7 @@ systemd user unit or LaunchAgent whose program is missing. They verify its uncha
 before moving it to the current CLI installation. The repair preserves sign-in and hosting records,
 refuses to stop occupied or unreadable Managers, and keeps an operator-disabled service stopped.
 An interrupted repair retains its source and receipt intent for the next command to finish.
-A modified or unrecorded unit is never adopted by its label.
+A modified or unrecorded unit is never adopted by its label alone.
 On macOS, a validated repair-preparation refusal shows the Manager's code, message and any next step.
 JSON puts the cause in `error.cause` and the next step in `error.remedy`. The outcome is `unknown`
 (`OPERATION_UNKNOWN`, exit 3). Malformed, mismatched and event replies do not supply a cause or next step.
