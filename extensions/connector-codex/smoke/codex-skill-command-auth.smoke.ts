@@ -733,8 +733,8 @@ try {
       let otherWrite: Promise<Awaited<ReturnType<typeof call>>> | undefined;
       if (resumed) {
         optionsDuring = await call("options");
-        writeDuring = call("set-option", { id: "approval-policy", value: "on-request" });
-        writeSent = await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "on-request"), 5_000);
+        writeDuring = call("set-option", { id: "approval-policy", value: "never" });
+        writeSent = await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "never"), 5_000);
         concurrentOptions = await call("options");
         otherWrite = call("set-option", { id: "sandbox", value: "workspace-write" });
         await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && same(entry.params?.sandboxPolicy, { type: "workspaceWrite" })), 5_000);
@@ -774,7 +774,7 @@ try {
       const approvalWrites = fakeEntries().slice(at).filter((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy !== undefined);
       check("an ordinary restart serves permission operations while one write is in flight and republishes capabilities after recovery",
         approvalBefore === "on-request" && resumed && replacementLive && writeSent
-        && approvalWrites.filter((entry) => entry.params?.approvalPolicy === "on-request").length >= 1
+        && approvalWrites.filter((entry) => entry.params?.approvalPolicy === "never").length === 1
         && optionsDuring !== undefined && verdict(optionsDuring) === "ok" && !optionsHeld
         && concurrentOptions !== undefined && verdict(concurrentOptions) === "ok"
         && otherWriteAnswer !== undefined && verdict(otherWriteAnswer) === "ok" && !otherWriteHeld
@@ -928,7 +928,11 @@ try {
     const isolatedReady = await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === isolatedUid && p.status === "idle" && p.runtime !== undefined), 20_000);
     const isolatedPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === isolatedUid && p.status === "idle");
     if (isolatedReady && isolatedPresence?.runtime) cody = { owner: A, actor: "cody", uid: isolatedUid, runtimeId: isolatedPresence.runtime.id };
-    const earlyOptions = cody ? await optionsNow() : "unavailable/not-executed";
+    let earlyOptions: Awaited<ReturnType<typeof optionsNow>> = "unavailable/not-executed";
+    if (cody) for (const end = Date.now() + 20_000; Date.now() < end; await sleep(50)) {
+      earlyOptions = await optionsNow();
+      if (typeof earlyOptions !== "string" || earlyOptions !== "unavailable/not-executed") break;
+    }
     const earlyPending = typeof earlyOptions === "string" ? -1 : earlyOptions.options.filter((option) => option.unsettled !== undefined).length;
     check("the isolated pre-timeout loss starts on a fresh runtime with no pending permission write",
       isolatedReady && earlyPending === 0, { isolatedReady, pending: earlyPending });

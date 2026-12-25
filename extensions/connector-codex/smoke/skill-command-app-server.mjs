@@ -179,9 +179,11 @@ function onMessage(msg) {
     if (msg.method === "thread/resume" && msg.params?.threadId !== THREAD) {
       return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "thread not found" } });
     }
-    thread.mode = "default";
-    thread.approval = "never";
-    thread.sandbox = "workspaceWrite";
+    if (msg.method === "thread/start") {
+      thread.mode = "default";
+      thread.approval = msg.params?.approvalPolicy ?? "never";
+      thread.sandbox = ({ "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" })[msg.params?.sandbox] ?? "workspaceWrite";
+    }
     reply(msg.id, { thread: { id: THREAD }, model: thread.model, reasoningEffort: thread.effort, approvalPolicy: thread.approval, sandbox: { type: thread.sandbox, networkAccess: true } });
     journal({ ev: "threadOpened", pid: instance, method: msg.method });
   }

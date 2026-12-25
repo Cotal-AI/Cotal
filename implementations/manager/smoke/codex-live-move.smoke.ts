@@ -101,7 +101,7 @@ const WRAPPER = join(repo, "bin", "smoke", "fixtures", "legacy-rig-codex.mjs");
 const CANDIDATE_HOST = join(repo, "implementations", "manager", "smoke", "_codex-live-move-candidate.mjs");
 writeFileSync(join(seatDir, "fake"), FAKE);
 writeFileSync(join(seatDir, "log"), log);
-writeFileSync(join(bin, "codex"), `#!/bin/sh\nexport FAKE_CODEX_ROLLOUT=1\nexport FAKE_CODEX_SETTINGS_HOLD="${settingsHold}"\nexport FAKE_CODEX_SETTINGS_APPLIED="${settingsApplied}"\nexec "${process.execPath}" "${WRAPPER}" "${seatDir}" "$@"\n`);
+writeFileSync(join(bin, "codex"), `#!/bin/sh\nexport FAKE_CODEX_ROLLOUT=1\nexport FAKE_CODEX_SETTINGS_HOLD="${settingsHold}"\nexport FAKE_CODEX_SETTINGS_APPLIED="${settingsApplied}"\nexport FAKE_CODEX_STARTUP_HOLD="${startupHold}"\nexport FAKE_CODEX_CRASH_NOW="${crashNow}"\nexec "${process.execPath}" "${WRAPPER}" "${seatDir}" "$@"\n`);
 chmodSync(join(bin, "codex"), 0o700);
 
 const CURRENT_VERSION = (JSON.parse(readFileSync(join(repo, "extensions", "connector-codex", "package.json"), "utf8")) as { version: string }).version;
@@ -155,7 +155,7 @@ async function bundleCodexWorkerForVersion(version: string, outfile: string, pau
         setup(build: { onLoad(opts: { filter: RegExp }, cb: (args: { path: string }) => { contents: string; loader: string }): void }) {
           build.onLoad({ filter: /host-worker\.ts$/ }, (args) => ({
             contents: readFileSync(args.path, "utf8").replace("async startFromHandoff(): Promise<void> {", `async startFromHandoff(): Promise<void> {
-      const entered = process.env.COTAL_SMOKE_HANDOFF_ENTERED, release = process.env.COTAL_SMOKE_HANDOFF_RELEASE;
+      const entered = ${JSON.stringify(handoffEntered)}, release = ${JSON.stringify(handoffRelease)};
       if (entered && release) { const fs = await import("node:fs"); fs.writeFileSync(entered, ""); while (!fs.existsSync(release)) await new Promise(done => setTimeout(done, 25)); }`),
             loader: "ts",
           }));
@@ -601,6 +601,7 @@ type CandidateChild = {
   adopted: boolean;
   adoptedControl?: ControlEndpoint;
   getStatus(): Promise<ManagerStatus>;
+  getScreen(): Promise<string>;
   stopWithAgents(): Promise<void>;
   forceKill(): void;
 };
@@ -659,6 +660,11 @@ async function startCandidateManagerProcess(opts: {
       const p = waitMsg<{ kind: "status"; status: ManagerStatus }>("status", 15_000);
       proc.send!({ kind: "status" });
       return (await p).status;
+    },
+    async getScreen(): Promise<string> {
+      const p = waitMsg<{ kind: "screen"; text: string }>("screen", 15_000);
+      proc.send!({ kind: "screen" });
+      return (await p).text;
     },
     async stopWithAgents(): Promise<void> {
       if (proc.exitCode !== null || proc.signalCode !== null) return;
@@ -926,10 +932,14 @@ try {
       const commandRetryState = afterCommandUpgrade ? await finalCommandState(mesh, afterCommandUpgrade, commandRetry.id) : "unaddressable";
       rmSync(settingsHold, { force: true });
       console.log(`OBS F2-upgrade-unsettled ${JSON.stringify({ setSent, setFirst, setUpgrade, setRead, setRetry,
+        beforeSetRuntimeId: beforeSetUpgrade?.runtime?.id, afterSetRuntimeId: afterSetUpgrade?.runtime?.id,
+        beforeSetRuntimeDefined: beforeSetUpgrade?.runtime?.id !== undefined, afterSetRuntimeDefined: afterSetUpgrade?.runtime?.id !== undefined,
         setSameRuntime: beforeSetUpgrade?.runtime?.id === afterSetUpgrade?.runtime?.id,
         setSameLifecycle: beforeSetUpgrade?.lifecycleUid === afterSetUpgrade?.lifecycleUid,
         setActiveVersion: setUpgrade?.version, commandSent, command: commandUnknown.label, commandFirst,
         commandUpgrade, commandRead, commandRetry: commandRetry.label, commandRetryState,
+        beforeCommandRuntimeId: beforeCommandUpgrade?.runtime?.id, afterCommandRuntimeId: afterCommandUpgrade?.runtime?.id,
+        beforeCommandRuntimeDefined: beforeCommandUpgrade?.runtime?.id !== undefined, afterCommandRuntimeDefined: afterCommandUpgrade?.runtime?.id !== undefined,
         commandSameRuntime: beforeCommandUpgrade?.runtime?.id === afterCommandUpgrade?.runtime?.id,
         commandSameLifecycle: beforeCommandUpgrade?.lifecycleUid === afterCommandUpgrade?.lifecycleUid,
         commandActiveVersion: commandUpgrade?.version,
@@ -941,20 +951,21 @@ try {
         rmSync(`${startupHold}.entered`, { force: true });
         writeFileSync(startupHold, "");
         writeFileSync(crashNow, "");
-        const down = await until(() => journal().filter((entry) => entry.ev === "crashNow").length === crashes + 1, 5_000);
+        const crashSeen = await until(() => journal().filter((entry) => entry.ev === "crashNow").length === crashes + 1, 5_000);
         const restartBlocked = await until(() => existsSync(`${startupHold}.entered`), 5_000);
+        const down = await until(async () => (await second!.getScreen()).includes("app-server exited"), 5_000);
         const hostState = await sendControl(activeControl, { op: "session" });
         const row = rosterRow(mesh, seat) ?? beforeCrash;
         let result: Record<string, unknown>;
         if (route === "set-option") {
-          const answer = row ? await setOption(mesh, row, "sandbox", "read-only") : "unaddressable";
-          const read = row ? await readOption(mesh, row, "sandbox") : { verdict: "unaddressable" };
-          result = { route, down, restartBlocked, hostState, answer, read };
+          const answer = down && row ? await setOption(mesh, row, "sandbox", "read-only") : "not-sent";
+          const read = down && row ? await readOption(mesh, row, "sandbox") : { verdict: "not-sent" };
+          result = { route, crashSeen, down, restartBlocked, hostState, answer, read };
         } else {
-          const command = row ? await queueCommand(mesh, row, "permissions", "approval-policy on-request") : { label: "unaddressable" };
-          const state = row ? await finalCommandState(mesh, row, command.id) : "unaddressable";
-          const read = row ? await readOption(mesh, row, "approval-policy") : { verdict: "unaddressable" };
-          result = { route, down, restartBlocked, hostState, command: command.label, state, read };
+          const command = down && row ? await queueCommand(mesh, row, "permissions", "approval-policy on-request") : { label: "not-sent" };
+          const state = down && row ? await finalCommandState(mesh, row, command.id) : "not-sent";
+          const read = down && row ? await readOption(mesh, row, "approval-policy") : { verdict: "not-sent" };
+          result = { route, crashSeen, down, restartBlocked, hostState, command: command.label, state, read };
         }
         rmSync(startupHold, { force: true });
         return result;
@@ -976,14 +987,15 @@ try {
       rmSync(handoffEntered, { force: true }); rmSync(handoffRelease, { force: true });
       const upgrade = sendControl(activeControl, { op: "upgrade-connector", targetVersion: V11, workerSha256: setV11Paused.workerSha256 }, 25_000);
       const entered = step(await until(() => existsSync(handoffEntered), 10_000));
-      writeFileSync(crashNow, "");
-      const crashed = step(await until(() => journal().some((entry) => entry.ev === "crashNow"), 5_000));
-      const recoveryHeld = step(await until(() => {
+      if (entered.ok) writeFileSync(crashNow, "");
+      const crashed = step(entered.ok && await until(() => journal().some((entry) => entry.ev === "crashNow"), 5_000));
+      const recoveryHeld = step(crashed.ok && await until(() => {
         const held = rosterRow(mesh, seat);
         return held?.status === "waiting" && held.condition?.source === "permission-write-unresolved";
       }, 10_000));
-      writeFileSync(handoffRelease, "");
-      const released = step(true);
+      const hostCloseLog = recoveryHeld.ok ? undefined : (await second.getScreen()).split("\n").find((line) => line.includes("app-server exited"));
+      if (entered.ok) writeFileSync(handoffRelease, "");
+      const released = step(entered.ok);
       const upgradeReply = await upgrade;
       const after = rosterRow(mesh, seat);
       const options = after ? await readOption(mesh, after, "approval-policy") : { verdict: "unaddressable" };
@@ -994,7 +1006,7 @@ try {
       if (after) await mesh.peer.unicastAttributed(after.card.id, turnMarker);
       await wait(500);
       console.log(`OBS F3-crash-during-handoff ${JSON.stringify({ applied, unknown, entered, crashed, recoveryHeld, released,
-        writeResult, upgradeReply,
+        writeResult, upgradeReply, hostCloseLog,
         status: after?.status, activity: after?.activity, condition: after?.condition,
         endpoint: after?.agentEndpoint, presenceOptions: after?.options !== undefined,
         options, optionWrite, command: command.label, commandState: commandStateAfter,
