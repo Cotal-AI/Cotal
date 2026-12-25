@@ -906,7 +906,7 @@ its status, and lists each seat that Manager's next stop ends, under "Seats outs
 <space>: <name>: not held by a custodian. The Manager's next stop ends it.
 ```
 
-A Manager that does not answer within 3 seconds is listed as
+A Manager that does not answer within 3 seconds, also one whose record on disk is damaged, is listed as
 `<space>: Seats outside custody: unknown. The Manager did not answer.`
 `cotal doctor auth` prints the same lines under "Seats", a line for each held seat, `<seat-id>: held for the next start of Manager <instance-id> since <released-at>`, and one for each ended seat, `<seat-id>: ended; its authority awaits retirement by the next start of Manager <instance-id>`. When it cannot read the custody store it prints `Held seats: unknown. The local custody store at <path> could not be read.`
 That refusal and an unreadable record signal nothing. A refusal from the reap itself can come after the drain already

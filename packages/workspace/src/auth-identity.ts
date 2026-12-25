@@ -63,8 +63,16 @@ function rootIdentityFile(root: string, space: string, name: string, ...legacy: 
   }
   return path;
 }
+const legacyManagerInstanceFile = (root: string, space: string): string => join(authDir(root), `manager-instance.${spaceKey(space)}.json`);
 function managerInstanceFile(root: string, space: string): string {
-  return rootIdentityFile(root, space, "manager-instance.json", join(authDir(root), `manager-instance.${spaceKey(space)}.json`));
+  return rootIdentityFile(root, space, "manager-instance.json", legacyManagerInstanceFile(root, space));
+}
+/** Whether this root holds a manager instance record for `space`, at its place or where an older build
+ *  kept it. It opens neither and moves nothing, so a report can ask it, and a damaged record counts. */
+export function managerInstanceRecorded(root: string, space: string): boolean {
+  return [join(root, ".cotal", spaceSegment(space), "manager-instance.json"), legacyManagerInstanceFile(root, space)].some((path) => {
+    try { return lstatSync(path, { throwIfNoEntry: false }) !== undefined; } catch { return true; }
+  });
 }
 /** Load this workspace root's persisted manager instance identity for `space`, or undefined if a
  *  manager has never registered here. A present-but-MALFORMED file fails LOUD: minting a fresh id

@@ -1,7 +1,7 @@
 import { askManager, type ControlClient } from "./manager.js";
 import { resolveControlTarget } from "../control-target.js";
 import { loadMeshes } from "../mesh-registry.js";
-import { loadManagerInstanceIdentity } from "../auth-identity.js";
+import { managerInstanceRecorded } from "../auth-identity.js";
 
 /** One local Manager's status answer, or `undefined` when it did not answer in time. Only `stopImpact`
  *  is read. */
@@ -36,9 +36,10 @@ const NO_CLIENT: ControlClient = { versionSkew: (detail) => detail, roster: asyn
 
 /** Ask the status of the Manager of every space in this machine's mesh registry that records a Manager
  *  instance under its root, all at once, each bounded at `timeoutMs`. A Manager that refuses, cannot be
- *  reached or does not answer in time reads as `undefined`. Nothing is started or changed. */
+ *  reached or does not answer in time reads as `undefined`. Nothing is started or changed, and a damaged
+ *  instance record at one root does not keep the other Managers from being asked. */
 export async function readLocalManagerStatuses(timeoutMs = 3_000): Promise<LocalManagerStatus[]> {
-  const spaces = loadMeshes().filter((mesh) => loadManagerInstanceIdentity(mesh.root, mesh.space) !== undefined);
+  const spaces = loadMeshes().filter((mesh) => managerInstanceRecorded(mesh.root, mesh.space));
   return Promise.all(spaces.map(async ({ space, server }): Promise<LocalManagerStatus> => {
     try {
       const target = await resolveControlTarget({ space, server }, "control-caller-privileged", undefined, { onRefusal: "throw" });
