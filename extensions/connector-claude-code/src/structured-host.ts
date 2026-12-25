@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-  MeshAgent, briefing, configFromEnv, launchConsent, controlFromEnv, eventPlaneArmed, scrubLaunchMaterial, startControlServer,
+  MeshAgent, briefing, configFromEnv, launchConsent, controlFromEnv, eventPlaneArmed, registerOnceExit, scrubLaunchMaterial, startControlServer,
   type AgentCommand, type AgentTurn, type CommandDispatcher, type McpDispatcher, type NativeDispatcher,
 } from "@cotal-ai/connector-core";
 import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, type StructuredLaunchPlan } from "./structured-launch.js";
@@ -12,6 +12,7 @@ import { StructuredEvents } from "./structured-events.js";
 import { structuredExtensions } from "./structured-extensions.js";
 import { structuredNative } from "./structured-native.js";
 import { claudeMcp } from "./mcp-change.js";
+import { claudeNaming } from "./naming.js";
 import { seatMcpAbsence, seatMcpFromEnv } from "./seat-mcp-launch.js";
 import { StructuredPrompts } from "./structured-prompts.js";
 import { StructuredSeat } from "./structured-seat.js";
@@ -46,12 +47,12 @@ function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, nativ
 }
 
 function checkInitialization(reply: Record<string, unknown>, plan: StructuredLaunchPlan): void {
-  const refusal = structuredHandshakeRefusal(reply, plan.permissionMode);
+  const refusal = structuredHandshakeRefusal(reply, plan.permissionMode, plan.permissionFallback);
   if (refusal) throw new StructuredRefused(refusal);
 }
 
 async function waitForCotalTools(transport: ClaudeStructuredTransport): Promise<void> {
-  const end = Date.now() + 5_000;
+  const end = Date.now() + 20_000;
   do {
     const { mcpServers } = await transport.ask({ subtype: "mcp_status" });
     if (!Array.isArray(mcpServers)) break;
@@ -77,7 +78,8 @@ async function runStructuredHost(): Promise<void> {
   // The launch pins the session id in the plan and names it in the session-state file, so the seat
   // proves its session as soon as its control socket listens.
   const pinned = plan.args.indexOf("--session-id");
-  const threadId = (pinned >= 0 ? plan.args[pinned + 1] : undefined) ?? randomUUID();
+  const named = plan.sessionId ?? (pinned >= 0 ? plan.args[pinned + 1] : undefined);
+  const threadId = named ?? randomUUID();
   const extensions = structuredExtensions(threadId, process.cwd());
   const tasks = structuredTasks(threadId);
   const childEnv = structuredChildEnv(plan);
@@ -102,7 +104,8 @@ async function runStructuredHost(): Promise<void> {
     apply: async (r) => { try { return await mcp.apply(r); } finally { native.changed(); } },
   });
   // A structured seat is always one Cotal launched, so its own launch env carries the consent.
-  const agent = new MeshAgent(config, undefined, { commands, withholdProcessCwd: true, mcpConsent: launchConsent(process.env) });
+  const agent = new MeshAgent(config, undefined, { commands, withholdProcessCwd: true, mcpConsent: launchConsent(process.env),
+    naming: claudeNaming(process.env, plan.model) });
   let events: StructuredEvents | undefined;
   let tools: Awaited<ReturnType<typeof startStructuredTools>> | undefined;
   let controlServer: ReturnType<typeof startControlServer> | undefined;
@@ -131,6 +134,7 @@ async function runStructuredHost(): Promise<void> {
     })().catch(() => { process.exitCode = 1; settle(); });
   };
   const stop = (): void => close();
+  registerOnceExit(stop);
   const fatal = (): void => close("The structured session could not settle its native work.");
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
@@ -140,16 +144,16 @@ async function runStructuredHost(): Promise<void> {
     await once(controlServer, "listening");
     tools = await startStructuredTools(agent, config, dirname(path), plan);
     if (stopping) { tools.close(); return; }
-    transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, ...(pinned >= 0 ? [] : ["--session-id", threadId]), "--mcp-config", tools.path], childEnv,
+    transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, ...(named ? [] : ["--session-id", threadId]), "--mcp-config", tools.path], childEnv,
       (frame) => { extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
-    const reply = await transport.ask({ subtype: "initialize", appendSystemPrompt: briefing(config, "claude-code") });
+    const reply = await transport.initialize(briefing(config, "claude-code"));
     checkInitialization(reply, plan);
     await waitForCotalTools(transport);
     if (stopping) return;
     if (eventPlaneArmed(config)) events = new StructuredEvents(agent, config, threadId, () => diagnostic("The structured event stream could not publish its next frame."));
     const prompts = new StructuredPrompts(agent, transport, fatal);
     seat = new StructuredSeat(agent, transport, prompts, threadId, events, fatal, native.changed, extensions.invalidate);
-    seat.open(reply);
+    seat.open(reply, plan.prompt);
     void agent.start().catch(fatal);
     await agent.waitUntilConnected();
     await stopped;
