@@ -248,7 +248,6 @@ interface DriverOpts {
  *  - `"closed"` (code)                                 — the child exited
  */
 export class AppServerDriver extends EventEmitter {
-  readonly trackedPermissionLifecycle = true as const;
   private child?: ChildProcess;
   private ws?: WebSocket;
   private nextId = 1;
