@@ -3,8 +3,9 @@
  *
  * The cut reads the roster and the manager lease with the `deployer` view: before any effect, after
  * the manager is fenced and the delivery daemon is stopped, and after the manager is stopped. It
- * signs in to the manager once, before any effect, and connects to it to prepare, to commit and to
- * undo. Each refusal here is one of those steps, refused by a preload in the `down` child only
+ * signs in to the manager before any effect, connects to it to prepare, to commit and to undo, and
+ * signs in again only when too little of the first sign-in is left. Each refusal here is one of
+ * those steps, refused by a preload in the `down` child only
  * (`fixtures/refuse-sign-in.mjs`). Everything else is the real command against a real
  * `up --user-auth` stack and a real identity provider on loopback.
  *
@@ -50,11 +51,11 @@ function cotal(args: string[], preload: string[] = [], extra: NodeJS.ProcessEnv 
 }
 /** The cut with one step refused, and the sign-ins and refused connections it made, in order. */
 let cuts = 0;
-function cut(refuse: { view?: string; dials?: string; abort?: "refuse" | "drop-first" }) {
+function cut(refuse: { view?: string; short?: string; dials?: string; abort?: "refuse" | "drop-first" }) {
   const trace = join(scratch, `cut-${++cuts}.txt`);
   const fixture = new URL("./fixtures/refuse-sign-in.mjs", import.meta.url).href;
   const run = cotal(["down", "--preserve-state"], ["--import", fixture], {
-    SMOKE_TRACE: trace, ...(refuse.view ? { SMOKE_REFUSE_VIEW: refuse.view } : {}), ...(refuse.dials ? { SMOKE_REFUSE_DIALS: refuse.dials } : {}), ...(refuse.abort === "refuse" ? { SMOKE_REFUSE_ABORT: "1" } : {}), ...(refuse.abort === "drop-first" ? { SMOKE_DROP_BEFORE_ABORT: "1" } : {}),
+    SMOKE_TRACE: trace, ...(refuse.view ? { SMOKE_REFUSE_VIEW: refuse.view } : {}), ...(refuse.short ? { SMOKE_SHORT_SIGN_IN: refuse.short } : {}), ...(refuse.dials ? { SMOKE_REFUSE_DIALS: refuse.dials } : {}), ...(refuse.abort === "refuse" ? { SMOKE_REFUSE_ABORT: "1" } : {}), ...(refuse.abort === "drop-first" ? { SMOKE_DROP_BEFORE_ABORT: "1" } : {}),
   });
   const steps = existsSync(trace) ? readFileSync(trace, "utf8").trim().split("\n") : [];
   return { ...run, steps, of: (step: string) => steps.filter((line) => line.startsWith(`${step}:`)).join() };
@@ -126,16 +127,19 @@ try {
     check(`…and the stack runs on as before: ${step}`, JSON.stringify(after) === JSON.stringify(whole), after);
   }
 
-  // After the delivery daemon is stopped, and the manager is fenced or about to be.
+  // After the delivery daemon is stopped, and the manager is fenced or about to be. A sign-in that
+  // still lasts serves the undo too, and an expired one is replaced for it.
   const refusedDials = Array(4).fill("dial:refused").join();
   for (const [step, refuse, code] of [
     ["the roster read after the fence", { view: "deployer:1" }, "DEPENDENCY_UNAVAILABLE"],
+    ["the roster read after the fence, with the sign-in to the manager expired by then", { view: "deployer:1", short: "30" }, "DEPENDENCY_UNAVAILABLE"],
     ["the connection that prepares the manager", { dials: `4:${records.prepareIntent}` }, "PERMISSION_DENIED"],
     ["the connection that commits the cut", { dials: `4:${records.commitIntent}` }, "PERMISSION_DENIED"],
   ] as const) {
     const run = cut(refuse);
     const at = "view" in refuse ? run.of("deployer") === "deployer:ok,deployer:refused" && refusal(run.out, code) : run.of("dial") === refusedDials && coded(run.out, code) && run.out.includes("nothing was sent to the manager");
-    check(`${step} refused is a ${code} refusal, exit 2`, run.status === 2 && at, run);
+    const signIns = "short" in refuse ? "manager-caller:ok,manager-caller:ok" : "manager-caller:ok";
+    check(`${step} refused is a ${code} refusal, exit 2`, run.status === 2 && at && run.of("manager-caller") === signIns && run.of("sign-in") === ("short" in refuse ? "sign-in:expired" : ""), run);
     const after = await settled(whole);
     check(`…and the cut is undone: ${step}`, JSON.stringify(after) === JSON.stringify(whole), after);
   }
@@ -165,11 +169,13 @@ try {
   const afterUnreached = await settled(kept);
   check("…and delivery runs, with the attempt kept for the next run", JSON.stringify(afterUnreached) === JSON.stringify(kept), afterUnreached);
 
-  // After the manager stopped.
-  const partial = cut({ view: "deployer:2" });
+  // The sign-in that prepared the manager expires before the commit, which goes through on a new one.
+  // Then a refusal after the manager stopped.
+  const partial = cut({ view: "deployer:2", short: "30" });
   check("a roster read refused after the manager stopped is a partial outcome, exit 4, that names the next step",
     partial.status === 4 && partial.of("deployer") === "deployer:ok,deployer:ok,deployer:refused" && refusal(partial.out, "OPERATION_PARTIAL") && partial.out.includes("run `cotal down --preserve-state` again"), partial);
-  check("…and the whole cut signed in to the manager once", partial.of("manager-caller") === "manager-caller:ok", partial.steps);
+  check("…and the commit signed in to the manager again, because the first sign-in had expired",
+    partial.steps.filter((step) => /^(prepare|sign-in|manager-caller):/.test(step)).join() === `manager-caller:ok,prepare:${attempt},sign-in:expired,manager-caller:ok`, partial.steps);
   const journal = readMaintenanceJournal(root);
   check("…and the cut is kept as committed, under the attempt the earlier run kept", journal?.state === "cut-committed" && attempt !== undefined && journal.cut.attemptId === attempt, { state: journal?.state, attempt });
   const retry = cotal(["down", "--preserve-state"]);
@@ -180,6 +186,6 @@ try {
   idp.kill();
   rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
-const expected = 25;
+const expected = 27;
 if (passed() + failed() !== expected) check(`cell count: ran ${passed() + failed()}, expected ${expected}`, false);
 finish();
