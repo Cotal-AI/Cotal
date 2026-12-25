@@ -25,7 +25,6 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { resolveOnPath } from "@cotal-ai/workspace";
-import { platformExcludesHost } from "../../implementations/cli/src/seed/verify.js";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 const REPO = join(import.meta.dirname, "..", "..");
@@ -294,18 +293,18 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, pro
     !/reinstalling every built-in|Reconciling built-in/.test(update.stderr), update.stderr);
 
   const lock = JSON.parse(readFileSync(join(extensionsNow(), "package-lock.json"), "utf8"));
-  const sdk = Object.keys(lock.packages).find(key => key.endsWith("node_modules/@modelcontextprotocol/sdk") && existsSync(join(extensionsNow(), key)));
-  if (!sdk) throw new Error("the packed fixture needs the retained SDK registry dependency");
-  rmSync(join(extensionsNow(), sdk), { recursive: true });
+  const retained = Object.keys(lock.packages).find(key => key.endsWith("node_modules/semver") && existsSync(join(extensionsNow(), key)));
+  if (!retained) throw new Error("the packed fixture needs a registry dependency of a built-in connector");
+  rmSync(join(extensionsNow(), retained), { recursive: true });
   const plain = refuseWithoutChanges();
   check("packed empty-cache removal with a missing retained dependency refuses before npm with one retry command",
     plain.passed && !existsSync(cursorPath()), plain.out);
   const beforeMixed = snapshot();
   const mixed = run(["update"], offline);
   check("a failed built-in and operator repair leaves the selected copy unchanged with no new cursor",
-    mixed.status === 1 && /reinstalling every built-in.*@modelcontextprotocol\/sdk/.test(mixed.stderr) &&
+    mixed.status === 1 && /reinstalling every built-in.*semver/.test(mixed.stderr) &&
     mixed.stderr.includes("ENOTCACHED") && extensionsNow() === selected && snapshot() === beforeMixed &&
-    !existsSync(join(selected, sdk)) && !existsSync(cursorPath()) && readFileSync(stampPath(), "utf8") === stamp,
+    !existsSync(join(selected, retained)) && !existsSync(cursorPath()) && readFileSync(stampPath(), "utf8") === stamp,
     mixed.stdout + mixed.stderr);
 
   // A failure already recorded in the selected copy must survive both refusal and removal.
@@ -590,7 +589,8 @@ async function checkPackageLockCellsAndUpgrade(
         && readdirSync(workProject).join(",") === ".npmrc",
         { prj1: prj1.stdout + prj1.stderr, prj2: prj2.stdout + prj2.stderr });
 
-      // Default npm configuration: compare lock package list and installed tree against main's npm flags.
+      // Default npm configuration: compare lock package list and installed tree against main's npm flags,
+      // with the same overrides, which leave out programs no connector starts.
       const defaultCase = makeCase("default-npm-config");
       defaultCase.env.npm_config_registry = overlayUrl;
       await exec(process.execPath, [entry, "ext", "seed"], { cwd: defaultCase.dir, env: defaultCase.env, timeout: 240_000 });
@@ -600,10 +600,12 @@ async function checkPackageLockCellsAndUpgrade(
       };
       const defaultPkgJson = JSON.parse(readFileSync(join(defaultExtDir, "package.json"), "utf8")) as {
         dependencies: Record<string, string>;
+        overrides: Record<string, unknown>;
       };
       const controlDir = join(defaultCase.dir, "main-control-prefix");
       mkdirSync(controlDir, { recursive: true });
-      writeFileSync(join(controlDir, "package.json"), `${JSON.stringify({ name: "cotal-extensions", private: true }, null, 2)}\n`);
+      writeFileSync(join(controlDir, "package.json"), `${JSON.stringify({ name: "cotal-extensions", private: true, overrides: defaultPkgJson.overrides }, null, 2)}\n`);
+      cpSync(join(defaultExtDir, "unused-program.tgz"), join(controlDir, "unused-program.tgz"));
       const specs = Object.values(defaultPkgJson.dependencies).map(spec => spec.startsWith("file:") ? resolve(defaultExtDir, spec.slice(5)) : spec);
       await runNpm(["install", "--save", "--no-audit", "--no-fund", "--install-links", ...specs, "--prefix", controlDir, "--include=optional", "--legacy-peer-deps"], {
         cwd: defaultCase.dir, env: defaultCase.env, timeout: 240_000,
@@ -1027,15 +1029,29 @@ try {
   // `cotal update` keeps a seeded built-in only when its store and installed copies are byte-equal to
   // the shipped payload, which for a restored file is the shared copy. A tampered copy is reinstalled.
   const lock = JSON.parse(readFileSync(join(extensionPrefix, "package-lock.json"), "utf8")) as {
-    packages: Record<string, { version?: string; optional?: boolean; os?: string[]; cpu?: string[]; libc?: string[] }>;
+    packages: Record<string, { version?: string; resolved?: string; optional?: boolean; os?: string[]; cpu?: string[]; libc?: string[] }>;
   };
   const outside = Object.keys(lock.packages).filter(key => key.startsWith("../"));
   check("the first seed records no packages outside the selected prefix", outside.length === 0, outside.slice(0, 3));
-  const native = Object.entries(lock.packages).find(([key, entry]) =>
-    key.includes("/@1jehuang/jcode-") && entry.optional && !platformExcludesHost(entry));
-  if (!native) throw new Error("the SDK lock records no native package for this host");
-  const nativeManifest = () => join(prefixNow(), native[0], "package.json");
-  check("first seed includes the host native dependency despite omit=optional", existsSync(nativeManifest()));
+  // The Claude and Jcode connectors use SDKs that bring a whole program for each platform. No connector starts one.
+  // An empty package from the prefix itself is in the place of each Claude one.
+  const programs = Object.entries(lock.packages).filter(([key, entry]) =>
+    /\/(?:@anthropic-ai\/claude-agent-sdk|@1jehuang\/jcode)-(?!sdk)[^/]+$/.test(key) && entry.resolved !== "file:unused-program.tgz").map(([key]) => key);
+  check("the first seed installs no copy of the Claude Code or Jcode program", programs.length === 0, programs);
+  const replaced = Object.entries(lock.packages).filter(([, entry]) => entry.resolved === "file:unused-program.tgz").map(([key]) => {
+    const manifest = join(extensionPrefix, key, "package.json");
+    return { key, onDisk: existsSync(manifest) ? (JSON.parse(readFileSync(manifest, "utf8")) as { name: string }).name : undefined };
+  });
+  const present = replaced.filter(({ onDisk }) => onDisk !== undefined);
+  check(`the lock names the empty package ${replaced.length} times, ${present.length} of them are on disk, and no other package is there`,
+    present.length > 0 && present.every(({ onDisk }) => onDisk === "cotal-unused-program"), replaced);
+  const readerDir = join(base, "saved-sessions");
+  mkdirSync(readerDir);
+  const reader = spawnSync(process.execPath, [join(prefixNow(), "node_modules", "@cotal-ai", "connector-claude-code", "dist", "saved-session-reader.mjs"), realpathSync(readerDir), "1"],
+    { cwd: readerDir, env: { ...seedEnv, CLAUDE_CONFIG_DIR: readerDir }, encoding: "utf8" });
+  check("the installed Claude connector lists saved sessions without that program", reader.status === 0 && reader.stdout === "[]", reader.stdout + reader.stderr);
+  const dependency = "node_modules/semver";
+  if (!lock.packages[dependency]?.version) throw new Error(`the first seed's lock records no ${dependency}`);
   const updateEnv = seedEnv;
   mkdirSync(updateEnv.HOME, { recursive: true });
   const runUpdate = (env: NodeJS.ProcessEnv, ...args: string[]) => {
@@ -1068,13 +1084,6 @@ try {
     check("the dashboard imports after self-update rebinds its peer", loaded.status === 0, loaded.stderr);
     check("a second self-update skips reconciliation", selfUpdate().includes("installed package closure is current"));
   }
-  // Real npm creates the reported existing installation while leaving its lock intact.
-  const omitted = spawnSync("npm", ["install", "--omit=optional", "--legacy-peer-deps", "--install-links", "--no-audit", "--no-fund"], {
-    cwd: prefixNow(), env: updateEnv, encoding: "utf8",
-  });
-  check("real npm with omit=optional creates the missing-native state", omitted.status === 0 && !existsSync(nativeManifest()), omitted.stderr);
-  const optionalRepair = update();
-  check("plain update repairs an omitted host native dependency", existsSync(nativeManifest()), optionalRepair);
   const standaloneCopy = join(standaloneDir, "cotal.js");
   const editedCopy = "// operator-edited standalone extension\n";
   mkdirSync(standaloneDir, { recursive: true });
@@ -1100,8 +1109,8 @@ try {
   if (cfg !== physicalConfig) {
     const lockPath = join(prefixNow(), "package-lock.json");
     const lock = JSON.parse(readFileSync(lockPath, "utf8"));
-    const stale = `../.extensions.stage-removed/config/cotal/extensions/${native[0]}`;
-    lock.packages[stale] = { version: native[1].version, extraneous: true };
+    const stale = `../.extensions.stage-removed/config/cotal/extensions/${dependency}`;
+    lock.packages[stale] = { version: lock.packages[dependency].version, extraneous: true };
     writeFileSync(lockPath, JSON.stringify(lock));
     const repaired = update();
     const repairedLock = JSON.parse(readFileSync(join(prefixNow(), "package-lock.json"), "utf8")) as { packages: Record<string, { extraneous?: boolean }> };
