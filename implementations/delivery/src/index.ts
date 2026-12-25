@@ -4,6 +4,8 @@
  * (composition root) pulls it in alongside `@cotal-ai/manager`. Structurally parallel to the manager:
  * a distinct long-lived infra role with its own scoped cred profile and lifecycle. It NEVER imports
  * `@cotal-ai/manager` or `@cotal-ai/cli` (one-way tiering).
+ *
+ * @module index
  */
 import { deprecatedDaemonEntry, deprecatedDaemonEntrySummary, jsonFlag, warnDeprecatedDaemonEntry } from "@cotal-ai/workspace";
 import { feedbackIntakePreset, feedbackIntakeProcess, runNativeFeedbackIntake, validateNativeIntakeArguments } from "./feedback-intake-service.js";
