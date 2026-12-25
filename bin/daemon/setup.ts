@@ -451,6 +451,13 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
   }
 }
 
+/** Announce the approval. A person who stops there keeps the service this setup installed, so the line says it first. */
+function reportApproval(opts: SetupOptions, steps: readonly SetupStep[]): void {
+  const detail = "approve this machine on another device";
+  const installed = steps.some(({ step, outcome }) => step === "install" && outcome === "installed");
+  opts.report(`sign-in: ${detail}${installed ? ". The background service is installed and stays if you stop here" : ""}`, { step: "sign-in", outcome: "running", detail });
+}
+
 /** Sign in when needed. Keep a failed prerequisite for the independent Manager's service report. */
 async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<RegisterResult | undefined> {
   const check = await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider",
@@ -497,7 +504,7 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<R
     });
   }
   refuseSignInWithoutInput();
-  opts.report("sign-in: approve this machine on another device", { step: "sign-in", outcome: "running", detail: "approve this machine on another device" });
+  reportApproval(opts, steps);
   const reply = await loginFromCli({
     paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, idp: opts.idp,
     discoveryPins: opts.discoveryPins,
@@ -631,7 +638,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     }
     if (!hasSpace() && opts.idp && !signedInToProvider()) {
       refuseSignInWithoutInput();
-      opts.report("sign-in: approve this machine on another device", { step: "sign-in", outcome: "running", detail: "approve this machine on another device" });
+      reportApproval(opts, steps);
       const signed = await loginFromCli({ ...opts, idp: opts.idp });
       stopIfCancelled(opts.signal);
       if (!signed.ok) throw new CommandFailure("refused", "AUTH_REQUIRED", `the daemon refused discovery sign-in: ${signed.code} ${signed.message}`, { native: { code: signed.code }, remedy: `run ${codeSpan(daemonCommandCopy("login", opts.daemonHome, [["--idp", opts.idp]]))}` });

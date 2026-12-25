@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
-import { connectorConfigDir, copyConnectorTree, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, localWriterGapWin32, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource } from "@cotal-ai/workspace";
+import { CommandFailure, connectorConfigDir, copyConnectorTree, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, localWriterGapWin32, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource } from "@cotal-ai/workspace";
 import { claimExtensionMutation } from "./ext-mutation.js";
 import { repairInstallModes } from "./install-umask.js";
 
@@ -148,23 +148,33 @@ function assertPrivateStage(path: string): void {
 }
 
 /** Use a short same-volume path for Windows npm copies and preserve POSIX placement. */
-export function createExtensionScratch(config: string, purpose: "stage" | "rollback"): string {
-  if (process.platform !== "win32") return mkdtempSync(join(config, `.extensions.${purpose}-`));
+function createExtensionStage(config: string): string {
+  if (process.platform !== "win32") return mkdtempSync(join(config, ".extensions.stage-"));
   const base = resolve(globalConfigDir());
   mkdirSync(base, { recursive: true, mode: 0o700 });
   assertPrivateStage(base);
-  const scratch = mkdtempSync(join(base, purpose === "stage" ? ".s-" : ".r-"));
+  const scratch = mkdtempSync(join(base, ".s-"));
   assertPrivateStage(scratch);
   return scratch;
+}
+/** A write replaces the extensions folder by renaming, which would move a link and not the folder it names.
+ *  `then` ends the next step with what to run once the folder is in place. */
+export function refuseLinkedExtensions(then = ""): void {
+  const root = join(connectorConfigDir(), "extensions");
+  if (!lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) return;
+  throw new CommandFailure("refused", "UNSUPPORTED", `the extensions folder ${root} is a symbolic link, and Cotal can only replace a real folder`, {
+    target: { path: root }, remedy: `put the folder it links to at ${root} in place of the link${then}`,
+  });
 }
 /** Copy the prefix once. The caller holds the writer throughout staging, verification and promotion. */
 export function stageExtensions(): ExtensionStage {
   const config = connectorConfigDir(), root = join(config, "extensions");
   if (checkedRecord()) throw new Error("an unfinished extension promotion must be recovered before staging");
+  refuseLinkedExtensions();
   mkdirSync(config, { recursive: true, mode: 0o700 });
   protectedLocalDirectory(realpathSync(config));
   const windows = process.platform === "win32";
-  const stage = createExtensionScratch(config, "stage");
+  const stage = createExtensionStage(config);
   const stageConfig = windows ? stage : join(stage, "config"), prefix = join(stageConfig, "cotal", "extensions");
   mkdirSync(dirname(prefix), { recursive: true, mode: 0o700 });
   try {
