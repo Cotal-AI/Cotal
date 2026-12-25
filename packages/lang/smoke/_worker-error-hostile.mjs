@@ -29,7 +29,7 @@ if (route === "bridge") {
   const { port1, port2 } = new MessageChannel();
   const host = serviceBridge(port1, { handler: new SimHandler({}), store: { append: async () => { throw Function(`return ${selected.expression}`)(); } } }, (e) => { throw e; });
   try {
-    const remote = bridgedSeam(port2, host.clock);
+    const remote = bridgedSeam(port2, host.clock, () => {});
     try { await remote.store.append({}); assert.fail("foreign throw unexpectedly succeeded"); }
     catch (error) { result = { name: error.name, message: error.message }; }
   } finally { host.close(); port1.close(); port2.close(); }

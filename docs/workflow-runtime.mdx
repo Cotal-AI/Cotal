@@ -242,12 +242,14 @@ run before a particular kind of live effect, such as `spawn`, while other kinds 
 `RunOptions` takes the same hook.
 
 - Return a reason, or a promise of one, and the driver answers `status: "released"` with it. Return
-  `undefined` to go on. A hook that throws also releases the run, and the reason names the fault.
+  `undefined` to go on. A hook that throws or returns anything else also releases the run, and the
+  reason names the fault.
 - The hook is asked after replay and before the effect is counted, recorded or sent to its handler, on
   both engine versions. The workflow's `catch` and `finally` blocks can't intercept the release.
 - Recorded effects never ask it. It isn't pinned, so a later resume under the same pins can allow the
   effect. Per-kind ceilings are pinned limits that stay with the run.
-- A `PauseToken` and the work horizon are checked before the hook and again after its answer.
+- A cancellation, a `PauseToken` and the work horizon are checked before the hook and again after its
+  answer. A cancellation takes priority over the answer.
 
 A run's **driver** connects on a `run-driver` credential minted for one run and takeover
 attempt. It can append to its journal, use its replay durable, and write its own `run`, `program`,

@@ -16,6 +16,7 @@ import {
   type EffectKind,
 } from "@cotal-ai/lang";
 import { startRun, driveRun, PauseToken, type DriveRequest } from "../dist/index.js";
+import { runOnHostedEngine } from "../dist/engine-host.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
@@ -162,6 +163,17 @@ try {
         check(back.records.every((r) => r.record.kind !== "step"), `${runId}: stop during policy prevents pending append`);
       }
 
+      {
+        const runId = `v${version}-both-policy`;
+        const pause = new PauseToken();
+        const cancellation = new RootCancellation();
+        const out = await fresh(version, {
+          space, endpoint, kv, runId, source, handler: new Counting({}), lease: lease(), pause, cancellation,
+          beforeEffect: () => { pause.pause("stop during policy"); cancellation.cancel("revoked during policy"); return undefined; },
+        });
+        check(out.status === "released" && out.reason instanceof Cancelled, `${runId}: a cancellation takes priority over a pause`);
+      }
+
       const pause = new PauseToken();
       pause.pause("already paused");
       let policyCalls = 0;
@@ -199,6 +211,21 @@ try {
         beforeEffect: (kind) => { kinds.push(kind); return undefined; },
       });
       check(completed.status === "completed" && kinds.join(",") === "spawn" && resumed.calls.join(",") === "spawn", `${runId}: pending scope resumes only refused work`);
+    }
+
+    // The engine's stop check runs in the host beside the policy, and a fault in it is its own.
+    for (const when of ["before", "after"] as const) {
+      const handler = new Counting({});
+      const asked: EffectKind[] = [];
+      let broken = false;
+      const outcome = await runOnHostedEngine({
+        source, runId: `stop-check-${when}`, handler, entries: [],
+        pins: resolvePins({ runId: `stop-check-${when}` }, handler.now(), ENGINE_LANGUAGE_VERSION),
+        store: { append: async (entry) => { if (when === "before" && entry.state === "settled") broken = true; } },
+        shouldStop: () => { if (broken) throw new Error("clock fault"); return undefined; },
+        beforeEffect: (kind) => { asked.push(kind); if (when === "after") broken = true; return undefined; },
+      }).then(() => "completed", (e: Error) => e.message);
+      check(outcome === "clock fault" && asked.join() === "sleep" && handler.calls.join() === (when === "before" ? "sleep:1s" : ""), `a stop check that throws ${when} the policy ends the run with its own fault, not the policy's`);
     }
   } finally {
     await nc.close();

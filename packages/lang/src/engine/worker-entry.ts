@@ -134,7 +134,7 @@ async function buildSeam(): Promise<{ handler: EffectHandler; journal?: Journal;
         `request ${request.runId} names the bridged handler route but the thread was started without a bridge port; runInWorker is the caller that wires one`,
       );
     }
-    const seam = bridgedSeam(bridge.port, bridge.clock);
+    const seam = bridgedSeam(bridge.port, bridge.clock, (reason) => cancellation.cancel(reason));
     return {
       handler: seam.handler,
       ...(bridge.beforeEffect ? { beforeEffect: seam.beforeEffect } : {}),

@@ -44,6 +44,7 @@ import type { StepKey } from "../keys.js";
 import { messageOf, nameOf } from "../errors.js";
 import type { EffectKind } from "../primitives.js";
 import type { RunOptions } from "../interpret.js";
+import { policyReason } from "../perform.js";
 
 /** One 16-byte SharedArrayBuffer: an Int32 answer flag at 0, the Float64 clock value at 8. */
 export const CLOCK_BYTES = 16;
@@ -100,6 +101,22 @@ interface WireCtx {
   readonly requestId: string;
   readonly attempt: number;
   readonly resume?: Readonly<Record<string, unknown>>;
+}
+
+/** The host's answer to `before-effect`. A root cancellation travels on the thread's own port, which can be
+ *  read after this one, so the answer carries it too. */
+interface PolicyAnswer {
+  readonly reason: string | undefined;
+  readonly cancelled: string | undefined;
+}
+
+async function answerPolicy(
+  policy: NonNullable<RunOptions["beforeEffect"]>,
+  kind: EffectKind,
+  rootCancelled: () => string | undefined,
+): Promise<PolicyAnswer> {
+  const reason = rootCancelled() === undefined ? await policyReason(policy, kind) : undefined;
+  return { reason, cancelled: rootCancelled() };
 }
 
 type ToHost =
@@ -200,7 +217,7 @@ function rehydrate(w: WireError): Error {
  * so a host-initiated `bind` reaches the real context (and through it, the real journal), and so
  * a cancellation fires at the host the moment the thread's signal fires.
  */
-export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer): {
+export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer, cancelRoot: (reason: string) => void): {
   handler: EffectHandler;
   store: JournalStore;
   beforeEffect: NonNullable<RunOptions["beforeEffect"]>;
@@ -315,17 +332,19 @@ export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer): {
   return {
     handler,
     store,
-    beforeEffect: (effectKind) => {
+    beforeEffect: async (effectKind) => {
       const s = seq++;
       appending++;
-      const answer = new Promise<string | undefined>((resolve, reject) =>
+      const answer = new Promise<PolicyAnswer>((resolve, reject) =>
         pending.set(s, {
-          resolve: (v) => { appending--; resolve(v as string | undefined); },
+          resolve: (v) => { appending--; resolve(v as PolicyAnswer); },
           reject: (e) => { appending--; reject(e); },
         }),
       );
       port.postMessage({ kind: "before-effect", seq: s, effectKind } satisfies ToHost);
-      return answer;
+      const { reason, cancelled } = await answer;
+      if (cancelled !== undefined) cancelRoot(cancelled);
+      return reason;
     },
   };
 }
@@ -353,6 +372,7 @@ export function serviceBridge(
   port: MessagePort,
   seam: { readonly handler: EffectHandler; readonly store: JournalStore; readonly beforeEffect?: RunOptions["beforeEffect"] },
   disagree: (e: Error) => void,
+  rootCancelled: () => string | undefined = () => undefined,
 ): BridgeHost {
   const clock = new SharedArrayBuffer(CLOCK_BYTES);
   const flag = new Int32Array(clock, 0, 1);
@@ -377,13 +397,8 @@ export function serviceBridge(
 
   port.on("message", (m: ToHost) => {
     if (m.kind === "before-effect") {
-      void Promise.resolve().then(() => {
-        if (seam.beforeEffect === undefined) throw new Error("the worker requested a live-effect policy this host did not supply");
-        return seam.beforeEffect(m.effectKind);
-      }).then(
-        (reason) => toThread({ kind: "answer", seq: m.seq, ok: true, value: reason }),
-        (e: unknown) => toThread({ kind: "answer", seq: m.seq, ok: false, error: flatten(e) }),
-      );
+      if (seam.beforeEffect === undefined) disagree(new Error("cotal-lang effect bridge: the thread asked for a beforeEffect policy this run was started without"));
+      else void answerPolicy(seam.beforeEffect, m.effectKind, rootCancelled).then((value) => toThread({ kind: "answer", seq: m.seq, ok: true, value }));
       return;
     }
     if (m.kind === "idle") {

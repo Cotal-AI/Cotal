@@ -217,11 +217,13 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
         handler: req.handler,
         store,
         ...(req.beforeEffect !== undefined ? {
+          // The thread reads a stop where checkStop publishes it, so the stop is current on both sides of
+          // the policy, and a stop check that throws is never blamed on the policy.
           beforeEffect: async (kind: Parameters<NonNullable<RunOptions["beforeEffect"]>>[0]) => {
-            const stopped = req.shouldStop();
-            if (stopped !== undefined) return stopped;
+            if (checkStop()) return undefined;
             const reason = await req.beforeEffect!(kind);
-            return reason ?? req.shouldStop();
+            checkStop();
+            return reason;
           },
         } : {}),
       },
@@ -244,16 +246,19 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
   // stack. (The same throw at an append boundary already answers honestly: the store's
   // before-append check rejects that append, and the run is graded through the L5010 path.)
   let pollFault: unknown;
-  const poll = setInterval(() => {
+  const checkStop = (): boolean => {
     try {
       const reason = req.shouldStop();
       if (reason !== undefined) worker.stop(reason);
+      return reason !== undefined;
     } catch (e) {
       pollFault = e ?? new Error("the host's stop check threw a falsy value");
       clearInterval(poll);
       worker.stop("the host's stop check itself threw; the driver re-raises the fault");
+      return true;
     }
-  }, STOP_POLL_MS);
+  };
+  const poll = setInterval(checkStop, STOP_POLL_MS);
 
   try {
     const result = await worker.done;
