@@ -42,7 +42,7 @@
     {
       "name": "drop the replies for the inherited No-first trust layout",
       "file": "extensions/connector-claude-code/src/trust.ts",
-      "find": "  Object.freeze({ prompt: \"\u276f No, continue without its permissions\\nYes, I trust this folder\", key: \"Down\" as const }),\n  Object.freeze({ prompt: \"No, continue without its permissions\\n\u276f Yes, I trust this folder\", key: \"Enter\" as const }),\n",
+      "find": "  Object.freeze({ prompt: \"\u276f No, continue without its permissions\\nYes, I trust this folder\", key: \"Down\" as const, optional: true }),\n  Object.freeze({ prompt: \"No, continue without its permissions\\n\u276f Yes, I trust this folder\", key: \"Enter\" as const, optional: true }),\n",
       "replace": "",
       "expectRed": "core: real Claude 2.1.358 inherited trust dialog gets Down, then Enter once Yes is selected",
       "cell": "core: real Claude 2.1.358 inherited trust dialog gets Down, then Enter once Yes is selected",
@@ -75,8 +75,8 @@
     {
       "name": "name no blocker for the repository trust dialog",
       "file": "extensions/connector-claude-code/src/trust.ts",
-      "find": "prompt: \"Trust this repository?\"",
-      "replace": "prompt: \"Trust this repository??\"",
+      "find": "prompt: \"Yes, I trust this repository\\nenter to confirm",
+      "replace": "prompt: \"Yes, I trust this repo\\nenter to confirm",
       "expectRed": "core: the real Claude 2.1.358 repository trust dialog gets no key, never completes and is named as the blocker",
       "cell": "core: the real Claude 2.1.358 repository trust dialog gets no key, never completes and is named as the blocker",
       "command": "pnpm --filter @cotal-ai/connector-claude-code build && pnpm exec tsx implementations/manager/smoke/claude-workspace-trust.smoke.ts",
@@ -84,9 +84,20 @@
       "afterRestore": "pnpm --filter @cotal-ai/connector-claude-code build"
     },
     {
+      "name": "take the repository trust dialog's title alone for the dialog",
+      "file": "extensions/connector-claude-code/src/trust.ts",
+      "find": "prompt: \"Yes, I trust this repository\\nenter to confirm \u00b7 esc to cancel\"",
+      "replace": "prompt: \"Trust this repository?\"",
+      "expectRed": "core: a repository dialog's title in ordinary output does not hold up the input screen",
+      "cell": "core: a repository dialog's title in ordinary output does not hold up the input screen",
+      "command": "pnpm --filter @cotal-ai/connector-claude-code build && pnpm exec tsx implementations/manager/smoke/claude-workspace-trust.smoke.ts",
+      "completionMarker": "CLAUDE WORKSPACE TRUST CELLS COMPLETE",
+      "afterRestore": "pnpm --filter @cotal-ai/connector-claude-code build"
+    },
+    {
       "name": "core: an absent optional choice blocks the next one",
       "file": "packages/core/src/startup-confirm.ts",
-      "find": "    while (this.#before[index]?.optional && !matches(this.#before[index].prompt)) index += this.#before[index].key === \"Down\" ? 2 : 1;\n",
+      "find": "    while (this.#before[index]?.optional && !matches(this.#before[index].prompt)) index++;\n",
       "replace": "",
       "expectRed": "core: real Claude 2.1.301 trust dialog gets Down, then Enter once Yes is selected",
       "cell": "core: real Claude 2.1.301 trust dialog gets Down, then Enter once Yes is selected",
@@ -97,32 +108,10 @@
     {
       "name": "seat: an absent optional choice blocks the next one",
       "file": "packages/seat/src/startup-confirm.ts",
-      "find": "    while (this.#before[index]?.optional && !matches(this.#before[index].prompt)) index += this.#before[index].key === \"Down\" ? 2 : 1;\n",
+      "find": "    while (this.#before[index]?.optional && !matches(this.#before[index].prompt)) index++;\n",
       "replace": "",
       "expectRed": "seat: real Claude 2.1.301 trust dialog gets Down, then Enter once Yes is selected",
       "cell": "seat: real Claude 2.1.301 trust dialog gets Down, then Enter once Yes is selected",
-      "command": "pnpm --filter @cotal-ai/seat build && pnpm exec tsx implementations/manager/smoke/claude-workspace-trust.smoke.ts",
-      "completionMarker": "CLAUDE WORKSPACE TRUST CELLS COMPLETE",
-      "afterRestore": "pnpm --filter @cotal-ai/seat build"
-    },
-    {
-      "name": "core: an absent Down leaves its Enter reachable",
-      "file": "packages/core/src/startup-confirm.ts",
-      "find": "index += this.#before[index].key === \"Down\" ? 2 : 1;",
-      "replace": "index++;",
-      "expectRed": "core: a No-first trust layout already on Yes gets no Enter before its Down",
-      "cell": "core: a No-first trust layout already on Yes gets no Enter before its Down",
-      "command": "pnpm --filter @cotal-ai/core build && pnpm exec tsx implementations/manager/smoke/claude-workspace-trust.smoke.ts",
-      "completionMarker": "CLAUDE WORKSPACE TRUST CELLS COMPLETE",
-      "afterRestore": "pnpm --filter @cotal-ai/core build"
-    },
-    {
-      "name": "seat: an absent Down leaves its Enter reachable",
-      "file": "packages/seat/src/startup-confirm.ts",
-      "find": "index += this.#before[index].key === \"Down\" ? 2 : 1;",
-      "replace": "index++;",
-      "expectRed": "seat: a No-first trust layout already on Yes gets no Enter before its Down",
-      "cell": "seat: a No-first trust layout already on Yes gets no Enter before its Down",
       "command": "pnpm --filter @cotal-ai/seat build && pnpm exec tsx implementations/manager/smoke/claude-workspace-trust.smoke.ts",
       "completionMarker": "CLAUDE WORKSPACE TRUST CELLS COMPLETE",
       "afterRestore": "pnpm --filter @cotal-ai/seat build"
@@ -362,7 +351,7 @@
       "name": "the Claude ready texts miss the default permission mode",
       "file": "extensions/connector-claude-code/src/trust.ts",
       "find": "[\"(shift+tab to cycle)\", \"? for shortcuts\", \"manual mode on\"]",
-      "replace": "[\"(shift+tab to cycle)\", \"manual mode on\"]",
+      "replace": "[\"(shift+tab to cycle)\"]",
       "expectRed": "core: real Claude 2.1.301 ready screen in default mode completes with no key",
       "cell": "core: real Claude 2.1.301 ready screen in default mode completes with no key",
       "command": "pnpm --filter @cotal-ai/connector-claude-code... build && pnpm exec tsx implementations/manager/smoke/claude-workspace-trust.smoke.ts",

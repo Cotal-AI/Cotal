@@ -4,16 +4,17 @@ import type { StartupBlocker, StartupReply } from "@cotal-ai/core";
  * draws in one of three layouts. A numbered list with Yes first and selected is confirmed with Enter.
  * The other two put No first and selected: `No, exit`, and `No, continue without its permissions`
  * for a folder whose settings an earlier Yes on a parent folder does not cover. Each gets Down, then
- * Enter only once Yes shows selected, rather than a blind answer to the default No choice. Every
- * layout names the Yes row in full, because the same No rows also stand above a Yes that trusts more
- * than the workspace (see {@link CLAUDE_STARTUP_BLOCKERS}). Claude persists its own trust state;
- * Cotal never edits the operator's config file. */
+ * Enter only once Yes shows selected, rather than a blind answer to the default No choice. The
+ * inherited pair comes first and is optional as a whole, so its Enter also answers that layout when
+ * Yes is already selected. Every layout names the Yes row in full, because the same No rows also
+ * stand above a Yes that trusts more than the workspace (see {@link CLAUDE_STARTUP_BLOCKERS}).
+ * Claude persists its own trust state; Cotal never edits the operator's config file. */
 export const CLAUDE_WORKSPACE_TRUST_REPLIES: readonly StartupReply[] = Object.freeze([
   Object.freeze({ prompt: "❯ 1. Yes, I trust this folder\n2. No, exit", key: "Enter" as const, optional: true }),
-  Object.freeze({ prompt: "❯ No, exit\nYes, I trust this folder", key: "Down" as const, optional: true }),
+  Object.freeze({ prompt: "❯ No, continue without its permissions\nYes, I trust this folder", key: "Down" as const, optional: true }),
+  Object.freeze({ prompt: "No, continue without its permissions\n❯ Yes, I trust this folder", key: "Enter" as const, optional: true }),
+  Object.freeze({ prompt: "❯ No, exit\nYes, I trust this folder", key: "Down" as const }),
   Object.freeze({ prompt: "No, exit\n❯ Yes, I trust this folder", key: "Enter" as const }),
-  Object.freeze({ prompt: "❯ No, continue without its permissions\nYes, I trust this folder", key: "Down" as const }),
-  Object.freeze({ prompt: "No, continue without its permissions\n❯ Yes, I trust this folder", key: "Enter" as const }),
 ]);
 
 /** Claude's input screen. Claude skips the development-channels warning when channels are off for
@@ -25,9 +26,10 @@ export const CLAUDE_READY_TEXTS: readonly string[] = Object.freeze(["(shift+tab 
 
 /** Screens Claude shows before its input screen that only its user may answer: the first-run text
  * style picker, the login method choice, the Bypass Permissions warning, the Auto preference dialog,
- * and the trust dialogs whose Yes covers more than the folder a launch names. Those are known by
- * their titles, which stay the same whichever row is selected. Cotal never answers them; a seat that
- * stops on one fails at the startup bound with the step that clears it. */
+ * and the trust dialogs whose Yes covers more than the folder a launch names. The repository ones are
+ * known by their Yes row above the dialog's footer, because their short titles can also stand in
+ * ordinary output. Cotal never answers them; a seat that stops on one fails at the startup bound with
+ * the step that clears it. */
 export const CLAUDE_STARTUP_BLOCKERS: readonly StartupBlocker[] = Object.freeze([
   Object.freeze({
     prompt: "Choose the text style that looks best with your terminal",
@@ -46,11 +48,11 @@ export const CLAUDE_STARTUP_BLOCKERS: readonly StartupBlocker[] = Object.freeze(
     reason: "Claude Code is asking whether to make Auto your personal default. Open Claude Code on this computer and answer that question yourself, then launch again.",
   }),
   Object.freeze({
-    prompt: "Trust this repository?",
+    prompt: "Yes, I trust this repository\nenter to confirm · esc to cancel",
     reason: "Claude Code asks this user to trust the whole repository, not only the folder this agent starts in. Cotal never answers that for you. Run `claude` once in that folder, choose \"Yes, I trust this repository\" if you do, then launch again.",
   }),
   Object.freeze({
-    prompt: "Trust this repository and your home folder?",
+    prompt: "Yes, I trust this repository and my home folder\nenter to confirm · esc to cancel",
     reason: "Claude Code asks this user to trust a repository that is also their home folder. Cotal never answers that for you. Start the agent in a folder outside that repository, or run `claude` once in the folder and answer the question yourself, then launch again.",
   }),
   Object.freeze({

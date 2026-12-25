@@ -17,9 +17,8 @@ function normalizeConfirmText(value: string): string {
 export interface StartupReply {
   prompt: string;
   key: "Down" | "Enter";
-  /** The choice may never appear, for example one of the layouts a harness draws a dialog in. While
-   * it is not on screen, the next choice can be answered instead, which skips this one for good. An
-   * optional Down is skipped together with the choice after it, the one that confirms its dialog. */
+  /** The choice may never appear, for example one of two layouts a harness draws a dialog in. While
+   * it is not on screen, the next choice can be answered instead, which skips this one for good. */
   optional?: boolean;
 }
 
@@ -117,11 +116,9 @@ export class StartupConfirmSequence {
       return { done: true };
     }
     // An optional choice that is not on screen does not block the choice after it. Answering a
-    // later choice passes over the optional ones before it for good. A Down only moves within its
-    // dialog, so the choice after it, which confirms that dialog, is passed over with it: no screen
-    // can reach that Enter before its Down was sent.
+    // later choice passes over the optional ones before it for good.
     let index = this.#step;
-    while (this.#before[index]?.optional && !matches(this.#before[index].prompt)) index += this.#before[index].key === "Down" ? 2 : 1;
+    while (this.#before[index]?.optional && !matches(this.#before[index].prompt)) index++;
     const step = this.#before[index];
     // Workspace paths can contain the warning text. Prefer a real menu over that text and match
     // whole visible lines, rather than a substring in the displayed path.
