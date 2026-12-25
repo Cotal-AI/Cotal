@@ -87,7 +87,7 @@ registry.provide({ provides: commands("ext", "x"), load: importing("cli") });
 
 // The dispatch module reads the command word as `runCli` will, and loads no command. A word a
 // provider declares imports that provider's surfaces; any other word imports them all.
-const { commandWord, completeFileWrites, runCli, stdoutError } = await import("@cotal-ai/cli/dispatch");
+const { commandWord, completeFileWrites, extensionAddsCommand, runCli, stdoutError } = await import("@cotal-ai/cli/dispatch");
 const argv = process.argv.slice(2);
 const lazyExt = ["ext", "x"].includes(commandWord(argv) ?? "");
 const { readFileSync } = await import("node:fs");
@@ -128,15 +128,6 @@ await runCli(registry, argv, {
   },
   startupNotice: { release: releaseStartupInterrupt, handOver: handOverStartupInterrupt },
 });
-
-/** Whether an extension the operator installed adds a command. Every start warns about one that has the
- *  name of a built-in command, and only the whole surface knows all of those names. An unreadable
- *  inventory counts as yes. */
-async function extensionAddsCommand(): Promise<boolean> {
-  const { loadExtensionsManifest } = await import("@cotal-ai/workspace");
-  try { return loadExtensionsManifest().extensions.some((entry) => entry.source !== "seeded" && entry.commands.length > 0); }
-  catch { return true; }
-}
 
 /** Names from a hosted Manager's cached connector rows that this shell can run and the service
  *  reports missing, and only when `cotal daemon setup` can refresh this installation. No unexpired

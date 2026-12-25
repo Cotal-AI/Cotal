@@ -46,8 +46,13 @@ const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).fi
 let runs = 0;
 /** The modules `cotal <words> --not-an-option` loads, and how it ended. */
 function loads(...words: string[]): { status: number | null; stderr: string; loaded: string[] } {
+  return loadsWith({}, ...words);
+}
+/** {@link loads} with these files in the config folder. */
+function loadsWith(files: Record<string, unknown>, ...words: string[]): ReturnType<typeof loads> {
   const run = join(dir, String(runs++));
-  for (const sub of ["root", "home", "config"]) mkdirSync(join(run, sub), { recursive: true });
+  for (const sub of ["root", "home", "config/cotal/extensions"]) mkdirSync(join(run, sub), { recursive: true });
+  for (const [name, body] of Object.entries(files)) writeFileSync(join(run, "config", "cotal", name), JSON.stringify(body));
   const log = join(run, "loaded.txt");
   const r = spawnSync(process.execPath, ["--import", pathToFileURL(join(dir, "register.mjs")).href, BIN, ...words, "--not-an-option"], {
     cwd: join(run, "root"), encoding: "utf8", timeout: 120_000,
@@ -124,15 +129,31 @@ for (const word of ["run", "r"]) {
 const DAEMON_MODULES = ["/manager/dist/manager.js", "/manager/dist/runtime/index.js", "/delivery/dist/delivery.js", "/delivery/dist/feedback-intake.js", "/auth/dist/service-host.js", "/auth/dist/service.js", "/auth/dist/callout-host.js"];
 check("control: the build holds every daemon module a repeated command must not load", DAEMON_MODULES.every((tail) => existsSync(join(import.meta.dirname, "..", "..", "implementations", tail))),
   DAEMON_MODULES.filter((tail) => !existsSync(join(import.meta.dirname, "..", "..", "implementations", tail))));
+// The binary itself has to load each package's rows. The comparison below only says that these hold them all.
+const REPEATED_LOADS = ["/cli/dist/repeated.js", "/auth/dist/provider.js", ...["manager", "delivery", "auth"].map((name) => `/${name}/dist/service-adapter.js`)];
 const repeatedAbsent = [...CLI_SURFACE.filter((tail) => !tail.endsWith("/service-presets.js")), ...Object.values(SURFACES).filter((tail) => tail !== SURFACES.unit), ...DAEMON_MODULES];
 for (const word of ["who", "ps", "send", "history", "h", "whoami", "stop", "input"]) {
   const r = loads(word);
   check(`${word} resolves its own command with the auth provider, without the command surface or a module that runs a daemon`,
     r.status !== 0 && r.stderr.includes("Unknown option '--not-an-option'") && r.stderr.includes(`cotal ${word === "h" ? "history" : word}`)
-      && ["/cli/dist/repeated.js", "/auth/dist/provider.js"].every((tail) => has(r.loaded, tail)) && !repeatedAbsent.some((tail) => has(r.loaded, tail))
+      && REPEATED_LOADS.every((tail) => has(r.loaded, tail)) && !repeatedAbsent.some((tail) => has(r.loaded, tail))
       && r.loaded.length < whole.loaded.length,
     { status: r.status, stderr: r.stderr.slice(0, 300), loaded: r.loaded.length, whole: whole.loaded.length, extra: repeatedAbsent.filter((tail) => has(r.loaded, tail)) });
 }
+// The whole surface knows every built-in name, so it has to load where an extension's command may have one.
+const installed = (entry: Record<string, unknown>, command: string) => ({ "extensions/extensions.json": { extensions: [{ pkg: "entry-probe", spec: "entry-probe@1.0.0", version: "1.0.0", commands: [{ name: command, summary: "Test a command" }], ...entry }] } });
+for (const [what, files] of [
+  ["an installed extension with a command", installed({}, "status")],
+  ["a built-in extension with a command this release does not declare", installed({ source: "seeded" }, "status")],
+  ["an unfinished extension install", { ".extensions-promotion.json": {} }],
+] as const) {
+  const r = loadsWith(files, "who");
+  check(`who with ${what} loads the whole CLI`, CLI_SURFACE.every((tail) => has(r.loaded, tail)),
+    { status: r.status, stderr: r.stderr.slice(0, 300), missing: CLI_SURFACE.filter((tail) => !has(r.loaded, tail)) });
+}
+const dashboard = loadsWith(installed({ source: "seeded" }, "__service-web"), "who");
+check("who with the built-in dashboard still loads its own command only", has(dashboard.loaded, "/cli/dist/repeated.js") && !repeatedAbsent.some((tail) => has(dashboard.loaded, tail)),
+  { status: dashboard.status, stderr: dashboard.stderr.slice(0, 300), extra: repeatedAbsent.filter((tail) => has(dashboard.loaded, tail)) });
 /** The process rows and presets registered once these modules are imported from the binary's folder. */
 const rows = (modules: string[]): string[] => {
   const script = `for (const m of ${JSON.stringify(modules)}) await import(m); const { registry } = await import("@cotal-ai/core"); console.log(JSON.stringify(registry.all().filter((e) => e.kind === "local-process" || e.kind === "service-preset").map((e) => e.kind + " " + e.name).sort())); process.exit(0);`;
