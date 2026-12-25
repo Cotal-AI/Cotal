@@ -108,6 +108,12 @@ const outcome = (name: string, value: unknown): void => { outcomes.set(name, val
 const reserved = new Set<string>();
 const managerTools = new Set([...GATEWAY_TOOLS, "cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn", "cotal_run"]);
 const endpointTools = new Set([...managerTools, ...GATEWAY_ENDPOINT_TOOLS]);
+// Hosts that offer only part of the endpoint tools.
+const partialTools: Record<string, ReadonlySet<string>> = {
+  "/mcp-endpoints-read": new Set([...managerTools, "cotal_endpoints", "cotal_describe"]),
+  "/mcp-endpoints-list": new Set([...managerTools, "cotal_endpoints"]),
+  "/mcp-endpoints-call": new Set([...managerTools, "cotal_invoke"]),
+};
 const pendingApproval = { requestId: "approval-request-0123456789012345", proposed: null,
   approval: { id: "a".repeat(26), url: `https://authority.example/approve/${"a".repeat(26)}`, expiresAt: "2099-01-01T00:00:00.000Z" } };
 const resumedApprovals: string[] = [];
@@ -204,7 +210,7 @@ const http = createServer(async (req, res) => {
     req, res, body: req.method === "POST" ? await readBody(req) : undefined,
     waitSeconds: WAIT, approvalHoldSeconds: 3, approvalResume: true, selection,
     ...(req.url === "/mcp-space" ? { space: true } : {}),
-    ...(req.url === "/mcp-manager" ? { tools: managerTools } : req.url === "/mcp-endpoints" ? { tools: endpointTools } : {}), ...(auth ? { auth } : {}),
+    ...(req.url === "/mcp-manager" ? { tools: managerTools } : req.url === "/mcp-endpoints" ? { tools: endpointTools } : partialTools[req.url ?? ""] ? { tools: partialTools[req.url ?? ""] } : {}), ...(auth ? { auth } : {}),
   });
 });
 const httpPort = await new Promise<number>((resolve) => http.listen(0, "127.0.0.1", () => resolve((http.address() as { port: number }).port)));
@@ -572,6 +578,14 @@ async function httpEndpointText(): Promise<void> {
     }
     await checkSpawnTextOnGateway(client, name, withEndpoints);
     if (withEndpoints) await checkSpawnTextOnGateway(client, "http_endpoint_restricted", false);
+  }
+  for (const [path, offered] of Object.entries(partialTools)) {
+    const { tools } = await (await clientFor("tok-a", new URL(path, url))).listTools();
+    const missing = [...GATEWAY_ENDPOINT_TOOLS].filter((tool) => !offered.has(tool));
+    check(`${path}: lists the endpoint tools it offers and no other`, missing.length > 0 &&
+      [...GATEWAY_ENDPOINT_TOOLS].every((tool) => tools.some((t) => t.name === tool) === offered.has(tool)));
+    const named = tools.flatMap((t) => missing.filter((tool) => JSON.stringify([t.description, t.inputSchema]).includes(tool)).map((tool) => `${t.name} names ${tool}`));
+    check(`${path}: no description or input help names an endpoint tool it does not offer`, named.length === 0, named);
   }
 }
 
