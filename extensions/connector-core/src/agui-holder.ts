@@ -199,7 +199,8 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
   }
 
   /** Since when nothing is published here, and the latest failure. Unset while the plane is up and
-   *  once the holder is released. */
+   *  once the holder is released. It stays set while a restart is being tried, when `failure` is
+   *  already clear. */
   get outage(): { since: number; error: Error } | undefined {
     return this.shut ? undefined : this.down;
   }

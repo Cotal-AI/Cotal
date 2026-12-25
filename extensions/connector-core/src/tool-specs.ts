@@ -492,7 +492,8 @@ export function cotalToolSpecs(
         "explains a confirmed plugin version mismatch even when the mesh is ready. `eventChannelIssue` says since " +
         "when and why this conversation's activity is not being published, so people who follow it see nothing " +
         "new. A reason longer than 300 characters is cut there and ends in `…`. Messages still arrive, and the " +
-        "connector keeps trying to restore it. Read-only and local: it reads this session's MeshAgent directly " +
+        "connector keeps trying to restore it. When startup refuses the saved event state, nothing is published " +
+        "either, and `connectionIssue` says so instead. Read-only and local: it reads this session's MeshAgent directly " +
         "and does not call the manager or the broker.",
       run(agent) {
         const state = agent.connectionState;
