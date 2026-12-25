@@ -54,10 +54,8 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   A launch with `askPermissions`
   ([opt-in launch fields](connector-runtime-reference.mdx)) starts in `--permission-mode default`,
   managed or foreground, and refuses a launch option that sets `permission-mode` or
-  `dangerously-skip-permissions` as well. On Windows a launch with `seat-mode=interactive` refuses
-  `askPermissions`, because nothing serves a terminal's prompts there. The
-  [structured session](connect-claude.mdx#open-a-structured-session) that Windows starts by default
-  takes it.
+  `dangerously-skip-permissions` as well. Windows does not take `askPermissions`, because nothing
+  serves the prompts there.
 
 - **Model auth.** Locally, `claude` still reads macOS Keychain / `~/.claude`. In a container or
   CI there is no Keychain, so the connector forwards the documented credential set:
@@ -876,11 +874,10 @@ What a hook can answer from Cloud depends on Claude:
 - An MCP tool its server marks `requiresUserInteraction` cannot be allowed by a hook. A deny works;
   after an allow Claude still asks in the terminal, and the prompt settles `unconfirmed`.
 
-On Windows an interactive terminal seat serves no tool permissions yet. The hook answers each one with
-no decision before it reads the control endpoint, and the connector warns once at start. The agent
-endpoint itself is still served for the agent's commands, so the seat's presence still carries
-`prompts`, with `open` at 0. A structured seat, the default there, serves them through its own prompt
-path.
+On Windows the seat serves no tool permissions yet. The hook answers each one with no decision before
+it reads the control endpoint, the connector warns once at start, and the connector does not declare
+`prompts` to the Manager. The agent endpoint itself is still served for the agent's commands, so the
+seat's presence still carries `prompts`, with `open` at 0.
 
 ### A linked conversation's permissions [#linked-permissions]
 

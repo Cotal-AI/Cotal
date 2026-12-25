@@ -20,15 +20,11 @@ type Turn = {
   event?: StructuredRunEvents;
   compact?: Compact;
   delivered: readonly string[];
-  /** The run turns and the once task this turn carries. */
-  goals: readonly string[];
   acknowledged: boolean;
   terminal: boolean;
   interrupted: boolean;
   ack: { resolve(): void; reject(error: Error): void };
   timer?: NodeJS.Timeout;
-  /** Claude Code's own words for a turn that failed. */
-  failure?: string;
   stopped?: () => void;
 };
 
@@ -45,8 +41,6 @@ export class StructuredSeat implements CommandDispatcher {
   private entries: CommandEntry[] = [];
   private models: ModelChoice[] | undefined;
   private pullHint = false;
-  /** The launch's first message, until it is sent. */
-  private first?: string;
   private readonly terminals = new Set<string>();
   private completedInputs: ReadonlySet<string> = new Set();
 
@@ -57,8 +51,7 @@ export class StructuredSeat implements CommandDispatcher {
     this.options = new StructuredOptions(transport.ask, agent.config.fixedOptions);
   }
 
-  open(initialized: Frame, first?: string): void {
-    this.first = first;
+  open(initialized: Frame): void {
     this.entries = structuredCommands(initialized.commands);
     this.models = structuredModelChoices(initialized.models);
     this.options.observe(initialized.current_permission_mode);
@@ -202,7 +195,6 @@ export class StructuredSeat implements CommandDispatcher {
     if (!target.acknowledged || target.terminal) return;
     if (frame.type === "user") this.prompts.observed(frame);
     if (frame.type !== "result") { target.event?.frame(frame, this.agent.config.reasoningEvents === true); return; }
-    if (frame.is_error === true && typeof frame.result === "string") target.failure = frame.result.trim() || undefined;
     if (target.compact && frame.local_command !== "compact") return;
     if (typeof frame.uuid === "string") {
       if (this.terminals.has(frame.uuid)) return;
@@ -228,7 +220,7 @@ export class StructuredSeat implements CommandDispatcher {
     }
   }
 
-  private async submit(turn: AgentTurn, delivered: readonly string[], compact?: Compact, goals: readonly string[] = []): Promise<void> {
+  private async submit(turn: AgentTurn, delivered: readonly string[], compact?: Compact): Promise<void> {
     if (!this.ready || this.dead || this.turnState || this.changing) throw new CommandRefused("failed-precondition", "Claude Code is not ready for a turn.");
     const uuid = randomUUID();
     let ack!: Turn["ack"];
@@ -236,7 +228,7 @@ export class StructuredSeat implements CommandDispatcher {
     void accepted.catch(() => {});
     // Compact can summarize before replaying its input. Its own deadline covers both phases.
     const timer = compact ? undefined : setTimeout(this.fatal, ACK_MS);
-    const target: Turn = { uuid, sent: turn.id, event: compact ? undefined : this.events?.track(`${this.threadId}:${uuid}`), compact, delivered, goals,
+    const target: Turn = { uuid, sent: turn.id, event: compact ? undefined : this.events?.track(`${this.threadId}:${uuid}`), compact, delivered,
       ack, timer, acknowledged: false, terminal: false, interrupted: false };
     this.turnState = target;
     const content = [
@@ -262,7 +254,6 @@ export class StructuredSeat implements CommandDispatcher {
     target.event?.start();
     if (target.sent && target.event) this.agent.reportSentRun(target.sent, { threadId: this.threadId, runId: `${this.threadId}:${target.uuid}` });
     if (target.delivered.length) this.agent.drainInboxDeliveries(target.delivered);
-    if (target.goals.length) this.agent.commitSurfacedTurns(target.goals);
     void this.agent.setStatus("working").catch(() => {});
     target.ack.resolve();
   }
@@ -272,7 +263,6 @@ export class StructuredSeat implements CommandDispatcher {
     this.prompts.finish();
     target.event?.close(outcome);
     this.agent.releaseInFlight(target.delivered);
-    if (target.goals.length && !target.acknowledged) this.agent.releaseTurns(target.goals);
     this.turnState = undefined;
     if (target.compact) {
       if (outcome === "success" && target.compact.manual) this.nativeChanged();
@@ -285,9 +275,7 @@ export class StructuredSeat implements CommandDispatcher {
       this.nativeChanged();
     }
     if (!this.dead) {
-      // A turn that did not end well yields its run turns blocked with the reason, not done.
-      const why = outcome === "success" ? undefined : outcome === "interrupted" ? "The turn was stopped." : target.failure ?? "Claude Code ended the turn with an error.";
-      void this.agent.setStatus("idle", undefined, why).catch(() => {});
+      void this.agent.setStatus("idle").catch(() => {});
       this.kick();
     }
   }
@@ -304,9 +292,7 @@ export class StructuredSeat implements CommandDispatcher {
 
   private async drive(): Promise<boolean> {
     if (this.agent.queuedCommands && await this.agent.dispatchNextCommand() !== "empty") return true;
-    if (this.first !== undefined && !await this.startFirst()) return false;
-    if (this.turnState || this.dead || (!this.pullHint && !this.agent.pendingWake())) return false;
-    const turns = this.agent.peekPendingTurns();
+    if (this.turnState || this.dead || (!this.pullHint && !this.agent.inboxWake())) return false;
     const items = await this.agent.takeChosen("automatic", (pending) => {
       const fitting: InboxItem[] = [];
       for (const item of pending) {
@@ -316,25 +302,12 @@ export class StructuredSeat implements CommandDispatcher {
       return fitting;
     });
     const hint = this.pullHint ? "A Cotal mention is waiting. Read it with cotal_inbox." : "";
-    const text = [turns?.text, formatInjection(items), hint].filter(Boolean).join("\n\n");
-    if (!text || this.turnState || this.dead) return false;
+    const text = [formatInjection(items), hint].filter(Boolean).join("\n\n");
+    if (!text || this.dead) return false;
     const keys = items.map((item) => item.recvKey);
     if (!this.agent.holdInFlight(keys)) return false;
-    // A once task is handed over at most once, so its permit is taken right before the send.
-    if (turns && !this.agent.claimTurns(turns.goalIds)) { this.agent.releaseInFlight(keys); return false; }
     this.pullHint = false;
-    await this.submit({ text, images: [] }, keys, undefined, turns?.goalIds);
-    return true;
-  }
-
-  /** Send the launch's first message ahead of any waiting mail, once the seat has joined. False while
-   *  another turn holds the seat; that turn's end tries again. */
-  private async startFirst(): Promise<boolean> {
-    await this.agent.waitUntilConnected();
-    if (this.turnState || this.dead || this.first === undefined) return false;
-    const text = this.first;
-    this.first = undefined;
-    await this.submit({ text, images: [] }, []);
+    await this.submit({ text, images: [] }, keys);
     return true;
   }
 }

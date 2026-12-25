@@ -29,7 +29,7 @@ function permissionArgs(opts: LaunchOpts, passthrough: Passthrough): string[] {
 
 /** The settings that set the launch's modes. A mode turned off is written as false, so a setting the
  *  operator saved, such as fast mode, does not turn it back on. */
-export function modeSettings(modes: LaunchModes | undefined): Record<string, boolean> {
+function modeSettings(modes: LaunchModes | undefined): Record<string, boolean> {
   const settings: Record<string, boolean> = {};
   for (const [id, on] of Object.entries(modes ?? {})) {
     const key = Object.hasOwn(CLAUDE_MODE_SETTINGS, id) ? CLAUDE_MODE_SETTINGS[id]! : undefined;

@@ -3,7 +3,7 @@ import { AGENT_NATIVE_COUNT_MAX, type NativeActionName, type NativeKind, type Na
 import { NativeRefused, type NativeDispatcher, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";
 import type { AskClaude } from "./claude-initialize.js";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
-import { readMode } from "./structured-launch.js";
+import { readMode } from "./structured-commands.js";
 import type { structuredExtensions } from "./structured-extensions.js";
 import { claudeHookRows, claudeRuleRows } from "./structured-policy-rows.js";
 import type { StructuredSessionReads } from "./structured-session-reads.js";

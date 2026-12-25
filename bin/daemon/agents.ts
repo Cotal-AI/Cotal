@@ -17,7 +17,7 @@ export function parseHostedAgents(value: unknown): HostedAgent[] {
       !Number.isFinite(Date.parse(a.startedAt)) || !["running", "exited"].includes(String(a.state))) throw new Error("invalid agent row");
     if ((a.id !== undefined || a.lifecycleUid !== undefined) && (!text(a.id, 256) || !text(a.lifecycleUid, 128))) throw new Error("invalid agent identity");
     return { name: a.name, ...(typeof a.id === "string" && typeof a.lifecycleUid === "string" ? { id: a.id, lifecycleUid: a.lifecycleUid } : {}), application: a.application, cwd: a.cwd, startedAt: a.startedAt,
-      state: a.state as HostedAgent["state"], ...(a.model !== undefined ? { model: a.model as string } : {}), ...(a.terminal === false ? { terminal: false as const } : {}) };
+      state: a.state as HostedAgent["state"], ...(a.model !== undefined ? { model: a.model as string } : {}) };
   });
 }
 
