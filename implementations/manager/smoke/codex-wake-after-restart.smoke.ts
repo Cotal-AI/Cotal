@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams, type SpaceAuth } from "@cotal-ai/core";
+import { AGENT_ENDPOINT, CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, EpEnvelopeError, lifecycleBlockedFrom, mintCreds, mintLifecycleUid, newIdentity, parsePrincipalKey, provisionAgent, setupSpaceStreams, type AgentHandle, type ControlReply, type EndpointReply, type EpPrincipal, type Runtime, type SpaceAuth } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
@@ -36,6 +36,7 @@ import { bootDeliveryDaemon } from "./_boot-delivery.js";
 if (process.platform !== "linux") skipSuite("the restart cells read the Codex seat on the Linux pty runtime");
 
 const repo = resolve(import.meta.dirname, "../../..");
+const holdOnly = process.env.COTAL_PERMISSION_HOLD_ONLY === "1";
 const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-codex-wake-")));
 const home = join(root, "home"), bin = join(root, "bin"), log = join(root, "fake-codex.jsonl");
 for (const dir of [home, bin, join(home, ".codex"), join(root, ".cotal", "agents")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -48,10 +49,15 @@ chmodSync(join(bin, "codex"), 0o700);
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
 Object.assign(process.env, { HOME: home, USERPROFILE: home, COTAL_HOME: join(root, "cotal-home"), COTAL_CODEX_TUI: "0", PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
 
-let passed = 0, failed = 0;
+let passed = 0, failed = 0, notReached = 0;
 const check = (label: string, condition: boolean): void => {
   console.log(`${condition ? "PASS" : "FAIL"} ${label}`);
   if (condition) passed++; else failed++;
+};
+const observed = (label: string, condition: boolean | undefined, facts: Record<string, boolean | number | string>): boolean | undefined => {
+  if (condition === undefined) { console.log(`NOT REACHED ${label}`); notReached++; return undefined; }
+  check(`${label} ${JSON.stringify(facts)}`, condition);
+  return condition;
 };
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 async function until(probe: () => boolean, ms: number): Promise<boolean> {
@@ -59,7 +65,7 @@ async function until(probe: () => boolean, ms: number): Promise<boolean> {
   return probe();
 }
 
-type Row = { ev: string; pid?: number; argv?: string[]; method?: string; params?: { threadId?: string; input?: Array<{ text?: string }> } };
+type Row = { ev: string; pid?: number; argv?: string[]; method?: string; params?: { threadId?: string; approvalPolicy?: string; input?: Array<{ text?: string }> } };
 const rows = (): Row[] => existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Row) : [];
 /** Every app-server the host started to serve a seat (argv carries `--listen`), in order, with the
  *  methods it received. A catalog or skills probe is a stdio app-server and is not counted. */
@@ -84,7 +90,7 @@ const markedTurns = (launch: { recv: Row[] } | undefined, marker: string) => (la
   .filter((r) => (r.method === "turn/start" || r.method === "turn/steer") && (r.params?.input ?? []).some((i) => i.text?.includes(marker)))
   .map((r) => r.params?.threadId);
 
-type Mesh = { space: string; servers: string; auth: SpaceAuth; peer: CotalEndpoint; close: () => Promise<void> };
+type Mesh = { space: string; servers: string; auth: SpaceAuth; peer: CotalEndpoint; caller: CotalEndpoint; close: () => Promise<void> };
 async function openMesh(): Promise<Mesh> {
   const space = `codex-wake-${randomUUID().slice(0, 8)}`;
   const auth = await createSpaceAuth(space);
@@ -106,7 +112,16 @@ async function openMesh(): Promise<Mesh> {
     peer.on("error", () => {});
     await peer.start();
     closers.unshift(() => peer.stop());
-    return { space, servers: broker.servers, auth, peer, close };
+    const callerId = newIdentity(), callerUid = mintLifecycleUid();
+    const caller = new CotalEndpoint({
+      space, servers: broker.servers, creds: await mintCreds(auth, callerId, "agent-caller", { lifecycleUid: callerUid }), lifecycleUid: callerUid,
+      card: { id: callerId.id, name: "owner", kind: "endpoint" }, channels: [], consume: false,
+      registerPresence: false, watchPresence: false, watchChannels: false,
+    });
+    caller.on("error", () => {});
+    await caller.start();
+    closers.unshift(() => caller.stop());
+    return { space, servers: broker.servers, auth, peer, caller, close };
   } catch (error) {
     await close();
     throw error;
@@ -146,6 +161,81 @@ async function withStderr<T>(fn: () => Promise<T>): Promise<{ value: T; written:
 
 const rosterRow = (mesh: Mesh, seat: string) => mesh.peer.getRoster().find((p) => p.card.name === seat);
 const newManager = (mesh: Mesh) => new Manager({ space: mesh.space, servers: mesh.servers, runtime: "pty", workspaceRoot: root });
+const privateManager = (manager: Manager) => manager as unknown as {
+  runtime: Runtime;
+  agents: Map<string, { handle: AgentHandle }>;
+  opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<ControlReply>;
+};
+const enableTestSupervise = (manager: Manager): void => {
+  const internals = privateManager(manager);
+  const base = internals.runtime;
+  // The stock PTY reports only host exit. This adapter lets the real supervision path treat that
+  // signal as work closure for this control; it is not evidence that native PTY observes work closure.
+  const runtime = new Proxy(base, {
+    get(target, prop, receiver) {
+      if (prop === "supportsWorkClosure") return true;
+      if (prop === "spawn") return (...args: Parameters<Runtime["spawn"]>): AgentHandle => {
+        const handle = target.spawn(...args);
+        return { ...handle, waitForWorkExit: () => handle.waitForExit!() };
+      };
+      const value = Reflect.get(target, prop, receiver) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  Object.defineProperty(internals, "runtime", { configurable: true, writable: true, value: runtime });
+};
+
+const permissionUpdates = (value: string): Row[] => starts().flatMap((launch) => launch.recv)
+  .filter((row) => row.method === "thread/settings/update" && row.params?.approvalPolicy === value);
+const thrownCode = (error: unknown): string => error instanceof EpEnvelopeError
+  ? `${error.code}/${error.outcome ?? "-"}`
+  : `threw:${error instanceof Error && error.name ? error.name : typeof error}`;
+const commandPrincipal = (row: NonNullable<ReturnType<typeof rosterRow>>): EpPrincipal | undefined => {
+  const principal = parsePrincipalKey(row.card.id) ?? { owner: DEV_OWNER, actor: row.card.id };
+  return row.lifecycleUid && row.runtime ? { ...principal, uid: row.lifecycleUid, runtimeId: row.runtime.id } : undefined;
+};
+
+async function endpointReady(mesh: Mesh, seat: string): Promise<{ ready: boolean; code: string }> {
+  const row = rosterRow(mesh, seat);
+  const principal = row ? commandPrincipal(row) : undefined;
+  if (!principal) return { ready: false, code: "unaddressable" };
+  let code = "not-reached";
+  for (const end = Date.now() + 20_000; Date.now() < end; await wait(50)) {
+    try {
+      const read = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "options", authority: "owner", args: {}, deadlineMs: 5_000 });
+      code = read.ok ? "ok" : `${read.error.code}/${read.error.outcome ?? "-"}`;
+      if (read.ok) return { ready: true, code };
+      if (code !== "unavailable/not-executed") return { ready: false, code };
+    } catch (error) {
+      code = thrownCode(error);
+      if (code !== "unavailable/not-executed") return { ready: false, code };
+    }
+  }
+  return { ready: false, code };
+}
+
+async function permissionCommand(mesh: Mesh, seat: string, value: string): Promise<string> {
+  const row = rosterRow(mesh, seat);
+  const principal = row ? commandPrincipal(row) : undefined;
+  if (!principal) return "unaddressable";
+  let queued: EndpointReply;
+  try {
+    queued = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command", authority: "owner",
+      args: { target: "command", name: "permissions", args: `approval-policy ${value}` }, deadlineMs: 15_000 });
+  } catch (error) { return `command:${thrownCode(error)}`; }
+  const id = queued?.ok ? (queued.data as { id?: unknown }).id : undefined;
+  if (typeof id !== "string") return queued?.ok ? "no-id" : `${queued?.error.code ?? "threw"}`;
+  for (const end = Date.now() + 20_000; Date.now() < end; await wait(50)) {
+    let read: EndpointReply;
+    try {
+      read = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command-state", authority: "owner", args: { id }, deadlineMs: 15_000 });
+    } catch (error) { return `state:${thrownCode(error)}`; }
+    if (!read.ok) return `${read.error.code}/${read.error.outcome ?? "-"}`;
+    const state = read.data as { state: { kind: string; code?: string } };
+    if (state.state.kind !== "queued" && state.state.kind !== "taken") return state.state.code ? `${state.state.kind}/${state.state.code}` : state.state.kind;
+  }
+  return "timeout";
+}
 
 /** Spawn the seat, run one marked turn, and put it to sleep once its own refusal clears. */
 async function sleptSeat(manager: Manager, mesh: Mesh, seat: string): Promise<{ sessionId: string; lifecycleUid: string } | undefined> {
@@ -247,13 +337,126 @@ async function cellRestart(mesh: Mesh, removeRollout: boolean): Promise<void> {
   }
 }
 
-const EXPECTED_CHECKS = 3 + 6 + 10;
+async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void> {
+  const label = supervised ? "cell 5 supervise through the work-closure adapter" : "cell 4 continuation";
+  const seat = supervised ? "codex-held-supervised" : "codex-held-continuation";
+  const manager = newManager(mesh);
+  try {
+    if (supervised) enableTestSupervise(manager);
+    await manager.start();
+    writeFileSync(join(root, ".cotal", "agents", `${seat}.md`), `---\nname: ${seat}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nA held Codex seat.\n`);
+    const started = await manager.startAgent({ name: seat, agent: "codex", events: false,
+      fixedOptions: { "approval-policy": ["never", "on-request"] },
+      ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) });
+    const idle = started.ok && await until(() => rosterRow(mesh, seat)?.status === "idle", 40_000);
+    const reachedIdle = observed(`${label}: seat started and went idle`, started.ok && idle,
+      { startOk: started.ok, idle });
+    const readiness = reachedIdle === true ? await endpointReady(mesh, seat) : undefined;
+    const endpointObserved = observed(`${label}: agent endpoint became read-ready`, reachedIdle === true ? readiness?.ready : undefined,
+      { ready: readiness?.ready ?? false, code: readiness?.code ?? "not-reached" });
+    const row = rosterRow(mesh, seat);
+    const beforeRuntime = row?.runtime?.id;
+    const beforeHandle = privateManager(manager).agents.get(seat)?.handle;
+    const beforePid = beforeHandle?.pid;
+    const beforeChildren = starts().length;
+    const beforePermissionUpdates = permissionUpdates("on-request").length;
+    writeFileSync(`${log}.die-permission-after-bound`, "");
+    const permission = endpointObserved === true ? await permissionCommand(mesh, seat, "on-request") : undefined;
+    const commandAcknowledged = observed(`${label}: permission command was acknowledged`, endpointObserved === true ? permission === "unknown/internal" : undefined,
+      { code: permission ?? "not-reached" });
+    const held = commandAcknowledged === true && await until(() => rosterRow(mesh, seat)?.condition?.source === "permission-write-unresolved", 25_000);
+    const heldRow = rosterRow(mesh, seat);
+    const marker = `HELD_${seat}`;
+    if (heldRow) await mesh.peer.unicastAttributed(heldRow.card.id, marker);
+    await wait(1_000);
+    const currentHandle = privateManager(manager).agents.get(seat)?.handle;
+    const currentRow = rosterRow(mesh, seat);
+    const sameRuntime = beforeRuntime !== undefined && currentRow?.runtime?.id === beforeRuntime;
+    const sameHost = beforePid !== undefined && currentHandle === beforeHandle && currentHandle?.status() === "running" && currentHandle.pid === beforePid;
+    const childStarts = starts().length - beforeChildren;
+    const permissionWrites = permissionUpdates("on-request").length - beforePermissionUpdates;
+    const workStarted = received().some((launch) => markedTurns(launch, marker).length > 0);
+    const heldObserved = observed(`${label}: recovery-required hold was observed`, commandAcknowledged === true ? held : undefined, { held });
+    const runtimeHeld = observed(`${label}: held presence kept the same runtime`, heldObserved === true ? sameRuntime : undefined,
+      { runtimeDefined: beforeRuntime !== undefined, sameRuntime });
+    const hostHeld = observed(`${label}: Manager kept the same live host`, runtimeHeld === true ? sameHost : undefined,
+      { childPresent: currentHandle !== undefined, pidDefined: beforePid !== undefined, sameHost });
+    const noReplacement = observed(`${label}: hold started no replacement child or replay`, hostHeld === true
+      ? childStarts === 0 && permissionWrites === 1 : undefined,
+      { childStarts, permissionUpdates: permissionWrites, replays: Math.max(0, permissionWrites - 1) });
+    const noWork = observed(`${label}: attempted turn started no work`, noReplacement === true ? !workStarted : undefined,
+      { workStarted });
+    const stopped = noWork === true ? await privateManager(manager).opStop({ name: seat, graceful: true }, "operator", true) : undefined;
+    const stopAccepted = observed(`${label}: deliberate stop was accepted`, stopped === undefined ? undefined : stopped.ok,
+      { stopOk: stopped?.ok ?? false, code: stopped?.code ?? (stopped?.ok ? "ok" : "none") });
+    let restart: Awaited<ReturnType<Manager["startAgent"]>> | undefined;
+    let exitProved = false, slotRemoved = false, restartTries = 0;
+    let firstCode = "none", firstBlockedOp = "none", firstRemedy = "none", retirementRefusals = 0;
+    if (stopAccepted === true) {
+      exitProved = beforeHandle?.waitForExit ? await Promise.race([
+        beforeHandle.waitForExit().then(() => true, () => false),
+        wait(40_000).then(() => false),
+      ]) : false;
+      slotRemoved = exitProved && await until(() => !privateManager(manager).agents.has(seat), 40_000);
+      if (slotRemoved) for (const end = Date.now() + 40_000; Date.now() < end; await wait(100)) {
+        restartTries++;
+        restart = await manager.startAgent({ name: seat, agent: "codex", events: false,
+          fixedOptions: { "approval-policy": ["never", "on-request"] },
+          ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) });
+        const blocked = lifecycleBlockedFrom(restart);
+        if (!restart.ok) {
+          if (firstCode === "none") {
+            firstCode = restart.code ?? "no-code";
+            firstBlockedOp = blocked?.blockedOp ?? "none";
+            firstRemedy = blocked?.remedy ?? "none";
+          }
+          if (blocked?.blockedOp === "retirement" && blocked.remedy === "retry") retirementRefusals++;
+        }
+        if (restart.ok || blocked?.blockedOp !== "retirement" || blocked.remedy !== "retry") break;
+      }
+    }
+    const receiptUid = restart?.ok === true ? (restart.data as { lifecycleUid?: unknown } | undefined)?.lifecycleUid : undefined;
+    const relaunched = typeof receiptUid === "string" && await until(() => mesh.peer.getRoster().some((row) => {
+      const runtimeId = row.runtime?.id;
+      return row.card.name === seat && row.lifecycleUid === receiptUid && row.status === "idle"
+        && beforeRuntime !== undefined && runtimeId !== undefined && runtimeId !== beforeRuntime;
+    }), 40_000);
+    const freshRow = mesh.peer.getRoster().find((row) => row.card.name === seat && row.lifecycleUid === receiptUid
+      && row.status === "idle" && beforeRuntime !== undefined && row.runtime?.id !== undefined && row.runtime.id !== beforeRuntime);
+    const namedRows = mesh.peer.getRoster().filter((row) => row.card.name === seat);
+    const statuses = [...new Set(namedRows.map((row) => row.status))].sort();
+    const runtimeIds = new Set(namedRows.flatMap((row) => row.runtime?.id ? [row.runtime.id] : []));
+    const hasChangedRuntime = beforeRuntime !== undefined && [...runtimeIds].some((runtimeId) => runtimeId !== beforeRuntime);
+    const freshMarker = `FRESH_${seat}`;
+    if (relaunched && freshRow) await mesh.peer.unicastAttributed(freshRow.card.id, freshMarker);
+    const worked = relaunched && await until(() => received().some((launch) => markedTurns(launch, freshMarker).length === 1), 20_000);
+    const freshRuntime = freshRow?.runtime?.id;
+    const restartBlocked = restart ? lifecycleBlockedFrom(restart) : undefined;
+    const relaunchedObserved = observed(`${label}: relaunch came up on a changed runtime`, stopAccepted === true ? relaunched : undefined,
+      { restartOk: restart?.ok ?? false, code: restart === undefined ? "not-reached" : restart.code ?? (restart.ok ? "ok" : "no-code"),
+        blockedOp: restartBlocked?.blockedOp ?? "none", remedy: restartBlocked?.remedy ?? "none", restartTries,
+        firstCode, firstBlockedOp, firstRemedy, retirementRefusals,
+        exitProved, slotRemoved, rows: namedRows.length, statuses: statuses.join(","), runtimes: runtimeIds.size,
+        hasChangedRuntime, receiptUid: typeof receiptUid === "string", runtimeDefined: freshRuntime !== undefined,
+        runtimeChanged: beforeRuntime !== undefined && freshRuntime !== undefined && freshRuntime !== beforeRuntime });
+    observed(`${label}: relaunched runtime ran a fresh turn`, relaunchedObserved === true ? worked : undefined,
+      { freshWork: worked });
+  } finally {
+    await manager.stop({ withAgents: true }).catch(() => {});
+  }
+}
+
+const EXPECTED_CHECKS = holdOnly ? 22 : 3 + 6 + 10 + 22;
 let mesh: Mesh | undefined;
 try {
   mesh = await openMesh();
-  await cellSameManager(mesh);
-  await cellRestart(mesh, false);
-  await cellRestart(mesh, true);
+  if (!holdOnly) {
+    await cellSameManager(mesh);
+    await cellRestart(mesh, false);
+    await cellRestart(mesh, true);
+  }
+  await cellPermissionHold(mesh, false);
+  await cellPermissionHold(mesh, true);
 } catch (error) {
   // The error's name only: its message and stack can carry paths and ids.
   check(`scenario threw: ${(error as Error).name}`, false);
@@ -261,9 +464,9 @@ try {
   await mesh?.close();
   rmSync(root, { recursive: true, force: true });
 }
-if (passed + failed !== EXPECTED_CHECKS) {
-  console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
+if (passed + failed + notReached !== EXPECTED_CHECKS) {
+  console.log(`SUITE INCOMPLETE: ran ${passed + failed + notReached} of ${EXPECTED_CHECKS} checks`);
   failed++;
 }
-console.log(`codex-wake-after-restart.smoke: ${passed} passed, ${failed} failed`);
+console.log(`codex-wake-after-restart.smoke: ${passed} passed, ${failed} failed, ${notReached} not reached`);
 process.exit(failed === 0 ? 0 : 1);

@@ -66,6 +66,7 @@ on:
       - 'bin/smoke/daemon-install-*.smoke.*'
       - 'bin/smoke/daemon-desktop-codex-replace.smoke.ts'
       - 'bin/smoke/daemon-desktop-agent-apps.smoke.ts'
+      - 'bin/smoke/daemon-agent-app-cancel.smoke.ts'
       - 'bin/smoke/daemon-desktop-agent-app-setup.smoke.ts'
       - 'bin/smoke/_user-service-fixture.ts'
       - 'bin/smoke/codex-windows-process-census.ts'
@@ -1371,23 +1372,25 @@ jobs:
             desktop/src-tauri/target/release/bundle/**/*-setup.exe.sig
           if-no-files-found: error
           retention-days: 7
-  # Signs the staged packages into the Linux repository and publishes it, once the release is GitHub Latest: the same gate
-  # the macOS and Windows apps update through. The packages stay on the release; a Cloudflare Pages site serves the signed index
-  # files and redirects to them. With no repository configured it skips after one line; with part of one it fails, naming
-  # what is missing. Its name keeps it out of the release job's wait for the linux- jobs. The refresh job shares the
-  # concurrency group, so one writer at a time.
+  # Signs the staged packages into the Linux repository and publishes it, as soon as every Linux check has passed and the release is
+  # public after its npm install check. It does not wait for the macOS and Windows installers, so not for GitHub Latest either. The
+  # packages stay on the release; a Cloudflare Pages site serves the signed index files and redirects to them. With no repository
+  # configured it skips after one line; with part of one it fails, naming what is missing. Its name keeps it out of the release job's
+  # wait for the linux- jobs. The refresh job shares the concurrency group, so one writer at a time, and each waits for its turn.
   repository-publish:
-    needs: [linux-package, linux-stage, promote-release]
+    needs: [linux-package, linux-stage]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     environment: linux-repository
-    # To add the signed RPM package to the release.
+    # actions: read is for the install check of the Changesets run. contents: write adds the signed RPM package to the release.
     permissions:
+      actions: read
       contents: write
     concurrency:
       group: cotal-linux-repository
       cancel-in-progress: false
+      queue: max
     steps:
       - name: Choose whether the Linux repository is published
         id: gate
@@ -1418,33 +1421,79 @@ jobs:
             exit 1
           fi
           echo 'publish=true' >> "$GITHUB_OUTPUT"
-      # promote-release can end without promoting: a draft, or a newer release already Latest. Only Latest is published.
-      - name: Publish only the release GitHub marks Latest
-        id: latest
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.gate.outputs.publish == 'true'
+        with:
+          persist-credentials: false
+      # Tag runs can finish out of order, and an old one can be run again, so an older release than the one computers already get is
+      # skipped. That version comes from the published indexes the pinned key signed. The Release cut makes the release public once the install check has passed, and the release job attaches the Linux
+      # packages a moment after the stage job, so both are waited for, up to forty reads fifteen seconds apart. Success of the install
+      # check is read by itself as well, as promote-release does, because a person can publish a draft by hand.
+      - name: Publish only a public, installable release that is not older than the published one
+        id: release
         if: steps.gate.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
+          COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
+          COTAL_LINUX_REPOSITORY_REFRESH: ${{ vars.COTAL_LINUX_REPOSITORY_REFRESH }}
         run: |
           set -euo pipefail
-          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
-          if [[ $latest != "$TAG" ]]; then
-            echo "Release $TAG is not GitHub Latest ($latest is); the Linux repository is not published."
-            echo 'latest=false' >> "$GITHUB_OUTPUT"
-            exit 0
+          version=${TAG#v}
+          skip() { echo "$1 The Linux repository is not published."; echo 'publish=false' >> "$GITHUB_OUTPUT"; exit 0; }
+          refuse() { echo "::error::$1 The Linux repository is unchanged; run this job again once that is settled."; exit 1; }
+          printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/linux-repository-public.asc"
+          served=$(bash desktop/scripts/publish-linux-repository.sh served "$RUNNER_TEMP/linux-repository-public.asc" apt rpm/x86_64) \
+            || refuse 'The version the repository serves is not known.'
+          echo "The repository serves ${served:-nothing yet}."
+          if [[ -n $served && $served != "$version" && $(printf '%s\n' "$served" "$version" | sort -V | tail -n 1) == "$served" ]]; then
+            skip "The repository already serves Cotal $served, which is newer than $TAG."
           fi
-          echo 'latest=true' >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: steps.latest.outputs.latest == 'true'
-        with:
-          persist-credentials: false
+          packages=("Cotal_${version}_amd64.deb" "Cotal-${version}-1.x86_64.rpm")
+          for attempt in {1..40}; do
+            why=''
+            if release=$(gh release view "$TAG" --json isDraft,isPrerelease,assets); then
+              case $(jq -r '"\(.isPrerelease) \(.isDraft)"' <<< "$release") in
+                'false false') ;;
+                'true true' | 'true false') skip "Release $TAG is a prerelease." ;;
+                'false true') why="release $TAG is still a draft" ;;
+                *) why="GitHub did not say whether release $TAG is public" ;;
+              esac
+              for name in "${packages[@]}"; do
+                jq -e --arg name "$name" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$release" > /dev/null \
+                  || why=${why:-"release $TAG does not hold $name yet"}
+              done
+            else
+              why="release $TAG could not be read"
+            fi
+            state=''
+            if run=$(gh run list --workflow changesets.yml --event push --branch main --commit "$COMMIT" --limit 1 --json databaseId --jq '.[0].databaseId // empty') && [[ -n $run ]]; then
+              state=$(gh api "repos/$GH_REPO/actions/runs/$run/jobs?filter=latest" --paginate \
+                -q '.jobs[] | select(.name == "verify-install") | "\(.status) \(.conclusion // "-")"' | tail -n 1) || state=''
+            fi
+            case $state in
+              'completed success') ;;
+              completed*) refuse "The install check for this commit did not succeed (verify-install: $state)." ;;
+              *) why=${why:-"the install check for this commit has not succeeded yet (${state:-not found})"} ;;
+            esac
+            if [[ -z $why ]]; then
+              echo "Release $TAG is public and holds both Linux packages, and its install check has passed."
+              echo 'publish=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if (( attempt < 40 )); then sleep 15; fi
+          done
+          refuse "Waited ten minutes, and $why."
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: steps.latest.outputs.latest == 'true'
+        if: steps.release.outputs.publish == 'true'
         with:
           name: desktop-validation-Linux-X64
           path: desktop/src-tauri/target/release/bundle
       - name: Check these are the packages that were built
-        if: steps.latest.outputs.latest == 'true'
+        if: steps.release.outputs.publish == 'true'
         env:
           PACKAGES: ${{ needs.linux-package.outputs.packages }}
         run: |
@@ -1455,13 +1504,13 @@ jobs:
       # An interrupted publication may already have put the signed package on the release. It is fetched here, with no signing
       # material, so the build can keep the same bytes rather than meet them as a conflict.
       - name: Fetch the published Linux packages
-        if: steps.latest.outputs.latest == 'true'
+        if: steps.release.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: bash desktop/scripts/fetch-published-rpms.sh "$RUNNER_TEMP/published-rpm" "$TAG" desktop/src-tauri/target/release/bundle/rpm/*.rpm
       - name: Sign the Linux repository with the signing subkey only
-        if: steps.latest.outputs.latest == 'true'
+        if: steps.release.outputs.publish == 'true'
         env:
           PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
           COTAL_LINUX_REPO_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT }}
@@ -1480,23 +1529,24 @@ jobs:
           bash desktop/scripts/build-linux-repository.sh "$RUNNER_TEMP/linux-repository" \
             desktop/src-tauri/target/release/bundle/deb/*.deb desktop/src-tauri/target/release/bundle/rpm/*.rpm
       - name: Prepare the Linux repository site
-        if: steps.latest.outputs.latest == 'true'
+        if: steps.release.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
+          COTAL_LINUX_REPOSITORY_REFRESH: ${{ vars.COTAL_LINUX_REPOSITORY_REFRESH }}
         run: |
           set -euo pipefail
           bash desktop/scripts/publish-linux-repository.sh prepare "$RUNNER_TEMP/linux-repository" "$RUNNER_TEMP/linux-repository-public.asc" \
             "$TAG" "$RUNNER_TEMP/linux-repository-site"
           mkdir "$RUNNER_TEMP/linux-repository-deploy"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        if: steps.latest.outputs.latest == 'true'
+        if: steps.release.outputs.publish == 'true'
         with:
           node-version: 22
       # An empty directory of its own, because the action installs wrangler where it runs.
       - name: Deploy the Linux repository site
-        if: steps.latest.outputs.latest == 'true'
+        if: steps.release.outputs.publish == 'true'
         uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -1506,7 +1556,7 @@ jobs:
           wranglerVersion: 4.156.0
           command: pages deploy ${{ runner.temp }}/linux-repository-site --project-name=cotal-linux-packages --branch=main
       - name: Read the published Linux repository back
-        if: steps.latest.outputs.latest == 'true'
+        if: steps.release.outputs.publish == 'true'
         env:
           COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
         run: bash desktop/scripts/publish-linux-repository.sh confirm "$RUNNER_TEMP/linux-repository" "$RUNNER_TEMP/linux-repository-site"

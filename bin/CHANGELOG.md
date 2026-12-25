@@ -1,5 +1,93 @@
 # cotal-ai
 
+## 0.229.1
+
+### Patch Changes
+
+- 18eb69c: `cotal who`, `ps`, `send`, `history`, `whoami`, `stop` and `input` start more than a third faster. They no longer load most of the CLI's other commands, the Manager, the delivery and feedback servers, the workflow engine or the computer service. With an installed extension that adds a command of its own, such as `linear`, they load all of these as before.
+- c74c65f: Agent apps shows whether you are signed in to Claude Code again when an older copy of Cotal's own Claude connector is still on the computer. Before this it said "Cotal couldn't check whether you're signed in", and offered no Sign in, until a space had connected with the new version.
+- Updated dependencies [4b0d932]
+- Updated dependencies [18eb69c]
+- Updated dependencies [6b2d7bc]
+- Updated dependencies [66d4bb2]
+  - @cotal-ai/connector-core@0.229.1
+  - @cotal-ai/cli@0.229.1
+  - @cotal-ai/auth@0.229.1
+  - @cotal-ai/delivery@0.229.1
+  - @cotal-ai/manager@0.229.1
+  - @cotal-ai/seat@0.229.1
+  - @cotal-ai/registry@0.229.1
+  - @cotal-ai/runtime@0.229.1
+  - @cotal-ai/core@0.229.1
+  - @cotal-ai/owner-session@0.229.1
+  - @cotal-ai/workspace@0.229.1
+
+## 0.229.0
+
+### Minor Changes
+
+- 7d19386: Claude Code agents start on Windows. Cotal used to launch Claude's terminal there and wait for a startup question that Claude draws differently on Windows, so no agent started in a folder that was new to Claude. A managed agent now runs without that terminal, can start in Ask, Auto-approve edits, Auto or Plan, and sends its permission requests to its owner. It starts in a folder you have trusted in Claude Code. For any other folder the launch says what to do. `--opt seat-mode=interactive` keeps the terminal.
+  
+  A structured Claude Code session, on Linux too, can now start with a prompt, a once task or a copy of an earlier conversation, and takes turns from workflows. On Linux it can also start with a first command. Its permission mode is read from Claude Code each time you look, and a mode Claude Code does not confirm is no longer shown as set. It joins without the wait of about half a minute that it used to add.
+
+### Patch Changes
+
+- fee27b9: Agent apps with a large download install much faster on Windows. Windows PowerShell kept redrawing a progress bar that nobody sees, which slowed the download itself: Jcode took almost four minutes and now takes a few seconds.
+- 028dfe6: On Windows, uninstalling the Cotal app no longer stops with "process … of this installation did not end" when one of the app's own processes was already closing at that moment.
+- Updated dependencies [5f0024f]
+- Updated dependencies [7d19386]
+- Updated dependencies [e6a4673]
+  - @cotal-ai/cli@0.229.0
+  - @cotal-ai/manager@0.229.0
+  - @cotal-ai/seat@0.229.0
+  - @cotal-ai/connector-core@0.229.0
+  - @cotal-ai/auth@0.229.0
+  - @cotal-ai/delivery@0.229.0
+  - @cotal-ai/registry@0.229.0
+  - @cotal-ai/runtime@0.229.0
+  - @cotal-ai/core@0.229.0
+  - @cotal-ai/owner-session@0.229.0
+  - @cotal-ai/workspace@0.229.0
+
+## 0.228.1
+
+### Patch Changes
+
+- 1917b87: Changes of different agent apps now run side by side in the desktop app's background work: one app can install while another one does, the list still answers meanwhile, and an install no longer depends on the state of the background service. An install, a sign-in or the setup of this computer can be stopped on request, and then the installer, everything it started and its download end at once. A change of the background service waits for one that is already running instead of being refused. On Windows, Claude Code also installs when Cotal was started from PowerShell 7.
+- be910f8: A first `cotal up` that is interrupted or times out no longer leaves a space that can never start. The records store used to get its delete protections in a second request. A start that ended before that request left the store without them, and every later `cotal up` stopped with "has a drifted shape". Each authority store now gets its protections in the request that creates it. A space that an earlier release already left this way is still refused.
+- 31a84af: The desktop app now accepts its internal commands only from its own main window.
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+- 90189a5: macOS and Windows: when Cotal's folder was deleted but its background service stayed registered, setting up this computer works again. Cotal takes the old service over instead of refusing with "already registered", and `cotal daemon uninstall` removes it.
+  
+  On Windows, installing or updating the app also goes on when either that record or the scheduled task is gone.
+- dbcf8d5: On macOS and Linux, `cotal daemon stop --json` now says which step did not complete and whether automatic start is on, off or unknown, as it already did on Windows. The message no longer contains the system command it ran.
+- 1865191: The app offers Install for an agent app again on a computer that has not connected since before Cotal 0.182.1. It took the list of installers from a file that is only renewed when a space connects, so Codex, OpenCode and the others said "Not installed" with no button.
+- 31e2f61: Stopping the background service now always stops it. It no longer depends on reading which agents are running, on an answer from the service, or on another change that is still running. A service that does not end by itself has its process ended. If the agents of a space may still be running, or automatic start may still be on, the app and `cotal daemon stop` say so. A confirmed Restart or Remove no longer refuses because the agents could not be read or have changed.
+- 1300b58: On macOS, `cotal daemon uninstall` no longer ends as unknown with `write ENOTCONN` when the service closes its connection while it stops.
+- 2c5f8b8: On Windows, removing, moving or restarting the background service could stop with "timed out connecting" while the service was still ending, and leave its local files behind. The command now keeps waiting until the service has ended.
+- 43fc42c: On Windows, an installed agent app is found even right after the computer starts or while it is busy. Cotal reads the account's PATH where Windows keeps it, instead of starting PowerShell and giving up after a second and a half. One PATH entry that is not a full path no longer hides every agent app.
+- b8b4446: Checking the background service on Windows is quicker. Every look at its scheduled task read all tasks on the computer through a PowerShell module that can take several seconds to load the first time, and one request looked up to three times. Cotal now asks Windows for its own task only, and looks once where one answer is enough. The desktop app's list of agent apps and its Start, Stop and Restart answer sooner.
+- 28f485c: On Windows, stopping an agent no longer fails, or leaves some of its programs running, because one of them started or ended at that moment.
+- Updated dependencies [40cb28d]
+- Updated dependencies [b6e0bb0]
+- Updated dependencies [3cf6e1e]
+- Updated dependencies [be910f8]
+- Updated dependencies [9aac466]
+- Updated dependencies [2c5f8b8]
+- Updated dependencies [43fc42c]
+- Updated dependencies [28f485c]
+  - @cotal-ai/cli@0.228.1
+  - @cotal-ai/auth@0.228.1
+  - @cotal-ai/core@0.228.1
+  - @cotal-ai/connector-core@0.228.1
+  - @cotal-ai/delivery@0.228.1
+  - @cotal-ai/manager@0.228.1
+  - @cotal-ai/registry@0.228.1
+  - @cotal-ai/runtime@0.228.1
+  - @cotal-ai/workspace@0.228.1
+  - @cotal-ai/owner-session@0.228.1
+  - @cotal-ai/seat@0.228.1
+
 ## 0.228.0
 
 ### Patch Changes

@@ -3,13 +3,13 @@ import { test } from "node:test";
 import { windowsPowerShellModules } from "../daemon/windows-powershell-modules.js";
 
 test("fixed Windows scripts load required built-in modules without automatic discovery", () => {
-  const script = windowsPowerShellModules("Utility", "Management", "ScheduledTasks", "Security");
+  const script = windowsPowerShellModules("Utility", "Management", "Security");
   assert.ok(script.startsWith("$ErrorActionPreference='Stop'\n$PSModuleAutoLoadingPreference='None'\n"));
-  for (const module of ["Microsoft.PowerShell.Utility", "Microsoft.PowerShell.Management", "ScheduledTasks", "Microsoft.PowerShell.Security"]) {
+  for (const module of ["Microsoft.PowerShell.Utility", "Microsoft.PowerShell.Management", "Microsoft.PowerShell.Security"]) {
     assert.ok(script.includes(`[IO.Path]::Combine($PSHOME,'Modules','${module}','${module}.psd1')`));
     assert.ok(script.includes(`if(![IO.File]::Exists($manifest)){throw 'Windows PowerShell module ${module} is missing.'}`));
   }
-  assert.equal(script.match(/Import-Module \$manifest/g)?.length, 4);
+  assert.equal(script.match(/Import-Module \$manifest/g)?.length, 3);
   assert.doesNotMatch(script, /PSModulePath|PSModuleAnalysisCachePath|[A-Z]:\\/);
 });
 

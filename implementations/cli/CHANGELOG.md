@@ -1,5 +1,46 @@
 # @cotal-ai/cli
 
+## 0.229.1
+
+### Patch Changes
+
+- 18eb69c: `cotal who`, `ps`, `send`, `history`, `whoami`, `stop` and `input` start more than a third faster. They no longer load most of the CLI's other commands, the Manager, the delivery and feedback servers, the workflow engine or the computer service. With an installed extension that adds a command of its own, such as `linear`, they load all of these as before.
+- Updated dependencies [6b2d7bc]
+- Updated dependencies [66d4bb2]
+  - @cotal-ai/seat@0.229.1
+  - @cotal-ai/core@0.229.1
+  - @cotal-ai/owner-session@0.229.1
+  - @cotal-ai/workspace@0.229.1
+
+## 0.229.0
+
+### Patch Changes
+
+- 5f0024f: Installing or updating the Claude connector no longer downloads a second copy of the Claude Code program, about 400 MB. The connector only reads saved sessions with the Agent SDK that brings it, and still starts the `claude` on your `PATH`.
+- Updated dependencies [e6a4673]
+  - @cotal-ai/seat@0.229.0
+  - @cotal-ai/core@0.229.0
+  - @cotal-ai/owner-session@0.229.0
+  - @cotal-ai/workspace@0.229.0
+
+## 0.228.1
+
+### Patch Changes
+
+- 40cb28d: `cotal doctor` on its own now runs the same credential check as `cotal doctor auth`. It used to refuse and ask for the word `auth`. A repair still has to be asked for with `cotal doctor auth --fix`.
+- b6e0bb0: `cotal completion` and `cotal update` no longer report the PowerShell profile as unreadable when PowerShell takes longer than three seconds to start. They now wait up to 15 seconds for it.
+- be910f8: A first `cotal up` that is interrupted or times out no longer leaves a space that can never start. The records store used to get its delete protections in a second request. A start that ended before that request left the store without them, and every later `cotal up` stopped with "has a drifted shape". Each authority store now gets its protections in the request that creates it. A space that an earlier release already left this way is still refused.
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+- 2c5f8b8: On Windows, removing, moving or restarting the background service could stop with "timed out connecting" while the service was still ending, and leave its local files behind. The command now keeps waiting until the service has ended.
+- Updated dependencies [be910f8]
+- Updated dependencies [9aac466]
+- Updated dependencies [43fc42c]
+- Updated dependencies [28f485c]
+  - @cotal-ai/core@0.228.1
+  - @cotal-ai/workspace@0.228.1
+  - @cotal-ai/owner-session@0.228.1
+  - @cotal-ai/seat@0.228.1
+
 ## 0.228.0
 
 ### Patch Changes

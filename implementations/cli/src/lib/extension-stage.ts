@@ -169,7 +169,9 @@ export function stageExtensions(): ExtensionStage {
   mkdirSync(dirname(prefix), { recursive: true, mode: 0o700 });
   try {
     if (existsSync(root)) copyConnectorTree(root, prefix);
-    else { mkdirSync(prefix, { mode: 0o755 }); writeFileSync(join(prefix, "package.json"), JSON.stringify({ name: "cotal-extensions", private: true })); }
+    else mkdirSync(prefix, { mode: 0o755 });
+    // Also for a prefix that lost it: npm reads from it which programs to leave out.
+    if (!existsSync(join(prefix, "package.json"))) writeFileSync(join(prefix, "package.json"), JSON.stringify({ name: "cotal-extensions", private: true }));
   } catch (error) {
     if (process.platform === "win32") try { rmSync(stage, { recursive: true, force: true }); }
     catch { /* Preserve the original staging failure. */ }

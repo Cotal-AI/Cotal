@@ -431,7 +431,7 @@ if (args[0] === 'mcp' && args[1] === 'add') {
   const packages = inventory.extensions.map(entry => entry.pkg);
   assert.ok(packages.includes(jcodePkg) && packages.indexOf(jcodePkg) < packages.indexOf(piPkg), packages.join(", "));
   rmSync(jcode(), { recursive: true });
-  rmSync(join(root(), "node_modules/@1jehuang/jcode-sdk"), { recursive: true });
+  rmSync(join(root(), "node_modules/semver"), { recursive: true });
   rmSync(pi(), { recursive: true });
   env.npm_config_cache = join(home, "empty-cache");
   const partial = await update();

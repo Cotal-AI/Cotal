@@ -16,9 +16,9 @@
  * daemon's own state directory, as UTF-16 with a byte order mark, and records the digest of. The
  * task name carries the user's SID, so two users of one machine never collide. `uninstall` acts
  * only while that file is unchanged and the task registered under its name still runs that file's
- * exact command and arguments. That read uses `Get-ScheduledTask` through a fixed PowerShell script
- * that takes the task name from its environment, because `schtasks /Query /XML` does not reliably
- * state the encoding of what it prints.
+ * exact command and arguments. That read asks the Task Scheduler's own scripting interface through a
+ * fixed PowerShell script that takes the task name from its environment, because `schtasks /Query /XML`
+ * does not reliably state the encoding of what it prints.
  *
  * The desktop package uses its GUI-subsystem launcher to keep Node hidden. An unpackaged CLI
  * uses Node directly and can show a console window. The headless
@@ -130,26 +130,25 @@ interface RegisteredTask {
   readonly runLevel?: number;
 }
 
-/** Fixed: the task name arrives only through `COTAL_DAEMON_TASK`, never as script text. It lists
- *  every task and filters, because a filtered `Get-ScheduledTask` that matches nothing is an error
- *  rather than an empty answer. */
+/** Fixed: the task name arrives only through `COTAL_DAEMON_TASK`, never as script text. It asks for that one task instead of
+ *  `Get-ScheduledTask`, whose module alone takes seconds the first time and which reads every task on the computer. Only "file not
+ *  found" is an absent task; any other failure is no answer. Task names ignore case, so a task in another case is this one too. */
 const READ_TASK = [
-  windowsPowerShellModules("Utility", "Management", "ScheduledTasks"),
+  windowsPowerShellModules("Utility"),
   "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
-  "$task = @(Get-ScheduledTask | Where-Object { $_.TaskPath -ceq '\\' -and $_.TaskName -ceq $env:COTAL_DAEMON_TASK })",
-  "if ($task.Count -eq 0) { '{\"present\":false}'; exit 0 }",
-  "$actions = @($task[0].Actions)",
-  "$principal = $task[0].Principal",
+  "$scheduler = New-Object -ComObject 'Schedule.Service'",
+  "$scheduler.Connect()",
+  "$root = $scheduler.GetFolder('\\')",
+  "try { $task = $root.GetTask($env:COTAL_DAEMON_TASK) } catch { $failure = $_.Exception; while ($failure.InnerException) { $failure = $failure.InnerException }; if ($failure.HResult -ne -2147024894) { throw }; '{\"present\":false}'; exit 0 }",
+  "$definition = $task.Definition",
+  "$action = $definition.Actions.Item(1)",
+  "$principal = $definition.Principal",
   "$principalSid = [string]$principal.UserId",
   "if ($principalSid -notmatch '^S-1-') { $principalSid = ([System.Security.Principal.NTAccount]::new($principalSid)).Translate([System.Security.Principal.SecurityIdentifier]).Value }",
   "$enabled = $null; $instances = $null; $engines = $null",
-  "if ($env:COTAL_DAEMON_TASK_INSTANCES -eq '1') {",
-  "$scheduler = New-Object -ComObject 'Schedule.Service'",
-  "$scheduler.Connect()",
-  "$registered = $scheduler.GetFolder('\\').GetTask($env:COTAL_DAEMON_TASK)",
-  "$enabled = [bool]$registered.Enabled; $engines = @(foreach ($run in $registered.GetInstances(0)) { [int]$run.EnginePID }); $instances = [int]$engines.Count",
-  "}",
-  "ConvertTo-Json -Compress -InputObject @{ enabled = $enabled; instances = $instances; engines = $engines; present = $true; state = [string]$task[0].State; actions = $actions.Count; execute = [string]$actions[0].Execute; arguments = [string]$actions[0].Arguments; workingDirectory = [string]$actions[0].WorkingDirectory; userId = $principalSid; logonType = [int]$principal.LogonType; runLevel = [int]$principal.RunLevel }",
+  "if ($env:COTAL_DAEMON_TASK_INSTANCES -eq '1') { $enabled = [bool]$task.Enabled; $engines = @(foreach ($run in $task.GetInstances(0)) { [int]$run.EnginePID }); $instances = [int]$engines.Count }",
+  "$state = @('Unknown', 'Disabled', 'Queued', 'Ready', 'Running')[[int]$task.State]",
+  "ConvertTo-Json -Compress -InputObject @{ enabled = $enabled; instances = $instances; engines = $engines; present = $true; state = $state; actions = [int]$definition.Actions.Count; execute = [string]$action.Path; arguments = [string]$action.Arguments; workingDirectory = [string]$action.WorkingDirectory; userId = $principalSid; logonType = [int]$principal.LogonType; runLevel = [int]$principal.RunLevel }",
 ].join("\n");
 
 /** Windows refresh pauses the owned task without deleting its installation. */

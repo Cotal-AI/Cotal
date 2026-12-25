@@ -4,8 +4,9 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { HOSTED_AGENT_INVENTORY_BYTES } from "../daemon/agents.js";
-import { createHostedManagers, type Live } from "../daemon/manager.js";
+import { createHostedManagers, hostedAgentActions, type Live } from "../daemon/manager.js";
 import { hostedAgentInventory } from "../daemon/manager-hosted-ops.js";
 import type { HostedAgent } from "../daemon/protocol.js";
 import { createSuite } from "./sentinel.mjs";
@@ -42,6 +43,22 @@ async function responseLimit() {
   } finally { for (const child of children) child.kill(); await Promise.all(exits); }
 }
 
+async function agentWithoutTerminal() {
+  // The command that opens a terminal starts from the CLI's own entry.
+  process.argv[1] = fileURLToPath(new URL("../cotal.ts", import.meta.url));
+  const quiet: HostedAgent = { ...agent, name: "Quiet", lifecycleUid: "uid_quiet", id: "uid_quiet", application: "claude", terminal: false };
+  const child = fork(fixture, [JSON.stringify([agent, quiet])], { execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"] }), exit = once(child, "exit");
+  try {
+    const live = new Map<string, Live>([["mixed", { view: { space: "mixed", state: "answering", restarts: 0, instanceId: "this-computer" }, child, stopping: false, failures: 0 }]]);
+    const [row] = await hostedAgentInventory(home, false, undefined, live, new Map());
+    check("the list says which agent has no terminal", row?.state === "read" && row.agents.map(a => a.terminal).join() === ",false");
+    const actions = hostedAgentActions(home, live), { argv } = await actions.terminalAgent("mixed", agent.lifecycleUid!);
+    check("an agent with a terminal gets the command that opens it", argv.slice(2).join(" ") === "attach Writer --on this-computer --space mixed");
+    await assert.rejects(actions.terminalAgent("mixed", quiet.lifecycleUid!), { code: "UNSUPPORTED", message: "Quiet runs without a terminal, so there is none to open. Work with it in the dashboard." });
+    check("an agent without a terminal is refused in words, with no command to run", true);
+  } finally { child.kill(); await exit; }
+}
+
 async function refusedBeforeLaunch() {
   const managers = createHostedManagers(home, "0.0.0-test", home);
   try {
@@ -64,6 +81,6 @@ async function uncertainHost() {
   check("an unverified retained host or a previous instance is still unreadable", blocked?.state === "unreadable" && previous?.state === "unreadable");
 }
 
-try { await responseLimit(); await refusedBeforeLaunch(); await uncertainHost(); }
+try { await responseLimit(); await agentWithoutTerminal(); await refusedBeforeLaunch(); await uncertainHost(); }
 finally { rmSync(home, { recursive: true, force: true }); }
 finish();

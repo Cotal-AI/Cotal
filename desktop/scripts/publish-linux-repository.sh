@@ -3,11 +3,14 @@
 # index files (see linux-repository-site.sh).
 #
 #   prepare <repository-directory> <pinned-public-key.asc> <tag> <new-site-directory>
-#     Checks that the repository already published verifies with the pinned key and is older than this one. Then puts the
-#     signed RPM packages on the release, reads every package back from it, and writes the site to deploy. A file the release
-#     already holds is never replaced.
+#     Checks that the repository already published verifies with the pinned key, holds the same parts, was signed before this one
+#     and serves no version newer than <tag>. Then puts the signed RPM packages on the release, reads every package back from it,
+#     and writes the site to deploy. A file the release already holds is never replaced.
 #   confirm <repository-directory> <site-directory>
 #     After the deployment, reads every index file and every package back through the published address.
+#   served <pinned-public-key.asc> <part>...
+#     Prints the Cotal version the published address serves, from its signed indexes, or an empty line when no repository was ever
+#     published there. A part is apt or rpm/<architecture> (see served_version in linux-repository-site.sh).
 #
 # Until the deployment, computers see the last published repository, so an interrupted run changes nothing for them.
 set -euo pipefail
@@ -16,6 +19,7 @@ export LC_ALL=C
 usage() {
   printf 'Usage: %s prepare <repository-directory> <pinned-public-key.asc> <tag> <new-site-directory>\n' "$0" >&2
   printf '       %s confirm <repository-directory> <site-directory>\n' "$0" >&2
+  printf '       %s served <pinned-public-key.asc> <part>...\n' "$0" >&2
   exit 2
 }
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -24,10 +28,17 @@ REFUSAL='Nothing was published.'
 source "$(dirname -- "${BASH_SOURCE[0]}")/linux-repository-site.sh"
 
 mode=$1
-repo=$(realpath -- "$2")
-[[ -d $repo/apt || -d $repo/rpm ]] || fail "Not a built repository: $repo"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+if [[ $mode == served ]]; then
+  gpg --batch --yes --dearmor --output "$work/pinned.gpg" "$2"
+  mkdir "$work/live"
+  served_version "$work/live" "${@:3}"
+  printf '%s\n' "$served"
+  exit 0
+fi
+repo=$(realpath -- "$2")
+[[ -d $repo/apt || -d $repo/rpm ]] || fail "Not a built repository: $repo"
 
 # Every file is a package in the folder of its release, or an index file. Anything else is refused.
 packages=() indexes=()
@@ -47,7 +58,8 @@ revision() { sed -n 's:.*<revision>\([0-9]\{1,20\}\)</revision>.*:\1:p' "$1" | h
 
 prepare() {
   (( $# == 3 )) || usage
-  local tag=$2 site=$3 live=$work/live dir arch old new assets name sum held path
+  local tag=$2 site=$3 live=$work/live dir part old new assets name sum held path served
+  local -a parts=()
   [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Not a release tag: $tag"
   [[ ! -e $site && ! -L $site ]] || fail "The site directory already exists: $site"
   for path in "${packages[@]}"; do
@@ -55,19 +67,22 @@ prepare() {
   done
   gpg --batch --yes --dearmor --output "$work/pinned.gpg" "$1"
   mkdir "$live"
-  if [[ -d $repo/apt ]]; then
-    mirror_apt "$live"
-    [[ ! -f $live/apt/dists/stable/InRelease ]] || (( $(signed_at "$live") < $(signed_at "$repo") )) \
-      || fail "The published APT repository is not older than this one. $REFUSAL"
+  [[ ! -d $repo/apt ]] || parts+=(apt)
+  for dir in "$repo"/rpm/*/; do [[ ! -d $dir ]] || parts+=("rpm/$(basename "$dir")"); done
+  served_version "$live" "${parts[@]}"
+  if [[ -n $served ]]; then
+    for part in "${parts[@]}"; do
+      if [[ $part == apt ]]; then
+        (( $(signed_at "$live") < $(signed_at "$repo") )) || fail "The published APT repository is not older than this one. $REFUSAL"
+      else
+        old=$(revision "$live/$part/repodata/repomd.xml") new=$(revision "$repo/$part/repodata/repomd.xml")
+        [[ -n $old && -n $new ]] && (( old < new )) || fail "The published RPM repository is not older than this one. $REFUSAL"
+      fi
+    done
+    # A repository signed later can still hold an older release, so the versions decide as well.
+    [[ $(printf '%s\n' "$served" "${tag#v}" | sort -V | tail -n 1) == "${tag#v}" ]] \
+      || fail "The published repository already serves Cotal $served, which is newer than $tag. $REFUSAL"
   fi
-  for dir in "$repo"/rpm/*/; do
-    [[ -d $dir ]] || continue
-    arch=$(basename "$dir")
-    mirror_rpm "$arch" "$live"
-    [[ -f $live/rpm/$arch/repodata/repomd.xml ]] || continue
-    old=$(revision "$live/rpm/$arch/repodata/repomd.xml") new=$(revision "$dir/repodata/repomd.xml")
-    [[ -n $old && -n $new ]] && (( old < new )) || fail "The published RPM repository is not older than this one. $REFUSAL"
-  done
 
   # Signing gives an RPM package new bytes, so the release gets the signed one as a file of its own. The Debian package is
   # the release's own file.
