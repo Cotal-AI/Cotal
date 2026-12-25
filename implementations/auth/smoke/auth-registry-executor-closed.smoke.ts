@@ -21,7 +21,7 @@
  *
  * Not verified: a denied exited write followed by a prompt executor close is not run end to end; the
  * denial's cause type is measured (cell 17) and the rule rejects it by type. The classification is tied
- * to the pinned nats-core 3.4.0 error shapes, and a client upgrade needs cells 17 and 18 rerun. A retried
+ * to the pinned nats-core 3.5.0 error shapes, and a client upgrade needs cells 17 and 18 rerun. A retried
  * close after an executor close that itself throws is not run: no lever makes the client's close throw
  * on a real broker, so cell 15 guards the retry contract on a clean teardown only. The stop's 1 s settle
  * timer is cleared after its race; that a stopping process is not held open by it is not observable here.

@@ -117,13 +117,13 @@ export function seatExitWord(raw) {
   return `code ${code} / signal ${signal}`;
 }
 
-// The error classes the stand-in's endpoint can raise: Node's own, @nats-io/nats-core and jetstream 3.4.0's, and core's named
+// The error classes the stand-in's endpoint can raise: Node's own, @nats-io/nats-core and jetstream 3.5.0's, and core's named
 // errors. Anything else is "other"; no message is read.
 const seatErrorNames = new Set([
   'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'AggregateError', 'AbortError',
   'AuthorizationError', 'UserAuthenticationExpiredError', 'PermissionViolationError', 'ClosedConnectionError', 'DrainingConnectionError',
   'ConnectionError', 'ProtocolError', 'RequestError', 'TimeoutError', 'NoResponders', 'InvalidSubjectError', 'InvalidArgumentError',
-  'InvalidOperationError', 'JetStreamError', 'JetStreamApiError', 'JetStreamStatusError', 'JetStreamNotEnabled', 'ConsumerNotFoundError',
+  'InvalidOperationError', 'UnhandledCallbackError', 'JetStreamError', 'JetStreamApiError', 'JetStreamStatusError', 'JetStreamNotEnabled', 'ConsumerNotFoundError',
   'StreamNotFoundError', 'ServiceAccessNotYetValidError', 'ServiceAuthorityTransportError', 'PresenceWriteStuckError', 'DmBindRefusedError',
   'DmDurableMissingError', 'EpEnvelopeError', 'TlsMaterialError', 'RegistryDiscoveryError', 'ReconnectBusyError',
 ]);

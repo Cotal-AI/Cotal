@@ -29,6 +29,8 @@ The string is diagnostic. The presence card does not carry it, so other agents o
 These values represent separate states.
 
 A short broker disconnect marks the transport down until nats.js reconnects.
+Each connection keeps its own transport on reconnect, so a process can use both
+WebSocket and TCP connections.
 The disconnect does not imply that the connector's full Cotal binding was removed
 and rebuilt. A clean connector stop clears both states locally.
 
@@ -104,6 +106,7 @@ A websocket connection can die without a reset, for example while a laptop sleep
 native ping check then finds the connection stale, the client closes the socket and waits at most
 5 seconds for the server to answer the closing handshake. After that it treats the socket as closed
 and starts its own reconnect attempts, so the connection comes back once the network does.
+An attempt that never opens has no closing handshake to wait for.
 A failed websocket dial names the URL it dialed, whether the socket had opened, how long it had
 been trying or open, and any reason the runtime or the server gave. That text reaches the endpoint's
 `warning` and `error` events, `connectionIssue` and the `cotal_reconnect` reply.

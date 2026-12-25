@@ -594,7 +594,7 @@ mod configured {
     async fn read_status(app: &AppHandle, target: &str) -> Seen {
         let slots = app.state::<RequestSlots>();
         let Ok(_permit) = slots.take(&DesktopRequest::Status {}).await else { return Seen::Silent };
-        match tokio::time::timeout(Duration::from_secs(5), crate::app::run_held(app, DesktopRequest::Status {}, None, None)).await {
+        match tokio::time::timeout(Duration::from_secs(5), crate::app::run_held(app, DesktopRequest::Status {}, None, None, crate::running_requests::Stop::never())).await {
             Ok(Ok(frame)) => seen(&frame, target),
             _ => Seen::Silent,
         }
@@ -679,7 +679,7 @@ mod configured {
     /// Reads the agent inventory under the slot the caller holds.
     #[cfg(target_os = "windows")]
     async fn windows_active_agents(app: &AppHandle) -> Result<Option<crate::update_receipt::AgentInventoryWait>, String> {
-        let frame = crate::app::run_held(app, DesktopRequest::Status {}, None, None).await?;
+        let frame = crate::app::run_held(app, DesktopRequest::Status {}, None, None, crate::running_requests::Stop::never()).await?;
         // Stock status alone is not retained admission. Until the native preflight is
         // available, this switch cannot authorize skipping the existing check.
         #[cfg(target_os = "windows")]
@@ -743,7 +743,7 @@ mod configured {
 
     /// Reads the automatic update preference under the slot the caller holds.
     async fn automatic(app: &AppHandle) -> Result<bool, String> {
-        let frame = crate::app::run_held(app, DesktopRequest::UpdatePolicy { auto: None, notify: None }, None, None).await?;
+        let frame = crate::app::run_held(app, DesktopRequest::UpdatePolicy { auto: None, notify: None }, None, None, crate::running_requests::Stop::never()).await?;
         if frame["ok"].as_bool() != Some(true) { return Err("The automatic update preference could not be read.".into()); }
         frame["result"]["auto"].as_bool().ok_or_else(|| "The automatic update preference is unavailable.".into())
     }

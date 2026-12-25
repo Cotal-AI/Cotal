@@ -10,8 +10,7 @@ import {
   TimeoutError,
   ConnectionError,
 } from "@nats-io/transport-node";
-import { wsconnect } from "@nats-io/nats-core";
-import { dialWebSocket } from "./websocket-dial.js";
+import { connectWebSocket } from "./websocket-dial.js";
 import { type PushConsumer } from "@nats-io/jetstream";
 import { type KV } from "@nats-io/kv";
 import { nativeCredsAuthenticator } from "./creds-authenticator.js";
@@ -187,11 +186,10 @@ function startupPin(server: string) {
 /** Pick the dial function by SCHEME: `ws://`/`wss://` servers go through nats-core's
  *  `wsconnect` (the websocket transport - e.g. a broker published through an HTTPS edge at
  *  `wss://host/path`), everything else through the TCP transport. The websocket dial OWNS its
- *  transport options: a required TLS connection refuses any `ws://` target before dialing.
- *  `wss://` performs TLS itself, and the w3c transport refuses a `tls` block outright
- *  ("'tls' is not configurable"), so the block is removed after that check. Every websocket it
- *  opens is a {@link dialWebSocket} socket, which names a failed dial and bounds a close the peer
- *  never answers.
+ *  transport options: a required TLS connection checks that every target uses `wss://` before
+ *  dialing. `wss://` performs TLS itself, so `wssOnly` carries the requirement to the native
+ *  transport instead of a `tls` block. {@link connectWebSocket} names a failed dial and bounds a
+ *  close the peer never answers.
  *  A TCP dial that requires TLS to one IP address names that address as the host its certificate
  *  must cover (see {@link withDialedTlsHost}). */
 export function dialerFor(servers: string): typeof connect {
@@ -199,13 +197,13 @@ export function dialerFor(servers: string): typeof connect {
   if (pin) return (opts) => connect({ ...opts, servers: pin.endpoint,
     tls: { servername: pin.name } as NonNullable<NonNullable<typeof opts>["tls"]>, reconnect: false, ignoreClusterUpdates: true });
   if (!wsServers(servers)) return ((opts?: Parameters<typeof connect>[0]) => connect(withDialedTlsHost(servers, opts))) as typeof connect;
-  return ((opts: Parameters<typeof connect>[0]) => {
-    const { tls, ...rest } = (opts ?? {}) as Record<string, unknown>;
-    const targets = Array.isArray(rest.servers) ? rest.servers : String(rest.servers ?? servers).split(",");
-    if (tls && targets.some((target) => !/^wss:\/\//i.test(String(target).trim())))
+  return (opts) => {
+    const { tls, ...rest } = opts ?? {};
+    const targets = Array.isArray(rest.servers) ? rest.servers : (rest.servers ?? servers).split(",");
+    if (tls && targets.some((target) => !/^wss:\/\//i.test(target.trim())))
       return Promise.reject(new Error("TLS-required WebSocket connections must use wss:// for every server"));
-    return (wsconnect as unknown as typeof connect)({ ...rest, wsFactory: dialWebSocket } as Parameters<typeof connect>[0]);
-  }) as typeof connect;
+    return connectWebSocket({ ...rest, wssOnly: tls ? true : undefined });
+  };
 }
 
 /** `opts` for a dial to `servers`, with the IP address it names as the host a TLS certificate must
@@ -326,6 +324,18 @@ function tcpDialable(server: string, timeoutMs: number): Promise<boolean> {
  *  up. The same errors {@link isReachable} reads as up after its own authenticated connect. */
 export function isAuthRejection(e: unknown): boolean {
   return e instanceof AuthorizationError || e instanceof UserAuthenticationExpiredError;
+}
+
+/** How a dial ended when the broker never answered its sign-in: it ran out of time, or the connection
+ *  closed first, which nats-core reports as `connection closed` or as the socket's own ECONNRESET or
+ *  EPIPE. Undefined for any other failure. Pass only a dial's own error. The sign-in itself may have
+ *  reached the broker by then, but no request is published before the broker admits the connection. */
+export function unansweredDial(e: unknown): "timeout" | "closed" | undefined {
+  if (e instanceof TimeoutError) return "timeout";
+  const code = (e as { code?: unknown } | undefined)?.code;
+  if (code === "ECONNRESET" || code === "EPIPE") return "closed";
+  const closed = (x: unknown) => x instanceof ConnectionError && x.message === "connection closed";
+  return closed(e) || (e instanceof ConnectionError && closed(e.cause)) ? "closed" : undefined;
 }
 
 /** The wait a credential source asked for with a numeric `retryAfterSeconds` on its error, in

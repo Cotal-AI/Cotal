@@ -146,11 +146,10 @@
  *      is aborted. The run reports code 3, not cancelled and not timed out, and the holder's file appears. The control is a
  *      looping login aborted 100 ms in: the run reports cancelled, and the holder's file never appears. COUNT
  *      `exit_seen_before_stop code=3 cancelled=0 timed_out=0 holder_finished=1 control_cancelled=1 control_holder_finished=0`;
- *  R3: a signal already aborted when run() starts. The login prints `started` and loops. The cancel is made before the login's
- *      exit can be seen, so it kills the group at once: the run reports cancelled with no exit code, and the holder's file never
- *      appears. The control is the same login with a signal that is never aborted and a 300 ms limit: the run reports timed out
- *      and not cancelled. COUNT
- *      `already_aborted_cancels cancelled=1 code=null holder_finished=0 control_cancelled=0 control_timed_out=1`;
+ *  R3: a signal already aborted when run() starts. The login prints `started` and loops. Nothing is started: the run reports
+ *      cancelled with no exit code and no output, and the login wrote no pid. The control is the same login with a signal that
+ *      is never aborted and a 300 ms limit: it wrote its pid, and the run reports timed out and not cancelled. COUNT
+ *      `already_aborted_cancels cancelled=1 code=null started=0 lines=0 control_cancelled=0 control_timed_out=1 control_started=1`;
  *  R4: after the settle, a line is neither kept nor emitted. A login whose holder waits for a file the cell writes after the
  *      settle, then prints `late line` and touches its file; the login exits 0 at once, with a 300 ms limit. Half a second after
  *      the holder's file appears, the tail the run returned has no `late line`, and no emitted line is `late line`. The
@@ -267,7 +266,7 @@ import { CLAUDE_PROVIDER_KEYS } from "../../extensions/connector-claude-code/src
 import { daemonPaths } from "../daemon/endpoint.js";
 import { linuxManagerHost } from "../daemon/manager-host-linux.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
-import { withAppMutation } from "../daemon/agent-app-admission.js";
+import { withAppChange, withServiceChange } from "../daemon/agent-app-admission.js";
 import { keysFrom as keysFromData } from "../daemon/agent-app-provider-keys.js";
 import { installedVersion, statusReading } from "../daemon/agent-app-status.js";
 import { agentAppRequest, daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
@@ -420,7 +419,7 @@ async function installerDownloadTrial(curlPath: string, key: Buffer, certPath: s
     let outcome = "ok", native: string | undefined, version: string | undefined, message = "", downloadRefusal = false;
     try {
       const install = () => agentAppRequest({ op: "agent-app-install", name: "probe-harness" }, "local", () => {});
-      const result = await (options ? withAppMutation(options.paths, install) : install());
+      const result = await (options ? withAppChange(options.paths, "probe-harness", install) : install());
       version = "app" in result ? result.app.version : undefined;
     } catch (error) {
       const failure = error as NodeJS.ErrnoException & { native?: { code: string } };
@@ -574,7 +573,7 @@ function installer(target: Isolated, host: string, binary: string, body: string,
 }
 const claudeStub = `case "$1 $2" in\n  "--version ") echo "9.8.7 (Claude Code)";;\n  "auth status") if [ -f "$HOME/.signed-in" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; else echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; fi;;\n  "auth login") echo "Opening browser to sign in…"; echo "If the browser didn't open, visit:"; echo "https://claude.ai/oauth/authorize?x=eyJsecret"; touch "$HOME/.signed-in";;\n  *) exit 2;;\nesac`;
 
-function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 120_000, spawned?: (child: ReturnType<typeof spawn>) => void): Promise<Frame[]> {
+function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 120_000, spawned?: (child: ReturnType<typeof spawn>) => void, leaveOpen = false): Promise<Frame[]> {
   return new Promise((resolve, reject) => {
     const child = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
     spawned?.(child);
@@ -583,8 +582,15 @@ function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 12
     child.stdout.on("data", (chunk: Buffer) => { out += chunk; });
     child.stderr.on("data", (chunk: Buffer) => { err += chunk; });
     child.once("close", () => { clearTimeout(timer); try { resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame)); } catch (error) { reject(new Error(`${String(error)}\n${out}\n${err}`)); } });
-    child.stdin.end(`${JSON.stringify(body)}\n`);
+    child.stdin.write(`${JSON.stringify(body)}\n`);
+    if (!leaveOpen) child.stdin.end();
   });
+}
+/** A request the cell can stop with the line the app sends. */
+function stoppable(target: Isolated, body: Record<string, unknown>) {
+  let child!: ReturnType<typeof spawn>;
+  const frames = request(target, body, 120_000, spawned => { child = spawned; }, true);
+  return { frames, stop: () => { child.stdin!.write('{"cancel":true}\n'); } };
 }
 const resultOf = (frames: Frame[]) => frames.at(-1)!;
 const appsOf = (frames: Frame[]) => (resultOf(frames).result!.apps as App[]);
@@ -680,6 +686,7 @@ function heldSignIn(target: Isolated, name: string, app = "codex") {
   writeFileSync(join(target.home, ".next-login"), name);
   let attempt: string | undefined;
   let settled = false;
+  let stop!: () => void;
   const frames = new Promise<Frame[]>((resolve, reject) => {
     const child = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "ignore"] });
     let out = "";
@@ -694,11 +701,13 @@ function heldSignIn(target: Isolated, name: string, app = "codex") {
       settled = true;
       try { resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame)); } catch (error) { reject(error); }
     });
-    child.stdin.end(`${JSON.stringify({ op: "agent-app-sign-in", name: app })}\n`);
+    child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in", name: app })}\n`);
+    stop = () => { child.stdin.write('{"cancel":true}\n'); };
   });
   const pidFile = join(target.home, `.pid-${name}`);
   return {
     frames,
+    stop: () => stop(),
     settled: () => settled,
     started: async () => {
       const pid = await waitFor(() => existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : undefined, `the ${name} login to start`);
@@ -1001,16 +1010,16 @@ async function stopDecidedWhenItComes() {
     console.log(`  COUNT ${fields}`);
     check(own.code === 3 && !own.cancelled && !own.timedOut && finished("r2") && control.cancelled === true && !finished("r2c"), `R2: ${fields}`);
   }
-  // R3: a signal already aborted when run() starts cancels and kills the group.
+  // R3: a signal already aborted when run() starts starts nothing.
   {
     const aborted = new AbortController();
     aborted.abort();
     const own = await runChild(login("r3", groupHolder("r3"), loops, "echo started\n"), [], { env, timeoutMs: 60_000, signal: aborted.signal });
     const control = await runChild(login("r3c", groupHolder("r3c"), loops, "echo started\n"), [], { env, timeoutMs: 300, signal: new AbortController().signal });
-    await delay(3_000);
-    const fields = `already_aborted_cancels cancelled=${own.cancelled ? 1 : 0} code=${own.code} holder_finished=${finished("r3") ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`;
+    const started = existsSync(file("r3.pid")), controlStarted = existsSync(file("r3c.pid"));
+    const fields = `already_aborted_cancels cancelled=${own.cancelled ? 1 : 0} code=${own.code} started=${started ? 1 : 0} lines=${own.tail.length} control_cancelled=${control.cancelled ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_started=${controlStarted ? 1 : 0}`;
     console.log(`  COUNT ${fields}`);
-    check(own.cancelled === true && own.code === null && !finished("r3") && !control.cancelled && control.timedOut, `R3: ${fields}`);
+    check(own.cancelled === true && own.code === null && !started && own.tail.length === 0 && !control.cancelled && control.timedOut && controlStarted, `R3: ${fields}`);
   }
   // R4: a line written after the settle is neither in the tail nor emitted.
   {
@@ -1278,12 +1287,23 @@ async function signInCancelCells() {
       const reply = await cancelSignIn(target, attempt);
       const end = resultOf(await a.frames);
       const aLeft = loginAlive(target.home, pid) ? 1 : 0;
-      const lockFree = await withAppMutation(paths, async () => true).catch(() => false);
+      const lockFree = await withAppChange(paths, "codex", async () => true).catch(() => false);
       const bAlive = loginAlive(other.home, bPid) ? 1 : 0;
       b.kill("SIGKILL");
       console.log(`  COUNT sign_in_cancel_only reply=${reply.result?.outcome} attempt_matches=${reply.result?.attempt === attempt ? 1 : 0} a_left=${aLeft} sign_in_reply=${end.error?.code}:${nativeCode(end)} lock_free=${lockFree ? 1 : 0} b_alive=${bAlive}`);
       check(reply.ok && reply.result?.outcome === "cancelled" && reply.result.attempt === attempt && aLeft === 0 && end.error?.code === "USAGE_INVALID"
         && nativeCode(end) === "CANCELLED" && lockFree && bAlive === 1, `C1: ${JSON.stringify({ reply, end })}`);
+    }
+    // C1b: the app's own stop line, which carries no attempt, ends a sign-in the service runs.
+    {
+      const a = heldSignIn(target, "c1b");
+      const { pid } = await a.started();
+      a.stop();
+      const end = resultOf(await a.frames);
+      await waitFor(() => !loginAlive(target.home, pid), "the stopped login to end");
+      const lockFree = await withAppChange(paths, "codex", async () => true).catch(() => false);
+      console.log(`  COUNT sign_in_stop_line sign_in_reply=${end.error?.code}:${nativeCode(end)} lock_free=${lockFree ? 1 : 0} a_left=0`);
+      check(end.error?.code === "USAGE_INVALID" && nativeCode(end) === "CANCELLED" && lockFree, `C1b: ${JSON.stringify(end)}`);
     }
     // C2: attempt 1 cancelled, then attempt 2. One second after attempt 1's release is written, the signed-in mark is absent.
     {
@@ -1408,7 +1428,7 @@ async function ownedInstall() {
     const frames = await replaceForPickup(installing, target, service, native, () => running.stop(), next => { running = next; });
     check(resultOf(frames).ok, `owned daemon installed Claude: ${JSON.stringify(frames)}`);
     check(progressOf(frames, "claude")[0] === "Downloading the Claude Code installer from claude.ai", `service-authorized installer emitted download progress: ${JSON.stringify(frames)}`);
-    check(!progressOf(frames, "claude").includes("progress 50%"), "service-authorized bridge does not relay arbitrary installer output");
+    check(progressOf(frames, "claude").includes("progress 50%"), "the app gets the installer's own progress with a running service too");
     check(readFileSync(target.env.CURL_CALLS!, "utf8").trim().split("\n").length === 1, "one installer download through the owned daemon");
     assert.deepEqual(resultOf(frames).result?.serviceRefresh, { state: "refreshed" }, JSON.stringify({ frames, actions: native.actions() })); checks++;
     assert.deepEqual(native.actions(), ["daemon-reload", "stop", "start"]); checks++;
@@ -1487,6 +1507,13 @@ async function checkAgainAfterSeat() {
     assert.deepEqual(installing.result?.serviceRefresh, { state: "pending", reason: "agents-running" }, JSON.stringify(installing)); checks++;
     check(seatRunning && native.actions().length === 0 && readFileSync(service.unitPath, "utf8") === service.unit && readFileSync(service.receiptFile, "utf8") === service.receipt,
       "the active seat keeps the unit and service untouched");
+    // The pickup restarts the service, which would end another app change the service runs. The last one to finish picks up.
+    const asked = requests.length;
+    await withAppChange(paths, "codex", async () => {
+      const during = resultOf(await request(target, { op: "agent-apps", refresh: true }));
+      assert.deepEqual(during.result?.serviceRefresh, { state: "pending", reason: "apps-changing" }, JSON.stringify(during)); checks++;
+    });
+    check(!requests.slice(asked).includes("managers-prepare-restart") && native.actions().length === 0, "a pickup during another app change asks for no restart");
     seat.kill("SIGTERM");
     await seatExited;
     // The renderer's status-driven retry emits the same refresh request as Check again.
@@ -1563,7 +1590,7 @@ async function bridgeDeathDuringInstall() {
     const exited = once(bridge!, "exit");
     bridge!.kill("SIGKILL");
     assert.deepEqual(await exited, [null, "SIGKILL"]);
-    await withAppMutation(daemonPaths(target.env, target.env.COTAL_HOME), async () => {
+    await withAppChange(daemonPaths(target.env, target.env.COTAL_HOME), "claude", async () => {
       check(!fixtureProcessAlive(bridge!.pid!, target), "the next gate holder acquired admission after the original bridge died");
     });
     // The fixture owns this PID. SIGKILL of a bridge cannot itself prove arbitrary makers exited.
@@ -1580,11 +1607,15 @@ async function bridgeDeathDuringInstall() {
   }
 }
 
-async function refusedApps(target: Isolated, management: string, reason: string) {
+/** An install needs nothing from the background service. Whatever state the service is in, the app is installed, and the answer
+ *  says that the service has not picked it up yet. */
+async function installsAnyway(target: Isolated, management: string) {
   const listed = resultOf(await request(target, { op: "agent-apps", refresh: true }));
-  check(listed.ok && listed.result?.management === management, `${management} read-only discovery: ${JSON.stringify(listed)}`);
-  const mutation = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
-  check(!mutation.ok && mutation.error?.code === "LIFECYCLE_BLOCKED" && mutation.error.native?.code === reason, `${reason} safe installation refusal: ${JSON.stringify(mutation)}`);
+  check(listed.ok && listed.result?.management === management, `${management} discovery: ${JSON.stringify(listed)}`);
+  const installed = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
+  check(installed.ok && (installed.result?.app as App | undefined)?.version === "9.8.7", `${management} does not stop an install: ${JSON.stringify(installed)}`);
+  assert.deepEqual(installed.result?.serviceRefresh, { state: "pending", reason: "unconfirmed" }, JSON.stringify(installed)); checks++;
+  return { listed, installed };
 }
 
 async function foreignOwnerCells() {
@@ -1595,17 +1626,17 @@ async function foreignOwnerCells() {
   writeFileSync(entry, "");
   const native = fakeSystemd(target);
   const service = recordService(target, entry);
+  installer(target, "claude.ai", "claude", claudeStub);
   for (const kind of ["cli", "app"]) {
     if (kind === "app") writeFileSync(join(root, "desktop-runtime.json"), "{}");
     const listed = resultOf(await request(target, { op: "agent-apps", refresh: true }));
     check(listed.ok && listed.result?.management === "other-copy" && !listed.result.serviceRefresh, `foreign ${kind} inventory remains read-only: ${JSON.stringify(listed)}`);
     assert.deepEqual(listed.result?.serviceOwner, { kind }); checks++;
-    const refused = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
-    check(!refused.ok && refused.error?.native?.code === "APP_OTHER_COPY", `foreign ${kind} refuses before install: ${JSON.stringify(refused)}`);
-    assert.deepEqual(refused.error?.native?.detail, { owner: { kind } }); checks++;
-    check(!JSON.stringify({ listed, refused }).includes(root), "foreign installation path is not public");
+    const { installed } = await installsAnyway(target, "other-copy");
+    assert.deepEqual(installed.result?.serviceOwner, { kind }); checks++;
+    check(!JSON.stringify({ listed, installed }).includes(root), "foreign installation path is not public");
   }
-  check(!existsSync(target.env.CURL_CALLS!) && native.actions().length === 0, "no maker or native mutation for a foreign owner");
+  check(native.actions().length === 0, "installing an app never changes a foreign service");
   check(readFileSync(service.unitPath, "utf8") === service.unit && readFileSync(service.receiptFile, "utf8") === service.receipt, "foreign unit and receipt remain unchanged");
 }
 
@@ -2302,17 +2333,27 @@ async function routingCells(target: Isolated) {
     writeFileSync(join(target.dir, "native", "systemctl"), `#!/bin/sh\nif [ "$*" = "--user show-environment" ]; then printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME"; exit 0; fi\nif [ "$*" = "--user show --no-pager --property=ActiveState --value cotal-daemon.service" ]; then cat "${nativeState}"; exit $?; fi\nprintf '%s\\n' "$*" >> "${systemctlCalls}"\nexit 99\n`, { mode: 0o700 });
     const identity = spawnSync(node, ["--input-type=module", "-e", `import { installedDaemonIdentity } from ${JSON.stringify(new URL("../dist/daemon/install.js", import.meta.url).href)}; installedDaemonIdentity({ state: process.argv[1] }, undefined, process.argv.slice(2));`, paths.state, node, cli, "daemon", "serve"], { env: smokeTelemetryEnv(target.env), encoding: "utf8" });
     check(identity.status === 0, `fixture identity is readable: ${identity.stderr}`);
-    const activating = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
-    check(!activating.ok && activating.error?.native?.code === "APP_OWNER_CHECKING", "systemd activation without a socket or lock never falls back");
+    await installsAnyway(target, "checking");
     writeFileSync(nativeState, "inactive\n");
     const stopped = resultOf(await request(target, { op: "agent-apps" }));
     check(stopped.ok && stopped.result?.management === "local", "a verified stopped service permits local discovery without starting it");
-    await withAppMutation(paths, async () => {
-      const maintenance = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
-      check(!maintenance.ok && maintenance.error?.code === "LIFECYCLE_BLOCKED", "sidecar does not mutate while setup holds admission");
-      const start = resultOf(await request(target, { op: "install" }));
-      check(!start.ok && start.error?.code === "LIFECYCLE_BLOCKED", "Desktop Start service does not bypass app admission");
+    // While the service is being changed, an install and a second service change wait for it, and both can be stopped.
+    const downloaded = () => readFileSync(target.env.CURL_CALLS!, "utf8").trim().split("\n").length;
+    const before = downloaded();
+    let waiting!: ReturnType<typeof stoppable>;
+    await withServiceChange(paths, async () => {
+      waiting = stoppable(target, { op: "agent-app-install", name: "claude" });
+      const start = stoppable(target, { op: "install" });
+      const stopped = stoppable(target, { op: "agent-app-install", name: "opencode" });
+      await delay(8_000);
+      check(downloaded() === before, "no installer starts while the service is being changed");
+      start.stop(); stopped.stop();
+      const [startEnd, stoppedEnd] = [resultOf(await start.frames), resultOf(await stopped.frames)];
+      check(startEnd.error?.code === "USAGE_INVALID" && nativeCode(startEnd) === "CANCELLED", `Desktop Start service waits for the other change and can be stopped: ${JSON.stringify(startEnd)}`);
+      check(stoppedEnd.error?.code === "USAGE_INVALID" && nativeCode(stoppedEnd) === "CANCELLED" && downloaded() === before, `an install that still waits can be stopped: ${JSON.stringify(stoppedEnd)}`);
     });
+    const waited = resultOf(await waiting.frames);
+    check(waited.ok && downloaded() === before + 1, `the waiting install goes on once the service change has ended: ${JSON.stringify(waited)}`);
     // Keep the lifetime acquired before exposing the endpoint, as the real daemon does.
     const ops: string[] = [];
     let dropMutation = false;
@@ -2323,8 +2364,7 @@ async function routingCells(target: Isolated) {
     let signInProgress: { line: string; attempt?: string } | undefined;
     mkdirSync(paths.dir!, { recursive: true, mode: 0o700 });
     const lifetime = holdLifetime(paths.lock);
-    const blocked = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
-    check(blocked.ok === false && blocked.error?.native?.code === "APP_OWNER_CHECKING", "startup without a published socket never falls back");
+    await installsAnyway(target, "checking");
     const daemon = createServer(peer => {
       let buffer = "";
       peer.setEncoding("utf8");
@@ -2362,9 +2402,9 @@ async function routingCells(target: Isolated) {
     chmodSync(paths.socket, 0o600);
     lifetime.publishing(generationOf(paths.socket));
     try {
-      const downloads = readFileSync(target.env.CURL_CALLS!, "utf8");
+      const downloads = downloaded();
       rmSync(receiptFile);
-      await refusedApps(target, "foreground", "APP_FOREGROUND");
+      await installsAnyway(target, "foreground");
       writeFileSync(receiptFile, receipt, { mode: 0o600 });
       const frames = await request(target, { op: "agent-app-sign-in", name: "claude" });
       const end = resultOf(frames);
@@ -2380,14 +2420,14 @@ async function routingCells(target: Isolated) {
       // Exact output of dist/daemon/protocol.js in cotal-ai@0.183.1 (tarball SHA-256
       // 6d06e8fe82edb3a4af325035d972aba9936a5d363e90223f7b1b18f7c24635f5).
       refusal = { code: "UNKNOWN_FIELD", message: 'unknown request field "appVersion"' };
-      await refusedApps(target, "older-service", "APP_OLDER_SERVICE");
+      await installsAnyway(target, "older-service");
       // BAD_FIELD is a distinct older-parser reply, not the v0.183.1 reply to the Apps request.
       refusal = { code: "BAD_FIELD", message: "refresh must be a boolean" };
-      await refusedApps(target, "older-service", "APP_OLDER_SERVICE");
+      await installsAnyway(target, "older-service");
       refusal = { code: "CONFLICT", message: "This app and the background service have different versions." };
-      await refusedApps(target, "version-conflict", "APP_VERSION_CONFLICT");
-      assert.deepEqual(ops.slice(5), Array(6).fill("agent-apps"), "parser refusals never get past read-only install authorization"); checks++;
-      check(readFileSync(target.env.CURL_CALLS!, "utf8") === downloads, "the Desktop sidecar did not run a second installer");
+      await installsAnyway(target, "version-conflict");
+      assert.deepEqual(ops.slice(5), Array(6).fill("agent-apps"), "a service that refuses the app's requests is only ever read"); checks++;
+      check(downloaded() === downloads + 4, "each install ran its maker's installer once");
       check(readFileSync(unitPath, "utf8") === unit && readFileSync(receiptFile, "utf8") === receipt, "the unit and its receipt are unchanged");
       check(!existsSync(systemctlCalls), `the service was never reloaded or restarted: ${existsSync(systemctlCalls) ? readFileSync(systemctlCalls, "utf8") : ""}`);
       // C3: an older service relays a progress line with no attempt and answers the cancel op UNKNOWN_OP. The controls: the same
@@ -2418,8 +2458,10 @@ async function routingCells(target: Isolated) {
       check(!busy.ok && busy.error?.code === "LIFECYCLE_BLOCKED" && busy.error.message === wait && busy.error.native === undefined,
         `a service busy with another app change asks the person to wait: ${JSON.stringify(busy)}`);
       busySignIn = { code: "LIFECYCLE_BLOCKED", message: "The background service could not be confirmed. Nothing was changed." };
+      rmSync(join(target.home, ".signed-in"));
       const unconfirmed = resultOf(await request(target, { op: "agent-app-sign-in", name: "claude" }));
-      check(!unconfirmed.ok && unconfirmed.error?.native?.code === "APP_UNRECORDED_SERVICE", `a service that can't be confirmed keeps its own refusal: ${JSON.stringify(unconfirmed)}`);
+      check(unconfirmed.ok && (unconfirmed.result?.app as App | undefined)?.state === "signed-in" && existsSync(join(target.home, ".signed-in")),
+        `a sign-in the service did not take runs in the app instead: ${JSON.stringify(unconfirmed)}`);
     } finally {
       await new Promise<void>(resolve => daemon.close(() => resolve()));
       lifetime.release();
@@ -2429,9 +2471,11 @@ async function routingCells(target: Isolated) {
     const unrecorded = isolated("unrecorded");
     const receipt = recordService(unrecorded);
     rmSync(receipt.receiptFile);
-    await refusedApps(unrecorded, "unrecorded-service", "APP_UNRECORDED_SERVICE");
+    installer(unrecorded, "claude.ai", "claude", claudeStub);
+    await installsAnyway(unrecorded, "unrecorded-service");
     const unavailable = isolated("no-user-services");
     writeFileSync(join(unavailable.dir, "native", "systemctl"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-    await refusedApps(unavailable, "no-user-services", "APP_NO_USER_SERVICES");
+    installer(unavailable, "claude.ai", "claude", claudeStub);
+    await installsAnyway(unavailable, "no-user-services");
   }
 }

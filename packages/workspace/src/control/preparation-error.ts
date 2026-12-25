@@ -1,4 +1,4 @@
-import { isStreamNotFound } from "@cotal-ai/core";
+import { isStreamNotFound, unansweredDial } from "@cotal-ai/core";
 import { TimeoutError } from "@nats-io/transport-node";
 import { isUnexplainedDialFailure } from "./connection.js";
 import type { MeshTarget } from "../mesh-target.js";
@@ -7,7 +7,7 @@ import { localStackRoot, spaceStreamsAbsent, spaceStreamsExpected } from "../spa
 
 /** The broker passed preflight after preparation failed. A timeout does not say whether a write committed. */
 export function controlPreparationError(error: unknown, target: Pick<MeshTarget, "space" | "mode">): unknown {
-  if (isUnexplainedDialFailure(error))
+  if (isUnexplainedDialFailure(error) || unansweredDial(error) === "closed")
     return new CommandFailure("refused", "TARGET_UNAVAILABLE", "the broker connection could not be established while preparing manager access; the request was not sent", {
       target: { space: target.space }, cause: error, remedy: "Check the connection to this space's broker before retrying.",
     });
