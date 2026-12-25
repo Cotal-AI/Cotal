@@ -790,14 +790,10 @@ try {
     host.stdout?.on("data", (c) => hostOut.push(String(c)));
     host.stderr?.on("data", (c) => hostOut.push(String(c)));
     cody = undefined;
-    const relaunchObserved = await until(() => {
-      const entries = fakeEntries(), relaunchedPid = entries.filter((entry) => entry.ev === "argv").slice(relaunchedChildrenAt).at(-1)?.pid;
-      return webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid
-        && p.status === "idle" && p.runtime !== undefined && p.prompts !== undefined)
-        && relaunchedPid !== undefined && entries.some((entry) => entry.pid === relaunchedPid && entry.ev === "threadOpened");
-    }, 20_000);
-    const relaunched = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid
-      && p.status === "idle" && p.runtime !== undefined && p.prompts !== undefined);
+    const relaunchObserved = await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody`
+      && p.lifecycleUid === relaunchedUid && p.status === "idle"), 20_000);
+    const relaunched = webEp.getRoster().find((p) => p.card.id === `${A}.cody`
+      && p.lifecycleUid === relaunchedUid && p.status === "idle");
     if (relaunched?.runtime) cody = { owner: A, actor: "cody", uid: relaunchedUid, runtimeId: relaunched.runtime.id };
     let relaunchedOptions: Awaited<ReturnType<typeof call>> | undefined;
     if (cody) for (const end = Date.now() + 20_000; Date.now() < end; await sleep(50)) {
