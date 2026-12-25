@@ -72,7 +72,7 @@ export interface UnitReceipt {
 import { damagedReceiptRecovery, InvalidServiceReceipt, readReceipt, restoreDamagedReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
 export { unitReceiptFile } from "./install-receipt.js";
 import { clearPersonStop, personStopped } from "./service-stop.js";
-export { clearPersonStop, personStopped, startInstalled, stopInstalled } from "./service-stop.js";
+export { clearPersonStop, personStopped, serviceToStop, startInstalled, stopInstalled } from "./service-stop.js";
 
 interface RenderedUnit {
   readonly unit: string;
@@ -193,12 +193,10 @@ export interface NativeService {
   start(receipt: UnitReceipt, resume?: boolean): void;
   /** Turn off automatic start, then stop the job. The source and receipt stay. */
   stop(receipt: UnitReceipt): Promise<void> | void;
-  /** Windows only: turn automatic start back on after a stop that never asked the daemon to exit. */
-  enable?(receipt: UnitReceipt): void;
-  /** Windows only: confirm automatic start is off before the daemon is asked to exit. */
-  prepareStop?(receipt: UnitReceipt): void;
-  /** Windows only: end the disabled task after the daemon has exited. */
-  finishStop?(receipt: UnitReceipt): Promise<void>;
+  /** Turn off automatic start and confirm it. */
+  prepareStop(receipt: UnitReceipt): void;
+  /** End the job, whose automatic start is already off. */
+  finishStop(receipt: UnitReceipt): Promise<void>;
   restart(receipt: UnitReceipt, reload?: boolean): void;
   remove(receipt: UnitReceipt, preserveSource?: boolean): void;
 }

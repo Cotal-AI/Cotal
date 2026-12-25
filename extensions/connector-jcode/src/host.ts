@@ -757,20 +757,10 @@ export async function runJcodeHost(): Promise<void> {
     if (!automatic) return;
     hostState.wakeQueued = true;
     if (!receivedAt.has(item.recvKey)) receivedAt.set(item.recvKey, Date.now());
-    // EVERY automatic arrival gets the level-triggered server, which is what #1233 added it for:
-    // the edges that serve this queue (a steer, an idle transition, a settled turn) can all be
-    // absent forever while work is owed, and only a trigger armed by the state of the queue cannot
-    // be missed the way an edge can. It used to be armed in the `else` below, so only ambient
-    // traffic had it, and `armQueueFallback` returns at once when nothing is owed, so arming it
-    // here costs an arrival that is about to be served nothing.
-    //
-    // Measured on 2026-12-19 with the arm in the `else`: `sessionBusy()` is this host's OWN turn
-    // state, so a DM reaching a seat whose NATIVE session is busy but whose host has not started a
-    // turn reads `busy=false` and takes `drive()` below instead of the steer. `drive()` then refuses
-    // at its head guard for `initialized=false`, the startup kickoff turn opens 2ms later, and from
-    // then on nothing re-examines the item: the steer path is reached only from this handler, which
-    // has already fired. The DM waited out the whole 30s smoke bound, and 60,046ms in an earlier
-    // reading, while a message arriving after startup was steered in 50ms.
+    // Every automatic arrival gets the level-triggered fallback, a directed one included: the edges
+    // that serve this queue (a steer, an idle transition, a settled turn) can all be absent while work
+    // is owed, as when a directed message arrives before the startup turn opens. It returns at once
+    // when nothing is owed.
     armQueueFallback();
     const directed = item.kind !== "channel" || item.mentionsMe;
     if (sessionBusy()) {

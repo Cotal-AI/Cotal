@@ -523,6 +523,48 @@ export function aheadNote(items: readonly InboxItem[]): string {
 /** How many oversized messages the note names before it starts counting them instead. */
 const NAMED_STUCK = 3;
 
+/** The recall items this read may show, in the two lanes a recall walk has, and those it must withhold.
+ *
+ * A SENDER'S CLOCK DOES NOT GET TO MOVE THIS SESSION'S MARK. `ts` is stamped by the sending
+ * endpoint, so one peer running ahead, or one peer writing whatever it likes, otherwise parks
+ * the mark in the future and every ordinary message after it is filtered out of recall for the
+ * rest of the session, under a reply saying there is no chatter. So the walk splits: items at
+ * or behind the clock are ordered by timestamp and move the mark, and items ahead of it are
+ * handed over once, tracked by id, and never move it. The ahead lane needs no gap rule for the
+ * same reason it needs no mark, since each of its items is accounted for on its own.
+ */
+function splitRecall(agent: MeshAgent, items: readonly InboxItem[]): { clocked: InboxItem[]; aheadFresh: InboxItem[]; aheadWithheld: InboxItem[] } {
+  // Ties break by receive key (#624): an empty wire id cannot order two distinct id-less
+  // recall items, while a minted key can, and a minted key never equals a real wire id.
+  const byTsThenId = (a: InboxItem, b: InboxItem): number =>
+    a.ts !== b.ts ? a.ts - b.ts : a.recvKey < b.recvKey ? -1 : a.recvKey > b.recvKey ? 1 : 0;
+  const clocked: InboxItem[] = [];
+  const aheadFresh: InboxItem[] = [];
+  const aheadWithheld: InboxItem[] = [];
+  let aheadRoom = agent.recallAheadRoom();
+  for (const i of items) {
+    if (!agent.recallAhead(i)) {
+      // AN ITEM CAN CROSS BETWEEN THE LANES, because the local clock eventually passes a stamp
+      // that was ahead of it. It was handed over by id while it was ahead, and the mark never
+      // moved for it, so the mark alone would offer it a second time the moment it decays into
+      // this lane. The record it was handed over under is what closes that.
+      if (agent.recallAheadSeen(i.recvKey)) continue;
+      if (afterRecallMark({ ts: i.ts, id: i.recvKey }, agent.recallCursor)) clocked.push(i);
+      continue;
+    }
+    if (agent.recallAheadSeen(i.recvKey)) continue;
+    // Never show what cannot be recorded: an unrecorded item comes back on every call forever.
+    if (aheadRoom <= 0) aheadWithheld.push(i);
+    else {
+      aheadRoom--;
+      aheadFresh.push(i);
+    }
+  }
+  clocked.sort(byTsThenId);
+  aheadFresh.sort(byTsThenId);
+  return { clocked, aheadFresh, aheadWithheld };
+}
+
 /** The `cotal_inbox` tool spec. `emptyInboxNote` is `cotalToolSpecs`'s parameter of that name. */
 export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): CotalToolSpecDecl[] {
   return [
@@ -619,41 +661,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         // prefix forever while the reply promised a next batch: measured as three identical replies
         // where fifteen of thirty messages never appeared. The cursor is this session's own mark of
         // how far it has read, and it moves only when a call actually delivered them.
-        // A SENDER'S CLOCK DOES NOT GET TO MOVE THIS SESSION'S MARK. `ts` is stamped by the sending
-        // endpoint, so one peer running ahead, or one peer writing whatever it likes, otherwise parks
-        // the mark in the future and every ordinary message after it is filtered out of recall for the
-        // rest of the session, under a reply saying there is no chatter. So the walk splits: items at
-        // or behind the clock are ordered by timestamp and move the mark, and items ahead of it are
-        // handed over once, tracked by id, and never move it. The ahead lane needs no gap rule for the
-        // same reason it needs no mark, since each of its items is accounted for on its own.
-        // Ties break by receive key (#624): an empty wire id cannot order two distinct id-less
-        // recall items, while a minted key can, and a minted key never equals a real wire id.
-        const byTsThenId = (a: InboxItem, b: InboxItem): number =>
-          a.ts !== b.ts ? a.ts - b.ts : a.recvKey < b.recvKey ? -1 : a.recvKey > b.recvKey ? 1 : 0;
-        const clocked: InboxItem[] = [];
-        const aheadFresh: InboxItem[] = [];
-        const aheadWithheld: InboxItem[] = [];
-        let aheadRoom = agent.recallAheadRoom();
-        for (const i of recall.items) {
-          if (!agent.recallAhead(i)) {
-            // AN ITEM CAN CROSS BETWEEN THE LANES, because the local clock eventually passes a stamp
-            // that was ahead of it. It was handed over by id while it was ahead, and the mark never
-            // moved for it, so the mark alone would offer it a second time the moment it decays into
-            // this lane. The record it was handed over under is what closes that.
-            if (agent.recallAheadSeen(i.recvKey)) continue;
-            if (afterRecallMark({ ts: i.ts, id: i.recvKey }, agent.recallCursor)) clocked.push(i);
-            continue;
-          }
-          if (agent.recallAheadSeen(i.recvKey)) continue;
-          // Never show what cannot be recorded: an unrecorded item comes back on every call forever.
-          if (aheadRoom <= 0) aheadWithheld.push(i);
-          else {
-            aheadRoom--;
-            aheadFresh.push(i);
-          }
-        }
-        clocked.sort(byTsThenId);
-        aheadFresh.sort(byTsThenId);
+        const { clocked, aheadFresh, aheadWithheld } = splitRecall(agent, recall.items);
         const fresh = [...clocked, ...aheadFresh];
         const aheadIds = new Set(aheadFresh.map((i) => i.recvKey));
         // ONLY the sequence-gap reason is throttled. A channel recall could not read, or whose copy

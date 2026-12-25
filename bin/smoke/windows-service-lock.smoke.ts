@@ -8,7 +8,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { mkSecretDir, writeSecretFile } from "@cotal-ai/core";
+import { acquireLockAsync, mkSecretDir, writeSecretFile } from "@cotal-ai/core";
 import { connectPipe, listenPipe, windowsUserSid } from "@cotal-ai/seat";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { exitCode, isCommandFailure, win32ProcessBinding } from "@cotal-ai/workspace";
@@ -17,7 +17,7 @@ import { adoptPipe, daemonPaths, daemonPathsFor, DAEMON_PROTOCOL_VERSION, type D
 import { watchDaemonGeneration } from "../daemon/generation.js";
 import { applyMove, applyUninstall, daemonServeArgv, restartInstalled } from "../daemon/install.js";
 import { renderScheduledTask, scheduledTaskName } from "../daemon/install-win32.js";
-import { holdLifetime } from "../daemon/lifetime.js";
+import { holdLifetime, processBirth } from "../daemon/lifetime.js";
 import { restartDesktopService } from "../daemon/service-manage.js";
 import { startInstalled, stopInstalled } from "../daemon/service-stop.js";
 import { windowsGenerationLifecycle } from "../daemon/update-generation-win32.js";
@@ -96,14 +96,8 @@ async function serializeWithStop() {
   const home = join(root, "stop-lock");
   mkSecretDir(home);
   const paths = daemonPathsFor(home);
-  let confirmEntered!: () => void;
-  const entered = new Promise<void>(resolve => { confirmEntered = resolve; });
-  let releaseStop!: () => void;
-  const release = new Promise<undefined>(resolve => { releaseStop = () => resolve(undefined); });
-  // Stop holds its real advisory lock while rechecking consent; refuse consent before any mutation.
-  const stop = stopInstalled(paths, home, [], async () => { confirmEntered(); return release; });
-  const stopRefused = assert.rejects(stop, { code: "TARGET_UNAVAILABLE" });
-  await Promise.race([entered, stopRefused]);
+  // The lock every service change takes, a Stop included.
+  const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"));
   const early: string[] = [];
   let released = false;
   const mark = (verb: string) => { if (!released) early.push(verb); };
@@ -117,9 +111,27 @@ async function serializeWithStop() {
   // Main reaches the missing receipt immediately; a contender must wait beyond one lock poll.
   await delay(350);
   released = true;
-  releaseStop();
-  await Promise.all([stopRefused, settled]);
+  lock.release();
+  await settled;
   return early;
+}
+
+/** A real process that holds the service's lifetime lock and pipe and never ends by itself. */
+async function stubbornService(answers: boolean) {
+  const home = join(root, answers ? "lives-on" : "never-answers");
+  const paths = daemonPathsFor(home);
+  const task = serviceFixture(paths, home);
+  const service = spawn(process.execPath, [...oldExec, fileURLToPath(new URL("./fixtures/windows-stubborn-daemon.ts", import.meta.url)), home, String(answers)], { stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+  const ended = once(service, "exit");
+  try {
+    await Promise.race([once(service.stdout, "data"), ended.then(() => { throw new Error("the stubborn service did not start"); })]);
+    return await withTaskScheduler(task, async scheduler => {
+      // Task Scheduler says the task ended, and its process is still there.
+      scheduler.end = () => { scheduler.instances = 0; };
+      const stopped = await stopInstalled(paths, home);
+      return { gone: processBirth(service.pid!) === undefined, enabled: scheduler.enabled, mutations: [...scheduler.mutations], autostart: stopped.autostart, marker: existsSync(join(paths.state, "service-stopped-by-you")) };
+    });
+  } finally { service.kill(); await ended; }
 }
 
 function fixtureDaemon(paths: DaemonPaths, requests: string[]) {
@@ -326,7 +338,9 @@ try {
     result => preservedFailedStart(result, ["/ENABLE", "/DISABLE"], 1) && result.message.includes("fixture could not read the task after enabling it"));
   await cell("an uninstall waits while the ending service keeps its pipe busy, then removes its files", uninstallWaitsForTheEnd,
     result => result.state === "removed" && result.busy && result.exited === 0 && !result.present && !result.receipt);
-  await cell("s4-3/s5-7: Start, Restart, Uninstall and Move wait for the in-flight Stop lock", serializeWithStop, early => early.length === 0);
+  await cell("s4-3/s5-7: Start, Restart, Uninstall and Move wait for the lock a Stop holds", serializeWithStop, early => early.length === 0);
+  for (const answers of [true, false]) await cell(`a Stop ends a service that ${answers ? "confirms its end and lives on" : "never answers"}, and turns automatic start off`, () => stubbornService(answers),
+    result => result.gone && !result.enabled && result.marker && result.autostart === "off" && result.mutations[0] === "/DISABLE" && result.mutations.includes("/End"));
   await cell("s5-4: automatic activation does not ask a live daemon to stop or change its task", () => automaticActivation(home),
     result => !result.failed && result.activation !== "pending" && result.activation !== "ready" && result.stopRequests === 0
       && result.enabled && result.instances === 1 && result.mutations.length === 0);
