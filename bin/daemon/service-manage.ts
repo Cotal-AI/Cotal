@@ -137,16 +137,24 @@ export async function runningAgentNames(paths: DaemonPaths, opts: Peer, home?: s
   }
 }
 
+/** Whether a running service's own list proves that no agent runs on it: every agent host it knows is stopped or has its agents read,
+ *  and none of them runs. A list that is missing or incomplete proves nothing. */
+export function provesNoAgents({ managers, agents }: StatusBody): boolean {
+  if (!Array.isArray(managers) || !Array.isArray(agents)) return false;
+  const read = new Set(agents.filter(row => row.state === "read" && Array.isArray(row.agents) && row.agents.every((agent: { readonly state?: unknown }) => agent.state !== "running")).map(row => row.space));
+  return agents.every(row => read.has(row.space)) && managers.every(manager => manager.state === "stopped" || manager.state === "answering" && read.has(manager.space));
+}
+
 /** Keep new agents out while a confirmed Restart or Remove runs. A service that cannot hold them back, an old one or one that does
  *  not answer, is still restarted or removed: the person already said yes. */
-async function holdServiceAgents(paths: DaemonPaths, opts: Peer): Promise<{ running: boolean; release(): void } | undefined> {
+export async function holdServiceAgents(paths: DaemonPaths, opts: Peer): Promise<{ running: boolean; status?: StatusBody; release(): void } | undefined> {
   const release = tryServiceAdmission(paths);
   if (!release) return undefined;
   try { return await askServiceHold(paths, opts, release); }
   catch { release(); return undefined; }
 }
 
-async function askServiceHold(paths: DaemonPaths, opts: Peer, release: () => void) {
+async function askServiceHold(paths: DaemonPaths, opts: Peer, release: () => void): Promise<{ running: boolean; status?: StatusBody; release(): void }> {
   let socket: Awaited<ReturnType<typeof openVerified>>;
   try { socket = await openVerified({ paths, ...opts }); }
   catch (error) {
@@ -158,8 +166,8 @@ async function askServiceHold(paths: DaemonPaths, opts: Peer, release: () => voi
     socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "service-hold-admission" }));
     const response = JSON.parse(await readLine(socket, 30_000)) as DaemonResponse;
     socket.on("error", () => {});
-    if (response.v !== DAEMON_PROTOCOL_VERSION || response.id !== id || !response.ok) throw serviceBusy();
-    return { running: true, release: () => { socket.destroy(); release(); } };
+    if (response.v !== DAEMON_PROTOCOL_VERSION || response.id !== id || !response.ok || "event" in response) throw serviceBusy();
+    return { running: true, status: response.result as StatusBody, release: () => { socket.destroy(); release(); } };
   } catch (error) { socket.destroy(); throw error; }
 }
 

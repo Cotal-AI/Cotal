@@ -11,6 +11,7 @@ import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal
 import { daemonConnectionLost, loginViaDaemon, logoutRepairViaDaemon, logoutReviewViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, nativeDaemonPresence, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
+import { answersAsLeftover } from "./install-leftover.js";
 import { InvalidServiceReceipt, readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
@@ -986,7 +987,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       let answering: Awaited<ReturnType<typeof queryDaemon>> | undefined;
       try { answering = await queryDaemon(client); }
       catch (e) { if (!(e instanceof EndpointRefusal) || e.code !== "NOT_RUNNING") throw e; }
-      if (answering !== undefined) {
+      // A service that lost its record answers here too. The install below takes it over.
+      if (answering !== undefined && (existing || !answersAsLeftover(paths, home, answering.ok ? answering.result.pid : undefined))) {
         if (!existing) throw new CommandFailure("refused", "CONFLICT", "an unowned daemon is already running; no service was installed");
         if (!answering.ok || (answering.result.version !== opts.version && !acceptsPending)) throw new CommandFailure("refused", "CONFLICT", "the installed daemon does not match this app; no service was started");
         if (answering.result.version === opts.version) {
