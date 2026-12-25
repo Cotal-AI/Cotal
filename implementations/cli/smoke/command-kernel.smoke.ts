@@ -817,6 +817,11 @@ async function completionOut(positionals: string[]): Promise<string> {
   assert.equal(unknown.outcome, "unknown");
   assert.notEqual(unknown.remedy, remedy);
   assert.equal(classify("manager", "resolve-cwd", { outcome: "executed" }).outcome, "failed");
+  for (const [code, expected] of [["conflict", "CONFLICT"], ["resource-exhausted", "LIFECYCLE_BLOCKED"]] as const) {
+    const full = classify("com.example.pool", "lend", { detail: false, outcome: "not-executed", code });
+    assert.deepEqual([full.outcome, full.code, full.message], ["refused", expected, message], `${code} that did not run is a refusal with the endpoint's reason`);
+    assert.equal(classify("com.example.pool", "lend", { detail: false, code }).outcome, "unknown", `${code} without an outcome is not proof of refusal`);
+  }
 }
 
 // --- a contract read no instance answered says so, and names how to start what serves it ----------

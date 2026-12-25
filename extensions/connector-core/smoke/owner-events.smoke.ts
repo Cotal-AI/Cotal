@@ -34,7 +34,7 @@ function recordingEndpoint(): { ep: CotalEndpoint; touched: string[] } {
     publishEventPayload: async () => ack,
     channelHistoryPage: async () => ({ items: [{ id: "x" }] }),
     listEndpoints: async () => ({ unbound: true }),
-    describeService: async () => ({ endpoint: "e", owner: "o", caller: { owner: "o", actor: "a", uid: "u" }, responder: { instanceId: "i", epoch: 1 }, commands: new Map() }),
+    discoverService: async () => ({ endpoint: "e", owner: "o", caller: { owner: "o", actor: "a", uid: "u" }, responder: { instanceId: "i", epoch: 1 }, commands: new Map() }),
   };
   const ep = new Proxy({}, {
     get: (_target, name) => {
