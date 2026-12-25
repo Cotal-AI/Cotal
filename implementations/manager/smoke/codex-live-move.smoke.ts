@@ -69,7 +69,6 @@ const log = join(seatDir, "fake.log.jsonl");
 const endMark = join(seatDir, "end");
 const settingsHold = join(seatDir, "settings-hold");
 const settingsApplied = join(seatDir, "settings-applied");
-const observeF2 = process.env.COTAL_OBSERVE_PERMISSION_SWAP === "1";
 const ENTRY_ID = "smoke-live-move";
 
 for (const dir of [
@@ -110,6 +109,7 @@ const V5 = bumpPatch(V1, 4);
 const V6 = bumpPatch(V1, 5);
 const V7 = bumpPatch(V1, 6);
 const V8 = bumpPatch(V1, 7);
+const V9 = bumpPatch(V1, 8);
 
 const codexDistSrc = join(repo, "extensions", "connector-codex", "dist");
 const codexRequire = createRequire(join(repo, "extensions", "connector-codex", "package.json"));
@@ -250,6 +250,7 @@ const setV5Fail = await stageSeededSet(V5, { workerMode: "failing" });
 const setV6Symlink = await stageSeededSet(V6, { workerMode: "symlink" });
 const setV7Unseeded = await stageSeededSet(V7, { workerMode: "bundle", source: undefined });
 const setV8 = await stageSeededSet(V8, { workerMode: "bundle" });
+const setV9Fail = await stageSeededSet(V9, { workerMode: "failing" });
 const candidateManagerEntry = stageCandidateManager(V2);
 
 // Register the Codex connector from the real V1 seeded set so `standin` launches with a real seeded trust anchor.
@@ -646,6 +647,7 @@ try {
       "in-flight-native-command-latches-swap-until-settled",
       "integrity-refuses-tampered-toctou-or-redirected-target",
       "rollback-and-event-driven-retry-no-new-status-fields",
+      "permission-held-runtime-keeps-condition-through-upgrade-and-rollback",
     ]) {
       notReached(label, "setup or adoption control did not hold");
     }
@@ -875,7 +877,8 @@ try {
       );
     }
 
-    if (observeF2 && activeControl) {
+    // Cell 8: the host's runtime-local permission hold survives worker cutover and rollback.
+    if (activeControl) {
       writeFileSync(`${log}.die-permission`, "");
       const liveRow = rosterRow(mesh, seat);
       const command = liveRow ? await queueCommand(mesh, liveRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
@@ -884,33 +887,26 @@ try {
       const beforeVersionReply = await sendControl(activeControl, { op: "version" });
       const beforeVersion = typeof beforeVersionReply?.version === "string" ? beforeVersionReply.version : undefined;
       const swap = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
-      const marker = `held-swap-${randomUUID().slice(0, 8)}`;
-      const swapRow = rosterRow(mesh, seat);
-      if (swapRow) await mesh.peer.unicastAttributed(swapRow.card.id, marker);
       await wait(500);
       const sample500 = rosterRow(mesh, seat);
-      const sample500Delivered = (await pendingDmCount(mesh, seat)) === 0;
-      const sample500TurnStarted = countDelivered(marker) > 0;
-      let afterVersion: string | undefined;
-      await until(async () => {
-        const reply = await sendControl(activeControl, { op: "version" });
-        afterVersion = typeof reply?.version === "string" ? reply.version : undefined;
-        return afterVersion === V8;
-      }, 20_000);
+      const afterVersionReply = await sendControl(activeControl, { op: "version" });
+      const afterVersion = typeof afterVersionReply?.version === "string" ? afterVersionReply.version : undefined;
+      const rollback = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V9, workerSha256: setV9Fail.workerSha256 }, 25_000);
+      await wait(500);
+      const rollbackVersionReply = await sendControl(activeControl, { op: "version" });
+      const rollbackVersion = typeof rollbackVersionReply?.version === "string" ? rollbackVersionReply.version : undefined;
       const sampleFinal = rosterRow(mesh, seat);
-      const finalDelivered = (await pendingDmCount(mesh, seat)) === 0;
-      const finalTurnStarted = countDelivered(marker) > 0;
-      console.log(`OBS F2 ${JSON.stringify({ command: command.label, held, swapOk: swap?.ok === true, swapLatched: swap?.latched === true,
-        swapVersion: typeof swap?.version === "string" ? swap.version : "none",
-        beforeVersion: beforeVersion ?? "none", afterVersion: afterVersion ?? "none", targetVersion: V8,
-        beforeStatus: before?.status ?? "none", beforeHeldActivity: before?.activity === "permission recovery required",
-        beforeCondition: before?.condition?.code === "failed" && before.condition.source === "permission-write-unresolved",
-        sample500Status: sample500?.status ?? "none", sample500HeldActivity: sample500?.activity === "permission recovery required",
-        sample500Condition: sample500?.condition?.code === "failed" && sample500.condition.source === "permission-write-unresolved",
-        sample500Delivered, sample500TurnStarted,
-        finalStatus: sampleFinal?.status ?? "none", finalHeldActivity: sampleFinal?.activity === "permission recovery required",
-        finalCondition: sampleFinal?.condition?.code === "failed" && sampleFinal.condition.source === "permission-write-unresolved",
-        finalDelivered, finalTurnStarted })}`);
+      check("permission-held-runtime-keeps-condition-through-upgrade-and-rollback",
+        command.label === "queued" && held && swap?.ok === true && swap.latched !== true
+        && beforeVersion === V4 && swap.version === V8 && afterVersion === V8
+        && before?.status === "waiting" && before.activity === "permission recovery required"
+        && before.condition?.code === "failed" && before.condition.source === "permission-write-unresolved"
+        && sample500?.status === "waiting" && sample500.activity === "permission recovery required"
+        && sample500.condition?.code === "failed" && sample500.condition.source === "permission-write-unresolved"
+        && rollback?.ok === false && rollbackVersion === V8
+        && sampleFinal?.status === "waiting" && sampleFinal.activity === "permission recovery required"
+        && sampleFinal.condition?.code === "failed" && sampleFinal.condition.source === "permission-write-unresolved",
+        `held=${held} swapOk=${swap?.ok === true} latched=${swap?.latched === true} beforeVer=${beforeVersion ?? "none"} swapVer=${String(swap?.version ?? "none")} afterVer=${afterVersion ?? "none"} before=${before?.status ?? "none"}/${before?.condition?.source ?? "none"} sample500=${sample500?.status ?? "none"}/${sample500?.condition?.source ?? "none"} rolledBack=${rollback?.ok === false} rollbackVer=${rollbackVersion ?? "none"} final=${sampleFinal?.status ?? "none"}/${sampleFinal?.condition?.source ?? "none"}`);
     }
 
     await second.stopWithAgents();

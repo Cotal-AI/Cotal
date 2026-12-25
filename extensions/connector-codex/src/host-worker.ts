@@ -360,7 +360,11 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
       await agent.waitUntilAgentEndpoint(MESH_READY_TIMEOUT_MS);
       if (driver.model) await agent.setModel(driver.model, config.variant).catch(() => {});
       if (handoff) await events.reopenFromHandoff(handoff.events);
-      await presence.safeStatus(driver.busy ? "working" : "idle");
+      if (surface.isPermissionRecoveryHeld()) {
+        await presence.safeStatus("waiting", "permission recovery required", true);
+        await presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
+          message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
+      } else await presence.safeStatus(driver.busy ? "working" : "idle");
     },
     resumeAfterSwap(): void { turnLoop.resumeAfterSwap(); },
     async abortSwap(): Promise<void> { detachDriver(); await agent.suspendForHandoff().catch(() => {}); },
