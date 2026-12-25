@@ -254,10 +254,10 @@ try {
   });
   // The service checks the new sign-in too. When that ends first, a second approval would again leave a service behind if it is declined.
   // `late-smoke` is registered with another provider while the approval waits.
-  for (const { name, space, ends, code, message, checks } of [
+  for (const { name, space, ends, code, message, checks, remedy = "" } of [
     { name: "asks once, installs and checks the space", space: "signal-smoke", ends: false, code: "LIFECYCLE_BLOCKED", message: /could not confirm an answering Manager/, checks: true },
     { name: "asks once, also when the provider ends the new sign-in", space: "signal-smoke", ends: true, code: "AUTH_REQUIRED", message: /background service is installed and running.*no second approval was requested/, checks: false },
-    { name: "names the space's own provider when that turns out to be another one", space: "late-smoke", ends: false, code: "USAGE_INVALID", message: /^--idp does not match the space's pinned sign-in provider; nothing was registered$/, checks: false },
+    { name: "names the space's own provider when that turns out to be another one", space: "late-smoke", ends: false, code: "USAGE_INVALID", message: /^--idp does not match the space's pinned sign-in provider; nothing was registered$/, checks: false, remedy: url.replace("/api/auth", "/other/auth") },
   ]) {
     await cell(`setup of a space with no service ${name}`, async () => {
       const home = mkdtempSync(join(root, "installed-")), before = codeRequests, checked = spaceChecks;
@@ -279,6 +279,7 @@ try {
         assert.doesNotMatch(result.err, /already signed in/);
         assert.equal(error.code, code, result.out);
         assert.match(error.message, message, result.out);
+        assert.ok(`${error.remedy}`.includes(remedy), `the next step names the provider: ${result.out}`);
         assert.equal(spaceChecks > checked, checks, "the space's auth service is asked when the sign-in is usable there");
       } finally {
         approved = false; sessionEnded = false; startService = undefined;
