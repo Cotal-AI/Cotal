@@ -25,7 +25,7 @@ const assert: typeof import("node:assert/strict") = (await import("node:assert/s
 const { createServer } = await import("node:http");
 const { createRequire } = await import("node:module");
 const { createHash } = await import("node:crypto");
-const { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, chmodSync, symlinkSync } = await import("node:fs");
+const { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync, chmodSync, symlinkSync } = await import("node:fs");
 const { join, resolve } = await import("node:path");
 const { SignJWT, generateKeyPair, exportJWK, decodeJwt } = createRequire(new URL("../../auth/package.json", import.meta.url))("jose") as any;
 const { mintLifecycleUid, mintCreds, newIdentity, setupSpaceStreams, registry, standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, permissionsFor } = core;
@@ -65,6 +65,10 @@ writeFileSync(join(a.stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${ori
 const root = join(fx.dir, "participant"), controlRoot = join(fx.dir, "control"), otherRoot = join(fx.dir, "other-participant");
 const project = join(fx.dir, "project"), elsewhere = join(fx.dir, "elsewhere"), store = join(fx.dir, "native-store");
 for (const dir of [join(root, ".cotal", "agents"), controlRoot, join(otherRoot, ".cotal", "agents"), project, elsewhere, store]) mkdirSync(dir, { recursive: true });
+const openToAll = join(fx.dir, "open-to-all");
+mkdirSync(openToAll);
+chmodSync(openToAll, 0o777);
+chmodSync(project, 0o755);
 const cwd = realpathSync(project);
 const claudeFork = "claude_fork", claudeFresh = "claude_fresh";
 const hermesFork = "hermes_saved_fork";
@@ -133,11 +137,14 @@ const plain: import("@cotal-ai/core").Connector = { kind: "connector", name: "se
 const savedListing = (dir: string) => ({ supported: true as const, store: storeId, sessions: saved.filter((s) => s.cwd === dir).map(({ id, title, updatedAt, revision }) => ({ id, title, updatedAt, revision, state: "saved" as const })) });
 // It cannot read its store at launch, so the Manager hands it the captured bytes.
 let captureFailure = false;
-const captures: { id: string; store: string; revision: string; cwd: string }[] = [];
+const captures: { id: string; store: string; revision: string; cwd: string; folderRule: (string | undefined)[] }[] = [];
 const approvedLaunches: { resume?: string; snapshot?: string; store?: string; fromHandle?: true }[] = [];
 const approvedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-approved", requires: ["node"], supportsSnapshotFork: true,
-  sessions: { list: async ({ cwd: dir }) => savedListing(dir), capture: async ({ id, store, revision, cwd: dir }) => {
-    captures.push({ id, store, revision, cwd: dir });
+  sessions: { list: async ({ cwd: dir }) => savedListing(dir), capture: async ({ id, store, revision, cwd: dir, folderWriterGap }) => {
+    captures.push({ id, store, revision, cwd: dir, folderRule: [project, openToAll].map((folder) => {
+      const fd = openSync(folder, "r");
+      try { return folderWriterGap?.(fd); } finally { closeSync(fd); }
+    }) });
     if (captureFailure) throw new Error("fixture capture refusal");
     return new TextEncoder().encode(`snapshot of ${id} at ${revision}`);
   } },
@@ -149,11 +156,11 @@ const closedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name
   sessions: { list: async ({ cwd: dir }) => savedListing(dir) }, buildLaunch: (o) => childLaunch(o) };
 const namedSource: import("@cotal-ai/core").Connector = {
   ...approvedOnly, name: "sessions-named", supportsResume: true,
-  sessions: { ...approvedOnly.sessions!, async captureResume({ id, cwd: dir }) {
+  sessions: { ...approvedOnly.sessions!, async captureResume({ id, cwd: dir, folderWriterGap }) {
     const listing = savedListing(dir);
     const row = listing.sessions.find(s => s.id === id);
     if (!row) throw new Error("missing fixture source in private store");
-    const snapshot = await approvedOnly.sessions!.capture!({ id, cwd: dir, store: listing.store, revision: row.revision });
+    const snapshot = await approvedOnly.sessions!.capture!({ id, cwd: dir, folderWriterGap, store: listing.store, revision: row.revision });
     return { cwd: dir, store: listing.store, revision: row.revision, snapshot };
   } },
 };
@@ -413,8 +420,8 @@ try {
   };
   const capturedFork = await call(launcher, "spawn", { name: "capturer", cwd: project, events: false, resume: (await capturedRows())[0]?.handle ?? missing }, 60000);
   const capturedLaunch = approvedLaunches.at(-1);
-  cell("capture: redeeming a handle captures the listed row at its store and revision and hands the bytes to the launch",
-    capturedFork.kind === "answered" && JSON.stringify(captures.at(-1)) === JSON.stringify({ id: "native-session-alpha", store: storeId, revision: "rev-1", cwd }) &&
+  cell("capture: redeeming a handle captures the listed row at its store and revision, with the Manager's folder rule, and hands the bytes to the launch",
+    capturedFork.kind === "answered" && JSON.stringify(captures.at(-1)) === JSON.stringify({ id: "native-session-alpha", store: storeId, revision: "rev-1", cwd, folderRule: [undefined, "is writable by every local account"] }) &&
     capturedLaunch?.resume === "native-session-alpha" && capturedLaunch.store === storeId && capturedLaunch.snapshot === "snapshot of native-session-alpha at rev-1",
     { capturedFork, captures: captures.at(-1), capturedLaunch });
   const capturedSeat = await call(launcher, "inspect", { name: "capturer" });
@@ -547,8 +554,8 @@ try {
   if (nativeClaude) {
     const fixture = nativeClaude;
     const requests = fixture.requestCount();
-    const unsafe = await fixture.withGroupWritableProject(() => call(launcher, "harness-sessions", { agent: "claude", cwd }));
-    cell("Claude owner: a group-writable project does not offer a picker", unsafe.kind === "answered" && unsafe.data.sessions.supported === false);
+    const unsafe = await fixture.withWorldWritableProject(() => call(launcher, "harness-sessions", { agent: "claude", cwd }));
+    cell("Claude owner: a project every account can write does not offer a picker", unsafe.kind === "answered" && unsafe.data.sessions.supported === false);
     const listed = await call(launcher, "harness-sessions", { agent: "claude", cwd });
     const wrongFolder = await call(launcher, "harness-sessions", { agent: "claude", cwd: elsewhere });
     const rows = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];

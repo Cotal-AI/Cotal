@@ -38,6 +38,8 @@ export interface EffectHost {
   readonly options: RunOptions;
   readonly ceiling: number;
   effectCount: number;
+  /** The reason the host's `beforeEffect` policy gave. It holds for the rest of the activation. */
+  released?: string | undefined;
   readonly kindCounts: Map<EffectKind, number>;
 }
 
@@ -144,6 +146,20 @@ function countEffect(host: EffectHost, verdict: LookupVerdict, kind: EffectKind)
   if (count !== undefined) host.kindCounts.set(kind, count + 1);
 }
 
+/** The reason a host policy gives to release the run before `kind`, or undefined to go on. A policy that
+ *  throws, or answers anything else, gives one too: the fault is the host's, so it must neither let the
+ *  effect through nor reach the program as an error it could catch. */
+export function policyReason(policy: NonNullable<RunOptions["beforeEffect"]>, kind: EffectKind): string | undefined {
+  try {
+    const answer: unknown = policy(kind);
+    if (answer === undefined || typeof answer === "string") return answer;
+    Promise.resolve(answer).catch(() => {}); // a promise's own fault must not end the host process
+    return `the host's beforeEffect policy answered neither a reason nor undefined before \`${kind}\``;
+  } catch (e) {
+    return `the host's beforeEffect policy failed before \`${kind}\`: ${messageOf(e)}`;
+  }
+}
+
 /**
  * Admit one live dispatch: the checks it passes after every replay verdict has been served and
  * before its entry is begun. Every path that dispatches calls this, {@link enterStep} for an effect
@@ -164,9 +180,13 @@ function admitDispatch(host: EffectHost, frame: EffectFrame, verdict: LookupVerd
   // performed; inside the handler would mean settling a failure for work that really happened.
   // Replays are deliberately unaffected: replaying a recorded prefix performs nothing, and a run
   // that stopped mid-journal has to be able to walk back to where it stopped.
-  const stop = host.options.shouldStop?.();
+  const stop = host.released ?? host.options.shouldStop?.();
   if (stop !== undefined) {
     throw new RunReleased(stop);
+  }
+  if (host.options.beforeEffect !== undefined) {
+    host.released = policyReason(host.options.beforeEffect, kind);
+    if (host.released !== undefined) throw new RunReleased(host.released);
   }
 
   countEffect(host, verdict, kind);

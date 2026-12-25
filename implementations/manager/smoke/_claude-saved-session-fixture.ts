@@ -177,8 +177,8 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
         return dirs.every((names) => names.filter((name) => name.endsWith(".jsonl")).join() === `${source}.jsonl`)
           && await hash(sourcePath) === before && await hash(otherSourcePath) === before;
       },
-      async withGroupWritableProject<T>(run: () => Promise<T>): Promise<T> {
-        await chmod(project, 0o770);
+      async withWorldWritableProject<T>(run: () => Promise<T>): Promise<T> {
+        await chmod(project, 0o777);
         try { return await run(); }
         finally { await chmod(project, 0o700); }
       },

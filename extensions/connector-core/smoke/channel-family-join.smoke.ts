@@ -11,6 +11,7 @@
  *
  * Run: `pnpm smoke:channel-family:join`
  */
+import { declaredChannelAccess } from "@cotal-ai/core";
 import type { MeshAgent } from "../src/agent.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
 import type { AgentConfig } from "../src/config.js";
@@ -45,6 +46,7 @@ const calls: string[] = [];
 const agentFor = (result: JoinResult): MeshAgent =>
   ({
     connected: true,
+    settledChannelAccess: async () => declaredChannelAccess(cfg.allowSubscribe, cfg.allowPublish, "open"),
     joinChannel: async (channel: string) => {
       calls.push(channel);
       return result;

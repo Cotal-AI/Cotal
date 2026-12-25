@@ -20,10 +20,10 @@
  * the only shape that round-trips clean.
  */
 import { z } from "zod";
-import { isConcreteChannel } from "@cotal-ai/core";
 import {
   cotalToolSpecs,
   briefing,
+  defaultSendChannel,
   NO_TOOL_ARGS,
   type MeshAgent,
   type AgentConfig,
@@ -51,7 +51,7 @@ function toParameters(schema: CotalToolInput): TSchema {
 
 /** `<label> → <target>: <text>` for a send-tool call, so the operator SEES what the model is
  *  sending from inside the session (pi's default extension-tool rendering shows only the label). */
-function sendCallLine(name: string, config: AgentConfig, args: Record<string, unknown>): string {
+function sendCallLine(name: string, mesh: MeshAgent, args: Record<string, unknown>): string {
   // While the call's args are still streaming in, fields may be absent — render "…" rather
   // than a bogus concrete target; the settled frame paints the real one.
   const text = String(args.text ?? "");
@@ -60,11 +60,7 @@ function sendCallLine(name: string, config: AgentConfig, args: Record<string, un
   if (name === "cotal_anycast" && (args.seq !== undefined || args.cancel !== undefined))
     return `cotal_anycast → ${args.cancel === true ? "cancel" : "status of"} seq ${args.seq === undefined ? "…" : String(args.seq)}`;
   if (name === "cotal_anycast") return `cotal_anycast → @${String(args.role ?? "…")}: ${text}`;
-  // Same default the tool itself applies (first CONCRETE channel) — subscribe[0] may be a
-  // wildcard like `team.>`, which the message can never actually go to. On no channels there is no
-  // default and the send is refused, so render the absence rather than a channel nobody named.
-  // Strip a display `#` the model may have echoed back, as the tool's own normalization does.
-  const target = args.channel ?? config.subscribe.find(isConcreteChannel);
+  const target = args.channel ?? defaultSendChannel(mesh);
   if (target === undefined) return `cotal_send → (no channel): ${text}`;
   return `cotal_send → #${String(target).replace(/^#+/, "")}: ${text}`;
 }
@@ -89,7 +85,7 @@ export function registerCotalTools(pi: ExtensionAPI, mesh: MeshAgent, config: Ag
       parameters: toParameters(readonlyInbox ? NO_TOOL_ARGS : spec.schema),
       promptGuidelines: spec.name === "cotal_send" ? guidelines : undefined,
       renderCall: SEND_TOOLS.has(spec.name)
-        ? (args) => wrapped(sendCallLine(spec.name, config, (args ?? {}) as Record<string, unknown>).replace(/\s+/g, " "))
+        ? (args) => wrapped(sendCallLine(spec.name, mesh, (args ?? {}) as Record<string, unknown>).replace(/\s+/g, " "))
         : undefined,
       async execute(_id, params) {
         const args: Record<string, unknown> = readonlyInbox

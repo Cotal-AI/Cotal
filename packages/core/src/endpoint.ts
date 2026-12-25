@@ -22,18 +22,11 @@ import { type EpPrincipalCommandDef } from "./endpoint-serve.js";
 import { epPrincipalCall, type EpArgsFit } from "./endpoint-call.js";
 import type { EndpointReply } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
-import { issuedPermitsSubject } from "./issued-authority.js";
 import type { RegistryEndpointsInput, RegistryEndpointsOutput } from "./registry-contract.js";
 import { listRegistryEndpoints } from "./registry-client.js";
 import type { EpVerbTarget, EpAttributedReply } from "./endpoint-verbs.js";
-import { isJetStreamMissing } from "./jetstream-missing.js";
 import { assertValidName } from "./resolve.js";
-import {
-  JetStreamApiCodes,
-  type JetStreamManager,
-  type Consumer,
-} from "@nats-io/jetstream";
-import { type PushConsumer } from "@nats-io/jetstream";
+import type { JetStreamManager } from "@nats-io/jetstream";
 
 import type {
   AgentCard,
@@ -79,6 +72,8 @@ import { EndpointLiveness } from "./endpoint-liveness.js";
 import { EndpointCredentials } from "./endpoint-credentials.js";
 import { EndpointReconnect } from "./endpoint-reconnect.js";
 import { EndpointConnection } from "./endpoint-connection.js";
+import type { ChannelAccess } from "./endpoint-channel-access.js";
+export { declaredChannelAccess, type ChannelAccess } from "./endpoint-channel-access.js";
 import { EndpointProvisioning } from "./endpoint-provisioning.js";
 import { EndpointBootMemberships } from "./endpoint-boot-memberships.js";
 import type { EndpointParts } from "./endpoint-parts.js";
@@ -189,7 +184,7 @@ export class CotalEndpoint extends EventEmitter {
   }, this.parts);
   private readonly deliveryLease = new EndpointDeliveryLease(this.identity, this.conn, this.lifecycle, {
     notLiveMsg: () => this.notLiveMsg(),
-    deleteWatchConsumer: (iter) => this.deleteOwnConsumer(kvWatchConsumer(iter)),
+    deleteWatchConsumer: (iter) => this.connection.deleteOwnConsumer(kvWatchConsumer(iter)),
     recoverable: (error) => this.emitRecoverable(error),
     emit: (event, error) => this.emit(event, error),
   });
@@ -370,7 +365,6 @@ export class CotalEndpoint extends EventEmitter {
     emitRecoverable: (err) => this.emitRecoverable(err),
     emit: (event, ...args) => this.emit(event, ...args),
     listenerCount: (event) => this.listenerCount(event),
-    deleteOwnConsumer: (consumer) => this.deleteOwnConsumer(consumer),
   }, this.parts);
 
   /** The rebuild and retry pacing of this endpoint. Every dependency is read when it is used, so a field
@@ -955,7 +949,7 @@ export class CotalEndpoint extends EventEmitter {
     authed: () => this.authed,
     notLiveMsg: () => this.notLiveMsg(),
     armJoin: (channels) => this.positions.armJoin(channels),
-    watchConsumerDeleteDenied: (stream, name, owner) => this.watchConsumerDeleteDenied(stream, name, owner),
+    watchConsumerDeleteDenied: (stream, name, owner) => this.connection.watchConsumerDeleteDenied(stream, name, owner),
     deleteMembershipConsumer: (jsm, stream, name) => this.deleteMembershipConsumer(jsm, stream, name),
     emit: (event, ...args) => this.emit(event, ...args),
   }, this.parts);
@@ -1058,26 +1052,6 @@ export class CotalEndpoint extends EventEmitter {
    *  (or absent) surfaces as an `error` event and the dashboard keeps its last snapshot. */
   async watchMembership(onChange: (change: MembershipChange) => void, onClosed?: (err: Error) => void): Promise<{ stop(): Promise<void> }> {
     return this.subscriptions.watchMembership(onChange, onClosed);
-  }
-
-
-  /** Skip only a delete the authenticated connection's well-formed publish claims exclude.
-   *  This is request avoidance, not authority: the broker still enforces every request we send. */
-  private watchConsumerDeleteDenied(stream: string, name: string, owner: object | undefined): boolean {
-    const permission = owner && this.conn.watchDeletePermissions.get(owner)?.();
-    return Boolean(permission && !issuedPermitsSubject(permission, `$JS.API.CONSUMER.DELETE.${stream}.${name}`));
-  }
-
-  /** Delete one of this connection's own KV-watch consumers. A refused delete is the designed
-   *  outcome for a profile without a stream-wide CONSUMER.DELETE (#691): the broker reaps the
-   *  consumer at its inactive threshold. */
-  private async deleteOwnConsumer(consumer: Consumer | PushConsumer): Promise<void> {
-    const { stream_name, name } = await consumer.info(true);
-    if (this.watchConsumerDeleteDenied(stream_name, name, consumer)) return;
-    try { await consumer.delete(); }
-    catch (e) {
-      if (!isJetStreamMissing(e, JetStreamApiCodes.ConsumerNotFound) && !isPublishPermissionDenied(e)) throw e;
-    }
   }
 
   /** Delete one membership-watch consumer, swallowing ONLY already-gone and a refused delete. */
@@ -1922,6 +1896,11 @@ export class CotalEndpoint extends EventEmitter {
   /** The route admitted on the current connection, or undefined while it is unknown. */
   channelRoutingMode(): "legacy" | "isolated" | undefined {
     return this.connection.channelRoutingMode();
+  }
+
+  /** The latest channel access known to this endpoint, with its currency on the resident wire. */
+  channelAccess(): ChannelAccess {
+    return this.connection.channelAccess();
   }
 
   /** Save a position for recall on this isolated plugin channel only. */

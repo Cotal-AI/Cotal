@@ -117,6 +117,7 @@ export interface LogicPort {
     deliveryLeaseHolder(shard: number): Promise<string | undefined>;
     chatFrontier(): Promise<number>;
     channelRoutingMode(): "legacy" | "isolated" | undefined;
+    channelAccess(): import("@cotal-ai/core").ChannelAccess;
     channelFrontier(channel: string): Promise<number>;
     recallChannel(channel: string, sinceSeq: number): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }>;
     /** The broker's live message limit. Throws when not connected. */

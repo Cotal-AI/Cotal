@@ -11,5 +11,6 @@
 import { workerData } from "node:worker_threads";
 
 const { request, bridge } = workerData;
-bridge.port.postMessage(request.runId === "odd-bind" ? { kind: "bind-answer", bseq: 99 } : { kind: "hello" });
+const MESSAGES = { "odd-bind": { kind: "bind-answer", bseq: 99 }, "odd-kind": { kind: "before-effect", effectKind: { toString: null } } };
+bridge.port.postMessage(MESSAGES[request.runId] ?? { kind: "hello" });
 setInterval(() => {}, 1_000);
