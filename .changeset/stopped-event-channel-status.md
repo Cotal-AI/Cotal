@@ -8,4 +8,4 @@
 "@cotal-ai/pi": minor
 ---
 
-`cotal_connection_status` reports `eventChannelIssue` while the publisher of a conversation's activity is down: since when, and why, with a long reason cut at 300 characters. A publisher that could not be set up, and a structured Claude Code seat's, are not reported there yet. A saved event state that startup refuses stays in `connectionIssue`. Before, the status said `ready` with no sign of it. The Jcode connector log and the Codex `host.log` no longer grow without limit. At 1 MiB a log moves to the same name with `.1` added and a new one starts.
+`cotal_connection_status` reports `eventChannelIssue` when the session's event publisher has failed and has not finished recovering: when the failure was first seen, and the latest reason, cut at 300 characters. Before, the status said `ready` with no sign of it. The field is not a health check, so activity can still go unpublished without it. A structured Claude Code seat does not report it.

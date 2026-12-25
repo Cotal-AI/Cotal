@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HarnessError } from "@1jehuang/jcode-sdk";
@@ -127,36 +127,9 @@ try {
   const home = join(root, "home");
   mkdirSync(home, { mode: 0o700 });
   const log = installJcodeDiagnosticLog(home);
-  for (const line of ["diagnostic-log-canary", "second", "third"]) writeJcodeDiagnostic(`${line}\n`);
-  check("short diagnostics follow each other in the log", readFileSync(log, "utf8") === "diagnostic-log-canary\nsecond\nthird\n");
+  writeJcodeDiagnostic("diagnostic-log-canary\n");
   check("connector diagnostic log directory is owner-only", (statSync(join(home, "logs")).mode & 0o777) === 0o700);
   check("connector diagnostic log file is owner-only", (statSync(log).mode & 0o777) === 0o600);
-  {
-    const fill = (from: number, to: number, rest = "x".repeat(1_000)) => {
-      const stderr = process.stderr.write;
-      process.stderr.write = (() => true) as typeof process.stderr.write;
-      try { for (let i = from; i < to; i++) writeJcodeDiagnostic(`${i} ${rest}\n`); }
-      finally { process.stderr.write = stderr; }
-    };
-    const bounded = () => {
-      const sizes = readdirSync(join(home, "logs")).map((file) => statSync(join(home, "logs", file)).size);
-      return sizes.length === 2 && sizes.every((size) => size > 0 && size <= 1024 * 1024);
-    };
-    /** Whether the named log ends with line `last` and starts right after the file before it. */
-    const continuous = (last: number) => {
-      const now = readFileSync(log, "utf8").trimEnd().split("\n"), old = readFileSync(`${log}.1`, "utf8").trimEnd().split("\n");
-      return now.at(-1)?.startsWith(`${last} `) === true && parseInt(old.at(-1)!) + 1 === parseInt(now[0]!);
-    };
-    fill(0, 3000);
-    check("3 MB of diagnostics leave two files of at most 1 MiB", bounded());
-    check("the newest diagnostics are in the named log, and the file before it ends where it starts", continuous(2999));
-    fill(3000, 3002, "");
-    check("short diagnostics follow each other after a move too", readFileSync(log, "utf8").endsWith("\n3000 \n3001 \n"));
-    check("both log files are owner-only", [log, `${log}.1`].every((file) => (statSync(file).mode & 0o777) === 0o600));
-    renameSync(log, `${log}.1`); // what a move leaves when its new file could not be opened
-    fill(3002, 4100);
-    check("a move that could not open its new file is finished by a later line", bounded() && continuous(4099));
-  }
 
   if (process.platform === "win32") {
     check("connector diagnostic log symlink guard is unreachable on unsupported Windows", true);

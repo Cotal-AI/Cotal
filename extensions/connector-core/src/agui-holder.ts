@@ -103,6 +103,12 @@ export function eventPlaneStopped(opts: { log: (line: string) => void }): (e: Er
   };
 }
 
+/** What a failure says. A connector's start or source can reject with anything. */
+function reasonOf(failure: unknown): string {
+  try { return (failure instanceof Error && failure.message) || String(failure); }
+  catch { return "a failure without a description"; }
+}
+
 /**
  * Holds at most one {@link AguiEmitter} at a time, started on first adopt and re-established at
  * once after a failure.
@@ -132,9 +138,9 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
    * frame before reading anything new. The log reports the full cause once, then summarizes repeats.
    */
   private dead?: Error;
-  /** Since when the plane is down and what it is down for now. Set by the first failure and kept
-   *  across failed re-establishes, until one has gone through in full. */
-  private down?: { since: number; error: Error };
+  /** The first failure's time and the latest failure's text, kept until a re-establish has gone
+   *  through in full. */
+  private down?: { since: number; reason: string };
   /** The first adopt's context, kept so a re-establish starts the emitter as the first start did. */
   private startContext?: StartContext;
   /** True from a failure until a re-establish has gone through in full. A failure under it is the
@@ -198,11 +204,11 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
     return this.dead;
   }
 
-  /** Since when nothing is published here, and the latest failure. Unset while the plane is up and
-   *  once the holder is released. It stays set while a restart is being tried, when `failure` is
-   *  already clear. */
-  get outage(): { since: number; error: Error } | undefined {
-    return this.shut ? undefined : this.down;
+  /** A failure this holder has not finished recovering from: when it was first seen, and the latest
+   *  reason. It stays set while a restart is being tried, when `failure` is already clear, and a
+   *  frame can be published during that. Unset once the holder is released. */
+  get outage(): { since: number; reason: string } | undefined {
+    return this.shut || !this.down ? undefined : { ...this.down };
   }
 
   /** True once {@link close} has run. Distinct from {@link failure}: released, not broken. */
@@ -485,7 +491,7 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
     // the cause with a symptom.
     if (this.dead) return;
     this.dead = e;
-    this.down = { since: this.down?.since ?? Date.now(), error: e };
+    this.down = { since: this.down?.since ?? Date.now(), reason: reasonOf(e) };
     // Every terminal the dying emitter still held, and the last turn it had begun on the wire: the
     // terminals it had were handed to it when it was the live one, and the fresh emitter takes
     // them back. With no emitter (a fresh start that failed before it returned) what was carried

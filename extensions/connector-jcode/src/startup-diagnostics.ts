@@ -1,7 +1,6 @@
 import { HarnessError } from "@1jehuang/jcode-sdk";
-import { constants, lstatSync, mkdirSync, openSync } from "node:fs";
+import { constants, lstatSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { BoundedLog } from "@cotal-ai/connector-core";
 import { hardenPrivate } from "@cotal-ai/core";
 import { activeModelRoute, type RuntimeIdentity } from "./route-identity.js";
 
@@ -116,16 +115,17 @@ export class JcodeCursorStateUnreadable extends Error {
   }
 }
 
-let diagnosticLog: BoundedLog | undefined;
+let diagnosticLogFd: number | undefined;
+let diagnosticLogPath: string | undefined;
 
 /** The private connector log containing startup diagnostics for this seat. */
 export function jcodeDiagnosticLogPath(): string | undefined {
-  return diagnosticLog?.path;
+  return diagnosticLogPath;
 }
 
 /** Retain startup details privately without publishing provider or child bytes. */
 export function retainJcodeStartupError(error: unknown): void {
-  diagnosticLog?.append(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+  if (diagnosticLogFd !== undefined) writeSync(diagnosticLogFd, `${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
 }
 
 /** Start the per-seat connector diagnostic log before any private Jcode process is launched. */
@@ -142,20 +142,20 @@ export function installJcodeDiagnosticLog(home: string): string {
   hardenPrivate(logs, "dir");
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
   const path = join(logs, `connector-${timestamp}-${process.pid}.log`);
-  const fd = openSync(
+  diagnosticLogFd = openSync(
     path,
     constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
     0o600,
   );
   hardenPrivate(path, "file");
-  diagnosticLog = new BoundedLog(path, fd);
+  diagnosticLogPath = path;
   return path;
 }
 
 /** Write one connector-owned diagnostic to the terminal and the seat's private connector log. */
 export function writeJcodeDiagnostic(message: string): void {
   process.stderr.write(message);
-  diagnosticLog?.append(message);
+  if (diagnosticLogFd !== undefined) writeSync(diagnosticLogFd, message);
 }
 
 /** A bounded, connector-owned account of a provider refusal during the mandatory readiness turn.

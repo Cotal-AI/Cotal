@@ -57,8 +57,8 @@
     {
       "name": "all connector diagnostics stop being persisted per seat",
       "file": "extensions/connector-jcode/src/startup-diagnostics.ts",
-      "find": "  diagnosticLog?.append(message);",
-      "replace": "  void diagnosticLog;",
+      "find": "  if (diagnosticLogFd !== undefined) writeSync(diagnosticLogFd, message);",
+      "replace": "  void diagnosticLogFd;",
       "expectRed": "a successful join with no spawn --prompt names that outcome",
       "cell": "a successful join with no spawn --prompt names that outcome"
     },

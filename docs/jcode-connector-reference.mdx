@@ -114,8 +114,7 @@ name continues that fork. The source session is not changed and keeps running.
 
 Connector diagnostics are written both to the spawning terminal and to an owner-only
 `<private-home>/logs/connector-<timestamp>-<pid>.log`, so a failed launch remains inspectable after
-the manager's launch error scrolls away. At 1 MiB the log moves to the same name with `.1` added,
-over the one before it, and a new one starts. Public startup failures stay scrubbed to allow-listed
+the manager's launch error scrolls away. Public startup failures stay scrubbed to allow-listed
 codes rather than arbitrary Harness API messages.
 
 Credential mirroring is mandatory for managed Jcode seats: each launch atomically refreshes the

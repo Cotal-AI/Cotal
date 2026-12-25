@@ -203,12 +203,14 @@ check(
 );
 
 {
-  // The connector's own holder, down for two starts and then up again.
+  // The connector's own holder: two starts fail, the second with a plain string, and the third one's pump waits.
   const refusals = ["the subject tip moved " + "x".repeat(2_000), "the subject tip moved again"];
+  let pumping = false, finishPump = (): void => {};
+  const pumped = new Promise<void>((resolve) => { finishPump = resolve; });
   const channel = new AguiEmitterHolder<unknown>(async () => {
     const refusal = refusals[0];
-    if (refusal !== undefined) throw new Error(refusal);
-    return { stopped: false, waitingTerminals: 0, openRunId: undefined, pump: async () => {}, seedLastTurn() {} } as unknown as AguiEmitter<unknown>;
+    if (refusal !== undefined) throw refusals.length === 2 ? new Error(refusal) : refusal;
+    return { stopped: false, waitingTerminals: 0, openRunId: undefined, pump: () => { pumping = true; return pumped; }, seedLastTurn() {} } as unknown as AguiEmitter<unknown>;
   }, { onError: () => {}, sourceEnd: async () => "0", retryMs: 50 });
   agent.eventHolder = channel;
   const before = await status();
@@ -216,16 +218,22 @@ check(
   const from = Date.now();
   channel.adopt("/transcript");
   await channel.settled();
+  const seenBy = Date.now();
   const down = await status();
   const issue = down.eventChannelIssue as { since?: string; reason?: string } | undefined;
-  check("a stopped event channel is reported with its start and a reason marked as cut at 300 characters while the mesh stays ready",
-    down.state === "ready" && Date.parse(issue?.since ?? "") >= from && issue?.reason === `${refusals[0]!.slice(0, 300)}…`, down);
+  const since = Date.parse(issue?.since ?? "");
+  check("a failed event publisher is reported with the time of the failure and a reason marked as cut at 300 characters while the mesh stays ready",
+    down.state === "ready" && since >= from && since <= seenBy && issue?.reason === `${refusals[0]!.slice(0, 300)}…`, down);
   refusals.shift();
   const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise((r) => setTimeout(r, 10)); };
-  await until(() => channel.outage?.error.message === refusals[0]);
+  await until(() => channel.outage?.reason === refusals[0]);
   const still = (await status()).eventChannelIssue as { since?: string; reason?: string } | undefined;
   check("a failed restore keeps the start and reports the latest reason", still?.since === issue?.since && still?.reason === refusals[0], still);
   refusals.shift();
+  await until(() => pumping);
+  const recovering = (await status()).eventChannelIssue as { since?: string; reason?: string } | undefined;
+  check("while the restart is still catching up, the issue stays with its first time", pumping && recovering?.since === issue?.since && recovering?.reason === "the subject tip moved again", recovering);
+  finishPump();
   await until(() => channel.outage === undefined);
   const restored = await status();
   check("a restored event channel is no longer reported", channel.running && !("eventChannelIssue" in restored), restored);
@@ -384,7 +392,7 @@ check(
 
 await Promise.all([client.close(), server.close()]);
 
-const EXPECTED_CELLS = 31;
+const EXPECTED_CELLS = 32;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);

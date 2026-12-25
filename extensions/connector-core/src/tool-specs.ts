@@ -489,13 +489,11 @@ export function cotalToolSpecs(
         "the local receive time of the oldest of those, and how long that queue has gone without " +
         "committing anything, so a seat that cannot be steered can say so. Also reports " +
         "`connectorVersion`, the version of the connector this session runs. In Claude Code, `commandIssue` " +
-        "explains a confirmed plugin version mismatch even when the mesh is ready. `eventChannelIssue` says since " +
-        "when and why the publisher of this conversation's activity is down, so people who follow it see nothing " +
-        "new. A reason longer than 300 characters is cut there and ends in `…`. Messages still arrive, and the " +
-        "connector keeps trying to restore it. Without the field, activity can still go unpublished: a publisher " +
-        "that could not be set up is not reported there, nor is a structured Claude Code seat's. When startup refuses " +
-        "the saved event state, `connectionIssue` says so. Read-only and local: it reads this session's MeshAgent directly " +
-        "and does not call the manager or the broker.",
+        "explains a confirmed plugin version mismatch even when the mesh is ready. `eventChannelIssue` is a failure " +
+        "this session's event publisher reported and has not finished recovering from: `since` is when it was first " +
+        "seen, and `reason` is the latest one, cut at 300 characters with `…` at the end. It is not a health check: " +
+        "without it, activity can still go unpublished. Read-only and local: it " +
+        "reads this session's MeshAgent directly and does not call the manager or the broker.",
       run(agent) {
         const state = agent.connectionState;
         const issue = agent.connectionIssue;
@@ -562,7 +560,7 @@ export function cotalToolSpecs(
               ...(agent.channelDeliveryIssue ? { channelDeliveryIssue: agent.channelDeliveryIssue } : {}),
               ...issueField,
               ...presenceField,
-              ...(outage ? { eventChannelIssue: { since: new Date(outage.since).toISOString(), reason: outage.error.message.replace(/^(.{300}).+$/su, "$1…") } } : {}),
+              ...(outage ? { eventChannelIssue: { since: new Date(outage.since).toISOString(), reason: outage.reason.replace(/^(.{300}).+$/su, "$1…") } } : {}),
               ...(lastDrainedAt !== undefined ? { lastDrainedAt: new Date(lastDrainedAt).toISOString() } : {}),
               ...(lastAutomaticAt !== undefined ? { lastAutomaticDrainedAt: new Date(lastAutomaticAt).toISOString() } : {}),
               ...(lastHeadAt !== undefined ? { lastAutomaticHeadDrainedAt: new Date(lastHeadAt).toISOString() } : {}),
