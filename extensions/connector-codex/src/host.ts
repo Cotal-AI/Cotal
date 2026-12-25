@@ -170,6 +170,7 @@ export async function runCodexHost(): Promise<void> {
   let swapCoordinator: ReturnType<typeof createCodexSwapCoordinator> | undefined;
   let ready = false;
   let permissionRecoveryHeld = false;
+  const permissionRecoveryListeners = new Set<(held: boolean) => void>();
   let shuttingDown = false;
   let establishedThread: string | undefined;
   let checkpointedThread: string | undefined;
@@ -263,6 +264,10 @@ export async function runCodexHost(): Promise<void> {
     isStopping: () => shuttingDown,
     isReady: () => ready,
     isPermissionRecoveryHeld: () => permissionRecoveryHeld,
+    watchPermissionRecoveryHeld: (listener) => {
+      permissionRecoveryListeners.add(listener);
+      return () => permissionRecoveryListeners.delete(listener);
+    },
     setReady: (value: boolean) => { ready = value; },
     getCheckpointedThread: () => checkpointedThread,
     setCheckpointedThread: (threadId) => { checkpointedThread = threadId; },
@@ -300,6 +305,7 @@ export async function runCodexHost(): Promise<void> {
     ready = false;
     const unansweredSettings = driver.unansweredPermissionSettings;
     permissionRecoveryHeld = driver.hasUnansweredPermissionWrite;
+    for (const listener of permissionRecoveryListeners) listener(permissionRecoveryHeld);
     if (permissionRecoveryHeld) driver.fencePermissionRecovery();
     activeWorker.onAppServerClosed(code);
     if (permissionRecoveryHeld) {

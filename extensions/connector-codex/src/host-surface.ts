@@ -46,6 +46,7 @@ export interface CodexSupervisorSurface {
   isStopping(): boolean;
   isReady(): boolean;
   isPermissionRecoveryHeld?(): boolean;
+  watchPermissionRecoveryHeld?(listener: (held: boolean) => void): () => void;
   setReady(value: boolean): void;
   getCheckpointedThread(): string | undefined;
   setCheckpointedThread(threadId: string | undefined): void;
