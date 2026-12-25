@@ -63,25 +63,20 @@ function spaceProviders(home: string) {
 }
 
 /** The account each space belongs to, for the space list and for a removal scoped to one account. */
-function spaceAccounts(home: string, saved: Saved, providers = spaceProviders) {
+function spaceAccounts(home: string, saved: Saved) {
   const { entries, unusable } = readMeshRegistry(), registered = new Map(entries.map(entry => [entry.space, entry]));
-  const providerFor = providers(home);
+  // Only a space to list, or a registration that can't be read, needs the accounts saved here.
+  let providerFor = unusable.length > 0 ? spaceProviders(home) : undefined;
   return { registered, provider: (space: string): string | null => {
     const entry = registered.get(space);
     // A file that can't be read may be this space's own registration, and may name another account than the saved record.
-    return !entry && unusable.length > 0 ? null : providerFor(saved.spaces[space], entry);
+    return !entry && unusable.length > 0 ? null : (providerFor ??= spaceProviders(home))(saved.spaces[space], entry);
   } };
-}
-
-/** A row names no account while the accounts saved here cannot be read. */
-function rowProviders(home: string): ReturnType<typeof spaceProviders> {
-  try { return spaceProviders(home); }
-  catch { return () => null; }
 }
 
 function reconciledSpaceRows(home: string, saved: Saved, desired: Set<string>, connectedHere: (space: string) => boolean,
   spaceView: (space: string, desired: boolean) => AccountComputerStatus["spaces"][number]): AccountComputerStatus["spaces"] {
-  const { registered, provider } = spaceAccounts(home, saved, rowProviders);
+  const { registered, provider } = spaceAccounts(home, saved);
   const spaces = new Set([...desired, ...Object.keys(saved.spaces), ...[...registered.keys()].filter(connectedHere)]);
   return [...spaces].map(space => ({ ...spaceView(space, desired.has(space)), provider: provider(space) }));
 }
@@ -379,20 +374,10 @@ function hostedObserved(host: string | undefined, service: string, managerOnly: 
   return host === "starting" || host === "restarting" ? "starting" : service;
 }
 
-/** The saved sign-in that a local removal of this space must match. */
-function ownerSession(home: string, prior: ManagedSpace | undefined): string | undefined {
+function locallyRemovedSpace(home: string, space: string, prior: ManagedSpace | undefined): boolean {
   const owner = prior && knownMachineAccounts(home).find(account => account.ownerKey === prior.owner);
   const login = owner && loadIdpSession(home, owner.idpUrl);
-  return owner && login?.sub ? managerLogin(owner.idpUrl, login.sub, login.token).session : undefined;
-}
-
-/** A row matches no sign-in while the accounts saved here cannot be read. */
-function rowSession(home: string, prior: ManagedSpace | undefined): string | undefined {
-  try { return ownerSession(home, prior); }
-  catch { return undefined; }
-}
-
-function locallyRemovedSpace(home: string, space: string, prior: ManagedSpace | undefined, session: string | undefined): boolean {
+  const session = owner && login?.sub ? managerLogin(owner.idpUrl, login.sub, login.token).session : undefined;
   return (prior && withdrawn(home, space, prior.owner, prior.id, prior.revision, session)) || prior?.removedAt !== undefined;
 }
 
@@ -528,7 +513,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     const state = saved.spaces[space];
     const hosting = managers.status(space).hostingIntent === true;
     const desired = wanted(space);
-    const withdrawn = canFinishSpaceWithdrawal(hosting, desired, !hosting && desired && locallyRemovedSpace(home, space, state, ownerSession(home, state)));
+    const withdrawn = canFinishSpaceWithdrawal(hosting, desired, !hosting && desired && locallyRemovedSpace(home, space, state));
     if (withdrawnOnly && !withdrawn) throw new Error(hosting ? "This computer is set to host the space again."
       : WITHDRAWAL_NEEDED);
     if (state?.removalAttempt && withdrawn && finishableRemoval(home, space, state.removalAttempt)) {
@@ -549,7 +534,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   };
   const spaceView = (space: string, desired: boolean) => {
     const prior = saved.spaces[space];
-    const removed = locallyRemovedSpace(home, space, prior, rowSession(home, prior)), managerOnlyHere = managerOnly.has(space);
+    const removed = locallyRemovedSpace(home, space, prior), managerOnlyHere = managerOnly.has(space);
     const hosted = removed ? undefined : managers.status(space), service = services.status(space).state;
     // An answering Manager lets the account launch here; one that lost its connection names why.
     const statusScopeRefused = isManagerStatusScopeRefused(hosted);

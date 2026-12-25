@@ -2071,9 +2071,10 @@ The daemon leaves it unchanged. `spaces --refresh` preserves the same cache diag
 step instead of reporting a generic spaces failure. Signing in again cannot repair a damaged cache.
 The sign-in cache check includes provider keys and session records, not only the file's JSON shape.
 
-The background service keeps running while one of these files is unreadable. `cotal daemon status` says
-that the saved accounts could not be read, the service log names the file, and changes from the
-accounts wait. The service reads the files again every five seconds and goes on once they are readable.
+The background service keeps running while one of these files is unreadable. It reads the files
+again every few seconds and goes on once they are readable. Until then changes from your accounts
+don't reach this computer, and `cotal daemon status` is refused with the name of the file. On a
+computer with no space to list, the status answers and its account message names the file.
 
 `connect-check` asks the running daemon whether it could register with a space as its own service.
 If the selected daemon is stopped, the refusal gives a foreground startup command that keeps the

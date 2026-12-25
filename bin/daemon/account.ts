@@ -2,7 +2,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { measureComputerVitals, type ComputerVitals } from "@cotal-ai/manager/vitals";
 import { defaultComputerName, readComputerName, saveComputerName } from "./computer-name.js";
-import { codeSpan, findMesh, oneLine } from "@cotal-ai/workspace";
+import { codeSpan, findMesh, isCommandFailure, oneLine } from "@cotal-ai/workspace";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { daemonCommandCopy } from "./guidance.js";
 import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountReadFailure, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, writeAccountSpaceIntent, type AccountCloud, type AccountCloudReason, type AccountRead, type AccountReadFailure } from "./account-retry.js";
@@ -16,7 +16,6 @@ import type { AccountScope, CloudRepair } from "./cloud-repair.js";
 
 const ACCOUNT_POLL_MS = 5_000;
 const COMPUTER_RECORD_UNAVAILABLE = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
-const SAVED_ACCOUNTS_UNAVAILABLE = "Cotal couldn't read the accounts saved on this computer, so changes from them don't reach it. The service log names the file.";
 type AccountContext = { state: AccountComputerStatus; recordError?: string; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentName?: string; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud; reading?: AccountRead };
 
 function readSignedOutIdp(home: string): string | undefined {
@@ -159,39 +158,43 @@ function accountScope(contexts: ReadonlyMap<string, AccountContext>, reconciler:
   return { spaces: new Set(held.keys()), ...(idpUrl ? { idpUrl } : {}), spaceId: slug => held.get(slug) };
 }
 
-/** Words the note beside a retry. Spaces that cannot be read must not end the retry itself. */
+/** Words the note beside a retry. A list of spaces that cannot be read must not end the retry itself. */
 function agentsRunning(reconciler: ReturnType<typeof createAccountReconciler>): boolean {
   try { return reconciler.view().some(row => row.observed === "connected"); }
   catch { return false; }
 }
 
-/** Every followed account, with the spaces of each. While the saved accounts cannot be read, the
- *  status says so and shows no Cloud retry. It still answers, because signing out here needs it. */
-function accountStatus(contexts: ReadonlyMap<string, AccountContext>, state: AccountComputerStatus, reconciler: ReturnType<typeof createAccountReconciler>, failure: Error | undefined): AccountComputerStatus {
-  const unread = failure ? { message: SAVED_ACCOUNTS_UNAVAILABLE, cloud: undefined } : {};
-  const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
-  return { ...(ordered[0]?.state ?? state), ...unread, accounts: distinctComputers(ordered).map(context => ({ ...context.state, ...unread, spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: failure ? undefined : context.state.cloud, reason: context.state.reason })), spaces: reconciler.view() };
-}
-
-/** Reads the accounts saved on this computer and keeps why the last read failed. The poll reads them
- *  again every few seconds, and each account keeps its state until they are readable. */
+/** Reads the accounts saved on this computer and keeps which file the last read failed on. */
 function savedAccountsReader(home: string, log: (line: string) => void) {
   const reader = {
-    failure: undefined as Error | undefined,
+    failure: undefined as string | undefined,
     read() {
       try {
         const accounts = signedInMachineAccounts(home);
         reader.failure = undefined;
         return accounts;
       } catch (error) {
-        const failure = error instanceof Error ? error : new Error(String(error));
-        if (reader.failure?.message !== failure.message) log(`daemon: saved accounts unavailable: ${oneLine(failure.message)}`);
+        const target = isCommandFailure(error) ? error.target as { path?: string } | undefined : undefined;
+        const failure = oneLine(target?.path ?? (error instanceof Error ? error.message : String(error)));
+        if (failure !== reader.failure) log(`daemon: saved accounts unavailable: ${failure}`);
         reader.failure = failure;
-        throw failure;
+        throw error;
       }
+    },
+    unreadable() {
+      try { reader.read(); return false; }
+      catch { return true; }
     },
   };
   return reader;
+}
+
+/** Every followed account, with the spaces of each. Listing a space needs the saved accounts, so while
+ *  they cannot be read this throws. A computer with no space to list gets a status that names the file. */
+function accountStatus(contexts: ReadonlyMap<string, AccountContext>, state: AccountComputerStatus, reconciler: ReturnType<typeof createAccountReconciler>, savedAccounts: ReturnType<typeof savedAccountsReader>): AccountComputerStatus {
+  const unread = savedAccounts.unreadable() ? { message: `Cotal couldn't read ${savedAccounts.failure}, so changes from the accounts saved on this computer don't reach it.` } : {};
+  const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
+  return { ...(ordered[0]?.state ?? state), ...unread, accounts: distinctComputers(ordered).map(context => ({ ...context.state, ...unread, spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })), spaces: reconciler.view() };
 }
 
 /** Poll account intent without interpreting transport failure as an empty desired set. `repair`
@@ -284,6 +287,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { reconciler.accountHealth(account.ownerKey, !polled.transient && context.state.mode !== "sign-in-required"); }).catch((error: unknown) => {
         if (context.abort.signal.aborted || abort.signal.aborted) return;
         if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }
+        if (savedAccounts.unreadable()) return; // A check that fails with these files says nothing about Cloud.
         reconciler.accountHealth(account.ownerKey, false);
         if (error instanceof Error && error.message.startsWith("invalid computer")) {
           finishRetry(context);
@@ -367,7 +371,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       }
       if (timer) clearTimeout(timer); state = signedOutState(); notify(); run();
     },
-    status: (): AccountComputerStatus => accountStatus(contexts, state, reconciler, savedAccounts.failure),
+    status: (): AccountComputerStatus => accountStatus(contexts, state, reconciler, savedAccounts),
     async close() { stopped = true; if (timer) clearTimeout(timer); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
   };
 }

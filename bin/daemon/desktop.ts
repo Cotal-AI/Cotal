@@ -628,11 +628,13 @@ async function desktopLogout(
     }
     throw mapped;
   }
-  if (!status.ok) return { ...status, event: "result" };
-  if (!desktopProtocolMatches(status.result, version)) {
+  // A damaged file of saved sign-ins also refuses the status. The service that answered the review of a
+  // sign-out on this computer only can still finish it.
+  if (!status.ok && !(req.localOnly && req.reviewed)) return { ...status, event: "result" };
+  if (status.ok && !desktopProtocolMatches(status.result, version)) {
     return { v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } };
   }
-  const reply = await exchangeDesktopRequest(client, req, status.result.logoutCleanupProgress ? onConversationCleanup : undefined);
+  const reply = await exchangeDesktopRequest(client, req, status.ok && status.result.logoutCleanupProgress ? onConversationCleanup : undefined);
   if (!reply.ok) {
     if ((req.reviewed && ["UNKNOWN_OP", "UNKNOWN_FIELD"].includes(reply.error.code)) || unsupportedDesktopRequest(reply.error.code)) return desktopUnsupported();
     return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
