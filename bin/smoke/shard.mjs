@@ -263,7 +263,7 @@ function finishKeepGoing() {
   }
   console.error(`\n✗ ${mode}: ${failures.length} suite(s) FAILED (every started suite ran to its end):`);
   for (const { cmd, reason } of failures) console.error(`  ${cmd} (${reason})`);
-  console.error(`  totals: ${totals}`);
+  console.error(`  totals: ${totals}${listNote}`);
   if (process.env.GITHUB_ACTIONS === "true") {
     const message = `${failures.length} suite(s) failed; ${totals}`.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
     console.log(`::error title=smoke shard ${shard}/${count} keep-going failed::${message}`);
@@ -368,11 +368,11 @@ async function main() {
   if (offline) {
     console.log(
       `\n✓ smoke:ci OFFLINE shard ${shard}/${count} passed (${planned.length} of ${all.length} smokes, ${totalCells} cells${skips}; ` +
-        `${excluded.length} live-shaped suite(s) excluded)`,
+        `${excluded.length} live-shaped suite(s) excluded)${listNote}`,
     );
   } else {
     const policySkips = mutationExcluded.length ? `; ${mutationExcluded.length} mutation suite(s) excluded by policy` : "";
-    console.log(`\n✓ smoke:ci shard ${shard}/${count} passed (${planned.length} smokes, ${totalCells} cells${skips}${policySkips})`);
+    console.log(`\n✓ smoke:ci shard ${shard}/${count} passed (${planned.length} smokes, ${totalCells} cells${skips}${policySkips})${listNote}`);
   }
   for (const { cmd, reason } of skipped) console.log(`  skipped ${cmd} (${reason})`);
 }

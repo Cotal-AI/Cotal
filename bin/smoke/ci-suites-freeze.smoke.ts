@@ -91,20 +91,26 @@ check(
 
 const COMMITTED_LIST_CELL = "the committed frozen list added no suite names versus base";
 const zero = "0000000000000000000000000000000000000000";
-const base = process.env.BASE;
+const git = (...args: string[]): string => execFileSync("git", ["--no-replace-objects", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 const head = process.env.HEAD;
+let base = process.env.BASE;
+if (head && base !== undefined) {
+  // A push that creates the branch names no commit before it, and one that rewrites it can name a commit this checkout
+  // does not have. Both are compared with the first parent.
+  try { if (!base || base === zero) throw new Error("no commit"); git("cat-file", "-e", `${base}^{commit}`); }
+  catch {
+    try { base = git("rev-parse", "--verify", `${head}^1`).trim(); console.log(`  .. BASE names no commit here, so the list is compared with the first parent ${base}`); }
+    catch { /* no first parent either, so the cell below is red */ }
+  }
+}
 if (!base || !head || base === zero || head === zero) {
   check(
     COMMITTED_LIST_CELL,
     false,
-    "BASE and HEAD were unset, so the committed frozen list was not compared",
+    "BASE and HEAD name no two commits, so the committed frozen list was not compared",
   );
 } else {
-  const show = (sha: string): string =>
-    execFileSync("git", ["--no-replace-objects", "show", `${sha}:bin/smoke/ci-suites.txt`], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+  const show = (sha: string): string => git("show", `${sha}:bin/smoke/ci-suites.txt`);
   let live: string[] | string;
   try {
     live = addedLegacySuites(show(base), show(head), `ci-suites.txt@${base}`, `ci-suites.txt@${head}`);
