@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { AGENT_ENDPOINT, CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, EpEnvelopeError, mintCreds, mintLifecycleUid, newIdentity, parsePrincipalKey, provisionAgent, setupSpaceStreams, type AgentHandle, type ControlReply, type EndpointReply, type EpPrincipal, type Runtime, type SpaceAuth } from "@cotal-ai/core";
+import { AGENT_ENDPOINT, CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, EpEnvelopeError, lifecycleBlockedFrom, mintCreds, mintLifecycleUid, newIdentity, parsePrincipalKey, provisionAgent, setupSpaceStreams, type AgentHandle, type ControlReply, type EndpointReply, type EpPrincipal, type Runtime, type SpaceAuth } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
@@ -390,16 +390,21 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
     const stopAccepted = observed(`${label}: deliberate stop was accepted`, stopped === undefined ? undefined : stopped.ok,
       { stopOk: stopped?.ok ?? false, code: stopped?.code ?? (stopped?.ok ? "ok" : "none") });
     let restart: Awaited<ReturnType<Manager["startAgent"]>> | undefined;
-    let exitProved = false, slotRemoved = false;
+    let exitProved = false, slotRemoved = false, restartTries = 0;
     if (stopAccepted === true) {
       exitProved = beforeHandle?.waitForExit ? await Promise.race([
         beforeHandle.waitForExit().then(() => true, () => false),
         wait(40_000).then(() => false),
       ]) : false;
       slotRemoved = exitProved && await until(() => !privateManager(manager).agents.has(seat), 40_000);
-      if (slotRemoved) restart = await manager.startAgent({ name: seat, agent: "codex", events: false,
+      if (slotRemoved) for (const end = Date.now() + 40_000; Date.now() < end; await wait(100)) {
+        restartTries++;
+        restart = await manager.startAgent({ name: seat, agent: "codex", events: false,
           fixedOptions: { "approval-policy": ["never", "on-request"] },
           ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) });
+        const blocked = lifecycleBlockedFrom(restart);
+        if (restart.ok || blocked?.blockedOp !== "retirement" || blocked.remedy !== "retry") break;
+      }
     }
     const relaunched = restart?.ok === true
       && await until(() => {
@@ -411,8 +416,10 @@ async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void
     if (relaunched && freshRow) await mesh.peer.unicastAttributed(freshRow.card.id, freshMarker);
     const worked = relaunched && await until(() => received().some((launch) => markedTurns(launch, freshMarker).length === 1), 20_000);
     const freshRuntime = freshRow?.runtime?.id;
+    const restartBlocked = restart ? lifecycleBlockedFrom(restart) : undefined;
     const relaunchedObserved = observed(`${label}: relaunch came up on a changed runtime`, stopAccepted === true ? relaunched : undefined,
-      { restartOk: restart?.ok ?? false, code: restart?.code ?? (restart?.ok ? "ok" : "not-reached"),
+      { restartOk: restart?.ok ?? false, code: restart === undefined ? "not-reached" : restart.code ?? (restart.ok ? "ok" : "no-code"),
+        blockedOp: restartBlocked?.blockedOp ?? "none", remedy: restartBlocked?.remedy ?? "none", restartTries,
         exitProved, slotRemoved, runtimeDefined: freshRuntime !== undefined,
         runtimeChanged: beforeRuntime !== undefined && freshRuntime !== undefined && freshRuntime !== beforeRuntime });
     observed(`${label}: relaunched runtime ran a fresh turn`, relaunchedObserved === true ? worked : undefined,
