@@ -10,7 +10,7 @@
  * the receipt's unchanged source and the job registered from it. A name alone is never a claim.
  * On Linux, require linger so the service survives logout and leave it enabled at removal.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, posix } from "node:path";
 import { homedir } from "node:os";
@@ -21,6 +21,7 @@ export { linuxAutostartUnverified, linuxAutostartWarning } from "./install-linux
 import { checkWindowsRecordedUnit } from "./ownership-win32.js";
 import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
 import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartToken, writeSecretFileAtomic } from "@cotal-ai/core";
 import { codeSpan, CommandFailure, executionIdentity, homeCotalDir, isCommandFailure, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "./install-cli-helpers.js";
@@ -315,7 +316,6 @@ interface InstallResult extends InstallPlan {
   readonly lingerEnabled?: boolean;
   readonly omittedRelativePathEntries?: readonly string[];
   readonly state: "installed";
-  readonly created?: true; // This run wrote the service. Absent for one that was already there, recovered or taken over.
 }
 
 /**
@@ -360,7 +360,7 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
     if (!await takeOverLeftover(paths, service, plan, receipt)) installNativeSource(paths, service, plan, receipt);
     clearPersonStop(paths);
     const { mechanism, unit, unitPath, sha256, user, restart, wantedBy } = plan;
-    return { mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed", ...(plan.leftover?.same ? {} : { created: true }) };
+    return { mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed" };
   }
   const plan = planInstallRead(paths, daemonHome, held);
   if (plan.alreadyInstalled) return { ...plan, lingerEnabled: plan.lingerAlready, ...omitted, state: "installed" };
@@ -396,7 +396,7 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
   submitSystemdUnitRegistration("enable", rendered.unit);
   submitSystemdUnitControl("start", rendered.unit);
   clearPersonStop(paths);
-  return { ...plan, lingerEnabled: true, ...omitted, state: "installed", created: true };
+  return { ...plan, lingerEnabled: true, ...omitted, state: "installed" };
 }
 
 /** Plan from verified removal evidence without making a native change. */
