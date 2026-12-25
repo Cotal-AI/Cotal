@@ -59,6 +59,7 @@ const navigation = [
       'integrations',
       'integration-github',
       'integration-linear',
+      'integration-floo',
       'endpoints',
     ].map(name => page(`docs/${name}.mdx`))),
     group('Workspace', [
