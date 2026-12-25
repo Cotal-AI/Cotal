@@ -1257,8 +1257,9 @@ export class SeatStart {
       }
       // A once seat whose connector needs a confirmed startup is served only on that outcome. Any
       // other ends it like a seat that never joined: stopped before the failed terminal, and its
-      // task, never served, cancelled with the verdict.
-      if (onceTask && connector.onceNeedsConfirmed !== undefined) {
+      // task, never served, cancelled with the verdict. A headless seat draws no startup screen: it
+      // takes its turns itself and joins only once its harness answers, so its presence is the proof.
+      if (onceTask && !managed.handle.headless && connector.onceNeedsConfirmed !== undefined) {
         const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
         if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
         if (startup !== "confirmed") {
@@ -1270,7 +1271,7 @@ export class SeatStart {
           return { ok: false, error };
         }
       }
-      if (!onceTask && (connector.idleWakeNeedsConfirmed ?? connector.idleWakeProofRequired) !== undefined && runtime.reportsStartupOutcome) {
+      if (!onceTask && !managed.handle.headless && (connector.idleWakeNeedsConfirmed ?? connector.idleWakeProofRequired) !== undefined && runtime.reportsStartupOutcome) {
         const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
         if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
         if (startup === "failed" || startup === "exited") {
@@ -1323,7 +1324,7 @@ export class SeatStart {
       // "no role", so dropping the key preserves the reply (surfaced by readiness:live).
       // A host that granted other channels than this spawn asked for: the receipt carries both.
       const acl = enrolled ? enrolledAcl({ allowSubscribe, allowPublish }, enrolled.material) : undefined;
-      const okData = { name, agent, id: managed.id, mode: handle.kind, streamsTerminal: runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
+      const okData = { name, agent, id: managed.id, mode: handle.kind, streamsTerminal: handle.headless ? false : runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
       // The task is served once the succeeded terminal is written, so a served task always has it
       // and a successor reads it as the readiness verdict. Every failure arm above ran before it. A
       // terminal this call did not commit never served the task: the seat is stopped, which cancels it.

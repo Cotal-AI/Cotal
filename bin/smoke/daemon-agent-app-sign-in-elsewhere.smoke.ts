@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { checkedHarnessInstall } from "@cotal-ai/workspace";
-import { withAppMutation } from "../daemon/agent-app-admission.js";
+import { withAppChange } from "../daemon/agent-app-admission.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import type { DaemonResponse } from "../daemon/protocol.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "../daemon/worker-protocol.js";
@@ -132,7 +132,8 @@ async function until(read: () => boolean | Promise<boolean>, description: string
 async function startOnSocket() {
   const socket = createConnection(paths.socket);
   await once(socket, "connect");
-  socket.setTimeout(5000, () => socket.destroy());
+  // A refused second change of the same app waits up to five seconds first, and this connection is silent for that long.
+  socket.setTimeout(20_000, () => socket.destroy());
   const reader = createInterface({ input: socket });
   const frames = reader[Symbol.asyncIterator]();
   const id = randomUUID();
@@ -162,7 +163,7 @@ async function disconnectWaiting(kind: string, beforeFrame: boolean) {
       assert.ok(frame.ok && "event" in frame && frame.event === "agent-app-progress" && frame.attempt);
     }
     await first.close();
-    const lockFree = () => withAppMutation(paths, async () => true).catch(() => false);
+    const lockFree = () => withAppChange(paths, "codex", async () => true).catch(() => false);
     try { await until(async () => gone() && await lockFree(), "the disconnected login to exit and free its lock"); }
     catch (error) {
       console.log(`  COUNT disconnect_silent mode=${kind} login_gone=${Number(gone())} lock_free=${Number(await lockFree())}`);
@@ -295,12 +296,12 @@ async function providerCases() {
   check("elsewhere must be true when present", hasError(await request({ ...start, elsewhere: false }), "BAD_FIELD", /elsewhere/));
 
   mode("success");
-  const gate = openSync(join(paths.state, "agent-app.lock"), constants.O_RDWR | constants.O_CREAT, 0o600);
+  const gate = openSync(join(paths.state, "agent-app-codex.lock"), constants.O_RDWR | constants.O_CREAT, 0o600);
   try {
     const held = lockExclusiveNb(gate);
     for (const [kind, body] of [["sign-in", start], ["setup", { op: "agent-app-setup", name: "codex" }], ["update", { op: "agent-app-update", name: "codex" }]] as const) {
       const busy = await request(body);
-      check(`${kind} during another app change asks the person to wait and starts nothing`, held && hasError(busy, "LIFECYCLE_BLOCKED", /^Wait for the current change to finish, then try again\.$/)
+      check(`${kind} during another change of the same app asks the person to wait and starts nothing`, held && hasError(busy, "LIFECYCLE_BLOCKED", /^Wait for the current change to finish, then try again\.$/)
         && !busy.ok && busy.error.detail?.cause === "APP_CHANGE_RUNNING" && !existsSync(byRun("provider.pid")));
     }
   } finally { closeSync(gate); }

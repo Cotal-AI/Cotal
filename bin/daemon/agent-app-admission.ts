@@ -1,26 +1,84 @@
-import { closeSync, constants, openSync } from "node:fs";
+import { closeSync, constants, openSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { inspectLock } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
+import { pause, stopIfCancelled } from "./cancelled.js";
 import { ensureStateDir, type DaemonPaths } from "./endpoint.js";
 
 export const APP_CHANGE_RUNNING = "APP_CHANGE_RUNNING";
 
-/** Another change holds the agent-app gate. No native code: a remote repair reads a missing one as "still waiting". */
+/** The same app or the service is still being changed. No native code: a remote repair reads a missing one as "still waiting". */
 export class AppChangeRunning extends CommandFailure {
   constructor() { super("refused", "LIFECYCLE_BLOCKED", "Wait for the current change to finish, then try again."); }
 }
 
-/** Serialize app changes and desktop service handoff across processes. Startup itself does not
- * take this lock, since the handoff caller waits for a ready service while holding it. */
-export async function withAppMutation<T>(paths: DaemonPaths, run: () => Promise<T>): Promise<T> {
-  ensureStateDir(paths);
-  const fd = openSync(join(paths.state, "agent-app.lock"), constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
+const SERVICE_CHANGE = "agent-app.lock";
+const APP_CHANGE = /^agent-app-[a-z0-9][a-z0-9-]{0,63}\.lock$/;
+/** A service change takes up to a minute: the service restarts and answers again. */
+const SERVICE_CHANGE_WAIT_MS = 60_000;
+/** The end of a stopped change of the same app, whose installer is still going away. */
+const APP_CHANGE_WAIT_MS = 5_000;
+
+function tryLock(file: string): (() => void) | undefined {
+  const fd = openSync(file, constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
   try {
-    if (!lockExclusiveNb(fd)) throw new AppChangeRunning();
+    if (lockExclusiveNb(fd)) return () => closeSync(fd);
+  } catch (error) { closeSync(fd); throw error; }
+  closeSync(fd);
+  return undefined;
+}
+
+async function takeLock(file: string, waitMs: number, signal?: AbortSignal): Promise<() => void> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    stopIfCancelled(signal);
+    const release = tryLock(file);
+    if (release) return release;
+    if (Date.now() >= deadline) throw new AppChangeRunning();
+    await pause(Math.min(100, Math.max(1, deadline - Date.now())), signal);
+  }
+}
+
+function locked(file: string): boolean {
+  const release = tryLock(file);
+  release?.();
+  return release === undefined;
+}
+
+/** Change the background service: one change at a time, across processes. A second one waits for the first. The service's own
+ *  startup does not take this lock, since the change that restarts it waits for it while holding the lock. */
+export async function withServiceChange<T>(paths: DaemonPaths, run: () => Promise<T>, { signal, waitMs = SERVICE_CHANGE_WAIT_MS }: { signal?: AbortSignal; waitMs?: number } = {}): Promise<T> {
+  ensureStateDir(paths);
+  const release = await takeLock(join(paths.state, SERVICE_CHANGE), waitMs, signal);
+  try { return await run(); } finally { release(); }
+}
+
+/** Change one agent app. Changes of different apps run side by side; a second change of the same app is refused. It starts once
+ *  no service change runs. A service change that must not end a running app change looks for one with `appChangeRunning` after it
+ *  has its own lock, and this looks for a service change after it has its own, so one of the two always sees the other. */
+export async function withAppChange<T>(paths: DaemonPaths, app: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  ensureStateDir(paths);
+  const file = `agent-app-${app}.lock`;
+  if (!APP_CHANGE.test(file)) throw new Error("invalid agent app name");
+  const release = await takeLock(join(paths.state, file), APP_CHANGE_WAIT_MS, signal);
+  try {
+    (await takeLock(join(paths.state, SERVICE_CHANGE), SERVICE_CHANGE_WAIT_MS, signal))();
     return await run();
-  } finally { closeSync(fd); }
+  } finally { release(); }
+}
+
+/** Change the account's PATH: read it, then write it, with no other change of Cotal's in between. */
+export async function withPathChange<T>(paths: DaemonPaths, run: () => Promise<T>): Promise<T> {
+  ensureStateDir(paths);
+  const release = await takeLock(join(paths.state, "account-path.lock"), SERVICE_CHANGE_WAIT_MS);
+  try { return await run(); } finally { release(); }
+}
+
+/** Whether any agent app is being changed right now, by any process. */
+export function appChangeRunning(paths: DaemonPaths): boolean {
+  ensureStateDir(paths);
+  return readdirSync(paths.state).some(name => APP_CHANGE.test(name) && locked(join(paths.state, name)));
 }
 
 /** Whether another process is changing the background service right now. */
@@ -37,17 +95,11 @@ export function tryServiceAdmission(paths: DaemonPaths): (() => void) | undefine
     const repair = inspectLock(join(paths.state, "service-repair.lock"));
     if (repair.state === "active" && repair.owner.label === "service-restart") return undefined;
   }
-  const fd = openSync(join(paths.state, "service-admission.lock"), constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
-  try {
-    if (lockExclusiveNb(fd)) return () => closeSync(fd);
-  } catch (error) { closeSync(fd); throw error; }
-  closeSync(fd);
-  return undefined;
+  return tryLock(join(paths.state, "service-admission.lock"));
 }
 
-/** Whether another change holds the agent-app admission gate right now. Takes and releases it at once. */
+/** Whether the service or an agent app is being changed right now. */
 export function appMutationBusy(paths: DaemonPaths): boolean {
   ensureStateDir(paths);
-  const fd = openSync(join(paths.state, "agent-app.lock"), constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
-  try { return !lockExclusiveNb(fd); } finally { closeSync(fd); }
+  return locked(join(paths.state, SERVICE_CHANGE)) || appChangeRunning(paths);
 }

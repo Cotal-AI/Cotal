@@ -1,5 +1,15 @@
 # @cotal-ai/seat
 
+## 0.229.0
+
+### Patch Changes
+
+- e6a4673: On Linux with Node 22, an agent program that printed more than 4 KB and exited at once could lose the end of its output, which is usually the error message. The Linux seat custodian now keeps that output.
+
+## 0.228.1
+
+No changes in this release.
+
 ## 0.228.0
 
 No changes in this release.
