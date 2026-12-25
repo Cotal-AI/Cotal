@@ -13,6 +13,20 @@ export function stopIncomplete(code: "STOP_DISABLE_FAILED" | "STOP_DISABLE_UNCON
   return new CommandFailure("unknown", "OPERATION_UNKNOWN", message, { cause, native: { code, detail: { autostart } }, ...(code === "STOP_DISABLE_FAILED" ? { remedy: "run `cotal daemon stop` again" } : {}) });
 }
 
+/** A service with no record is removed only while it is still what was read before. */
+export function leftoverChanged(): CommandFailure {
+  return new CommandFailure("refused", "CONFLICT", "the background service on this computer changed in the meantime; nothing was removed", { remedy: "run the same command again" });
+}
+
+/** What goes wrong once a service with no record is being removed is not a refusal: its job may be gone already. */
+export function removing<T>(unit: string, unitPath: string, work: () => T): T {
+  try { return work(); }
+  catch (error) {
+    if (error instanceof CommandFailure && error.outcome === "unknown") throw error;
+    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `removing the old background service ${unit} was not confirmed; ${unitPath} may still be there`, { cause: error, remedy: "run the same command again" });
+  }
+}
+
 /** Runs one native tool by absolute path with the existing bounds, never through a shell. */
 export function nativeRun(file: string, args: readonly string[], env?: NodeJS.ProcessEnv, timeoutMs = 30_000): NativeResult {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error("native operation deadline expired");
