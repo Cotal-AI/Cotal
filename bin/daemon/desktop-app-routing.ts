@@ -4,7 +4,7 @@ import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
 import { agentApps, agentAppRequest, SIGN_IN_CANCELLED, SIGN_IN_TIMED_OUT, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
 import { ClosedPeerRefusal, EmptyLifetimeRefusal, openVerified, queryDaemon, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, EndpointRefusal, ensureStateDir, MAX_LINE_BYTES } from "./endpoint.js";
-import { installationOwner, installedDaemonIdentity, installedDaemonActivity, nativeDaemonPresence, preflightInstalledDaemon } from "./install.js";
+import { installationOwner, installedDaemon, installedDaemonIdentity, installedDaemonActivity, nativeDaemonPresence } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { encode, type AgentAppApproval, type CancelResult, type DaemonResponse } from "./protocol.js";
 import { isCodexDeviceApproval } from "./agent-app-sign-in-elsewhere.js";
@@ -47,8 +47,8 @@ async function route(target: Target): Promise<Route> {
   const { paths, home } = target;
   let receiptKey: string | undefined;
   try {
-    if (preflightInstalledDaemon(paths, home)) {
-      const identity = installedDaemonIdentity(paths, home);
+    const identity = installedDaemon(paths, home);
+    if (identity) {
       if (!identity.same) return { management: "other-copy", serviceOwner: installationOwner(identity.installedEntry) };
       receiptKey = identity.receiptKey;
     }
@@ -78,11 +78,11 @@ async function route(target: Target): Promise<Route> {
     const held = excludeLifetime(paths.lock);
     try {
       // An existing unrecorded job or unverifiable native observation cannot enable mutations.
-      if (!preflightInstalledDaemon(paths, home)) {
+      const identity = installedDaemon(paths, home);
+      if (!identity) {
         const presence = nativeDaemonPresence(paths, home);
         if (presence !== "absent") return { management: presence === "unavailable" ? "no-user-services" : "unrecorded-service" };
       } else {
-        const identity = installedDaemonIdentity(paths, home);
         if (!identity.same) return { management: "other-copy", serviceOwner: installationOwner(identity.installedEntry) };
         const activity = installedDaemonActivity(paths, home);
         if (activity !== "stopped") return { management: activity === "transition" ? "checking"
