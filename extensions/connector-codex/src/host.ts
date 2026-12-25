@@ -298,6 +298,7 @@ export async function runCodexHost(): Promise<void> {
     ready = false;
     const unansweredSettings = driver.unansweredPermissionSettings;
     const permissionRecoveryHeld = driver.hasUnansweredPermissionWrite;
+    if (permissionRecoveryHeld) driver.fencePermissionRecovery();
     activeWorker.onAppServerClosed(code);
     if (permissionRecoveryHeld) {
       out.log(`app-server exited (${code}) with an unanswered permission write for ${unansweredSettings.join(" and ")} — this runtime requires a deliberate stop and relaunch`);

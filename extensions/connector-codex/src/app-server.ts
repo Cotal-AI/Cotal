@@ -347,6 +347,11 @@ export class AppServerDriver extends EventEmitter {
     return [...this.pendingWidening.keys()];
   }
 
+  /** Supersede every recovery continuation when this runtime enters its fail-closed hold. */
+  fencePermissionRecovery(): void {
+    this.generation++;
+  }
+
   /**
    * Does `gen` still name the LIVE app-server? Every await in the host's launch/restart tails is
    * a point where the child can die and the crash rail can bring up a replacement. A tail that

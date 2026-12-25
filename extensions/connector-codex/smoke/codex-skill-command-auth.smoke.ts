@@ -755,23 +755,25 @@ try {
     const holdRuntimeChildren = fakeEntries().filter((entry) => entry.ev === "argv").length;
     writeFileSync(`${fakeLog}.die-permission-after-bound`, "");
     const heldRuntime = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
-    const heldPresence = await until(() => {
+    const heldObserved = await until(() => {
       const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
-      return row?.status === "waiting" && row.condition?.source === "permission-write-unresolved" ? row : undefined;
+      return row?.status === "waiting" && row.condition?.source === "permission-write-unresolved";
     }, 20_000);
+    const heldPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.status === "waiting" && p.condition?.source === "permission-write-unresolved");
     await sleep(11_000);
     const heldAfterTimeout = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
     const heldOptions = await call("options");
     const heldCommand = await call("command", { target: "command", name: "permissions", args: "approval-policy never" });
     await webEp.reconnect();
-    const heldAfterReconnect = await until(() => {
+    const heldReconnected = await until(() => {
       const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
-      return row?.condition?.source === "permission-write-unresolved" ? row : undefined;
+      return row?.condition?.source === "permission-write-unresolved";
     }, 10_000);
+    const heldAfterReconnect = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.condition?.source === "permission-write-unresolved");
     check("a real host holds this runtime after an unanswered permission write kills the app-server",
-      heldRuntime.label === "unknown/internal" && heldPresence !== undefined
-      && heldAfterTimeout?.condition?.code === "failed" && heldAfterReconnect !== undefined
-      && heldPresence?.options === undefined
+      heldRuntime.label === "unknown/internal" && heldObserved && heldPresence !== undefined
+      && heldAfterTimeout?.condition?.code === "failed" && heldReconnected && heldAfterReconnect !== undefined
+      && heldPresence.options === undefined && heldAfterReconnect.runtime?.id === cody!.runtimeId
       && verdict(heldOptions) === "unimplemented/not-executed" && verdict(heldCommand) === "unimplemented/not-executed"
       && updates().length === holdRuntimeWrites + 1 && fakeTurns().length === holdRuntimeTurns
       && fakeEntries().filter((entry) => entry.ev === "argv").length === holdRuntimeChildren,
@@ -805,11 +807,13 @@ try {
     host.stdout?.on("data", (c) => hostOut.push(String(c)));
     host.stderr?.on("data", (c) => hostOut.push(String(c)));
     cody = undefined;
-    const relaunched = await until(() => webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid && p.status === "idle"), 20_000);
+    const relaunchObserved = await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid && p.status === "idle"), 20_000);
+    const relaunched = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid && p.status === "idle");
     if (relaunched?.runtime) cody = { owner: A, actor: "cody", uid: relaunchedUid, runtimeId: relaunched.runtime.id };
     const relaunchedOptions = cody ? await call("options") : undefined;
     check("a deliberate stop and relaunch starts a fresh runtime without the held mark",
-      heldUid !== relaunchedUid && cody !== undefined && relaunchedOptions !== undefined && verdict(relaunchedOptions) === "ok", relaunchedOptions && verdict(relaunchedOptions));
+      relaunchObserved && heldUid !== relaunchedUid && cody !== undefined && relaunchedOptions !== undefined
+      && relaunched?.runtime?.id !== heldPresence.runtime?.id && verdict(relaunchedOptions) === "ok", relaunchedOptions && verdict(relaunchedOptions));
     check("a fresh runtime is the existing ordinary-continuation and supervise recovery boundary",
       heldUid !== relaunchedUid && relaunched?.condition?.source !== "permission-write-unresolved", relaunched);
     const earlyWrites = updates().length;
@@ -817,12 +821,13 @@ try {
     const earlyChildren = fakeEntries().filter((entry) => entry.ev === "argv").length;
     writeFileSync(`${fakeLog}.die-permission`, "");
     const earlyHeld = await run({ target: "command", name: "permissions", args: "approval-policy never" });
-    const earlyPresence = await until(() => {
+    const earlyObserved = await until(() => {
       const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid);
-      return row?.condition?.source === "permission-write-unresolved" ? row : undefined;
+      return row?.condition?.source === "permission-write-unresolved";
     }, 20_000);
+    const earlyPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === relaunchedUid && p.condition?.source === "permission-write-unresolved");
     check("a real host also holds before the write timeout without a replacement child, turn or replay",
-      earlyHeld.label === "unknown/internal" && earlyPresence !== undefined
+      earlyHeld.label === "unknown/internal" && earlyObserved && earlyPresence !== undefined
       && updates().length === earlyWrites + 1 && fakeTurns().length === earlyTurns
       && fakeEntries().filter((entry) => entry.ev === "argv").length === earlyChildren,
       [earlyHeld, earlyPresence, updates().slice(earlyWrites)]);

@@ -437,6 +437,7 @@
     "smoke:manager-claude-sleep-wake": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/claude-sleep-wake.smoke.ts",
     "smoke:manager-wake-session-proof": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/wake-session-proof.smoke.ts",
     "smoke:manager-codex-wake-after-restart": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/codex-wake-after-restart.smoke.ts",
+    "smoke:manager-codex-permission-hold": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/codex-permission-hold.smoke.ts",
     "smoke:codex-live-move": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/codex-live-move.smoke.ts",
     "smoke:manager-claude-session-binding": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/claude-session-binding.smoke.ts",
     "smoke:manager-claude-crash-recovery": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/claude-crash-recovery.smoke.ts",

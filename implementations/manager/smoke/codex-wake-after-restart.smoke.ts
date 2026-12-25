@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams, type SpaceAuth } from "@cotal-ai/core";
+import { AGENT_ENDPOINT, CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams, type AgentHandle, type Runtime, type SpaceAuth } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
@@ -59,7 +59,7 @@ async function until(probe: () => boolean, ms: number): Promise<boolean> {
   return probe();
 }
 
-type Row = { ev: string; pid?: number; argv?: string[]; method?: string; params?: { threadId?: string; input?: Array<{ text?: string }> } };
+type Row = { ev: string; pid?: number; argv?: string[]; method?: string; params?: { threadId?: string; approvalPolicy?: string; input?: Array<{ text?: string }> } };
 const rows = (): Row[] => existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Row) : [];
 /** Every app-server the host started to serve a seat (argv carries `--listen`), in order, with the
  *  methods it received. A catalog or skills probe is a stdio app-server and is not counted. */
@@ -146,6 +146,44 @@ async function withStderr<T>(fn: () => Promise<T>): Promise<{ value: T; written:
 
 const rosterRow = (mesh: Mesh, seat: string) => mesh.peer.getRoster().find((p) => p.card.name === seat);
 const newManager = (mesh: Mesh) => new Manager({ space: mesh.space, servers: mesh.servers, runtime: "pty", workspaceRoot: root });
+const privateManager = (manager: Manager) => manager as unknown as {
+  runtime: Runtime;
+  agents: Map<string, { handle: { pid?: number; stop(opts?: { graceful?: boolean }): void; waitForExit?(): Promise<void> } }>;
+  opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<{ ok: boolean }>;
+};
+const enableTestSupervise = (manager: Manager): void => {
+  const internals = privateManager(manager);
+  const base = internals.runtime;
+  const runtime = new Proxy(base, {
+    get(target, prop, receiver) {
+      if (prop === "supportsWorkClosure") return true;
+      if (prop === "spawn") return (...args: Parameters<Runtime["spawn"]>): AgentHandle => {
+        const handle = target.spawn(...args);
+        return { ...handle, waitForWorkExit: () => handle.waitForExit!() };
+      };
+      const value = Reflect.get(target, prop, receiver) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  Object.defineProperty(internals, "runtime", { configurable: true, writable: true, value: runtime });
+};
+
+async function permissionCommand(mesh: Mesh, seat: string, value: string): Promise<string> {
+  const row = rosterRow(mesh, seat);
+  const principal = row?.runtime && row.lifecycleUid ? { owner: DEV_OWNER, actor: row.card.id, uid: row.lifecycleUid, runtimeId: row.runtime.id } : undefined;
+  if (!principal) return "unaddressable";
+  const queued = await mesh.peer.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command", authority: "owner",
+    args: { target: "command", name: "permissions", args: `approval-policy ${value}` }, deadlineMs: 15_000 }).catch(() => undefined);
+  const id = queued?.ok ? (queued.data as { id?: unknown }).id : undefined;
+  if (typeof id !== "string") return queued?.ok ? "no-id" : `${queued?.error.code ?? "threw"}`;
+  for (const end = Date.now() + 20_000; Date.now() < end; await wait(50)) {
+    const read = await mesh.peer.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command-state", authority: "owner", args: { id }, deadlineMs: 15_000 }).catch(() => undefined);
+    if (!read?.ok) return `${read?.error.code ?? "threw"}`;
+    const state = read.data as { state: { kind: string; code?: string } };
+    if (state.state.kind !== "queued" && state.state.kind !== "taken") return state.state.code ? `${state.state.kind}/${state.state.code}` : state.state.kind;
+  }
+  return "timeout";
+}
 
 /** Spawn the seat, run one marked turn, and put it to sleep once its own refusal clears. */
 async function sleptSeat(manager: Manager, mesh: Mesh, seat: string): Promise<{ sessionId: string; lifecycleUid: string } | undefined> {
@@ -247,13 +285,61 @@ async function cellRestart(mesh: Mesh, removeRollout: boolean): Promise<void> {
   }
 }
 
-const EXPECTED_CHECKS = 3 + 6 + 10;
+async function cellPermissionHold(mesh: Mesh, supervised: boolean): Promise<void> {
+  const label = supervised ? "cell 5 supervise" : "cell 4 continuation";
+  const seat = supervised ? "codex-held-supervised" : "codex-held-continuation";
+  const manager = newManager(mesh);
+  try {
+    if (supervised) enableTestSupervise(manager);
+    await manager.start();
+    writeFileSync(join(root, ".cotal", "agents", `${seat}.md`), `---\nname: ${seat}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nA held Codex seat.\n`);
+    const started = await manager.startAgent({ name: seat, agent: "codex", events: false,
+      fixedOptions: { "approval-policy": ["never", "on-request"] },
+      ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) });
+    const idle = started.ok && await until(() => rosterRow(mesh, seat)?.status === "idle", 40_000);
+    const row = rosterRow(mesh, seat);
+    const beforeRuntime = row?.runtime?.id;
+    const child = privateManager(manager).agents.get(seat)?.handle;
+    const beforeChildren = starts().length;
+    writeFileSync(`${log}.die-permission-after-bound`, "");
+    const permission = idle ? await permissionCommand(mesh, seat, "on-request") : "not-started";
+    const held = await until(() => rosterRow(mesh, seat)?.condition?.source === "permission-write-unresolved", 25_000);
+    const heldRow = rosterRow(mesh, seat);
+    const heldPid = child?.pid;
+    const marker = `HELD_${seat}`;
+    if (heldRow) await mesh.peer.unicastAttributed(heldRow.card.id, marker);
+    await wait(1_000);
+    check(`${label}: held host stays in the same runtime with no child or work after a turn attempt`,
+      permission === "unknown/internal" && held && heldRow?.runtime?.id === beforeRuntime
+      && child?.status() === "running" && child.pid === heldPid && starts().length === beforeChildren
+      && received().every((launch) => markedTurns(launch, marker).length === 0));
+    const stopped = await privateManager(manager).opStop({ name: seat, graceful: true }, "operator", true);
+    const relaunched = stopped.ok && (await manager.startAgent({ name: seat, agent: "codex", events: false,
+      fixedOptions: { "approval-policy": ["never", "on-request"] },
+      ...(supervised ? { supervise: { restarts: 1, windowMs: 60_000 } } : {}) })).ok
+      && await until(() => rosterRow(mesh, seat)?.status === "idle" && rosterRow(mesh, seat)?.runtime?.id !== beforeRuntime, 40_000);
+    const freshRow = rosterRow(mesh, seat);
+    const freshMarker = `FRESH_${seat}`;
+    if (freshRow) await mesh.peer.unicastAttributed(freshRow.card.id, freshMarker);
+    const worked = await until(() => received().some((launch) => markedTurns(launch, freshMarker).length === 1), 20_000);
+    check(`${label}: deliberate stop and relaunch changes runtime and runs fresh work`, relaunched && worked);
+  } finally {
+    await manager.stop({ withAgents: true }).catch(() => {});
+  }
+}
+
+const holdOnly = process.env.COTAL_PERMISSION_HOLD_ONLY === "1";
+const EXPECTED_CHECKS = holdOnly ? 4 : 3 + 6 + 10 + 4;
 let mesh: Mesh | undefined;
 try {
   mesh = await openMesh();
-  await cellSameManager(mesh);
-  await cellRestart(mesh, false);
-  await cellRestart(mesh, true);
+  if (!holdOnly) {
+    await cellSameManager(mesh);
+    await cellRestart(mesh, false);
+    await cellRestart(mesh, true);
+  }
+  await cellPermissionHold(mesh, false);
+  await cellPermissionHold(mesh, true);
 } catch (error) {
   // The error's name only: its message and stack can carry paths and ids.
   check(`scenario threw: ${(error as Error).name}`, false);

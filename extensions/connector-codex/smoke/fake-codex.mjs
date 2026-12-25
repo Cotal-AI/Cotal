@@ -275,8 +275,8 @@ const listedModel = (name, effort = "high") => ({
 });
 
 function updateSettings(id, params) {
-  const diePermission = process.env.FAKE_CODEX_DIE_PERMISSION;
-  const diePermissionAfterBound = process.env.FAKE_CODEX_DIE_PERMISSION_AFTER_BOUND;
+  const diePermission = process.env.FAKE_CODEX_DIE_PERMISSION ?? (logPath ? `${logPath}.die-permission` : undefined);
+  const diePermissionAfterBound = process.env.FAKE_CODEX_DIE_PERMISSION_AFTER_BOUND ?? (logPath ? `${logPath}.die-permission-after-bound` : undefined);
   if ((params?.approvalPolicy !== undefined || params?.sandboxPolicy !== undefined) && diePermission && existsSync(diePermission)) {
     rmSync(diePermission, { force: true });
     journal({ ev: "diedPermission", params });
