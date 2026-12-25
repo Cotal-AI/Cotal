@@ -31,7 +31,9 @@ export interface OpenCodeAsk {
 }
 
 export interface OpenCodePrompts {
-  /** OpenCode raised an ask. One the desk refuses stays with OpenCode's own dialog. */
+  /** Whether this ask has a prompt here now. */
+  serves(id: string): boolean;
+  /** OpenCode raised an ask that has no prompt here. One the desk refuses stays with OpenCode's own dialog. */
   asked(ask: OpenCodeAsk): void;
   /** OpenCode announced the reply to an ask, with what the reply did. */
   replied(id: string, effect: PromptEffect): void;
@@ -42,9 +44,10 @@ export interface OpenCodePrompts {
 export function createOpenCodePrompts(opts: { desk(): PromptDesk | undefined; warn(msg: string): void }): OpenCodePrompts {
   const live = new Map<string, { hold: PromptHold; answered: boolean }>();
   return {
+    serves: (id) => live.has(id),
     asked(ask) {
       const desk = opts.desk();
-      if (!desk || live.has(ask.id)) return;
+      if (!desk) return;
       const entry = { answered: false } as { hold: PromptHold; answered: boolean };
       try {
         entry.hold = desk.open({ content: ask.content, openMs: OPEN_MS, settleMs: SETTLE_MS }, {

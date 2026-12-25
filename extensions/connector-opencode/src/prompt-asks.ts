@@ -168,15 +168,17 @@ function scopes(session: () => string | undefined) {
   return { of, child: (id: unknown, parent: unknown) => { if (typeof id === "string" && of(parent)) children.add(id); } };
 }
 
-/** Open an ask, or leave it to OpenCode's own dialog when the form profile cannot carry it or it
- *  cannot be built, as with text that holds half a surrogate pair. */
+/** Open an ask, or leave it with OpenCode when the form profile cannot carry it or it cannot be
+ *  built, as with text that holds half a surrogate pair. An ask whose prompt is open stays as it is. */
 function open(prompts: OpenCodePrompts, warn: (msg: string) => void, id: string, build: () => OpenCodeAsk | string): void {
-  const leave = (reason: string) => warn(`OpenCode's own dialog answers ask ${id}: ${reason}`);
+  if (prompts.serves(id)) return;
+  const leave = (reason: string) => warn(`Cotal opens no prompt for ask ${id}, which stays with OpenCode: ${reason}`);
   let ask: OpenCodeAsk | string;
   try {
     ask = build();
   } catch (e) {
-    return leave(e instanceof Error ? e.message : String(e));
+    const said = e instanceof Error ? e.message : e;
+    return leave(typeof said === "string" && said ? said : "it could not be turned into a prompt");
   }
   if (typeof ask === "string") leave(ask);
   else prompts.asked(ask);

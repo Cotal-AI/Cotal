@@ -409,8 +409,9 @@ agent's own `cotal_*` tools, and reading an `.env` file other than `.env.example
 launch refuses a `permission` launch option, which would override those rules. A persona whose
 `launchOptions` set an asking permission, such as `{permission: {bash: ask}}`, also makes OpenCode
 ask. An ask then opens a prompt on the agent's `agent` endpoint, on 1.x and 2.x, while
-OpenCode's own dialog stays open. The first reply wins. An ask Cotal cannot show opens no prompt
-and waits for an answer in OpenCode's dialog.
+OpenCode's own dialog stays open. The first reply wins. An ask Cotal cannot turn into a
+prompt stays with OpenCode, to be answered in its dialog. A worker without a terminal viewer
+shows no dialog.
 
 - **A permission ask** offers Allow once, Allow always and Reject. Its subject is the tool call it
   gates, with the tool's name and input as the call started, so a client can show the command or
@@ -419,7 +420,7 @@ and waits for an answer in OpenCode's dialog.
   note on Reject reaches the model as OpenCode's rejection message. Reject without a note sends
   `The user declined this tool call`, because OpenCode ends the turn on a rejection with no message.
   Either way the agent can answer in the same turn. An ask whose input is too large to show leaves
-  the input out and offers only Reject. Cotal cannot show an ask whose text holds half an emoji.
+  the input out and offers only Reject. An ask whose text holds half an emoji opens no prompt.
 - **A question** from OpenCode's question tool opens a form with one field per question. A
   question's listed choices are offered as a choice, and typing an answer of your own works only
   in OpenCode's dialog. Dismiss rejects the question. A 2.x form with a field the form profile has

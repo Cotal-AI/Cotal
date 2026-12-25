@@ -762,7 +762,7 @@ try {
     process.stderr.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
       const line = String(chunk);
       if (line.includes("[cotal-session]")) sessionLine = line;
-      if (line.includes("dialog answers ask per_half")) unbuiltAsk = line;
+      if (line.includes("no prompt for ask per_half")) unbuiltAsk = line;
       return originalStderrWrite2!.call(process.stderr, chunk, ...(args as [BufferEncoding, (error?: Error | null) => void]));
     }) as typeof process.stderr.write;
     // #3848: another session's execution starts before the adapter's own session id is known and
@@ -833,7 +833,7 @@ try {
     await sleep(300);
 
     // An ask Cotal cannot build, here for a command cut in the middle of an emoji, stays with
-    // OpenCode's own dialog. The turn it belongs to still ends, and the next DM is driven.
+    // OpenCode. The turn it belongs to still ends, and the DM that waited for that end is driven.
     ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 7 }, data: { sessionID: SID2 } });
     await ctx2.toolHooks.get("execute.before")!({ tool: "shell", id: "call_half", sessionID: SID2, input: { command: "echo 😀".slice(0, -1) } } as never);
     ctx2.feed({
@@ -841,14 +841,16 @@ try {
       data: { id: "per_half", sessionID: SID2, action: "shell", resources: ["echo"], source: { type: "tool", messageID: "msg_half", id: "call_half" } },
     });
     await pub2.unicast(otto2Id!, "after the ask via 2.x");
-    await sleep(500);
+    const waiting = async () => JSON.stringify(await ctx2.addedTools.find((t) => t.name === "cotal_inbox")!.execute({ peek: true })).includes("after the ask via 2.x");
+    let waited = false;
+    for (let i = 0; i < 50 && !(waited = await waiting()); i++) await sleep(100);
     const duringAsk = prompts2.length;
     ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 8 }, data: { sessionID: SID2 } });
     for (let i = 0; i < 50 && prompts2.length < 4; i++) await sleep(100);
     check(
-      "2.x: an ask Cotal cannot build does not keep the next DM from being driven once the turn ends",
-      duringAsk === 3 && prompts2.length === 4 && prompts2[3]?.body.text?.includes("after the ask via 2.x") === true && unbuiltAsk.includes("surrogate"),
-      { duringAsk, prompts2, unbuiltAsk },
+      "2.x: a DM waiting while OpenCode asks what Cotal cannot build is driven once the turn ends",
+      waited && duringAsk === 3 && prompts2.length === 4 && prompts2[3]?.body.text?.includes("after the ask via 2.x") === true && unbuiltAsk.includes("surrogate"),
+      { waited, duringAsk, prompts2, unbuiltAsk },
     );
     await reply2();
     ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 9 }, data: { sessionID: SID2 } });

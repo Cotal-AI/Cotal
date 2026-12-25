@@ -192,15 +192,29 @@ console.log("\nThe gated tool call as the subject");
 const UNBUILT: [string, () => unknown, string][] = [
   ["holds half an emoji", () => ({ command: "echo 😀".slice(0, -1) }), "surrogate"],
   ["throws a text", () => { throw "no input"; }, "no input"],
-  ["throws null", () => { throw null; }, "null"],
+  ["throws a value with no text", () => { throw Object.create(null); }, "could not be turned into a prompt"],
+  ["throws an error with no message", () => { throw new Error(); }, "could not be turned into a prompt"],
 ];
+const permissionOn = (line: 1 | 2) => line === 2 ? permission2() : { id: "per_1", sessionID: SESSION, permission: "bash", patterns: ["echo"], metadata: {}, always: [], tool: { messageID: "msg_1", callID: "call_1" } };
 for (const line of [1, 2] as const) for (const [what, input, reason] of UNBUILT) {
   const w = world(line);
   w.asks.toolStarted("call_1", { name: "shell", input });
-  w.asks.event("permission.asked", line === 2 ? permission2() : { id: "per_1", sessionID: SESSION, permission: "bash", patterns: ["echo"], metadata: {}, always: [], tool: { messageID: "msg_1", callID: "call_1" } });
+  w.asks.event("permission.asked", permissionOn(line));
   await flush();
-  check(`on ${line}.x an ask whose input ${what} is left to OpenCode's dialog with no reply, and says why`,
-    list(w).open.length === 0 && w.sent.length === 0 && w.warnings.length === 1 && w.warnings[0]!.includes("dialog answers ask per_1") && w.warnings[0]!.includes(reason), { sent: w.sent, warnings: w.warnings });
+  check(`on ${line}.x an ask whose input ${what} opens no prompt and sends OpenCode no reply, and the log says why`,
+    list(w).open.length === 0 && list(w).closed.length === 0 && w.sent.length === 0 && w.warnings.length === 1 && w.warnings[0]!.includes("no prompt for ask per_1") && w.warnings[0]!.includes(reason), { prompts: list(w), sent: w.sent, warnings: w.warnings });
+}
+for (const line of [1, 2] as const) {
+  const w = world(line);
+  let broken = false;
+  w.asks.toolStarted("call_1", { name: "shell", input: () => { if (broken) throw new Error("no input"); return { command: "echo" }; } });
+  w.asks.event("permission.asked", permissionOn(line));
+  const { id } = only(w);
+  broken = true;
+  w.asks.event("permission.asked", permissionOn(line));
+  await answer(w, id, "once");
+  check(`on ${line}.x a repeated ask leaves its open prompt as it is, and the answer given there is sent`,
+    w.warnings.length === 0 && list(w).open.length === 0 && list(w).closed.length === 1 && w.sent.length === 1, { prompts: list(w), sent: w.sent, warnings: w.warnings });
 }
 
 console.log("\nOpenCode 2.x: a question");
