@@ -137,6 +137,7 @@ async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCat
 export const opencodeConnector: Connector = {
   kind: "connector",
   name: "opencode",
+  staticManagerInstanceRoutes: true,
   setup: { kind: "connector-setup", name: "opencode" },
   async startManagerHost({ workspace, space, owner, binaries, settings }) {
     const { headless, mode, admission, directories, model, ...extra } = settings;
@@ -387,9 +388,12 @@ function buildLaunch(opts: LaunchOpts): LaunchSpec {
     }
     // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
     if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
+    // The folder this seat was started in: the send tool also takes files from there.
+    if (opts.cwd) env.COTAL_SEAT_CWD = opts.cwd;
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
+    if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
     if (opts.backfillFloor !== undefined) env.COTAL_BACKFILL_FLOOR = String(opts.backfillFloor);
     if (opts.acceptedToken) env.COTAL_ACCEPTED_TOKEN = opts.acceptedToken;
     // The auto-submitted first turn (`cotal spawn --prompt`). It rides the child ENV, the same

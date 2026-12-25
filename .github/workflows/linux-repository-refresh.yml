@@ -1,10 +1,10 @@
 name: Linux repository refresh
 
-# Keeps the published Linux repository's APT metadata valid between releases. Each run checks that the bucket still serves
+# Keeps the published Linux repository's APT metadata valid between releases. Each run checks that the address still serves
 # exactly the last released packages, signed with the pinned key, and re-signs the metadata only when less than the margin
 # of its 14 days is left (see refresh-linux-repository.sh for the margin and the twice-weekly schedule). A scheduled run does
 # nothing until COTAL_LINUX_REPOSITORY_REFRESH is set to true, and fails while repository settings exist without it. Only main is
-# refreshed, in the linux-repository environment, which holds the signing subkey and storage secrets.
+# refreshed, in the linux-repository environment, which holds the signing subkey.
 on:
   schedule:
     - cron: '29 7 * * 2,5'
@@ -45,20 +45,18 @@ jobs:
           HAS_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL != '' }}
           HAS_PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY != '' }}
           HAS_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT != '' }}
-          HAS_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET != '' }}
-          HAS_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT != '' }}
           HAS_SIGNING_SUBKEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY != '' }}
-          HAS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID != '' }}
-          HAS_SECRET_ACCESS_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SECRET_ACCESS_KEY != '' }}
+          HAS_CLOUDFLARE: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
         run: |
           set -euo pipefail
           missing=()
-          for name in URL PUBLIC_KEY SIGNING_FINGERPRINT BUCKET ENDPOINT SIGNING_SUBKEY ACCESS_KEY_ID SECRET_ACCESS_KEY; do
+          # Only the three variables configure a repository, for the package build as well. The signing secret may be there first.
+          for name in URL PUBLIC_KEY SIGNING_FINGERPRINT; do
             flag=HAS_$name
             [[ ${!flag} == true ]] || missing+=("COTAL_LINUX_REPOSITORY_$name")
           done
           if [[ $SCHEDULED == true && $ACTIVE != true ]]; then
-            if (( ${#missing[@]} < 8 )); then
+            if (( ${#missing[@]} < 3 )); then
               echo '::error::Linux repository settings exist but COTAL_LINUX_REPOSITORY_REFRESH is not true; its metadata would expire unrefreshed.'
               exit 1
             fi
@@ -66,10 +64,12 @@ jobs:
             echo 'refresh=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if (( ${#missing[@]} == 8 )); then
+          if (( ${#missing[@]} == 3 )); then
             echo '::error::A Linux repository refresh was asked for, but no Linux repository is configured.'
             exit 1
           fi
+          [[ $HAS_SIGNING_SUBKEY == true ]] || missing+=(COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY)
+          [[ $HAS_CLOUDFLARE == true ]] || missing+=(CLOUDFLARE_API_TOKEN/CLOUDFLARE_ACCOUNT_ID)
           if (( ${#missing[@]} > 0 )); then
             echo "::error::The Linux repository is partly configured; missing: ${missing[*]}"
             exit 1
@@ -102,11 +102,7 @@ jobs:
           COTAL_LINUX_RELEASE_TAG: ${{ steps.release.outputs.tag }}
           # A scheduled run has no inputs, so it never skips the expiry refusal.
           COTAL_LINUX_REPOSITORY_ALLOW_EXPIRED: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_expired == true }}
-          COTAL_LINUX_REPOSITORY_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET }}
-          COTAL_LINUX_REPOSITORY_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
+          COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -121,11 +117,7 @@ jobs:
         env:
           COTAL_LINUX_REPO_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT }}
           SIGNING_SUBKEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY }}
-          COTAL_LINUX_REPOSITORY_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET }}
-          COTAL_LINUX_REPOSITORY_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
+          COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
         run: |
           set -euo pipefail
           export GNUPGHOME="$RUNNER_TEMP/linux-repository-gnupg"
@@ -133,6 +125,27 @@ jobs:
           mkdir -m 700 "$GNUPGHOME"
           bash desktop/scripts/check-linux-signing-subkey.sh "$RUNNER_TEMP/linux-repository-public.asc" "$COTAL_LINUX_REPO_SIGNING_FINGERPRINT" <<< "$SIGNING_SUBKEY"
           bash desktop/scripts/refresh-linux-repository.sh extend "$RUNNER_TEMP/refresh" "$RUNNER_TEMP/linux-repository-public.asc"
+          mkdir "$RUNNER_TEMP/linux-repository-deploy"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.check.outputs.refresh == 'true'
+        with:
+          node-version: 22
+      # An empty directory of its own, because the action installs wrangler where it runs.
+      - name: Deploy the Linux repository site
+        if: steps.check.outputs.refresh == 'true'
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: ${{ runner.temp }}/linux-repository-deploy
+          packageManager: npm
+          wranglerVersion: 4.156.0
+          command: pages deploy ${{ runner.temp }}/refresh/site --project-name=cotal-linux-packages --branch=main
+      - name: Read the refreshed Linux repository back
+        if: steps.check.outputs.refresh == 'true'
+        env:
+          COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
+        run: bash desktop/scripts/refresh-linux-repository.sh confirm "$RUNNER_TEMP/refresh" "$RUNNER_TEMP/linux-repository-public.asc"
       # A failed run fails the job, which sends GitHub's own failure notice. The operator's private channel is told as well
       # when its address is set; nothing goes to a public channel.
       - name: Tell the operator privately that the refresh failed

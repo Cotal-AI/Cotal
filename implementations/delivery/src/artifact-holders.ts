@@ -12,7 +12,9 @@
  * "Live" is every row that still names bytes, as the sweeps would keep them: an `attached` attachment
  * expired or not (its confirmer can still pin it back), a reservation before its deadline, a direct
  * upload that has not ended and its pending marker, and a kept pointer that a removal has claimed but
- * not finished.
+ * not finished. An ended upload that left bytes in the store (`left`) is not live: nobody can open them, and a
+ * store that no longer lets go of bytes must not keep the space from leaving it. They stay in that store with
+ * the rest of the generation, which the store change names for the operator.
  *
  * A refused value is no row of any store: it names no owner, is not counted as live and is never removed
  * here. What it held is not known, so a count of 0 does not say that nothing else holds bytes.
@@ -150,9 +152,10 @@ export function leftRows(ix: IndexSnapshot, leaving: { direct: boolean; configId
   return out;
 }
 
-/** The generations besides the marker's that kept pointers of the index name. */
+/** The generations besides the marker's in which the index names bytes: a kept pointer's, and an ended upload's that
+ *  left some. */
 export function otherGenerations(ix: IndexSnapshot, generation: string | undefined): string[] {
-  return [...new Set(ix.pointers.map((p) => String(p.value.generation)))].filter((g) => g !== generation);
+  return [...new Set([...ix.pointers, ...ix.uploads.filter((u) => u.value.left === true)].map((r) => String(r.value.generation)))].filter((g) => g !== generation);
 }
 
 /** Counts by kind. */

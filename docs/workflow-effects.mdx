@@ -121,6 +121,9 @@ and `args` containing the relayed `runId`, `stepKey` and requested `value`. This
 connection's own identity even when the harness strips the shell's mesh environment. It needs no
 `run` grant or `run-status` read. On a user-auth mesh, a managed seat with its own bearer command
 sends a matching pending ask answer to the manager instance that delivered the relay. When the
+manager accepts that answer, it retires the matching attempt's relay. A refused record is followed
+by the next attempt, and a conforming record lets the seat receive its next turn without waiting for
+the ask deadline. Checkpoint relays keep their existing yield and deadline behavior. When the
 seat's local turn list does not hold that pause, it refreshes its pending turns once from its
 launching manager before falling back to the unpinned route. If that
 instance cannot accept the answer, the seat's answer is refused and is not sent to another manager.

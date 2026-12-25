@@ -7,7 +7,7 @@
  *  2. `cotal backup create` leaves them out: the manifest names none of them (their rows point at
  *     object bytes the backup does not carry, so restoring them would resurrect dangling rows).
  *  3. `cotal up --restore` brings each one back EMPTY with the fencing shape (allow_direct false, file
- *     storage, history 1, no byte cap), and `artifact-data` can write it again.
+ *     storage, history 1, no byte cap) and with deletion markers that can expire, and `artifact-data` can write it again.
  *  4. An observer credential cannot delete an index store. The scoped `teardown` credential names
  *     STREAM.DELETE on each one by its literal name, and `deleteSpace` on it removes all three.
  *
@@ -68,15 +68,15 @@ const auth = (): SpaceAuth => {
   return a;
 };
 /** The index stores as the broker reports them, read on a provisioner credential (it holds STREAM.INFO). */
-async function indexInfo(): Promise<Record<string, { messages: number; allowDirect: boolean; storage: string; history: number; maxBytes: number } | null>> {
+async function indexInfo(): Promise<Record<string, { messages: number; allowDirect: boolean; storage: string; history: number; maxBytes: number; markersExpire: boolean } | null>> {
   const nc = await dial(await mintCreds(auth(), newIdentity(), "provisioner"));
   try {
     const jsm = await jetstreamManager(nc);
-    const out: Record<string, { messages: number; allowDirect: boolean; storage: string; history: number; maxBytes: number } | null> = {};
+    const out: Record<string, { messages: number; allowDirect: boolean; storage: string; history: number; maxBytes: number; markersExpire: boolean } | null> = {};
     for (const name of literal) {
       try {
         const { config, state } = await jsm.streams.info(name);
-        out[name] = { messages: state.messages, allowDirect: config.allow_direct, storage: String(config.storage), history: config.max_msgs_per_subject, maxBytes: config.max_bytes };
+        out[name] = { messages: state.messages, allowDirect: config.allow_direct, storage: String(config.storage), history: config.max_msgs_per_subject, maxBytes: config.max_bytes, markersExpire: config.allow_msg_ttl === true };
       } catch { out[name] = null; }
     }
     return out;
@@ -114,8 +114,8 @@ try {
   must("restore", run("up", "--restore", artifact, "--detach", "--server", server, "--space", space));
   const restored = await indexInfo();
   check("after up --restore each index store exists and is empty", literal.every((name) => restored[name] !== null && restored[name]!.messages === 0), restored);
-  check("each restored store keeps the fencing shape: allow_direct false, file storage, history 1, no byte cap",
-    literal.every((name) => restored[name]?.allowDirect === false && restored[name]?.storage === "file" && restored[name]?.history === 1 && restored[name]?.maxBytes === -1), restored);
+  check("each restored store keeps the fencing shape: allow_direct false, file storage, history 1, no byte cap; and its deletion markers can expire, as in a new space",
+    literal.every((name) => restored[name]?.allowDirect === false && restored[name]?.storage === "file" && restored[name]?.history === 1 && restored[name]?.maxBytes === -1 && restored[name]?.markersExpire === true && created[name]?.markersExpire === true), { created, restored });
   await writeRows("after-restore");
   const rewritten = await indexInfo();
   check("artifact-data writes the restored stores again", literal.every((name) => rewritten[name]?.messages === 1), rewritten);

@@ -1,6 +1,6 @@
 import "../../implementations/cli/smoke/update-isolation.js";
 import assertions from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, linkSync, lstatSync, statSync, chmodSync, symlinkSync, realpathSync, renameSync, rmSync, unlinkSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
@@ -23,13 +23,20 @@ function leaveDeadLocks(env: NodeJS.ProcessEnv, code: string, ...args: string[])
     process.kill(process.pid, "SIGKILL");
   `, ...args], { env, encoding: "utf8", timeout: 15_000, killSignal: "SIGKILL" });
   assert.ifError(child.error);
-  assert.equal(child.signal, "SIGKILL", child.stderr);
+  // Windows reports a process that ends itself this way as exit code 1.
+  assert.deepEqual([child.status, child.signal], process.platform === "win32" ? [1, null] : [null, "SIGKILL"], child.stderr);
+}
+
+/** Let every account write a folder, or only this one again. */
+function openToOthers(path: string, open: boolean): void {
+  if (process.platform === "win32") execFileSync("icacls", open ? [path, "/grant", "*S-1-1-0:(OI)(CI)M"] : [path, "/remove:g", "*S-1-1-0"], { stdio: "pipe", windowsHide: true, timeout: 15_000 });
+  else chmodSync(path, open ? 0o777 : 0o700);
 }
 
 function verifySnapshotRetention(root: string): void {
   const prior = { HOME: process.env.HOME!, COTAL_HOME: process.env.COTAL_HOME!, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME! };
   try {
-    for (const scenario of ["own journal", "live closure", "different writer", "symlink", "other journal"]) {
+    for (const scenario of ["own journal", "live closure", "different writer", "symlink", "writable by others", "other journal"]) {
       const home = mkdtempSync(join(root, "keep-"));
       Object.assign(process.env, { HOME: home, COTAL_HOME: join(home, "state"), XDG_CONFIG_HOME: join(home, "config") });
       const config = globalConfigDir(), seed = join(config, "seed");
@@ -84,13 +91,17 @@ function verifySnapshotRetention(root: string): void {
           linkSync(path, copy);
           return copy;
         });
-        renameSync(snapshot, outside);
-        symlinkSync(outside, snapshot);
+        if (scenario === "symlink") {
+          renameSync(snapshot, outside);
+          symlinkSync(outside, snapshot, "junction");
+        } else openToOthers(snapshot, true);
         unblock = () => {
-          assert.ok(lstatSync(snapshot).isSymbolicLink(), "the snapshot-shaped link stays in place");
-          assert.equal(readFileSync(join(outside, "seed", "stamp"), "utf8"), "partial copy", "the link target stays untouched");
-          unlinkSync(snapshot);
-          renameSync(outside, snapshot);
+          if (scenario === "symlink") {
+            assert.ok(lstatSync(snapshot).isSymbolicLink(), "the snapshot-shaped link stays in place");
+            assert.equal(readFileSync(join(outside, "seed", "stamp"), "utf8"), "partial copy", "the link target stays untouched");
+            unlinkSync(snapshot);
+            renameSync(outside, snapshot);
+          } else openToOthers(snapshot, false);
           // The scan can retire the locks even when the entry is skipped. Replay their actual inodes for the positive control.
           locks.forEach((path, index) => { if (!existsSync(path)) linkSync(saved[index]!, path); });
         };
@@ -108,7 +119,7 @@ function verifySnapshotRetention(root: string): void {
 
 // Keep the fixture physical so linked ancestors below belong to the test.
 const root = realpathSync(mkdtempSync(join(tmpdir(), "update-snapshot-")));
-if (process.platform === "linux") {
+if (process.platform === "linux" || process.platform === "win32") {
   try { verifySnapshotRetention(root); }
   catch (error) { rmSync(root, { recursive: true, force: true }); throw error; }
 }

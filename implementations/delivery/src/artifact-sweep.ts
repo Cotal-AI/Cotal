@@ -2,7 +2,10 @@
  * The artifacts sweep (A1, plan section 6). Runs on the `artifact-sweeper` connection of the lease
  * holder only, every pass under the per-digest lock the request path also takes, and re-checks the serve
  * fence before every write. Each step is a delete keyed by digest, so a crash between any two is
- * finished by the next pass.
+ * finished by the next pass. Passes 1 and 2 leave a digest that a request holds to the next sweep: on a store
+ * that takes bytes directly, that request may wait for the store for any time. Where pass 2 left a lapsed
+ * reservation, a direct store's own passes leave the digest too, or they would delete the rows that its audit
+ * event is judged by.
  *
  *  1. An attachment past `expiresAt` and not pinned becomes a tombstone (`state: expired`), so the next
  *     fetch says `artifact expired`; a tombstone 14 days past its own `expiresAt` is deleted, channel row
@@ -25,7 +28,7 @@
  * The sweep reaches the bytes only through the artifact store it is handed: its inventory, and its
  * two removal steps. It reads no object bytes and writes none.
  */
-import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
+import { ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_INDEX_MARKER_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
 import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyChannel, isIndexKey, parseAttachmentKey } from "./artifact-keys.js";
@@ -45,8 +48,8 @@ export interface SweepDeps {
   /** Throws when the serving generation this sweep runs under has ended. Called immediately before
    *  every write (E18). */
   fence: (what: string) => void;
-  /** On a direct store, its passes (`artifact-direct-sweep.ts`), run in place of passes 3 and 4. */
-  direct?: (now: number) => Promise<DirectSweepReport>;
+  /** On a direct store, its passes (`artifact-direct-sweep.ts`), run in place of passes 3 and 4 with the locks given. */
+  direct?: (now: number, locks: Pick<DigestLocks, "ifFree">) => Promise<DirectSweepReport>;
   /** One `artifact.unconfirmed-commit` event. */
   emit: (event: { event: typeof UNCONFIRMED_COMMIT_EVENT; digest: string; principal: string; lifecycleUid: string }) => void;
   now?: () => number;
@@ -82,7 +85,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
     if (isIndexKey(e.key)) continue;
     let channel: string, digest: string;
     try { ({ channel, digest } = parseAttachmentKey(e.key)); } catch { continue; }
-    await deps.locks.run(digest, async () => {
+    await deps.locks.ifFree(digest, async () => {
       // The sweeper holds no `STREAM.MSG.GET` (plan section 1): every point read here is an exact-key scan.
       const cur = await deps.kv.attach.one(e.key);
       if (cur?.operation !== "PUT") return;
@@ -107,10 +110,13 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   }
 
   // Pass 2: lapsed reservations.
+  const unsettled = new Set<string>();
   for (const e of await deps.kv.reserve.live()) {
     const k = splitPrincipalKey(e.key);
     if (k === undefined || e.json<ReservationRow>().deadline > now) continue;
-    await deps.locks.run(k.digest, async () => {
+    let reached = false;
+    await deps.locks.ifFree(k.digest, async () => {
+      reached = true;
       const cur = await deps.kv.reserve.one(e.key);
       if (cur?.operation !== "PUT") return;
       const live = cur.json<ReservationRow>();
@@ -129,11 +135,12 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         report.unconfirmedCommits++;
       }
     });
+    if (!reached) unsettled.add(k.digest);
   }
 
   // A direct store reclaims through its own passes, claim first.
   if (deps.direct !== undefined) {
-    report.direct = await deps.direct(now);
+    report.direct = await deps.direct(now, { ifFree: async (digest, work) => (unsettled.has(digest) ? undefined : deps.locks.ifFree(digest, work)) });
     return report;
   }
 
@@ -169,21 +176,38 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   return report;
 }
 
+/** Let the deletion markers expire that an earlier version left for good, except those of the last two days. */
+export async function expireOldMarkers(deps: Pick<SweepDeps, "kv" | "fence" | "now">): Promise<number> {
+  const now = deps.now?.() ?? Date.now(), guard = () => deps.fence("the old deletion marker");
+  let written = 0;
+  for (const rows of [deps.kv.attach, deps.kv.possess, deps.kv.reserve]) written += await rows.expireOldMarkers(now, guard);
+  return written;
+}
+
 /** Run {@link sweepOnce} every `intervalMs` while `current()` names an installed set and a bound
- *  generation, one sweep at a time. A pass that fails part way is finished by the next one. Returns the
+ *  generation, one sweep at a time. A pass that fails part way is finished by the next one. After the first
+ *  one over a set, and every `tidyMs` from then on, {@link expireOldMarkers} runs. Returns the
  *  function that stops it, with `settled()`: the pass running now (on whichever set it began with),
  *  finished. */
 export function startSweeps(opts: {
   intervalMs: number;
+  tidyMs?: number;
   current: () => (Omit<SweepDeps, "emit" | "now"> & { emit: SweepDeps["emit"] }) | undefined;
   log: (line: string) => void;
 }): (() => void) & { settled: () => Promise<void> } {
   let pass: Promise<void> | undefined;
+  const tidied = new WeakMap<IndexSet, number>(), tidyMs = opts.tidyMs ?? ARTIFACT_INDEX_MARKER_TTL_MS;
   const timer = setInterval(() => {
     const deps = opts.current();
     if (pass !== undefined || deps === undefined) return;
     pass = sweepOnce(deps)
-      .then(() => undefined, (e: unknown) => opts.log(`! artifacts: the sweep stopped part way (${(e as Error).message}); the next pass finishes it`))
+      .then(async () => {
+        const last = tidied.get(deps.kv), now = performance.now();
+        if (last !== undefined && now - last < tidyMs) return;
+        await expireOldMarkers(deps);
+        tidied.set(deps.kv, now);
+      })
+      .catch((e: unknown) => opts.log(`! artifacts: the sweep stopped part way (${(e as Error).message}); the next pass finishes it`))
       .finally(() => { pass = undefined; });
   }, opts.intervalMs);
   timer.unref?.();

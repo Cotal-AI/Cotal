@@ -565,7 +565,7 @@ export async function containLifecycleFamily(
   const family = await enumerateAgentFamily(reg, args.lifecycleUid);
   let revokedRows = 0;
   for (const item of family) {
-    if ((await markLedgerRowRevoked(authKv, item.key)) === "revoked") revokedRows++;
+    if ((await markLedgerRowRevoked(authKv, item.key, undefined, "barrier")) === "revoked") revokedRows++;
   }
   const sessionIds = new Set<string>();
   for (const item of family)

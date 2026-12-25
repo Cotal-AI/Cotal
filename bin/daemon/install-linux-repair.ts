@@ -128,7 +128,7 @@ export function observeSystemdRepairUnit(run: NativeRun, receipt: UnitReceipt, s
   const matches = (expected: string[]) => program === expected[0] && JSON.stringify(args) === JSON.stringify(expected.map((part, i) => i ? part.replaceAll("$", "$$$$") : part));
   if (JSON.stringify(flags) !== "[]" || (!matches(argv) && !(previousSource && settled && matches(recordedSystemdArgv(previousSource))))) throw conflict();
   // Reload can replace ExecStart while retaining MainPID from an earlier command.
-  // A zero PID is usable only by lifetime recovery, which also verifies the socket peer and rechecks the invocation.
+  // Any daemon-reload clears it. A zero PID is usable only by a caller that also verifies the socket peer and rechecks the invocation.
   const execPid = value.data[0][7];
   if (pid > 0 && execPid !== pid && !(execPid === 0 && purpose === "lifetime")) throw conflict();
   if (needsReload !== "no" && !settled) throw conflict();

@@ -112,6 +112,11 @@ export interface ArtifactStoreDirectAt {
   copy(uploadId: string, digest: string, sourceEtag: string, guard: ArtifactStoreGuard): Promise<void>;
   /** A GET link for one closed range of the durable copy of (digest, uploadId). Signs locally. */
   rangeLink(digest: string, uploadId: string, offset: number, length: number): Promise<ArtifactStoreLink>;
+  /** Put an empty object in the place of the stage of an ended upload, in one step. Its bytes go, and its key
+   *  stays taken, so its link stores nothing again. */
+  emptyStaged(uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
+  /** Delete the stage of `uploadId`. Deleting what is not there succeeds, here and in {@link removeDurable}: a caller
+   *  that got no answer asks again. */
   removeStaged(uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
   removeDurable(digest: string, uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
   /** Names only: stage upload ids and durable (digest, uploadId) pairs, with the store's times. */
@@ -122,6 +127,8 @@ export interface ArtifactStoreDirectAt {
 export interface ArtifactStoreDirect {
   /** The longest a link stays usable for starting a request, in seconds: at most 300. */
   readonly linkTtlSeconds: number;
+  /** The largest object that one upload and one copy can make, in bytes. Absent: 256 MiB (`ARTIFACT_MAX_BYTES`). */
+  readonly maxObjectBytes?: number;
   /** Identifies the bound location. Records carry it. */
   readonly configId: string;
   /** The operations under one storage generation, which the daemon allocates. */

@@ -42,6 +42,8 @@ pub fn not_confirmed(target: &str) -> ServiceRecord {
 pub enum Seen {
     /// The service answered on the target version.
     Answered,
+    /// The read was refused because no background service is set up on this computer, so there is none to wait for.
+    NotSetUp,
     /// A read was sent and nothing answered: it failed or timed out.
     Silent,
     /// A service answered, on another version. It is still the old one, which may be waiting on purpose for running agents,
@@ -51,6 +53,16 @@ pub enum Seen {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step { ReadAgain, Record, Done }
 
+/// What a status frame showed about the service on `target`. The bridge marks a refusal with `installed: false` only when it
+/// found no service on this computer; any other refusal says nothing about that, so it counts as silence.
+pub fn seen(frame: &serde_json::Value, target: &str) -> Seen {
+    if frame["ok"].as_bool() == Some(true) {
+        return if frame["result"]["version"].as_str() == Some(target) { Seen::Answered } else { Seen::OtherVersion };
+    }
+    let error = &frame["error"];
+    if error["code"].as_str() == Some("NOT_RUNNING") && error["detail"]["installed"].as_bool() == Some(false) { Seen::NotSetUp } else { Seen::Silent }
+}
+
 /// Whether the deadline has come. No usable deadline counts as come, so a start-up with an unusable time reads once and records.
 pub fn deadline_come(now_ms: u64, until_ms: Option<u64>) -> bool {
     until_ms.map_or(true, |until| now_ms >= until)
@@ -59,7 +71,7 @@ pub fn deadline_come(now_ms: u64, until_ms: Option<u64>) -> bool {
 /// What to do after a read. The wait ends at the deadline whatever a single read did.
 pub fn after_read(seen: Seen, now_ms: u64, until_ms: Option<u64>) -> Step {
     match seen {
-        Seen::Answered => Step::Done,
+        Seen::Answered | Seen::NotSetUp => Step::Done,
         _ if !deadline_come(now_ms, until_ms) => Step::ReadAgain,
         Seen::Silent => Step::Record,
         Seen::OtherVersion => Step::Done,
@@ -197,6 +209,8 @@ pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Re
     if outcome == "updated" && code == 0 && app_version == receipt.target {
         receipt.phase = "installed".into();
         receipt.reason = None;
+        // Setup found no background service, so there is none to wait for.
+        if result["service"].as_str() == Some("none") { receipt.outcome = Some("updated-app-only".into()); }
         return (receipt, None);
     }
     if matches!(outcome, "started-unconfirmed" | "updated-with-loss") && code == 23 && app_version == receipt.target {
@@ -223,6 +237,19 @@ fn read_setup_fields(receipt: &mut Receipt, result: &serde_json::Value) {
     if let Some(continuity) = result.get("continuity").filter(|value| value.is_object()) {
         receipt.continuity = Some(continuity.clone());
     }
+}
+
+/// The programs setup refused over that are still open now, as "name (pid)". `start` reads a process's start time, so another
+/// process that has the same id by now does not count.
+pub fn still_open(receipt: &Receipt, start: impl Fn(u32) -> Option<String>) -> Vec<String> {
+    if receipt.phase != "failed" { return Vec::new(); }
+    let rows = receipt.blocking.as_ref().and_then(|value| value.as_array());
+    rows.into_iter().flatten().filter_map(|row| {
+        if row["kind"].as_str() != Some("program") { return None; }
+        let (name, birth) = (row["name"].as_str()?, row["birth"].as_str()?);
+        let pid = u32::try_from(row["pid"].as_u64()?).ok()?;
+        (start(pid)? == birth).then(|| format!("{name} ({pid})"))
+    }).collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -291,6 +318,20 @@ pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_setup_names_only_the_programs_that_are_still_open() {
+        let installing = Receipt { schema: 1, from: "0.198.0".into(), target: "0.199.0".into(), phase: "installing".into(), reopen: false, relaunch_pending: true, reason: None, code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
+        let program = |pid: u32, birth: &str| serde_json::json!({"kind":"program","name":"node.exe","pid":pid,"birth":birth});
+        let refused = serde_json::json!({"schema":1,"outcome":"refused","code":21,"message":"Close programs using this installation before retrying.","toVersion":"0.199.0",
+            "blocking":[program(1, "10"), program(2, "20"), program(3, "30"), {"kind":"agent","name":"alpha","space":"work"}, {"kind":"program","name":"node.exe","pid":1}]});
+        let (receipt, _) = reconcile_setup(installing, "0.198.0", Ok(Some(&refused)));
+        // 1 still runs, 2 has ended and 3 is another process by now.
+        let start = |pid: u32| match pid { 1 => Some("10".to_string()), 3 => Some("31".to_string()), _ => None };
+        assert_eq!(still_open(&receipt, start), ["node.exe (1)"]);
+        assert!(still_open(&receipt, |_| None).is_empty());
+        assert!(still_open(&Receipt { phase: "installed".into(), ..receipt }, start).is_empty());
+    }
 
     // The exact durable field list accepted by the v0.198.0 reader.
     #[derive(Deserialize, Serialize)]
@@ -362,6 +403,26 @@ mod tests {
         assert_eq!(after_read(Seen::OtherVersion, 999, Some(1_000)), Step::ReadAgain);
         assert_eq!(after_read(Seen::OtherVersion, 1_000, Some(1_000)), Step::Done);
         assert_eq!(after_read(Seen::OtherVersion, 0, None), Step::Done);
+    }
+    #[test]
+    fn a_computer_with_no_service_set_up_ends_the_wait_with_no_record() {
+        let refused = |code: &str, detail: serde_json::Value| serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":code,"message":"not running","detail":detail}});
+        assert_eq!(seen(&refused("NOT_RUNNING", serde_json::json!({"installed":false})), "0.198.0"), Seen::NotSetUp);
+        for (now, until) in [(0, Some(1_000)), (9_000, Some(1_000)), (0, None)] {
+            assert_eq!(after_read(Seen::NotSetUp, now, until), Step::Done, "at {now} with {until:?}");
+        }
+        for frame in [
+            refused("NOT_RUNNING", serde_json::json!({"installed":true})),
+            refused("NOT_RUNNING", serde_json::json!({"installed":true,"stopped":"by-you"})),
+            refused("NOT_RUNNING", serde_json::Value::Null),
+            refused("NOT_ANSWERING", serde_json::json!({"installed":false})),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(seen(&frame, "0.198.0"), Seen::Silent, "{frame}");
+        }
+        let answer = serde_json::json!({"ok":true,"result":{"version":"0.198.0"}});
+        assert_eq!(seen(&answer, "0.198.0"), Seen::Answered);
+        assert_eq!(seen(&answer, "0.198.1"), Seen::OtherVersion);
     }
     #[test]
     fn an_unusable_deadline_reads_once_and_records_at_once() {
@@ -472,14 +533,21 @@ mod tests {
         assert_eq!(installed.phase, "installed");
         assert!(installed.reason.is_none());
         assert!(reason.is_none());
+        let app_only = serde_json::json!({"schema":1,"outcome":"updated","code":0,"service":"none","toVersion":"0.164.9"});
+        let (installed_app_only, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&app_only)));
+        assert_eq!(installed_app_only.phase, "installed");
+        assert_eq!(installed_app_only.outcome.as_deref(), Some("updated-app-only"));
+        assert_eq!(installed_app_only.code, Some(0));
+        assert!(reason.is_none());
         let unconfirmed = serde_json::json!({"schema":1,"outcome":"started-unconfirmed","code":23,"message":"Cotal 0.164.9 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status.","toVersion":"0.164.9"});
         let (code23, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&unconfirmed)));
         assert_eq!(code23.phase, "installed");
         assert_eq!(code23.outcome.as_deref(), Some("started-unconfirmed"));
-        assert_eq!(code23.reason.as_deref(), Some("Cotal 0.164.9 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status."));
+        let message = unconfirmed["message"].as_str().unwrap();
+        assert_eq!(code23.reason.as_deref(), Some(message));
         assert_eq!(code23.code, Some(23));
         assert!(installed.outcome.as_deref() == Some("updated") && installed.code == Some(0), "a confirmed update carries its own outcome, not the record");
-        assert_eq!(reason.as_deref(), Some("Setup code 23: Cotal 0.164.9 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status."));
+        assert_eq!(reason.as_deref(), Some(format!("Setup code 23: {message}").as_str()));
         let loss = serde_json::json!({"schema":1,"outcome":"updated-with-loss","code":23,"toVersion":"0.164.9","continuity":{"state":"lost","lost":[{"kind":"agent","name":"writer","space":"team","now":"absent"}]}});
         let (lost, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&loss)));
         assert_eq!(lost.phase, "installed");

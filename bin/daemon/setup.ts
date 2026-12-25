@@ -19,13 +19,14 @@ import { codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState
 import { listIdpAccounts, normalizeIdpUrl } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
-import { loginBeforeInstall, loginFailure, loginFromCli } from "./cli-login.js";
+import { CHOOSE_ACCOUNT, loginBeforeInstall, loginFailure, loginFromCli, refuseSignInWithoutInput } from "./cli-login.js";
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { exchangeDesktopRequest } from "./desktop.js";
 import { reportWhileWaiting } from "./setup-wait.js";
 import type { PeerPid, PeerUid } from "./endpoint.js";
 import type { HostedManager, LoginPrompt, LoginResult, RegisterResult, ServiceConnectionState } from "./protocol.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, planInstall, planUninstall, planInstalledPathRefresh, resumeInterruptedServiceChange, startInstalled, restartInstalled, unitReceiptFile } from "./install.js";
+import { answersAsLeftover } from "./install-leftover.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { claimSuspendableDaemonClosure } from "./startup-recovery.js";
 import { fromRegister } from "./service.js";
@@ -195,7 +196,9 @@ export function installedUnitForSetup(paths: DaemonPaths, home?: string): string
 }
 
 async function refuseUnsupervisedDaemon(opts: InstallOptions): Promise<void> {
-  if (!await daemonAnswers(opts)) return;
+  const answer = await queryDaemon({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid }).catch(() => undefined);
+  // A service that lost its record answers here too. The install takes it over.
+  if (!answer?.ok || answersAsLeftover(opts.paths, opts.daemonHome, answer.result.pid)) return;
   throw new CommandFailure("refused", "CONFLICT", `a daemon already answers ${opts.paths.socket} and no installed unit is recorded for it, so this would install a second one that its lifetime lock refuses; nothing was installed`, {
     remedy: opts.space ? `stop that daemon and run this again, or keep it and run ${codeSpan(daemonCommandCopy("register", opts.daemonHome, [["--space", opts.space]]))} and ${codeSpan(daemonCommandCopy("service-connect", opts.daemonHome, [["--space", opts.space]]))} by hand` : "stop that daemon and run this again to install its persistent service",
     native: { code: "RUNNING_WITHOUT_UNIT" },
@@ -407,7 +410,7 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
   const signedIn = discovery.ok && !("event" in discovery) && "signedInProviders" in discovery.result
     && discovery.result.signedInProviders?.includes(opts.idp);
   if (!signedHere && (!signedIn || opts.discoveryPins)) {
-    if (opts.existingSignInOnly) throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon is not signed in; pass --idp <url> to connect an account");
+    if (opts.existingSignInOnly) throw new CommandFailure("refused", "AUTH_REQUIRED", `The daemon is not signed in; ${CHOOSE_ACCOUNT}`);
     const signed = await loginFromCli(opts);
     if (!signed.ok) throw new CommandFailure("refused", "AUTH_REQUIRED", signed.message, { native: { code: signed.code } });
     if (signed.result.outcome === "failed") throw loginFailure(signed.result);
@@ -488,6 +491,7 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<R
       native: { code: "IDP_MISMATCH" },
     });
   }
+  refuseSignInWithoutInput();
   opts.report("sign-in: approve this machine on another device", { step: "sign-in", outcome: "running", detail: "approve this machine on another device" });
   const reply = await loginFromCli({
     paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, idp: opts.idp,
@@ -619,6 +623,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       }
     }
     if (!hasSpace() && opts.idp && !signedInToProvider()) {
+      refuseSignInWithoutInput();
       opts.report("sign-in: approve this machine on another device", { step: "sign-in", outcome: "running", detail: "approve this machine on another device" });
       const signed = await loginFromCli({ ...opts, idp: opts.idp });
       if (!signed.ok) throw new CommandFailure("refused", "AUTH_REQUIRED", `the daemon refused discovery sign-in: ${signed.code} ${signed.message}`, { native: { code: signed.code }, remedy: `run ${codeSpan(daemonCommandCopy("login", opts.daemonHome, [["--idp", opts.idp]]))}` });

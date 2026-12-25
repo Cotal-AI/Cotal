@@ -14,8 +14,10 @@ const root = mkdtempSync(join(tmpdir(), "mgr-exit-"));
 const paths = daemonPaths({ XDG_RUNTIME_DIR: root }, root);
 const version = "0.0.0";
 const entry = new URL("../dist/daemon/manager-unit.js", import.meta.url).href;
+const stamping = new URL("../../implementations/manager/dist/stamp-console.js", import.meta.url).href;
 const script = `
   import { serveManagerUnit } from ${JSON.stringify(entry)};
+  import { stampConsole } from ${JSON.stringify(stamping)};
   process.on('SIGUSR2', () => {
     console.error('first diagnostic');
     console.error('failed with eyJtest.secret.signature');
@@ -23,6 +25,7 @@ const script = `
     process.exit(23);
   });
   process.on('SIGTERM', () => {
+    if (process.argv[2] === 'stubborn') return;
     if (process.argv[2] === 'deadline') console.error('shutting down');
     process.exit(0);
   });
@@ -32,6 +35,7 @@ const script = `
     if (frame.kind === 'machine-generation') control.send({ ...frame, kind: 'machine-generation-result', ok: true, seats: 0 });
   });
   if (process.argv[2] === 'deadline') {
+    stampConsole();
     console.error('manager startup: binding the service endpoint');
     console.error('manager startup: reconciling predecessor goals');
   }
@@ -70,6 +74,7 @@ try {
         const log = join(root, "manager.log");
         assert.equal(await retirement.stopChild(live, { reason, lastLine,
           log: line => appendFileSync(log, line) }), reason);
+        assert.match(readFileSync(log, "utf8"), /^\d{4}-\d{2}-\d{2}T[\d:.]+Z manager startup: reconciling predecessor goals$/m);
         const detail = `${reason}. Last startup line: ${lastLine}`;
         assert.equal(live.view.lastExit, detail);
         assert.ok(readFileSync(log, "utf8").endsWith(`${detail}\n`));
@@ -85,6 +90,21 @@ try {
       if (manager.connected) await manager.stopUnit();
       await findManagerUnit(root, space, paths);
     }
+  }
+  const stubborn = linuxManagerHost.location(root, "stubborn", paths);
+  mkdirSync(dirname(stubborn.file), { recursive: true, mode: 0o700 });
+  const ignoring = await launchManagerUnit(root, "stubborn", paths, version, process.execPath, [fixture, "stubborn"], root, process.env);
+  try {
+    const began = performance.now();
+    await ignoring.stopOrEnd(2000);
+    const seconds = Math.round((performance.now() - began) / 100) / 10;
+    assert.equal(linuxManagerHost.alive({ ...ignoring.occurrence, launch: "" }), false);
+    // Left alone, the service manager waits 90 seconds before it ends a unit that ignores it.
+    assert.ok(seconds >= 2 && seconds < 30, `${seconds} seconds`);
+    console.log(`stubborn: ended after ${seconds} seconds`);
+  } finally {
+    ignoring.release();
+    await findManagerUnit(root, "stubborn", paths);
   }
   assert.deepEqual(failures, []);
 } finally {
