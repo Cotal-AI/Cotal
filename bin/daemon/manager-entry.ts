@@ -74,12 +74,12 @@ const command: Command = {
       control.send({ kind: "manager-instance", instanceId: request.request.instanceId });
       try { return await authority.call(provider, request); }
       catch (error) {
-        const status = (error as { status?: unknown }).status;
+        const { status, refusal } = error as { status?: unknown; refusal?: unknown };
         const message = error instanceof Error ? error.message : "Manager authority preparation failed";
         const rejected = error instanceof IdpSessionRejectedError;
         const code = rejected || status === 401 ? "sign-in-required" : status === 403 ? "permission-denied" :
           error instanceof IdpUnreachableError || error instanceof ManagerAuthorityTransportError ? "space-unavailable" : managerStartupCode(error);
-        control.send({ kind: "manager-refusal", reason: message, terminal: rejected || status === 400 || status === 401 || status === 403 || status === 404, status, code });
+        control.send({ kind: "manager-refusal", reason: message, terminal: rejected || status === 400 || status === 401 || status === 403 || status === 404, status, code, refusal });
         throw error;
       }
     };
@@ -100,11 +100,10 @@ async function readApplicationPath(): Promise<ApplicationPathRead> {
     return { path: process.platform === "win32" ? path : serviceApplicationPath(path) };
   } catch (error) {
     // Do not put the shell's output or environment on a connector row.
-    const reader = process.platform === "win32" ? "PowerShell" : "the login shell";
-    const failure = error instanceof ApplicationPathProbeError ? error : undefined;
+    const windows = process.platform === "win32", failure = error instanceof ApplicationPathProbeError ? error : undefined;
     const detail = failure?.kind === "timeout" ? `reading PATH timed out after ${timeoutMs / 1_000} seconds`
       : failure?.kind === "empty" ? "the read returned no absolute entries"
-      : failure?.probeDetail ? `${reader} ${failure.probeDetail}` : "the read failed";
-    return { unavailableReason: `Could not refresh the account's application PATH: ${detail}. Check that ${reader} returns an absolute PATH promptly, then try again.` };
+      : failure?.probeDetail ? windows ? failure.probeDetail : `the login shell ${failure.probeDetail}` : "the read failed";
+    return { unavailableReason: `Could not refresh the account's application PATH: ${detail}. ${windows ? "Check the Path variable in Windows' environment settings" : "Check that the login shell returns an absolute PATH promptly"}, then try again.` };
   }
 }

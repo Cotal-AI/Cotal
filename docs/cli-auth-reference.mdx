@@ -470,24 +470,28 @@ and the grant does not expire. See [identity & auth](identity-authority.mdx).
 ## doctor [#doctor]
 
 ```bash
-cotal doctor auth [--space <space>] [--fix] [--json|--plain]
+cotal doctor [auth] [--space <space>] [--json|--plain]
+cotal doctor auth --fix [--space <space>] [--json|--plain]
 ```
+
+`cotal doctor` runs the same check as `cotal doctor auth`. `--fix` needs the word `auth`.
 
 This inspects the current root's local credential claims and recorded renewal state. It does not
 prove current broker authorization, daemon adoption, connected agents or task progress. The shared
 report keeps full credential paths and public issue/expiry metadata; JSON retains all diagnostic
-rows without JWTs, seeds, fingerprints or raw parser/renewal error bodies. JSON reports, including
-refusals, set `command` to `doctor auth`. On a root that holds several
-spaces, `--space` names one; it defaults to the sole space. An invalid `--space` value such as `.`
-refuses with `USAGE_INVALID` (exit 1) before reading local signing trust. Run `cotal space` to
-find the registered name. If a damaged registration prevents the diagnostic from determining the
-space's mode, it refuses with `SCHEMA_INVALID` (exit 1) with or without `--space`. The refusal
-names the file and provides a recovery step.
+rows without JWTs, seeds, fingerprints or raw parser/renewal error bodies. JSON reports set
+`command` to `doctor auth`. A refusal sets it to the command you typed, `doctor` or `doctor auth`.
+On a root that holds several spaces, `--space` names one; it defaults to the sole space. An invalid
+`--space` value such as `.` refuses with `USAGE_INVALID` (exit 1) before reading local signing
+trust. Run `cotal space` to find the registered name. If a damaged registration prevents the
+diagnostic from determining the space's mode, it refuses with `SCHEMA_INVALID` (exit 1) with or
+without `--space`. The refusal names the file and provides a recovery step.
 
 Without `--space`, a root with several
-spaces refuses with `TARGET_AMBIGUOUS` (exit 2) and names them. This includes multiple open spaces
-registered at the same root. With or without `--fix`, stay in that folder and pass `--space` with
-one of the listed names. The suggested command for an open space keeps `--json` or `--plain` and accepts names that start with a dash. In a folder whose root holds no space,
+spaces refuses with `TARGET_AMBIGUOUS` (exit 2) and names them. It counts the spaces whose signing
+trust the root holds and the open spaces registered at it. With or without `--fix`, stay in that folder and pass `--space` with
+one of the listed names. The suggested command keeps `--json` or `--plain`. Write a name that
+starts with a dash as `--space=<name>`. In a folder whose root holds no space,
 the report is partial (exit 4) and its next step is to run it in a space's root, which `cotal space`
 lists. If the diagnostic cannot establish the project's space and finds unreadable prepared records,
 it names those records and their recovery steps without assuming which folder they belong to.
@@ -525,8 +529,12 @@ changing permissions.
 
 ### Diagnosis limits
 
-Plain diagnosis starts no repair or connection. A required legacy credential or user-auth directory
+Plain diagnosis starts no repair. A required legacy credential or user-auth directory
 migration refuses instead of silently moving files or reading canonical absence as an empty scope.
+When the folder holds signing trust, the report also asks the recorded Managers of the spaces registered on
+this computer which seats their next stop ends, as
+[`cotal manager seats`](cli-agents-reference.mdx#seats) does. It connects to those spaces for that, and a Manager
+that does not answer or whose record is damaged is listed as unknown.
 A credential file that other accounts can open is a finding that names its mode, with `chmod 600`
 on the file as its repair. That includes the space's own store credentials, and the other files are
 still checked. Each file is also parsed the way `--creds` checks one, so a file the NATS
@@ -653,10 +661,19 @@ session stays valid until it expires or is revoked at the provider, and the rece
 `logout` does not seed or refresh connectors, so a connector
 install problem does not keep the cached login.
 
+If local permissions prevent sign-out, the terminal shows the command to restore access. In the
+desktop app, you can review which files and folders need access restored and approve that change
+separately. After restoring access, review sign-out again.
+
 Signing out on a computer logs that computer out. If agents are running for the account's
-spaces on this computer, `cotal logout` names them and asks first in a terminal (declining
-changes nothing); without a terminal, it refuses unless `--stop-agents` is passed. When the
-background service is stopped (including when you stopped it with `cotal daemon stop`),
+spaces on this computer, `cotal logout` shows the list and asks for confirmation in a terminal.
+Without a terminal, it refuses unless `--stop-agents` is passed. That flag shows the list and
+proceeds without a question. The list identifies any spaces where agents could not be listed.
+With `--json`, the list goes to stderr. If the account, spaces, or running agents change after
+the review, sign-out refuses before stopping or disconnecting anything. Run it again to see the
+current list. If the running background service cannot provide a review, restart it as directed
+by the command, then sign out again.
+When the background service is stopped (including when you stopped it with `cotal daemon stop`),
 `cotal logout` disconnects this computer's spaces and signs out without starting the service
 or turning automatic start back on. It checks each space before stopping anything (including
 verifying that the provider session can still authorize Manager deregistration unless `--local`
@@ -768,6 +785,10 @@ The connector passes `--require-approval`. Every provision needs approval with o
 an earlier CLI that opened identities without approval refuses the unknown flag before doing
 anything. A saved request that was never issued needs the person's decision even when an earlier
 version saved it.
+
+If the space gives a JSON HTTP 400 answer to the initial send of a new request, provision removes
+the record and answers `"refused":"refused"` with what the request asked for. The same answer to a
+request that was already sent before leaves it saved.
 
 If the account service rejects the request with HTTP 401, the original request stays saved. For
 the exact reasons `not signed in`, `machine-forgotten`, and `computer-removed`, the error gives a

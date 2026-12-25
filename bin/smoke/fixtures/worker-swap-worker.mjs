@@ -57,6 +57,15 @@ function attach() {
     const done = result => { note({ ev: "answered", method }); send({ kind: "return", version, id, result }); };
     const later = ms => void setTimeout(() => done(), ms);
     note({ ev: "call", method });
+    if (scenario === "retain-stop") {
+      if (method === "retain-hold-changes") return done(existsSync(config.holdsnap) ? { busy: "registering a space" } : { held: true });
+      if (method === "retain-prepare" || method === "retain-verify") return done(true);
+      if (method === "retain-hold-seats") {
+        poll(config.fill, () => { reconnect = true; socket.destroy(); });
+        return done();
+      }
+      if (method === "close") note({ ev: "retain-close", retained: args[0] === true });
+    }
     if (method === "snapshot" && existsSync(config.holdsnap ?? "")) return;
     if (method === "preflight" && role === "next" && scenario === "full-map") return poll(config.fill, () => done(status()));
     if (method === "preflight" || method === "snapshot") return done(status());

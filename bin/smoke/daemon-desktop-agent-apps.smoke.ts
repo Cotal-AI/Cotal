@@ -146,11 +146,10 @@
  *      is aborted. The run reports code 3, not cancelled and not timed out, and the holder's file appears. The control is a
  *      looping login aborted 100 ms in: the run reports cancelled, and the holder's file never appears. COUNT
  *      `exit_seen_before_stop code=3 cancelled=0 timed_out=0 holder_finished=1 control_cancelled=1 control_holder_finished=0`;
- *  R3: a signal already aborted when run() starts. The login prints `started` and loops. The cancel is made before the login's
- *      exit can be seen, so it kills the group at once: the run reports cancelled with no exit code, and the holder's file never
- *      appears. The control is the same login with a signal that is never aborted and a 300 ms limit: the run reports timed out
- *      and not cancelled. COUNT
- *      `already_aborted_cancels cancelled=1 code=null holder_finished=0 control_cancelled=0 control_timed_out=1`;
+ *  R3: a signal already aborted when run() starts. The login prints `started` and loops. Nothing is started: the run reports
+ *      cancelled with no exit code and no output, and the login wrote no pid. The control is the same login with a signal that
+ *      is never aborted and a 300 ms limit: it wrote its pid, and the run reports timed out and not cancelled. COUNT
+ *      `already_aborted_cancels cancelled=1 code=null started=0 lines=0 control_cancelled=0 control_timed_out=1 control_started=1`;
  *  R4: after the settle, a line is neither kept nor emitted. A login whose holder waits for a file the cell writes after the
  *      settle, then prints `late line` and touches its file; the login exits 0 at once, with a 300 ms limit. Half a second after
  *      the holder's file appears, the tail the run returned has no `late line`, and no emitted line is `late line`. The
@@ -228,30 +227,52 @@
  *  next app change admitted; with the caller still present, the same stalled download reports the installer time limit. COUNT
  *      installer_download_lost_caller outcome=OPERATION_FAILED stopped=1 curl_gone=1 on_time=1 next_ok=1 control_ok=1
  *  Each download cell adds one check, bringing the Linux total from 261 to 271.
+ *  Four Linux regression cells run the shipped requests in separate processes with a lowered descriptor limit and no fixture
+ *  error listener. They exhaust descriptors at the named spawn and release descriptors in the control.
+ *  The status reader rejects, and the same status failure in an app listing reads as unknown. If the shell cannot start,
+ *  the installer reaps its already-started download and the request reports an operation failure. If curl cannot start,
+ *  the request refuses before starting a shell.
+ *      COUNT spawn_emfile_sign_in error=EMFILE survived=1 control=signed-in
+ *      COUNT spawn_emfile_status error=status-did-not-run reading=auth-unknown survived=1 control=in
+ *      COUNT spawn_emfile_shell error=OPERATION_FAILED curl_gone=1 survived=1 control=installed
+ *      COUNT spawn_emfile_curl error=DEPENDENCY_UNAVAILABLE shell_started=0 survived=1 control=installed
+ *  The fifth cell is a compatibility control: removing curl after PATH lookup already led to a prompt download refusal
+ *  at 0abfda39. Its paired trial keeps curl in place and installs normally.
+ *      COUNT spawn_enoent_curl error=DEPENDENCY_UNAVAILABLE shell_left=0 survived=1 control=installed
+ *  Each spawn cell adds one check, bringing the Linux total from 271 to 276.
+ *  Three Linux cells hold Claude Code's sign-in open through the running service, and shorten only its 10-minute limit, to
+ *  5 seconds. The stand-in prints the short address Claude Code 2.1.357 prints. In each, the app gets that address.
+ *  T1: nobody finishes it. The reply says so, and the login is gone. COUNT
+ *      sign_in_unfinished page_offered=1 reply=OPERATION_FAILED:TIMED_OUT says="The sign-in wasn’t finished within 10 minutes, so Cotal stopped it."
+ *  T2: the login ends by itself with exit code 3. The reply stays the general one. COUNT
+ *      sign_in_failed_itself page_offered=1 reply=OPERATION_FAILED:undefined says="The agent app operation could not finish."
+ *  T3: it is finished in time. COUNT sign_in_finished page_offered=1 reply=signed-in says=undefined
+ *  They add one check each, and the exact short address and its near misses add 16, bringing the Linux total from 276 to 295.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpsServer } from "node:https";
 import { createConnection, createServer, type Socket } from "node:net";
 import { once } from "node:events";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { extensionsManifestPath, saveExtensionsManifest } from "@cotal-ai/workspace";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { CLAUDE_PROVIDER_KEYS } from "../../extensions/connector-claude-code/src/provider-keys.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { linuxManagerHost } from "../daemon/manager-host-linux.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
-import { withAppMutation } from "../daemon/agent-app-admission.js";
+import { withAppChange, withServiceChange } from "../daemon/agent-app-admission.js";
 import { keysFrom as keysFromData } from "../daemon/agent-app-provider-keys.js";
 import { installedVersion, statusReading } from "../daemon/agent-app-status.js";
 import { agentAppRequest, daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
 import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
+import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "../daemon/worker-protocol.js";
 import { userServiceFixture } from "./_user-service-fixture.js";
 
 if (process.platform === "win32") skipSuite("daemon-desktop-agent-apps: the recording curl and login-shell PATH are POSIX; Windows runs the real installers in the setup proof");
@@ -398,7 +419,7 @@ async function installerDownloadTrial(curlPath: string, key: Buffer, certPath: s
     let outcome = "ok", native: string | undefined, version: string | undefined, message = "", downloadRefusal = false;
     try {
       const install = () => agentAppRequest({ op: "agent-app-install", name: "probe-harness" }, "local", () => {});
-      const result = await (options ? withAppMutation(options.paths, install) : install());
+      const result = await (options ? withAppChange(options.paths, "probe-harness", install) : install());
       version = "app" in result ? result.app.version : undefined;
     } catch (error) {
       const failure = error as NodeJS.ErrnoException & { native?: { code: string } };
@@ -495,6 +516,7 @@ async function endedInstallerCells(curlPath: string, key: Buffer, certPath: stri
       const fields = `installer_download_${cell} outcome=${result.outcome} curl=${curl}${held ? ` helper=${Number(helper)}` : ""} curl_gone=${Number(result.curlGone)} on_time=${Number(onTime)} control_ok=${Number(controlOk)}`;
       console.log(`  COUNT ${fields}`);
       check((refused ? result.outcome === "DEPENDENCY_UNAVAILABLE" && result.downloadRefusal : result.outcome === "ok" && result.version === "9.8.7")
+        && (cell !== "held_refused" || result.curlExit === 22)
         && result.shellCode === 0 && result.curlGone && onTime && controlOk && curl === expected && helper === held,
       `${fields}; curl closed ${Math.round(result.curlAfterShell ?? -1)} ms and the reply came ${Math.round(result.afterShellExit ?? -1)} ms after the shell's exit; ${result.message}`);
     }
@@ -551,7 +573,7 @@ function installer(target: Isolated, host: string, binary: string, body: string,
 }
 const claudeStub = `case "$1 $2" in\n  "--version ") echo "9.8.7 (Claude Code)";;\n  "auth status") if [ -f "$HOME/.signed-in" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; else echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; fi;;\n  "auth login") echo "Opening browser to sign in…"; echo "If the browser didn't open, visit:"; echo "https://claude.ai/oauth/authorize?x=eyJsecret"; touch "$HOME/.signed-in";;\n  *) exit 2;;\nesac`;
 
-function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 120_000, spawned?: (child: ReturnType<typeof spawn>) => void): Promise<Frame[]> {
+function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 120_000, spawned?: (child: ReturnType<typeof spawn>) => void, leaveOpen = false): Promise<Frame[]> {
   return new Promise((resolve, reject) => {
     const child = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
     spawned?.(child);
@@ -560,8 +582,15 @@ function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 12
     child.stdout.on("data", (chunk: Buffer) => { out += chunk; });
     child.stderr.on("data", (chunk: Buffer) => { err += chunk; });
     child.once("close", () => { clearTimeout(timer); try { resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame)); } catch (error) { reject(new Error(`${String(error)}\n${out}\n${err}`)); } });
-    child.stdin.end(`${JSON.stringify(body)}\n`);
+    child.stdin.write(`${JSON.stringify(body)}\n`);
+    if (!leaveOpen) child.stdin.end();
   });
+}
+/** A request the cell can stop with the line the app sends. */
+function stoppable(target: Isolated, body: Record<string, unknown>) {
+  let child!: ReturnType<typeof spawn>;
+  const frames = request(target, body, 120_000, spawned => { child = spawned; }, true);
+  return { frames, stop: () => { child.stdin!.write('{"cancel":true}\n'); } };
 }
 const resultOf = (frames: Frame[]) => frames.at(-1)!;
 const appsOf = (frames: Frame[]) => (resultOf(frames).result!.apps as App[]);
@@ -577,9 +606,9 @@ async function waitFor<T>(read: () => T | Promise<T>, what: string, signal?: Abo
   throw new Error(`timed out waiting for ${what}`);
 }
 
-function launchService(target: Isolated, servicePath = target.env.PATH) {
+function launchService(target: Isolated, servicePath = target.env.PATH, extra: NodeJS.ProcessEnv = {}) {
   const child = spawn(node, [cli, "daemon", "serve"], {
-    env: smokeTelemetryEnv({ ...target.env, PATH: servicePath, COTAL_DAEMON_NATIVE_SERVICE: "1" }),
+    env: smokeTelemetryEnv({ ...target.env, ...extra, PATH: servicePath, COTAL_DAEMON_NATIVE_SERVICE: "1" }),
     cwd: target.dir, stdio: ["ignore", "ignore", "ignore"],
   });
   const exited = once(child, "exit");
@@ -633,6 +662,19 @@ case "$1 $2" in
 esac
 `;
 
+/** The address Claude Code 2.1.357 prints, with a made-up value: one value with no name. */
+const CLAUDE_SHORT_LINK = `https://claude.ai/oauth/authorize?z-${"aB3_-".repeat(8)}xyz`;
+
+/** The same stand-in as `claude`, which prints that address and, once `$HOME/.fail-<name>` appears, exits 3. */
+const HELD_CLAUDE = `#!/bin/sh
+case "$1 $2" in
+  "--version ") echo "9.8.7 (Claude Code)";;
+  "auth status") if [ -f "$HOME/.signed-in" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; else echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; fi;;
+  "auth login") name=$(cat "$HOME/.next-login"); printf '%s\\n' "$$" > "$HOME/.pid-$name"; echo "If the browser didn't open, visit:"; echo "${CLAUDE_SHORT_LINK}"
+    while [ ! -e "$HOME/.release-$name" ]; do [ ! -e "$HOME/.fail-$name" ] || exit 3; sleep 0.1; done; touch "$HOME/.signed-in"; exit 0;;
+esac
+`;
+
 /** Whether a stand-in login's recorded pid is still a process whose environment names this HOME, read from /proc as Cell 7
  *  reads it, so a reused pid passes only if its process also names this HOME. */
 function loginAlive(home: string, pid: number): boolean {
@@ -640,10 +682,11 @@ function loginAlive(home: string, pid: number): boolean {
 }
 
 /** One service sign-in through the bridge, held by the stand-in until its release file appears. */
-function heldSignIn(target: Isolated, name: string) {
+function heldSignIn(target: Isolated, name: string, app = "codex") {
   writeFileSync(join(target.home, ".next-login"), name);
   let attempt: string | undefined;
   let settled = false;
+  let stop!: () => void;
   const frames = new Promise<Frame[]>((resolve, reject) => {
     const child = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "ignore"] });
     let out = "";
@@ -658,11 +701,13 @@ function heldSignIn(target: Isolated, name: string) {
       settled = true;
       try { resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame)); } catch (error) { reject(error); }
     });
-    child.stdin.end(`${JSON.stringify({ op: "agent-app-sign-in", name: "codex" })}\n`);
+    child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in", name: app })}\n`);
+    stop = () => { child.stdin.write('{"cancel":true}\n'); };
   });
   const pidFile = join(target.home, `.pid-${name}`);
   return {
     frames,
+    stop: () => stop(),
     settled: () => settled,
     started: async () => {
       const pid = await waitFor(() => existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : undefined, `the ${name} login to start`);
@@ -965,16 +1010,16 @@ async function stopDecidedWhenItComes() {
     console.log(`  COUNT ${fields}`);
     check(own.code === 3 && !own.cancelled && !own.timedOut && finished("r2") && control.cancelled === true && !finished("r2c"), `R2: ${fields}`);
   }
-  // R3: a signal already aborted when run() starts cancels and kills the group.
+  // R3: a signal already aborted when run() starts starts nothing.
   {
     const aborted = new AbortController();
     aborted.abort();
     const own = await runChild(login("r3", groupHolder("r3"), loops, "echo started\n"), [], { env, timeoutMs: 60_000, signal: aborted.signal });
     const control = await runChild(login("r3c", groupHolder("r3c"), loops, "echo started\n"), [], { env, timeoutMs: 300, signal: new AbortController().signal });
-    await delay(3_000);
-    const fields = `already_aborted_cancels cancelled=${own.cancelled ? 1 : 0} code=${own.code} holder_finished=${finished("r3") ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`;
+    const started = existsSync(file("r3.pid")), controlStarted = existsSync(file("r3c.pid"));
+    const fields = `already_aborted_cancels cancelled=${own.cancelled ? 1 : 0} code=${own.code} started=${started ? 1 : 0} lines=${own.tail.length} control_cancelled=${control.cancelled ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_started=${controlStarted ? 1 : 0}`;
     console.log(`  COUNT ${fields}`);
-    check(own.cancelled === true && own.code === null && !finished("r3") && !control.cancelled && control.timedOut, `R3: ${fields}`);
+    check(own.cancelled === true && own.code === null && !started && own.tail.length === 0 && !control.cancelled && control.timedOut && controlStarted, `R3: ${fields}`);
   }
   // R4: a line written after the settle is neither in the tail nor emitted.
   {
@@ -1242,12 +1287,23 @@ async function signInCancelCells() {
       const reply = await cancelSignIn(target, attempt);
       const end = resultOf(await a.frames);
       const aLeft = loginAlive(target.home, pid) ? 1 : 0;
-      const lockFree = await withAppMutation(paths, async () => true).catch(() => false);
+      const lockFree = await withAppChange(paths, "codex", async () => true).catch(() => false);
       const bAlive = loginAlive(other.home, bPid) ? 1 : 0;
       b.kill("SIGKILL");
       console.log(`  COUNT sign_in_cancel_only reply=${reply.result?.outcome} attempt_matches=${reply.result?.attempt === attempt ? 1 : 0} a_left=${aLeft} sign_in_reply=${end.error?.code}:${nativeCode(end)} lock_free=${lockFree ? 1 : 0} b_alive=${bAlive}`);
       check(reply.ok && reply.result?.outcome === "cancelled" && reply.result.attempt === attempt && aLeft === 0 && end.error?.code === "USAGE_INVALID"
         && nativeCode(end) === "CANCELLED" && lockFree && bAlive === 1, `C1: ${JSON.stringify({ reply, end })}`);
+    }
+    // C1b: the app's own stop line, which carries no attempt, ends a sign-in the service runs.
+    {
+      const a = heldSignIn(target, "c1b");
+      const { pid } = await a.started();
+      a.stop();
+      const end = resultOf(await a.frames);
+      await waitFor(() => !loginAlive(target.home, pid), "the stopped login to end");
+      const lockFree = await withAppChange(paths, "codex", async () => true).catch(() => false);
+      console.log(`  COUNT sign_in_stop_line sign_in_reply=${end.error?.code}:${nativeCode(end)} lock_free=${lockFree ? 1 : 0} a_left=0`);
+      check(end.error?.code === "USAGE_INVALID" && nativeCode(end) === "CANCELLED" && lockFree, `C1b: ${JSON.stringify(end)}`);
     }
     // C2: attempt 1 cancelled, then attempt 2. One second after attempt 1's release is written, the signed-in mark is absent.
     {
@@ -1320,6 +1376,44 @@ async function signInCancelCells() {
   } finally { await running.stop(); }
 }
 
+/** T1, T2 and T3 in the header: a sign-in nobody finishes, through the shipped service with only its time limit shortened. */
+async function signInTimeLimitCells() {
+  const target = isolated("sign-in-limit");
+  recordService(target);
+  const native = fakeSystemd(target);
+  mkdirSync(join(target.home, ".local", "bin"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(target.home, ".local", "bin", "claude"), HELD_CLAUDE, { mode: 0o700 });
+  const clock = join(target.dir, "short-limit.mjs");
+  writeFileSync(clock, `const timers = globalThis.setTimeout;\nglobalThis.setTimeout = Object.assign((run, ms, ...rest) => timers(run, ms === ${AGENT_APP_SIGN_IN_TIMEOUT_MS} ? 5000 : ms, ...rest), timers);\n`, { mode: 0o600 });
+  const running = launchService(target, target.env.PATH, { NODE_OPTIONS: `--import=${pathToFileURL(clock).href}` });
+  const say = (cell: string, frames: Frame[]) => {
+    const end = resultOf(frames);
+    const page = progressOf(frames, "claude").includes(CLAUDE_SHORT_LINK) ? 1 : 0;
+    const reply = end.ok ? (end.result!.app as App).state : `${end.error?.code}:${nativeCode(end)}`;
+    console.log(`  COUNT ${cell} page_offered=${page} reply=${reply} says=${JSON.stringify(end.error?.message)}`);
+    return { page, reply, message: end.error?.message };
+  };
+  try {
+    native.setState("active");
+    await waitFor(() => running.status().catch(() => undefined), "the service endpoint");
+    const left = heldSignIn(target, "t1", "claude");
+    const { pid } = await left.started();
+    const unfinished = say("sign_in_unfinished", await left.frames);
+    check(unfinished.page === 1 && unfinished.reply === "OPERATION_FAILED:TIMED_OUT" && unfinished.message === "The sign-in wasn’t finished within 10 minutes, so Cotal stopped it."
+      && !loginAlive(target.home, pid), `T1: ${JSON.stringify(unfinished)}`);
+    const failing = heldSignIn(target, "t2", "claude");
+    await failing.started();
+    writeFileSync(join(target.home, ".fail-t2"), "");
+    const failed = say("sign_in_failed_itself", await failing.frames);
+    check(failed.reply === "OPERATION_FAILED:undefined" && failed.message === "The agent app operation could not finish.", `T2: ${JSON.stringify(failed)}`);
+    const finishing = heldSignIn(target, "t3", "claude");
+    await finishing.started();
+    finishing.release();
+    const finished = say("sign_in_finished", await finishing.frames);
+    check(finished.page === 1 && finished.reply === "signed-in", `T3: ${JSON.stringify(finished)}`);
+  } finally { await running.stop(); }
+}
+
 async function ownedInstall() {
   const target = isolated("owned-install");
   const service = recordService(target);
@@ -1334,7 +1428,7 @@ async function ownedInstall() {
     const frames = await replaceForPickup(installing, target, service, native, () => running.stop(), next => { running = next; });
     check(resultOf(frames).ok, `owned daemon installed Claude: ${JSON.stringify(frames)}`);
     check(progressOf(frames, "claude")[0] === "Downloading the Claude Code installer from claude.ai", `service-authorized installer emitted download progress: ${JSON.stringify(frames)}`);
-    check(!progressOf(frames, "claude").includes("progress 50%"), "service-authorized bridge does not relay arbitrary installer output");
+    check(progressOf(frames, "claude").includes("progress 50%"), "the app gets the installer's own progress with a running service too");
     check(readFileSync(target.env.CURL_CALLS!, "utf8").trim().split("\n").length === 1, "one installer download through the owned daemon");
     assert.deepEqual(resultOf(frames).result?.serviceRefresh, { state: "refreshed" }, JSON.stringify({ frames, actions: native.actions() })); checks++;
     assert.deepEqual(native.actions(), ["daemon-reload", "stop", "start"]); checks++;
@@ -1413,6 +1507,13 @@ async function checkAgainAfterSeat() {
     assert.deepEqual(installing.result?.serviceRefresh, { state: "pending", reason: "agents-running" }, JSON.stringify(installing)); checks++;
     check(seatRunning && native.actions().length === 0 && readFileSync(service.unitPath, "utf8") === service.unit && readFileSync(service.receiptFile, "utf8") === service.receipt,
       "the active seat keeps the unit and service untouched");
+    // The pickup restarts the service, which would end another app change the service runs. The last one to finish picks up.
+    const asked = requests.length;
+    await withAppChange(paths, "codex", async () => {
+      const during = resultOf(await request(target, { op: "agent-apps", refresh: true }));
+      assert.deepEqual(during.result?.serviceRefresh, { state: "pending", reason: "apps-changing" }, JSON.stringify(during)); checks++;
+    });
+    check(!requests.slice(asked).includes("managers-prepare-restart") && native.actions().length === 0, "a pickup during another app change asks for no restart");
     seat.kill("SIGTERM");
     await seatExited;
     // The renderer's status-driven retry emits the same refresh request as Check again.
@@ -1489,7 +1590,7 @@ async function bridgeDeathDuringInstall() {
     const exited = once(bridge!, "exit");
     bridge!.kill("SIGKILL");
     assert.deepEqual(await exited, [null, "SIGKILL"]);
-    await withAppMutation(daemonPaths(target.env, target.env.COTAL_HOME), async () => {
+    await withAppChange(daemonPaths(target.env, target.env.COTAL_HOME), "claude", async () => {
       check(!fixtureProcessAlive(bridge!.pid!, target), "the next gate holder acquired admission after the original bridge died");
     });
     // The fixture owns this PID. SIGKILL of a bridge cannot itself prove arbitrary makers exited.
@@ -1506,11 +1607,15 @@ async function bridgeDeathDuringInstall() {
   }
 }
 
-async function refusedApps(target: Isolated, management: string, reason: string) {
+/** An install needs nothing from the background service. Whatever state the service is in, the app is installed, and the answer
+ *  says that the service has not picked it up yet. */
+async function installsAnyway(target: Isolated, management: string) {
   const listed = resultOf(await request(target, { op: "agent-apps", refresh: true }));
-  check(listed.ok && listed.result?.management === management, `${management} read-only discovery: ${JSON.stringify(listed)}`);
-  const mutation = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
-  check(!mutation.ok && mutation.error?.code === "LIFECYCLE_BLOCKED" && mutation.error.native?.code === reason, `${reason} safe installation refusal: ${JSON.stringify(mutation)}`);
+  check(listed.ok && listed.result?.management === management, `${management} discovery: ${JSON.stringify(listed)}`);
+  const installed = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
+  check(installed.ok && (installed.result?.app as App | undefined)?.version === "9.8.7", `${management} does not stop an install: ${JSON.stringify(installed)}`);
+  assert.deepEqual(installed.result?.serviceRefresh, { state: "pending", reason: "unconfirmed" }, JSON.stringify(installed)); checks++;
+  return { listed, installed };
 }
 
 async function foreignOwnerCells() {
@@ -1521,17 +1626,17 @@ async function foreignOwnerCells() {
   writeFileSync(entry, "");
   const native = fakeSystemd(target);
   const service = recordService(target, entry);
+  installer(target, "claude.ai", "claude", claudeStub);
   for (const kind of ["cli", "app"]) {
     if (kind === "app") writeFileSync(join(root, "desktop-runtime.json"), "{}");
     const listed = resultOf(await request(target, { op: "agent-apps", refresh: true }));
     check(listed.ok && listed.result?.management === "other-copy" && !listed.result.serviceRefresh, `foreign ${kind} inventory remains read-only: ${JSON.stringify(listed)}`);
     assert.deepEqual(listed.result?.serviceOwner, { kind }); checks++;
-    const refused = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
-    check(!refused.ok && refused.error?.native?.code === "APP_OTHER_COPY", `foreign ${kind} refuses before install: ${JSON.stringify(refused)}`);
-    assert.deepEqual(refused.error?.native?.detail, { owner: { kind } }); checks++;
-    check(!JSON.stringify({ listed, refused }).includes(root), "foreign installation path is not public");
+    const { installed } = await installsAnyway(target, "other-copy");
+    assert.deepEqual(installed.result?.serviceOwner, { kind }); checks++;
+    check(!JSON.stringify({ listed, installed }).includes(root), "foreign installation path is not public");
   }
-  check(!existsSync(target.env.CURL_CALLS!) && native.actions().length === 0, "no maker or native mutation for a foreign owner");
+  check(native.actions().length === 0, "installing an app never changes a foreign service");
   check(readFileSync(service.unitPath, "utf8") === service.unit && readFileSync(service.receiptFile, "utf8") === service.receipt, "foreign unit and receipt remain unchanged");
 }
 
@@ -1584,7 +1689,111 @@ esac`;
 const PRIVATE_EMAIL = "synthetic.person@example.invalid";
 const PRIVATE_ORG = "Synthetic Organisation Name";
 
-const STATUS_CELLS = 59;
+const STATUS_CELLS = 61;
+
+type SpawnCell = "sign-in" | "status" | "shell" | "curl" | "curl-missing";
+
+type NativeSpawnOptions = { file: string; args: string[] };
+
+function spawnWithFullDescriptors(control: boolean, start: () => number): number {
+  const descriptors: number[] = [];
+  try {
+    try {
+      while (descriptors.length < 64) descriptors.push(openSync("/dev/null", "r"));
+      assert.fail("descriptor limit not reached");
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EMFILE") throw error; }
+    if (control) for (const fd of descriptors.splice(-16)) closeSync(fd);
+    return start();
+  } finally { for (const fd of descriptors) closeSync(fd); }
+}
+
+async function spawnFailureWorker(cell: SpawnCell, control: boolean) {
+  assert.match(readFileSync("/proc/self/limits", "utf8"), /^Max open files\s+64\s/m);
+  const target = isolated(`spawn-${cell}`);
+  Object.assign(process.env, target.env);
+  const executable = join(target.dir, "native", "probe-harness");
+  const curlPath = join(target.dir, "native", "curl");
+  const harness = '#!/bin/sh\ncase "$1" in --version) echo 9.8.7;; login|status) exit 0;; *) exit 2;; esac\n';
+  if (cell === "sign-in" || cell === "status") writeFileSync(executable, harness, { mode: 0o700 });
+  writeFileSync(curlPath, cell === "shell" && !control ? "#!/bin/sh\nexec sleep 40\n"
+    : `#!/bin/sh\ncat <<'INSTALL'\ncat > '${executable}' <<'HARNESS'\n${harness}HARNESS\nchmod 700 '${executable}'\nINSTALL\n`, { mode: 0o700 });
+  assert(extensionsManifestPath().startsWith(`${target.dir}/`));
+  saveExtensionsManifest({ extensions: [{
+    pkg: "probe-harness", version: "1.0.0", commands: [], provides: [{ kind: "connector", name: "probe-harness" }],
+    connectors: [{ name: "probe-harness", requires: ["probe-harness"], eventPlane: false, install: {
+      title: "Probe harness", maker: "Probe", installers: { linux: {
+        script: "https://127.0.0.1/install", shell: "sh", binDir: "~/.local/bin",
+      } }, ...(cell === "sign-in" || cell === "status" ? { signIn: { login: ["probe-harness", "login", "test"], status: ["probe-harness", "status", "test"] } } : {}),
+    } }],
+  }] });
+
+  const proto = ChildProcess.prototype as ChildProcess & { spawn(options: NativeSpawnOptions): number };
+  const spawnProcess = proto.spawn;
+  let download: ChildProcess | undefined, installer: ChildProcess | undefined, attempts = 0, missingCurlPipes = false;
+  proto.spawn = function (this: ChildProcess, options) {
+    const installerShell = basename(options.file) === "sh" && options.args.length === 1;
+    const isCurl = options.file === curlPath;
+    if (installerShell) installer = this;
+    if (isCurl) download = this;
+    const failHere = cell === "shell" ? installerShell : cell === "curl" || cell === "curl-missing" ? isCurl
+      : options.file === executable && options.args[1] === (cell === "sign-in" ? "login" : "status");
+    if (!failHere) return spawnProcess.call(this, options);
+    attempts++;
+    const start = () => spawnProcess.call(this, options);
+    if (cell !== "curl-missing") return spawnWithFullDescriptors(control, start);
+    if (!control) unlinkSync(curlPath);
+    const result = start();
+    missingCurlPipes = !!this.stdout && !!this.stderr;
+    return result;
+  };
+  let error = "none", reading: string | undefined, state: string | undefined;
+  try {
+    if (cell === "status") {
+      try { state = (await statusReading(["probe-harness", "status", "test"], executable, target.env.PATH!)).reading; }
+      catch (failure) { assert.equal((failure as Error).message, "the status command did not run"); error = "status-did-not-run"; }
+      const listing = await agentAppRequest({ op: "agent-apps" }, "local", () => {});
+      reading = "apps" in listing ? listing.apps.find(app => app.name === "probe-harness")?.state : undefined;
+    } else {
+      const result = await agentAppRequest({ op: cell === "sign-in" ? "agent-app-sign-in" : "agent-app-install", name: "probe-harness" }, "local", () => {});
+      state = "app" in result ? result.app.state : undefined;
+    }
+  } catch (failure) {
+    error = (failure as NodeJS.ErrnoException).code ?? "unexpected";
+    if (cell === "curl" || cell === "curl-missing") assert.match((failure as Error).message, /^the installer could not be downloaded/);
+  }
+  finally { proto.spawn = spawnProcess; }
+  assert.equal(attempts, cell === "status" ? 2 : 1);
+  if (cell === "curl-missing" && !control) assert(missingCurlPipes, "missing curl spawn must leave pipes for this cell");
+  const pid = download?.pid;
+  const curlGone = pid !== undefined && !existsSync(`/proc/${pid}`);
+  if (cell === "shell" && pid !== undefined && !curlGone) process.kill(pid, "SIGKILL");
+  const shellLeft = installer?.pid !== undefined && existsSync(`/proc/${installer.pid}`);
+  console.log(JSON.stringify({ error, reading, state, curlGone, shellStarted: installer !== undefined, shellLeft }));
+}
+
+function spawnFailureCells() {
+  const prlimit = ["/usr/bin/prlimit", "/bin/prlimit"].find(existsSync);
+  assert(prlimit, "spawn failure cells require prlimit");
+  for (const cell of ["sign-in", "status", "shell", "curl", "curl-missing"] as const) {
+    const trial = (control: boolean) => {
+      const result = spawnSync(prlimit, ["--nofile=64:64", "--", process.execPath, ...process.execArgv,
+        fileURLToPath(import.meta.url), "--spawn-failure", cell, control ? "free" : "full"], { encoding: "utf8", timeout: 8_000 });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, `${cell} ${control ? "control" : "failed spawn"} process did not exit normally: ${result.stderr}`);
+      return JSON.parse(result.stdout.trim()) as { error: string; reading?: string; state?: string; curlGone: boolean; shellStarted: boolean; shellLeft: boolean };
+    };
+    const failed = trial(false), control = trial(true);
+    const field = cell === "status" ? ` reading=${failed.reading}` : cell === "shell" ? ` curl_gone=${Number(failed.curlGone)}`
+      : cell === "curl" ? ` shell_started=${Number(failed.shellStarted)}` : cell === "curl-missing" ? ` shell_left=${Number(failed.shellLeft)}` : "";
+    const name = cell === "curl-missing" ? "spawn_enoent_curl" : `spawn_emfile_${cell.replace("-", "_")}`;
+    const line = `${name} error=${failed.error}${field} survived=1 control=${control.state}`;
+    console.log(`  COUNT ${line}`);
+    check(control.error === "none" && (cell === "sign-in" ? failed.error === "EMFILE" && control.state === "signed-in"
+      : cell === "status" ? failed.error === "status-did-not-run" && failed.reading === "auth-unknown" && control.state === "in"
+      : cell === "shell" ? failed.error === "OPERATION_FAILED" && failed.curlGone && control.state === "installed"
+      : failed.error === "DEPENDENCY_UNAVAILABLE" && (cell === "curl-missing" ? !failed.shellLeft : !failed.shellStarted) && control.state === "installed"), line);
+  }
+}
 
 const focused = new Map([
   ["--owned-install", ownedInstall], ["--deferred-pickup", checkAgainAfterSeat],
@@ -1592,7 +1801,9 @@ const focused = new Map([
 ]).get(process.argv[2] ?? "");
 
 try {
-  if (process.argv[2] === "--installer-lost-caller") {
+  if (process.argv[2] === "--spawn-failure") {
+    await spawnFailureWorker(process.argv[3] as SpawnCell, process.argv[4] === "free");
+  } else if (process.argv[2] === "--installer-lost-caller") {
     const [dir, curlPath, keyPath, certPath] = process.argv.slice(3);
     await installerLostCallerWorker(dir!, curlPath!, keyPath!, certPath!);
   } else {
@@ -1957,6 +2168,21 @@ async function statusCells() {
     { name: "a signal", out: `${json(false, "none")}\n`, code: "signal", want: "auth-unknown" },
     { name: "exit 2", out: `${json(false, "none")}\n`, code: "2", want: "auth-unknown" },
   ];
+  // A connector on the computer in another version than Cotal's. No agent starts with an older copy of the one Cotal ships, so the sign-in can be
+  // read all the same. One the person added in a version of their own may take other provider names, so it can't.
+  const PKG = "@cotal-ai/connector-claude-code";
+  for (const [name, origin, want] of [["an older copy of Cotal's own connector", { source: "seeded" }, "signed-out"], ["a connector the person built", { spec: "file:/work/connector" }, "auth-unknown"]] as const) {
+    await cell(`status: Claude Code, beside ${name}, reads ${want}`, async () => {
+      const older = isolated(`status-claude-${want}`), folder = join(older.dir, "config", "cotal", "extensions"), installed = join(folder, "node_modules", ...PKG.split("/"));
+      writeFileSync(join(older.dir, "native", "claude"), `#!/bin/sh\n${claudeStatusScript}\n`, { mode: 0o700 });
+      for (const [file, value] of [[".status-out", `${json(false, "none")}\n`], [".status-err", ""], [".status-code", "1"]] as const) writeFileSync(join(older.home, file), value);
+      mkdirSync(installed, { recursive: true, mode: 0o700 });
+      writeFileSync(join(installed, "package.json"), JSON.stringify({ name: PKG, version: "0.182.0", main: "index.js" }), { mode: 0o600 });
+      writeFileSync(join(folder, "extensions.json"), JSON.stringify({ extensions: [{ pkg: PKG, version: "0.182.0", ...origin, commands: [], provides: [{ kind: "connector", name: "claude" }], connectors: [{ name: "claude", requires: ["claude"], eventPlane: true }] }] }), { mode: 0o600 });
+      const state = stateOf(await request(older, { op: "agent-apps" }), "claude");
+      check(state === want, `Claude Code, beside ${name}: the row reads ${String(state)}, expected ${want}`);
+    });
+  }
   for (const shape of CLAUDE) {
     await cell(`status: Claude Code, ${shape.name}, reads ${shape.want}`, async () => {
       ends(shape.out, shape.err ?? "", shape.code);
@@ -1971,7 +2197,7 @@ async function statusCells() {
   await withConfigHome(() => providerKeyCells(cell));
   console.log(`daemon-desktop-agent-apps: account status cells: ${ran} run, ${ran - failed.length} passed, ${failed.length} failed`);
   if (ran !== STATUS_CELLS) throw new Error(`only ${ran} of ${STATUS_CELLS} account status cells ran; a partial run is not a pass`);
-  if (failed.length) throw new Error(`${failed.length} account status cells failed`);
+  if (failed.length) throw new Error(`${failed.length} account status cells failed: ${failed.join("; ")}`);
 }
 
 async function standardCells() {
@@ -1981,6 +2207,14 @@ async function standardCells() {
   check(approval.href.length > 200 && daemonAppApproval("codex", `Visit ${approval.href}`) === approval.href, "the full approved URL survives the service hop");
   for (const line of [`${approval.href}&access_token=private`, `${approval.href}&code=pasteback`, `${approval.href}&state=duplicate`, "https://auth.openai.com/auth/callback?code=pasteback", "raw non-JWT secret"]) {
     check(daemonAppApproval("codex", line) === undefined, "credential or callback output never becomes daemon progress");
+  }
+  const short = CLAUDE_SHORT_LINK;
+  check(daemonAppApproval("claude", `  ${short}`) === short, "Claude Code's short sign-in address survives the service hop");
+  check(daemonAppApproval("codex", short) === undefined, "Claude Code's short address is no Codex sign-in page");
+  for (const line of [short.slice(0, -1), `${short}a`, short.replace("z-", ""), `${short.slice(0, -1)}.`, `${short}=`, `${short}&state=b`, `${short}&code=pasteback`, `${short}#pasteback`,
+    short.replace("claude.ai", "claude.com"), short.replace("claude.ai", "claude.ai.example.com"), short.replace("claude.ai", "user@claude.ai"), short.replace("claude.ai", "claude.ai:8443"),
+    short.replace("/oauth/authorize", "/oauth/code/callback"), short.replace("https:", "http:")]) {
+    check(daemonAppApproval("claude", line) === undefined, `only the exact short address is a sign-in page: ${line}`);
   }
   const target = isolated("main");
   // Cell 1: every seeded connector's application is listed; none is installed on this PATH.
@@ -2083,11 +2317,13 @@ async function standardCells() {
   if (process.platform === "linux") {
     await routingCells(target);
     await signInCancelCells();
+    await signInTimeLimitCells();
     await signInCancelAfterTimeLimit();
     await ownExitFirst();
     await ownExitVersion();
     await heldStatusCells();
     await installerDownloadCells();
+    spawnFailureCells();
     await stopAfterOwnExit();
     await stopBeforeExitSeen();
     await stopDecidedWhenItComes();
@@ -2112,28 +2348,38 @@ async function routingCells(target: Isolated) {
     writeFileSync(join(target.dir, "native", "systemctl"), `#!/bin/sh\nif [ "$*" = "--user show-environment" ]; then printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME"; exit 0; fi\nif [ "$*" = "--user show --no-pager --property=ActiveState --value cotal-daemon.service" ]; then cat "${nativeState}"; exit $?; fi\nprintf '%s\\n' "$*" >> "${systemctlCalls}"\nexit 99\n`, { mode: 0o700 });
     const identity = spawnSync(node, ["--input-type=module", "-e", `import { installedDaemonIdentity } from ${JSON.stringify(new URL("../dist/daemon/install.js", import.meta.url).href)}; installedDaemonIdentity({ state: process.argv[1] }, undefined, process.argv.slice(2));`, paths.state, node, cli, "daemon", "serve"], { env: smokeTelemetryEnv(target.env), encoding: "utf8" });
     check(identity.status === 0, `fixture identity is readable: ${identity.stderr}`);
-    const activating = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
-    check(!activating.ok && activating.error?.native?.code === "APP_OWNER_CHECKING", "systemd activation without a socket or lock never falls back");
+    await installsAnyway(target, "checking");
     writeFileSync(nativeState, "inactive\n");
     const stopped = resultOf(await request(target, { op: "agent-apps" }));
     check(stopped.ok && stopped.result?.management === "local", "a verified stopped service permits local discovery without starting it");
-    await withAppMutation(paths, async () => {
-      const maintenance = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
-      check(!maintenance.ok && maintenance.error?.code === "LIFECYCLE_BLOCKED", "sidecar does not mutate while setup holds admission");
-      const start = resultOf(await request(target, { op: "install" }));
-      check(!start.ok && start.error?.code === "LIFECYCLE_BLOCKED", "Desktop Start service does not bypass app admission");
+    // While the service is being changed, an install and a second service change wait for it, and both can be stopped.
+    const downloaded = () => readFileSync(target.env.CURL_CALLS!, "utf8").trim().split("\n").length;
+    const before = downloaded();
+    let waiting!: ReturnType<typeof stoppable>;
+    await withServiceChange(paths, async () => {
+      waiting = stoppable(target, { op: "agent-app-install", name: "claude" });
+      const start = stoppable(target, { op: "install" });
+      const stopped = stoppable(target, { op: "agent-app-install", name: "opencode" });
+      await delay(8_000);
+      check(downloaded() === before, "no installer starts while the service is being changed");
+      start.stop(); stopped.stop();
+      const [startEnd, stoppedEnd] = [resultOf(await start.frames), resultOf(await stopped.frames)];
+      check(startEnd.error?.code === "USAGE_INVALID" && nativeCode(startEnd) === "CANCELLED", `Desktop Start service waits for the other change and can be stopped: ${JSON.stringify(startEnd)}`);
+      check(stoppedEnd.error?.code === "USAGE_INVALID" && nativeCode(stoppedEnd) === "CANCELLED" && downloaded() === before, `an install that still waits can be stopped: ${JSON.stringify(stoppedEnd)}`);
     });
+    const waited = resultOf(await waiting.frames);
+    check(waited.ok && downloaded() === before + 1, `the waiting install goes on once the service change has ended: ${JSON.stringify(waited)}`);
     // Keep the lifetime acquired before exposing the endpoint, as the real daemon does.
     const ops: string[] = [];
     let dropMutation = false;
+    let busySignIn: { code: string; message: string; detail?: { cause: string } } | undefined;
     let refusal: { code: string; message: string } | undefined;
     let cancelAnswer = false;
     // C3: when set, the stand-in's sign-in sends one progress frame with this line before its result, with the attempt if given.
     let signInProgress: { line: string; attempt?: string } | undefined;
     mkdirSync(paths.dir!, { recursive: true, mode: 0o700 });
     const lifetime = holdLifetime(paths.lock);
-    const blocked = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
-    check(blocked.ok === false && blocked.error?.native?.code === "APP_OWNER_CHECKING", "startup without a published socket never falls back");
+    await installsAnyway(target, "checking");
     const daemon = createServer(peer => {
       let buffer = "";
       peer.setEncoding("utf8");
@@ -2149,6 +2395,7 @@ async function routingCells(target: Isolated) {
           ops.push(op);
           assert.equal(wire.appVersion, "0.183.1", "agent app operations use the compatible service's version");
           if (dropMutation && op === "agent-app-sign-in") { peer.destroy(); return; }
+          if (busySignIn && op === "agent-app-sign-in") { peer.write(`${JSON.stringify({ id, v, ok: false, error: busySignIn })}\n`); return; }
           if (refusal) {
             assert.equal(Object.keys(wire)[2], "appVersion");
             assert.equal(typeof wire.appVersion, "string");
@@ -2170,9 +2417,9 @@ async function routingCells(target: Isolated) {
     chmodSync(paths.socket, 0o600);
     lifetime.publishing(generationOf(paths.socket));
     try {
-      const downloads = readFileSync(target.env.CURL_CALLS!, "utf8");
+      const downloads = downloaded();
       rmSync(receiptFile);
-      await refusedApps(target, "foreground", "APP_FOREGROUND");
+      await installsAnyway(target, "foreground");
       writeFileSync(receiptFile, receipt, { mode: 0o600 });
       const frames = await request(target, { op: "agent-app-sign-in", name: "claude" });
       const end = resultOf(frames);
@@ -2188,14 +2435,14 @@ async function routingCells(target: Isolated) {
       // Exact output of dist/daemon/protocol.js in cotal-ai@0.183.1 (tarball SHA-256
       // 6d06e8fe82edb3a4af325035d972aba9936a5d363e90223f7b1b18f7c24635f5).
       refusal = { code: "UNKNOWN_FIELD", message: 'unknown request field "appVersion"' };
-      await refusedApps(target, "older-service", "APP_OLDER_SERVICE");
+      await installsAnyway(target, "older-service");
       // BAD_FIELD is a distinct older-parser reply, not the v0.183.1 reply to the Apps request.
       refusal = { code: "BAD_FIELD", message: "refresh must be a boolean" };
-      await refusedApps(target, "older-service", "APP_OLDER_SERVICE");
+      await installsAnyway(target, "older-service");
       refusal = { code: "CONFLICT", message: "This app and the background service have different versions." };
-      await refusedApps(target, "version-conflict", "APP_VERSION_CONFLICT");
-      assert.deepEqual(ops.slice(5), Array(6).fill("agent-apps"), "parser refusals never get past read-only install authorization"); checks++;
-      check(readFileSync(target.env.CURL_CALLS!, "utf8") === downloads, "the Desktop sidecar did not run a second installer");
+      await installsAnyway(target, "version-conflict");
+      assert.deepEqual(ops.slice(5), Array(6).fill("agent-apps"), "a service that refuses the app's requests is only ever read"); checks++;
+      check(downloaded() === downloads + 4, "each install ran its maker's installer once");
       check(readFileSync(unitPath, "utf8") === unit && readFileSync(receiptFile, "utf8") === receipt, "the unit and its receipt are unchanged");
       check(!existsSync(systemctlCalls), `the service was never reloaded or restarted: ${existsSync(systemctlCalls) ? readFileSync(systemctlCalls, "utf8") : ""}`);
       // C3: an older service relays a progress line with no attempt and answers the cancel op UNKNOWN_OP. The controls: the same
@@ -2220,6 +2467,16 @@ async function routingCells(target: Isolated) {
       check(relayedLine === 1 && relayed === 0 && newer.length === 1 && controlRelayed === 1 && unknown.ok === false && unknown.error?.code === "UNKNOWN_OP" && answered.ok === true
         && (answered.result as { outcome?: string; attempt?: string }).outcome === "cancelled" && (answered.result as { attempt?: string }).attempt === attempt,
         `C3: ${JSON.stringify({ older, newer, unknown, answered })}`);
+      const wait = "Wait for the current change to finish, then try again.";
+      busySignIn = { code: "LIFECYCLE_BLOCKED", message: wait, detail: { cause: "APP_CHANGE_RUNNING" } };
+      const busy = resultOf(await request(target, { op: "agent-app-sign-in", name: "claude" }));
+      check(!busy.ok && busy.error?.code === "LIFECYCLE_BLOCKED" && busy.error.message === wait && busy.error.native === undefined,
+        `a service busy with another app change asks the person to wait: ${JSON.stringify(busy)}`);
+      busySignIn = { code: "LIFECYCLE_BLOCKED", message: "The background service could not be confirmed. Nothing was changed." };
+      rmSync(join(target.home, ".signed-in"));
+      const unconfirmed = resultOf(await request(target, { op: "agent-app-sign-in", name: "claude" }));
+      check(unconfirmed.ok && (unconfirmed.result?.app as App | undefined)?.state === "signed-in" && existsSync(join(target.home, ".signed-in")),
+        `a sign-in the service did not take runs in the app instead: ${JSON.stringify(unconfirmed)}`);
     } finally {
       await new Promise<void>(resolve => daemon.close(() => resolve()));
       lifetime.release();
@@ -2229,9 +2486,11 @@ async function routingCells(target: Isolated) {
     const unrecorded = isolated("unrecorded");
     const receipt = recordService(unrecorded);
     rmSync(receipt.receiptFile);
-    await refusedApps(unrecorded, "unrecorded-service", "APP_UNRECORDED_SERVICE");
+    installer(unrecorded, "claude.ai", "claude", claudeStub);
+    await installsAnyway(unrecorded, "unrecorded-service");
     const unavailable = isolated("no-user-services");
     writeFileSync(join(unavailable.dir, "native", "systemctl"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-    await refusedApps(unavailable, "no-user-services", "APP_NO_USER_SERVICES");
+    installer(unavailable, "claude.ai", "claude", claudeStub);
+    await installsAnyway(unavailable, "no-user-services");
   }
 }

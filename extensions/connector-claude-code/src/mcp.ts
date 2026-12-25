@@ -338,6 +338,10 @@ async function startSession(
     notifyChannel: (params) => mcp ? mcp.server.notification({ method: "notifications/claude/channel", params }) : Promise.resolve(),
     warn,
     onLatchCleared: () => swap?.onLatchCleared(),
+    startRefused: (error) => {
+      warn(`fatal: ${error instanceof Error && error.stack ? error.stack : String(error)}`);
+      shutdown(1);
+    },
   });
 
   guards.activateWorker(activeWorkerId);

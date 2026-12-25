@@ -234,7 +234,7 @@ function failureExit(cmd: Command, failure: CommandFailure, json: boolean, plain
   // envelope cannot be written for a reason other than a closed pipe. The exit status stands either way.
   if (!json) writeReport();
   else try {
-    const recognize = cmd.name === "backup" ? typographicOptions(cmd) : undefined;
+    const recognize = cmd.name === "backup" || cmd.name === "doctor" ? typographicOptions(cmd) : undefined;
     const subcommand = cmd.name === "backup" || cmd.name === "auth" || cmd.name === "doctor" || cmd.name === "endpoint"
       ? findSubcommand(cmd, metadataPositionals(cmd, words, recognize && { optionSpelling: (word) => recognize(word)?.spelling }).positionals[0]?.value)?.name
       : undefined;
@@ -1103,7 +1103,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
   const pendingWarnings: OutputWarning[] = [];
   const builtinDuplicate = builtin && duplicate(builtin);
   if (builtinDuplicate) {
-    try { if (opts.extensions && !docsHelp) overlayExtensions(registry, collisionWarning(pendingWarnings)); }
+    try { if (opts.extensions && !docsHelp) await overlayExtensions(registry, collisionWarning(pendingWarnings)); }
     catch { /* An unreadable manifest does not replace the argument refusal. */ }
     return repeatedGlobalFlag(builtinDuplicate, builtin, ownWords(builtin), pendingWarnings);
   }
@@ -1120,7 +1120,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
         if (repeatedLeading) {
           const warnings: OutputWarning[] = [];
           let found: Command | undefined;
-          try { found = findCommand(overlayExtensions(registry, collisionWarning(warnings)), word); }
+          try { found = findCommand(await overlayExtensions(registry, collisionWarning(warnings)), word); }
           catch { /* The current manifest cannot supply refusal context. */ }
           return repeatedGlobalFlag(repeatedLeading, found, ownWords(found), warnings);
         }
@@ -1130,7 +1130,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     }
   }
   if (builtin?.name === "ext") await completeSurface();
-  let commands = surface(pendingWarnings);
+  let commands = await surface(pendingWarnings);
   let cmd = findCommand(commands, word);
   let rest = ownWords(cmd);
   const repeated = duplicate(cmd);
@@ -1190,7 +1190,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     }
     if (!deferred) {
       const warnings: OutputWarning[] = [];
-      commands = surface(warnings);
+      commands = await surface(warnings);
       cmd = findCommand(commands, word);
       if (!cmd) {
         routeCollisionWarnings(warnings, cmd, rest, wantsHelp);
@@ -1256,10 +1256,10 @@ function prepareDispatchSurface(
     return true;
   }
   const configFolder = globalConfigDirProblem();
-  function surface(warnings: OutputWarning[]): Command[] {
+  async function surface(warnings: OutputWarning[]): Promise<Command[]> {
     let commands: Command[];
     try {
-      commands = useExtensionOverlay && !versionRead && !extDiagnostics && !configFolder ? overlayExtensions(registry, collisionWarning(warnings)) : registry.all<Command>("command");
+      commands = useExtensionOverlay && !versionRead && !extDiagnostics && !configFolder ? await overlayExtensions(registry, collisionWarning(warnings)) : registry.all<Command>("command");
     } catch (e) {
       const infrastructureStatus = builtin?.name === "status" && !wantsHelp && !words.includes("--components")
         && metadataPositionals(builtin, words).positionals.length === 0;
@@ -1319,6 +1319,7 @@ async function executeDispatchedCommand(
   checkCommandLocalState(cmd, parsed, rest);
   // Keep failures in the resolved space and completion warnings behind COTAL_COMPLETE_DEBUG.
   if (cmd.name === "__complete" && !debugFlag("COTAL_COMPLETE_DEBUG")) scope.quiet = true;
+  let started = false;
   const execute = () => withProjectTrustMigration(parsed.values["dry-run"] !== true && cmd.name !== "update", structured(cmd, parsed.positionals[0]) && parsed.values.json === true, executeCommand);
   const executeCommand = async () => npmProjectDirectory.run(updateDirectory, async () => {
     if (opts.extensions && cmd.requiredExtensions) {
@@ -1338,6 +1339,7 @@ async function executeDispatchedCommand(
         if (folder) recordOperationWarning(folder.warning, { echo: !jsonOutput });
       }
       if (cmd.prepare) await cmd.prepare(parsed);
+      started = true;
       await cmd.run(parsed);
       const failure = scope.reportedFailure;
       if (failure) recordTelemetryFailure(failure.outcome, failure.code, failure.diagnostic);
@@ -1356,8 +1358,10 @@ async function executeDispatchedCommand(
     recordTelemetryError(e);
     const mode = parsed.positionals[0];
     const json = structured(cmd, mode) && parsed.values.json === true;
+    // A follow refused before its handler ran still ends its stream. A handler that ran ends its own.
+    const unstarted = started ? undefined : parsed;
     if (configRead && e instanceof CorruptExtensionsManifestError)
-      failureExit(cmd, new CommandFailure("refused", "SCHEMA_INVALID", e.diagnosis, { remedy: e.remedy, cause: e }), json, parsed.values.plain === true, scope, rest);
+      failureExit(cmd, new CommandFailure("refused", "SCHEMA_INVALID", e.diagnosis, { remedy: e.remedy, cause: e }), json, parsed.values.plain === true, scope, rest, unstarted);
     // A usage error a command raises from its own checks prints the command's help, not a stack trace.
     if (isArgError(e)) usageExit((e as Error).message.split(".")[0]!, cmd, json, parsed.values.plain === true, undefined, rest);
     // A refused manager selection among several live managers becomes the choice: each manager
@@ -1367,7 +1371,7 @@ async function executeDispatchedCommand(
       const [{ managerChoiceFailure, rosterOf }, { goneStackRefusal }] = await Promise.all([managerChoice(), import("./commands/stack-gone.js")]);
       return (await managerChoiceFailure(failure, () => rosterOf(target), argv)) ?? goneStackRefusal(failure);
     };
-    if (isCommandFailure(e)) failureExit(cmd, inOperationSpace(await choice(e), scope.space), json, parsed.values.plain === true, scope, rest);
+    if (isCommandFailure(e)) failureExit(cmd, inOperationSpace(await choice(e), scope.space), json, parsed.values.plain === true, scope, rest, unstarted);
     // A command that declares a structured output reports by the outcome table. A target it could
     // not resolve or connect to is refused before any request, under the refusal's own code; a
     // failure it did not classify is unknown: it may have had effects that cannot be attributed.
@@ -1387,20 +1391,20 @@ async function executeDispatchedCommand(
         if (isWorkspaceTargetError(cause) && cause.code === "not-started" && cause.details.stopped && !cause.details.unsettled && cause.details.root && cause.details.space) {
           const { stackStartAddressProblem } = await import("./commands/stack-up.js");
           const held = await stackStartAddressProblem(cause.details.root, cause.details.space);
-          if (held) failureExit(cmd, inOperationSpace(new CommandFailure("refused", failure.code, `${failure.message}; ${held.message}`, { remedy: held.remedy, target: failure.target }), scope.space), json, parsed.values.plain === true, scope, rest);
+          if (held) failureExit(cmd, inOperationSpace(new CommandFailure("refused", failure.code, `${failure.message}; ${held.message}`, { remedy: held.remedy, target: failure.target }), scope.space), json, parsed.values.plain === true, scope, rest, unstarted);
         }
-        failureExit(cmd, inOperationSpace(await choice(failure), scope.space), json, parsed.values.plain === true, scope, rest);
+        failureExit(cmd, inOperationSpace(await choice(failure), scope.space), json, parsed.values.plain === true, scope, rest, unstarted);
       }
       if (isWorkspaceTargetError(e)) {
         const { message, remedy } = workspaceErrorParts({ kind: "target", error: e });
         const target = spaceRootTarget({ root: e.details.root, space: targetErrorSpace(e.details) });
-        failureExit(cmd, inOperationSpace(new CommandFailure("refused", targetErrorCode(e.code), message, { ...(remedy ? { remedy: renderRemedy?.(remedy) ?? remedy } : {}), ...(target ? { target } : {}) }), scope.space), json, parsed.values.plain === true, scope, rest);
+        failureExit(cmd, inOperationSpace(new CommandFailure("refused", targetErrorCode(e.code), message, { ...(remedy ? { remedy: renderRemedy?.(remedy) ?? remedy } : {}), ...(target ? { target } : {}) }), scope.space), json, parsed.values.plain === true, scope, rest, unstarted);
       }
       // A registry record or directory it could not read is refused by its file, as `space` reports
       // it, and as a target it could not resolve is refused above.
-      if (isMeshRegistryError(e)) failureExit(cmd, inOperationSpace(registryFailure(e), scope.space), json, parsed.values.plain === true, scope, rest);
-      if (e instanceof CatalogPreparationError) failureExit(cmd, new CommandFailure("refused", e.code, e.message, { remedy: e.remedy }), json, parsed.values.plain === true, scope, rest);
-      failureExit(cmd, inOperationSpace(new CommandFailure("unknown", "OPERATION_UNKNOWN", e instanceof Error ? e.message : String(e), { cause: e }), scope.space), json, parsed.values.plain === true, scope, rest);
+      if (isMeshRegistryError(e)) failureExit(cmd, inOperationSpace(registryFailure(e), scope.space), json, parsed.values.plain === true, scope, rest, unstarted);
+      if (e instanceof CatalogPreparationError) failureExit(cmd, new CommandFailure("refused", e.code, e.message, { remedy: e.remedy }), json, parsed.values.plain === true, scope, rest, unstarted);
+      failureExit(cmd, inOperationSpace(new CommandFailure("unknown", "OPERATION_UNKNOWN", e instanceof Error ? e.message : String(e), { cause: e }), scope.space), json, parsed.values.plain === true, scope, rest, unstarted);
     }
     // A workspace TARGET error carries structured recovery — which entry, whether it was removed,
     // what to run next — and has its own renderer. Its raw `.message` is deliberately dev-safe

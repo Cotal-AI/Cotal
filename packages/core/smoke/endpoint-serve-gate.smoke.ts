@@ -377,6 +377,31 @@ try {
       === (fault === "boundary" ? "active" : "revoked"));
   }
 
+  console.log("F3. only the registration barrier names itself when a revocation fails");
+  {
+    const instanceId = mintLifecycleUid();
+    await provisionEndpointGateOpen(kv, { endpoint: "revokewords", instanceId, principal: PRINCIPAL });
+    const row = { ...mkServeRow(`sha256-${"e".repeat(64)}`), endpoint: "revokewords", lifecycleUid: instanceId };
+    await serveIssuanceGateKv(kv, SPACE, { endpoint: "revokewords", instanceId }).stage(row);
+    const key = epcredRowKey("revokewords", instanceId, row.credentialId);
+    const failing = (update: KV["update"]) => new Proxy(kv, {
+      get: (target, field) => field === "update" ? update : (target[field as keyof KV] as () => unknown).bind(target),
+    });
+    const silent = failing(async () => { throw new Error("no answer"); });
+    const outrun = failing(async (k, value, revision) => { await kv.put(k, (await kv.get(k))!.value); return kv.update(k, value, revision); });
+    const says = async (run: () => unknown) => {
+      try { await run(); return "it was revoked"; } catch (e) { return (e as Error).message; }
+    };
+    const barrier = (over: KV) => endpointRegistrationBarrier(over, SPACE, { endpoint: "revokewords", instanceId, opId: mintLifecycleUid() });
+    const [ambiguous, lost] = [`revoking the row ${key} is ambiguous`, `revoking the row ${key} kept losing its pin`];
+    const said = [await says(() => barrier(silent).revoke(row)), await says(() => markLedgerRowRevoked(silent, key)),
+      await says(() => barrier(outrun).revoke(row)), await says(() => markLedgerRowRevoked(outrun, key))];
+    c("a write without an answer: the barrier says it retries, another caller does not",
+      said[0] === `${ambiguous}; the barrier retries (SPEC 13.1): no answer` && said[1] === `${ambiguous} (SPEC 13.1): no answer`, said);
+    c("a lost pin: the barrier says to retry it, another caller does not",
+      said[2] === `${lost}; retry the barrier (SPEC 13.1)` && said[3] === `${lost} (SPEC 13.1)`, said);
+  }
+
   console.log("G. bounded registration revocation drains every started write before eviction or refusal (#6279)");
   for (const fault of ["none", "async", "sync"] as const) {
     const endpoint = `batch${fault}`;
@@ -452,6 +477,48 @@ try {
       c(`${fault}: completed revocations remain durable, with later batches untouched`,
         (await barrier.enumerate()).filter((row) => row.state === "revoked").length === 16);
     }
+  }
+
+  console.log("G2. revoking a superseded family costs one request per row, and a row that moved is read again (#12710)");
+  {
+    const endpoint = "batchcost", instanceId = mintLifecycleUid(), rowCount = 36;
+    const family = `${epcredFamilyPrefix(endpoint, instanceId)}.`;
+    await provisionEndpointGateOpen(kv, { endpoint, instanceId, principal: PRINCIPAL });
+    const requests = { get: 0, update: 0 };
+    const counting = new Proxy(kv, { get(target, prop) {
+      const value: unknown = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        if ((prop === "get" || prop === "update") && typeof args[0] === "string" && args[0].startsWith(family)) requests[prop]++;
+        return value.apply(target, args) as unknown;
+      };
+    } });
+    const barrier = endpointRegistrationBarrier(counting, SPACE, { endpoint, instanceId, opId: mintLifecycleUid(), evict: (holders) => holders.map(() => true) });
+    const registerArgs = {
+      space: SPACE, spec: { endpoint, owner: DEV_OWNER, clusterDigests: [dc], protocol: { v: 1 as const } },
+      instanceId, registrant: { owner: DEV_OWNER },
+      authority: { authorize: () => ({ authorized: true, revision: 0 }) }, readClusterArtifact,
+    };
+    await registerServingInstance(recordsKv, { ...registerArgs, barrier });
+    const fence = serveIssuanceGateKv(kv, SPACE, { endpoint, instanceId });
+    for (let i = 0; i < rowCount; i++)
+      await fence.stage({ ...mkServeRow(`sha256-${i.toString(16).padStart(64, "0")}`), endpoint, lifecycleUid: instanceId });
+    // One row is rewritten between the family read and its revocation.
+    const movedKey = epcredRowKey(endpoint, instanceId, `sha256-${"7".padStart(64, "0")}`);
+    let movedExp = 0;
+    requests.get = requests.update = 0;
+    await registerServingInstance(recordsKv, { ...registerArgs, barrier: { ...barrier, enumerate: async () => {
+      const rows = await barrier.enumerate();
+      const entry = (await kv.get(movedKey))!, row = parseLedgerRow(entry.value, movedKey);
+      movedExp = row.exp! + 60;
+      await kv.update(movedKey, JSON.stringify({ ...row, exp: movedExp }), entry.revision);
+      return rows;
+    } } });
+    const seen = { ...requests };
+    c("each superseded row costs one update, and only the row that moved is read", seen.get === 1 && seen.update === rowCount + 1, seen);
+    const rows = await barrier.enumerate();
+    c("every row of the family is revoked", rows.length === rowCount && rows.every((row) => row.state === "revoked"), rows.length);
+    c("the row that moved keeps what was written to it", rows.find((row) => row.exp === movedExp) !== undefined && movedExp > 0, { movedExp });
   }
 
   await nc.drain();

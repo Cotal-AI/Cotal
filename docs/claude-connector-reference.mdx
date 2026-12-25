@@ -19,7 +19,7 @@ dual-purpose MCP server:
 | Outbound, ambient | command lifecycle hooks (`node dist/hook.cjs`) relayed to the connector over its authenticated local control socket (presence, activity) |
 | Outbound, deliberate | MCP tools `cotal_send` / `cotal_dm` / `cotal_anycast` (+ `cotal_feedback`) |
 | Inbound, pull | MCP tool `cotal_inbox` (same server) |
-| Inbound, push | Channel nudge + hook drain (below) |
+| Inbound, push | Command-module or Channel nudge + hook drain (below) |
 
 The manager launches the *real* `claude` (no wrapper):
 
@@ -54,8 +54,10 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   A launch with `askPermissions`
   ([opt-in launch fields](connector-runtime-reference.mdx)) starts in `--permission-mode default`,
   managed or foreground, and refuses a launch option that sets `permission-mode` or
-  `dangerously-skip-permissions` as well. Windows does not take `askPermissions`, because nothing
-  serves the prompts there.
+  `dangerously-skip-permissions` as well. On Windows a launch with `seat-mode=interactive` refuses
+  `askPermissions`, because nothing serves a terminal's prompts there. The
+  [structured session](connect-claude.mdx#open-a-structured-session) that Windows starts by default
+  takes it.
 
 - **Model auth.** Locally, `claude` still reads macOS Keychain / `~/.claude`. In a container or
   CI there is no Keychain, so the connector forwards the documented credential set:
@@ -113,8 +115,9 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   session, for example under a Team or Enterprise organization whose managed settings do not set
   `channelsEnabled: true`, and opens its input screen instead. The runtime then ends its watch
   without a key once the input screen's footer shows `(shift+tab to cycle)` or `? for shortcuts` on
-  two screen reads in a row. That seat gets mesh messages through its hooks only, so a message does
-  not wake it while it is idle. For a `once` seat the answered prompt is not enough: the watch then
+  two screen reads in a row. A standing seat whose runtime reports that outcome then needs its command reader to attach inside the
+  existing startup bound. Claude Code older than 2.1.330, disabled modules, and Windows cannot supply
+  that path, so the launch fails and names the matching remedy. A watch still pending at the Manager's bound leaves the seat running and records that idle-wake startup proof was not taken. A runtime that does not report startup outcome skips this proof and records no startup diagnostics from it. Current identity-verified presence can still add live wake diagnostics to `ps` and `inspect`. For a `once` seat the answered prompt is not enough: the watch then
   reads for up to 15 more seconds for Claude's notice that `server:cotal` messages reach the
   session, however many lines a narrow pane wraps it onto, and the seat is served its task only
   after it sees that notice. A seat that opened its
@@ -341,6 +344,10 @@ caller is authenticated ([a linked conversation's permissions](#linked-permissio
 A signed-in identity keeps its request and secret in private local recovery state. A lost create
 response retries the same request without rotating its secret or allocating another identity.
 A permanent HTTP request failure stops automatic approval polling but keeps that recovery state.
+The exception is a JSON HTTP 400 answer to the initial send of a new request. The client removes that
+request and says what it asked for, and the same conversation can connect again with a shorter name
+or fewer permissions. The same answer to a later send keeps the request, since the client does not
+know what became of the earlier one. A new conversation can then ask again.
 The native host reports a policy refusal separately from a person's denial, then serves its saved
 explanation through the same name and `approval_id` without another provision call.
 
@@ -570,19 +577,33 @@ delivers, the other only wakes:
   surfaced again and flagged as a possible repeat. A duplicate injection is noise; a buried DM stops
   the peer answering at all. A confirmation that lands while a reconnect has the connection down
   is acknowledged once the new connection is bound, so a reconnect on its own repeats nothing.
-- **Channel nudge (wake).** An arriving message fires a `notifications/claude/channel`
-  event that wakes an *idle* session into a turn, so the drain runs *now* instead of at
-  the next prompt. The nudge never acks anything. A nudge that the host rejects is retried with a
-  bounded backoff while anything is still pending. For an idle session it is the only wake source,
-  so dropping it means silence until someone types. When the channel becomes active, the connector
+- **Idle nudge (wake).** When the command reader is attached, an arriving message submits one
+  connector-authored notice through the command module. Otherwise it fires a
+  `notifications/claude/channel` event. One policy chooses the route, so an attached reader and an
+  admitted Channel do not start two turns. The command notice carries no message body and is not an
+  owner turn. The following prompt hook injects and receipts the attributed messages. A nudge never
+  acks anything. A nudge that the host rejects is retried with a bounded backoff while anything is
+  still pending. When the channel becomes active, the connector
   first re-fires a focus mention remembered during startup, otherwise one buffered wake. A rejected
   push keeps its bounded retry, and JetStream redelivery remains the durable backstop for unacked
   inbox items. Neither a redelivery nor that retry repeats a nudge already pushed for that message,
   whether the message had its own nudge or was counted in a batch one, so a session held in a long
   tool call gets one nudge per message. Once a hook frame carries the message, or the push that
   announced it fails, its next redelivery nudges again, so a reply that never reached Claude Code
-  still recovers. If the channel cannot run at all, delivery still waits for the next hook. Live-only
-  traffic has no durable retry.
+  still recovers. Live-only traffic has no durable retry.
+  This policy applies to interactive terminal seats. A structured headless seat listens for its
+  inbox directly and submits the attributed message through its own prompt path, so it does not use
+  the interactive Channel or command-reader startup proof.
+
+The startup proof is evaluated for a fresh interactive spawn. It is not persisted in the seat
+record or re-run when a Manager adopts a seat, relaunches it after sleep, resumes a preserved seat,
+or replaces its process during crash recovery. Those paths rely on the connector's live wake
+metadata and `claude-idle-wake` presence condition; they do not stop a running seat if both paths
+later disappear.
+If the fresh interactive watch is still pending at its bound, the Manager does not infer that
+Channels are off and does not call the seat proved. It leaves the seat running with pending startup
+diagnostics. A runtime that does not report startup outcome does not enter this proof path and
+records no startup diagnostics from it.
 
 **Two priority tiers.** A *directed* message (DM, anycast, or a channel message that
 `@mentions` us) always nudges. *Ambient* channel chatter does not nudge mid-turn; it
@@ -855,10 +876,11 @@ What a hook can answer from Cloud depends on Claude:
 - An MCP tool its server marks `requiresUserInteraction` cannot be allowed by a hook. A deny works;
   after an allow Claude still asks in the terminal, and the prompt settles `unconfirmed`.
 
-On Windows the seat serves no tool permissions yet. The hook answers each one with no decision before
-it reads the control endpoint, the connector warns once at start, and the connector does not declare
-`prompts` to the Manager. The agent endpoint itself is still served for the agent's commands, so the
-seat's presence still carries `prompts`, with `open` at 0.
+On Windows an interactive terminal seat serves no tool permissions yet. The hook answers each one with
+no decision before it reads the control endpoint, and the connector warns once at start. The agent
+endpoint itself is still served for the agent's commands, so the seat's presence still carries
+`prompts`, with `open` at 0. A structured seat, the default there, serves them through its own prompt
+path.
 
 ### A linked conversation's permissions [#linked-permissions]
 
@@ -1285,9 +1307,11 @@ end for that compaction, because `skipped` would claim the conversation is uncha
 once. An end that Claude Code does report for it afterwards is published as reported. Sessions need the
 updated plugin for the hook path.
 
-A connected conversation with event recording asks the command mod to relay compaction markers
-for that conversation only. The subscription ends when the connection closes or another binding
-takes its place. Reply text in connected conversations still comes from the transcript.
+A connected conversation with event recording asks the command mod to relay reply text and
+compaction markers for that conversation only. Reply text starts after the connection is active;
+earlier display callbacks and transcript history are not replayed. The saved transcript message
+remains the text of record and closes the streamed message without publishing a second copy. The
+subscription ends when the connection closes or another binding takes its place.
 
 The arguments of `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`,
 `LS`, `WebFetch`, `WebSearch` and `ExitPlanMode` carry a `cotal.view` on the payload rail: the

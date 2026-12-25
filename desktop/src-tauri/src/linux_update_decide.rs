@@ -3,20 +3,22 @@
 use crate::{update_receipt::Receipt, update_view::UpdateView};
 use std::time::SystemTime;
 
-/// The view `snapshot` returns before reading any record: unsupported, carrying the word of the first check `support_word` fails
-/// (an image-based system, or a missing prerequisite); setup-incomplete when every check passes and `state_dir` is false; None
-/// otherwise.
-pub(crate) fn setup_view(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<UpdateView> {
+pub(crate) const DNF_UNSUPPORTED: i32 = 69;
+
+/// The first setup problem, if any. Only a clear answer from the worker overrides the existing RPM prerequisite check.
+pub(crate) fn setup_problem(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool, dnf_status: impl FnOnce() -> Option<i32>)
+    -> Option<(&'static str, Option<&'static str>)> {
+    if let Some(word) = support_word(format, exists) { return Some(("unsupported", Some(word))); }
+    if format == Some("rpm") && dnf_status() == Some(DNF_UNSUPPORTED) { return Some(("unsupported", Some("no-dnf"))); }
+    (!state_dir).then_some(("setup-incomplete", None))
+}
+
+/// The view `snapshot` returns when it cannot read the updater's result record because setup is incomplete or unsupported.
+pub(crate) fn setup_view(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool, dnf_status: impl FnOnce() -> Option<i32>) -> Option<UpdateView> {
+    let (phase, reason) = setup_problem(format, exists, state_dir, dnf_status)?;
     let mut view = UpdateView::disabled();
-    view.reason = None;
-    if let Some(word) = support_word(format, exists) {
-        view.phase = "unsupported";
-        view.reason = Some(word.into());
-    } else if !state_dir {
-        view.phase = "setup-incomplete";
-    } else {
-        return None;
-    }
+    view.phase = phase;
+    view.reason = reason.map(Into::into);
     Some(view)
 }
 
@@ -34,8 +36,8 @@ pub(crate) fn support_word(format: Option<&str>, exists: impl Fn(&str) -> bool) 
 }
 
 /// The reasons the worker writes into a legacy failed receipt: package-update's `fail` passes its word to `receipt failed`, and
-/// these are the words its callers pass. interrupted, unreadable-result and refused are never written there: only the reader
-/// makes them. busy is left out even if the worker writes it there: it claims nothing changed, which only a run file's
+/// these are the words its callers pass. interrupted and unreadable-result are never written there: only the reader makes
+/// them. busy is left out even if the worker writes it there: it claims nothing changed, which only a run file's
 /// changed field can prove.
 pub(crate) const LEGACY_FAILURE_REASONS: [&str; 6] = ["signature", "locked", "metadata", "unsupported", "network", "install"];
 
@@ -191,6 +193,38 @@ mod tests {
     use crate::update_receipt::Receipt;
 
     #[test]
+    fn setup_asks_only_eligible_rpm_and_requires_a_clear_no() {
+        use super::{setup_problem, setup_view};
+        let rows = [
+            ("rpm", false, Some(69), Some("no-dnf"), 1),
+            ("rpm", false, Some(0), None, 1),
+            ("rpm", false, Some(1), None, 1),
+            ("rpm", false, Some(2), None, 1),
+            ("rpm", false, Some(124), None, 1),
+            ("rpm", false, None, None, 1),
+            ("deb", false, Some(69), None, 0),
+            ("rpm", true, Some(69), Some("image-based"), 0),
+        ];
+        let mut asked = 0;
+        for (format, image_based, status, reason, calls) in rows {
+            let exists = |path: &str| path != "/run/ostree-booted" || image_based;
+            let mut count = 0;
+            let view = setup_view(Some(format), exists, true, || { count += 1; status });
+            assert_eq!(view.as_ref().map(|view| view.phase), reason.map(|_| "unsupported"));
+            assert_eq!(view.as_ref().and_then(|view| view.reason.as_deref()), reason);
+            assert_eq!(count, calls, "{format} {image_based} {status:?}");
+            asked += count;
+            let problem = setup_problem(Some(format), exists, true, || status);
+            assert_eq!(problem, reason.map(|word| ("unsupported", Some(word))));
+            if let Some((_, Some(word))) = problem {
+                assert_eq!(request_word(&RequestError::Unsupported(word)), format!("unsupported:{word}"));
+            }
+        }
+        println!("{} DNF support cases; {asked} worker answers read by setup", rows.len());
+        assert_eq!((rows.len(), asked), (8, 6));
+    }
+
+    #[test]
     fn failed_check_reports_request_error_unless_the_worker_wrote_a_new_failure() {
         let mut view = UpdateView::disabled();
         view.phase = "failed";
@@ -318,14 +352,22 @@ mod tests {
             assert_eq!(list.iter().collect::<std::collections::HashSet<_>>().len(), list.len(), "no word twice");
         }
         let sentences = doc["sentences"].as_object().expect("sentences");
-        for phase in phases.iter().filter(|phase| !matches!(phase.as_str(), "failed")) {
+        for phase in phases.iter().filter(|phase| !matches!(phase.as_str(), "failed" | "unsupported")) {
             assert!(sentences.contains_key(phase), "{phase} has a sentences entry");
         }
         let failures = doc["failureSentences"].as_object().expect("failureSentences");
         for reason in words("failureReasons") {
             assert!(failures.contains_key(&reason), "{reason} has a failureSentences entry");
         }
-        for sentence in sentences.values().chain(failures.values()).filter_map(|value| value.as_str()) {
+        let unsupported = doc["unsupportedSentences"].as_object().expect("unsupportedSentences");
+        for reason in words("unsupportedReasons") {
+            assert!(unsupported[&reason].is_string(), "{reason} has an unsupportedSentences entry");
+        }
+        let paused = doc["pausedSentences"].as_object().expect("pausedSentences");
+        for policy in [Policy::On, Policy::Off, Policy::Unknown] {
+            assert!(paused[policy.word()].is_string(), "{} has a pausedSentences entry", policy.word());
+        }
+        for sentence in [sentences, failures, unsupported, paused].into_iter().flat_map(|table| table.values()).filter_map(|value| value.as_str()) {
             assert!(!sentence.contains('\''), "a sentence uses the typographic apostrophe: {sentence}");
         }
     }

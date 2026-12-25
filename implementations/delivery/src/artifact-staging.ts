@@ -59,6 +59,11 @@ export class StagingLedger {
     return { uploads: mine.length, bytes: mine.reduce((n, s) => n + s.size, 0) };
   }
 
+  /** Add the declared bytes charged now to `sums`, by owner. */
+  addTo(sums: Map<string, number>): void {
+    for (const s of [...this.open.values(), ...this.committing]) sums.set(s.caller.owner, (sums.get(s.caller.owner) ?? 0) + s.size);
+  }
+
   /** Why `caller` may not stage `size` more bytes, or `undefined` when it may. */
   refusal(caller: Caller, size: number): string | undefined {
     const { uploads, bytes } = this.chargeOf(caller);

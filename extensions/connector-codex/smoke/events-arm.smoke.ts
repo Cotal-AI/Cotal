@@ -65,6 +65,8 @@ const refusalFor = (extra: Record<string, unknown>): string | null => {
   const unarmed = env({ events: false });
   check("--no-events does NOT set COTAL_EVENTS", unarmed.COTAL_EVENTS === undefined, { got: unarmed.COTAL_EVENTS });
   check("the workspace root still rides, as the attachment save location, without arming", unarmed.COTAL_WORKSPACE_ROOT === WS && unarmed.COTAL_EVENTS === undefined, { got: unarmed.COTAL_WORKSPACE_ROOT });
+  check("the folder the seat starts in rides too, and a launch without one names none",
+    env({ events: false, cwd: "/srv/checkout" }).COTAL_SEAT_CWD === "/srv/checkout" && unarmed.COTAL_SEAT_CWD === undefined);
   check("while the isolated codex home is set either way", typeof unarmed.COTAL_CODEX_HOME === "string" && unarmed.COTAL_CODEX_HOME.length > 0);
 }
 

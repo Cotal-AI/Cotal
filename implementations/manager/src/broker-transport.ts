@@ -4,7 +4,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import type { KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { remoteStandingTimeLeft } from "./credential-renewal.js";
+import { OVER_STANDING_BUDGET, remoteStandingTimeLeft } from "./credential-renewal.js";
 import { withScopedEndpoint } from "./endpoint-evict.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import { withTimeout } from "./manager-timeout.js";
@@ -71,7 +71,7 @@ export class BrokerTransport {
     const ms = remoteStandingTimeLeft(deadline);
     const pending = this.deps.dialViaManager({ ...opts, timeout: ms });
     try {
-      const nc = await withTimeout(pending, ms, "remote manager standing dial exceeded its 10000ms aggregate budget");
+      const nc = await withTimeout(pending, ms, `remote manager standing dial ${OVER_STANDING_BUDGET}`);
       remoteStandingTimeLeft(deadline);
       if (this.leaseStopping) throw new Error("manager stopped while a remote standing dial was in flight");
       return nc;

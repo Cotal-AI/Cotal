@@ -1,5 +1,135 @@
 # @cotal-ai/core
 
+## 0.230.0
+
+No changes in this release.
+
+## 0.229.1
+
+No changes in this release.
+
+## 0.229.0
+
+No changes in this release.
+
+## 0.228.1
+
+### Patch Changes
+
+- be910f8: A first `cotal up` that is interrupted or times out no longer leaves a space that can never start. The records store used to get its delete protections in a second request. A start that ended before that request left the store without them, and every later `cotal up` stopped with "has a drifted shape". Each authority store now gets its protections in the request that creates it. A space that an earlier release already left this way is still refused.
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+
+## 0.228.0
+
+### Minor Changes
+
+- f974793: A host that edits the grant of a living agent can now cut the agent's read record down to that grant, with `narrowGrantedReads` on its provisioner endpoint. Files, durable joins, mediated history and durable copies then refuse a removed channel without waiting for the agent to connect again. The call only takes away. The host keeps the edit until the call confirms it.
+  
+  `provisionAgentDurables` takes `currentReads`, which reads the committed grant. It then records only what the request and the grant share, and returns the list it recorded. A provisioner of your own that supports it returns that list from `reissueAcl`.
+  
+  Both are for hosts that embed Cotal, and nothing calls them for you. A removed channel stays out only if every process that provisions the same agent passes `currentReads` or is kept from running, including a call that began before the edit, and if a restored read record is narrowed again before anything serves it. The embedding guide describes both conditions. A host that uses neither writes the same records as before.
+
+## 0.227.1
+
+No changes in this release.
+
+## 0.227.0
+
+### Patch Changes
+
+- 0ceaf10: Move static Manager route detection into the core grant builders. Connector behavior is unchanged.
+- 7c58647: On Windows, the Cotal app can update while a Claude Code, Claude Desktop or Codex chat is connected. Before, an open chat stopped every update until you closed it. Chats you connected earlier still have to be closed for the first update. After it, the next `cotal` command or agent start moves them over, and new chats stay open from then on. If Cotal can't move your chats over, it tells you why.
+
+## 0.226.0
+
+### Patch Changes
+
+- 9f4407f: Interactive managed Claude Code agents now wake from idle messages when Channels are unavailable. The connector uses one command-module or Channel wake per delivery, and a reported input-screen start fails with a specific remedy when neither path is available. Structured headless seats keep using their own incoming-message prompt path.
+- b559c93: Static managed seats on connector builds that declare support now send self lifecycle and workflow-turn calls directly to the Manager that launched them.
+  
+  New credentials replace the six baseline self class routes with exact instance routes, while old class-only credentials retain their existing behavior.
+
+## 0.225.0
+
+No changes in this release.
+
+## 0.224.7
+
+### Patch Changes
+
+- ccfecbc: The records of deleted artifact rows no longer stay for good. Each deleted row of the artifact index left a small marker behind, and nothing removed it. The markers now expire after a day, and the delivery daemon gives the markers from before a lifetime too. A new or restored space has the setting for this from the start. In a space that exists already, `cotal up` turns it on when it starts the space's broker, except where it resumes a preserved stop such as `cotal down --preserve-state` makes, and on a running mesh that no service stack manages. Until then a space works as before and its markers stay. A bucket scan also no longer waits for good when the last entry it was to read expires first.
+
+## 0.224.6
+
+### Patch Changes
+
+- 6d074e1: The list of who started an agent, which is stored on the agent's row, is now checked by one shared rule instead of two copies. For these stored rows, what is accepted and what is refused stays the same. `parseAgentStartChain` in `@cotal-ai/core` now also takes `undefined` as the agent ID, for a row that records none.
+
+## 0.224.5
+
+### Patch Changes
+
+- 98ec88b: The background service can help you sign in to Codex with a browser on another device. This requires Codex 0.118.0 or later and device sign-in enabled in your ChatGPT security settings.
+- e44289b: A credential's recorded source is accepted only in the three forms the protocol allows: the root on its own, a chain of handles with none twice, or one session. A mixed or repeated chain, such as the root together with a session, is now refused when the credential is recorded and when the record is read. No released version writes such a chain.
+
+## 0.224.4
+
+No changes in this release.
+
+## 0.224.3
+
+### Patch Changes
+
+- 464d1f0: A process that imports `@cotal-ai/core` no longer loads Node's HTTP client at start. It is loaded with the first direct artifact upload, which saves 1.7 MB in every agent and command.
+- d1556c8: A space comes online on a connection where the sign-in service answers slowly. A Manager's start gave up when its sign-in proof took longer than 30 seconds, and the next start began again from nothing. It now waits up to 50 seconds. Any other request that asks for a proof still starts with the default of 30 seconds, and `COTAL_IDP_TIMEOUT_MS` still sets both.
+
+## 0.224.2
+
+No changes in this release.
+
+## 0.224.1
+
+### Patch Changes
+
+- 5717720: A computer on a connection that stalls now and then connects to its spaces sooner. At each start the Manager reads its contracts from the space, and one read that got no answer in time ended the whole start, so the next one began again. It now asks again, and starts no further attempt after a minute. A read that fails for another reason is not asked again.
+
+## 0.224.0
+
+### Minor Changes
+
+- 7e0bb8b: The `artifacts` endpoint runs a command only for the member that published it, as the broker states it. Each space that serves files gets a second NATS account for the requests. Agents and their credentials do not change. A space that already serves files on a broker started by `cotal up` needs `cotal down`, then `cotal up --serve artifacts`, once after the update: until then files are not served, and everything else is. A standalone broker on the full account resolver takes the account while it runs. **A root that holds no system signing seed, as one created before 0.97 may, stops serving files: registering ends the credentials issued before, which it cannot do.** On a broker with one space, `cotal down`, then `cotal up --rotate-sys --serve artifacts` gives it one. Earlier full backups cannot be restored after that rotation, so take a new `cotal backup`. The broker has to be nats-server 2.12.6 or later. A host that writes the broker's configuration itself calls `requestAccountFor` and preloads the account it returns, and gives `bootstrapDaemonEndpoint` the system signing seed. An earlier release still serves the space, without this check.
+
+## 0.223.1
+
+No changes in this release.
+
+## 0.223.0
+
+### Minor Changes
+
+- ce8cd2e: A file can be as large as the space's store takes. A store that takes bytes directly declares its largest object in `ArtifactStoreDirect.maxObjectBytes`; one that declares nothing takes 256 MiB, as does the default store. The `artifacts` endpoint is at revision 4, which bounds `size` and `offset` only as whole numbers of at most 2^53 - 1. An upload of a large file is held longer than an hour, by the time its bytes take. When an upload ends, the daemon empties the uploaded copy, so a direct store needs the new `ArtifactStoreDirectAt.emptyStaged`, and the daemon does not serve a store without it. `cotal_artifact_send` and `cotal_artifact_fetch` read and write a file a piece at a time, and a fetched file gets its name only once its bytes match the digest. In `@cotal-ai/core`, `putArtifact` takes an `ArtifactSource` in place of the bytes, `fetchArtifactTo` hands on each piece as it arrives, `fetchArtifact` refuses a file of more than 256 MiB because it holds it in memory, a commit whose answer was lost is asked for again, and a part of a download that broke off is fetched again.
+
+### Patch Changes
+
+- 1e6ed18: When a sleeping agent's presence keeper cannot be shut out, the refused wake or stop says what failed.
+  Before, it quoted the endpoint registration barrier: a barrier that retries, a gate that stays
+  frozen, or a delivery daemon to start while that daemon was running and had refused. The registration
+  barrier's own refusals keep their words.
+- 81f374e: A manager that holds the space's signing key now issues agent access for the space's plugin channel setting. Spawns and chat sessions read the record before they mint and refuse when it cannot be read, and a workflow run reads it before it mints its mediator credential. Renewing a static agent's credential keeps the setting it was first issued with, while re-signing a run's mediator credential follows the current record; a periodic run renewal that cannot read the record logs that and keeps the credential it has. A persona definition mints no agent credential. When it has to fit its definer's grant, the read access it would get (`allowSubscribe`, or `subscribe` where that list is empty) and its post list are bounded under the record, and it is refused when the record cannot be read. A definition that names no channel, capability or `endpoints` field needs no grant, and an exempt definer on a static space is not bounded. A saved persona is not a grant, and a spawn refuses one that is invalid at use. A holder liveness check with a retry wait checks its deadline on the monotonic clock before each credential an attempt mints and before each `principalLiveness` request; a read already started may continue through its connection and KV work. A final lease diagnosis that reads the lease now reads the space's plugin channel setting first, so a refusal can arrive one bounded record read later than before. When the delivery daemon refuses the query, the refusal gives its reason and the final lease diagnosis. When no usable reply came back or no query was sent, the refusal also says which, reports the lease read before the last attempted query, when there was one, apart from the final reading, keeps any earlier reading when the final diagnosis does not finish, and does not conclude that the daemon is unreachable. `@cotal-ai/core` now exports `withLegacyPluginChannelDeny`, and `@cotal-ai/workspace` exports `readScopedPluginChannelState`. Nothing switches plugin channels on.
+- 5875ecb: A computer on a slow connection reconnects to its space sooner, for example just after it wakes from sleep. At each start the Manager reads every credential row it has kept, and it said nothing while it read. The background service took a slow read for a hung start and stopped it after 90 seconds, so the next start began the read again. The Manager now reports how many rows it has read, and the background service lets a read that keeps moving finish. A read that receives nothing for 90 seconds is still stopped.
+
+## 0.222.0
+
+### Minor Changes
+
+- 07c140d: A space can limit how many bytes of files it stores: for the whole space, for each owner, or for one owner. `put-begin` refuses a file past the limit with one sentence that carries no amount. A limit removes no file, and a commit is not checked against it. The delivery-admin read `artifactUsage` tells an operator how many files and bytes each owner keeps, and how many bytes its uploads that have begun and not ended declare.
+
+### Patch Changes
+
+- 34a1a54: Recalling a plugin channel from a saved position no longer reports possible loss only because you posted in that channel yourself. The check now covers the position of every post the read fetches, including your own and others it does not return. `dropped: false` means no gap was observed through the last fetched position and gives no assurance beyond it, so a read that returns no messages can now answer `false`. One case that reported no loss before now reports possible loss: the posts you get back run without a gap from your saved position, and a position is missing between them and a later post that is not returned to you, such as your own. Where the returned posts already had a gap, possible loss was reported before too.
+- 0695e12: A manager on a slow link now switches its busy connections to a renewed credential. Before, a connection that always had a request in flight never took the new credential, logged a line about it every 6 seconds, and was closed by the broker when the old one expired. The manager now holds new requests briefly after a busy try, lets those in flight finish, and then reconnects. A held request keeps its own timeout, and fails unsent if that runs out first. Tries that fail in a row for the same reason log it once, with the connection's duty and, when it is busy, how many requests were in flight. The sweep of elapsed turns also runs one pass at a time, so passes no longer pile up on a slow link.
+- ebaec0a: A host's first start after an update revokes its superseded credential rows with one request for each row. Before, it read every row a second time, although it had just read the whole set, so a host with thousands of old rows took about twice as many requests on a slow link. A row that changes in between is still read again before it is revoked.
+
 ## 0.221.0
 
 No changes in this release.

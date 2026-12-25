@@ -24,9 +24,9 @@ const EXECUTOR_CLOSE_SETTLE_MS = 1_000;
 async function publishExited(write: (state: string) => Promise<void>, executor: AuthorityClient | undefined, ended: () => boolean, log: (line: string) => void): Promise<void> {
   try { await write(SERVICE_EXITED); }
   catch (error) {
-    // Two loss shapes only, in nats-core 3.4.0: the connection was already closed when the write was
+    // Two loss shapes only, in nats-core 3.5.0: the connection was already closed when the write was
     // sent, or the request was rejected by that connection's own close, whose RequestError becomes the
-    // cause (muxsubscription.js:76-80, request.js:106-118). A permission denial, no-responders or any
+    // cause (muxsubscription.js:76-80, request.js:263-276). A permission denial, no-responders or any
     // cause type this client does not produce today is not a loss and is rethrown.
     const loss = error instanceof ClosedConnectionError || (error instanceof RequestError && error.cause instanceof RequestError);
     if (!loss || !executor) throw error;

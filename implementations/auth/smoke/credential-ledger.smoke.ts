@@ -27,9 +27,10 @@
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { connect as connectTcp, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { connect, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
@@ -39,6 +40,7 @@ import {
 import { openLifecycleRegistry, openSessionAuthStore } from "../src/index.js";
 import { activateLifecycle, observeGate, freezeGate, readLifecycleHeadForOperation } from "../src/lifecycle-registry.js";
 import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
+import { makeRecordsScannerOverConnection } from "../src/records-scanner.js";
 import {
   stageAgentMint, finalizeAgentMint, enumerateAgentFamily,
   createSourceGateOpen, observeSourceGate, freezeSourceGate, revokeHandleSource,
@@ -194,6 +196,9 @@ try {
     () => stageAgentMint(reg, { lifecycleUid: uid1, credentialId: "bad00001", holderPrincipal: "not-a-principal", sourceChain: ["root"], exp: NOW + 60_000 }), "failed-precondition");
   await rejects("an empty sourceChain refuses (the FULL lineage is required)",
     () => stageAgentMint(reg, { lifecycleUid: uid1, credentialId: "bad00002", holderPrincipal: "local.victim", sourceChain: [], exp: NOW + 60_000 }), "failed-precondition");
+  for (const sourceChain of [["root", "root"], ["root", "handle.k1.h1"], ["root", "session.s1"], ["handle.k1.h1", "session.s1"], ["session.s1", "session.s2"], ["handle.k1.h1", "handle.k1.h1"]])
+    await rejects(`a mint with the sourceChain ${JSON.stringify(sourceChain)} refuses (none of the three SPEC 13.1 lineages)`,
+      () => stageAgentMint(reg, { lifecycleUid: uid1, credentialId: "bad00004", holderPrincipal: "local.victim", sourceChain, exp: NOW + 60_000 }), "failed-precondition");
   // holderPrincipal is BOUND to the uid's reserved identity (the barrier evicts it, so a trusted
   // caller cannot ledger a row naming a FOREIGN principal to KICK).
   await rejects("a mint whose holderPrincipal is a valid-but-FOREIGN principal (not the uid's reserved identity) refuses",
@@ -213,6 +218,14 @@ try {
     const idx = await authKv.get(`bysrc.k1.h1.${uid1}.hcred001`);
     c("a handle mint writes its per-ancestor lineage index row (bysrc.<kid>.<id>.<uid>.<credId>)",
       idx !== null && idx.operation === "PUT" && (JSON.parse(dec.decode(idx.value)) as { ref: string }).ref === credRowKey(uid1, "hcred001"));
+  }
+  {
+    // The control for the refused mixes above: a full chain of two handles mints, and each handle gets its index row.
+    await createSourceGateOpen(reg, { issuerKeyId: "k1", id: "h3" });
+    const both = await stageAgentMint(reg, { lifecycleUid: uid1, credentialId: "hcred004", holderPrincipal: "local.victim", sourceChain: ["handle.k1.h1", "handle.k1.h3"], exp: NOW + 60_000 });
+    await finalizeAgentMint(reg, both);
+    const indexed = await Promise.all(["h1", "h3"].map(async (id) => (await authKv.get(`bysrc.k1.${id}.${uid1}.hcred004`))?.operation));
+    c("a mint with a chain of two different handles succeeds and writes an index row for each", indexed.every((op) => op === "PUT"), indexed);
   }
   {
     // THE RACE: stage observes the gates, then the source gate freezes (a revocation's fence),
@@ -568,6 +581,35 @@ try {
     const [stA, stB] = await Promise.all([liveScanner.scanStageFamily(), makeLedgerScannerOverConnection(nc, SPACE).scanStageFamily()]);
     c("two branded same-space auth scanners scanning CONCURRENTLY return the identical stage family (module-level serialization, fact-5)",
       JSON.stringify(stA.map((r) => `${r.key}@${r.seq}`)) === JSON.stringify(stB.map((r) => `${r.key}@${r.seq}`)), { a: stA.length, b: stB.length });
+  }
+
+  console.log("N. a scanner whose first request gets no answer scans again once the broker answers");
+  {
+    // A relay that stops reading keeps the connection open while no request reaches the broker, so the
+    // request times out. Pausing the broker process instead would need SIGSTOP, which Windows lacks.
+    const clients: Socket[] = [];
+    const relay = createServer((client) => {
+      const upstream = connectTcp(PORT, "127.0.0.1");
+      clients.push(client);
+      for (const [from, to] of [[client, upstream], [upstream, client]] as const)
+        from.on("data", (chunk) => to.write(chunk)).on("error", () => to.destroy()).on("close", () => to.destroy());
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const relayed = await connect({ servers: `nats://127.0.0.1:${(relay.address() as AddressInfo).port}`, user: "auth", pass: "pw", maxReconnectAttempts: 0 });
+    try {
+      const ledger = makeLedgerScannerOverConnection(relayed, SPACE), records = makeRecordsScannerOverConnection(relayed, SPACE);
+      const scans = () => Promise.allSettled([ledger.scanStageFamily(), records.scanObligations("oblig.>")]);
+      for (const client of clients) client.pause();
+      const unanswered = await scans();
+      for (const client of clients) client.resume();
+      c("both scans fail while no request reaches the broker", unanswered.every((r) => r.status === "rejected" && r.reason instanceof TimeoutError), unanswered);
+      const answered = await scans();
+      c("the next ledger scan succeeds on the same scanner", answered[0].status === "fulfilled", answered[0]);
+      c("the next records scan succeeds on the same scanner", answered[1].status === "fulfilled", answered[1]);
+    } finally {
+      await relayed.close();
+      relay.close();
+    }
   }
 
   await nc.drain().catch(() => {});

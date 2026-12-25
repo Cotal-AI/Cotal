@@ -18,6 +18,7 @@ import { restoreManifestAccess } from "./manifest-access.js";
 // extensions.js imports this module too; both only call each other's functions at run time, never while loading.
 import { localWriterGapBatchWin32, localWriterGapWin32 } from "./windows-writer-check.js";
 import { bootIdentity, holderDead, holderStart, type ConnectorHolder } from "./connector-holder-identity.js";
+import { createConnectorHolderFile } from "./connector-holder-file.js";
 import { claimDowngradeSource, sameConnectorTree } from "./connector-copy-source.js";
 import { hostedConnectorExecution, restoreHostedSelection } from "./hosted-connector-selection.js";
 import { parseSelection, UnreadableConnectorSelection, type Selection } from "./connector-selection-record.js";
@@ -80,8 +81,7 @@ function recordSeatHolder(set: string, root: string | undefined, manager: string
   const directory = join(set, "holders");
   mkdirSync(directory, { mode: 0o700, recursive: true });
   ownedAncestors(directory);
-  const file = join(directory, `${randomBytes(16).toString("hex")}.json`);
-  writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+  const file = createConnectorHolderFile(directory, holder);
   return {
     active: true,
     launched(pid) {
@@ -981,12 +981,33 @@ export function downgradeConnectorSource(): string | undefined {
 const retentionLockFile = (name: string) => /^reconcile\.(?:lock(?:\..*)?|child\.json)$/.test(name);
 const includeRetainedEntry = (path: string) => !retentionLockFile(basename(path));
 
+/** A seed-store link could redirect a maintenance write into the copy we are preserving. */
+function includeIndependentSeedEntry(path: string): boolean {
+  if (!includeRetainedEntry(path)) return false;
+  if (lstatSync(path).isSymbolicLink()) throw new Error("The connector seed store contains a link and cannot be repaired automatically.");
+  return true;
+}
+
+/** Check the selected source under the writer lock before cloning it for inventory repair. */
+function assertInventoryRepairSource(id: NonNullable<ReturnType<typeof identity>>, from: string): void {
+  if (currentConfig(id) !== from) throw new Error("The selected connector copy changed before inventory repair.");
+  if (lstatSync(join(from, ".extensions-promotion.json"), { throwIfNoEntry: false }))
+    throw new Error("An unfinished connector promotion must be recovered before repairing the extensions inventory.");
+  assertExtensionPrefixIdle(from);
+  const extensions = join(from, "extensions");
+  if (!lstatSync(extensions, { throwIfNoEntry: false })?.isDirectory()) throw new Error("The extensions folder is not a separate directory.");
+  for (const name of ["package.json", "package-lock.json", "node_modules", "node_modules/@cotal-ai"])
+    if (lstatSync(join(extensions, name), { throwIfNoEntry: false })?.isSymbolicLink())
+      throw new Error(`The extensions prefix contains a linked ${name} and cannot be repaired automatically.`);
+}
+
 export function copyConnectorTree(source: string, destination: string, mode = 0, include?: (path: string) => boolean): void {
   if (process.platform !== "win32") {
     cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, ...(include ? { filter: include } : {}) });
     return;
   }
-  checkWindowsCopyEntries(source, include);
+  const gap = windowsTreeWriterGap(source, include);
+  if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}`);
   const junctions: { target: string; path: string }[] = [];
   cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, filter: (path, copy) => {
     if (include && !include(path)) return false;
@@ -1001,28 +1022,29 @@ export function copyConnectorTree(source: string, destination: string, mode = 0,
   for (const { target, path } of junctions) symlinkSync(target, path, "junction");
 }
 
-function checkWindowsCopyEntries(source: string, include?: (path: string) => boolean): void {
+/** The first entry in `source` that another account could write or replace. Links are read, not followed. Windows only. */
+export function windowsTreeWriterGap(source: string, include?: (path: string) => boolean): { path: string; reason: string } | undefined {
   const started = process.env.COTAL_CONNECTOR_COPY_TIMING === "1" ? performance.now() : undefined;
   let entries = 0;
   let batch: { path: string; link: boolean }[] = [];
+  let gap: ReturnType<typeof localWriterGapBatchWin32>;
   const verify = () => {
-    if (!batch.length) return;
-    const gap = localWriterGapBatchWin32(batch);
-    if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}`);
+    if (batch.length) gap ??= localWriterGapBatchWin32(batch);
     batch = [];
   };
   // Verify a directory before entering it. Non-directory siblings can share one native query.
   const walk = (path: string): void => {
-    if (include && !include(path)) return;
+    if (gap || include && !include(path)) return;
     const stat = lstatSync(path);
     entries++;
     batch.push({ path, link: stat.isSymbolicLink() });
     if (stat.isDirectory() || batch.length === 32) verify();
-    if (stat.isDirectory()) for (const name of readdirSync(path)) walk(join(path, name));
+    if (stat.isDirectory() && !gap) for (const name of readdirSync(path)) walk(join(path, name));
   };
   walk(source);
   verify();
   if (started !== undefined) console.error(`Windows connector ACL check (${basename(source)}): ${entries} entries in ${Math.round(performance.now() - started)} ms`);
+  return gap;
 }
 
 function removeRetiredConnectorTree(path: string): void {
@@ -1080,16 +1102,17 @@ let openWrite: { readonly set: string; readonly root: string; readonly from: str
  * Returns false where there is no copy to switch (a checkout, the app's runtime on Windows, a POSIX update snapshot in
  * progress, or a process that already writes), and the caller writes the selected copy as before.
  */
-export function beginConnectorWrite(downgrade = false): boolean {
+export function beginConnectorWrite(downgrade = false, requireSeparateCopy = false): boolean {
   assertConnectorWriteGeneration();
   const id = identity();
   if (!id || openWrite) return false;
   if (inheritedWrite(id)) return false;
   const release = claimUpdateClosureAccess();
   try {
-    if (process.platform !== "win32" && updateSnapshot(id)) return false;
-    const from = downgrade ? downgradeConnectorSource() : currentConfig(id) ?? (process.platform === "win32" && previousConfig(id) ? selectConnectorConfig(id) : undefined);
+    if ((requireSeparateCopy || process.platform !== "win32") && updateSnapshot(id)) return false;
+    const from = downgrade ? downgradeConnectorSource() : currentConfig(id) ?? (!requireSeparateCopy && process.platform === "win32" && previousConfig(id) ? selectConnectorConfig(id) : undefined);
     if (from === undefined) return false;
+    if (requireSeparateCopy && (!sameConfigPath(dirname(from), id.path) || !sameConfigPath(from, connectorConfigDir()))) return false;
     if (downgrade) mkdirSync(id.path, { recursive: true, mode: 0o700 });
     ownedAncestors(id.path);
     ownedDirectory(from);
@@ -1099,6 +1122,7 @@ export function beginConnectorWrite(downgrade = false): boolean {
       let holder: string | undefined;
       let root: string | undefined;
       try {
+        if (requireSeparateCopy) assertInventoryRepairSource(id, from);
         root = join(id.path, `cotal-${randomBytes(8).toString("hex")}`);
         // Created under the pin lock: a cleanup holding it either saw this write's lock or sees no such copy yet.
         withSetPin(id, () => { mkdirSync(root!, { mode: 0o700 }); recordWritten(root!); });
@@ -1109,7 +1133,8 @@ export function beginConnectorWrite(downgrade = false): boolean {
           if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`cannot copy non-directory connector state: ${source}`);
           if (process.platform === "win32") ownedDirectory(source);
           // Clone where the file system can, copy bytes elsewhere. Never hard links: npm rewrites files in place.
-          copyConnectorTree(source, join(root, name), constants.COPYFILE_FICLONE, includeRetainedEntry);
+          const include = requireSeparateCopy && name === "seed" ? includeIndependentSeedEntry : includeRetainedEntry;
+          copyConnectorTree(source, join(root, name), constants.COPYFILE_FICLONE, include);
         }
         if (realpathSync(root) !== join(realpathSync(id.path), basename(root))) throw new Error("connector working copy resolved through a link");
         rebaseCopiedManifest(join(root, "extensions", "extensions.json"), from, root);
@@ -1226,8 +1251,9 @@ function endWrite(): void {
 }
 
 /** Run one connector write: on a working copy published at the end, or abandoned if it throws. */
-export async function withConnectorWrite<T>(write: () => Promise<T>, downgrade = false): Promise<T> {
-  const own = beginConnectorWrite(downgrade);
+export async function withConnectorWrite<T>(write: () => Promise<T>, downgrade = false, requireSeparateCopy = false): Promise<T> {
+  const own = beginConnectorWrite(downgrade, requireSeparateCopy);
+  if (requireSeparateCopy && !own) throw new Error("Cotal can't repair the extensions inventory automatically without a separate connector copy. Run `cotal ext seed --repair` to repair it manually.");
   if (downgrade && !own) throw new Error("the installed connector downgrade source changed; retry reconciliation");
   try {
     const result = await write();
@@ -1248,15 +1274,15 @@ function pinTo(id: { path: string }, root: string, held = false, holderSet = id.
   }
   const boot = bootIdentity(), start = holderStart(process.pid);
   if (processPin?.set === id.path && processPin.holder) {
-    const file = processPin.holder;
+    const file = processPin.holder, pending = `${file}.${randomBytes(8).toString("hex")}`;
     try {
       const holder = JSON.parse(readFileSync(file, "utf8")) as ConnectorHolder;
-      const pending = `${file}.${randomBytes(8).toString("hex")}`;
       writeFileSync(pending, JSON.stringify({ ...holder, root }), { flag: "wx", mode: 0o600 });
       renameSync(pending, file);
       processPin = { ...processPin, root };
       return;
     } catch { /* fall through to a fresh holder */ }
+    finally { try { rmSync(pending, { force: true }); } catch { /* Stale holders retain the set. */ } }
   }
   if (!boot || !start) {
     if (held) throw new Error("this process's identity can't be read, so no holder can keep its connector copy");
@@ -1277,9 +1303,8 @@ function writeProcessHolder(set: string, root: string, custody: ConnectorHolder[
   const directory = join(set, "holders");
   mkdirSync(directory, { mode: 0o700, recursive: true });
   ownedAncestors(directory);
-  const file = join(directory, `${randomBytes(16).toString("hex")}.json`);
   const holder: ConnectorHolder = { v: 1, manager: "process", agent: String(process.pid), root, custody };
-  writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+  const file = createConnectorHolderFile(directory, holder);
   process.once("exit", () => { try { rmSync(file, { force: true }); } catch { /* A stale holder keeps the copy until proven dead. */ } });
   return file;
 }

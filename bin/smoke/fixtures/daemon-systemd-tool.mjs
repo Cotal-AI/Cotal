@@ -4,6 +4,14 @@ import { readFileSync, appendFileSync, writeFileSync, chmodSync, existsSync } fr
 import { basename } from "node:path";
 const context = JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, "utf8"));
 const args = process.argv.slice(2);
+if (context.toolOutput) console.error(context.toolOutput);
+/** The tool dies at this step, or answers nothing until its caller ends it. */
+function unanswered(operation) {
+  if (context.dieAt !== operation && context.hangAt !== operation) return;
+  appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
+  if (context.dieAt === operation) process.kill(process.pid, "SIGKILL");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+}
 function rememberFileState(state) {
   context.unitFileState = state;
   writeFileSync(process.env.DAEMON_UNIT_FIXTURE, `${JSON.stringify(context)}\n`);
@@ -89,6 +97,11 @@ if (basename(process.argv[1]) === "loginctl") {
   };
   const requested = requestedProperties;
   if (args.includes("--value") && requested.length === 1 && requested[0] === "UnitFileState") operation = "autostart-read";
+  if (operation === "autostart-read" && context.failAutostartRead) {
+    appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
+    process.exit(1);
+  }
+  unanswered(operation);
   // With `pauseLoadState` naming a file, LoadState read number `pauseAt` (1 unless set) says it is waiting and waits for the test
   // before it answers, so a cell can change the state between that read and the caller's checks after it.
   const loadStateRead = loadStateOnly ? readFileSync(context.calls, { encoding: "utf8", flag: "a+" }).split("\n").filter((line) => line.includes("\"loadState\"")).length + 1 : 0;
@@ -111,6 +124,10 @@ if (basename(process.argv[1]) === "loginctl") {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     process.exit(1);
   }
+  if (operation === "disable" && context.failDisable) {
+    appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
+    process.exit(1);
+  }
   if (operation === "restart" && (context.failRestart || context.killOnRestart)) {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     if (context.killOnRestart) { try { process.kill(process.ppid, "SIGKILL"); } catch { /* the caller is already gone */ } }
@@ -129,7 +146,8 @@ if (basename(process.argv[1]) === "loginctl") {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(context.restartDelayMs));
     process.exit(0);
   }
-  if (operation === "enable" || operation === "disable") rememberFileState(operation === "enable" ? "enabled" : "disabled");
+  if (operation === "enable" || (operation === "disable" && !context.ignoreDisable)) rememberFileState(operation === "enable" ? "enabled" : "disabled");
+  unanswered(operation);
   if (operation === "stop" && context.failStop) {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     process.exit(1);

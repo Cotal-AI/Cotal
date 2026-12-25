@@ -15,7 +15,7 @@ import {
 } from "@cotal-ai/workspace";
 import { managerServiceLaunchSpec, managerServicePreservedExitScope, managerServiceStopScope } from "./service-child.js";
 import { managerServiceReadiness, observeManagerService } from "./service-observation.js";
-import { ptyPlatformRefusal } from "./runtime/index.js";
+import { ptyPlatformRefusal } from "./runtime/pty-platform.js";
 
 const managerPreset: ServicePreset = {
   kind: "service-preset", name: "manager", adapter: "manager-service", timeoutMs: 60000,
@@ -203,10 +203,10 @@ function abandonStop(context: ServiceAdapterContext & { readonly process: Proces
   if (!request || request.requestId !== context.requestId || request.target.pid !== context.process.pid || request.target.token !== context.process.token) return refuse("this launch holds no published stop request with that ID for its recorded process");
   if (request.preserved) return refuse("the request is a preserved-exit stop, which its own maintenance attempt decides");
   const phases = readServiceStopReceipts(context, request);
-  if (phases.some((row) => row.phase === "completed" || row.phase === "refused")) return refuse("the manager wrote a terminal receipt for this request, so a bare `cotal up` or `cotal down` settles it");
+  if (phases.some((row) => row.phase === "completed" || row.phase === "refused")) return refuse("the manager wrote a terminal receipt for this request, so its next start or stop settles it");
   const live = (record: ProcessIdentityRecord) => !["gone", "mismatch"].includes(assertRecordIdentity(record).kind);
   if (live(request.target)) return refuse("the manager process this request names still runs, and it may still act on the request");
-  if (live(request.stopper)) return refuse("the `cotal down` that published this request still runs");
+  if (live(request.stopper)) return refuse("the command that published this request still runs");
   const root = String(context.options.root), local = { root, space: context.space };
   const marker = stopReservationPath(canonicalLocalProcessPath(MANAGER_PIDFILE, local));
   const reservation = readLocalRecordSource(marker, 128, true)?.toString("utf8");

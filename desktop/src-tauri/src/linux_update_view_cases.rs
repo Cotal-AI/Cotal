@@ -75,18 +75,22 @@ fn legacy(phase: &str, reason: Option<&str>) -> (String, String) {
 /// updater cannot run under, so `setup_view` must give a view.
 fn setup(format: Option<&str>, absent: &str, present: &[&str], state_dir: bool) -> UpdateView {
     let files = ["/run/systemd/system", "/usr/bin/systemctl", "/usr/libexec/polkitd", "/usr/bin/apt-get", "/usr/bin/dnf"];
-    setup_view(format, |p| (files.contains(&p) || present.contains(&p)) && p != absent, state_dir).expect("a view the updater cannot run under")
+    setup_view(format, |p| (files.contains(&p) || present.contains(&p)) && p != absent, state_dir, || None)
+        .expect("a view the updater cannot run under")
 }
 
 fn accepted(phase: &str, reason: Option<&str>) -> Value { json!({ "phase": phase, "reason": reason }) }
 
 /// The paused view, as the worker leaves it: last-install names C, an install that ended failed at install, last-installed names
-/// A, the install before it, and the newest run, B, is an administrator install the worker refused as unresolved. Automatic
-/// installs are off (the `automatic-off` marker).
-fn paused() -> UpdateView {
-    read(&[run(A, "scheduled", 1000, "installed", None, "install", None), run(C, "scheduled", 2000, "failed", Some("install"), "install", None),
+/// A, the install before it, and the newest run, B, is an administrator install the worker refused as unresolved. `off` says
+/// whether automatic installs are off (the `automatic-off` marker).
+fn paused(off: bool) -> UpdateView {
+    let mut files = vec![run(A, "scheduled", 1000, "installed", None, "install", None),
+        run(C, "scheduled", 2000, "failed", Some("install"), "install", None),
         run(B, "admin-install", 3000, "refused", Some("unresolved"), "check", None),
-        pointer("last-install.json", C), pointer("last-installed.json", A), ("automatic-off".into(), String::new())])
+        pointer("last-install.json", C), pointer("last-installed.json", A)];
+    if off { files.push(("automatic-off".into(), String::new())); }
+    read(&files)
 }
 
 /// Each case: its name, the view the window must accept or `rejected`, whether the window offers the administrator install for
@@ -110,11 +114,23 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
         read(&[run_changed(A, "check", 1000, "failed", Some("stopped"), "check", None, "no")])));
     cases.push(("legacy failed receipt, reason locked".into(), accepted("failed", Some("locked")), false, read(&[legacy("failed", Some("locked"))])));
     for code in ["opted-out", "held"] {
-        cases.push((format!("refused run, {code}, reads as the update didn't start"), accepted("failed", Some("refused")), false,
-            read(&[ended("refused", Some(code), "check", None)])));
+        // The worker refuses as opted-out only in an install run.
+        let mode = if code == "opted-out" { "install" } else { "scheduled" };
+        cases.push((format!("refused run, {code}"), accepted("failed", Some(code)), false,
+            read(&[run(A, mode, 1000, "refused", Some(code), "check", None)])));
     }
-    cases.push(("refused run, unresolved, behind an unproven install, reads as paused".into(),
-        json!({ "phase": "unconfirmed", "reason": null, "unresolved": true }), true, paused()));
+    // An administrator install, B, found A's install unproven and was refused while A was finishing. A then recorded its proof, so
+    // nothing is pending and the refusal is still the newest run.
+    cases.push(("refused run, unresolved, after the earlier install finished".into(), accepted("failed", Some("unresolved")), false,
+        read(&[run(A, "scheduled", 1000, "installed", None, "install", None),
+            run(B, "admin-install", 1001, "refused", Some("unresolved"), "check", None),
+            pointer("last-install.json", A), pointer("last-installed.json", A)])));
+    for (setting, off) in [("off", true), ("on", false)] {
+        let view = paused(off);
+        assert_eq!(serde_json::to_value(&view).unwrap()["policy"], json!(setting), "the paused view carries the setting");
+        cases.push((format!("refused run, unresolved, behind an unproven install, reads as paused, automatic installs {setting}"),
+            json!({ "phase": "unconfirmed", "reason": null, "unresolved": true }), true, view));
+    }
     cases.push(("interrupted run".into(), accepted("failed", Some("interrupted")), false, read(&[ended("interrupted", None, "install", Some(B))])));
     cases.push(("legacy receipt left installing with no job".into(), accepted("failed", Some("interrupted")), false, read(&[legacy("installing", None)])));
     for (word, format, absent, present) in [("image-based", Some("deb"), "", &["/run/ostree-booted"][..]), ("no-systemd", Some("deb"), "/run/systemd/system", &[][..]),
@@ -123,6 +139,8 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
         cases.push((format!("snapshot, unsupported {word}"), accepted("unsupported", Some(word)), false, setup(format, absent, present, true)));
     }
     cases.push(("snapshot, state folder missing".into(), accepted("setup-incomplete", None), false, setup(Some("deb"), "", &[], false)));
+    let dnf4 = setup_view(Some("rpm"), |path| path != "/run/ostree-booted", true, || Some(69)).unwrap();
+    cases.push(("snapshot, RPM updater does not support DNF4".into(), accepted("unsupported", Some("no-dnf")), false, dnf4));
     cases.push(("snapshot, state folder missing and no systemd".into(), accepted("unsupported", Some("no-systemd")), false,
         setup(Some("deb"), "/run/systemd/system", &[], false)));
     cases.push(("control: unreadable result".into(), accepted("failed", Some("unreadable-result")), true, read(&[("receipt.json".into(), "{".into())])));
@@ -182,8 +200,9 @@ fn shared_run_results(fixture: &Value) -> Vec<(String, Value, bool, UpdateView)>
         }
         assert!(input["afterUnitFiles"].is_null() || !asked.is_empty(), "{name}: no unit asked");
         let paused = expected["unresolved"] == true;
+        let action = paused || expected["reason"] == "unreadable-result";
         let expected = if paused { expected.clone() } else { accepted(view.phase, view.reason.as_deref()) };
-        cases.push((name.into(), expected, paused, view));
+        cases.push((name.into(), expected, action, view));
     }
     println!("{} shared run results graded by the window reader", cases.len());
     assert_eq!(cases.len(), 31);

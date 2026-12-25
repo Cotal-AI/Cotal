@@ -736,7 +736,8 @@ nothing, so it does not settle such a stop and refuses the same way. For a manag
 `manager start` and `manager stop`, and `service start`, `stop`, `restart` and `remove`, settle a completed or refused stop
 from the same receipts, then continue. Without one, the earlier stop's outcome stays unknown and nothing is
 written: `start`, `stop` and `restart` refuse `LIFECYCLE_BLOCKED`, exit 2, before any readiness probe or
-stop request, and `remove` refuses `OPERATION_UNKNOWN`, exit 3. When the launch's
+stop request, and `remove` refuses `OPERATION_UNKNOWN`, exit 3. Each names the
+[`cotal service stop --abandon-stop`](cli-services.mdx#service-abandon-stop) command that gives the stop up. When the launch's
 request file does not read as its own, the refusal reports that it is unknown whether a stop was
 published. A manager record that an earlier release left `unknown` while its launch still holds a
 stop request is recorded `stopping` under that request when its process is gone. Its exit is never
@@ -931,6 +932,11 @@ channel, its delivery inbox and stored copies with no age limit and 1000 per age
 stream with no age limit and no count limit. It never changes an existing space's limits, which only
 [`history limit`](cli-messaging-reference.mdx#history) sets. One of these streams that differs from the
 canonical settings in anything but its limit refuses the start.
+
+The three buckets of the [artifact](artifacts.mdx) index have a setting that lets the markers of deleted rows
+expire. A space from before it gets it when `cotal up` starts its broker, and on a running mesh without a
+service stack, where `up` names each bucket it changed. A resume of a preserved stop leaves the buckets as
+they are, and so does an `up` on a running service stack. The markers then stay, and files work as before.
 
 On an existing mesh, `cotal up` reconciles the presence and lease bucket TTLs. It writes a reserved
 canary and waits for the bucket to expire it before reporting success. If the broker accepts the

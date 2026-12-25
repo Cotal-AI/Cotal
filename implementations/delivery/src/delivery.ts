@@ -130,8 +130,8 @@ export interface DeliveryServiceHandle extends HostedServiceHandle {
    *  liveness nor the absence of other connections. Connections in the system account (the
    *  membership observer and the sweeps) are not listed. A context that closed successfully reports
    *  none. It throws while there is no settled answer: while the timer writer is not connected, while
-   *  a connection is down or redialing, during a credential adoption, and during or after a close
-   *  that did not succeed. No credential or connection object is returned. */
+   *  a connection is down or redialing, during a credential adoption and until what it replaced has
+   *  closed, and during or after a close that did not succeed. No credential or connection object is returned. */
   nativeConnections(): DeliveryNativeConnection[];
 }
 
@@ -757,7 +757,7 @@ async function runStartedDelivery(
     reloadStoreIdentity: () => reloadStoreIdentity,
     onDeliveryCredsAdopted: () => health.adopted(),
     startupComplete: () => startedUp,
-    ...(servedNow !== undefined ? { servedEndpoints: { adopt: (endpoint: string, opId: string, jsm: JetStreamManager) => servedNow.adopt(endpoint, opId, jsm), state: (endpoint: string) => servedNow.state(endpoint), holders: (endpoint: string) => servedNow.holders(endpoint) } } : {}),
+    ...(servedNow !== undefined ? { servedEndpoints: { adopt: (endpoint: string, opId: string, jsm: JetStreamManager) => servedNow.adopt(endpoint, opId, jsm), state: (endpoint: string) => servedNow.state(endpoint), holders: (endpoint: string) => servedNow.indexRead(endpoint, "holders"), usage: (endpoint: string) => servedNow.indexRead(endpoint, "usage") } } : {}),
   });
   // The peer-readable liveness responder (#1577), bound BEFORE the ready flip below and
   // deliberately so. It answers from the lease at PROBE time, so during the window between binding

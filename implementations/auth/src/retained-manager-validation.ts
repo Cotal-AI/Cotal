@@ -19,6 +19,7 @@ import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { findManagedActor } from "./ledger.js";
 import { readRevocationTombstone } from "./managed-revocations.js";
 import type { ObserveManagerGate } from "./managed-agent-enrollment.js";
+import { ManagerAuthorityDenied } from "./manager-authority-denial.js";
 import { requireManagerAuthorityHolder, type ManagerAuthorityHolder } from "./platform-control.js";
 
 /** Host-authenticated, stateless proof for one activated manager registration. The account signing
@@ -49,7 +50,7 @@ export function remoteManagerCurrentRegistrationProof(
 export function assertManagerGatePrincipal(gate: Pick<EpGateState, "principal">, instanceId: string, owner: string, what: string): void {
   const servePrincipal = remoteManagerServePrincipal(owner, instanceId);
   if (gate.principal !== servePrincipal)
-    throw new EpEnvelopeError("permission-denied", `${what} gate belongs to ${gate.principal}, not serve principal ${servePrincipal}`);
+    throw new ManagerAuthorityDenied("instance-owned-by-another", `${what} gate belongs to ${gate.principal}, not serve principal ${servePrincipal}`);
 }
 
 /** A retired manager gate is terminal: nothing is issued against it again. */

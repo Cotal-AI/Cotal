@@ -10,7 +10,7 @@
  * relaunches, and the CLI must not tell the person to kill a process that already exited. A
  * foreground CLI killed after its manager confirmed the stop leaves a record that `manager start`,
  * `manager stop` and `service remove` each settle from that receipt, and refuse while the manager
- * it names still runs. A corrupt
+ * it names still runs. A stop no receipt settles is refused until `--abandon-stop` gives it up. A corrupt
  * seat-cap record then fails the native child at boot: the line it logs last names the record and
  * the one step that clears it, the background refusal quotes that line and its log holds it, and a foreground start
  * prints that line on stderr after its Mesh heading and lifetime notice and says its output went
@@ -508,6 +508,38 @@ async function receiptBesideLiveManager(space: string): Promise<void> {
     cotal(["service", "remove", "manager", "--space", space, "--yes"]);
   }
 }
+/** A stop its Manager never confirmed, because both it and the CLI that sent the stop were killed,
+ *  stays refused until a person gives it up by its request ID. Only then does a start relaunch it. */
+async function unconfirmedStopGivenUp(space: string): Promise<void> {
+  const { child, done, row, request, current, alive } = await foregroundManager(space, `kill(pid, "SIGKILL"); kill(process.pid, "SIGKILL");`);
+  child.kill("SIGTERM");
+  await done;
+  for (let i = 0; i < 100 && alive(); i++) await sleep(50);
+  const asked = request();
+  assert.ok(asked && !alive(), "the CLI must publish its stop request before both processes are killed");
+  const marker = stopReservationPath(canonicalLocalProcessPath(MANAGER_PIDFILE, { root, space }));
+  const giveUp = `cotal service stop manager --instance ${row.name} --space ${space} --abandon-stop ${asked.requestId} --yes`;
+  const start = ["manager", "start", "--space", space, "--json"], retained = current();
+  const held = () => current()?.hash === retained?.hash && request()?.requestId === asked.requestId && existsSync(marker);
+  const refused = cotal(start);
+  check("a stop its Manager never confirmed is refused, and the refusal names the command that gives it up",
+    refused.status === 2 && JSON.parse(refused.stdout).error?.remedy?.includes(`\`${giveUp}\``) && held(), out(refused));
+  const abandon = (id: string, ...flags: string[]) => cotal(["manager", "stop", "--space", space, "--abandon-stop", id, "--json", ...flags]);
+  const other = abandon(randomUUID(), "--yes");
+  check("  another request ID is refused with the one it retains, and nothing changes",
+    other.status === 2 && JSON.parse(other.stdout).error?.code === "TARGET_NOT_FOUND" && JSON.parse(other.stdout).error.remedy.includes(giveUp) && held(), out(other));
+  const unconfirmed = abandon(asked.requestId);
+  check("  it needs --yes, and nothing changes without it", unconfirmed.status === 1 && JSON.parse(unconfirmed.stdout).error?.code === "USAGE_INVALID" && held(), out(unconfirmed));
+  const given = cotal(giveUp.split(" ").slice(1).concat("--json"));
+  const receipt = given.status === 0 ? JSON.parse(given.stdout) : undefined;
+  check("  that command gives the stop up, says what stays unconfirmed, and records the Manager failed",
+    receipt?.result?.kind === "service-stop-abandoned" && receipt.warnings?.some((warning: { code: string }) => warning.code === "STOP_ABANDONED") && current()?.record.value.state === "failed" && request() === undefined && !existsSync(marker), out(given));
+  const next = cotal(start);
+  check("  and the next start relaunches it", next.status === 0 && current()?.record.value.state === "running", out(next));
+  cotal(["manager", "stop", "--space", space, "--yes"]);
+  cotal(["service", "remove", "manager", "--space", space, "--yes"]);
+}
+
 let stackUp = false;
 /** An unreadable instance record a cell plants; teardown removes it so the final down can run. */
 let planted: string | undefined;
@@ -559,6 +591,7 @@ try {
     await interruptedStopAfterReboot(SPACE, true);
     await stopperKilledAfterReceipt(SPACE);
     await receiptBesideLiveManager(SPACE);
+    await unconfirmedStopGivenUp(SPACE);
     await checkForegroundManagerSignal(SPACE);
     await checkForegroundExitWithoutStop(SPACE);
     const add =cotal(["service", "add", "mgr", "--preset", "manager", "--space", SPACE, "--root", root, "--runtime", "pty", "--roster", roster]);

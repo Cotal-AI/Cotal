@@ -1,5 +1,5 @@
 import { isAbsolute } from "node:path";
-import { listSessions } from "@anthropic-ai/claude-agent-sdk";
+import { listSessions } from "claude-agent-sdk-files";
 
 const [dir, count, ...extra] = process.argv.slice(2);
 const limit = Number(count);

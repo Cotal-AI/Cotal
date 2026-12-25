@@ -522,7 +522,7 @@ export function assertWithinSpawnerGrant(
       throw new SpawnerGrantRefusal(
         `agent "${childKey}" cannot be delegated by spawner "${parentKey}" of a different owner - cross-owner spawns are operator (admin) launches only`,
       );
-    // A spawner whose recorded parent link no longer verifies is issued its scope without `tags`, so it cannot hand `tags` to a new child either.
+    // A spawner whose recorded parent link does not verify is issued its scope without `tags`, so it cannot hand `tags` to a new child either.
     if (boundary === "spawn" && !deep && !admin && child.scope.includes(TAGS_CAPABILITY) && parent.scope.includes(TAGS_CAPABILITY) &&
         !edgeVerifies((owner, actor) => findActorUnified(dir, owner, actor), dir, parent, pluginChannelsEnabled))
       throw new SpawnerGrantRefusal(
@@ -888,7 +888,7 @@ export function ledgerAuthorizeGrant(dir: string): (owner: string, actor: string
 /** The callout's `authorizeActor` hook (CONNECT boundary): the row must still exist — in EITHER
  *  space (bearers from both exchange paths connect here) — and the bearer's `act.scope` must sit
  *  within the row's CURRENT scope — a bearer minted before a scope narrowing is refused at
- *  connect, not honored until expiry. A row whose recorded parent edge no longer verifies is held to the scope the exchange issues for it, so a bearer minted
+ *  connect, not honored until expiry. A row whose recorded parent edge does not verify is held to the scope the exchange issues for it, so a bearer minted
  *  before the break does not keep the right the edge carried. A linked grant connects only a bearer naming the same agent ID,
  *  and only while `links` reads that link as current. */
 export function ledgerAuthorizeConnect(dir: string, links: LinkReader, readRouting: () => Promise<{ enabled: boolean }> = async () => ({ enabled: false })): (t: ValidatedUserToken) => Promise<void> {

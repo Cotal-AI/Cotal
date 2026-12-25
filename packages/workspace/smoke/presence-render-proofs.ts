@@ -38,7 +38,7 @@ const smokeProofs: Binding[] = [
   },
   {
     proof: { path: "extensions/connector-core/smoke/orientation.smoke.ts", anchor: "assert.match(result.text, /bob\\b[^\\n]* — working[^\\n]* · progress unknown/," },
-    sites: [{ path: "extensions/connector-core/src/tool-specs.ts", anchors: ['`${preface}Present in "${config.space}" (${roster.length}):\\n${lines.join("\\n")}`'] }],
+    sites: [{ path: "extensions/connector-core/src/tool-specs.ts", anchors: ['`${preface}Present in "${config.space}" (${roster.length}):\\n${lines.join("\\n")}${placement}`'] }],
   },
   {
     proof: { path: "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts", anchor: 'check("9a a waiting request\'s status names the role\'s holder online now, by name and id"' },

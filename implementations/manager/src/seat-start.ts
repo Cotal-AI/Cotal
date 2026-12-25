@@ -2,12 +2,13 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkillStack, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type UserAuthLaunch } from "@cotal-ai/core";
+import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkillStack, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, resolveSkillStacks, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
 import { writeRetainedControlRecord } from "./control-custody.js";
+import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
@@ -19,6 +20,7 @@ import type { TeardownTarget } from "./retirement.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { watchConnectorHolder } from "./seat-custody.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
+import { readChannelMode } from "./plugin-channel-mode.js";
 import { foreignEventChannels, ownLists, ownPersona, userMeshEndpointsRefusal, type SeatLaunch, type SeatLaunchDeps } from "./seat-launch.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { activateStaticLifecycle, casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
@@ -166,6 +168,62 @@ export class SeatStart {
   private withIssuer<T>(fn: (i: { store: IssuedStore; accepted: KV }) => Promise<T>): Promise<T> { return this.deps.withIssuer(fn); }
   private withLifecycleExecutor<T>(pin: { owner: string; actor: string; lifecycleUid: string; alias: string }, fn: (t: LifecycleStateTransport) => Promise<T>): Promise<T> { return this.deps.withLifecycleExecutor(pin, fn); }
   private withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>): Promise<T> { return this.deps.withProvisioner(fn); }
+
+  private startupDiagnostics(startup: StartupOutcome, wake: Awaited<ReturnType<typeof controlWakeStatus>> | undefined) {
+    return {
+      connectorVersion: wake?.connectorVersion ?? "unknown",
+      startupOutcome: startup,
+      promptMatched: startup === "confirmed",
+      commandReaderAttached: wake?.commandReaderAttached === true,
+      ...(wake?.claudeVersion ? { harnessVersion: wake.claudeVersion } : {}),
+      ...(wake?.commandReaderReason ? { commandReaderReason: wake.commandReaderReason } : {}),
+    };
+  }
+
+  private async recordIdleWake(managed: ManagedAgent, startup: StartupOutcome, launchedAt: number, readinessTimeoutMs: number, hooks?: SpawnHooks): Promise<ControlReply | undefined> {
+    let channelUpdate = managed.control && (startup === "ready" || startup === "confirmed")
+      ? await reconcileControlWakeChannel(managed.control, startup === "confirmed").then(
+          (status) => ({ status }), (error) => ({ error: rejectionText(error) }))
+      : undefined;
+    const reconciled = channelUpdate && "status" in channelUpdate ? channelUpdate.status : undefined;
+    let wake = managed.control && startup === "ready" && reconciled && !reconciled.commandReaderAttached
+      ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS))
+      : reconciled ?? (managed.control ? await controlWakeStatus(managed.control).catch(() => undefined) : undefined);
+    if (channelUpdate && !("error" in channelUpdate)) {
+      const expected = startup === "confirmed";
+      if (managed.control) try { wake = await controlWakeStatus(managed.control); }
+      catch (error) { channelUpdate = { error: `the final Channel state could not be read: ${rejectionText(error)}` }; }
+      if (wake?.channelActive !== expected) channelUpdate = { error: wake
+        ? `Channel state became ${wake.channelActive ? "active" : "off"} after startup established ${expected ? "active" : "off"}`
+        : "the final Channel state could not be proved" };
+    }
+    managed.startupDiagnostics = this.startupDiagnostics(startup, wake);
+    const updateError = channelUpdate && "error" in channelUpdate ? channelUpdate.error : undefined;
+    if (updateError) managed.startupDiagnostics.commandReaderReason = updateError;
+    if (startup === "pending") {
+      managed.startupDiagnostics.commandReaderReason = "startup outcome is pending, so idle-wake startup proof was not taken";
+      return undefined;
+    }
+    if (!updateError && (startup !== "ready" || wake?.commandReaderAttached)) return undefined;
+    const reason = updateError ? `the connector did not accept the startup Channel state: ${updateError}`
+      : wake?.commandReaderReason ?? "the command reader did not attach before the startup bound ended";
+    const error = `${managed.name} joined, but it has no proven idle wake: channels were not confirmed and ${claudeWakeRemedy(reason)}`;
+    this.watchExit(managed);
+    this.stopAndTrack(managed, "idle-wake-unavailable");
+    await hooks?.onOutcome?.({ kind: "failed", data: { error } });
+    return { ok: false, error };
+  }
+
+  /** The legacy declaration reports the unavailable idle wake but preserves the successful launch.
+   *  A connector with another path can instead require that the ready launch prove that path. */
+  private async applyIdleWakeRequirement(connector: ExecutionConnector, managed: ManagedAgent, startup: StartupOutcome, launchedAt: number, readinessTimeoutMs: number, hooks?: SpawnHooks): Promise<ControlReply | undefined> {
+    if (connector.idleWakeNeedsConfirmed !== undefined && startup === "ready") {
+      managed.startupNotice = connector.idleWakeNeedsConfirmed;
+      console.error(`! ${managed.name}: ${connector.idleWakeNeedsConfirmed}`);
+    }
+    if (connector.idleWakeNeedsConfirmed === undefined) return this.recordIdleWake(managed, startup, launchedAt, readinessTimeoutMs, hooks);
+    return undefined;
+  }
 
   // The SeatLaunch methods startActive calls, under their SeatLaunch names.
   private checkSpawnCwd(...args: Parameters<SeatLaunch["checkSpawnCwd"]>): ReturnType<SeatLaunch["checkSpawnCwd"]> { return this.launch.checkSpawnCwd(...args); }
@@ -383,6 +441,8 @@ export class SeatStart {
       resolvedCwd = checked.cwd;
     }
 
+    const channelMode = await readChannelMode(this.config.space, this.config.servers, this.auth);
+    if ("refusal" in channelMode) return { ok: false, code: "unavailable", outcome: "not-executed", error: channelMode.refusal };
     // Resolve the launch profile: IDENTITY (free-form `name:`) + role + read/post ACL + capabilities
     // + model/variant. Either from a fully-resolved manifest launch object (`opts.resolved`, whose `config`
     // is a materialized transient persona — the file is NOT the access authority), or from the
@@ -445,7 +505,7 @@ export class SeatStart {
       const personaNamesChannels = def.subscribe !== undefined || def.allowSubscribe !== undefined || def.allowPublish !== undefined;
       const heldChannels = (field: "allowSubscribe" | "allowPublish", channels: string[]) => {
         const own = channels.filter((ch) => eventChannelPrincipal(ch) === null);
-        return bound.kind === "bounded" ? own.filter((ch) => grantOverreach(this.config.space, bound.caller, bound.ceiling, { [field]: [ch] }).length === 0) : own;
+        return bound.kind === "bounded" ? own.filter((ch) => grantOverreach(this.config.space, bound.caller, bound.ceiling, { [field]: [ch] }, channelMode.enabled).length === 0) : own;
       };
       let scoped: { allowSubscribe: string[]; allowPublish: string[] } | undefined;
       try {
@@ -484,7 +544,7 @@ export class SeatStart {
     // Resolved once for both branches, because this one list is granted, minted, recorded on the
     // launch and forwarded to the session, and each of those must read the list the provisioner does.
     try {
-      allowSubscribe = resolveReadAcl(subscribe ?? [], allowSubscribe);
+      allowSubscribe = resolveReadAcl(subscribe ?? [], allowSubscribe, channelMode.enabled);
     } catch (e) {
       return { ok: false, error: opts.resolved ? `launch agent: ${rejectionText(e)}` : `persona ${where}: ${rejectionText(e)}` };
     }
@@ -495,7 +555,7 @@ export class SeatStart {
     const eventPayloads = !this.config.eventPayloadsWithheld && (opts.eventPayloads ?? def?.eventPayloads) !== false;
     if (run === undefined) {
       const reads = this.managedStaticInstanceReads(capabilities);
-      if (bound.kind === "exempt" || (bound.kind === "bounded" && !grantOverreach(this.config.space, bound.caller, bound.ceiling, { endpoints: reads }).length))
+      if (bound.kind === "exempt" || (bound.kind === "bounded" && !grantOverreach(this.config.space, bound.caller, bound.ceiling, { endpoints: reads }, channelMode.enabled).length))
         endpoints.push(...reads);
     }
     // THE DELEGATION BOUND, on the grant as it will be minted: every channel and capability the
@@ -508,7 +568,7 @@ export class SeatStart {
       ...(role !== undefined ? { role } : {}),
       ...(capabilities !== undefined ? { capabilities } : {}),
       ...(endpoints.length ? { endpoints } : {}),
-    }, events);
+    }, events, channelMode);
     if (boundRefusal) return { ok: false, code: "permission-denied", outcome: "not-executed", error: boundRefusal };
     // A run saves for the caller it was admitted for, whose catalog reads then find the copy.
     const savedBy = authenticatedCaller === undefined ? undefined : this.runHosting?.admittedCaller(authenticatedCaller);
@@ -845,7 +905,7 @@ export class SeatStart {
       let enrolled: ProvisionedUserAgent["enrolled"];
       if (this.userMode) {
         const prep = await this.provisionUserAgent(name, {
-          eventPayloads,
+          eventPayloads, channelMode,
           spawner,
           specOwner: opts.owner,
           subscribe,
@@ -926,13 +986,14 @@ export class SeatStart {
         const creds = await this.withIssuer((i) =>
           this.withProvisioner((prov) =>
             provisionAgent(prov, this.auth!, identity, {
-              eventPayloads,
+              eventPayloads, pluginChannelsEnabled: channelMode.enabled,
               subscribe,
               allowSubscribe,
               allowPublish,
               role,
               capabilities,
               ...(endpoints.length ? { endpointCapabilities: endpoints } : {}),
+              ...(connector.staticManagerInstanceRoutes === true && this.meshMode === "static" ? { managerInstanceId: this.managerInstanceId } : {}),
               lifecycleUid,
               expiresAt: exp,
               issued,
@@ -985,6 +1046,7 @@ export class SeatStart {
         // at the broker, never silently).
         lifecycleUid,
         acceptedToken: issued?.acceptedToken,
+        ...(connector.staticManagerInstanceRoutes === true && this.meshMode === "static" ? { managerInstanceId: this.managerInstanceId } : {}),
         configPath,
         model,
         variant, modes: opts.modes,
@@ -1007,9 +1069,8 @@ export class SeatStart {
         firstCommand: opts.firstCommand,
         ...(opts.autoName === true ? { autoName: true } : {}),
         ...(opts.once !== undefined ? { once: true } : {}),
-        // The SAME access set the creds were minted from (above) — forwarded so the session's
-        // runtime read/post set matches its credentials. Without this a manifest-spawned agent
-        // (materialized persona has no access frontmatter) has no channel set to read and joins
+        // The same minted access set is forwarded so the session's runtime matches its credentials.
+        // A materialized manifest persona has no access frontmatter and otherwise joins
         // nothing, even though its creds authorize the manifest's channels.
         subscribe,
         allowSubscribe,
@@ -1082,6 +1143,7 @@ export class SeatStart {
         ...(spec ? {} : { handedOff: true as const }),
         launch: {
           runtime: runtime.kind,
+          ...(connector.staticManagerInstanceRoutes === true && this.meshMode === "static" ? { staticManagerInstanceRoutes: true as const } : {}),
           source: opts.resolved
             ? {
                 kind: "manifest",
@@ -1116,8 +1178,6 @@ export class SeatStart {
           forkSource: opts.resume === undefined ? undefined : spec?.resumeRecordSource ?? opts.resume,
           ...(opts.resume !== undefined && spec?.resumeRecordPath ? { resumeRecordPath: spec.resumeRecordPath } : {}),
           ...(carried ? { carried: { transcriptSha256: carried.sha256, host: carried.sourceHost, transferredAt: carried.stagedAt } } : {}),
-          // Opaque values may contain secrets. Preserve only their keys and require the referenced
-          // persona/manifest to resolve the values again; imperative overrides have no safe payload.
           unresolvedLaunchOptionKeys:
             opts.launchOptions && Object.keys(opts.launchOptions).length
               ? Object.keys(opts.launchOptions).sort()
@@ -1197,8 +1257,9 @@ export class SeatStart {
       }
       // A once seat whose connector needs a confirmed startup is served only on that outcome. Any
       // other ends it like a seat that never joined: stopped before the failed terminal, and its
-      // task, never served, cancelled with the verdict.
-      if (onceTask && connector.onceNeedsConfirmed !== undefined) {
+      // task, never served, cancelled with the verdict. A headless seat draws no startup screen: it
+      // takes its turns itself and joins only once its harness answers, so its presence is the proof.
+      if (onceTask && !managed.handle.headless && connector.onceNeedsConfirmed !== undefined) {
         const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
         if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
         if (startup !== "confirmed") {
@@ -1210,8 +1271,7 @@ export class SeatStart {
           return { ok: false, error };
         }
       }
-      // An input screen without the prompt allows a plain launch, but mesh traffic cannot wake it.
-      if (!onceTask && connector.idleWakeNeedsConfirmed !== undefined && runtime.reportsStartupOutcome) {
+      if (!onceTask && !managed.handle.headless && (connector.idleWakeNeedsConfirmed ?? connector.idleWakeProofRequired) !== undefined && runtime.reportsStartupOutcome) {
         const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
         if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
         if (startup === "failed" || startup === "exited") {
@@ -1221,10 +1281,8 @@ export class SeatStart {
           await hooks?.onOutcome?.({ kind: "failed", data: { error } });
           return { ok: false, error };
         }
-        if (startup === "ready") {
-          managed.startupNotice = connector.idleWakeNeedsConfirmed;
-          console.error(`! ${name}: ${connector.idleWakeNeedsConfirmed}`);
-        }
+        const wakeRefusal = await this.applyIdleWakeRequirement(connector, managed, startup, launchedAt, readinessTimeoutMs, hooks);
+        if (wakeRefusal) return wakeRefusal;
       }
       if (managed.launch.carried) {
         const refused = await this.sessionRecovery.refuseCarriedFork(managed, readinessTimeoutMs);
@@ -1266,7 +1324,7 @@ export class SeatStart {
       // "no role", so dropping the key preserves the reply (surfaced by readiness:live).
       // A host that granted other channels than this spawn asked for: the receipt carries both.
       const acl = enrolled ? enrolledAcl({ allowSubscribe, allowPublish }, enrolled.material) : undefined;
-      const okData = { name, agent, id: managed.id, mode: handle.kind, streamsTerminal: runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
+      const okData = { name, agent, id: managed.id, mode: handle.kind, streamsTerminal: handle.headless ? false : runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
       // The task is served once the succeeded terminal is written, so a served task always has it
       // and a successor reads it as the readiness verdict. Every failure arm above ran before it. A
       // terminal this call did not commit never served the task: the seat is stopped, which cancels it.

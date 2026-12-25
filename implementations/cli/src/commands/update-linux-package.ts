@@ -1,11 +1,11 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CommandFailure, writeResult, type Presentation } from "@cotal-ai/workspace";
 import { cliPackageRoot } from "../seed/paths.js";
 import type { CommandResult } from "./update-process.js";
 import { readPointer, readText } from "./update-linux-pointer.js";
-import { attributeStart, reconcileRun, resultOf, unitStopped, type LinuxUpdatePointers, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
+import { attributeStart, LINUX_UPDATE_ADMINISTRATOR_REMEDIES, reconcileRun, resultOf, unitStopped, type LinuxUpdatePointers, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
 import { parseRunFile, readingOf, type RunFile } from "./update-linux-runs.js";
 import { installMode, installPolicy, mayPrompt, type PackageUpdateMode } from "./update-linux-unit.js";
 
@@ -173,7 +173,7 @@ function canReconcile(after: StartObservation["after"], run: RunFile): boolean {
     && (file.run === run.run || file.mode !== run.mode || file.state === "ended"));
 }
 
-/** Read the matching record after the unit answers, when this invocation can no longer advance. */
+/** Read the matching record after the unit answers, once this invocation has stopped advancing. */
 function reconcileStopped(run: RunFile, unit: UnitRead, mode: PackageUpdateMode, before: StartObservation["before"],
   attribute: (after: StartObservation["after"]) => LinuxUpdateReading, io: AttributionReads): {
     reading: LinuxUpdateReading; after?: StartObservation["after"]; retry?: boolean;
@@ -209,11 +209,14 @@ export function attributed(mode: PackageUpdateMode, before: StartObservation["be
 } {
   const attribute = (after: StartObservation["after"]) => attributeStart({ mode, before, after, startExit });
   const result = (reading: LinuxUpdateReading, after: StartObservation["after"]) => {
-    const file = after.files.find((candidate): candidate is RunFile => isRun(candidate) && candidate.run === reading.run);
+    const named = (run?: string) => after.files.find((candidate): candidate is RunFile => isRun(candidate) && candidate.run === run);
+    const file = named(reading.run);
+    // A joined invocation's own record decides the sentence, even when its mode is not this unit's.
+    const joined = before.unit.activeState === "activating" ? named(before.unit.invocationId) : undefined;
     const pointers = io.pointers();
     const installed = pointers.lastInstalled;
     const installedRun = installed.reading === "names" ? after.files.find(candidate => isRun(candidate) && candidate.run === installed.run) : undefined;
-    return { reading, file, runMode: mode, pointers: { ...pointers, installedRun } };
+    return { reading, file, runMode: (file ?? joined)?.mode ?? mode, pointers: { ...pointers, installedRun } };
   };
   const unknown = { reading: { reading: "unknown" }, runMode: mode };
   for (let read = 1; ; read++) {
@@ -234,14 +237,51 @@ export function attributed(mode: PackageUpdateMode, before: StartObservation["be
   }
 }
 
-/** A result that changed nothing it cannot prove is written; every other result is the run's failure. */
-function report(presentation: Presentation, mode: PackageUpdateMode, reading: LinuxUpdateReading, result: LinuxUpdateResult): void {
-  if (result.outcome !== "ok" && result.outcome !== "no-op")
-    throw new CommandFailure(result.outcome, result.code ?? "OPERATION_UNKNOWN", result.message, result.remedy === undefined ? {} : { remedy: result.remedy });
+type InstallPause = "clear" | "running" | "paused" | "unknown";
+const PAUSED = "Installs are paused because Cotal couldn’t confirm whether the last update finished.";
+const PAUSE_UNREAD = "Cotal couldn’t read whether installs are paused.";
+
+/** Ask the installed worker after attributing the run; it alone decides whether installs are paused. */
+function readInstallPause(worker: string, env: NodeJS.ProcessEnv): Promise<InstallPause> {
+  return new Promise(resolve => {
+    const child = spawn("/bin/bash", [worker, "paused"], { env, detached: true, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+    let output = "", stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (child.pid !== undefined) try { process.kill(-child.pid, "SIGKILL"); } catch { /* the process group has exited */ }
+      child.stdout.destroy();
+    };
+    const timer = setTimeout(stop, 20_000);
+    child.stdout.setEncoding("utf8").on("data", (text: string) => {
+      if (output.length + text.length > 8) stop();
+      else output += text;
+    });
+    child.stdout.on("error", stop);
+    child.once("error", stop);
+    child.once("close", code => {
+      clearTimeout(timer);
+      const word = output.endsWith("\n") ? output.slice(0, -1) : output;
+      resolve(!stopped && code === 0 && (word === "clear" || word === "running" || word === "paused") ? word : "unknown");
+    });
+  });
+}
+
+async function report(presentation: Presentation, mode: PackageUpdateMode, reading: LinuxUpdateReading, result: LinuxUpdateResult,
+  worker: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const installs = await readInstallPause(worker, env);
+  const administrator = installs === "paused" ? LINUX_UPDATE_ADMINISTRATOR_REMEDIES[installPolicy(STATE)] : undefined;
+  const remedy = result.remedy ?? administrator;
+  const failure = result.outcome === "ok" || result.outcome === "no-op" ? undefined
+    : new CommandFailure(result.outcome, result.code ?? "OPERATION_UNKNOWN", result.message, remedy === undefined ? {} : { remedy });
+  if (failure && presentation !== "json") throw failure;
+  const lines = [result.message];
+  if (!failure && administrator !== undefined) lines.push(PAUSED, `${administrator[0]!.toUpperCase()}${administrator.slice(1)}.`);
+  else if (!failure && installs === "unknown") lines.push(PAUSE_UNREAD);
   writeResult(presentation, {
-    command: "update", target: null, result: { kind: "update-package", mode, reading: reading.reading, message: result.message },
-    noOp: result.outcome === "no-op",
-  }, (r) => ({ sections: [{ blocks: [{ kind: "lines", lines: [r.message] }] }] }));
+    command: "update", target: null, result: { kind: "update-package", mode, reading: reading.reading, message: result.message, installs },
+    noOp: result.outcome === "no-op", failure,
+  }, () => ({ sections: [{ blocks: [{ kind: "lines", lines }] }] }));
 }
 
 /**
@@ -253,7 +293,7 @@ function report(presentation: Presentation, mode: PackageUpdateMode, reading: Li
  * Every systemctl read is bounded; one that fails before the start starts nothing. Nothing is written, and
  * none of the CLI's locks is taken.
  */
-export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" | "check", worker: string, presentation: Presentation): void {
+export async function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" | "check", worker: string, presentation: Presentation): Promise<void> {
   const mode = request === "check" ? "check" : installMode(installPolicy(STATE));
   if (mode === undefined) throw settingUnread();
   const owner = unitOwner(rt, worker, mode);
@@ -264,7 +304,8 @@ export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" |
   const names = runNames();
   // An unread listing before a fresh start refuses with nothing started; while a run of this unit is already in progress, the
   // reading of that run is unknown, never a refusal.
-  if (names === undefined && unit.activeState === "activating") return report(presentation, mode, { reading: "unknown" }, resultOf({ reading: "unknown" }, undefined, undefined, mode));
+  if (names === undefined && unit.activeState === "activating")
+    return report(presentation, mode, { reading: "unknown" }, resultOf({ reading: "unknown" }, undefined, undefined, mode), worker, rt.env);
   if (names === undefined) throw notStarted();
   // A run of this unit is already in progress: it is joined and reported, and nothing is started (v8 §9 B).
   const prompts = mayPrompt(mode);
@@ -276,7 +317,7 @@ export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" |
   });
   const { reading, file, runMode } = observed;
   if (reading.reading === "unproven" && startFailedQuietly(rt, mode, names, startExit)) throw startFailed();
-  report(presentation, mode, reading, resultOf(reading, file, observed.pointers, runMode));
+  await report(presentation, mode, reading, resultOf(reading, file, observed.pointers, runMode), worker, rt.env);
 }
 
 /**

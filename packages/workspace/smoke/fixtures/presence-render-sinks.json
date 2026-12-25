@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1273,
+    "total": 1292,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 26,
-    "non-render/control": 1027
+    "non-render/control": 1046
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -3663,7 +3663,7 @@
     {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "derived-output",
-      "anchor": "`${preface}Present in \"${config.space}\" (${roster.length}):\\n${lines.join(\"\\n\")}`",
+      "anchor": "`${preface}Present in \"${config.space}\" (${roster.length}):\\n${lines.join(\"\\n\")}${placement}`",
       "class": "honest-text",
       "rationale": "Textual presence status: prefixes the NOT-LIVE preface onto the roster header and rows; the cited assertion runs the cotal_roster tool and checks that a working row names its progress as unknown.",
       "proof": {
@@ -7585,6 +7585,12 @@
     {
       "path": "packages/workspace/src/control/seat-presence.ts",
       "kind": "derived-output",
+      "anchor": "resolvePeer(held, address)",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/control/seat-presence.ts",
+      "kind": "derived-output",
       "anchor": "`agent \"${peer.card.name}\" reports no holding manager instance or lifecycle`",
       "class": "non-render/control"
     },
@@ -7956,6 +7962,13 @@
       "anchor": "resolvePeerInRoster(live, args!.name as string)",
       "class": "non-render/control",
       "rationale": "Names the one live seat a named manager.inspect targets; the roster is a routing input and no peer status is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/agent.ts",
+      "kind": "derived-output",
+      "anchor": "resolvePeerInRoster(held, args!.name as string)",
+      "class": "non-render/control",
+      "rationale": "Names the one held seat a named manager.inspect targets; the roster is a routing input and no peer status is rendered."
     },
     {
       "path": "extensions/connector-core/src/agent.ts",
@@ -9026,6 +9039,125 @@
       "anchor": "Array.isArray(agents)",
       "class": "non-render/control",
       "rationale": "Guards the Manager's own stop-impact list before it is read, so an unreadable list is reported as unknown rather than as no seats."
+    },
+    {
+      "path": "extensions/connector-core/src/mcp-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.records.set(input.key, record)",
+      "class": "non-render/control",
+      "rationale": "Tracks where one change to an agent's MCP servers stands (pending, applying, applied, refused or unknown), not a presence state."
+    },
+    {
+      "path": "extensions/connector-core/src/mcp-lane.ts",
+      "kind": "derived-output",
+      "anchor": "record.state = { status: \"applying\" }",
+      "class": "non-render/control",
+      "rationale": "Tracks where one change to an agent's MCP servers stands (pending, applying, applied, refused or unknown), not a presence state."
+    },
+    {
+      "path": "extensions/connector-core/src/mcp-lane.ts",
+      "kind": "derived-output",
+      "anchor": "record.state = { status: \"refused\", reason: \"busy\", executed: false }",
+      "class": "non-render/control",
+      "rationale": "Tracks where one change to an agent's MCP servers stands (pending, applying, applied, refused or unknown), not a presence state."
+    },
+    {
+      "path": "extensions/connector-core/src/mcp-lane.ts",
+      "kind": "derived-output",
+      "anchor": "record.state = { status: \"unknown\", final: true }",
+      "class": "non-render/control",
+      "rationale": "Tracks where one change to an agent's MCP servers stands (pending, applying, applied, refused or unknown), not a presence state."
+    },
+    {
+      "path": "extensions/connector-core/src/mcp-lane.ts",
+      "kind": "derived-output",
+      "anchor": "return t;",
+      "class": "non-render/control",
+      "rationale": "Returns the watchdog timer of an MCP server change, not a presence state."
+    },
+    {
+      "path": "extensions/connector-core/src/mcp-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.call(input, fence, () => abandoned)",
+      "class": "non-render/control",
+      "rationale": "Tracks where one change to an agent's MCP servers stands (pending, applying, applied, refused or unknown), not a presence state."
+    },
+    {
+      "path": "extensions/connector-core/src/mcp-lane.ts",
+      "kind": "derived-output",
+      "anchor": "r.state = { status: \"refused\", reason: result.reason, executed: false }",
+      "class": "non-render/control",
+      "rationale": "Tracks where one change to an agent's MCP servers stands (pending, applying, applied, refused or unknown), not a presence state."
+    },
+    {
+      "path": "extensions/connector-core/src/mcp-lane.ts",
+      "kind": "derived-output",
+      "anchor": "r.state = { status: \"applied\" }",
+      "class": "non-render/control",
+      "rationale": "Tracks where one change to an agent's MCP servers stands (pending, applying, applied, refused or unknown), not a presence state."
+    },
+    {
+      "path": "extensions/connector-core/src/mcp-lane.ts",
+      "kind": "derived-output",
+      "anchor": "r.state = { status: \"unknown\", final: true }",
+      "class": "non-render/control",
+      "rationale": "Tracks where one change to an agent's MCP servers stands (pending, applying, applied, refused or unknown), not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-linux-package.ts",
+      "kind": "status-token",
+      "anchor": "\"waiting\"",
+      "class": "non-render/control",
+      "rationale": "Follows one Linux package update run and reports its result, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-linux-package.ts",
+      "kind": "derived-output",
+      "anchor": "attributed(mode, { names, unit }, startExit, {\n    runs: runsNow, unit: unitMode => unitState(rt, unitMode), pointers,\n    wait: () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000); },\n  })",
+      "class": "non-render/control",
+      "rationale": "Follows one Linux package update run and reports its result, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-linux-package.ts",
+      "kind": "derived-output",
+      "anchor": "startFailedQuietly(rt, mode, names, startExit)",
+      "class": "non-render/control",
+      "rationale": "Follows one Linux package update run and reports its result, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-linux-package.ts",
+      "kind": "derived-output",
+      "anchor": "report(presentation, mode, reading, resultOf(reading, file, observed.pointers, runMode), worker, rt.env)",
+      "class": "non-render/control",
+      "rationale": "Follows one Linux package update run and reports its result, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-linux-package.ts",
+      "kind": "derived-output",
+      "anchor": "resultOf(reading, file, observed.pointers, runMode)",
+      "class": "non-render/control",
+      "rationale": "Follows one Linux package update run and reports its result, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-linux-reading.ts",
+      "kind": "status-token",
+      "anchor": "\"waiting\"",
+      "class": "non-render/control",
+      "rationale": "Compares the recorded stage of a Linux package update run, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-linux-runs.ts",
+      "kind": "status-token",
+      "anchor": "  && oneOf(file.state, [\"waiting\", \"running\", \"ended\"])\n ",
+      "class": "non-render/control",
+      "rationale": "Checks the recorded stage of a Linux package update run, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-linux-runs.ts",
+      "kind": "status-token",
+      "anchor": "nst unended = state === \"waiting\" ? stage === \"lock\" && c",
+      "class": "non-render/control",
+      "rationale": "Checks the recorded stage of a Linux package update run, not a presence state."
     }
   ]
 }

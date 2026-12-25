@@ -1,6 +1,7 @@
 import { exchangeRateLimit, readAuthResponseJson, type ExchangeRateLimit } from "./response-json.js";
 import { conversationLogoutLogin, idpSessionDir } from "./session-context.js";
 import { exchangeBody, isGatewayOutage, postRemoteExchange } from "./remote-exchange.js";
+import { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
 import { foldCloudManagerAuthorityRoute, loadManagerAuthorityRoute, managerAuthorityRouteUrl, pinManagerAuthorityRoute } from "./manager-authority-route.js";
 /**
  * The core `auth-provider` extension — how a composition root gets user-mode auth WITHOUT importing
@@ -30,7 +31,7 @@ import { readRemoteServiceAuthorityInfo, postRemoteServiceAuthority, serviceAuth
 import { closeServiceRegistrationProposal } from "./service-registration-repair.js";
 import { parseOptionalRootExpiresAt } from "@cotal-ai/core";
 import { LOCAL_RETAINED_EXPIRY_PATH } from "./retained-manager-validation.js";
-import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
+import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, idpTimeoutMs, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { findActorUnified, findInteractiveActor, hashActorToken, newActorToken, notGrantedReason, withManagedGrantTransaction } from "./ledger.js";
 import { userAuthTrustFingerprint, validateRetainedManagedAgent } from "./continuity.js";
@@ -140,6 +141,9 @@ function startupRefusal(r: AuthServiceRefusal): EpEnvelopeError {
 }
 
 const deprovisionSecretKeys = (space: string) => [authCalloutKey(space), authIssuerKey(space), authOwnerSecretKey(space), authServiceKeysKey(space), authClientSentinelKey(space)];
+
+/** For the command line's own reads, which load this module and not the whole package. */
+export { listIdpAccounts, normalizeIdpUrl } from "./login.js";
 
 export const cotalAuthProvider: AuthProvider = {
   kind: "auth-provider",
@@ -501,10 +505,11 @@ export const cotalAuthProvider: AuthProvider = {
     return { outcome: r.outcome, ...(typeof r.pending === "string" ? { pending: r.pending } : {}) };
   },
 
-  async managerServiceAuthority({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteManagerAuthorityRequest }): Promise<RemoteManagerAuthorityMaterial> {
+  async managerServiceAuthority({ store, dir, request, starting }: { store: SecretStore; dir: string; request: RemoteManagerAuthorityRequest; starting?: boolean }): Promise<RemoteManagerAuthorityMaterial> {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "requesting manager-service authority");
+    const proof = starting ? await managerStartProof(idpUrl) : undefined;
     try {
-      return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager-service authority") as RemoteManagerAuthorityMaterial;
+      return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager-service authority", proof) as RemoteManagerAuthorityMaterial;
     } catch (error) {
       if (error instanceof ManagerAuthorityRefusal && error.status === 503 && request.operation === "renewStandingBundle")
         throw new EpEnvelopeError("unavailable", error.message, undefined, "unknown");
@@ -512,9 +517,10 @@ export const cotalAuthProvider: AuthProvider = {
     }
   },
 
-  async maintainRemoteManager({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteManagerMaintenanceRequest }): Promise<RemoteManagerMaintenanceResult> {
+  async maintainRemoteManager({ store, dir, request, starting }: { store: SecretStore; dir: string; request: RemoteManagerMaintenanceRequest; starting?: boolean }): Promise<RemoteManagerMaintenanceResult> {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "requesting manager maintenance");
-    return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager maintenance") as Promise<RemoteManagerMaintenanceResult>;
+    const proof = starting ? await managerStartProof(idpUrl) : undefined;
+    return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager maintenance", proof) as Promise<RemoteManagerMaintenanceResult>;
   },
 
   async scanRemoteManagerGoalIndex({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteManagerGoalIndexScanRequest }): Promise<RemoteManagerGoalIndexScanResult> {
@@ -1083,6 +1089,13 @@ async function managerAuthorityEndpoint(
   throw new Error(`space "${space}" has no pinned remote manager-authority endpoint - re-register it with \`cotal meshes add ${space} --from <url>\``);
 }
 
+/** The login proof for a request of a Manager's start. No person waits for it, and a start that gives up begins again
+ *  from nothing, so an answer that is only slow is worth waiting for: on a bad path some took up to 39 s. With the 30 s
+ *  the request itself may take, a start still reports progress within the 90 s its supervisor allows. */
+async function managerStartProof(idpUrl: string): Promise<string> {
+  return fetchIdpJwt(idpUrl, requireIdpSession(idpSessionDir(), idpUrl).token, undefined, false, idpTimeoutMs(50_000));
+}
+
 /** POST one typed manager-authority request with this machine's fresh login proof. Redirects are
  *  refused: a 302 could walk the proof, and the authority it buys, onto a host the registry never
  *  pinned. The parsed body comes back verbatim — the CALLER binds it to its own request. */
@@ -1150,8 +1163,11 @@ function isRunAuthorityOutage(error: unknown, space: string): error is Error {
 
 /** A host's non-2xx answer to a manager-authority request, with the HTTP status and body it answered. */
 class ManagerAuthorityRefusal extends Error {
+  /** Why the host refused, when its answer says so in a kind this build knows. */
+  readonly refusal?: ManagerAuthorityDenialKind;
   constructor(message: string, readonly status: number, readonly body: unknown, readonly retryAfterSeconds?: number) {
     super(message);
+    this.refusal = managerAuthorityDenialKind((body as { refusal?: unknown } | null | undefined)?.refusal);
   }
 }
 

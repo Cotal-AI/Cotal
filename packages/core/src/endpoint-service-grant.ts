@@ -17,7 +17,7 @@ import { createPublicKey, verify as verifySignature } from "node:crypto";
 import { canonicalJson, contractDigest } from "./canonical.js";
 import { isCanonicalEd25519PublicCoordinate, type ServiceAuthorityInfo, type ServiceIssuerKey, type ServiceRegistration, type ServiceRegistrationWitness } from "./remote-service-authority.js";
 import type { EVICT_PRINCIPALS_MAX } from "./evict.js"; // type-only: only a {@link} names it, so no runtime edge into the cycle
-import type { EndpointRepairCursor, GateStateOp } from "./lifecycle-state.js";
+import { assertSourceChain, type EndpointRepairCursor, type GateStateOp } from "./lifecycle-state.js";
 import type { ServiceEndpointCredential } from "./auth-provider.js";
 import { type ServiceSpec, parseServiceSpec, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
 
@@ -718,8 +718,12 @@ export interface EpIssuanceBarrier {
    *  barrier resuming after a reconciler cannot clobber the newer gate (§13.1). */
   freeze: (expectedRevision: number) => Promise<number | null> | number | null;
   /** Enumerate the credential-ledger rows under the frozen gate (§13.1 "enumerate the family"):
-   *  every credential the incarnation the barrier supersedes authorized. */
-  enumerate: () => Promise<EpServeLedgerRow[]> | EpServeLedgerRow[];
+   *  every credential the incarnation the barrier supersedes authorized. A caller that needs to see a
+   *  long read move passes `onProgress`; an implementation may leave it uncalled. */
+  enumerate: (onProgress?: (progress: { received: number; expected: number }) => void) => Promise<EpServeLedgerRow[]> | EpServeLedgerRow[];
+  /** Report the rows received so far while a registration reads the family it supersedes. Like
+   *  {@link onRevocationProgress} it is an observation only: a partial read still refuses. */
+  onFamilyRead?: (progress: { received: number; expected: number }) => void;
   /** Flip one enumerated row `active`→`revoked` (§13.1: enforce revocation on the ledger). */
   revoke: (row: EpServeLedgerRow) => Promise<void> | void;
   /** Report retained rows already revoked and each fully settled successful revocation batch.
@@ -826,6 +830,7 @@ export async function finalizeServeIssuance(gate: EpIssuanceGate, serve: EpServe
   if (!Array.isArray(credential.sourceChain) || credential.sourceChain.length === 0
     || !credential.sourceChain.every((p) => typeof p === "string" && SOURCE_CHAIN_ELEMENT.test(p)))
     throw new EpEnvelopeError("internal", "the serve credential sourceChain must be a non-empty §13.1 issuance lineage (root | handle.<issuer>.<id> | session.<id>), never principal components");
+  assertSourceChain(credential.sourceChain, "the serve credential sourceChain");
   if (credential.exp !== undefined && (!Number.isSafeInteger(credential.exp) || credential.exp < 0))
     throw new EpEnvelopeError("internal", `the serve credential exp ${JSON.stringify(credential.exp)} is not an unsigned unix timestamp`);
   credential = { ...credential, sourceChain: [...credential.sourceChain],

@@ -45,13 +45,15 @@
  *      two parts whose second makes it other bytes are broken;
  *  R14 the result of an installed run whose pointer is broken or unreadable, and of a run refused unresolved: each stays as it
  *      was (unknown exit 3, or refused exit 2) and names how an administrator installs, by the setting: `cotal update --self` with
- *      automatic installs off, the administrator unit with systemctl otherwise. A broken pointer with automatic installs on says
- *      the window's paused sentence; otherwise, and an unreadable pointer always, the unconfirmed sentence. Controls in the
+ *      automatic installs off, the administrator unit with systemctl otherwise. An installed run with either a broken or an
+ *      unreadable pointer says the unconfirmed sentence. Controls in the
  *      cell: a pointer naming the run is installed with no remedy, an absent one is unconfirmed with no remedy, and a check that
  *      found a newer version is unchanged by a broken pointer;
  *  R15 a run file read through the same bounded read as the pointer (`update-linux-pointer.ts` readText): a valid ended run given
  *      whole, one byte per read, in two parts split inside the JSON and padded to 4096 bytes in parts of 100 reads whole, and
  *      parseRunFile reads it valid; padded to 5000 bytes, or with every read failing, it gives no text. Every row counts its reads;
+ *  R16 a check joins an activating check unit whose invocation names a run recorded as an install: the result is unknown, exit 3, and
+ *      says the update may have changed Cotal. Control: with no record for that invocation it says it couldn't check;
  * A cell whose cases are not in the file in the expected number is NOT REACHED, counts as neither passed nor failed, and makes the
  * suite exit 1. Every printed line is a fixed label or a count: no case content, no path.
  *
@@ -65,8 +67,8 @@ import { exitCode, type ErrorCode, type Outcome } from "@cotal-ai/workspace";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 
 const repo = resolve(import.meta.dirname, "../..");
-const EXPECTED_CELLS = 13;
-const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 87, reconcile: 9, attribution: 15, "run-result": 31 };
+const EXPECTED_CELLS = 14;
+const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 90, reconcile: 9, attribution: 15, "run-result": 31 };
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
@@ -102,7 +104,6 @@ interface ReadingModule {
   readonly LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | null>>;
   readonly LINUX_UPDATE_REFUSAL_SENTENCES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>>;
-  readonly LINUX_UPDATE_PAUSED?: string;
 }
 type Unit = { readonly activeState?: string; readonly invocationId?: string; readonly readFailed?: boolean };
 interface PackageModule {
@@ -138,9 +139,10 @@ const names = {
   r11: "the pick reads the flag three ways: present is the administrator unit, absent the plain install, unreadable no unit",
   r12: "an installed run whose last-installed pointer names another run is unconfirmed, never installed",
   r13: "the last-installed pointer reads as naming its run, absent, broken (link, oversize, bad bytes, socket) or unreadable (a failed read)",
-  r14: "a broken or unreadable pointer, and a refusal while paused, name how an administrator installs, in the window's words",
+  r14: "a broken or unreadable pointer, and a refusal while paused, name how an administrator installs",
   r15: "a run file read through the pointer's bounded read, in parts or whole, gives its whole text, and none past 4096 bytes or on a failed read",
   runResult: "interrupted updater runs give the shared exit and sentence",
+  r16: "a joined check whose invocation is recorded as an install stays unconfirmed, and without a record says it could not check",
 };
 
 /** A module of the result half, or undefined while it does not exist. The path is built at run time so the suite typechecks without it. */
@@ -248,6 +250,15 @@ function gradeRunResults(cases: readonly Case[], fixture: Fixture, updater: Pack
   return graded === EXPECTED_KINDS["run-result"] && wrong === 0;
 }
 
+/** R16: the sentence a check gives after joining the invocation `run`, with the run files it can read. Every case is unknown, exit 3. */
+function joinedCheckSentence(files: unknown[], run: string, updater: PackageModule, reading: ReadingModule): string | undefined {
+  const pointers = (): Pointers => ({ lastInstall: readAs("absent"), lastInstalled: readAs("absent"), policy: "on" });
+  const unit: Unit = { activeState: "activating", invocationId: run };
+  const got = updater.attributed("check", { names: files.length ? [`${run}.json`] : [], unit }, 0, { runs: () => ({ files }), unit: () => unit, pointers, wait: () => {} });
+  const result = reading.resultOf(got.reading, got.file, got.pointers ?? pointers(), got.runMode);
+  return result.code === "OPERATION_UNKNOWN" && exitCode(result.outcome, result.code) === 3 ? result.message : undefined;
+}
+
 try {
   const fixture = JSON.parse(readFileSync(resolve(repo, "desktop/src-tauri/installers/linux-update/test/result-cases.json"), "utf8")) as Fixture;
   const ofKind = (kind: string) => fixture.cases.filter(c => c.kind === kind);
@@ -269,6 +280,16 @@ try {
     const updater = await load<PackageModule>("update-linux-package.js");
     if (!updater || !reading) notReached(names.runResult, "the package updater or its reader did not load");
     else cell(names.runResult, gradeRunResults(ofKind("run-result"), fixture, updater, reading));
+
+    if (!updater || !reading) notReached(names.r16, "the package updater or its reader did not load");
+    else {
+      const ended = fileOf(fixture, "parse: installed"), run = String(ended.run);
+      const install = { ...ended, state: "running", stage: "check", outcome: null, changed: "no", candidate: null, installedAfter: null, ended: null };
+      const recorded = joinedCheckSentence([install], run, updater, reading) === fixture.sentences.unconfirmed;
+      const absent = joinedCheckSentence([], run, updater, reading) === fixture.failureSentences["check-incomplete"];
+      console.log(`  COUNT joined_check recorded_install_unconfirmed=${recorded ? 1 : 0} no_record_check_incomplete=${absent ? 1 : 0}`);
+      cell(names.r16, recorded && absent);
+    }
 
     const rows = resultRows(fixture);
     const wrongRows = rows.filter(row => {
@@ -407,10 +428,9 @@ try {
     };
     const off = "an administrator can install the update with `cotal update --self`";
     const unit = "an administrator can install the update with `systemctl start cotal-package-update@admin-install.service`";
-    const paused = "Automatic updates are paused because Cotal couldn\u2019t confirm whether the last update finished. An administrator can install the update to continue.";
     type Want = { readonly exit: number; readonly message: string; readonly remedy?: string };
     const rows: readonly [string, Record<string, unknown>, Pointers, Want][] = [
-      ["broken_on", installed, { lastInstalled: readAs("broken"), policy: "on" }, { exit: 3, message: paused, remedy: unit }],
+      ["broken_on", installed, { lastInstalled: readAs("broken"), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
       ["broken_off", installed, { lastInstalled: readAs("broken"), policy: "off" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: off }],
       ["broken_unknown", installed, { lastInstalled: readAs("broken"), policy: "unknown" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
       ["unreadable_on", installed, { lastInstalled: readAs("unreadable"), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
@@ -426,7 +446,7 @@ try {
       return got === undefined || exitCode(got.outcome, got.code) !== want.exit || got.message !== want.message || got.remedy !== want.remedy;
     });
     console.log(`  COUNT pointer_results rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
-    cell(names.r14, reading !== undefined && rows.length === 10 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused);
+    cell(names.r14, reading !== undefined && rows.length === 10 && wrong.length === 0);
   }
 
   {

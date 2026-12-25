@@ -1,12 +1,13 @@
 import { CotalEndpoint, durableCovers, subjectMatches, type DeliveryClass, type FlagValues, type MembershipChange, type MembershipSnapshot } from "@cotal-ai/core";
-import { TimeoutError } from "@nats-io/transport-node";
 import { brokerAddressForDisplay, codeSpan, CommandFailure, exitCode, isCommandFailure, isConnectRefusal, isMeshRegistryError, streamRecord, writeStreamRecord, writeResult, renderReport, userViewAuthOrThrow, type ConnectRefusal, type Presentation, type Report } from "@cotal-ai/workspace";
 import { targetWords } from "../lib/confirmation-required.js";
 import { connectOrThrow, credentialEnded } from "../lib/connect.js";
 import { onRerun } from "../lib/control.js";
+import { dialEnded } from "../lib/dial-ended.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { exitAfterStreamSetupFailure, membershipSetupFailureRecords } from "../lib/stream-setup-failure.js";
 import { registryFailure } from "../lib/registry-errors.js";
+import { missingStreams } from "../lib/transient.js";
 import { recordTelemetryFailure } from "../telemetry.js";
 import { refuseUnknownChannel, type channelFlags } from "./channels.js";
 
@@ -181,11 +182,12 @@ async function readMembers(values: Values, channel: string, presentation: Presen
       await ended;
     }
   } catch (error) {
-    if (!opened && error instanceof TimeoutError)
-      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the membership reader's broker connection timed out", {
+    const ended = opened ? undefined : dialEnded(error);
+    if (ended)
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the membership reader's broker connection ${ended}`, {
         target, cause: error, remedy: "Check the broker connection, then retry.",
       });
-    if (!streaming) throw error;
+    if (!streaming) throw await missingStreams(connection, error) ?? error;
     reason = "error";
     process.exitCode = 4;
     emit("error", { code: "OPERATION_PARTIAL", message: "The last observations are not a current membership census." });

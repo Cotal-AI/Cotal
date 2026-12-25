@@ -14,6 +14,7 @@ import { npmInvocation, npmLifecycleEnvironment } from "../lib/npm-invocation.js
 import { assertExtensionCorePeer } from "../lib/extension-core-peer.js";
 import { readUpdatePending } from "../lib/update-pending.js";
 import { offlineRemovalNeedsCache } from "../lib/extension-remove-cache.js";
+import { leaveOutUnusedPrograms } from "../lib/unused-programs.js";
 import { assertSeedRemovalIdle, runSeed } from "../seed/reconcile.js";
 import { assertStageVerifier, createExtensionScratch, stageExtensions } from "../lib/extension-stage.js";
 import { connectorConfigDir, connectorInventoryOrigin, copyConnectorTree, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, startUpdatePart, withConnectorWrite } from "@cotal-ai/workspace";
@@ -138,6 +139,7 @@ async function npm(args: string[], prefix: string, seeding = false): Promise<{ s
   // The prefix verifier requires a current package-lock.json and every host-compatible dependency,
   // including native optional packages. CLI flags win over ambient package-lock=false or omit=optional,
   // also when npm removes a sibling.
+  leaveOutUnusedPrograms(prefix);
   // Select the extension prefix explicitly so Corepack never treats its ancestors as a project.
   const env = { ...process.env };
   delete env[EXT_UPDATE_PARENT_ENV];
@@ -415,6 +417,11 @@ function recordRegistryArchives(prefix: string, archives: ReadonlyMap<string, Ca
   rmSync(join(prefix, "node_modules", ".package-lock.json"), { force: true });
 }
 
+function insidePrefix(prefix: string, path: string): boolean {
+  const within = relative(prefix, path);
+  return within !== ".." && !within.startsWith(`..${sep}`) && !isAbsolute(within);
+}
+
 // Out-of-prefix extraneous entries describe another tree, not dependencies of this prefix.
 function dropForeignLockEntries(lock: { packages?: Record<string, { extraneous?: boolean }> }): void {
   for (const [key, entry] of Object.entries(lock.packages ?? {})) {
@@ -460,12 +467,14 @@ async function installExtensionSetOnCopy(
     const absent = manifestBefore.extensions.filter(entry =>
       !requests.some(request => request.pkg === entry.pkg) &&
       lstatSync(join(stage.prefix, "node_modules", entry.pkg), { throwIfNoEntry: false }) === undefined);
-    // Make all local dependency specs independent of the stage directory's later promotion.
+    // Make all local dependency specs independent of the stage directory's later promotion. A folder in the
+    // prefix itself moves with it, so its spec stays relative.
     for (const name of ["package.json", "package-lock.json"]) {
       const path = join(stage.prefix, name);
       if (!existsSync(path)) continue;
       const value = JSON.parse(readFileSync(path, "utf8"), (_key, item: unknown) =>
-        typeof item === "string" && item.startsWith("file:") ? `file:${resolve(livePrefix, item.slice(5))}` : item) as {
+        typeof item === "string" && item.startsWith("file:") && !insidePrefix(livePrefix, resolve(livePrefix, item.slice(5)))
+          ? `file:${resolve(livePrefix, item.slice(5))}` : item) as {
           dependencies?: Record<string, string>;
           packages?: Record<string, { dependencies?: Record<string, string>; extraneous?: boolean }>;
         };
@@ -559,7 +568,7 @@ async function installExtensionSetOnCopy(
       const value = JSON.parse(readFileSync(path, "utf8"), (_key, item: unknown) => {
         if (typeof item !== "string" || !item.startsWith("file:")) return item;
         const destination = resolve(npmPrefix, item.slice(5));
-        return `file:${relative(livePrefix, destination).split(sep).join("/")}`;
+        return `file:${relative(insidePrefix(npmPrefix, destination) ? npmPrefix : livePrefix, destination).split(sep).join("/")}`;
       });
       if (name === "package-lock.json") dropForeignLockEntries(value);
       writeFileSync(path, JSON.stringify(value, null, 2) + "\n");

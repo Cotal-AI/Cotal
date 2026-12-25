@@ -47,6 +47,7 @@ import { WorkflowHandoverGate, type WorkflowReleaseOutcome } from "./run-hosting
 import { readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery, type InterruptedRunRecovery, type InterruptedRunRecoveryRead } from "./interrupted-run-recovery.js";
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
 import type { HostedRun } from "./hosted-run.js";
+import { mintRunMediatorCreds } from "./plugin-channel-mode.js";
 import { startedBy } from "./run-resume-caller.js";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
@@ -904,6 +905,7 @@ export class RunHosting {
   private async takeBack(retrying = false): Promise<boolean> {
     if (this.stopping || this.ctx.canClaimInternally?.() === false) return false;
     let inherited: { runId: string; revision: number; epoch: number; fencingToken: number; source: string; file?: string; admission: RunAdmissionView }[] = [];
+    let elsewhere = 0;
     try {
       inherited = await this.withOperator({}, async (planes, kv) => {
         const out: typeof inherited = [];
@@ -946,6 +948,9 @@ export class RunHosting {
             this.ctx.log(`! run ${runId} stays parked: it was started with --local; resume it from a terminal with \`cotal run resume ${runId} --local\``);
             continue;
           }
+          // Every manager of the space records its runs on this endpoint. The issuing host gives a signerless manager authority only over
+          // runs admitted on its own instance, so asking for another manager's run would refuse and end the scan before this one's runs.
+          if (this.remote && admission.admission.instanceId !== this.ctx.instanceId) { elsewhere++; continue; }
           const activation = await this.withOperator({ runId }, async (reader, _kv, takeoverId) =>
             lastActivation((await replayRunJournal(reader.js, reader.jsm, this.ctx.space, runId, takeoverId)).records), this.stopSignal);
           out.push({ runId, revision: note.revision, epoch: Math.max(status.epoch, activation?.epoch ?? 0) + 1, fencingToken: Math.max(status.fencingToken, activation?.fencingToken ?? 0) + 1, source: program.source, ...(program.file !== undefined ? { file: program.file } : {}), admission });
@@ -959,6 +964,7 @@ export class RunHosting {
       return false;
     }
     if (this.stopping) return true;
+    if (elsewhere > 0) this.ctx.log(`workflow-run boot reconcile: left ${elsewhere} run(s) recorded running to the managers that admitted them`);
     if (inherited.length === 0) {
       await this.continueInterruptedRecovery();
       return true;
@@ -1019,7 +1025,7 @@ export class RunHosting {
       }
       if (run.mediatorCreds !== undefined && inspectCredHealth(run.mediatorCreds).state !== "healthy") {
         try {
-          run.mediatorCreds = await mintCreds(auth, run.mediatorIdentity, "run-mediator", { runMediator: pin });
+          run.mediatorCreds = await mintRunMediatorCreds(this.ctx.space, this.ctx.servers, auth, run.mediatorIdentity, pin);
         } catch (e) {
           this.ctx.log(`! run-mediator renewal for ${run.runId}: ${rejectionText(e)}`);
         }
@@ -1208,9 +1214,8 @@ export class RunHosting {
       : undefined;
     const placement = slot.placements.length === 1 ? { instanceId: slot.placements[0]!.instanceId } : undefined;
     const mediatorCreds = issued ? issued.mediator : auth
-      ? await mintCreds(auth, mediatorIdentity, "run-mediator", {
-          runMediator: { endpoint: this.ctx.endpoint, runId: req.runId, takeoverId, instanceId: this.ctx.instanceId, epoch: req.epoch, ...(placement !== undefined ? { placement } : {}) },
-        })
+      ? await mintRunMediatorCreds(this.ctx.space, this.ctx.servers, auth, mediatorIdentity,
+          { endpoint: this.ctx.endpoint, runId: req.runId, takeoverId, instanceId: this.ctx.instanceId, epoch: req.epoch, ...(placement !== undefined ? { placement } : {}) })
       : undefined;
     // The attempt's coordinates on the slot before the connection: the renewal loop re-mints from
     // these, and the epoch is a per-attempt fact.
@@ -1414,7 +1419,12 @@ export class RunHosting {
     if (dir === undefined) return [];
     const now = Date.now();
     const live = (read: InterruptedRunRecoveryRead) => read.notes.filter((row) => row.until > now);
-    const first = readInterruptedRunRecovery(dir);
+    let first: InterruptedRunRecoveryRead;
+    try { first = readInterruptedRunRecovery(dir); }
+    catch (error) {
+      this.ctx.log(`! automatic recovery could not read its note of released runs and left the file as it is: ${rejectionText(error)}. Resume a run that is still released with \`cotal run resume <runId>\``);
+      return [];
+    }
     const read = !first.corrupt && first.dropped === 0 && live(first).length === first.notes.length
       ? first
       : await updateInterruptedRunRecovery(dir, (current) => live(current)).catch((error: unknown) => {

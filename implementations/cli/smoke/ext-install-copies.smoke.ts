@@ -33,7 +33,9 @@ function buildOfflineFixtureTarballs(repo: string, root: string, realNpm: string
       dependencies?: Record<string, string>;
       optionalDependencies?: Record<string, string>;
     };
-    for (const [depName, range] of Object.entries({ ...meta.dependencies, ...meta.optionalDependencies })) {
+    for (const [localName, range] of Object.entries({ ...meta.dependencies, ...meta.optionalDependencies })) {
+      // npm asks for an aliased dependency (`npm:<package>@<version>`) under the package's own name.
+      const depName = /^npm:(.+)@[^@]+$/.exec(range)?.[1] ?? localName;
       if (depName.startsWith("@cotal-ai/") || out.has(depName)) continue;
       let src: string, depVer: string;
       if (depName === "yaml" || depName === "semver") {
@@ -548,6 +550,13 @@ registry.register({ kind: "command", name: "greet-fallback", summary: "Fallback 
       check(`a fresh CLI loads the installed command through its ${form} root export`, greeted.status === 0 && greeted.stdout.trim() === "Hello from the extension");
 
       if (form !== "nested") continue;
+      const npmManifest = join(prefix, "package.json"), archive = join(prefix, "unused-program.tgz");
+      rmSync(npmManifest);
+      rmSync(archive);
+      const again = cli(["ext", "add", "./example-extension"]);
+      const overrides = existsSync(npmManifest) ? (JSON.parse(readFileSync(npmManifest, "utf8")) as { overrides?: Record<string, object> }).overrides : undefined;
+      check("ext add in a prefix that lost its package.json leaves the unused programs out again",
+        again.status === 0 && Object.keys(overrides?.["@cotal-ai/connector-claude-code"] ?? {}).length > 0 && existsSync(archive));
       checkMissingLocalTarball(dir, prefix, cli);
       const manifestPath = join(prefix, "extensions.json");
       const before = readFileSync(manifestPath, "utf8");
@@ -629,7 +638,7 @@ registry.register({ kind: "command", name: "greet-fallback", summary: "Fallback 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-  assert.equal(passed + failed, process.platform === "linux" || process.platform === "darwin" ? 50 : 45, "all expected copy/rollback checks ran");
+  assert.equal(passed + failed, process.platform === "linux" || process.platform === "darwin" ? 51 : 45, "all expected copy/rollback checks ran");
   console.log(`ext-install-copies smoke: ${passed} passed, ${failed} failed`);
   emitSentinel({ passed, failed });
   process.exit(failed ? 1 : 0);

@@ -21,6 +21,19 @@ const base = { state: "ready", protocol: 1, version: VERSION, pid: 1, startedAt:
 const status = (extra: Partial<DaemonStatus> = {}): DaemonStatus => ({ ...base, ...extra }) as DaemonStatus;
 const other = (version?: string): RepairProbe["service"] => ({ kind: "other", installed: "/opt/cotal", entry: "/opt/cotal/dist/cotal.js", ...(version ? { version } : {}) });
 
+await cell("retained takeover binds the handover and cannot reuse stop consent", () => {
+  const probe = { status: status(), statusUnknown: false, service: other(VERSION) };
+  const reviewed = { pid: 1, birth: "1", version: VERSION, managers: [], receiptKey: "old receipt" };
+  const stop = planFrom(probe, VERSION), keep = planFrom({ ...probe, retainedMove: reviewed }, VERSION);
+  assert.notEqual(keep.digest, stop.digest);
+  assert.notEqual(planFrom({ ...probe, retainedMove: { ...reviewed, birth: "2" } }, VERSION).digest, keep.digest);
+  assert.equal(keep.steps[0]?.change, "Use this app for the background service. Running agents keep running.");
+  const busy = planFrom({ ...probe, retainedMoveBusy: "The background service is refreshing the account's spaces." }, VERSION);
+  assert.equal(busy.steps.length, 1);
+  assert.equal(busy.steps[0]?.outcome, "unchecked");
+  assert.match(busy.steps[0]?.found ?? "", /refreshing/);
+});
+
 await cell("takeover leaves saved registration recovery for a fresh plan", () => {
   const observation = status({ serviceIdentityRepair: [{ space: "team" }] });
   const moving = planFrom({ status: observation, statusUnknown: false, service: other(VERSION) }, VERSION);

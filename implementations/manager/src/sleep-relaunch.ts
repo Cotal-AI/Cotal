@@ -329,6 +329,7 @@ export async function renewSleepingStaticCredIfNeeded(
     launch: {
       source: record.agent.launch.source,
       runtime: record.agent.launch.runtime,
+      ...(record.agent.launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),
       cwd: record.agent.launch.cwd,
       allowSubscribe: record.agent.launch.allowSubscribe,
       allowPublish: record.agent.launch.allowPublish,
@@ -529,6 +530,7 @@ async function resolveWakeLaunchSpec(
     lifecycleUid: wakeEntry.identity.lifecycleUid,
     backfillFloor: wakeEntry.backfillFloor,
     acceptedToken: wakeEntry.identity.mode === "static" ? wakeEntry.identity.issued?.acceptedToken : undefined,
+    ...(wakeEntry.identity.mode === "static" && wakeEntry.launch.staticManagerInstanceRoutes === true ? { managerInstanceId: deps.state.managerInstanceId! } : {}),
     configPath: wakeEntry.launch.source.configPath,
     model: wakeEntry.launch.model,
     variant: wakeEntry.launch.variant,
@@ -668,6 +670,7 @@ async function spawnWokenProcess(
     control: spec.control,
     launch: {
       runtime: wakeEntry.launch.runtime,
+      ...(wakeEntry.launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),
       source: structuredClone(origSource),
       cwd: wakeEntry.launch.cwd,
       model: wakeEntry.launch.model,
@@ -712,7 +715,8 @@ async function spawnWokenProcess(
     if (pid !== undefined && boot && start) deps.recordPlacement({ pid, boot, start });
     await deps.m["recordSlotRuntime"](managed);
     const readiness = await deps.m["awaitReadiness"](managed, Math.max(0, readyBy - performance.now()), { joinedAfter, reapOnExit: false });
-    if (!readiness.ok) throw new Error(readiness.detail);
+    // The uncertain detail tells the reader the process runs and to leave it alone, and this wake stops it.
+    if (!readiness.ok) throw new Error(readiness.uncertain ? `${managed.name} did not join the mesh within ${readinessTimeoutMs}ms` : readiness.detail);
     const proveBy = Math.max(readyBy, performance.now() + SESSION_PROOF_MS);
     await deps.m["armSessionRecovery"](managed, proveBy);
     const expected = retainedSession ?? deps.m["readManagedSession"](managed);
@@ -723,16 +727,16 @@ async function spawnWokenProcess(
     }
     managed.launch.sessionId = actual;
   } catch (error) {
-    return stopFailedWake(deps, managed, rejectionText(error), ownedFailureText);
+    return stopFailedWake(deps, managed, error, ownedFailureText);
   }
   return { ok: true };
 }
 
-/** `ownedText`: the reply carries only the Manager's own text, and the detail, which can hold the
+/** `ownedText`: the reply carries only the Manager's own text, and the cause, which can hold the
  *  seat's output, is written nowhere: not to the reply, a log or the failure details. */
-async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, detail: string, ownedText = false): Promise<WakeRelaunchFailure> {
+async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, cause: unknown, ownedText = false): Promise<WakeRelaunchFailure> {
   managed.terminalizing = true;
-  const shown = ownedText ? `${managed.name}'s wake did not finish` : detail;
+  const shown = ownedText ? `${managed.name}'s wake did not finish` : wakeFailureCause(cause);
   try {
     managed.handle.stop({ graceful: false });
     await deps.m["awaitHandleExit"](managed.handle);
@@ -741,6 +745,6 @@ async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, deta
     wakeFailureDetails.set(reply, shown);
     return reply;
   } catch (error) {
-    return { ok: false, code: "OPERATION_UNKNOWN", error: `${shown}; custody was kept because exit was not confirmed${ownedText ? "" : ` (${rejectionText(error)})`}` };
+    return { ok: false, code: "OPERATION_UNKNOWN", error: `${shown}; custody was kept because exit was not confirmed${ownedText ? "" : ` (${wakeFailureCause(error)})`}` };
   }
 }

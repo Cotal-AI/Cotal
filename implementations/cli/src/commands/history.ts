@@ -30,6 +30,7 @@ import {
   namedHistoryFilter,
 } from "@cotal-ai/workspace";
 import { credentialEnded } from "../lib/connect.js";
+import { dialEnded } from "../lib/dial-ended.js";
 import { spaceChoiceRemedy } from "../lib/choose-target.js";
 import { c } from "../ui.js";
 import { historyClear } from "./history-clear.js";
@@ -39,6 +40,7 @@ import { declaredFrom } from "./send.js";
 import { completingFlagValue, positionalsForCompletion } from "../lib/completion.js";
 import { listDeclaredChannels } from "../lib/personas.js";
 import { streamsAbsent } from "../lib/space-streams.js";
+import { missingStreams } from "../lib/transient.js";
 import { brokerStoreWrite, storeDamageNotice } from "../lib/broker-store-health.js";
 import { scriptLine } from "../watch-data.js";
 import { registryFailure } from "../lib/registry-errors.js";
@@ -373,8 +375,11 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     await ep.start();
   } catch (e) {
     await ep.stop().catch(() => {});
-    if (!connected && e instanceof TimeoutError)
-      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the history reader's broker connection timed out", {
+    const missing = await missingStreams(conn, e);
+    if (missing) throw missing;
+    const ended = connected ? undefined : dialEnded(e);
+    if (ended)
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the history reader's broker connection ${ended}`, {
         target, cause: e, remedy: "Check the broker connection, then retry.",
       });
     throw e;

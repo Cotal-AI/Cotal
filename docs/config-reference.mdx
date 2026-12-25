@@ -322,7 +322,7 @@ other non-empty value when it starts, naming the variable. A blank value uses th
 | `COTAL_COMPLETE_DEBUG` | `completion` | Print completion-resolution errors and warnings to stderr (`1`). The shell stubs discard stderr, so run `cotal __complete <words>` by hand to see them. Empty, `0`, `false` and `off`, in any case, leave it off | off |
 | `COTAL_DEBUG` | any `cotal` command | Print the stack trace under a command's error, followed by the stack of each error that caused it (`1`). Empty, `0`, `false` and `off`, in any case, leave it off | off |
 | `COTAL_CODEX_BIN` / `COTAL_OPENCODE_BIN` / `COTAL_ORCA_BIN` | Codex and OpenCode connectors, Orca runtime | Pin the `codex`, `opencode` or Orca CLI binary | found on `PATH` |
-| `COTAL_IDP_TIMEOUT_MS` | `cotal login`, `cotal daemon serve`, IdP requests | Per-request IdP timeout in whole milliseconds from `1` to `2147483647`, for a slow IdP; a malformed value fails loud, including before daemon startup | `30000` |
+| `COTAL_IDP_TIMEOUT_MS` | `cotal login`, `cotal daemon serve`, IdP requests | Per-request IdP timeout in whole milliseconds from `1` to `2147483647`, for a slow IdP; a malformed value fails loud, including before daemon startup | `30000`, and `50000` for the sign-in proof of a Manager's start |
 | `COTAL_ENROLLMENT_FILE` | foreground `spawn` | Private `0600` file containing one remote enrollment URL; preferred over the environment form | none |
 | `COTAL_MANAGED_HANDOFF_FILE` | foreground `spawn` | Private `0600` file holding one managed lifecycle handoff from a delegating runtime; `spawn` takes and deletes it before anything else runs, and every other command drops the variable and leaves the file. Requires `COTAL_MANAGER_INSTANCE` (`COTAL_MANAGED_HANDOFF_FILE requires COTAL_MANAGER_INSTANCE`); `DelegatedSeatLaunch.managerInstanceId` is required, so managers and the CLI must be upgraded together | none |
 | `COTAL_ENROLLMENT_URL` | foreground `spawn` | One remote enrollment URL when a secret file cannot be mounted; conflicts with `COTAL_ENROLLMENT_FILE` | none |
@@ -355,8 +355,9 @@ The connector or launcher sets these variables for the spawned child. Sessions r
 
 On an open mesh, nameless `cotal_despawn` addresses `COTAL_MANAGER_INSTANCE` so both resolve and
 stop reach the launching manager. It still uses self authorization and accepts no instance override.
-An unbound open session keeps the class route. Static credentials keep their class-only baseline
-grants, so this direct routing does not apply to static-auth sessions. User-auth calls keep the
+An unbound open session keeps the class route. A newly issued managed static credential pins its
+six baseline self commands and manager describe to this instance. An older class-only credential
+keeps its existing route across renewal and does not infer authority from the variable. User-auth calls keep the
 issuer-authorized selection described above.
 
 A spawned agent receives these environment names:
@@ -511,7 +512,7 @@ It is gitignored because it holds secrets and local process state.
 |---|---|
 | `auth/broker.json` | Broker trust material containing the secret operator seed and system account. The system-account signing seed is stripped before writing. Shared by all spaces on the broker |
 | `auth/account.<key>.json` | One space's NATS data account and secret signing seed, signed by the broker |
-| `auth/space.<key>/` | Per-space secrets, including the retained system signing seed in `system-signing-seed.json`, written on space creation and replaced by `--rotate-sys`. User-auth spaces also hold their IdP pin, issuer keys, owner secret, callout account, and client sentinel credentials |
+| `auth/space.<key>/` | Per-space secrets, including the retained system signing seed in `system-signing-seed.json`, written on space creation and replaced by `--rotate-sys`, and the keys of the account that takes file requests in `request-account.json`, written when the space first [serves files](artifacts.mdx#turning-it-on). User-auth spaces also hold their IdP pin, issuer keys, owner secret, callout account, and client sentinel credentials |
 | `auth/creds/space.<key>/<name>.creds` | Standing per-agent NATS credentials in the owning space's segment. Managed lifecycles use `<name>.<lifecycleUid>.creds` in the same directory |
 | `auth/seat-generation.<key>.<n>.json` | Seat writer generation `<n>`, claimed by exclusive create when `cotal up` resumes from a checkpoint. See [Backups](cli-backups.mdx#backups) |
 | `auth/server.conf` | Generated nats-server config for the broker. See the file's generation rules below |
@@ -522,7 +523,7 @@ It is gitignored because it holds secrets and local process state.
 | `config.json` | Space-local connector config |
 | `nats.pid` · `nats.log` | Background nats-server PID and log |
 | `manager.<key>.pid` · `manager.<key>.log` | Per-space supervisor PID and log. Console entries begin with their UTC write time in ISO 8601. A multiline entry stamps its first line |
-| `space.<key>/interrupted-run-recovery.json` | Released runs this manager is still retrying. The next boot continues them |
+| `space.<key>/interrupted-run-recovery.json` | Released runs this manager is still retrying. The next boot continues them. A file it cannot read stays as it is, and the manager log says why |
 | `space.<key>/interrupted-run-recovery.lock` | Held while that note is rewritten, so two processes cannot drop each other's rows |
 | `space.<key>/interrupted-run-recovery.json.<pid>.<ms>.tmp` | The private temporary file the note is rewritten through. It is removed when the rewrite finishes |
 | `delivery.<key>.pid` · `delivery.<key>.log` · `space.<key>/delivery.creds` | Per-space delivery daemon PID, log, and scoped credential in auth mode |

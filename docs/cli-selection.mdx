@@ -503,9 +503,10 @@ to see what remains. After every delete was acknowledged and before the check th
 it is `unknown`.
 
 The receipt's Next names the route back. On a space this machine started, the broker keeps running
-without the streams. Until they are created again, `cotal history`, `cotal send` and `cotal run`
-refuse `TARGET_UNAVAILABLE`, exit 2, on an auth or user space and on an open space this machine
-started: the streams are not on the broker, and the remedy names `cotal up` in the space's root.
+without the streams. Until they are created again, `cotal history`, `cotal who`, `cotal send` and
+`cotal run` refuse `TARGET_UNAVAILABLE`, exit 2, on an auth or user space and on an open space this
+machine started: the streams are not on the broker, and the remedy names `cotal up` in the space's
+root. `cotal channel members` refuses the same way on an auth or user space.
 `cotal status` shows `Space streams: not on the broker` and puts the same step first in its Next.
 On a controller stack whose other members are stopped, a bare `cotal up` in its root creates them
 again, empty, on that broker, the way a broker start does, and starts the other members. Its receipt says
@@ -1070,7 +1071,11 @@ When every refresh fails, the printed retry keeps your account selection and any
 The registry is updated under the same lock that guards the catalog cache, so a command never lists
 a discovered space set that another command is still writing. A command that finds another process
 refreshing waits up to 30 seconds and prints
-`waiting for another cotal command (pid <id>) to finish refreshing the space catalog` once, on stderr. The cache records a fetched snapshot
+`waiting for another cotal command (pid <id>) to finish refreshing the space catalog` once, on stderr.
+If the wait runs out, a command with a JSON output refuses with `DEPENDENCY_UNAVAILABLE`, exit 2, and
+says what to do about the other process. With `--json`, `watch`, `history --follow` and
+`channel members --follow` report that as an `error` record followed by an `end` record with reason
+`setup-failed`. The cache records a fetched snapshot
 as not yet applied before the first registry write and as applied after the last. If a command dies
 or is stopped in between, the next command applies that snapshot again before it can use it, with
 no request inside the freshness window.

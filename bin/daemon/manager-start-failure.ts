@@ -36,7 +36,14 @@ export function managerStartFailure(spaceId: string, code: ManagerStartFailureCo
 }
 
 export class ManagerStartupError extends Error {
-  constructor(readonly code: ManagerStartFailureCode, message: string) { super(message); }
+  constructor(readonly code: ManagerStartFailureCode, message: string, readonly next?: string) { super(message); }
+}
+
+/** The reason and next step of a launch refused at its connectors. An unfinished update is not a connector
+ *  failure, and names its own next step. */
+export function connectorRefusal(error: unknown, reason: string): [reason: string, next: string] {
+  return error instanceof ManagerStartupError && error.next ? [error.message, error.next]
+    : [reason, "correct the connector failure and retry setup; the daemon will also retry automatically"];
 }
 
 export function managerStartupCode(error: unknown, fallback: ManagerStartFailureCode = "start-failed"): ManagerStartFailureCode {

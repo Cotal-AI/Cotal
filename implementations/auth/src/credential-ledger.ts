@@ -474,8 +474,8 @@ export interface TakeoverDeps {
  *   names a session is indexed nowhere even if one appeared.
  *
  * So this throws only where the two families have been crossed, which is corruption. Taking an
- * injected reconciler instead would keep "a barrier that silently did half the work" as the
- * configurable case, which is what the optional dependency used to allow.
+ * injected reconciler instead would make "a barrier that silently did half the work" a
+ * configurable case.
  */
 function assertNoSessionDerived(sessionIds: ReadonlySet<string>, subject: string): void {
   if (sessionIds.size === 0) return;
@@ -565,7 +565,7 @@ export async function containLifecycleFamily(
   const family = await enumerateAgentFamily(reg, args.lifecycleUid);
   let revokedRows = 0;
   for (const item of family) {
-    if ((await markLedgerRowRevoked(authKv, item.key)) === "revoked") revokedRows++;
+    if ((await markLedgerRowRevoked(authKv, item.key, undefined, "barrier")) === "revoked") revokedRows++;
   }
   const sessionIds = new Set<string>();
   for (const item of family)
