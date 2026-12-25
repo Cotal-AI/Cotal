@@ -14,7 +14,8 @@ export type MaintainedApp = {
   readonly install?: HarnessInstall;
 };
 
-type FreshApp = { readonly state: string; readonly version?: string };
+/** `desktopApp` names the desktop app whose own copy is in use, because the command itself is not installed. */
+type FreshApp = { readonly state: string; readonly version?: string; readonly desktopApp?: string };
 type RunResult = { readonly code: number | null; readonly timedOut: boolean; readonly cancelled?: boolean };
 export interface MaintenanceHost {
   readonly paths: DaemonPaths;
@@ -139,8 +140,11 @@ export async function maintainAgentApp(app: MaintainedApp, operation: "update" |
   if (!declaration) throw unsupported(app, operation);
   const owned = readReceipt(host.paths, app.name);
   const readBefore = async (refusal: string): Promise<FreshApp> => {
-    try { return await unlessStopped(host.fresh(app, host.path), host.signal); }
+    let before: FreshApp;
+    try { before = await unlessStopped(host.fresh(app, host.path), host.signal); }
     catch { stopIfCancelled(host.signal); throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", refusal); }
+    if (before.desktopApp) throw new CommandFailure("refused", "UNSUPPORTED", `This ${app.install?.title ?? app.name} comes with the ${before.desktopApp} app, which ${operation}s it. Nothing was changed.`);
+    return before;
   };
   if (operation === "update") {
     const before = await readBefore("Cotal could not read this agent app before updating it. Nothing was changed.");
@@ -163,7 +167,7 @@ export async function maintainAgentApp(app: MaintainedApp, operation: "update" |
   await runDeclared(app, operation, declaration, host);
   let fresh: FreshApp;
   try { fresh = await host.fresh(app, host.path); } catch { throw unknownOutcome(); }
-  if (operation === "update" ? fresh.state === "missing" || !fresh.version : fresh.state !== "missing") throw unknownOutcome();
+  if (operation === "update" ? fresh.state === "missing" || !fresh.version : fresh.state !== "missing" && !fresh.desktopApp) throw unknownOutcome();
   if (operation === "update" && owned && fresh.version) {
     const receipt: InstallReceipt = { ...owned, version: fresh.version };
     try { writeSecretFileAtomic(agentAppReceiptFile(host.paths, app.name), `${JSON.stringify(receipt)}\n`); } catch { throw unknownOutcome(); }

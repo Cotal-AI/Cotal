@@ -282,9 +282,3 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
 export function preferredWindowsCodex(env = process.env, platform = process.platform): string | undefined {
   return windowsCodexSelection(env, platform)?.executable;
 }
-
-/** Forward the Windows selection through an existing connector input, when one is present. */
-export function resolvedWindowsCodex(): { resolvedBinaries?: Readonly<Record<string, string>> } {
-  const codex = preferredWindowsCodex();
-  return codex ? { resolvedBinaries: { codex } } : {};
-}

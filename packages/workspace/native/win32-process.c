@@ -5,6 +5,7 @@
 #include <tlhelp32.h>
 #include <sddl.h>
 #include <aclapi.h>
+#include <appmodel.h>
 #include <node_api.h>
 #include <math.h>
 #include <stdint.h>
@@ -742,6 +743,46 @@ static napi_value account_path(napi_env env, napi_callback_info info) {
   return result;
 }
 
+// The folders of the packages of one family that are installed for this account. None is an empty list.
+static napi_value package_folders(napi_env env, napi_callback_info info) {
+  size_t argc = 1, length = 0;
+  napi_value arg, result;
+  wchar_t family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 2];
+  if (napi_get_cb_info(env, info, &argc, &arg, NULL, NULL) != napi_ok || argc != 1 ||
+      napi_get_value_string_utf16(env, arg, (char16_t *)family, sizeof(family) / sizeof(family[0]), &length) != napi_ok ||
+      length < PACKAGE_FAMILY_NAME_MIN_LENGTH || length > PACKAGE_FAMILY_NAME_MAX_LENGTH || wcslen(family) != length)
+    return refuse(env, "packageFolders needs a package family name");
+  if (napi_create_array(env, &result) != napi_ok) return NULL;
+  UINT32 count = 0, size = 0;
+  LONG status = GetPackagesByPackageFamily(family, &count, NULL, &size, NULL);
+  if (status == ERROR_SUCCESS) return result;
+  if (status != ERROR_INSUFFICIENT_BUFFER) { SetLastError((DWORD)status); return fail(env, "GetPackagesByPackageFamily"); }
+  PWSTR *names = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (size_t)count * sizeof(PWSTR) + (size_t)size * sizeof(WCHAR));
+  if (names == NULL) return refuse(env, "package list allocation failed");
+  status = GetPackagesByPackageFamily(family, &count, names, &size, (PWSTR)(names + count));
+  bool ok = status == ERROR_SUCCESS;
+  const char *failed = "GetPackagesByPackageFamily";
+  for (UINT32 at = 0; ok && at < count; at++) {
+    // A folder in WindowsApps is well under the longest path Windows takes.
+    static wchar_t folder[32768];
+    UINT32 room = sizeof(folder) / sizeof(folder[0]);
+    status = GetPackagePathByFullName(names[at], &room, folder);
+    // A package that was removed or replaced since it was listed has no folder any more.
+    if (status == ERROR_NOT_FOUND) continue;
+    failed = "GetPackagePathByFullName";
+    napi_value value;
+    uint32_t next = 0;
+    ok = status == ERROR_SUCCESS && napi_create_string_utf16(env, (const char16_t *)folder, NAPI_AUTO_LENGTH, &value) == napi_ok &&
+      napi_get_array_length(env, result, &next) == napi_ok && napi_set_element(env, result, next, value) == napi_ok;
+  }
+  HeapFree(GetProcessHeap(), 0, names);
+  if (ok) return result;
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) return NULL;
+  SetLastError((DWORD)status);
+  return fail(env, failed);
+}
+
 NAPI_MODULE_INIT() {
   napi_property_descriptor properties[] = {
     { "creationToken", NULL, creation_token, NULL, NULL, NULL, napi_enumerable, NULL },
@@ -750,6 +791,7 @@ NAPI_MODULE_INIT() {
     { "userSid", NULL, user_sid, NULL, NULL, NULL, napi_enumerable, NULL },
     { "securityInfo", NULL, security_info, NULL, NULL, NULL, napi_enumerable, NULL },
     { "accountPath", NULL, account_path, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "packageFolders", NULL, package_folders, NULL, NULL, NULL, napi_enumerable, NULL },
     { "systemId", NULL, system_id, NULL, NULL, NULL, napi_enumerable, NULL },
     { "bootId", NULL, boot_id, NULL, NULL, NULL, napi_enumerable, NULL },
     { "accounting", NULL, accounting, NULL, NULL, NULL, napi_enumerable, NULL },

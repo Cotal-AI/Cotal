@@ -26,6 +26,8 @@ export interface Win32ProcessBinding {
   securityInfo(path: string): import("./windows-writer-gap.js").WindowsSecurity;
   /** The PATH Windows keeps for the computer and for this account, read where it is stored. */
   accountPath(): { machine?: string; user?: string };
+  /** The folders of the packages of one family that are installed for this account. */
+  packageFolders(family: string): string[];
   /** Windows' system ID for this app's publisher, as hex, and its SystemIdentificationSource:
    *  0 none, 1 TPM, 2 UEFI, 3 registry. */
   systemId(): { id: string; source: number };
@@ -68,7 +70,7 @@ export function win32ProcessBinding(): Win32ProcessBinding {
 }
 
 function checkedBinding(loaded: unknown): Win32ProcessBinding {
-  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "securityInfo", "accountPath", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
+  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "securityInfo", "accountPath", "packageFolders", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
     throw new Error("the shipped Windows creation identity binding is missing a reader");
   return loaded as Win32ProcessBinding;
 }
@@ -109,6 +111,11 @@ export function windowsHolderEvidence(pid: number): { boot: number; start: strin
 /** The PATH Windows keeps for the computer and for this account, each with the variables in it filled in. */
 export function windowsAccountPath(): { machine?: string; user?: string } {
   return readWindowsBinding((binding) => binding.accountPath(), null);
+}
+
+/** Where Windows put the packaged app of this family for this account. Empty when it is not installed. */
+export function windowsPackageFolders(family: string): string[] {
+  return readWindowsBinding((binding, name) => binding.packageFolders(name), family);
 }
 
 /** A self-contained native call. Self-update runs it in a helper so npm can replace the addon.

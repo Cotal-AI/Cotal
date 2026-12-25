@@ -51,7 +51,7 @@ try {
         },
         userSid: () => "self",
         securityInfo: (path: string) => ({ owner: "self", directory: true, reparse: false, dacl: path === writable ? [{ sid: "other", type: 0, flags: 0, mask: 2 }] : [] }),
-        processTree() {}, accountPath() {}, systemId() {}, accounting() {}, drain() {}, launch() {}, rootExit() {}, jobProcesses() {}, inJob() {}, terminate() {},
+        processTree() {}, accountPath() {}, packageFolders() {}, systemId() {}, accounting() {}, drain() {}, launch() {}, rootExit() {}, jobProcesses() {}, inJob() {}, terminate() {},
       };
     };
     Object.defineProperty(process, "platform", { value: "win32" });

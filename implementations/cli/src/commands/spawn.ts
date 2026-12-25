@@ -73,7 +73,7 @@ import {
   retireTerminalSeat,
   seatExpiryAt,
 } from "@cotal-ai/workspace";
-import { resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
+import { agentProgramInput, withoutMcpConsent } from "@cotal-ai/workspace";
 import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
@@ -728,7 +728,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     process.exit(1);
   }
   const launchOpts: LaunchOpts = {
-    ...(connector.name === "codex" ? resolvedWindowsCodex() : {}),
+    ...agentProgramInput(connector.name),
     space, name, role, servers: server, configPath: path,
     model, variant, modes, stacks: resolveSkillStacks(connector.name, def.stacks), launchOptions, subscribe, allowSubscribe, allowPublish,
     endpoints: copyPersonaEndpoints(def.endpoints) ?? [], prompt: values.prompt,

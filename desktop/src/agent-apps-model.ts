@@ -8,6 +8,8 @@ export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
   serviceReadiness?: "ready" | "pending-unconfirmed" | "pending-agents-running";
   selectedByUpdate?: true;
+  /** The command itself is not installed: this desktop app's own copy of it is used. */
+  desktopApp?: string;
   pendingCodexUpdate?: string;
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
@@ -74,11 +76,13 @@ export function appStatus(app: AgentApp, platform: string, replace?: string): Ap
     note: chats === "not-set-up" ? "Not set up for the chats you open yourself." : chats === "needs-attention" ? "Its setup for your own chats needs attention." : "Cotal can't check its setup for your own chats.",
     action: { kind: "chats", label: "Set up chats" },
   } : {};
+  const from = app.desktopApp ? `Comes with the ${app.desktopApp} app${version}` : `Installed${version}`;
   switch (app.state) {
-    case "signed-in": return { tone: "ready", text: `Signed in${version}`, ...more };
-    case "installed": return { tone: "installed", text: `${usesUv(app) ? "uv is installed" : "Installed"}${version}`, ...more };
+    case "signed-in": return { tone: "ready", text: app.desktopApp ? `${from}, signed in` : `Signed in${version}`, ...more };
+    case "installed": return { tone: "installed", text: usesUv(app) ? `uv is installed${version}` : from, ...more };
     case "auth-unknown": return { tone: "warn", text: "Cotal couldn't check whether you're signed in.", action: { kind: "check", label: "Check again" } };
-    case "signed-out": return { tone: "warn", text: `Installed${version}, not signed in`, action: { kind: "sign-in", label: "Sign in" } };
+    // ChatGPT shares its sign-in with Codex. Claude's app keeps its own.
+    case "signed-out": return { tone: "warn", text: `${from}, not signed in`, ...(app.desktopApp === "Claude" ? { note: "The Claude app keeps its own sign-in, so sign in here once." } : {}), action: { kind: "sign-in", label: "Sign in" } };
   }
   if (!app.install) {
     const system = SYSTEM_NAMES[platform], page = !app.package && DOWNLOADS[app.name];

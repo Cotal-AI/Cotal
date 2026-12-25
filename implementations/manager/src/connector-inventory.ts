@@ -15,6 +15,11 @@ const APPLICATION_PATH_UNREADABLE = "Could not read the account's application PA
 const APPLICATION_PATH_EMPTY = "The account returned no absolute application PATH entries. Check the account's PATH, then try again.";
 const CLAUDE_WAKE_FAILED = "Claude wake channel setup failed:";
 
+/** The programs a later check holds a connector to: all but those whose path may change between two launches. */
+function pins(binaries: Readonly<Record<string, string>>, unpinned: readonly string[] = []): Readonly<Record<string, string>> {
+  return Object.fromEntries(Object.entries(binaries).filter(([bin]) => !unpinned.includes(bin)));
+}
+
 /** The construction facts the inventory reads. Every one is fixed once the Manager is built. */
 export interface ConnectorInventorySettings {
   execution: "runtime" | "none";
@@ -29,7 +34,7 @@ export interface ConnectorInventorySettings {
  *  It owns the rows; other parts hold this object and read them at use. */
 export class ConnectorInventory {
   /** Connector harness inventory. Available paths stay pinned while they still exist and resolve on
-   *  PATH. Missing or removed rows are rechecked when launch, model lookup or status asks, without
+   *  PATH, apart from a copy inside a desktop app, which moves with that app's updates. Missing or removed rows are rechecked when launch, model lookup or status asks, without
    *  stopping unrelated Manager work, and a once-available connector never silently switches to a
    *  different executable path across flaps. */
   connectorStatuses: ManagerConnectorStatus[] = [];
@@ -86,7 +91,7 @@ export class ConnectorInventory {
       requires, needsClaudeWake: !!this.settings.machineSetupCommand && name === "claude" && pkg === OFFICIAL_CONNECTORS.claude,
     }]));
     for (const { name, requires, eventPlane, prompts = false, askPermissions = false, reasoningEvents = false } of declared) {
-      const { binaries, reason: missing, notInstalled, selectedCodex } = this.resolveApplication(name, requires, undefined, this.applicationEnv());
+      const { binaries, reason: missing, notInstalled, unpinned } = this.resolveApplication(name, requires, undefined, this.applicationEnv());
       const reason = missing ?? (this.connectorRequirements.get(name)?.needsClaudeWake ? await this.prepareClaudeWake(binaries) : undefined);
       this.markNotInstalled(name, missing !== undefined && notInstalled);
       const facts = { binaries, eventPlane, prompts, askPermissions, reasoningEvents };
@@ -94,9 +99,7 @@ export class ConnectorInventory {
         rows.push({ agent: name, state: "unavailable", ...facts, reason });
         this.bootNotes.push(`! manager boot: connector ${name} unavailable - ${reason}`);
       } else {
-        const pinned = { ...binaries };
-        if (selectedCodex) delete pinned.codex;
-        this.pinnedBinaries.set(name, pinned);
+        this.pinnedBinaries.set(name, pins(binaries, unpinned));
         rows.push({ agent: name, state: "available", ...facts });
       }
     }
@@ -224,12 +227,8 @@ export class ConnectorInventory {
         const pinned = this.pinnedBinaries.get(row.agent) ?? { ...row.binaries };
         this.pinnedBinaries.set(row.agent, pinned);
         const requires = requirements?.requires ?? Object.keys(row.binaries);
-        const { binaries, reason, notInstalled, selectedCodex } = this.resolveApplication(row.agent, requires, pinned, env);
-        if (!reason && row.agent === "codex" && process.platform === "win32") {
-          const next = { ...binaries };
-          if (selectedCodex) delete next.codex;
-          this.pinnedBinaries.set(row.agent, next);
-        }
+        const { binaries, reason, notInstalled, unpinned } = this.resolveApplication(row.agent, requires, pinned, env);
+        if (!reason) this.pinnedBinaries.set(row.agent, pins(binaries, unpinned));
         row.binaries = binaries;
         if (reason) {
           row.state = "unavailable";
@@ -245,7 +244,7 @@ export class ConnectorInventory {
         continue;
       }
       const pinned = this.pinnedBinaries.get(row.agent);
-      const { binaries, reason, notInstalled, selectedCodex } = this.resolveApplication(row.agent, requirements.requires, pinned, env);
+      const { binaries, reason, notInstalled, unpinned } = this.resolveApplication(row.agent, requirements.requires, pinned, env);
       this.markNotInstalled(row.agent, reason !== undefined && notInstalled);
       if (reason) {
         row.binaries = binaries;
@@ -257,7 +256,7 @@ export class ConnectorInventory {
         // Preserve the last actionable failure while retrying, rather than briefly hiding it.
         row.reason = row.reason?.startsWith(CLAUDE_WAKE_FAILED) ? `${row.reason}. Wake setup is retrying.` : progress;
         pending = this.claudeWakeRecheck = this.prepareClaudeWake(binaries).then((failure) => {
-          const rechecked = this.resolveApplication(row.agent, requirements.requires, pinned ?? binaries, this.applicationEnv());
+          const rechecked = this.resolveApplication(row.agent, requirements.requires, pinned ?? pins(binaries, unpinned), this.applicationEnv());
           row.binaries = rechecked.binaries;
           if (failure || rechecked.reason) {
             row.reason = failure ?? rechecked.reason;
@@ -265,16 +264,14 @@ export class ConnectorInventory {
             return;
           }
           const alreadyEnabled = this.parts.seatLaunch.classSpawnEnabled();
-          this.pinnedBinaries.set(row.agent, { ...rechecked.binaries });
+          this.pinnedBinaries.set(row.agent, pins(rechecked.binaries, rechecked.unpinned));
           row.state = "available";
           delete row.reason;
           if (!alreadyEnabled) this.parts.servePlane.syncClassSpawn();
         }).finally(() => { this.claudeWakeRecheck = undefined; release(); });
         void pending.catch((error) => console.error(`! manager: Claude recheck failed: ${rejectionText(error)}`));
       } else {
-        const next = { ...binaries };
-        if (selectedCodex) delete next.codex;
-        this.pinnedBinaries.set(row.agent, next);
+        this.pinnedBinaries.set(row.agent, pins(binaries, unpinned));
         row.binaries = binaries;
         row.state = "available";
         delete row.reason;

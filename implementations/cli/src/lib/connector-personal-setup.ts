@@ -1,5 +1,5 @@
 import type { ConnectorSetupInput, ConnectorSetupProvider } from "@cotal-ai/core";
-import { resolvedWindowsCodex, type MeshEntry } from "@cotal-ai/workspace";
+import { agentProgramInput, type MeshEntry } from "@cotal-ai/workspace";
 import { setupProviderAvailable } from "../commands/setup-harness-readiness.js";
 import { signedInSpace } from "./conversation-identity.js";
 import { connectorPrograms } from "./self-exec.js";
@@ -11,7 +11,7 @@ type Wrote = NonNullable<ConnectorSetupInput["wrote"]>;
  *  looks a space up again. `cotal setup` and the desktop app both build it here. */
 export async function connectorPersonalSetupInput(provider: Pick<ConnectorSetupProvider, "name">, entry: Pick<MeshEntry, "space" | "mode" | "userAuth"> | undefined, wrote: Wrote): Promise<ConnectorSetupInput> {
   const signedIn = entry?.mode === "user" ? await signedInSpace(entry) : undefined;
-  return { ...connectorPrograms(), wrote, ...(signedIn ? { signedIn } : {}), ...(provider.name === "codex" ? resolvedWindowsCodex() : {}) };
+  return { ...connectorPrograms(), wrote, ...(signedIn ? { signedIn } : {}), ...agentProgramInput(provider.name) };
 }
 
 /** Run a provider's own setup action once, for the person's own chats. */

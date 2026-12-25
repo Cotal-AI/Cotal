@@ -29,7 +29,7 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "rm", "env", "
   if (found) symlinkSync(found, join(sys, tool));
 }
 
-type Frame = { ok?: boolean; event?: string; result?: { app?: { state?: string; version?: string } }; error?: { code?: string; message?: string; outcome?: string; native?: { code?: string } } };
+type Frame = { ok?: boolean; event?: string; result?: { app?: { state?: string; version?: string; desktopApp?: string } }; error?: { code?: string; message?: string; outcome?: string; native?: { code?: string } } };
 function fixture(name: string) {
   const dir = join(root, name);
   for (const leaf of ["home", "cotal", "config", "native", "cache", "data", "state", "installers"]) mkdirSync(join(dir, leaf), { recursive: true, mode: 0o700 });
@@ -123,6 +123,26 @@ async function removalRefusals(): Promise<void> {
     assert.equal(last(injected).error?.message, "The app request was incomplete, oversized or unsupported.", "the caller-supplied command gets the fixed parse-refusal message"); checks++;
     assert.equal(readFileSync(target.env.CURL_CALLS!, "utf8"), callsBefore, "the rejected caller command starts no additional declared installer"); checks++;
     assert.equal(existsSync(marker), false, "the rejected caller command creates no marker"); checks++;
+  } finally { await target.stop(); }
+}
+
+/** Claude Code that comes with the Claude desktop app belongs to that app. Cotal changes only a copy it installed itself. */
+async function desktopAppCopy(): Promise<void> {
+  const target = fixture("desktop-app"); await ready(target);
+  try {
+    const folder = join(target.env.XDG_CONFIG_HOME!, "Claude", "claude-code", "2.1.340", "0123456789ab"), touched = join(target.dir, "copy-updated");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, ".verified"), "");
+    writeFileSync(join(folder, "claude"), `#!/bin/sh\ncase "$1" in\n  --version) echo "2.1.340 (Claude Code)";;\n  update) touch "${touched}";;\n  auth) echo '{"loggedIn":false,"authMethod":"none"}'; exit 1;;\nesac\n`, { mode: 0o700 });
+    const update = last(await request(target, "agent-app-update"));
+    assert.deepEqual([update.error?.code, update.error?.message], ["UNSUPPORTED", "This Claude Code comes with the Claude app, which updates it. Nothing was changed."], "an update of the desktop app's copy is refused"); checks++;
+    assert.equal(existsSync(touched), false, "the desktop app's copy was not asked to update itself"); checks++;
+    const installed = last(await request(target, "agent-app-install"));
+    assert.deepEqual([installed.result?.app?.version, installed.result?.app?.desktopApp], ["1.0.0", undefined], "an installed copy comes first"); checks++;
+    const removed = last(await request(target, "agent-app-remove"));
+    assert.deepEqual([removed.ok, removed.result?.app?.version, removed.result?.app?.desktopApp], [true, "2.1.340", "Claude"], `removing the installed copy leaves the desktop app's: ${JSON.stringify(removed)}`); checks++;
+    assert.equal(existsSync(agentAppReceiptFile(target.paths, "claude")), false, "that removal deletes its install receipt"); checks++;
+    assert.equal(existsSync(join(folder, "claude")), true, "the desktop app's copy stays"); checks++;
   } finally { await target.stop(); }
 }
 
@@ -275,6 +295,7 @@ esac
 try {
   await installedLifecycle();
   await removalRefusals();
+  await desktopAppCopy();
   runningAgentGuard();
   await unreadableAfterStart();
   await stoppedUpdate();

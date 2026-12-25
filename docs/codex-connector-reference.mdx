@@ -10,9 +10,19 @@ The `codex` connector runs a host process that owns one mesh endpoint and drives
 
 ## Personal plugin setup
 
-`cotal setup` uses `codex` on PATH first. If it is absent, setup looks for the ChatGPT desktop app's Codex at `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex` on macOS or `/usr/lib/chatgpt/resources/codex` on Linux. Setup reports which executable it used. Install the Codex CLI or, on macOS and Linux, the ChatGPT desktop app if setup cannot find either.
+`cotal setup` uses `codex` on PATH first. If it is absent, setup looks for the ChatGPT desktop app's Codex. Setup reports which executable it used. Install the Codex CLI or the ChatGPT desktop app if setup cannot find either.
 
-This search applies to the personal plugin. Managed Codex agents still require `codex` on PATH, and the Codex harness row in `cotal status` reports that requirement separately from the plugin's status.
+## Which Codex runs
+
+Managed Codex agents use the same order: `codex` on PATH, then the Codex inside the ChatGPT desktop app.
+
+| System | Codex in the ChatGPT app |
+| --- | --- |
+| macOS | `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`, or the same path under `~/Applications` |
+| Linux | `/usr/lib/chatgpt/resources/codex` |
+| Windows | `app\resources\codex.exe` in the folder Windows installed the app to |
+
+The ChatGPT app replaces its Codex when it updates, so a manager looks it up again for each start. A `codex` that you install later is used from the next start on. If the manager started with a `codex` on PATH and that one is gone, starts are refused until you restart the manager.
 
 ## Tool connection
 

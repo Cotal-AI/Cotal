@@ -60,6 +60,15 @@ test("a row says where each app stands and offers the one next step", () => {
   assert.equal(appStatus(app("pi", "missing", { install: { source: "pi.dev", needs: ["npm"] } }), "linux").note, "Install npm first.");
 });
 
+test("a command that only its maker's desktop app brings says so, and asks for a sign-in where that app keeps its own", () => {
+  const claude = { desktopApp: "Claude", version: "2.1.340" }, codex = { desktopApp: "ChatGPT", version: "0.180.0" };
+  const said = (row: AgentApp) => { const { tone, text, note, action } = appStatus(row, "win32"); return [tone, text, note, action?.kind]; };
+  assert.deepEqual(said(app("claude", "signed-out", claude)), ["warn", "Comes with the Claude app, version 2.1.340, not signed in", "The Claude app keeps its own sign-in, so sign in here once.", "sign-in"]);
+  assert.deepEqual(said(app("claude", "signed-in", claude)), ["ready", "Comes with the Claude app, version 2.1.340, signed in", undefined, undefined]);
+  assert.deepEqual(said(app("codex", "signed-out", codex)), ["warn", "Comes with the ChatGPT app, version 0.180.0, not signed in", undefined, "sign-in"]);
+  assert.deepEqual(said(app("codex", "signed-in", codex)), ["ready", "Comes with the ChatGPT app, version 0.180.0, signed in", undefined, undefined]);
+});
+
 test("only Cotal's own Hermes row speaks of uv", () => {
   const hermes = app("hermes", "installed", { title: "Hermes", version: "0.9.1", missing: ["uv"] });
   assert.equal(appStatus(hermes, "linux").text, "uv is installed, version 0.9.1");

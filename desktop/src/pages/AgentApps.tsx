@@ -36,7 +36,7 @@ export function AgentApps() {
         <h1 id="apps-title" tabIndex={-1} className="font-display text-title font-bold">Agent apps</h1>
         {check?.state === "failed" || !check ? <Button id="check-apps" size="sm" variant="outline" onClick={() => void app.apps.check()}>Check again</Button> : null}
       </header>
-      <p className="mt-2 max-w-[60ch] text-muted-foreground">Your spaces run agents in these command-line apps. Cotal doesn't use the Claude and ChatGPT desktop apps yet.</p>
+      <p className="mt-2 max-w-[60ch] text-muted-foreground">Your spaces run agents in these apps. If you have the Claude or ChatGPT desktop app, Cotal can use the Claude Code or Codex that comes with it.</p>
       {check && <Group label="Checking"><Row name="Agent apps" title="Looking at this computer" operation={check} /></Group>}
       {notice && (
         <div className="mt-5 rounded-xl border bg-card px-4 py-3">

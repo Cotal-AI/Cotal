@@ -248,6 +248,8 @@
  *      sign_in_failed_itself page_offered=1 reply=OPERATION_FAILED:undefined says="The agent app operation could not finish."
  *  T3: it is finished in time. COUNT sign_in_finished page_offered=1 reply=signed-in says=undefined
  *  They add one check each, and the exact short address and its near misses add 16, bringing the Linux total from 276 to 295.
+ *  Three cells give a computer the Claude desktop app and no `claude` on PATH. The row names the app and its copy's version, the
+ *  sign-in runs that copy, and an installed Claude Code is used instead of it. They add one check each.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
@@ -299,7 +301,7 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "touch", "rm",
 }
 
 interface Frame { v: number; event: string; ok?: boolean; name?: string; line?: string; result?: Record<string, unknown>; error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown } } }
-interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true }
+interface App { name: string; title: string; maker?: string; state: string; version?: string; desktopApp?: string; missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true }
 
 function isolated(name: string) {
   const dir = join(root, name);
@@ -2298,6 +2300,24 @@ async function standardCells() {
     check(replace.ok === false && replace.error?.native?.code === "CODEX_REPLACE_FAILED", `replacement is refused on ${process.platform}: ${JSON.stringify(replace)}`);
     const unknown = resultOf(await request(target, { op: "agent-app-install", name: "nonesuch" }));
     check(unknown.ok === false && unknown.error?.code === "TARGET_NOT_FOUND", JSON.stringify(unknown));
+  }
+  // Cell 6b: only the Claude desktop app is on this computer. Its own copy of Claude Code is listed, signed in and used.
+  {
+    const only = isolated("desktop-app");
+    const data = process.platform === "darwin" ? join(only.home, "Library", "Application Support", "Claude") : join(only.env.XDG_CONFIG_HOME!, "Claude");
+    const folder = join(data, "claude-code", "2.1.340", "0123456789ab");
+    const copy = join(folder, ...(process.platform === "darwin" ? ["claude.app", "Contents", "MacOS", "claude"] : ["claude"]));
+    mkdirSync(dirname(copy), { recursive: true });
+    writeFileSync(join(folder, ".verified"), "");
+    writeFileSync(copy, `#!/bin/sh\n${claudeStub.replace("9.8.7", "2.1.340").replace('touch "$HOME/.signed-in"', 'touch "$HOME/.signed-in" "$HOME/.signed-in-by-copy"')}\n`, { mode: 0o700 });
+    const seen = (row: App | undefined) => ({ state: row?.state, version: row?.version, desktopApp: row?.desktopApp, missing: row?.missing });
+    const listed = appsOf(await request(only, { op: "agent-apps" })).find(app => app.name === "claude");
+    assert.deepEqual(seen(listed), { state: "signed-out", version: "2.1.340", desktopApp: "Claude", missing: undefined }, "the row is the desktop app's copy"); checks++;
+    const signedIn = resultOf(await request(only, { op: "agent-app-sign-in", name: "claude" }));
+    check((signedIn.result?.app as App | undefined)?.state === "signed-in" && existsSync(join(only.home, ".signed-in-by-copy")), `the sign-in runs the desktop app's copy: ${JSON.stringify(signedIn)}`);
+    installer(only, "claude.ai", "claude", claudeStub);
+    const own = resultOf(await request(only, { op: "agent-app-install", name: "claude" }));
+    assert.deepEqual(seen(own.result?.app as App | undefined), { state: "signed-in", version: "9.8.7", desktopApp: undefined, missing: undefined }, `an installed Claude Code comes first: ${JSON.stringify(own)}`); checks++;
   }
   // Cell 7: when the app's process ends mid sign-in, the harness's process group ends with it.
   {

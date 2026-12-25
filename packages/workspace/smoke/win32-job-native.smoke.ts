@@ -91,6 +91,14 @@ try {
     { encoding: "utf8", env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:COTAL_|PSModulePath$)/i.test(key))) })) as [string, string];
   check("J18 the stored PATH is what Windows' own reader answers, the computer's and this account's",
     (stored.machine?.length ?? 0) > 0 && (stored.machine ?? "") === asked[0] && (stored.user ?? "") === asked[1], { computer: [stored.machine?.length, asked[0].length], account: [stored.user?.length, asked[1].length] });
+  // Any app installed for this account will do. PowerShell names one, with its folder.
+  const [family, named] = JSON.parse(execFileSync(join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+    "$ErrorActionPreference = 'Stop'; $p = Get-AppxPackage | Where-Object { -not $_.IsFramework -and -not $_.IsResourcePackage -and $_.InstallLocation } | Group-Object PackageFamilyName | Where-Object Count -eq 1 | Select-Object -First 1; ConvertTo-Json @($p.Group[0].PackageFamilyName, $p.Group[0].InstallLocation)"],
+    { encoding: "utf8", env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:COTAL_|PSModulePath$)/i.test(key))) })) as [string, string];
+  const folders = win32ProcessBinding().packageFolders(family);
+  check("J19 a packaged app's folder is the one Windows names, and a family that is not installed has none",
+    folders.length === 1 && folders[0]!.toLowerCase() === named.toLowerCase() && win32ProcessBinding().packageFolders("Cotal.NotInstalled_cw5n1h2txyewy").length === 0, { family, folders: folders.length, named: named.length });
+  assert.throws(() => win32ProcessBinding().packageFolders("x"), /needs a package family name/);
   check("J2 a job reader before any launch refuses", (await one.call("jobProcesses")).error === "this process holds no launched job");
   const missing = await one.call("launch", { ...launchOptions(join(root, "absent", "one.log")) });
   check("J3 a launch whose log cannot be opened fails and holds no job", missing.error?.startsWith("CreateFileW(log) failed") === true && (await one.call("rootExit")).error === "this process holds no launched job", missing);

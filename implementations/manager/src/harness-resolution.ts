@@ -1,7 +1,7 @@
 import { delimiter, resolve } from "node:path";
 import { catalogChoiceRefusal, connectorServers, readModelCatalog, spawnEnvAllow } from "@cotal-ai/core";
 import type { CommandInput, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
-import { preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
+import { desktopAppProgram, preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
 import { resolveExecutionConnector, type ExecutionConnector } from "./execution-connector.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -44,22 +44,26 @@ function recordedOnPath(bin: string, recorded: string | undefined, env: NodeJS.P
  *  whether another copy is now on PATH so the refusal can tell the operator to restart this manager
  *  instead of restoring a missing program. The refusal sentence is built only here, so boot, status
  *  and launch checks never word it apart. `notInstalled` is set when every reason is a program no
- *  copy of which is on PATH, so a reader can tell that case apart without matching the sentence. */
+ *  copy of which is on PATH, so a reader can tell that case apart without matching the sentence.
+ *
+ *  A connector's own command that is not on PATH is looked for in its maker's desktop app. `unpinned` names every command whose
+ *  program may change between two launches: that copy, which the desktop app replaces when it updates, and the Codex that Cotal
+ *  recorded on Windows. The caller never records a path for those, so each launch takes the current one. */
 export function resolveHarness(
   name: string,
   requires: readonly string[],
   recorded?: Readonly<Record<string, string>>,
   env: NodeJS.ProcessEnv = process.env,
-): { binaries: Record<string, string>; reason?: string; notInstalled?: true; selectedCodex?: true } {
+): { binaries: Record<string, string>; reason?: string; notInstalled?: true; unpinned?: readonly string[] } {
   const binaries: Record<string, string> = {};
   const missing: string[] = [];
-  const unpinned: string[] = [];
+  const gone: string[] = [];
   const moved: string[] = [];
-  let selectedCodex = false;
+  const unpinned: string[] = [];
   for (const bin of requires) {
     const codex = name === "codex" && bin === "codex" ? preferredWindowsCodex(env) : undefined;
     if (codex) {
-      selectedCodex = true;
+      unpinned.push(bin);
       const selected = resolveOnPath(codex, env);
       if (selected) binaries[bin] = selected;
       else missing.push(codex);
@@ -70,23 +74,27 @@ export function resolveHarness(
       if (recordedOnPath(bin, pinned, env)) {
         binaries[bin] = pinned;
       } else {
-        const current = resolveOnPath(bin, env);
+        const current = resolveOnPath(bin, env) ?? (name === bin ? desktopAppProgram(bin, env)?.executable : undefined);
         if (current)
           moved.push(`${name} harness needs pinned ${bin} (${pinned}) on PATH - found ${current} instead (restart this Manager to use it)`);
-        else unpinned.push(`${bin} (${pinned})`);
+        else gone.push(`${bin} (${pinned})`);
       }
       continue;
     }
     const path = resolveOnPath(bin, env);
+    const copy = path || name !== bin ? undefined : desktopAppProgram(bin, env)?.executable;
     if (path) binaries[bin] = path;
-    else missing.push(bin);
+    else if (copy) {
+      binaries[bin] = copy;
+      unpinned.push(bin);
+    } else missing.push(bin);
   }
   const reasons = [
     ...moved,
-    ...(unpinned.length ? [`${name} harness needs pinned ${unpinned.join(", ")} on PATH - not found (no fallback to another copy on PATH)`] : []),
+    ...(gone.length ? [`${name} harness needs pinned ${gone.join(", ")} on PATH - not found (no fallback to another copy on PATH)`] : []),
     ...(missing.length ? [`${name} harness needs ${missing.join(", ")} on PATH - not found`] : []),
   ];
-  if (!reasons.length) return { binaries, ...(selectedCodex ? { selectedCodex: true } : {}) };
+  if (!reasons.length) return { binaries, ...(unpinned.length ? { unpinned } : {}) };
   return { binaries: {}, reason: reasons.join("; "), ...(moved.length ? {} : { notInstalled: true as const }) };
 }
 

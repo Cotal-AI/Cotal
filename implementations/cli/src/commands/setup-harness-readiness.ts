@@ -1,5 +1,5 @@
 import type { ConnectorSetupProvider } from "@cotal-ai/core";
-import { preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
+import { findAgentProgram } from "@cotal-ai/workspace";
 import type { SetupConnectorCandidate } from "./setup.js";
 
 /** Provider-owned readiness or the declared executable check. An unavailable harness is skipped;
@@ -7,7 +7,7 @@ import type { SetupConnectorCandidate } from "./setup.js";
 export function setupProviderAvailable(provider: Pick<ConnectorSetupProvider, "requires" | "available">, resolvedPath?: string): boolean {
   if (provider.available) return provider.available(resolvedPath);
   const env = resolvedPath === undefined ? process.env : { ...process.env, PATH: resolvedPath };
-  return (provider.requires ?? []).every(command => !!resolveOnPath(command === "codex" ? preferredWindowsCodex() ?? command : command, env));
+  return (provider.requires ?? []).every(command => !!findAgentProgram(command, env));
 }
 
 export function setupHarnessRemedy(candidate: SetupConnectorCandidate): string {

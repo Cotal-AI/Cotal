@@ -7,6 +7,7 @@ export * from "./agent-secrets.js";
 export * from "./agent-health.js";
 export * from "./bin-path.js";
 export * from "./codex-selection.js";
+export { agentProgramInput, desktopAppProgram, findAgentProgram, type AgentDesktopApp, type AgentProgram } from "./desktop-app-programs.js";
 export * from "./cloud-login.js";
 export * from "./colors.js";
 export * from "./connect.js";

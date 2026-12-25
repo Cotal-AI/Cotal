@@ -9,14 +9,14 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import { DEV_OWNER, epCall, isReachable, mintLifecycleUid, newIdentity, registry, type Connector, type ConnectorSetupProvider, type LaunchOpts } from "@cotal-ai/core";
 import { connect } from "@nats-io/transport-node";
 import { MANAGER_CONTRACTS, type ManagerStatus } from "../src/manager-service-contract.js";
-import { connectorMetadataStale, extensionsDir, saveExtensionsManifest, trustProject } from "@cotal-ai/workspace";
+import { connectorMetadataStale, extensionsDir, loadExtensionsManifest, saveExtensionsManifest, trustProject } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { armManagerServiceObserver } from "../src/service-child.js";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -301,6 +301,77 @@ try {
     available: rows.filter((r) => r.state === "available").length,
     unavailable: rows.filter((r) => r.state === "unavailable").length,
   });
+
+  {
+    // Claude Code that only Claude's desktop app brings. The app replaces its copy when it updates, so no path of it may be kept.
+    const manifest = loadExtensionsManifest();
+    const kept = { HOME: process.env.HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
+    const home = join(root, "claude-app-home"), ownBin = join(root, "claude-own-bin");
+    const data = process.platform === "win32" ? join(home, "Claude-Data")
+      : process.platform === "darwin" ? join(home, "Library", "Application Support", "Claude") : join(configHome, "Claude");
+    const program = (path: string) => {
+      mkdirSync(join(path, ".."), { recursive: true });
+      if (process.platform === "win32") copyFileSync(process.execPath, path);
+      else writeFileSync(path, script, { mode: 0o700 });
+      return path;
+    };
+    const copy = (version: string) => {
+      const folder = join(data, "claude-code", version, "0123456789ab");
+      const path = program(join(folder, ...(process.platform === "win32" ? ["claude.exe"] : process.platform === "darwin" ? ["claude.app", "Contents", "MacOS", "claude"] : ["claude"])));
+      writeFileSync(join(folder, ".verified"), "");
+      return path;
+    };
+    mkdirSync(ownBin);
+    writeFileSync(join(workspaceRoot, ".cotal", "agents", "claude-probe.md"), "---\nname: claude-probe\nagent: claude\n---\n");
+    saveExtensionsManifest({ extensions: [{
+      pkg: "@fixture/desktop-app-connector", version: "1.0.0", spec: ".", provides: [{ kind: "connector", name: "claude" }], commands: [],
+      connectors: [{ name: "claude", requires: ["claude"], eventPlane: false }],
+    }] });
+    let listed: string | undefined;
+    registry.register({
+      // The stand-in program never joins, so what a launch ran is read here and not its reply.
+      kind: "connector", name: "claude", requires: ["claude"], readinessTimeoutMs: 200,
+      listModels: (opts) => { listed = opts?.resolvedBinaries?.claude; return { models: [] }; },
+      buildLaunch: (opts) => ({ command: opts.resolvedBinaries?.claude ?? "claude", args: [] }),
+    } satisfies Connector);
+    process.env.HOME = process.env.LOCALAPPDATA = home;
+    process.env.PATH = ownBin;
+    const first = copy("2.1.340");
+    const desktop = new Manager({ space: "desktop-app-program", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
+    const D = instrumentManager(desktop, "none: each agent stays up");
+    const run = async () => {
+      D.stats.lastCommand = "";
+      const result = await desktop.startAgent({ name: "claude-probe", agent: "claude", events: false });
+      return { ok: result.ok, error: result.error, command: D.stats.lastCommand };
+    };
+    const status = () => D.view.managerStatusData().connectors.find((r) => r.agent === "claude");
+    try {
+      await desktop.start();
+      check("an application that only its maker's desktop app brings is available at boot", status()?.state === "available" && status()?.binaries.claude === first, status());
+      const started = await run();
+      check("a launch runs the copy inside the desktop app", started.command === first, started);
+      await (desktop as unknown as { opModels(args: Record<string, unknown>): Promise<unknown> }).opModels({ agent: "claude" });
+      check("the model catalog reads that same copy", listed === first, listed);
+      rmSync(join(data, "claude-code", "2.1.340"), { recursive: true });
+      const second = copy("2.1.341");
+      const updated = await run();
+      check("after the desktop app replaced its copy, the next launch runs the new one without a restart", updated.command === second && status()?.binaries.claude === second, updated);
+      const own = program(join(ownBin, process.platform === "win32" ? "claude.exe" : "claude"));
+      const installedLater = await run();
+      check("an installed command comes before the desktop app's copy", installedLater.command === own, installedLater);
+      rmSync(own);
+      const gone = await run();
+      check("an installed command that is gone is refused, not swapped for the desktop app's copy",
+        gone.ok === false && gone.command === "" && gone.error === `claude harness needs pinned claude (${own}) on PATH - found ${second} instead (restart this Manager to use it)`, gone);
+      rmSync(join(data, "claude-code"), { recursive: true });
+      const absent = await run();
+      check("a computer with neither says that the command is missing", absent.ok === false && status()?.state === "unavailable" && status()?.reason?.includes("not found") === true, { absent, status: status() });
+    } finally {
+      await desktop.stop({ withAgents: true });
+      saveExtensionsManifest(manifest);
+      for (const [key, value] of Object.entries(kept)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
 
   {
     const space = "uninstall-recheck";
@@ -1406,5 +1477,5 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-if (pass !== 60) throw new Error(`expected 60 checks, ran ${pass}`);
+if (pass !== 67) throw new Error(`expected 67 checks, ran ${pass}`);
 console.log(`\n${pass} checks passed`);
