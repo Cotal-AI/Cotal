@@ -1,7 +1,7 @@
 /** @module index */
-import "./process-rows.js";
+import { baseProcesses } from "./process-rows.js";
 import "./service-unit.js";
-import { registry, type Command } from "@cotal-ai/core";
+import { registry, type Command, type Extension } from "@cotal-ai/core";
 import {
   CommandFailure, credentialMintFlags, jsonFlag, plainFlag, presentationOf, spaceFlag, targetFlags, validateCredentialMintArguments, validateCredentialRevokeArguments,
   type CredentialAction,
@@ -848,7 +848,10 @@ const baseCommands: Command[] = [
 
 const credentialMintAction: CredentialAction = { kind: "credential-action", name: "mint", validate: validateCredentialMintArguments, run: mint };
 const credentialRevokeAction: CredentialAction = { kind: "credential-action", name: "revoke-credential", validate: validateCredentialRevokeArguments, run: revokeCredential };
-registry.register(...baseCommands, credentialMintAction, credentialRevokeAction);
+// The binary can load `repeated.ts` first and this module later. The entries registered then are these same
+// objects and stay as they are. One batch holds all others, so a refused name leaves none of them behind.
+const registered = new Set<Extension>(registry.all());
+registry.register(...[...baseCommands, ...baseProcesses, credentialMintAction, credentialRevokeAction].filter((entry) => !registered.has(entry)));
 registerConversationSignOut();
 
 export { runCli } from "./command.js";

@@ -70,7 +70,8 @@ registry.provide({ provides: commands("run", "r"), load: async () => {
 
 // The commands an agent or a script repeats. Each reads or writes one space through the auth
 // provider. Its refusals say which daemons the space has, so it also needs the process rows of all
-// three daemon packages, which import the module that runs a daemon only when it runs.
+// three daemon packages, which import the module that runs a daemon only when it runs. `runCli` completes
+// the surface before it overlays an extension's command whose name a built-in may hold.
 const repeated = ["who", "ps", "send", "history", "h", "whoami", "stop", "input"];
 registry.provide({ provides: commands(...repeated), load: async () => {
   await import("@cotal-ai/cli/repeated");
@@ -87,9 +88,9 @@ registry.provide({ provides: commands("ext", "x"), load: importing("cli") });
 
 // The dispatch module reads the command word as `runCli` will, and loads no command. A word a
 // provider declares imports that provider's surfaces; any other word imports them all.
-const { commandWord, completeFileWrites, extensionAddsCommand, runCli, stdoutError } = await import("@cotal-ai/cli/dispatch");
+const { commandWord, completeFileWrites, runCli, stdoutError } = await import("@cotal-ai/cli/dispatch");
 const argv = process.argv.slice(2);
-const lazyExt = ["ext", "x"].includes(commandWord(argv) ?? "");
+const completes = ["ext", "x", ...repeated].includes(commandWord(argv) ?? "");
 const { readFileSync } = await import("node:fs");
 const currentVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
 const { installUpdateNotice } = await import("./update-notice.js");
@@ -108,12 +109,11 @@ const desktopBridge = argv.length === 2 && argv[0] === "daemon" && argv[1] === "
 // The bundled reference must open even when the extension inventory needs repair.
 await runCli(registry, argv, {
   extensions: !desktopBridge && commandWord(argv) !== "docs",
-  ...(lazyExt ? { completeSurface: importing(...(Object.keys(surfaces) as Surface[]).filter((name) => name !== "cli")) } : {}),
+  ...(completes ? { completeSurface: importing(...(Object.keys(surfaces) as Surface[])) } : {}),
   async prepare(word, help) {
     // Keep the recovery message available even when a command surface cannot load.
     if (word !== undefined && !help) installUpdateNotice(argv, currentVersion);
-    const partial = word !== undefined && registry.provides("command", word) && !(repeated.includes(word) && await extensionAddsCommand());
-    if (partial) await registry.load("command", word);
+    if (word !== undefined && registry.provides("command", word)) await registry.load("command", word);
     else await importing(...(Object.keys(surfaces) as Surface[]))();
     if (word === "update") await import("./daemon/update-entry.js");
     if (word === "logout" && !help) await import("./daemon/logout-entry.js");

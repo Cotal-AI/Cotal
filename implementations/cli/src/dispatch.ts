@@ -8,18 +8,6 @@ import { asksForHelp, leadingInvocation } from "./lib/leading-flags.js";
 export { commandWord } from "./lib/leading-flags.js";
 export { completeFileWrites, ownStdoutErrors, stdoutError } from "./lib/stdout-owner.js";
 
-/** Whether an installed extension has a command no built-in extension ships. Every start warns about one
- *  that has the name of a built-in command, and only the whole surface knows all of those names. An
- *  unfinished install, which the dispatcher completes later, and an unreadable inventory count as yes. */
-export async function extensionAddsCommand(): Promise<boolean> {
-  const { isSeededCommand, loadExtensionsManifest } = await import("@cotal-ai/workspace");
-  const { extensionPromotionPending } = await import("./lib/extension-stage.js");
-  try {
-    return extensionPromotionPending() || loadExtensionsManifest().extensions.some((entry) =>
-      entry.commands.some((command) => [command.name, ...(command.aliases ?? [])].some((word) => !isSeededCommand(word))));
-  } catch { return true; }
-}
-
 interface DispatchOptions extends RunCliOptions {
   /** @internal Lets the binary install its notice and load only the selected command surfaces. */
   prepare?: (command: string | undefined, help: boolean) => Promise<void>;
