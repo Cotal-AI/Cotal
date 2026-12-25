@@ -51,7 +51,8 @@
  */
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -60,6 +61,7 @@ import { mkSecretDir } from "@cotal-ai/core";
 import type { DaemonPaths } from "../daemon/endpoint.js";
 import { assertScheduledEntry, installationOwner, reconcileInstalledSystemdOomPolicy, repairMissingInstalledProgram, renderDaemonUnit, planUninstall, refreshedDaemonPath, type NativeResult, type NativeRun, type UnitReceipt } from "../daemon/install.js";
 import { recordedServiceProgram } from "../daemon/install-identity.js";
+import { processBirth } from "../daemon/lifetime.js";
 import { serviceApplicationPath } from "../daemon/desktop-path.js";
 import { upgradedSystemdOomPolicy } from "../daemon/install-linux-repair.js";
 import { nativeRun } from "../daemon/install-native-run.js";
@@ -102,6 +104,10 @@ const restartSource = readFileSync(new URL("../daemon/install.ts", import.meta.u
 check("source inspection: production restart retains its pinned socket until finally recovery completes", !restartSource.split("} finally { clearInterval(heartbeat)")[0]!.includes("socket.destroy()") && restartSource.includes("socket?.destroy(); exclusion?.release();"));
 const code = (fn: () => unknown): string => {
   try { fn(); return "none"; } catch (e) { return e instanceof CommandFailure ? e.code : `throw:${(e as Error).message}`; }
+};
+/** How a failure ended: refused before any change, or unknown. */
+const outcomeOf = (fn: () => unknown): string => {
+  try { fn(); return "done"; } catch (e) { return e instanceof CommandFailure ? e.outcome : `throw:${(e as Error).message}`; }
 };
 /** The refusal's native cause, for refusals that name one (TRANSIENT_LOCATION); `code` keeps the envelope code. */
 const nativeCode = (fn: () => unknown): string => {
@@ -310,19 +316,28 @@ try {
     check("plan states restart and start from the bytes", plan.restart === "KeepAlive=true" && plan.wantedBy === `login to gui/${uid} (RunAtLoad=true)`, plan);
     check("plan logs into the daemon's state", plan.bytes.toString().includes(`<key>StandardErrorPath</key><string>${join(state, "daemon.log")}</string>`));
     check("LaunchAgent plist appends per-user connector installer folders after caller PATH", plan.bytes.toString().includes(`<key>PATH</key><string>/usr/bin:/bin:${join(home, ".local/bin")}:${join(home, ".opencode/bin")}:${join(home, ".pi/agent/bin")}</string>`), plan.bytes.toString());
+    // `argv` names a separate daemon home, and these plans are for the default one.
+    const ownArgv = argv.slice(0, -2), ownLoaded = loadedArgv.slice(0, -2), separateJob = observedJob;
     printStatus = 0;
-    check("a loaded job of Cotal's own with no record and no plist is one to take over", service.plan(paths, undefined, argv, () => "/bin").leftover === "other");
+    check("a job of Cotal's own for another daemon home refuses CONFLICT", code(() => service.plan(paths, undefined, argv, () => "/bin")) === "CONFLICT");
+    observedJob = { state: "loaded", job: { label, program: node, programArguments: ownLoaded } };
+    check("a loaded job of Cotal's own with no record and no plist is one to take over", service.plan(paths, undefined, argv, () => "/bin").leftover?.same === false);
     const cotalJob = observedJob;
     for (const foreign of [
       { state: "loaded" as const, job: { label, program: "/foreign", programArguments: ["/foreign", "daemon", "serve"] } },
-      { state: "loaded" as const, job: { label: "ai.cotal.other", program: node, programArguments: loadedArgv } },
+      { state: "loaded" as const, job: { label: "ai.cotal.other", program: node, programArguments: ownLoaded } },
       { state: "loaded" as const, job: { label, program: node } },
+      { state: "loaded" as const, job: { label, program: "/foreign", programArguments: ownLoaded } },
+      { state: "loaded" as const, job: { label, program: node, programArguments: [...ownLoaded, "--daemon-home", "/other"] } },
+      { state: "loaded" as const, job: { label, program: node, programArguments: [...ownLoaded, "--verbose"] } },
+      { state: "loaded" as const, job: { label, program: node, programArguments: [node, "/foreign/cotal.js", ...ownArgv.slice(3)] } },
+      { state: "loaded" as const, job: { label, program: node, programArguments: [node, "script.js", ...ownLoaded.slice(2)] } },
       { state: "unavailable" as const, reason: "fixture" },
     ]) {
       observedJob = foreign;
       check("a loaded label that is not proven to run Cotal's service refuses CONFLICT", code(() => service.plan(paths, undefined, argv, () => "/bin")) === "CONFLICT", foreign);
     }
-    observedJob = cotalJob;
+    observedJob = separateJob;
     printStatus = 125;
     check("a domain that does not answer refuses TARGET_UNAVAILABLE", code(() => service.plan(paths, undefined, argv, () => "/bin")) === "TARGET_UNAVAILABLE");
     printStatus = 113;
@@ -343,8 +358,12 @@ try {
 
     const receipt: UnitReceipt = { v: 1, mechanism: "launchd-agent", unit: label, unitPath: plist, unitSha256: plan.sha256, installedAt: "t" };
     {
-      const again = (args = argv) => (left: typeof service) => left.plan(paths, undefined, args, () => serviceApplicationPath("/usr/bin:/bin", "darwin", home));
-      check("this install's own plist with no record gets its record back", again()(service).leftover === "same");
+      const again = (args = ownArgv) => (left: typeof service) => left.plan(paths, undefined, args, () => serviceApplicationPath("/usr/bin:/bin", "darwin", home));
+      check("a plist for another daemon home refuses CONFLICT", code(() => again()(service)) === "CONFLICT" && existsSync(plist));
+      rmSync(plist);
+      const own = again()(service), ownReceipt = { ...receipt, unitSha256: own.sha256 };
+      service.publish(own);
+      check("this install's own plist with no record gets its record back", again()(service).leftover?.same === true);
       let up = true, enabled = true;
       const lost = recorder((c) => {
         if (c.args[0] === "bootout") up = false;
@@ -354,23 +373,83 @@ try {
       });
       const left = launchAgentService(lost.run, () => cotalJob);
       const steps = () => lost.calls.map((c) => c.args[0]).filter((name) => !name!.startsWith("print")).join(" ");
-      check("so does the running job of that plist, which is not ended", again()(left).leftover === "same" && await takeOverLeftover(paths, left, again()(left), receipt) === true
-        && readReceipt(paths)?.unitSha256 === plan.sha256 && steps() === "kickstart", lost.calls);
+      check("so does the running job of that plist, which is not ended", again()(left).leftover?.same === true && await takeOverLeftover(paths, left, again()(left), ownReceipt) === true
+        && readReceipt(paths)?.unitSha256 === own.sha256 && steps() === "kickstart", lost.calls);
       rmSync(unitReceiptFile(paths));
       up = false; enabled = false; lost.calls.length = 0;
-      check("a job that was turned off is turned on and loaded", await takeOverLeftover(paths, left, again()(left), receipt) === true && steps().startsWith("enable bootstrap") && up && enabled, lost.calls);
+      check("a job that was turned off is turned on and loaded", await takeOverLeftover(paths, left, again()(left), ownReceipt) === true && steps().startsWith("enable bootstrap") && up && enabled, lost.calls);
       rmSync(unitReceiptFile(paths));
       const newer = ["/opt/cotal/2/bin/node", "/opt/cotal/2/lib/cotal.js", "daemon", "serve"];
       lost.calls.length = 0;
       const other = again(newer)(left);
-      check("another copy's plist is one to replace", other.leftover === "other" && steps() === "" && existsSync(plist), other);
-      check("replacing it boots its job out and removes its plist before the new one is written", await takeOverLeftover(paths, left, other, receipt) === false && steps() === "bootout" && !up && !existsSync(plist) && !readReceipt(paths), lost.calls);
+      check("another copy's plist is one to replace", other.leftover?.same === false && steps() === "" && existsSync(plist), other);
+      const foundPlist = readFileSync(plist, "utf8");
+      for (const [what, text] of [
+        ["for another daemon home", foundPlist.replace("<string>serve</string>", "<string>serve</string><string>--daemon-home</string><string>/other</string>")],
+        ["with a second program", foundPlist.replace("<key>RunAtLoad</key>", "<key>Program</key><string>/foreign</string><key>RunAtLoad</key>")],
+        ["with other arguments", foundPlist.replace("daemon-cwd.js", "other.js")],
+      ] as const) {
+        writeFileSync(plist, text);
+        check(`a plist ${what} refuses CONFLICT and stays, although the job is Cotal's`, text !== foundPlist && code(() => again()(left)) === "CONFLICT" && readFileSync(plist, "utf8") === text);
+      }
+      writeFileSync(plist, foundPlist);
+      if (process.platform === "linux") {
+        // A stand-in for a service that runs without a record. The checks of who answers are the real ones of this OS.
+        mkdirSync(paths.dir!, { mode: 0o700 });
+        writeFileSync(paths.lock, `${JSON.stringify({ v: 1, pid: process.pid, start: processBirth(process.pid), startedAt: "t" })}\n`, { mode: 0o600 });
+        const says = { agents: [] as unknown[] | undefined, managers: [] as unknown[], holds: true }, during: boolean[] = [];
+        let held = false;
+        const answering = createServer((socket) => socket.on("error", () => {}).on("data", (chunk) => {
+          const { id, op } = JSON.parse(chunk.toString()) as { id: string; op: string };
+          if (op === "service-hold-admission" && says.holds) { held = true; socket.once("close", () => { held = false; }); }
+          socket.write(`${JSON.stringify(op === "service-hold-admission" && !says.holds ? { v: 1, id, ok: false, error: { code: "UNSUPPORTED", message: "unknown operation" } }
+            : { v: 1, id, ok: true, result: { state: "ready", protocol: 1, version: "0.1.0", pid: process.pid, startedAt: "t", uptimeMs: 1, managers: says.managers, agents: says.agents } })}\n`);
+        }));
+        await new Promise<void>((resolve) => answering.listen(paths.socket, resolve));
+        chmodSync(paths.socket, 0o600);
+        const watched = launchAgentService((file, args, env, timeoutMs) => { if (args[0] === "bootout") during.push(held); return lost.run(file, args, env, timeoutMs); }, () => cotalJob);
+        const ada = { name: "ada", state: "running" }, read = (space: string, ...agents: unknown[]) => ({ space, state: "read", agents });
+        for (const [what, now] of [
+          ["an agent that runs", { agents: [read("one", ada)] }], ["an agent that runs and a space it can't read", { agents: [read("one", ada), { space: "two", state: "unreadable" }] }],
+          ["a space it can't read", { agents: [read("one"), { space: "two", state: "unreadable" }] }], ["an agent host that is starting", { agents: [read("one")], managers: [{ space: "one", state: "starting" }] }],
+          ["an agent host whose agents it leaves out", { managers: [{ space: "one", state: "answering" }] }], ["no list of agents", { agents: undefined }],
+          ["no way to keep new agents out", { holds: false }],
+        ] as const) {
+          Object.assign(says, { agents: [], managers: [], holds: true }, now);
+          const refused = await takeOverLeftover(paths, watched, other, ownReceipt).then(() => undefined, (error: unknown) => error as CommandFailure);
+          check(`a running service with ${what} is not replaced`, refused?.code === "CONFLICT" && refused.native?.code === "LEFTOVER_IN_USE" && steps() === "" && existsSync(plist) && !readReceipt(paths), { refused: refused?.message, steps: steps() });
+        }
+        Object.assign(says, { agents: [read("one", { name: "bob", state: "exited" })], managers: [{ space: "one", state: "answering" }, { space: "two", state: "stopped" }], holds: true });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const free = !held;
+        check("a running service that lists no running agent is ended while it keeps new ones out", await takeOverLeftover(paths, watched, other, ownReceipt) === false && free && JSON.stringify(during) === "[true]" && !up && !existsSync(plist), { during, free, calls: lost.calls });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        check("and they may start again afterwards", !held);
+        await new Promise<void>((resolve) => answering.close(() => resolve()));
+        rmSync(paths.dir!, { recursive: true, force: true }); rmSync(paths.lock, { force: true });
+        writeFileSync(plist, foundPlist, { mode: 0o600 }); up = true; lost.calls.length = 0;
+      }
+      appendFileSync(plist, "\n");
+      check("a plist that changed after it was read stays, and so does its job", await takeOverLeftover(paths, left, other, ownReceipt).then(() => "none", (error: CommandFailure) => error.code) === "CONFLICT" && steps() === "" && existsSync(plist), lost.calls);
+      writeFileSync(plist, foundPlist);
+      writeReceipt(paths, ownReceipt);
+      check("a service that was recorded in the meantime stays", await takeOverLeftover(paths, left, other, ownReceipt).then(() => "none", (error: CommandFailure) => error.code) === "CONFLICT" && steps() === "" && existsSync(plist), lost.calls);
+      rmSync(unitReceiptFile(paths));
+      let answers = true;
+      const falling = launchAgentService((file, args, env, timeoutMs) => {
+        const out = lost.run(file, args, env, timeoutMs);
+        if (args[0] === "bootout") answers = false;
+        return args[0] === "print" && !answers ? { ...out, status: 125 } : out;
+      }, () => cotalJob);
+      check("a launchd that stops answering once the job was ended leaves an unknown outcome and the plist", outcomeOf(() => falling.removeLeftover(other, undefined)) === "unknown" && steps() === "bootout" && existsSync(plist), lost.calls);
+      up = true; lost.calls.length = 0;
+      check("replacing it boots its job out and removes its plist before the new one is written", await takeOverLeftover(paths, left, other, ownReceipt) === false && steps() === "bootout" && !up && !existsSync(plist) && !readReceipt(paths), lost.calls);
       left.publish(other);
       check("the new plist is then created", sha(readFileSync(plist)) === other.sha256);
       rmSync(plist);
       up = true; lost.calls.length = 0;
       const foreignNow = launchAgentService(lost.run, () => ({ state: "loaded", job: { label, program: "/foreign", programArguments: ["/foreign"] } }));
-      check("a job that stopped being Cotal's is not booted out", code(() => foreignNow.removeLeftover(other)) === "CONFLICT" && steps() === "", lost.calls);
+      check("a job that stopped being Cotal's is not booted out", code(() => foreignNow.removeLeftover(other, undefined)) === "CONFLICT" && steps() === "", lost.calls);
       writeFileSync(plist, plan.bytes, { mode: 0o600 });
       printStatus = 113;
     }
@@ -941,7 +1020,7 @@ try {
     const name = `cotal-daemon-${sid}`;
     const state = join(root, "win-state");
     mkdirSync(state, { mode: 0o700 });
-    const paths: DaemonPaths = { dir: join(root, "wrun"), socket: join(root, "wrun", "s"), state, lock: join(state, "daemon.lock") };
+    const paths: DaemonPaths = { dir: join(root, "wrun"), socket: process.platform === "win32" ? `\\\\.\\pipe\\cotal-smoke-absent-${process.pid}` : join(root, "wrun", "s"), state, lock: join(state, "daemon.lock") };
     const posixArgv = ["/opt/node", "/opt/cotal.js", "daemon", "serve"];
     let task: Record<string, unknown> = { present: false };
     // The working directory the adapter writes is the home it reads, which Windows takes from USERPROFILE.
@@ -999,17 +1078,29 @@ try {
     // As found on a real computer: the task is still registered, and the folder it points into was deleted.
     const gone = { present: true, ...security, state: "Ready", actions: 1, execute: "C:\\Users\\a b\\AppData\\Local\\Cotal\\cotal-desktop.exe", arguments: "--daemon" };
     const npmCopy = { ...gone, execute: "C:\\Program Files\\nodejs\\node.exe", arguments: '--max-semi-space-size=1 "C:\\Program Files\\npm\\cotal-ai\\dist\\daemon-native.js" daemon serve' };
-    for (const [found, left] of [["the app's", gone], ["a command-line copy's", npmCopy], ["a separate daemon home's", { ...npmCopy, arguments: `${npmCopy.arguments} --daemon-home "C:\\a b"` }]] as const) {
+    const elsewhere = "C:\\a b\\", separate = { ...npmCopy, arguments: `${npmCopy.arguments} --daemon-home "C:\\a b\\\\"` };
+    for (const [found, left, daemonHome] of [["the app's", gone, undefined], ["a command-line copy's", npmCopy, undefined], ["a separate daemon home's", separate, elsewhere]] as const) {
       task = left;
-      check(`${found} task with no record is one to take over`, service.plan(paths, undefined, posixArgv, () => "").leftover === "other", left);
+      check(`${found} task with no record is one to take over`, service.plan(paths, daemonHome, posixArgv, () => "").leftover?.same === false, left);
+      check("and never for another daemon home", code(() => service.plan(paths, daemonHome === undefined ? elsewhere : undefined, posixArgv, () => "")) === "CONFLICT", left);
     }
-    for (const changed of [{ userId: "S-1-5-18" }, { logonType: 5 }, { runLevel: 1 }, { actions: 2 }, { arguments: "--uninstall" }, { arguments: "--daemonize" }, { execute: "C:\\other.exe" }]) {
+    for (const changed of [{ userId: "S-1-5-18" }, { logonType: 5 }, { runLevel: 1 }, { actions: 2 }, { arguments: "--uninstall" }, { arguments: "--daemonize" }, { arguments: "--daemon --verbose" }, { arguments: "--daemon  " }, { arguments: '"--daemon' }, { execute: "C:\\other.exe" }, { execute: "cotal-desktop.exe" }, { workingDirectory: "" },
+      { ...npmCopy, arguments: `${npmCopy.arguments} --verbose` }, { ...npmCopy, arguments: npmCopy.arguments.replace("daemon-native.js", "other.js") }, { ...npmCopy, arguments: `script.js ${npmCopy.arguments}` }, { ...npmCopy, arguments: npmCopy.arguments.replace("C:\\Program Files\\npm\\cotal-ai\\dist\\", "") }]) {
       task = { ...gone, ...changed };
       check("a task of this name that does not run Cotal's service as this user refuses CONFLICT", code(() => service.plan(paths, undefined, posixArgv, () => "")) === "CONFLICT", changed);
     }
     writeFileSync(plan.unitPath, "foreign", { mode: 0o600 });
     task = gone;
     check("a definition that is not Cotal's refuses CONFLICT and is left unchanged", code(() => service.plan(paths, undefined, posixArgv, () => "")) === "CONFLICT" && readFileSync(plan.unitPath, "utf8") === "foreign");
+    const rendered = plan.bytes.subarray(2).toString("utf16le");
+    for (const [what, text] of [
+      ["for another user", rendered.replaceAll(sid, "S-1-5-18")], ["for two users", rendered.replace(sid, "S-1-5-18")], ["with a second action", rendered.replace("</Exec>", "</Exec><Exec><Command>C:\\other.exe</Command></Exec>")],
+      ["for another daemon home", rendered.replace("daemon serve", "daemon serve --daemon-home C:\\other")], ["with more rights", rendered.replace("LeastPrivilege", "HighestAvailable")], ["with another program", rendered.replace("daemon-native.js", "other.js")],
+    ] as const) {
+      const bytes = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]);
+      writeFileSync(plan.unitPath, bytes);
+      check(`a definition ${what} refuses CONFLICT and stays, although the task is Cotal's`, text !== rendered && code(() => service.plan(paths, undefined, posixArgv, () => "")) === "CONFLICT" && readFileSync(plan.unitPath).equals(bytes), text);
+    }
     rmSync(plan.unitPath);
     task = { present: false };
 
@@ -1017,8 +1108,8 @@ try {
     service.publish(plan);
     // Windows protects the file by ACL, not by mode bits, so only POSIX reads 0600 back.
     check("publish creates the definition with the planned digest", sha(readFileSync(plan.unitPath)) === plan.sha256 && (process.platform === "win32" || (lstatSync(plan.unitPath).mode & 0o777) === 0o600));
-    check("this install's own definition with no record gets its record back", service.plan(paths, undefined, posixArgv, () => "").leftover === "same");
-    check("another copy's definition is one to replace", service.plan(paths, undefined, ["/opt/2/node", "/opt/2/cotal.js", "daemon", "serve"], () => "").leftover === "other");
+    check("this install's own definition with no record gets its record back", service.plan(paths, undefined, posixArgv, () => "").leftover?.same === true);
+    check("another copy's definition is one to replace", service.plan(paths, undefined, ["/opt/2/node", "/opt/2/cotal.js", "daemon", "serve"], () => "").leftover?.same === false);
     service.register(plan);
     const schtasks = (calls: Call[]) => calls.filter((c) => c.file.endsWith("schtasks.exe")).map((c) => c.args.join(" ")).join(" | ");
     check("register runs /Create /XML then /Run", schtasks(r.calls) === `/Create /TN ${name} /XML ${plan.unitPath} | /Run /TN ${name}`, r.calls);
@@ -1041,7 +1132,18 @@ try {
       const ran = () => schtasks(live.calls).replaceAll(` /TN ${name}`, "");
       const planned = () => left.plan(paths, undefined, posixArgv, () => "");
       const other = planned();
-      check("a task that runs something else than this install's definition is one to replace", other.leftover === "other" && ran() === "", other);
+      check("a task that runs something else than this install's definition is one to replace", other.leftover?.same === false && ran() === "", other);
+      now = { ...now, ...npmCopy };
+      check("a task that another copy registered anew after it was read stays", await takeOverLeftover(paths, left, other, receipt).then(() => "none", (error: CommandFailure) => error.code) === "CONFLICT" && ran() === "" && existsSync(plan.unitPath), live.calls);
+      now = { ...gone, state: "Running", instances: 1 }; live.calls.length = 0;
+      let answers = true;
+      const falling = scheduledTaskService((file, args, env, timeoutMs) => {
+        const out = live.run(file, args, env, timeoutMs);
+        if (args[0] === "/Delete") answers = false;
+        return answers || !file.endsWith("powershell.exe") ? out : { ...out, stdout: "" };
+      });
+      check("a Task Scheduler that stops answering once the task was deleted leaves an unknown outcome and the definition", outcomeOf(() => falling.removeLeftover(other, undefined)) === "unknown" && ran().endsWith("/Delete /F") && existsSync(plan.unitPath), live.calls);
+      now = { ...gone, state: "Running", instances: 1 }; live.calls.length = 0;
       check("replacing it disables, ends and deletes it, and removes its definition", await takeOverLeftover(paths, left, other, receipt) === false
         && ran() === "/Change /DISABLE | /End | /Delete /F" && !existsSync(plan.unitPath) && !readReceipt(paths), live.calls);
       check("then nothing is left", planned().leftover === undefined);
@@ -1051,13 +1153,13 @@ try {
         && ran() === `/Create /XML ${plan.unitPath} | /Run` && readReceipt(paths)?.unitSha256 === plan.sha256, live.calls);
       rmSync(unitReceiptFile(paths));
       live.calls.length = 0;
-      check("its running task is not ended", planned().leftover === "same" && await takeOverLeftover(paths, left, planned(), receipt) === true && ran() === "", live.calls);
+      check("its running task is not ended", planned().leftover?.same === true && await takeOverLeftover(paths, left, planned(), receipt) === true && ran() === "", live.calls);
       rmSync(unitReceiptFile(paths));
       now = { ...own, state: "Disabled", enabled: false }; live.calls.length = 0;
       check("one that was turned off is turned on and started", await takeOverLeftover(paths, left, planned(), receipt) === true && ran() === "/Change /ENABLE | /Run", live.calls);
       rmSync(unitReceiptFile(paths));
       now = { ...gone, execute: "C:\\other.exe" }; live.calls.length = 0;
-      check("a task that stopped being Cotal's is not deleted", code(() => left.removeLeftover(other)) === "CONFLICT" && ran() === "" && existsSync(plan.unitPath), live.calls);
+      check("a task that stopped being Cotal's is not deleted", code(() => left.removeLeftover(other, undefined)) === "CONFLICT" && ran() === "" && existsSync(plan.unitPath), live.calls);
     }
     rmSync(plan.unitPath);
     const partial = { ...service, publish(next: typeof plan) { service.publish(next); throw new Error("interrupted after task publication"); } };

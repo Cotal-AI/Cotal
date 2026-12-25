@@ -25,8 +25,7 @@ import { darwinLaunchdJob, type DarwinLaunchdLookup } from "@cotal-ai/seat";
 import { CommandFailure, logicalExecutionEntry } from "@cotal-ai/workspace";
 import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
-import type { Leftover } from "./install-leftover.js";
-import { stopIncomplete } from "./install-native-run.js";
+import { leftoverChanged, removing, stopIncomplete } from "./install-native-run.js";
 
 const LAUNCHCTL = "/bin/launchctl";
 /** `launchctl print`'s exit status when the domain has no service with that label. */
@@ -169,24 +168,31 @@ function plistArguments(source: string): string[] | undefined {
   return array === undefined ? undefined : [...array.matchAll(/<string>([^<]*)<\/string>/g)].map((match) => decode(match[1]!));
 }
 
-/** Whether a job's arguments run Cotal's own service, whichever copy of Cotal wrote them. */
-function runsCotalService(argv: readonly string[] | undefined): boolean {
-  const daemon = argv?.indexOf("daemon") ?? -1;
-  return daemon >= 2 && argv![daemon + 1] === "serve" && argv!.slice(1, daemon).some((part) => /\/(?:daemon-cwd|cotal)\.[cm]?js$/.test(part));
+/** Whether a job's arguments are the ones `renderLaunchAgent` generates for this daemon home, whichever copy of Cotal they name. */
+function runsCotalService(argv: readonly string[] | undefined, daemonHome: string | undefined): boolean {
+  const serve = ["daemon", "serve", ...(daemonHome === undefined ? [] : ["--daemon-home", daemonHome])];
+  const lead = argv?.slice(0, -serve.length) ?? [], [bootstrap, working] = lead.slice(-2);
+  return argv !== undefined && lead.length >= 3 && JSON.stringify(argv.slice(lead.length)) === JSON.stringify(serve)
+    && isAbsolute(lead[0]!) && isAbsolute(bootstrap!) && basename(bootstrap!) === "daemon-cwd.js" && isAbsolute(working!)
+    && lead.slice(1, -2).every((flag) => /^--[A-Za-z][A-Za-z0-9-]*(?:=[^\s"]*)?$/.test(flag));
 }
 
+interface FoundAgent { readonly digest?: string; readonly argv?: readonly string[]; readonly loaded: boolean; readonly seen: string }
+
 /** What an earlier Cotal left under this label when no record describes it. A plist or a job that is not Cotal's own refuses. */
-function leftoverAgent(id: number, label: string, unitPath: string, next: { text: string; sha256: string }, job: DarwinLaunchdLookup | undefined): Leftover | undefined {
+function foundAgent(id: number, label: string, unitPath: string, daemonHome: string | undefined, job: DarwinLaunchdLookup | undefined): FoundAgent | undefined {
   let file;
   try { file = lstatSync(unitPath, { throwIfNoEntry: false }); }
   catch { throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `${unitPath} could not be inspected; no absent plist was inferred`); }
-  const source = file?.isFile() && file.uid === id && file.size <= 64 * 1024 ? readFileSync(unitPath, "utf8") : undefined;
-  if (file && !(source?.includes(`<key>Label</key><string>${label}</string>`) && runsCotalService(plistArguments(source)))) throw new CommandFailure("refused", "CONFLICT", `${unitPath} already exists and is not a Cotal background service; it was not written over`);
+  const source = file?.isFile() && file.uid === id && file.nlink === 1 && file.size <= 64 * 1024 ? readFileSync(unitPath, "utf8") : undefined;
+  const own = source !== undefined && source.includes(`<key>Label</key><string>${label}</string>`) && !source.includes("<key>Program</key>")
+    && source.split("<key>ProgramArguments</key>").length === 2 && runsCotalService(plistArguments(source), daemonHome);
+  if (file && !own) throw new CommandFailure("refused", "CONFLICT", `${unitPath} already exists and does not define Cotal's background service for this user and daemon home; it was left alone`);
   const loaded = job?.state === "loaded" ? job.job : undefined;
-  if (job && !(loaded?.label === label && runsCotalService(loaded.programArguments))) throw new CommandFailure("refused", "CONFLICT", `launchd already has a job labelled ${label} in gui/${id} that does not run Cotal's background service; nothing was written`);
-  if (!source && !job) return undefined;
-  return source && createHash("sha256").update(source).digest("hex") === next.sha256
-    && (!loaded || JSON.stringify(loaded.programArguments) === JSON.stringify(plistArguments(next.text))) ? "same" : "other";
+  if (job && !(loaded?.label === label && loaded.program === loaded.programArguments?.[0] && runsCotalService(loaded.programArguments, daemonHome))) throw new CommandFailure("refused", "CONFLICT", `launchd already has a job labelled ${label} in gui/${id} that does not run Cotal's background service for this daemon home; it was left alone`);
+  if (source === undefined && !loaded) return undefined;
+  const digest = source === undefined ? undefined : createHash("sha256").update(source).digest("hex");
+  return { ...(digest ? { digest } : {}), ...(loaded ? { argv: loaded.programArguments } : {}), loaded: loaded !== undefined, seen: JSON.stringify([digest ?? null, loaded?.programArguments ?? null]) };
 }
 
 /** Unload a job and wait until launchd has let it go. */
@@ -256,8 +262,9 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
       try { realDirNoSymlink(library, "LaunchAgents"); }
       catch { throw new CommandFailure("refused", "CONFLICT", "~/Library/LaunchAgents is not a real directory; no plist path was adopted"); }
       const { text, sha256 } = renderLaunchAgent({ label, argv, searchPath: searchPath(), workingDirectory: homedir(), logPath: join(paths.state, "daemon.log") });
-      const leftover = leftoverAgent(id, label, unitPath, { text, sha256 }, loaded(id, label) ? lookup(label) : undefined);
-      return { mechanism: "launchd-agent", unit: label, unitPath, bytes: Buffer.from(text), sha256, ...(leftover ? { leftover } : {}), user: userInfo().username, restart: plistFlag(text, "KeepAlive"), wantedBy: `login to gui/${id} (${plistFlag(text, "RunAtLoad")})` };
+      const found = foundAgent(id, label, unitPath, daemonHome, loaded(id, label) ? lookup(label) : undefined);
+      const same = found?.digest === sha256 && (!found.loaded || JSON.stringify(found.argv) === JSON.stringify(plistArguments(text)));
+      return { mechanism: "launchd-agent", unit: label, unitPath, bytes: Buffer.from(text), sha256, ...(found ? { leftover: { same, seen: found.seen } } : {}), user: userInfo().username, restart: plistFlag(text, "KeepAlive"), wantedBy: `login to gui/${id} (${plistFlag(text, "RunAtLoad")})` };
     },
     publish(plan) {
       // ~/Library is the user's own; only the LaunchAgents directory under it is created, 0700.
@@ -322,12 +329,17 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
       if (owned(receipt)) step(["bootout", `gui/${id}/${receipt.unit}`]);
       if (!preserveSource) rmSync(receipt.unitPath, { force: true });
     },
-    removeLeftover({ unit, unitPath }) {
+    removeLeftover({ unit, unitPath, leftover }, daemonHome) {
       const id = uid();
-      const observed = loaded(id, unit) ? lookup(unit) : undefined;
-      if (observed && !(observed.state === "loaded" && runsCotalService(observed.job.programArguments))) throw new CommandFailure("refused", "CONFLICT", `the job labelled ${unit} no longer runs Cotal's background service; nothing was removed`);
-      if (observed) unload(step, `gui/${id}/${unit}`, () => loaded(id, unit), 100_000, () => new CommandFailure("unknown", "OPERATION_UNKNOWN", `the LaunchAgent ${unit} did not unload; no other one was set up`, { remedy: "run the same command again" }));
-      rmSync(unitPath, { force: true });
+      const find = () => foundAgent(id, unit, unitPath, daemonHome, loaded(id, unit) ? lookup(unit) : undefined);
+      const found = find();
+      if (!found || found.seen !== leftover?.seen) throw leftoverChanged();
+      removing(unit, unitPath, () => {
+        if (found.loaded) unload(step, `gui/${id}/${unit}`, () => loaded(id, unit), 100_000, () => new CommandFailure("unknown", "OPERATION_UNKNOWN", `the LaunchAgent ${unit} did not unload; no other one was set up`, { remedy: "run the same command again" }));
+        const rest = find();
+        if (rest?.loaded || rest && rest.digest !== found.digest) throw leftoverChanged();
+        rmSync(unitPath, { force: true });
+      });
     },
   };
 }
