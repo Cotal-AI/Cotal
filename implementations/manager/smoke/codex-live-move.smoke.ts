@@ -901,6 +901,7 @@ try {
       const finalDelivered = (await pendingDmCount(mesh, seat)) === 0;
       const finalTurnStarted = countDelivered(marker) > 0;
       console.log(`OBS F2 ${JSON.stringify({ command: command.label, held, swapOk: swap?.ok === true, swapLatched: swap?.latched === true,
+        swapVersion: typeof swap?.version === "string" ? swap.version : "none",
         beforeVersion: beforeVersion ?? "none", afterVersion: afterVersion ?? "none", targetVersion: V8,
         beforeStatus: before?.status ?? "none", beforeHeldActivity: before?.activity === "permission recovery required",
         beforeCondition: before?.condition?.code === "failed" && before.condition.source === "permission-write-unresolved",
