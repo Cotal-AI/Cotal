@@ -1,7 +1,7 @@
 import { delimiter, resolve } from "node:path";
 import { catalogChoiceRefusal, connectorServers, readModelCatalog, spawnEnvAllow } from "@cotal-ai/core";
 import type { CommandInput, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
-import { preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
+import { openFolderWriterGap, preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
 import { resolveExecutionConnector, type ExecutionConnector } from "./execution-connector.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -151,7 +151,7 @@ export class HarnessResolution {
     agent: string,
     shareTools: readonly string[] | undefined,
     harness: { binaries?: Readonly<Record<string, string>>; path?: string },
-  ): Pick<LaunchOpts, "space" | "servers" | "mcpServers" | "mcpServersExclusive" | "envAllow" | "resolvedBinaries" | "resolvedPath" | "eventsRequired" | "eventPayloads" | "workspaceRoot"> {
+  ): Pick<LaunchOpts, "space" | "servers" | "mcpServers" | "mcpServersExclusive" | "envAllow" | "resolvedBinaries" | "resolvedPath" | "eventsRequired" | "eventPayloads" | "workspaceRoot" | "folderWriterGap"> {
     return {
       space: this.config.space,
       servers: this.config.servers,
@@ -170,6 +170,7 @@ export class HarnessResolution {
       // So a connector that keeps per-agent local state can root it at the workspace, not the
       // (possibly per-agent) launch cwd.
       workspaceRoot: this.config.workspaceRoot,
+      folderWriterGap: openFolderWriterGap,
     };
   }
 
