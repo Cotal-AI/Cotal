@@ -261,10 +261,10 @@ export class StatusAndModels {
   hostedSeatCount(): number { return this.agents.size; }
 
   /** Public local-seat facts for the owning machine daemon. No mesh or secret reads. */
-  hostedAgents(): { name: string; id: string; lifecycleUid: string; application: string; model?: string; cwd: string; startedAt: string; state: "running" | "exited" }[] {
+  hostedAgents(): { name: string; id: string; lifecycleUid: string; application: string; model?: string; cwd: string; startedAt: string; state: "running" | "exited"; terminal?: false }[] {
     return [...this.agents.values()].map(a => ({
       name: a.name, id: a.id, lifecycleUid: a.lifecycleUid, application: a.agent, ...(a.launch.model ? { model: a.launch.model } : {}),
-      cwd: a.launch.cwd, startedAt: new Date(a.startedAt).toISOString(), state: a.handle.status(),
+      cwd: a.launch.cwd, startedAt: new Date(a.startedAt).toISOString(), state: a.handle.status(), ...(a.handle.headless ? { terminal: false as const } : {}),
     }));
   }
 

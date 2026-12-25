@@ -1,12 +1,13 @@
 import { AGENT_CONTRACTS, AGENT_MODEL_CHOICE_VARIANTS_MAX, type CommandEntry, type FixedOptions, type ModelChoice, type SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, OptionRefused, type AgentUsage, type OptionDispatcher, type OptionValue } from "@cotal-ai/connector-core";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
-import { PERMISSION_MODE_ID, STRUCTURED_PERMISSION_MODES, type ClaudePermissionMode } from "./structured-launch.js";
+import { PERMISSION_MODE_ID, STRUCTURED_PERMISSION_MODES, readMode, type ClaudePermissionMode } from "./structured-launch.js";
 import { ClaudeControlRefused, record } from "./structured-transport.js";
 import type { AskClaude } from "./claude-initialize.js";
 
 // Only the named operations the structured dispatcher implements, never arbitrary slash input.
 const NATIVE_COMMANDS = new Set(["compact", "context", "cost", "reload-plugins", "usage"]);
+const MODE_NAMES: Readonly<Record<ClaudePermissionMode, string>> = { default: "Default", acceptEdits: "Accept edits", auto: "Auto", plan: "Plan" };
 
 export function structuredCommands(value: unknown): CommandEntry[] {
   if (!Array.isArray(value)) return [];
@@ -19,10 +20,6 @@ export function structuredCommands(value: unknown): CommandEntry[] {
     });
   }
   return entries;
-}
-
-export function readMode(value: unknown): ClaudePermissionMode | undefined {
-  return value === "default" || value === "plan" ? value : undefined;
 }
 
 export class StructuredOptions implements OptionDispatcher {
@@ -49,7 +46,7 @@ export class StructuredOptions implements OptionDispatcher {
     const allowed = this.fixed?.[PERMISSION_MODE_ID] ?? [mode];
     return { supported: true as const, options: [{
       id: PERMISSION_MODE_ID, type: "select" as const, name: "Permission mode", value: mode, applies: "now" as const,
-      choices: STRUCTURED_PERMISSION_MODES.filter((value) => allowed.includes(value)).map((value) => ({ value, name: value === "default" ? "Default" : "Plan" })),
+      choices: STRUCTURED_PERMISSION_MODES.filter((value) => allowed.includes(value)).map((value) => ({ value, name: MODE_NAMES[value] })),
       ...(allowed.length <= 1 ? { locked: "The launcher fixed this seat's permission mode." } : {}),
     }] };
   }
