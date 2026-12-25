@@ -85,6 +85,8 @@ const HANDWRITTEN = eventChannel({ owner: "local", actor: "someone_elses_seat" }
     { COTAL_EVENTS: e.COTAL_EVENTS, allowPublish: HANDWRITTEN });
   check("the workspace root still rides, as the attachment save location, and does not arm the plane",
     e.COTAL_WORKSPACE_ROOT === WS && e.COTAL_EVENTS === undefined, { root: e.COTAL_WORKSPACE_ROOT, events: e.COTAL_EVENTS });
+  check("the folder the seat starts in rides too, and a launch without one names none",
+    env({ events: false, cwd: "/srv/checkout" }).COTAL_SEAT_CWD === "/srv/checkout" && e.COTAL_SEAT_CWD === undefined);
 }
 
 // ---- THE WAL HOME: an absent workspace root REFUSES, it does not fall back ---------------------
@@ -140,7 +142,7 @@ const HANDWRITTEN = eventChannel({ owner: "local", actor: "someone_elses_seat" }
 }
 
 // ---- Cell count, because a buildLaunch that threw on every input would DELETE cells, not fail them
-const EXPECTED = 16;
+const EXPECTED = 17;
 check(`every cell ran - ${EXPECTED} expected, a conditional cell that vanishes is invisible without this`,
   pass + fail === EXPECTED, `${pass + fail} cells reported`);
 

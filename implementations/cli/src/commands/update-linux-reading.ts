@@ -68,10 +68,6 @@ export const LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>> = {
   "administrator-refused": "no update was started; an administrator can run `cotal update --self`",
 };
 
-/** What the window says while installs are paused and automatic installs are on (desktop/src/app-update.ts, LINUX_PAUSED). */
-export const LINUX_UPDATE_PAUSED =
-  "Automatic updates are paused because Cotal couldn\u2019t confirm whether the last update finished. An administrator can install the update to continue.";
-
 /**
  * How an administrator installs while installs are paused, by the automatic-install setting. With it off, `cotal update --self`
  * already starts the administrator unit. With it on, the update starts the plain unit, which the worker refuses while paused, so
@@ -90,7 +86,7 @@ const INVOCATION_ID = /^[0-9a-f]{32}$/;
 const EXIT_NOPERMISSION = 4;
 const isFile = (value: unknown): value is RunFile => !!value && typeof value === "object" && typeof (value as RunFile).run === "string";
 
-/** Only these states prove that a successfully read unit is no longer running its invocation. */
+/** Only these states prove that a successfully read unit has stopped running its invocation. */
 export const unitStopped = (unit: UnitRead): boolean => !unit.readFailed && (unit.activeState === "failed" || unit.activeState === "inactive");
 
 /** A file that has not ended, against its own mode's unit. The caller must reread the file after the unit answers before drawing
@@ -169,15 +165,12 @@ const unconfirmed = (mode?: string): LinuxUpdateResult => ({
 const administratorRemedy = (pointers: LinuxUpdatePointers): string => LINUX_UPDATE_ADMINISTRATOR_REMEDIES[pointers.policy ?? "unknown"];
 /**
  * An installed run no last-installed pointer proves (absent, naming another run, broken or unreadable): it may have changed Cotal,
- * so it stays unknown. A broken pointer is a reason the worker pauses on, said as the window says it (paused with automatic
- * installs on, unconfirmed otherwise); an unreadable one claims neither. Both, and only they, name how an administrator installs,
- * which ends the pause if there is one.
+ * so it stays unknown. A broken or unreadable pointer names how an administrator installs.
  */
 const unproven = (pointers: LinuxUpdatePointers): LinuxUpdateResult => {
   const read = pointers.lastInstalled.reading;
   return {
     ...unconfirmed(),
-    ...(read === "broken" && pointers.policy === "on" ? { message: LINUX_UPDATE_PAUSED } : {}),
     ...(read === "broken" || read === "unreadable" ? { remedy: administratorRemedy(pointers) } : {}),
   };
 };

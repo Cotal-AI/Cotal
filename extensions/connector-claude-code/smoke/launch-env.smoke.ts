@@ -204,13 +204,15 @@ let refusal = "";
 try { claudeConnector.buildLaunch({ space: "smoke", name: "claude-7", events: false, cwd: bareCwd } as never); } catch (e) { refusal = (e as Error).message; }
 if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
 check("a managed launch with no declared cotal server refuses and names the remedy", /server:cotal/.test(refusal) && /cotal setup/.test(refusal), refusal);
-const defaultArgs = claudeConnector.buildLaunch({ space: "smoke", name: "claude-3", events: false, cwd: managedCwd } as never).args;
+const managed = claudeConnector.buildLaunch({ space: "smoke", name: "claude-3", events: false, cwd: managedCwd } as never), defaultArgs = managed.args;
 check(
   "a managed launch defaults to Auto without requesting bypass",
   JSON.stringify(permissionModes(defaultArgs)) === JSON.stringify(["auto"]) && !defaultArgs.includes("--dangerously-skip-permissions"),
   permissionModes(defaultArgs),
 );
-const foregroundArgs = claudeConnector.buildLaunch({ space: "smoke", name: "claude-6", events: false } as never).args;
+const foreground = claudeConnector.buildLaunch({ space: "smoke", name: "claude-6", events: false } as never), foregroundArgs = foreground.args;
+check("a managed launch names the folder its seat starts in, and a foreground launch names none",
+  managed.env?.COTAL_SEAT_CWD === managedCwd && foreground.env?.COTAL_SEAT_CWD === undefined, managed.env?.COTAL_SEAT_CWD);
 check(
   "a foreground launch with no permission option keeps Claude's own mode",
   permissionModes(foregroundArgs).length === 0 && !foregroundArgs.includes("--dangerously-skip-permissions"),
@@ -365,6 +367,7 @@ if (process.platform === "linux") {
     // and names it in the session-state file before the host starts.
     const proved = claudeConnector.buildLaunch({ ...structured, workspaceRoot: cwd, lifecycleUid: "b".repeat(32) });
     try {
+      check("a structured launch names the folder its seat starts in", proved.env?.COTAL_SEAT_CWD === cwd, proved.env?.COTAL_SEAT_CWD);
       const plan = JSON.parse(readFileSync(proved.env![STRUCTURED_PLAN_ENV]!, "utf8")) as { args: string[] };
       const id = plan.args[plan.args.indexOf("--session-id") + 1];
       const statePath = proved.env?.COTAL_CLAUDE_SESSION_STATE;

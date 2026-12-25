@@ -53,10 +53,13 @@ let keeping = 0;
 let retaining = false;
 let skippedProcesses = [];
 let executableNames = [];
-function outcome(code, message, name = code === 0 ? 'updated' : 'refused', activeAgents = 0) {
+// The programs a refusal names, so the app can tell when they have closed.
+let blocking;
+const programs = rows => rows.map(({ name, pid, birth }) => ({ kind: 'program', name, pid, birth }));
+function outcome(code, message, name = code === 0 ? 'updated' : 'refused', activeAgents = 0, service = undefined) {
   lastStep = `outcome:${code}`;
   message = message.replace(/[\r\n\x00-\x1f]/g, ' ').slice(0, 1800);
-  write(resultFile, { schema: 1, outcome: name, code, message, activeAgents, fromVersion: state?.oldVersion ?? null, toVersion: targetVersion, skippedProcesses: state?.skippedProcesses ?? skippedProcesses, executableNames: state?.executableNames ?? executableNames, completedAt: new Date().toISOString() });
+  write(resultFile, { schema: 1, outcome: name, code, message, activeAgents, service, blocking, fromVersion: state?.oldVersion ?? null, toVersion: targetVersion, skippedProcesses: state?.skippedProcesses ?? skippedProcesses, executableNames: state?.executableNames ?? executableNames, completedAt: new Date().toISOString() });
   writeFileSync(messageFile, `${message}\r\n`);
   process.stdout.write(`${message}\n`);
   process.exitCode = code;
@@ -182,6 +185,7 @@ function census(servicePid) {
     for (const row of rows) if (allowed.has(row.parentPid) && !allowed.has(row.pid)) { allowed.add(row.pid); changed = true; }
   } while (changed);
   const foreign = rows.filter(row => !allowed.has(row.pid));
+  if (foreign.length) blocking = programs(foreign);
   if (foreign.length) throw Object.assign(new Error(`Close programs using this installation before retrying: ${foreign.map(row => `${row.name} (${row.pid})`).join(', ')}. No files were replaced.`), { foreign });
   // The app and its bridges are allowed to run now, but they must be gone before any file is replaced.
   // Only the app's own bridges are ever recorded for drain to end: the installation's node.exe whose
@@ -300,6 +304,7 @@ async function drain() {
     }
     if (elapsed >= DRAIN_LIMIT_MS) {
       const names = running.map(row => `${row.name} (${row.pid})`).join(', ');
+      blocking = programs(running);
       const error = new Error(`Programs from this installation were still running when setup was ready to replace its files: ${names}.`);
       error.code = 'STILL_RUNNING';
       throw error;
@@ -358,12 +363,13 @@ async function finish(rollback = false, quiet = false) {
     } while (Date.now() < deadline);
     if (quiet) { rmSync(stateFile); return 'unconfirmed'; }
     rmSync(stateFile);
-    outcome(23, `Cotal ${version} is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status.`, 'started-unconfirmed');
+    outcome(23, `Cotal ${version} is installed. Its background service is still starting. Open Cotal to see when it is ready.`, 'started-unconfirmed');
     return;
   }
   rmSync(stateFile);
   if (quiet) return 'off';
-  outcome(0, state.recoveryMessage ?? (state.foreign ? `Cotal ${version} is installed. The service from another installation was left unchanged.` : state.installed ? `Cotal ${version} is installed. The background service remains stopped.` : `Cotal ${version} is installed. No background service was installed.`));
+  outcome(0, state.recoveryMessage ?? (state.foreign ? `Cotal ${version} is installed. The service from another installation was left unchanged.` : state.installed ? `Cotal ${version} is installed. The background service remains stopped.` : `Cotal ${version} is installed. No background service was installed.`),
+    undefined, 0, !state.recoveryMessage && !state.foreign && !state.installed ? 'none' : undefined);
 }
 try {
   if (mode === 'drain') {

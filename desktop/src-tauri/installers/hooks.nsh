@@ -62,6 +62,16 @@ Function CotalCloseSetupMutex
   ${EndIf}
 FunctionEnd
 
+; What the app is started with again, in $R0: the arguments it had, which the updater passes after /ARGS. `cotal update --self`
+; starts the app with --update. Repeating that would begin another update, without end while setup refuses, so the app then
+; starts as an ordinary background app, as it does on macOS. S== compares letter case too, as the app does.
+Function CotalRelaunchArguments
+  ${GetOptions} $CMDLINE "/ARGS" $R0
+  ${If} $R0 S== "--update"
+    StrCpy $R0 "--background"
+  ${EndIf}
+FunctionEnd
+
 ; In update mode with /R, every refusal relaunches $INSTDIR\cotal-desktop.exe:
 ; the old app before the copy, or the new app after a finish refusal.
 Function CotalSetupRefused
@@ -74,9 +84,9 @@ Function CotalSetupRefused
     ${GetOptions} $CMDLINE "/R" $0
     ${IfNot} ${Errors}
     ${AndIf} ${FileExists} "$INSTDIR\cotal-desktop.exe"
-      ${GetOptions} $CMDLINE "/ARGS" $0
+      Call CotalRelaunchArguments
       Call CotalCloseSetupMutex
-      nsis_tauri_utils::RunAsUser "$INSTDIR\cotal-desktop.exe" "$0"
+      nsis_tauri_utils::RunAsUser "$INSTDIR\cotal-desktop.exe" "$R0"
     ${EndIf}
   ${ElseIfNot} ${Silent}
     MessageBox MB_ICONSTOP|MB_OK "$CotalMessage"

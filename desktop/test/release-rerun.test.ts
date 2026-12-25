@@ -13,12 +13,17 @@ const workflow = parse(readFileSync(new URL("../../.github/workflows/desktop-rel
 const desktop = parse(readFileSync(new URL("../../.github/workflows/desktop.yml", import.meta.url), "utf8"));
 const step = workflow.jobs.rerun.steps[0] as { run: string };
 
-type Job = { name: string; conclusion: string; steps: object[]; runner_name: string; labels: string[] };
+type Job = { name: string; conclusion: string; steps: { name: string; conclusion?: string }[]; runner_name: string; labels: string[] };
 const job = (name: string, conclusion = "success", label = "ubuntu-24.04"): Job =>
   ({ name, conclusion, steps: [{ name: "Set up job" }], runner_name: "GitHub Actions 1", labels: [label] });
 const arm = "native-build (macos-15, app,dmg)";
 const intel = "native-build (macos-15-intel, app,dmg)";
 const unserved = (name: string, label = "macos-15"): Job => ({ name, conclusion: "cancelled", steps: [], runner_name: "", labels: [label] });
+const checkout = "Run actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803";
+/** A Mac job that got a machine, whose given steps failed. The steps after the first failure are skipped. */
+const failedAt = (name: string, label: string, ...failed: string[]): Job => ({ ...job(name, "failure", label),
+  steps: ["Set up job", checkout, "Run pnpm --dir desktop test"].map((step, i, all) => ({ name: step,
+    conclusion: failed.includes(step) ? "failure" : all.slice(0, i).some(earlier => failed.includes(earlier)) ? "skipped" : "success" })) });
 // The record of a tag's run whose Apple Silicon build got no machine, by job name and conclusion.
 const missed = [unserved(arm), job(intel, "success", "macos-15-intel"), job("native-build (windows-2022, nsis,msi)", "success", "windows-2022"),
   job("mac-proofs (macos-15)", "success", "macos-15"), job("linux-stage"), job("mac-stage", "skipped"), job("promote-release", "skipped"), job("release", "failure")];
@@ -60,11 +65,22 @@ test("a run whose only problem is a Mac job without a machine is started again o
   }
 });
 
+test("a Mac job whose machine couldn't fetch the code is started again", { skip }, () => {
+  for (const step of [checkout, "Set up job"]) {
+    const result = run(having(job(arm, "success", "macos-15"), failedAt("mac-proofs (macos-15)", "macos-15", step)));
+    assert.deepEqual([result.status, result.reruns], [0, ["run rerun 7 --failed"]], result.out);
+    assert.match(result.out, /no working Mac machine for: mac-proofs \(macos-15\)\./);
+  }
+});
+
 test("nothing is started again when a job failed for another reason, or when every Mac job got a machine", { skip }, () => {
   const cases: [Job[], RegExp][] = [
-    [having(job(arm, "failure", "macos-15")), /Every Mac job got a machine/],
-    [having(job(arm, "cancelled", "macos-15")), /Every Mac job got a machine/],
-    [having(job(arm, "success", "macos-15")), /Every Mac job got a machine/],
+    [having(job(arm, "failure", "macos-15")), /Every Mac job got a working machine/],
+    [having(job(arm, "cancelled", "macos-15")), /Every Mac job got a working machine/],
+    [having(job(arm, "success", "macos-15")), /Every Mac job got a working machine/],
+    [having(failedAt(arm, "macos-15", "Run pnpm --dir desktop test")), /Every Mac job got a working machine/],
+    [having(failedAt(arm, "macos-15", checkout), failedAt(intel, "macos-15-intel", "Run pnpm --dir desktop test")), /other jobs failed too, so nothing is rerun: native-build \(macos-15-intel/],
+    [having(job(arm, "success", "macos-15"), failedAt("linux-stage", "ubuntu-24.04", checkout)), /Every Mac job got a working machine/],
     [having(job("linux-stage", "failure")), /other jobs failed too, so nothing is rerun: linux-stage/],
     [having(job(intel, "failure", "macos-15-intel")), /other jobs failed too, so nothing is rerun: native-build \(macos-15-intel/],
     [having(unserved("linux-stage", "ubuntu-24.04")), /other jobs failed too, so nothing is rerun: linux-stage/],

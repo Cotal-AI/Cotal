@@ -106,7 +106,7 @@ function assertUserManagerAnswers(env = daemonUserServiceEnv(), timeout = 8000):
   });
 }
 
-function alive(id: Pick<ManagerIdentity, "pid" | "birth">): boolean {
+export function linuxManagerAlive(id: Pick<ManagerIdentity, "pid" | "birth">): boolean {
   const birth = processBirth(id.pid);
   if (birth) {
     if (birth !== id.birth) return false;
@@ -179,7 +179,7 @@ async function nativeInvocation(unit: string, id: Pick<ManagerIdentity, "pid" | 
   const state = await native("systemctl", ["show", "--property=MainPID,ControlGroup,Transient,InvocationID", unit], undefined, 8000, `Could not read the ${subject} unit from systemd`);
   const properties = new Map(state.split("\n").map(row => { const at = row.indexOf("="); return [row.slice(0, at), row.slice(at + 1)]; }));
   const group = properties.get("ControlGroup");
-  if (!group || properties.get("Transient") !== "yes" || properties.get("MainPID") !== String(id.pid) || !alive(id) || processGroup(id.pid) !== group)
+  if (!group || properties.get("Transient") !== "yes" || properties.get("MainPID") !== String(id.pid) || !linuxManagerAlive(id) || processGroup(id.pid) !== group)
     throw new Error(`systemd did not confirm the ${subject} unit's process and cgroup`);
   const invocation = properties.get("InvocationID");
   if (!invocation || !/^[a-f0-9]{32}$/.test(invocation) || /^0+$/.test(invocation)) throw new Error(`systemd did not confirm the ${subject} invocation`);
@@ -252,7 +252,7 @@ export const linuxManagerHost: ManagerHost = {
   launch(where, launch) {
     return launchUserUnit(join(dirname(where.file), "unit-environment"), where.unit, { ...launch, args: [...launch.args, "--supervised-linux-manager", where.unit] });
   },
-  alive,
+  alive: linuxManagerAlive,
   async inactive(where) {
     const state = await native("systemctl", ["show", "--property=LoadState,ActiveState", where.unit]);
     return /^ActiveState=(inactive|failed)$/m.test(state);
@@ -261,7 +261,7 @@ export const linuxManagerHost: ManagerHost = {
   verify: (where, id) => nativeInvocation(where.unit, id, "hosted Manager"),
   async signal(where, signal) { await native("systemctl", ["kill", "--kill-who=main", `--signal=${signal}`, where.unit]); },
   async stop(where) { await native("systemctl", ["stop", where.unit], undefined, 90_000); await retireStoppedEnvironment(join(dirname(where.file), "unit-environment"), where.unit).catch(() => {}); },
-  connect(where, id) { return connectUnixManager(where.socket, id.pid, () => alive(id)); },
+  connect(where, id) { return connectUnixManager(where.socket, id.pid, () => linuxManagerAlive(id)); },
   listen(where, receive) { return listenUnixManager(where.socket, receive); },
   ownIdentity: () => ({ invocation: process.env.INVOCATION_ID }),
   supervisor: daemonSupervisor,

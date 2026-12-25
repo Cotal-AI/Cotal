@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1290,
+    "total": 1292,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 26,
-    "non-render/control": 1044
+    "non-render/control": 1046
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -7585,6 +7585,12 @@
     {
       "path": "packages/workspace/src/control/seat-presence.ts",
       "kind": "derived-output",
+      "anchor": "resolvePeer(held, address)",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/control/seat-presence.ts",
+      "kind": "derived-output",
       "anchor": "`agent \"${peer.card.name}\" reports no holding manager instance or lifecycle`",
       "class": "non-render/control"
     },
@@ -7956,6 +7962,13 @@
       "anchor": "resolvePeerInRoster(live, args!.name as string)",
       "class": "non-render/control",
       "rationale": "Names the one live seat a named manager.inspect targets; the roster is a routing input and no peer status is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/agent.ts",
+      "kind": "derived-output",
+      "anchor": "resolvePeerInRoster(held, args!.name as string)",
+      "class": "non-render/control",
+      "rationale": "Names the one held seat a named manager.inspect targets; the roster is a routing input and no peer status is rendered."
     },
     {
       "path": "extensions/connector-core/src/agent.ts",
@@ -9114,7 +9127,7 @@
     {
       "path": "implementations/cli/src/commands/update-linux-package.ts",
       "kind": "derived-output",
-      "anchor": "report(presentation, mode, reading, resultOf(reading, file, observed.pointers, runMode))",
+      "anchor": "report(presentation, mode, reading, resultOf(reading, file, observed.pointers, runMode), worker, rt.env)",
       "class": "non-render/control",
       "rationale": "Follows one Linux package update run and reports its result, not a presence state."
     },

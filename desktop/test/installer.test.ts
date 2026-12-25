@@ -173,10 +173,20 @@ test('setup owns task suppression without task termination and persists caller-r
   assert.match(hooks, /\$CotalFresh/);
   assert.match(hooks, /StrCpy \$CotalUpdateMode \$UpdateMode/);
   assert.match(hooks, /Another Cotal setup is running\.[\s\S]*Call CotalSetupRefused/);
-  assert.match(hooks, /\$\{If\} \$CotalUpdateMode = 1[\s\S]*nsis_tauri_utils::RunAsUser "\$INSTDIR\\cotal-desktop\.exe" "\$0"/);
+  assert.match(hooks, /\$\{If\} \$CotalUpdateMode = 1[\s\S]*nsis_tauri_utils::RunAsUser "\$INSTDIR\\cotal-desktop\.exe" "\$R0"/);
   assert.doesNotMatch(hooks.slice(0, hooks.indexOf('Function CotalSetupAbort')), /\$CotalCopying/);
   assert.match(helper, /'started-unconfirmed'/);
   for (const field of ['schema', 'outcome', 'code', 'message', 'activeAgents', 'fromVersion', 'toVersion', 'completedAt']) assert.ok(helper.includes(field));
+});
+
+test('setup never starts the app again with the argument that begins an update', () => {
+  execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/prepare-installer.mjs', import.meta.url))]);
+  const hooks = readText('hooks.nsh'), source = readText('installer.nsi');
+  const start = hooks.indexOf('Function CotalRelaunchArguments');
+  assert.match(hooks.slice(start, hooks.indexOf('FunctionEnd', start)), /\$\{GetOptions\} \$CMDLINE "\/ARGS" \$R0\n  \$\{If\} \$R0 S== "--update"\n    StrCpy \$R0 "--background"\n  \$\{EndIf\}/);
+  assert.equal((hooks + source).split('"/ARGS"').length, 2, 'only that function reads the arguments the app had');
+  assert.equal((hooks + source).split('Call CotalRelaunchArguments\n').length, 3, 'a refusal and a finished setup both use it');
+  assert.match(source, /Call CotalRelaunchArguments\n      Call CotalCloseSetupMutex\n      nsis_tauri_utils::RunAsUser "\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe" "\$R0"/);
 });
 
 test('helper exit diagnostics retain only 200 private-safe run summaries and preserve exit status', () => {

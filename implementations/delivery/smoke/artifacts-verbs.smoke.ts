@@ -37,7 +37,7 @@ import {
   artifactAttachBucket, artifactBucket, composeSpaceAuth, confirmAttach,
   CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, idFromCreds, isReachable,
   listArtifacts, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity,
-  objectStoreStream, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams, fitPutChunk, EP_REQUEST_HEADER_ALLOWANCE, beginPut, commitPut, type SecretStore,
+  LEASE_TTL_MS, objectStoreStream, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams, fitPutChunk, EP_REQUEST_HEADER_ALLOWANCE, beginPut, commitPut, type SecretStore,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey,
@@ -51,6 +51,7 @@ import { ArtifactObjects, metaSubject } from "../src/stores/jetstream-store.js";
 import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
+import { withRequestAccount } from "./_request-account.js";
 
 const EXPECTED_CELLS = 28;
 const { check, finish, passed, failed } = createSuite();
@@ -77,9 +78,10 @@ const broker = await createBrokerAuth("artifacts-verbs");
 const space = `artverbs-${Date.now()}`;
 const account = await createSpaceAccountAuth(broker, space);
 const auth = composeSpaceAuth(broker, account);
+const requestAccount = await withRequestAccount(broker, account, auth);
 const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const confPath = join(brokerDir, "server.conf");
-writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js") }));
+writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: requestAccount.extraAccounts }));
 let nats = spawn("nats-server", ["-c", confPath], { stdio: "ignore" });
 let release = teardownOnSignal(nats, brokerDir);
 let handle: DeliveryServiceHandle | undefined;
@@ -100,6 +102,7 @@ try {
   endpoints.push(provisionerEp);
   await provisionerEp.start();
   const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
+  await requestAccount.save(store);
   const composition = { injected: true as const };
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
   await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));
@@ -278,13 +281,24 @@ try {
   check("a re-put after GC is a new verified commit that confirms and fetches", reput.digest === d3 && sha(back.bytes) === d3);
 
   // ---- E23 on a real broker between the transport and storage floors ----
+  // The daemon renews its lease every half TTL, and a renewal the restart swallows unbinds the endpoint
+  // until the signer holder's next adoption. So each restart follows a renewal, with a whole interval to spare.
+  const leaseRenewed = async () => {
+    const before = await alice.readDeliveryLease(0);
+    for (const end = Date.now() + LEASE_TTL_MS; Date.now() < end; await wait(100)) {
+      const now = await alice.readDeliveryLease(0);
+      if (before?.ready && now?.ready && now.incarnation === before.incarnation && now.since > before.since) return wait(500);
+    }
+    throw new Error(`the delivery daemon did not renew its lease within ${LEASE_TTL_MS} ms`);
+  };
   // Restarted over the same store with a limit that carries a small stored chunk and every request and
   // reply this flow needs, but not one full 64 KiB stored chunk. A tiny artifact is stored and fetched;
   // a large one is refused at put-begin, before any byte is staged, naming the limit.
   const restartWith = async (maxPayload: number) => {
+    await leaseRenewed();
     await release();
     await new Promise((r) => nats.once("exit", r));
-    writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), maxPayload }));
+    writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: requestAccount.extraAccounts, maxPayload }));
     nats = spawn("nats-server", ["-c", confPath], { stdio: "ignore" });
     release = teardownOnSignal(nats, brokerDir);
     let ok = false;

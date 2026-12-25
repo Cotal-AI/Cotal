@@ -48,6 +48,7 @@ export * from "./update-timing.js";
 export * from "./update-windows-state.js";
 export * from "./update-recovery.js";
 export * from "./execution-identity.js";
+export { chatNode, ChatNodeRefused } from "./chat-node.js";
 export {
   claimLocalLaunchClosure, claimUpdateClosureAccess, deferredUpdateActivation, installationWriter,
   linuxUpdateActivationFenced, liveUpdateClosureOwner, recordUpdateActivation, updateActivationBlocked, updateClosureChildEnv,
@@ -142,6 +143,7 @@ export * from "./endpoint-caller.js";
 export * from "./endpoint-evict.js";
 export * from "./holder-liveness.js";
 export * from "./daemon-endpoint-registration.js";
+export * from "./request-account.js";
 export * from "./daemon-endpoint-material.js";
 export * from "./daemon-endpoint-bootstrap.js";
 export * from "./system-signing-seed.js";

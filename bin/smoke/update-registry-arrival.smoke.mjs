@@ -1314,8 +1314,10 @@ exec npm "$@"
       assert(Number.isSafeInteger(pausedArchive), 'found the npm archive downloader');
       process.kill(pausedArchive, 'SIGSTOP');
       const exited = new Promise(done => updater.once('exit', (_code, signal) => done(signal)));
-      updater.kill('SIGHUP');
-      assert.equal(await exited, 'SIGHUP');
+      // A hangup or a termination stops npm and removes the cache. Only an updater that is killed outright leaves both behind.
+      updater.kill('SIGKILL');
+      assert.equal(await exited, 'SIGKILL');
+      process.kill(pausedArchive, 0);
       const whileActive = await run(process.execPath, [entry, 'update', '--self'], 60000);
       assert.equal(whileActive.code, 0, whileActive.output);
       assert(existsSync(abandonedCache), 'retry leaves the surviving npm worker cache alone');

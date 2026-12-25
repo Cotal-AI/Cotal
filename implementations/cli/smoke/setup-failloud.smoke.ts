@@ -18,6 +18,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registry, type ClientSetupProvider, type Connector, type ConnectorSetupProvider } from "@cotal-ai/core";
+import { ChatNodeRefused } from "@cotal-ai/workspace";
 import { setInstalledExtensionsEnabled } from "../src/ext-loader.js";
 import { connectorSetupProvider, refreshClientInstalls, refreshConnectorInstalls, setupConnectorSurface } from "../src/commands/setup.js";
 const counted = countedAssert(nodeAssert);
@@ -115,6 +116,11 @@ try {
     assert.deepEqual(migration.deferred, [{ connector: "deferring-refresh", reason, message: sentence }], `${reason}: migration does not stop at a deferral`);
     assert.ok(migration.lines.includes("Refresh working-refresh: repaired"), `${reason}: migration continues past a deferral`);
   }
+  // The refusal of the chats' private Node is the CLI's own error, thrown inside the provider that asked for it.
+  unregisterRefresh("deferring-refresh");
+  registerRefresh("deferring-refresh", () => { throw new ChatNodeRefused("the private Node was refused"); });
+  for (const pass of [passOf(await refreshConnectorInstalls(() => {})), passOf(await refreshConnectorInstalls())])
+    assert.deepEqual(pass.deferred, [{ connector: "deferring-refresh", reason: "chat-node-refused", message: "the private Node was refused" }], "a refused private Node defers that integration only");
   unregisterRefresh("deferring-refresh");
 
   // The deferral is caught per provider: a deferral before a real failure, and after one, neither skips the other nor
