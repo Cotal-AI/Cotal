@@ -24,7 +24,8 @@ export function pairedCallerCommand(command: Pick<ResolvedCommand, "class" | "ta
   return command.class === "ephemeral" && !command.targeted && command.action !== true;
 }
 
-/** A dial the broker never answered cannot have sent a native endpoint request. Errors after admission stay separate. */
+/** A dial the broker never answered ends before the endpoint request is published, so that request is
+ *  `not-executed`. Errors after admission stay separate. */
 async function dialEndpointCaller(server: string, opts: ReturnType<typeof standaloneConnectOpts>, inboxPrefix?: string): Promise<NatsConnection> {
   try { return await dialerFor(server)({ servers: server, ...opts, ...(inboxPrefix === undefined ? {} : { inboxPrefix }), maxReconnectAttempts: 0 }); }
   catch (error) {

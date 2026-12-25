@@ -179,7 +179,7 @@ export async function openTransient(
       return attempt;
     });
   } catch (raw) {
-    if (raw instanceof DialNotAdmitted) throw notAdmittedRefusal(raw, `space "${conn.space}"`, "nothing was sent", { space: conn.space }, conn.mode === "user");
+    if (raw instanceof DialNotAdmitted) throw notAdmittedRefusal(raw, `space "${conn.space}"`, "the command's request was not sent", { space: conn.space }, conn.mode === "user");
     const e = raw instanceof AfterOpen ? raw.cause : raw;
     if (conn.bearer === undefined && !opts.watch && isPublishPermissionDenied(e)) {
       const denied = opts.presenceOnly ? "the presence bucket" : "the presence or channel registry";

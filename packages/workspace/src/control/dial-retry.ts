@@ -2,8 +2,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isAuthRejection, unansweredDial } from "@cotal-ai/core";
 import { ConnectRefusal } from "../connect.js";
 
-/** Attempts a refused or timed-out connect gets, the first included. Nothing is published on a
- *  connection that never opened, so trying it again repeats nothing. */
+/** Attempts a refused or timed-out connect gets, the first included. The command publishes its
+ *  request only on a connection the broker admitted, so trying again repeats nothing. */
 export const DIAL_ATTEMPTS = 4;
 /** The fixed wait between those attempts, in milliseconds. */
 export const DIAL_RETRY_WAIT_MS = 1_000;
@@ -22,7 +22,8 @@ export function dialStage(e: unknown): DialStage | undefined {
   return unansweredDial(e) && "timeout";
 }
 
-/** Every attempt at a connect ended at the same boundary, so nothing was sent on any of them. */
+/** Every attempt at a connect ended before the broker admitted it, so the command published its
+ *  request on none of them. */
 export class DialNotAdmitted extends Error {
   constructor(readonly stage: DialStage, readonly attempts: number, readonly last: unknown) {
     super(last instanceof Error ? last.message : String(last), { cause: last });
@@ -60,7 +61,7 @@ export function notAdmittedRefusal(e: DialNotAdmitted, to: string, unsent: strin
   const message = `could not connect to ${to}: ${how}, so ${unsent}`;
   const remedy = e.stage === "refused"
     ? userAuth ? "the space's auth service logs why it refused this connection" : undefined
-    : "nothing was sent, so the command can be run again once the broker admits connections";
+    : "the request was not sent, so the command can be run again once the broker admits connections";
   return new ConnectRefusal(remedy ? `✗ ${message} - ${remedy}` : `✗ ${message}`, undefined, {
     cause: e, kind: "transient", code: e.stage === "refused" ? "PERMISSION_DENIED" : "TARGET_UNAVAILABLE",
     ...(remedy ? { parts: { message, remedy } } : {}), target,
