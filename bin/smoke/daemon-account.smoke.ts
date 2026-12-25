@@ -704,7 +704,10 @@ try {
   const outage = "Cotal Cloud refused this computer. Cotal asks again by itself.";
   assert.equal(daemon.status().account?.cloud?.notice, outage);
   assert.equal(daemon.status().account?.message, outage);
+  // The daemon asks again 15 to 45 seconds after each refusal. Read the status right after it asked, so that its next
+  // request is not taken for one the status read made.
   let mark = asked();
+  await until(() => asked() > mark, "the daemon asks again during the outage", 60_000);
   const settled = Date.now() + 20_000;
   for (;;) { await sleep(400); if (asked() === mark || Date.now() > settled) break; mark = asked(); }
   assert.equal(asked(), mark, "the retry settles before the status read");
