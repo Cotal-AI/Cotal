@@ -1,5 +1,58 @@
 # @cotal-ai/delivery
 
+## 0.228.0
+
+### Patch Changes
+
+- Updated dependencies [ee2389d]
+- Updated dependencies [f974793]
+  - @cotal-ai/workspace@0.228.0
+  - @cotal-ai/core@0.228.0
+
+## 0.227.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.227.1
+  - @cotal-ai/workspace@0.227.1
+
+## 0.227.0
+
+### Patch Changes
+
+- Updated dependencies [e212804]
+- Updated dependencies [3dd94b1]
+- Updated dependencies [0ceaf10]
+- Updated dependencies [7c58647]
+  - @cotal-ai/workspace@0.227.0
+  - @cotal-ai/core@0.227.0
+
+## 0.226.0
+
+### Patch Changes
+
+- Updated dependencies [9f4407f]
+- Updated dependencies [b559c93]
+  - @cotal-ai/core@0.226.0
+  - @cotal-ai/workspace@0.226.0
+
+## 0.225.0
+
+### Patch Changes
+
+- Updated dependencies [cb082b4]
+  - @cotal-ai/workspace@0.225.0
+  - @cotal-ai/core@0.225.0
+
+## 0.224.7
+
+### Patch Changes
+
+- ccfecbc: The records of deleted artifact rows no longer stay for good. Each deleted row of the artifact index left a small marker behind, and nothing removed it. The markers now expire after a day, and the delivery daemon gives the markers from before a lifetime too. A new or restored space has the setting for this from the start. In a space that exists already, `cotal up` turns it on when it starts the space's broker, except where it resumes a preserved stop such as `cotal down --preserve-state` makes, and on a running mesh that no service stack manages. Until then a space works as before and its markers stay. A bucket scan also no longer waits for good when the last entry it was to read expires first.
+- Updated dependencies [ccfecbc]
+  - @cotal-ai/core@0.224.7
+  - @cotal-ai/workspace@0.224.7
+
 ## 0.224.6
 
 ### Patch Changes

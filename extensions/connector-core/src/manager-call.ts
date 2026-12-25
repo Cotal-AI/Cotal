@@ -34,6 +34,7 @@ import {
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { AgentConfig } from "./config.js";
 import { CONNECTOR_VERSION } from "./version.generated.js";
+import { invokeWithStaticManagerRoute, staticSelfManagerInstance } from "./static-manager-route.js";
 
 type ManagerConfig = Pick<AgentConfig, "space" | "servers" | "tls" | "lifecycleUid" | "userAuth" | "managerInstanceId">;
 type UserAuth = NonNullable<AgentConfig["userAuth"]>;
@@ -98,6 +99,31 @@ export class AgentManagerCalls {
 
   clear(): void {
     this.managerBearers.clear();
+  }
+
+  invokeStaticRoute(
+    endpoint: string,
+    command: string,
+    args: Record<string, unknown> | undefined,
+    opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
+  ): Promise<EpAttributedReply> {
+    return invokeWithStaticManagerRoute(this.config, (routed) => this.invokeEndpoint(endpoint, command, args, routed), endpoint, command, opts);
+  }
+
+  async staticSelfInvoke(
+    command: string,
+    args: Record<string, unknown> | undefined,
+    opts: NonNullable<Parameters<CotalEndpoint["invokeService"]>[3]>,
+  ): Promise<EpAttributedReply> {
+    const pinnedInstanceId = staticSelfManagerInstance(this.config, BASELINE_LIFECYCLE_ENDPOINT, command, opts.target, opts.instanceId);
+    const launchLocal = command === "stop" || command === "spawn" || command === "define-persona";
+    const classInstanceId = this.config.creds && launchLocal && opts.instanceId === undefined && pinnedInstanceId === undefined
+      ? this.config.managerInstanceId : undefined;
+    return this.invokeStaticRoute(BASELINE_LIFECYCLE_ENDPOINT, command, args, {
+      ...opts,
+      ...(pinnedInstanceId !== undefined ? { instanceId: pinnedInstanceId } : {}),
+      ...(classInstanceId !== undefined ? { classInstanceId } : {}),
+    });
   }
 
   /** The control credential is independent of the bearer used by the standing connection. */
@@ -237,15 +263,7 @@ export class AgentManagerCalls {
           }) : undefined,
         });
       } else {
-        // Static launches keep their class-only grants. Resolve the launching manager's
-        // attributed describe, then use the existing bind fence to refuse sibling deliveries
-        // before effects. An explicit instance retains its existing route and grant rules.
-        const launchLocal = command === "stop" || command === "spawn" || command === "define-persona";
-        const classInstanceId = this.config.creds && launchLocal && opts.instanceId === undefined
-          ? this.config.managerInstanceId : undefined;
-        r = await this.invokeEndpoint(BASELINE_LIFECYCLE_ENDPOINT, command, input, {
-          ...opts, ...(classInstanceId !== undefined ? { classInstanceId } : {}),
-        });
+        r = await this.staticSelfInvoke(command, input, opts);
       }
     } catch (e) {
       // The verdict "nobody answered" comes from core's answer-provenance marker, NEVER from the

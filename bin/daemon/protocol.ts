@@ -46,7 +46,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "update-settings": { required: [], optional: ["auto", "notify"] },
   "update-check": { required: [], optional: [] },
   "daemon-stop": { required: [], optional: ["commit"] },
-  "daemon-retain-stop": { required: [], optional: ["commit"] },
+  "daemon-retain-stop": { required: [], optional: ["commit", "holdChanges"] },
   "service-hold-admission": { required: [], optional: [] },
   "restore-lifetime": { required: [], optional: [] },
   "space-recover": { required: ["space", "candidate", "holder"], optional: [] },
@@ -73,7 +73,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   register: { required: ["space"], optional: ["repair"] },
   "register-again": { required: ["space"], optional: [] },
   "service-connect": { required: ["space"], optional: [] },
-  "service-disconnect": { required: ["space"], optional: ["reviewed"] },
+  "service-disconnect": { required: ["space"], optional: ["reviewed", "provider"] },
   "service-disconnect-review": { required: ["space"], optional: [] },
   "service-status": { required: ["space"], optional: [] },
   "daemon-handoff": { required: [], optional: [] },
@@ -116,8 +116,8 @@ export type ReviewedLogout = NonNullable<Parameters<DaemonLogoutCoordinator["log
 export type LogoutMode = LogoutReview["mode"];
 
 export type ServiceDisconnectAgent = { id: string; name: string; application: string };
-export type ServiceDisconnectReview = { kind: "service-disconnect-review"; space: string; agents: ServiceDisconnectAgent[] | null };
-export type ReviewedServiceDisconnect = { agents: string[] | null };
+export type ServiceDisconnectReview = { kind: "service-disconnect-review"; space: string; agents: ServiceDisconnectAgent[] | null; custody?: string };
+export type ReviewedServiceDisconnect = { agents: string[] | null; custody?: string };
 export const DISCONNECT_REVIEW_UNREADABLE = "Cotal couldn't read which agents stop. Nothing was stopped or removed.";
 export const DISCONNECT_REVIEW_OLD_SERVICE = "Restart the background service before removing this space. Nothing was stopped or removed.";
 
@@ -130,16 +130,22 @@ function exactObject(value: unknown, keys: string[]): value is Record<string, un
 }
 
 export function isReviewedServiceDisconnect(value: unknown): value is ReviewedServiceDisconnect {
-  return exactObject(value, ["agents"]) && (value.agents === null || (Array.isArray(value.agents) && value.agents.every(isAgentLifecycleUid) && new Set(value.agents).size === value.agents.length));
+  if (!exactObject(value, ["agents"]) && !exactObject(value, ["agents", "custody"])) return false;
+  return (!Object.hasOwn(value, "custody") || isDisconnectCustody(value.custody))
+    && (value.agents === null || (Array.isArray(value.agents) && value.agents.every(isAgentLifecycleUid) && new Set(value.agents).size === value.agents.length));
 }
+
+const isDisconnectCustody = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 
 /** The review of one space, or nothing when any part of it is missing or wrong. Only `agents: null` says that the list
  *  could not be read; a reply without `agents` says nothing at all. */
 export function readServiceDisconnectReview(value: unknown, space: string): ServiceDisconnectReview | undefined {
   if (!value || typeof value !== "object" || !("agents" in value)) return undefined;
-  const review = value as { kind?: unknown; space?: unknown; agents: unknown };
+  const review = value as { kind?: unknown; space?: unknown; agents: unknown; custody?: unknown };
   if (review.kind !== "service-disconnect-review" || review.space !== space) return undefined;
-  if (review.agents === null) return { kind: "service-disconnect-review", space, agents: null };
+  if (review.custody !== undefined && !isDisconnectCustody(review.custody)) return undefined;
+  const custody = review.custody === undefined ? {} : { custody: review.custody };
+  if (review.agents === null) return { kind: "service-disconnect-review", space, agents: null, ...custody };
   if (!Array.isArray(review.agents)) return undefined;
   const agents: ServiceDisconnectAgent[] = [];
   for (const row of review.agents as unknown[]) {
@@ -147,7 +153,7 @@ export function readServiceDisconnectReview(value: unknown, space: string): Serv
     if (!isAgentLifecycleUid(id) || typeof name !== "string" || typeof application !== "string" || agents.some(agent => agent.id === id)) return undefined;
     agents.push({ id, name, application });
   }
-  return { kind: "service-disconnect-review", space, agents };
+  return { kind: "service-disconnect-review", space, agents, ...custody };
 }
 
 export function isReviewedLogout(value: unknown): value is ReviewedLogout {
@@ -180,7 +186,7 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-check" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "name"; readonly name?: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "daemon-stop"; readonly commit?: boolean }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "daemon-retain-stop"; readonly commit?: boolean }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "daemon-retain-stop"; readonly commit?: boolean; readonly holdChanges?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-hold-admission" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "restore-lifetime" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "space-recover"; readonly space: string; readonly candidate: string; readonly holder: string }
@@ -203,7 +209,7 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "register"; readonly space: string; readonly repair?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "register-again"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-connect"; readonly space: string }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-disconnect"; readonly space: string; readonly reviewed?: ReviewedServiceDisconnect }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-disconnect"; readonly space: string; readonly reviewed?: ReviewedServiceDisconnect; readonly provider?: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-disconnect-review"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-status"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "daemon-handoff" }
@@ -214,7 +220,7 @@ type ProtocolErrorCode =
   | "BAD_JSON" | "NOT_OBJECT" | "BAD_VERSION" | "UNKNOWN_FIELD" | "BAD_ID" | "UNKNOWN_OP" | "LINE_TOO_LONG"
   | "SCHEMA_INVALID" | "OPERATION_UNKNOWN" | "OPERATION_PARTIAL" | "MANAGER_START_NOT_ADMITTED"
   | "BAD_FIELD" | "LOGIN_IN_PROGRESS" | "TOO_MANY_REQUESTS" | "DEPENDENCY_UNAVAILABLE" | "SPACES_UNAVAILABLE" | "MANAGER_UNAVAILABLE" | "SEATS_ACTIVE" | "AGENTS_RUNNING" | "GENERATION_PENDING"
-  | "HANDOFF_UNAVAILABLE" | "HANDOFF_NOT_HELD" | "HANDOFF_CHANGED" | "REVIEW_REQUIRED";
+  | "HANDOFF_UNAVAILABLE" | "HANDOFF_NOT_HELD" | "HANDOFF_CHANGED" | "HANDOFF_BUSY" | "REVIEW_REQUIRED" | "DISCONNECT_ACCOUNT_CHANGED";
 
 export interface DaemonUpdateStatus {
   readonly restartEvidence?: { readonly prepared: boolean; readonly managers: readonly { readonly space: string; readonly seats: number; readonly fenced: boolean }[] };
@@ -223,6 +229,8 @@ export interface DaemonUpdateStatus {
   readonly latest?: string;
   readonly lastCheck?: string;
   readonly lastResult: string;
+  readonly checkFailed?: true;
+  readonly installResult?: { readonly kind: "retry" | "stopped" | "setup-incomplete"; readonly version: string };
   readonly nextAttempt?: string;
   readonly automatic: boolean;
   readonly notify?: boolean;
@@ -321,6 +329,7 @@ export interface HostedManager {
   readonly exitsInARow?: number;
   readonly startup?: { readonly elapsedSeconds: number; readonly progress: number; readonly lastLine?: string };
   readonly startupPhase?: { readonly kind: "connector-repair"; readonly startedAt: string };
+  readonly unitUnconfirmedSince?: number;
   readonly reason?: string;
   readonly lastRefusal?: string;
   readonly next?: string;
@@ -553,7 +562,8 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
   }
   if (op === "daemon-stop" || op === "daemon-retain-stop") {
     if (obj.commit !== undefined && typeof obj.commit !== "boolean") return bad(id, "commit must be a boolean");
-    return { ok: true, request: { v, id, op, ...(obj.commit !== undefined ? { commit: obj.commit } : {}) } };
+    if (obj.holdChanges !== undefined && (obj.holdChanges !== true || obj.commit)) return bad(id, "holdChanges must be true and cannot be combined with commit");
+    return { ok: true, request: { v, id, op, ...(obj.commit !== undefined ? { commit: obj.commit } : {}), ...(obj.holdChanges ? { holdChanges: true as const } : {}) } };
   }
   if (op === "connectors-repair") {
     if (obj.spaces === undefined) return { ok: true, request: { v, id, op } };
@@ -576,11 +586,16 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
     if (typeof obj.attempt !== "string" || !ATTEMPT_PATTERN.test(obj.attempt)) return bad(id, "attempt must be the 22-character attempt id from login-prompt");
     return { ok: true, request: { v, id, op, attempt: obj.attempt } };
   }
-  if (op === "service-disconnect" && obj.reviewed !== undefined) {
-    if (!isDaemonSpaceName(obj.space) || !isReviewedServiceDisconnect(obj.reviewed)) return bad(id, "reviewed must contain unique agent lifecycle IDs or null, for a valid space");
-    return { ok: true, request: { v, id, op, space: obj.space, reviewed: obj.reviewed } };
+  if (op === "service-disconnect") {
+    if (!isDaemonSpaceName(obj.space) || (obj.reviewed !== undefined && !isReviewedServiceDisconnect(obj.reviewed))) return bad(id, "reviewed must contain unique agent lifecycle IDs or null, for a valid space");
+    let provider: string | undefined;
+    if (obj.provider !== undefined) {
+      if (typeof obj.provider !== "string" || obj.provider.length > 2048) return bad(id, "invalid disconnect provider");
+      try { provider = normalizeIdpUrl(obj.provider); } catch { return bad(id, "invalid disconnect provider"); }
+    }
+    return { ok: true, request: { v, id, op, space: obj.space, ...(obj.reviewed !== undefined ? { reviewed: obj.reviewed } : {}), ...(provider !== undefined ? { provider } : {}) } };
   }
-  if (op === "manager-start" || op === "manager-status" || op === "manager-repair-cleanup" || op === "connect-check" || op === "register" || op === "register-again" || op === "service-connect" || op === "service-disconnect" || op === "service-disconnect-review" || op === "service-status") {
+  if (op === "manager-start" || op === "manager-status" || op === "manager-repair-cleanup" || op === "connect-check" || op === "register" || op === "register-again" || op === "service-connect" || op === "service-disconnect-review" || op === "service-status") {
     if (!isDaemonSpaceName(obj.space)) return bad(id, "space must be 1-64 characters of [A-Za-z0-9_-]");
     if (op === "manager-status" && obj.afterRemoval !== undefined) {
       if (obj.afterRemoval !== true) return bad(id, "afterRemoval must be true when present");

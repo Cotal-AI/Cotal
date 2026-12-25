@@ -81,7 +81,7 @@ if (process.platform !== "linux") {
       });
       const frames = result.stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
         event?: string; ok?: boolean;
-        result?: { state?: string; unit?: string; agents?: string[]; lines?: { id: string; label: string; kind: string }[]; availability?: string; version?: string | null; kind?: string | null; own?: boolean; identityKnown?: boolean; busy?: boolean; location?: string };
+        result?: { state?: string; unit?: string; agents?: string[]; lines?: { id: string; label: string; kind: string }[]; availability?: string; version?: string | null; kind?: string | null; own?: boolean; unread?: boolean; identityKnown?: boolean; busy?: boolean; location?: string };
         error?: { code?: string; message?: string; native?: { code?: string } };
       });
       return { status: result.status, frame: frames.at(-1), stdout: result.stdout, stderr: result.stderr };
@@ -297,8 +297,7 @@ if (process.platform !== "linux") {
       blocked = desktop(confirmedRestart);
     } finally { closeSync(gate); }
     const blockedOps = operations().slice(beforeBlocked);
-    check("restart during an agent-app change stops nothing", blocked?.frame?.ok === false && blocked.frame.error?.code === "LIFECYCLE_BLOCKED"
-      && blockedOps.every((op) => op !== "disable" && op !== "stop" && op !== "start" && op !== "enable" && op !== "restart"), { frame: blocked?.frame, blockedOps, stderr: blocked?.stderr });
+    check("a confirmed restart does not wait for an agent-app change", blocked?.frame?.ok === true && blocked.frame.result?.state === "restarted" && blockedOps.includes("restart"), { frame: blocked?.frame, blockedOps, stderr: blocked?.stderr });
 
     const livePaths = daemonPathsFor(resolvedHome, env);
     mkdtempReady(livePaths.parent!);
@@ -369,81 +368,41 @@ if (process.platform !== "linux") {
       && JSON.stringify(held.frame.result.agents) === JSON.stringify(shown)
       && JSON.stringify(held.frame.result.lines?.map((line) => line.id)) === JSON.stringify(ids)
       && !operations().slice(asked).some((op) => op === "disable" || op === "stop" || op === "start" || op === "restart"), held.frame ?? held.stderr);
-    const unknownOp = 'unknown op "service-hold-admission"';
-    for (const [version, code, native, message] of [
-      ["0.189.0", "UNKNOWN_OP", "RESTART_ADMISSION_UNSUPPORTED", "The background service is on an older version (0.189.0) that this app can't restart without stopping its agents. Nothing was changed, and its agents keep running."],
-      [undefined, "UNKNOWN_OP", "RESTART_ADMISSION_UNSUPPORTED", "The background service is on an older version that this app can't restart without stopping its agents. Nothing was changed, and its agents keep running."],
-      ["0.189.0", "DEPENDENCY_UNAVAILABLE", "AGENTS_UNREADABLE", "Cotal couldn't check which agents would stop, so the background service wasn't changed."],
-    ] as const) {
+    for (const [version, code] of [["0.189.0", "UNKNOWN_OP"], ["0.189.0", "DEPENDENCY_UNAVAILABLE"]] as const) {
       reportedVersion = version;
-      admissionError = { code, message: unknownOp };
+      admissionError = { code, message: 'unknown op "service-hold-admission"' };
       const before = operations().length;
-      const refused = await desktopLive({ op: "restart", confirm: true, agents: ids });
-      const steps = operations().slice(before);
-      check(`restart refuses a ${code} hold reply with status version ${version ?? "unknown"} before any service change`,
-        refused.frame?.ok === false && refused.frame.error?.code === "LIFECYCLE_BLOCKED"
-        && refused.frame.error.native?.code === native && refused.frame.error.message === message
-        && !steps.some(op => ["enable", "disable", "start", "stop", "restart"].includes(op)), { frame: refused.frame, steps, stderr: refused.stderr });
-    }
-    for (const [version, code, native, message] of [
-      ["0.189.0", "UNKNOWN_OP", "RESTART_ADMISSION_UNSUPPORTED", "The background service is on an older version (0.189.0) that this app can't remove without stopping its agents. Nothing was changed, and its agents keep running."],
-      [undefined, "UNKNOWN_OP", "RESTART_ADMISSION_UNSUPPORTED", "The background service is on an older version that this app can't remove without stopping its agents. Nothing was changed, and its agents keep running."],
-      ["0.189.0", "DEPENDENCY_UNAVAILABLE", "AGENTS_UNREADABLE", "Cotal couldn't check which agents would stop, so the background service wasn't changed."],
-    ] as const) {
-      reportedVersion = version;
-      admissionError = { code, message: unknownOp };
-      const before = operations().length;
-      const refused = await desktopLive({ op: "remove-service", confirm: true, agents: ids });
-      const steps = operations().slice(before);
-      check(`remove refuses a ${code} hold reply with status version ${version ?? "unknown"} before any service change`,
-        refused.frame?.ok === false && refused.frame.error?.code === "LIFECYCLE_BLOCKED"
-        && refused.frame.error.native?.code === native && refused.frame.error.message === message
-        && !steps.some(op => ["enable", "disable", "start", "stop", "restart"].includes(op))
-        && readFileSync(unitPath, "utf8") === unitBytes && readFileSync(receiptPath).equals(receiptBytes), { frame: refused.frame, steps, stderr: refused.stderr });
-    }
-    for (const [version, sentence] of [
-      ["0.189.0", "The background service is on an older version (0.189.0) that this app can't stop. Nothing was changed, and its agents keep running."],
-      [undefined, "The background service is on an older version that this app can't stop. Nothing was changed, and its agents keep running."],
-    ] as const) {
-      reportedVersion = version;
-      admissionError = { code: "UNKNOWN_OP", message: unknownOp };
-      const before = operations().length;
-      const refused = await desktopLive({ op: "stop", confirm: true, agents: ids });
-      const steps = operations().slice(before);
-      check(`stop refuses an UNKNOWN_OP hold reply with status version ${version ?? "unknown"} before any service change`,
-        refused.frame?.ok === false && refused.frame.error?.code === "LIFECYCLE_BLOCKED"
-        && refused.frame.error.native?.code === "RESTART_ADMISSION_UNSUPPORTED" && refused.frame.error.message === sentence
-        && !steps.some(op => ["enable", "disable", "start", "stop", "restart"].includes(op))
-        && !existsSync(marker), { frame: refused.frame, steps, stderr: refused.stderr });
+      const restartedOld = await desktopLive({ op: "restart", confirm: true, agents: ids });
+      check(`a confirmed restart goes ahead when the service answers ${code} to holding new agents back`, restartedOld.frame?.ok === true && restartedOld.frame.result?.state === "restarted"
+        && operations().slice(before).includes("restart"), { frame: restartedOld.frame, stderr: restartedOld.stderr });
     }
     reportedVersion = "0.185.3";
     admissionError = undefined;
-    const beforeSwap = operations().length;
-    const swapped = await desktopLive({ op: "restart", confirm: true, agents: ["host:twin", "host:s", "host:ghost", "agent:s:ada-1"] });
-    check("confirming two same-named hosts in the other order does not restart", swapped.frame?.ok === true && swapped.frame.result?.state === "needs-confirm"
-      && JSON.stringify(swapped.frame.result.lines?.map((line) => line.id)) === JSON.stringify(ids)
-      && !operations().slice(beforeSwap).includes("restart"), swapped.frame ?? swapped.stderr);
     inventoryState = "unread";
     const agentsUnread = await desktopLive({ op: "service" });
     const beforeUnread = operations().length;
     const unreadRestart = await desktopLive({ op: "restart" });
     inventoryState = "read";
-    check("unreadable agents are their own refusal and restart nothing", agentsUnread.frame?.ok === true && agentsUnread.frame.result?.agents === null
-      && unreadRestart.frame?.ok === false && unreadRestart.frame.error?.native?.code === "AGENTS_UNREADABLE"
+    check("agents that cannot be read are asked about as such, and the question restarts nothing", agentsUnread.frame?.ok === true && agentsUnread.frame.result?.agents === null
+      && unreadRestart.frame?.ok === true && unreadRestart.frame.result?.state === "needs-confirm" && unreadRestart.frame.result.unread === true
       && !operations().slice(beforeUnread).includes("restart"), { service: agentsUnread.frame, restart: unreadRestart.frame });
+    inventoryState = "unread";
+    const unreadConfirmed = await desktopLive({ op: "restart", confirm: true, agents: [] });
+    inventoryState = "read";
+    check("agents that cannot be read do not keep a confirmed restart from restarting", unreadConfirmed.frame?.ok === true && unreadConfirmed.frame.result?.state === "restarted"
+      && operations().slice(beforeUnread).includes("restart"), unreadConfirmed.frame ?? unreadConfirmed.stderr);
     liveGone = true;
     const beforeGone = operations().length;
     const gone = await desktopLive({ op: "restart", confirm: true, agents: ids });
     liveGone = false;
-    check("a confirm whose agents have already gone asks again with an empty list and does not restart", gone.frame?.ok === true && gone.frame.result?.state === "needs-confirm"
-      && JSON.stringify(gone.frame.result.agents) === "[]" && JSON.stringify(gone.frame.result.lines) === "[]"
-      && !operations().slice(beforeGone).includes("restart"), gone.frame ?? gone.stderr);
+    check("a confirmed restart goes ahead when its agents have already gone", gone.frame?.ok === true && gone.frame.result?.state === "restarted"
+      && operations().slice(beforeGone).includes("restart"), gone.frame ?? gone.stderr);
     const beforeStop = operations().length;
     const askedStop = await desktopLive({ op: "stop" });
     check("stop names the agent host and does not stop", askedStop.frame?.ok === true && askedStop.frame.result?.state === "needs-confirm"
       && JSON.stringify(askedStop.frame.result.agents) === JSON.stringify(shown)
       && !operations().slice(beforeStop).some((op) => op === "disable" || op === "stop" || op === "start"), askedStop.frame ?? askedStop.stderr);
-    for (const [op, reads] of [["stop", 3], ["restart", 2]] as const) {
+    for (const [op, reads] of [["restart", 2]] as const) {
       addAgentAfter = reads;
       lateAgent = false;
       const before = operations().length;
@@ -457,9 +416,6 @@ if (process.platform !== "linux") {
     rmSync(livePaths.socket, { force: true });
     rmSync(livePaths.lock, { force: true });
 
-    const kept = desktop({ op: "remove-service", confirm: true, agents: ["someone-else"] });
-    check("a different agent list does not remove the service", kept.frame?.ok === true && kept.frame.result?.state === "needs-confirm"
-      && existsSync(unitPath) && existsSync(receiptPath), kept.frame ?? kept.stderr);
     writeFileSync(unitPath, `${unitBytes}\n# tampered\n`);
     const identity = desktop({ op: "service" });
     const identityRestart = desktop({ op: "restart" });

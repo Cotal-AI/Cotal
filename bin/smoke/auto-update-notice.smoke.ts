@@ -10,7 +10,6 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { recoveryProcessStartToken } from "@cotal-ai/workspace";
-import { updateRemedy } from "../update-notice.js";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const root = mkdtempSync(join(tmpdir(), "autoupd-notice-"));
@@ -90,8 +89,6 @@ assert.match(run(["update", "--notify", "off"]), /Update notices: off/);
 assert.doesNotMatch(run(["--version"], true), /Cotal update available:/);
 assert.match(run(["update", "--notify", "on"]), /Update notices: on/);
 assert.equal((run(["--version"], true).match(/Cotal update available:/g) ?? []).length, 1);
+assert.match(run(["--version"], true), /Cotal update available: \S+ -> \S+\. Run `cotal update --self`\./);
 recoveryDuringStartup();
-for (const platform of ["darwin", "win32"] as const) assert.equal(updateRemedy(true, platform), "Run `cotal update --self`.", `the app's own copy on ${platform}`);
-assert.equal(updateRemedy(true, "linux"), "Update the desktop app with its signed platform installer.");
-assert.equal(updateRemedy(false, "linux"), "Run `cotal update --self`.");
 emitSentinel({ passed: counted.cells(), failed: 0 });

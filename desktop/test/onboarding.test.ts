@@ -54,13 +54,14 @@ test("Settings confirms a live disconnect whose refreshed status is not-requeste
 
 test("Settings reviews both spaces in one question and sends only the ids shown for each", async () => {
   const account = { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: ["team", "other"].map(space => ({ space, desired: true, observed: "connected" })) };
+  const custody = "a".repeat(64);
   let release!: () => void;
   const reading = new Promise<void>(resolve => { release = resolve; });
   const a = await app({ installed: true, count: 2, account,
     serviceControl: async request => {
       if (request.op === "service-disconnect-review") await reading;
       if (request.op === "service-disconnect-review") return { kind: "service-disconnect-review", space: request.space,
-        agents: request.space === "team" ? [{ id: "uid_writer", name: "Writer", application: "codex" }] : null };
+        ...(request.space === "team" ? { agents: [{ id: "uid_writer", name: "Writer", application: "codex" }], custody } : { agents: null }) };
       if (request.op === "service-disconnect") { account.spaces = account.spaces.filter(row => row.space !== request.space); return { state: "disconnected" }; }
     } });
   try {
@@ -81,8 +82,8 @@ test("Settings reviews both spaces in one question and sends only the ids shown 
     assert.equal(a.calls.filter(r => r.op === "service-disconnect").length, 0);
     await a.click("account-confirm");
     assert.deepEqual(structuredClone(a.calls.filter(r => r.op === "service-disconnect")), [
-      { op: "service-disconnect", space: "team", reviewed: { agents: ["uid_writer"] } },
-      { op: "service-disconnect", space: "other", reviewed: { agents: null } },
+      { op: "service-disconnect", space: "team", provider: COTAL_CLOUD_IDP, reviewed: { agents: ["uid_writer"], custody } },
+      { op: "service-disconnect", space: "other", provider: COTAL_CLOUD_IDP, reviewed: { agents: null } },
     ]);
   } finally { a.dom.window.close(); }
 });
@@ -107,10 +108,92 @@ test("Settings stops its disconnect sequence on a changed space and waits for an
     assert.equal(a.doc.activeElement, a.node("account-confirm-title"));
     await a.click("account-confirm");
     assert.deepEqual(structuredClone(a.calls.filter(r => r.op === "service-disconnect")), [
-      { op: "service-disconnect", space: "team", reviewed: { agents: [] } },
-      { op: "service-disconnect", space: "team", reviewed: { agents: ["uid_writer"] } },
-      { op: "service-disconnect", space: "other", reviewed: { agents: [] } },
+      { op: "service-disconnect", space: "team", provider: COTAL_CLOUD_IDP, reviewed: { agents: [] } },
+      { op: "service-disconnect", space: "team", provider: COTAL_CLOUD_IDP, reviewed: { agents: ["uid_writer"] } },
+      { op: "service-disconnect", space: "other", provider: COTAL_CLOUD_IDP, reviewed: { agents: [] } },
     ]);
+  } finally { a.dom.window.close(); }
+});
+
+for (const legacy of [true, false]) test(`Settings Disconnect scopes a ${legacy ? "legacy" : "current"} account frame by the provider of each space`, async () => {
+  const providerB = "https://second.example/api/auth";
+  const rows = ["team", "other", "unknown"].map((space, index) => ({ space, desired: false, observed: "connected",
+    ...(legacy ? {} : { provider: [COTAL_CLOUD_IDP, providerB, null][index] }) }));
+  const accountA = { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: legacy ? rows.slice(0, 2) : rows };
+  const accountB = { idpUrl: providerB, mode: "per-space", hostSupport: "unsupported", spaces: accountA.spaces };
+  const managers = rows.map(({ space }) => ({ space, state: "answering", instanceId: space, connectors: [{ state: "available" }] }));
+  const a = await app({ installed: true, homeStatus: { state: "ready", version: "test", managers, account: { ...accountA, spaces: rows, accounts: [accountA, accountB] } },
+    serviceControl: request => {
+      if (request.op === "spaces") return { signedInProviders: [COTAL_CLOUD_IDP, providerB], spaces: [
+        { space: "team", idp: COTAL_CLOUD_IDP, mode: "user" }, { space: "other", idp: legacy ? providerB : COTAL_CLOUD_IDP, mode: "user" },
+        { space: "unknown", ...(legacy ? {} : { idp: COTAL_CLOUD_IDP }), mode: "user" },
+      ] };
+      if (request.op === "service-disconnect-review") return { kind: "service-disconnect-review", space: request.space, agents: [] };
+    } });
+  try {
+    const shown = [...a.doc.querySelectorAll("#connected-spaces [data-space]")].map(row => row.getAttribute("data-space"));
+    assert.ok(shown.includes("other"), `Home keeps the other provider's space: ${shown.join(", ")}`);
+    if (!legacy) assert.ok(shown.includes("unknown"), `Home keeps the explicitly unknown space: ${shown.join(", ")}`);
+    await a.click("view-settings");
+    await a.click("settings-disconnect");
+    const listed = () => [...a.node("account-confirm-spaces").children].map(row => row.textContent?.split(":")[0]);
+    assert.deepEqual(listed(), ["team"], "A's question includes its own undesired space and excludes B and unknown");
+    await a.click("account-confirm");
+    assert.deepEqual(a.calls.filter(request => request.op === "service-disconnect").map(request => [request.space, request.provider]), [["team", COTAL_CLOUD_IDP]]);
+    const picker = a.node<HTMLSelectElement>("settings-account-picker");
+    picker.value = providerB;
+    picker.dispatchEvent(new a.dom.window.Event("change"));
+    await a.click("settings-disconnect");
+    assert.deepEqual(listed(), ["other"], "B's own question still offers its manually connected space");
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings Disconnect offers a legacy account row with no provider field or older map entry", async () => {
+  const provider = "https://cloud.cotal.ai/api/auth";
+  const account = { idpUrl: provider, mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] };
+  const a = await app({ installed: true, connected: true, account, serviceControl: request => {
+    if (request.op === "spaces") return { signedInProviders: [], spaces: [] };
+    if (request.op === "service-disconnect-review") return { kind: "service-disconnect-review", space: request.space, agents: [] };
+  } });
+  try {
+    await a.click("view-settings");
+    assert.equal(a.node<HTMLButtonElement>("settings-disconnect").disabled, false);
+    await a.click("settings-disconnect");
+    assert.deepEqual(a.calls.filter(request => request.op === "service-disconnect-review").map(request => request.space), ["team"]);
+  } finally { a.dom.window.close(); }
+});
+
+for (const mixed of [false, true]) test(`Settings Disconnect never offers a shared undesired legacy row with no provider evidence (${mixed ? "one account row, two signed-in providers" : "two account rows"})`, async () => {
+  const providerB = "https://second.example/api/auth";
+  const spaces = [{ space: "team", desired: false, observed: "connected" }];
+  const accountA = { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces };
+  const accountB = { ...accountA, idpUrl: providerB };
+  const managers = [{ space: "team", state: "answering", instanceId: "team", connectors: [{ state: "available" }] }];
+  const a = await app({ installed: true, homeStatus: { state: "ready", version: "test", managers, account: { ...accountA, accounts: mixed ? [accountA] : [accountA, accountB] } },
+    serviceControl: request => request.op === "spaces" ? { signedInProviders: [COTAL_CLOUD_IDP, providerB], spaces: [] } : undefined });
+  try {
+    await a.click("view-settings");
+    const disabledA = a.node<HTMLButtonElement>("settings-disconnect").disabled;
+    const picker = a.node<HTMLSelectElement>("settings-account-picker");
+    assert.ok([...picker.options].some(option => option.value === providerB));
+    picker.value = providerB; picker.dispatchEvent(new a.dom.window.Event("change"));
+    const disabledB = a.node<HTMLButtonElement>("settings-disconnect").disabled;
+    assert.deepEqual([disabledA, disabledB], [true, true]);
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings Disconnect reports a changed account and does not continue the reviewed list", async () => {
+  const account = { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: ["team", "other"].map(space =>
+    ({ space, provider: COTAL_CLOUD_IDP, desired: true, observed: "connected" })) };
+  const message = "This space is no longer confirmed for the selected account. Nothing was stopped or removed. Check your spaces again.";
+  const a = await app({ installed: true, count: 2, account, serviceControl: request => {
+    if (request.op === "service-disconnect-review") return { kind: "service-disconnect-review", space: request.space, agents: [] };
+    if (request.op === "service-disconnect") return { error: { code: "DISCONNECT_ACCOUNT_CHANGED", message } };
+  } });
+  try {
+    await a.click("view-settings"); await a.click("settings-disconnect"); await a.click("account-confirm");
+    assert.deepEqual(a.calls.filter(request => request.op === "service-disconnect").map(request => [request.space, request.provider]), [["team", COTAL_CLOUD_IDP]]);
+    assert.ok(a.node("account-outcome").textContent?.includes(message));
   } finally { a.dom.window.close(); }
 });
 // The Manager reason 0.184.1 records, word for word, on a computer with no npm.
@@ -121,7 +204,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; statusErrorDetail?: () => Record<string, unknown> | undefined; statusOnlyError?: string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown; taken?: "startup" | "late"; attempt?: string }; sessionStorageThrows?: boolean; holdResultRead?: boolean; legacyStartup?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean | "unknown"; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; statusErrorDetail?: () => Record<string, unknown> | undefined; statusOnlyError?: string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown; taken?: "startup" | "late"; attempt?: string }; sessionStorageThrows?: boolean; holdResultRead?: boolean; legacyStartup?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -218,6 +301,10 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       if (cmd === "take_command_line_note") return options.takeCommandLineNote?.() ?? false;
       if (cmd === "set_connection_state") return;
       if (cmd === "app_platform" && options.platform) return options.platform;
+      if (cmd === "app_version") {
+        if (options.interruptedAbout && !options.appVersion) throw new Error("Native app version unavailable");
+        return options.appVersion ?? "test";
+      }
       nativeCalls.push(cmd);
       if (cmd === "app_update_check") {
         checkArgs.push({ manual: args.manual });
@@ -303,6 +390,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       if (["agent-stop", "agent-terminal", "logout-review", "logout-repair", "service-disconnect-review", "service-disconnect"].includes(r.op) && serviceControl?.error) {
         return { v: 1, event: "result", ok: false, error: serviceControl.error as Frame["error"] } satisfies Frame;
       }
+      if (r.op === "update-policy" && serviceControl?.error) return { v: 1, event: "result", ok: false, error: serviceControl.error as Frame["error"] } satisfies Frame;
       if (serviceControl) return ok(serviceControl);
       const send = (frame: Frame, index: number) => callbacks.get(args.onEvent!.id)!({ message: frame, index });
       if (r.op === "update-policy") { if (options.policyPending) await new Promise(() => {}); if (options.policyHold) await new Promise<void>(resolve => { releasePolicy = resolve; }); if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
@@ -682,6 +770,47 @@ test("an unreadable automatic update preference is not off and does not block ex
   } finally { a.dom.window.close(); }
 });
 
+// The saved settings are damaged, and the service answers that the choice is unknown. Predictions: the switch is not
+// shown, one button is, nothing is installed by itself, one press sends one set to on, and the switch comes back on.
+test("a lost automatic update choice offers one button that turns automatic updates on", async () => {
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "available", version: "0.165.0" }, autoUpdates: "unknown" });
+  try {
+    await a.emit("desktop-open-settings");
+    const sets = () => JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "update-policy" && (call.auto !== undefined || call.notify !== undefined))));
+    const button = a.node<HTMLButtonElement>("update-preference-on");
+    assert.equal(a.node("update-policy").textContent, "Cotal couldn't read your automatic update setting, so it isn't installing updates by itself.");
+    assert.equal(button.hidden, false);
+    assert.equal(button.textContent, "Turn on automatic updates");
+    assert.equal(a.node("update-preference-switch").hidden, true, "a choice nobody made is not shown as a switch");
+    assert.equal(a.node("settings-update-summary").textContent, "Version 0.165.0 is available. Choose Download update.");
+    assert.equal(a.node("check-updates").textContent, "Check now", "another check cannot repair the setting, so none is suggested");
+    await a.emit("desktop-hidden");
+    assert.deepEqual(a.applyArgs, [], "a lost choice never counts as on");
+    assert.deepEqual(sets(), [], "showing the page saves nothing");
+    await a.click("update-preference-on");
+    assert.deepEqual(sets(), [{ op: "update-policy", auto: true }]);
+    assert.equal(button.hidden, true);
+    assert.equal(a.node("update-preference-switch").hidden, false);
+    assert.equal(a.node<HTMLInputElement>("update-preference").checked, true);
+    assert.notEqual(a.node("update-policy").textContent, "Cotal couldn't read your automatic update setting, so it isn't installing updates by itself.");
+  } finally { a.dom.window.close(); }
+});
+
+test("turning automatic updates on over a lost choice keeps the button and says why when it was not saved", async () => {
+  const refused = "Cotal was saving the update settings at the same moment, so your choice wasn't saved. Try again.";
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "current", checkedAt: 1 }, autoUpdates: "unknown",
+    serviceControl: r => r.op === "update-policy" && r.auto !== undefined ? { error: { code: "CONFLICT", message: refused } } : undefined });
+  try {
+    await a.emit("desktop-open-settings");
+    await a.click("update-preference-on");
+    assert.equal(a.calls.filter(call => call.op === "update-policy" && call.auto !== undefined).length, 1);
+    assert.equal(a.node("settings-message").textContent, refused);
+    assert.equal(a.node("update-preference-on").hidden, false);
+    assert.equal(a.node<HTMLButtonElement>("update-preference-on").disabled, false, "the person can press again");
+    assert.equal(a.node("update-preference-switch").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
 const policyReads = (a: { calls: Request[] }) => a.calls.filter(call => call.op === "update-policy").length;
 const WAITING: AppUpdate = { phase: "available", version: "0.165.0" };
 
@@ -711,6 +840,27 @@ test("an unreadable automatic update preference is read again on the tick while 
     a.advance(60_000);
     await a.tick();
     assert.equal(policyReads(a) - before, 1, "no further read once it answers");
+  } finally { a.dom.window.close(); }
+});
+
+test("a lost automatic update choice is read again on the tick while an update waits, and installs nothing until a read answers on", async () => {
+  let auto: boolean | "unknown" = "unknown";
+  const a = await app({ installed: true, connected: true, appUpdate: WAITING, serviceControl: r => r.op === "update-policy" && r.auto === undefined && r.notify === undefined ? { v: 1, auto, notify: "unknown" } : undefined });
+  try {
+    await a.emit("desktop-hidden");
+    for (let i = 0; i < 3; i++) {
+      const before = policyReads(a);
+      a.advance(60_000);
+      await a.tick();
+      assert.equal(policyReads(a) - before, 1, "one read per tick while the choice is unknown and an update waits");
+    }
+    assert.deepEqual(a.applyArgs, []);
+    auto = true;
+    const before = policyReads(a);
+    a.advance(60_000);
+    await a.tick();
+    assert.equal(policyReads(a) - before, 1);
+    assert.deepEqual(a.applyArgs, [{ explicit: false }], "a choice made outside the window is picked up by the next read");
   } finally { a.dom.window.close(); }
 });
 
@@ -1438,12 +1588,54 @@ test("interrupted about shows truthful unavailable computer details", async () =
   } finally { a.dom.window.close(); }
 });
 
+test("Windows stopped setup has Install again in Settings before an update check", async () => {
+  const a = await app({ installed: true, platform: "win32", interruptedAbout: true, finishedStoppedUpdate: "0.200.1", appUpdate: { phase: "idle" },
+    appReceipt: { schema: 1, from: "0.200.0", target: "0.200.1", phase: "failed", reopen: true, reason: "Setup code 25: Raw installer text" } });
+  try {
+    assert.equal(a.node("recover").textContent, "Install again");
+    await a.click("view-settings");
+    assert.equal(a.node("restart-update").hidden, false);
+    assert.equal(a.node("restart-update").textContent, "Install again");
+    assert.equal(a.node("settings-last-check").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
+for (const reason of ["Setup result is invalid JSON: raw diagnostic", "The installer did not report a result for 0.200.1", "Setup code 21: node.exe PID 1234", "Setup code 24: node.exe PID 1234"]) test(`Windows Settings keeps ${reason.split(":")[0]} in Details only`, async () => {
+  const a = await app({ installed: true, platform: "win32", appVersion: "0.200.0", appUpdate: { phase: "available", version: "0.200.1" },
+    appReceipt: { schema: 1, from: "0.200.0", target: "0.200.1", phase: "failed", reopen: true, reason } });
+  try {
+    await a.click("view-settings");
+    assert.equal(a.node("settings-update-summary").textContent?.includes(reason), false);
+    assert.match(a.node("settings-update-summary").textContent ?? "", /^Cotal 0\.200\.1 (couldn't finish installing|wasn't installed)/);
+    assert.equal(a.node("update-result-detail").textContent, reason);
+    assert.equal(a.node<HTMLDetailsElement>("update-result-details").open, false);
+    a.options.appUpdate = { phase: "current" };
+    await a.click("check-updates");
+    assert.equal(a.node("update-result-details").hidden, true);
+    assert.equal(a.node("update-result-detail").textContent, "");
+  } finally { a.dom.window.close(); }
+});
+
 test("Settings hides Release notes while the app's version is unknown", async () => {
   const a = await app({ interruptedAbout: true });
   try {
     await a.emit("desktop-open-settings");
     assert.match(a.node("settings-versions").textContent!, /^App Unavailable/);
     assert.equal(a.node("release-notes").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
+test("interrupted setup shows the native app version and opens its release notes", async () => {
+  const a = await app({ interruptedAbout: true, platform: "win32", appVersion: "0.164.7" });
+  try {
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("settings-versions").textContent, "App 0.164.7 · Service Unavailable");
+    assert.equal(a.node("connection-title").textContent, "Setup was interrupted");
+    assert.equal(a.node("machine-details").textContent, "Computer information is unavailable while setup is incomplete.");
+    assert.equal(a.node("release-notes").hidden, false);
+    assert.equal(a.calls.filter(r => r.op === "update-latest" || r.op === "update-policy").length, 0);
+    await a.click("release-notes");
+    assert.deepEqual(a.urls, ["https://github.com/Cotal-AI/Cotal/releases/tag/v0.164.7"]);
   } finally { a.dom.window.close(); }
 });
 
@@ -2171,14 +2363,14 @@ test("an applied update on a computer with no background service shows as instal
   const pastWait = async (a: Awaited<ReturnType<typeof app>>) => { a.advance(31_000); await a.emit("desktop-open-settings"); };
   const page = (a: Awaited<ReturnType<typeof app>>) => a.doc.body.textContent ?? "";
   const rows: [string, () => Promise<boolean>][] = [
-    ["no_service", async () => {
-      const a = await app({ platform: "linux", appVersion: "0.214.1", installed: true, statusError: "NOT_RUNNING", statusErrorDetail: () => ({ installed: false }), appReceipt: receipt });
+    ...(["linux", "darwin"] as const).map((platform): [string, () => Promise<boolean>] => [`no_service_${platform}`, async () => {
+      const a = await app({ platform, appVersion: "0.214.1", installed: true, statusError: "NOT_RUNNING", statusErrorDetail: () => ({ installed: false }), appReceipt: receipt });
       try {
         const before = a.node("applied-update").textContent === updated && !a.node("applied-update").hidden && !restarting.test(page(a));
         await pastWait(a);
         return before && a.node("applied-update").textContent === updated && !restarting.test(page(a)) && a.node("sidebar-status-word").textContent !== "Working";
       } finally { a.dom.window.close(); }
-    }],
+    }]),
     ...(["installed", "absent"] as const).map((label): [string, () => Promise<boolean>] => [label, async () => {
       const a = await app({ platform: "linux", appVersion: "0.214.1", installed: true, statusError: "NOT_RUNNING",
         statusErrorDetail: () => label === "installed" ? { installed: true } : undefined, appReceipt: receipt });
@@ -2270,7 +2462,7 @@ test("an applied update on a computer with no background service shows as instal
   ];
   const wrong: string[] = [];
   for (const [label, run] of rows) if (!await run()) wrong.push(label);
-  assert.deepEqual({ rows: rows.length, wrong }, { rows: 13, wrong: [] });
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 14, wrong: [] });
 });
 
 test("a continuity loss reports the installed version and no update recovery button", async () => {
@@ -3154,8 +3346,8 @@ test("the tray uses only the current catalog address, even when Home retains a c
       await a.emit("desktop-open-dashboard");
       if (!count) {
         assert.deepEqual(a.urls, [url], "no old address after the catalog drops this space");
-        assert.equal(a.node("settings-panel").hidden, false);
-        await a.click("view-connection");
+        assert.equal(a.node("connection-view").hidden, false);
+        assert.equal(a.node("notice").textContent, "Cotal can’t open the dashboard until this space is connected. Its row says what it’s waiting for.");
       }
     }
     assert.deepEqual(a.urls, [url, url], "the target is usable again after a fresh catalog read");
@@ -3569,6 +3761,31 @@ test("Open dashboard keeps the explicitly added account space without retargetin
     assert.deepEqual([...a.doc.querySelectorAll<HTMLElement>('[data-testid="connected-space-row"]')].filter(row => row.querySelector(".dot.connected")).map(row => row.dataset.space).sort(), ["other", "team"]);
     await a.click("dashboard"); assert.equal(destination().href, new URL("/machines?space=sp_other", COTAL_CLOUD_IDP).href);
     await a.emit("desktop-open-dashboard"); assert.equal(destination().search, "");
+  } finally { a.dom.window.close(); }
+});
+
+for (const [label, expected] of [
+  ["no space", "Connect this computer to a space first, then open the dashboard."],
+  ["unconfirmed connection", "Cotal can’t open the dashboard until this space is connected. Its row says what it’s waiting for."],
+  ["no dashboard page", "Cotal doesn’t know a dashboard page for this space."],
+] as const) for (const from of ["tray", "button"] as const) test(`Open dashboard stays on Home with ${label} from the ${from}`, async () => {
+  const options = { installed: true, connected: label === "no dashboard page", count: label === "no space" ? 0 : 1 };
+  const a = await app({ ...options, serviceControl: request => label === "no dashboard page" && request.op === "spaces"
+    ? { spaces: [{ space: "team", label: "My team", mode: "user", idp: COTAL_CLOUD_IDP }] } : undefined });
+  try {
+    if (from === "tray") {
+      await a.emit("desktop-open-settings"); await a.emit("desktop-open-dashboard");
+    } else {
+      // Some refusal states hide the control. Dispatch its click as a press whose eligibility changed after paint.
+      a.node<HTMLButtonElement>("dashboard").disabled = false;
+      await a.click("dashboard");
+    }
+    assert.equal(a.node("connection-view").hidden, false, "Home stays visible for the dashboard explanation");
+    assert.equal(a.node("settings-panel").hidden, true);
+    assert.equal(a.node("notice").hidden, false);
+    assert.equal(a.node("notice").textContent, expected);
+    assert.equal(a.doc.activeElement, a.node("connection-title"));
+    assert.deepEqual(a.urls, []);
   } finally { a.dom.window.close(); }
 });
 
@@ -5287,6 +5504,29 @@ test("a space whose agent host exited at start twice in a row says so on its row
       assert.doesNotMatch(row.textContent ?? "", /code 1|Manager|restarts/, "the service's own words stay off the row");
     } finally { a.dom.window.close(); }
   }
+});
+
+test("an unconfirmed agent host start explains the delay at two minutes, and an older row stays ordinary", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "starting", lastRefusal: "Manager is not answering" },
+  ] };
+  const manager = { space: "team", state: "starting", restarts: 0, hostingIntent: true, unitUnconfirmedSince: Date.now(),
+    reason: "The hosted Manager unit did not publish its process identity" };
+  const older = { space: "team", state: "starting", restarts: 0, hostingIntent: true };
+  const homeStatus = { state: "ready", version: "test", account, managers: [manager] as (typeof manager | typeof older)[] };
+  const a = await app({ installed: true, account, homeStatus });
+  const copy = () => a.doc.querySelector('[data-space="team"] small')?.textContent;
+  try {
+    const ordinary = "Starting this space. Cotal keeps trying by itself.";
+    a.advance(manager.unitUnconfirmedSince + 119_999 - a.dom.window.Date.now()); await a.quietTick();
+    assert.equal(copy(), ordinary);
+    a.advance(1); await a.quietTick();
+    assert.equal(copy(), "Cotal can't start this space's agent host yet. Cotal keeps trying by itself.");
+    assert.doesNotMatch(a.doc.querySelector('[data-space="team"]')?.textContent ?? "", /publish|process identity/);
+    homeStatus.managers = [older];
+    await a.tick();
+    assert.equal(copy(), ordinary);
+  } finally { a.dom.window.close(); }
 });
 
 test("F–G: an access observation changes only its space row and the two action refusals", async () => {

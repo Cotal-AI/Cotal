@@ -41,7 +41,14 @@ import { join } from "node:path";
 import WebSocket from "ws";
 import type { PresenceCondition, TurnImage } from "@cotal-ai/core";
 import { codexCondition } from "./agui-map.js";
+import {
+  AppServerRpcError,
+  type CodexCollaborationMode, type CodexModel, type CodexSkill, type CodexThreadSettings,
+  type ModelSelection, type RemoteEndpoint, type ServerRequest, type ThreadItem, type TurnStatus,
+} from "./app-server-contract.js";
 import { WRITABLE_TUI_SETTINGS } from "./native-rows.js";
+import { LateReplies, restoreWidening } from "./late-settings.js";
+export * from "./app-server-contract.js";
 
 /** Non-secret launch attribution variables a seat's shell needs for `cotal stop --self` and
  *  other CLI control commands that need to identify the calling seat. */
@@ -54,29 +61,6 @@ export const SEAT_ATTRIBUTION_ENV: ReadonlySet<string> = new Set([
   "COTAL_ACCEPTED_TOKEN",
   "COTAL_HOME",
 ]);
-
-/** A thread item as the notifications carry it — only the fields the host reads. */
-export interface ThreadItem {
-  type?: string;
-  id?: string;
-  text?: string;
-  /** agentMessage: `commentary` (preamble) or `final_answer`. */
-  phase?: string;
-  /** commandExecution */
-  command?: string;
-  exitCode?: number | null;
-  /** mcpToolCall */
-  tool?: string;
-  status?: string;
-  arguments?: unknown;
-  [k: string]: unknown;
-}
-
-/** Terminal turn statuses (`inProgress` is the only non-terminal one). `unknown` is not a status
- *  the wire sends; it is what a missing or unrecognized `turn.status` maps to, kept distinct from
- *  `interrupted` so the host can treat an operator's Escape (a real interrupt) and a protocol
- *  surprise (an unknown outcome) differently at the ack boundary. */
-export type TurnStatus = "completed" | "interrupted" | "failed" | "unknown" | "inProgress";
 
 interface Pending {
   resolve: (v: unknown) => void;
@@ -162,16 +146,6 @@ export const NATIVE_READS_IN_FLIGHT = 8;
  *  in model-visible history, so it reads as a plain statement of fact rather than an instruction. */
 const PRIMER = "[cotal] This session is a Cotal mesh peer.";
 
-/** Where (and with what credential) the real Codex TUI can attach to this agent's thread. */
-export interface RemoteEndpoint {
-  /** `ws://127.0.0.1:<port>` — loopback only; the child refuses to bind anything else. */
-  url: string;
-  /** The capability token the listener requires (also on disk, 0600, inside CODEX_HOME). */
-  token: string;
-  /** Absolute path of that token file. */
-  tokenFile: string;
-}
-
 /**
  * Write the capability token fail-closed.
  *
@@ -202,56 +176,6 @@ function writeTokenFile(path: string, token: string): void {
   }
 }
 
-/** An error the app-server answered to a request, as distinct from a request it never answered. */
-export class AppServerRpcError extends Error {
-  constructor(readonly code: number | undefined, message: string) {
-    super(message);
-    this.name = "AppServerRpcError";
-  }
-}
-
-/** One skill as `skills/list` reports it (measured on codex-cli 0.170.0). */
-export interface CodexSkill {
-  name: string;
-  description: string;
-  path: string;
-  enabled: boolean;
-}
-
-/** One model as `model/list` reports it, with only the fields the model switch reads. */
-export interface CodexModel {
-  model?: string;
-  supportedReasoningEfforts?: { reasoningEffort?: string }[];
-  defaultReasoningEffort?: string;
-}
-
-/** The model and reasoning effort a thread runs from its next turn. */
-export interface ModelSelection {
-  model: string;
-  effort: string;
-}
-
-/** The collaboration modes Codex lists in `collaborationMode/list` (codex-cli 0.170.0: Plan and
- *  Default). Its protocol accepts more names, which it does not list, so the seat offers these two. */
-export const CODEX_COLLABORATION_MODES = ["default", "plan"] as const;
-export type CodexCollaborationMode = (typeof CODEX_COLLABORATION_MODES)[number];
-
-/** What the seat reads of a thread's settings. `mode` is a string because a TUI on the same thread
- *  can choose a mode the seat does not offer. */
-export interface CodexThreadSettings {
-  /** The mode Codex reports for the thread: what its next turn starts with. */
-  mode: string;
-  /** The mode the thread's last turn started with, or the thread's first mode before any turn: what
-   *  is in force now. */
-  turnMode: string;
-  model?: string;
-  effort: string | null;
-  /** `untrusted`, `on-request`, `never`, or `granular` for Codex's per-kind policy. */
-  approvalPolicy?: string;
-  /** The sandbox policy's `type`: `readOnly`, `workspaceWrite`, `dangerFullAccess` or `externalSandbox`. */
-  sandbox?: string;
-}
-
 /** An approval policy's name: the string, or `granular` for the object form. */
 function approvalName(v: unknown): string | undefined {
   if (typeof v === "string") return v;
@@ -266,15 +190,6 @@ interface RpcMessage {
   params?: Record<string, unknown>;
   result?: unknown;
   error?: { code?: number; message?: string };
-}
-
-/** A request the app-server sent this host, such as an approval. `gen` is the incarnation that
- *  sent it: an answer reaches only that one. */
-export interface ServerRequest {
-  id: number | string;
-  method: string;
-  params: Record<string, unknown>;
-  gen: number;
 }
 
 interface DriverOpts {
@@ -349,6 +264,7 @@ export class AppServerDriver extends EventEmitter {
    *  about to name, whose notifications overtook its response. JSON-RPC does not order a
    *  notification after the response to a request in flight, so this cannot be assumed away. */
   private readonly pendingStarts = new Set<number>();
+  private readonly late = new LateReplies();
   /** The compaction this host asked for, until its turn is known. Codex runs a compaction as a turn
    *  of its own, but `thread/compact/start` answers `{}` without that turn's id (codex-cli 0.173.0),
    *  so the turn is claimed by what Codex reports in it: its `contextCompaction` item, which names
@@ -414,8 +330,8 @@ export class AppServerDriver extends EventEmitter {
   /**
    * Does `gen` still name the LIVE app-server? Every await in the host's launch/restart tails is
    * a point where the child can die and the crash rail can bring up a replacement. A tail that
-   * kept going would set the context id, mark the peer ready, replace the TUI and drive over an
-   * incarnation it no longer owns — and its failure branch would `die()`/`stop()` the SUCCESSOR's
+   * kept going would set the context id, mark the peer ready, replace the TUI and drive over a
+   * successor incarnation — and its failure branch would `die()`/`stop()` the successor's
    * child, turning one crash into a dead agent. Stale tails must return, silently.
    *
    * A DELIBERATE stop invalidates every tail too, and does not bump the generation — the child is
@@ -670,17 +586,16 @@ export class AppServerDriver extends EventEmitter {
     this.emit("settingsChanged");
   }
 
-  /** Write the thread's approval policy or sandbox, `fields` as `thread/settings/update` takes them
-   *  (fixed-options.ts). Resolves when Codex answers the write; `thread/settings/updated` then
-   *  reports it. `remember` keeps it to send again to a restarted thread, as the owner's choice. */
-  async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> }): Promise<void> {
+  /** Write one thread permission and keep the owner's choice for a restarted app-server. */
+  async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[]): Promise<void> {
     if (!this.threadId) throw new Error("thread not started");
-    await this.request("thread/settings/update", { threadId: this.threadId, ...fields });
-    if (remember) this.chosenWidening.set(remember.id, remember.fields);
+    const choices = remember === undefined ? [] : Array.isArray(remember) ? remember : [remember], prior = choices.map(({ id }) => [id, this.chosenWidening.get(id)] as const);
+    for (const choice of choices) this.chosenWidening.set(choice.id, choice.fields);
+    try { await this.request("thread/settings/update", { threadId: this.threadId, ...fields }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => { if (error) restoreWidening(this.chosenWidening, choices, prior); } }); }
+    catch (e) { if (e instanceof AppServerRpcError) restoreWidening(this.chosenWidening, choices, prior); throw e; }
   }
 
-  /** A restarted app-server starts its thread on the launch's approval policy and sandbox, so the
-   *  owner's allowed choices are sent again before the thread runs a turn. */
+  /** Reapply the owner's permission choices before a restarted thread runs. */
   private async reapplyWidening(threadId: string): Promise<void> {
     for (const [id, fields] of this.chosenWidening) {
       try {
@@ -717,6 +632,7 @@ export class AppServerDriver extends EventEmitter {
       p.reject(new Error(`app-server gone (${p.method})`));
     }
     this.pending.clear();
+    this.late.clear();
     this.liveTurns.clear();
     this.ownedTurns.clear();
     // Held terminals die with the thread that produced them: the host resets its own delivery
@@ -752,6 +668,7 @@ export class AppServerDriver extends EventEmitter {
     this.terminal = false;
     this.finalized = false;
     this.threadId = undefined;
+    this.late.clear();
     this.threadBuild = undefined;
     this.serverBuild = undefined;
     this.threadProvider = undefined;
@@ -954,7 +871,7 @@ export class AppServerDriver extends EventEmitter {
       browse?.signal.throwIfAborted();
       if (!this.isCurrent(gen)) throw new Error("the Codex app-server changed");
       const params = { includeHidden: !browse, ...(modelProvider ? { modelProvider } : {}), ...(cursor ? { cursor } : {}), ...(browse ? { limit: 32 } : {}) };
-      const page = (await (browse ? this.nativeRequest("model/list", params) : this.request("model/list", params))) as
+      const page = (await (browse ? this.nativeRequest("model/list", params) : this.request("model/list", params, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false }))) as
         { data?: CodexModel[]; nextCursor?: string | null } | undefined;
       if (!Array.isArray(page?.data) || (browse && page.data.length > 32)) throw new Error("invalid Codex model page");
       models.push(...page.data);
@@ -966,22 +883,19 @@ export class AppServerDriver extends EventEmitter {
     if (!this.isCurrent(gen)) throw new Error("the Codex app-server changed");
     return models;
   }
-
-  /** Run the thread on `selection` from its next turn. `thread/settings/update` leaves a running turn
-   *  as it is and tells every attached client, so the TUI's own turns follow. Model and effort both
-   *  go, because an omitted effort keeps the previous one. */
+  /** Run the thread on `selection` from its next turn. The TUI's turns follow it too. */
   async switchModel(selection: ModelSelection): Promise<void> {
     if (!this.threadId) throw new Error("thread not started");
     await this.applyModel(this.threadId, selection);
-    this.selection = selection;
   }
-
   private async applyModel(threadId: string, { model, effort }: ModelSelection): Promise<void> {
-    await this.request("thread/settings/update", { threadId, model, effort });
+    const prior = this.selection, chosen = { model, effort };
+    this.selection = chosen;
+    try { await this.request("thread/settings/update", { threadId, model, effort }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false, late: error => { if (error && this.selection === chosen) this.selection = prior; } }); }
+    catch (e) { if (e instanceof AppServerRpcError && this.selection === chosen) this.selection = prior; throw e; }
     this.startedModel = model;
     if (this.settings) this.settings = { ...this.settings, model, effort };
   }
-
   /** The thread's settings as Codex last reported them, or undefined before the thread started. */
   get threadSettings(): CodexThreadSettings | undefined {
     return this.settings;
@@ -1024,9 +938,7 @@ export class AppServerDriver extends EventEmitter {
     }
   }
 
-  /** A restarted app-server starts its thread on the launch config, so the owner's switch is applied
-   *  again before the thread runs a turn. A thread that cannot take it fails the start, because it
-   *  would otherwise run a model the agent's card does not show. */
+  /** Reapply the owner's model before a restarted thread runs. */
   private async reapplyModel(threadId: string): Promise<void> {
     const selection = this.selection;
     if (!selection) return;
@@ -1259,11 +1171,8 @@ export class AppServerDriver extends EventEmitter {
   // ---- JSON-RPC plumbing ---------------------------------------------------
 
   private consecutiveTimeouts = 0;
-
-  /** Send one request. `timeoutMs` is its deadline, {@link REQUEST_TIMEOUT_MS} by default. A request
-   *  that `counts` (the default) and times out adds to the consecutive timeouts that kill a child
-   *  that stopped answering; one that does not count only rejects. */
-  private request(method: string, params?: Record<string, unknown>, o: { timeoutMs?: number; counts?: boolean } = {}): Promise<unknown> {
+  /** Send one request; counted timeouts contribute to the unresponsive-child limit. */
+  private request(method: string, params?: Record<string, unknown>, o: { timeoutMs?: number; counts?: boolean; late?: (error: boolean) => void } = {}): Promise<unknown> {
     const id = this.nextId++;
     const timeoutMs = o.timeoutMs ?? REQUEST_TIMEOUT_MS;
     return new Promise<unknown>((resolve, reject) => {
@@ -1272,6 +1181,7 @@ export class AppServerDriver extends EventEmitter {
       if (method === "turn/start") this.pendingStarts.add(id);
       if (method === COMPACT) this.compactClaim = { since: new Set() };
       const timer = setTimeout(() => {
+        this.late.hold(id, o.late);
         this.pending.delete(id);
         if (this.pendingStarts.delete(id)) this.releaseBuffered(); // a start that never answers can hold nothing
         if (o.counts === false) return reject(new Error(`${method} timed out after ${timeoutMs}ms`));
@@ -1321,7 +1231,10 @@ export class AppServerDriver extends EventEmitter {
     // Response to one of our requests (id, no method).
     if (msg.id !== undefined && msg.method === undefined) {
       const p = this.pending.get(msg.id as number);
-      if (!p) return; // unknown/expired id — a late reply after its timeout already rejected
+      if (!p) {
+        this.late.settle(msg.id as number, msg.error !== undefined);
+        return;
+      }
       this.pending.delete(msg.id as number);
       clearTimeout(p.timer);
       this.consecutiveTimeouts = 0; // the child is alive and answering

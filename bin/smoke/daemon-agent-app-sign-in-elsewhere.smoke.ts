@@ -1,17 +1,22 @@
 /** The local daemon socket, the real sign-in worker, and two provider stand-ins. */
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { checkedHarnessInstall } from "@cotal-ai/workspace";
+import { withAppMutation } from "../daemon/agent-app-admission.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import type { DaemonResponse } from "../daemon/protocol.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "../daemon/worker-protocol.js";
 import { serveDaemon } from "../daemon/server.js";
+import { routedSignInWorker } from "./_routed-sign-in-worker.js";
 import { createSuite } from "./sentinel.mjs";
 
 const { check, finish } = createSuite();
@@ -61,6 +66,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     const userCode = raw.slice(0, 4) + '-' + raw.slice(4);
     const verificationUrl = mode === 'wrong-host' ? 'https://other.invalid/codex/device' : ['https://auth.openai.com', 'codex', 'device'].join('/');
     process.stderr.write(userCode + ' ' + verificationUrl + '\\n');
+    if (mode === 'hold-approval') return;
     send({ id, result: { type: 'chatgptDeviceCode', loginId, userCode: mode === 'bad-code' ? userCode + '\\n' : userCode, verificationUrl } });
     if (mode === 'success' || mode === 'signed-out') {
       send({ method: 'account/login/completed', params: { loginId: '00000000-0000-0000-0000-000000000000', success: false } });
@@ -113,6 +119,118 @@ const gone = () => {
 function mode(name: string) {
   for (const leaf of ["methods", "provider.pid", "signed-in"]) rmSync(byRun(leaf), { force: true });
   writeFileSync(byRun("mode"), name);
+}
+
+async function until(read: () => boolean | Promise<boolean>, description: string) {
+  const deadline = Date.now() + 5000;
+  while (!await read()) {
+    assert.ok(Date.now() < deadline, `Timed out waiting for ${description}`);
+    await delay(20);
+  }
+}
+
+async function startOnSocket() {
+  const socket = createConnection(paths.socket);
+  await once(socket, "connect");
+  socket.setTimeout(5000, () => socket.destroy());
+  const reader = createInterface({ input: socket });
+  const frames = reader[Symbol.asyncIterator]();
+  const id = randomUUID();
+  socket.write(`${JSON.stringify({ v: 1, id, appVersion: version, ...start })}\n`);
+  return { socket, async next() {
+    const next = await frames.next();
+    assert.ok(!next.done, "the requesting connection must receive a reply");
+    const frame = JSON.parse(next.value) as DaemonResponse;
+    assert.equal(frame.id, id);
+    return frame;
+  }, async close() {
+    if (socket.closed) return;
+    const closed = once(socket, "close");
+    socket.destroy();
+    await closed;
+    reader.close();
+  } };
+}
+
+async function disconnectWaiting(kind: string, beforeFrame: boolean) {
+  mode(beforeFrame ? "hold-approval" : "cancel");
+  const first = await startOnSocket();
+  try {
+    await until(() => methods().includes("account/login/start"), "the first login to start");
+    if (!beforeFrame) {
+      const frame = await first.next();
+      assert.ok(frame.ok && "event" in frame && frame.event === "agent-app-progress" && frame.attempt);
+    }
+    await first.close();
+    const lockFree = () => withAppMutation(paths, async () => true).catch(() => false);
+    try { await until(async () => gone() && await lockFree(), "the disconnected login to exit and free its lock"); }
+    catch (error) {
+      console.log(`  COUNT disconnect_silent mode=${kind} login_gone=${Number(gone())} lock_free=${Number(await lockFree())}`);
+      // Reap the stand-in on a failed assertion without letting it send an approval.
+      if (!gone()) process.kill(Number(readFileSync(byRun("provider.pid"), "utf8")), "SIGKILL");
+      await until(lockFree, "the failed cell's lock to be released");
+      check(`${kind}: close while the provider stays silent`, false, error);
+      return;
+    }
+    if (beforeFrame) console.log(`  COUNT disconnect_silent mode=${kind} login_gone=1 lock_free=1`);
+    mode("success");
+    check(`${kind}: close ${beforeFrame ? "before" : "after"} the first frame kills that login, frees its lock, and admits the next sign-in`, signedIn(await request(start)) && gone());
+  } finally { await first.close(); }
+}
+
+async function disconnectControls(kind: string) {
+  mode("success");
+  const completed = await startOnSocket();
+  try {
+    const progress = await completed.next();
+    assert.ok(progress.ok && "event" in progress && progress.event === "agent-app-progress");
+    const end = await completed.next();
+    await completed.close();
+    check(`${kind}: closing after the result leaves the completed sign-in alone`, signedIn(end) && gone() && !methods().includes("account/login/cancel"));
+  } finally { await completed.close(); }
+
+  mode("cancel");
+  const waiting = await startOnSocket();
+  let other: ReturnType<typeof createConnection> | undefined;
+  try {
+    const frame = await waiting.next();
+    assert.ok(frame.ok && "event" in frame && frame.event === "agent-app-progress" && frame.attempt);
+    other = createConnection(paths.socket);
+    await once(other, "connect");
+    const closed = once(other, "close");
+    other.destroy();
+    await closed;
+    const blocked = await request(start);
+    check(`${kind}: closing another connection leaves the requesting login running`, !gone() && hasError(blocked, "LIFECYCLE_BLOCKED", /^Wait for the current change to finish, then try again\.$/));
+    await request({ op: "agent-app-sign-in-cancel", attempt: frame.attempt });
+    await waiting.next();
+  } finally {
+    other?.destroy();
+    await waiting.close();
+  }
+}
+
+async function olderWorkerDisconnect() {
+  let disconnectMessages = 0;
+  const daemon = await serveDaemon({ paths, sessionDir: paths.state, version, stopAllowed: async () => true,
+    worker: (opts, home, services, notify) => routedSignInWorker(opts, home, services, notify, 4, message => {
+      if (message.kind === "request-disconnected") disconnectMessages++;
+    }),
+  });
+  mode("cancel");
+  let current: Awaited<ReturnType<typeof startOnSocket>> | undefined;
+  try {
+    await daemon.workerReady;
+    current = await startOnSocket();
+    const frame = await current.next();
+    assert.ok(frame.ok && "event" in frame && frame.event === "agent-app-progress" && frame.attempt);
+    await current.close();
+    const blocked = await request(start);
+    check("a protocol-4 worker gets no disconnect message and keeps its sign-in", disconnectMessages === 0 && !gone()
+      && hasError(blocked, "LIFECYCLE_BLOCKED", /^Wait for the current change to finish, then try again\.$/));
+    await request({ op: "agent-app-sign-in-cancel", attempt: frame.attempt });
+    await until(gone, "the explicit cancel to reap the older worker's login");
+  } finally { await current?.close(); await daemon.close(); }
 }
 
 async function cancellationCases() {
@@ -232,7 +350,18 @@ async function main() {
   try {
     await providerCases();
     await cancellationCases();
+    await disconnectWaiting("direct", false);
+    await disconnectWaiting("direct", true);
+    await disconnectControls("direct");
   } finally { await daemon.close(); }
+  const owner = await serveDaemon({ paths, sessionDir: paths.state, version, stopAllowed: async () => true, log: line => logs.push(line), worker: routedSignInWorker });
+  try {
+    await owner.workerReady;
+    await disconnectWaiting("owner", false);
+    await disconnectWaiting("owner", true);
+    await disconnectControls("owner");
+  } finally { await owner.close(); }
+  await olderWorkerDisconnect();
   scan();
 }
 

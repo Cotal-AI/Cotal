@@ -243,12 +243,21 @@ export function isDaemonConnectBusy(error: unknown, path: string): boolean {
   return native?.code === "EAGAIN" && native.syscall === "connect" && native.address === path;
 }
 
+function connectTimeout(path: string): Error {
+  return Object.assign(new Error(`timed out connecting to ${path}`), { code: "ETIMEDOUT" });
+}
+
+/** The endpoint closed or stayed busy while it was tried. A service that is ending does both, so a wait for its end looks again. */
+export function isEndpointUnsettled(error: unknown): boolean {
+  return ["ECONNRESET", "ETIMEDOUT"].includes((error as NodeJS.ErrnoException).code ?? "");
+}
+
 function connectTo(path: string, timeoutMs: number): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const s = netConnect(path);
     const t = runningTimer(timeoutMs, () => {
       s.destroy();
-      reject(new Error(`timed out connecting to ${path}`));
+      reject(connectTimeout(path));
     });
     s.once("connect", () => {
       t.clear();
@@ -407,7 +416,7 @@ async function openUnixPeer(opts: Pick<QueryOptions, "paths" | "peerUid" | "peer
 }
 
 /** Whether the lifetime lock at `lock` names process `pid` born at `birth`. */
-function isLockOwner(lock: string, pid: number, birth: string | undefined): boolean {
+export function isLockOwner(lock: string, pid: number, birth: string | undefined): boolean {
   const owner = readLifetimeRecord(lock);
   return owner !== undefined && owner.pid === pid && owner.start !== undefined && birth === owner.start;
 }
@@ -443,7 +452,7 @@ async function openPipe(paths: DaemonPaths, timeoutMs: number): Promise<Socket> 
   } catch (e) {
     const err = e as NodeJS.ErrnoException;
     if (err.code === "ENOENT") throw new EndpointRefusal("NOT_RUNNING", `no daemon answers at ${paths.socket}`);
-    if (err.code === "ETIMEDOUT") throw new Error(`timed out connecting to ${paths.socket}`);
+    if (err.code === "ETIMEDOUT") throw connectTimeout(paths.socket);
     // The pipe exists but its DACL does not admit this user: another account's process serves it.
     if (err.code === "EACCES" && err.syscall === "CreateFileW") throw new EndpointRefusal("PEER_UID_MISMATCH", `${paths.socket} is served by a process that does not admit this user; nothing was sent`);
     if (err.syscall !== undefined && IDENTITY_STEPS.has(err.syscall)) throw new EndpointRefusal("PEER_UID_MISMATCH", `could not read the daemon's peer identity: ${err.message}`);

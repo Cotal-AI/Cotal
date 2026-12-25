@@ -524,6 +524,21 @@ if (args === "plugin list --marketplace cotal-mesh") {
       writeFileSync(marketplaceMcp, "{}");
       await setup();
       assert.deepEqual(written, [marketplaceMcp, cachedMcp], "repair reports only the changed and recreated files");
+      const separate = join(ROOT, "chat-node");
+      const named = (path: string) => [JSON.parse(readFileSync(path, "utf8")).mcpServers.cotal.command, JSON.parse(readFileSync(join(path, "../dist/cli.json"), "utf8"))];
+      await codexSetupProvider.refresh!.run({ cotal, chatNode: () => separate });
+      assert.notEqual(materializedVersion(), version, "a separate Node is another plugin version, so Codex loads it");
+      for (const path of [marketplaceMcp, join(cache(f.codex), materializedVersion(), ".mcp.json")])
+        assert.deepEqual(named(path), [separate, { argv: cotal }], "it runs the conversation server and the CLI keeps its own");
+      const kept = materializedVersion(), refused = { cotal, chatNode: () => { throw new Error("the private Node was refused"); } };
+      for (const action of [codexSetupProvider.refresh!, codexSetupProvider.connector!])
+        await assert.rejects(async () => action.run(refused), /the private Node was refused/, action.name);
+      assert.equal(materializedVersion(), kept, "a Node that can't be trusted changes nothing");
+      assert.deepEqual(named(marketplaceMcp), [separate, { argv: cotal }]);
+      await codexSetupProvider.refresh!.run({ cotal });
+      assert.equal(materializedVersion(), version, "without one the plugin is the same as before");
+      assert.deepEqual(named(marketplaceMcp), [process.execPath, { argv: cotal }]);
+      written.length = 0;
       assert.deepEqual(codexSetupProvider.status!({ version: version.split("+")[0]!, skillsRemedy: "" }), [
         { action: "connector", label: "Codex plugin", state: "off", text: "disabled" },
       ]);

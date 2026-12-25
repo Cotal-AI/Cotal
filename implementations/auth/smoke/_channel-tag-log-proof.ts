@@ -62,9 +62,10 @@ export class FixtureWitness implements RequestLogWitness {
 
   check(prefix: readonly RequestLogPoint[], epoch: number) {
     const tip = prefix.at(-1), previous = this.tip;
-    if (this.refuseReads || !tip || !this.matchesPlacement(tip) || previous && !isDeepStrictEqual(prefix[previous.seq - 1], previous)) return false;
+    const previousIndex = previous ? prefix.findIndex(point => point.seq === previous.seq) : -1;
+    if (this.refuseReads || !tip || !this.matchesPlacement(tip) || previous && !isDeepStrictEqual(prefix[previousIndex], previous)) return false;
     if ([...this.externalRecords.values()].some(record => record.seq > tip.seq && !this.excludes(record.seq, epoch))) return false;
-    if (prefix.slice(previous?.seq ?? 0).some(point => !this.externalRecords.has(point.id) && !isDeepStrictEqual(this.pending.get(point.id), point))) return false;
+    if (prefix.slice(previousIndex + 1).some(point => !this.externalRecords.has(point.id) && !isDeepStrictEqual(this.pending.get(point.id), point))) return false;
     if ([...this.pending.values()].some(point => point.seq > tip.seq && !this.excludes(point.seq, epoch))) return false;
     this.tip = tip;
     for (const [id, point] of this.pending) if (point.seq <= tip.seq || this.excludes(point.seq, epoch)) this.pending.delete(id);
@@ -82,6 +83,7 @@ export class RequestFixtureAuthority implements RequestLogAuthority {
   terminalAllowed = true;
   beforeAccept?: (cut: RequestLogCut) => Promise<void>;
   generations?: () => TagPrerequisiteGenerations;
+  archiveHeld = true;
 
   constructor(private readonly capacity: RequestLogLimits) {}
 
@@ -101,6 +103,7 @@ export class RequestFixtureAuthority implements RequestLogAuthority {
     if (cut.epoch !== this.epoch || cut.kind !== "cleanup" && (cut.at === null || cut.at !== this.now)) return "authority";
     if ((cut.kind === "terminal" || cut.kind === "save") && !this.terminalAllowed) return "authority";
     if ((cut.kind === "prepare-save" || cut.kind === "save") && !isDeepStrictEqual(cut.checked, this.generations?.())) return "authority";
+    if (cut.audit && !this.archiveHeld) return "authority";
     if (cut.row && (cut.kind === "registration" || cut.kind === "prepare" || cut.kind === "prepare-save" || cut.kind === "terminal" || cut.kind === "save")
       && this.abandoned.has(cut.row.owner)) return "authority";
     this.accepting++;

@@ -1,6 +1,7 @@
 /** The desktop bridge's Set up chats through the built CLI, with a fake installed connector whose setup provider records its calls.
  *  `agent-app-setup` runs that provider's `connector` action once, with the inputs `cotal setup` hands it and no machineHost.
  *  Listing the apps and reading their status read the provider's marked rows and never run it. An unknown supplied space is refused.
+ *  The list also holds a Cotal connector as a version from before it recorded installers wrote it: the app still offers its installer.
  *  Run: tsx bin/smoke/daemon-desktop-agent-app-setup.smoke.ts */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -61,7 +62,7 @@ registry.register(
     available: path => { const file = process.env.CHAT_REMOVES_SPACE; if (file && existsSync(file)) unlinkSync(file); return path?.split(":").includes(${JSON.stringify(appBin)}) === true; },
     connector: { name: "chats", title: "Set up chats", explain: "Adds the fake chat tools.", run(input) {
       if (!input.resolvedPath?.split(":").includes(${JSON.stringify(appBin)}) || process.env.PATH.split(":").includes(${JSON.stringify(appBin)})) throw Error("setup needs the account path without changing the service path");
-      appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ keys: Object.keys(input).sort(), cotal: Array.isArray(input.cotal) && input.cotal.length >= 2, wrote: typeof input.wrote, machineHost: input.machineHost ?? null, signedIn: input.signedIn ?? null }) + "\\n");
+      appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ keys: Object.keys(input).sort(), cotal: Array.isArray(input.cotal) && input.cotal.length >= 2, wrote: typeof input.wrote, chatNode: typeof input.chatNode, machineHost: input.machineHost ?? null, signedIn: input.signedIn ?? null }) + "\\n");
       appendFileSync(${JSON.stringify(done)}, "done");
       return "set up";
     } },
@@ -75,6 +76,9 @@ writeFileSync(join(manifest, "extensions.json"), JSON.stringify({ extensions: [{
     { name: "fakechat", requires: ["fakechat-bin"], eventPlane: false, setup: { kind: "connector-setup", name: "fakechat" } },
     { name: "offchat", requires: ["fakechat-bin"], eventPlane: false, setup: { kind: "connector-setup", name: "offchat" } },
   ],
+}, {
+  pkg: "@cotal-ai/connector-codex", version: "0.182.0", source: "seeded", provides: [{ kind: "connector", name: "codex" }], commands: [],
+  connectors: [{ name: "codex", requires: ["codex"], eventPlane: false }],
 }] }));
 
 const baseEnv: NodeJS.ProcessEnv = {
@@ -116,16 +120,21 @@ try {
   check(listed.ok && app, `the list carries the app: ${JSON.stringify(listed)}`);
   check(JSON.stringify(app?.chats?.rows) === JSON.stringify([{ action: "connector", label: "Chats", state: "off", text: "not set up" }, { label: "Skills", state: "off", text: "not installed" }]), `the list carries the provider's status rows, marked as the provider marks them: ${JSON.stringify(app)}`);
   check(ran().length === 0, "listing the apps never runs the provider");
+  const rows = listed.result?.apps as Array<{ name: string; title: string; maker?: string; state: string; install?: { source: string } }>;
+  const older = rows.find(item => item.name === "codex");
+  check(older?.title === "Codex" && older.maker === "OpenAI" && older.state === "missing" && older.install?.source === "chatgpt.com", `a Cotal connector recorded without its installer still offers it: ${JSON.stringify(older)}`);
+  check(rows.find(item => item.name === "fakechat")?.install === undefined, "another connector recorded without an installer offers none");
   await request({ op: "agent-apps", refresh: true });
   check(ran().length === 0, "a refreshed list never runs the provider");
 
   const setup = last(await request({ op: "agent-app-setup", name: "fakechat" }));
   check(setup.ok, `agent-app-setup answers ok: ${JSON.stringify(setup)}`);
   check(ran().length === 1, `the provider's connector action ran once: ${ran().length}`);
-  const input = JSON.parse(ran()[0] ?? "{}") as { keys: string[]; cotal: boolean; wrote: string; machineHost: unknown; signedIn: unknown };
+  const input = JSON.parse(ran()[0] ?? "{}") as { keys: string[]; cotal: boolean; wrote: string; chatNode: string; machineHost: unknown; signedIn: unknown };
   check(input.cotal && input.wrote === "function", `it got this installation's cotal argv and a wrote callback: ${JSON.stringify(input)}`);
+  check(input.chatNode === "function", `it can ask for the private Node a chat keeps running: ${JSON.stringify(input)}`);
   check(input.machineHost === null, "it got no machineHost");
-  check(JSON.stringify(input.keys) === JSON.stringify(["cotal", "resolvedPath", "wrote"]), `the account path and the CLI's inputs for a computer with no signed-in space: ${JSON.stringify(input.keys)}`);
+  check(JSON.stringify(input.keys) === JSON.stringify(["chatNode", "cotal", "resolvedPath", "wrote"]), `the account path and the CLI's inputs for a computer with no signed-in space: ${JSON.stringify(input.keys)}`);
 
   const after = last(await request({ op: "agent-apps" }));
   const reread = (after.result?.apps as Array<{ name: string; chats?: { rows?: Array<{ state: string }> } }> | undefined)?.find(item => item.name === "fakechat");
