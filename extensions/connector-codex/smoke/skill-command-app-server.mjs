@@ -111,13 +111,13 @@ function updateSettings(msg) {
   if (effort !== undefined) thread.effort = effort;
   if (approvalPolicy !== undefined) thread.approval = approvalPolicy;
   if (sandboxPolicy?.type !== undefined) thread.sandbox = sandboxPolicy.type;
+  const answer = () => { reply(msg.id, {}); notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() }); };
   if (approvalPolicy === "never" && HOLD_PERMISSION_WRITE && existsSync(HOLD_PERMISSION_WRITE)) {
     const heldWrite = setInterval(() => { if (!existsSync(HOLD_PERMISSION_WRITE)) { clearInterval(heldWrite); answer(); } }, 25);
     heldWrite.unref(); return;
   }
   if (LATE_PERMISSION && existsSync(LATE_PERMISSION)) { rmSync(LATE_PERMISSION, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
   if (LATE_MODEL && existsSync(LATE_MODEL)) { rmSync(LATE_MODEL, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
-  const answer = () => { reply(msg.id, {}); notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() }); };
   if (HOLD_SETTINGS && existsSync(HOLD_SETTINGS)) {
     const held = setInterval(() => { if (!existsSync(HOLD_SETTINGS)) { clearInterval(held); answer(); } }, 25);
     held.unref(); return;

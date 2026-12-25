@@ -893,6 +893,11 @@ try {
         threadResume: relaunchedMethods.includes("thread/resume"), options: relaunchedOptions === undefined ? "not-reached" : verdict(relaunchedOptions) });
     check("the manually relaunched fresh runtime does not inherit the held condition",
       relaunched !== undefined && heldUid !== relaunchedUid && relaunched.condition?.source !== "permission-write-unresolved", relaunched);
+    const restartApproval = await call("set-option", { id: "approval-policy", value: "on-request" });
+    const restartSandbox = await call("set-option", { id: "sandbox", value: "read-only" });
+    check("the fresh runtime prepares the permission choices the ordinary restart must replay",
+      verdict(restartApproval) === "ok" && verdict(restartSandbox) === "ok",
+      { approval: verdict(restartApproval), sandbox: verdict(restartSandbox) });
     await ordinaryRestartPermissionWindow();
     const earlyOptions = await optionsNow();
     const earlyPending = typeof earlyOptions === "string" ? -1 : earlyOptions.options.filter((option) => option.unsettled !== undefined).length;

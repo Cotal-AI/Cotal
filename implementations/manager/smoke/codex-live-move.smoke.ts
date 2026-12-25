@@ -72,6 +72,7 @@ const settingsApplied = join(seatDir, "settings-applied");
 const ENTRY_ID = "smoke-live-move";
 const olderHostRoot = process.env.COTAL_SMOKE_CODEX_OLDER_HOST;
 const observeOlderHost = process.env.COTAL_OBSERVE_OLDER_HOST === "1";
+const observePermissionGaps = process.env.COTAL_OBSERVE_CODEX_PERMISSION_GAPS === "1";
 if (observeOlderHost && !olderHostRoot) throw new Error("COTAL_OBSERVE_OLDER_HOST requires COTAL_SMOKE_CODEX_OLDER_HOST");
 
 for (const dir of [
@@ -846,6 +847,45 @@ try {
 
     const activeControl = adoptedControl ?? originalControl;
 
+    if (observePermissionGaps && activeControl) {
+      const row = rosterRow(mesh, seat);
+      writeFileSync(settingsHold, "hold");
+      rmSync(settingsApplied, { force: true });
+      const unknownWrite = row ? setOption(mesh, row, "sandbox", "read-only") : Promise.resolve("unaddressable");
+      const sent = await until(() => existsSync(settingsApplied), 5_000);
+      const first = await unknownWrite;
+      const upgrade = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
+      const afterUpgrade = rosterRow(mesh, seat);
+      const readAfterUpgrade = afterUpgrade ? await readOption(mesh, afterUpgrade, "sandbox") : { verdict: "unaddressable" };
+      const setAfterUpgrade = afterUpgrade ? await setOption(mesh, afterUpgrade, "sandbox", "workspace-write") : "unaddressable";
+      const commandAfterUpgrade = afterUpgrade ? await queueCommand(mesh, afterUpgrade, "permissions", "sandbox workspace-write") : { label: "unaddressable" };
+      const commandAfterUpgradeState = afterUpgrade ? await finalCommandState(mesh, afterUpgrade, commandAfterUpgrade.id) : "unaddressable";
+      rmSync(settingsHold, { force: true });
+      console.log(`OBS F2-upgrade-unsettled ${JSON.stringify({ sent, first, upgrade, readAfterUpgrade,
+        setAfterUpgrade, commandAfterUpgrade: commandAfterUpgrade.label, commandAfterUpgradeState,
+        receivedSettings: journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(-4).map((entry) => entry.params) })}`);
+
+      const socketRow = rosterRow(mesh, seat);
+      let closedWrite = "unaddressable";
+      let closedCommand = { label: "unaddressable" } as { id?: string; label: string };
+      let closedCommandState = "unaddressable";
+      let closedRead = { verdict: "unaddressable" } as Awaited<ReturnType<typeof readOption>>;
+      if (socketRow) {
+        writeFileSync(`${log}.die-permission`, "");
+        closedWrite = await setOption(mesh, socketRow, "approval-policy", "on-request");
+        closedCommand = await queueCommand(mesh, socketRow, "permissions", "sandbox read-only");
+        closedCommandState = await finalCommandState(mesh, socketRow, closedCommand.id);
+        closedRead = await readOption(mesh, socketRow, "approval-policy");
+      }
+      const [setOptionCode = closedWrite, setOptionOutcome = "none"] = closedWrite.split("/");
+      const [commandKind = closedCommandState, commandCode = "none"] = closedCommandState.split("/");
+      console.log(`OBS F1-bundled-closed-socket ${JSON.stringify({ reached: socketRow !== undefined,
+        setOptionCode, setOptionOutcome, command: closedCommand.label, commandKind, commandCode, option: closedRead })}`);
+
+      console.log(`OBS F3-crash-during-handoff ${JSON.stringify({ reachable: false,
+        needs: "a deterministic pause inside replacement startFromHandoff before commitWorker, then an app-server exit" })}`);
+    } else {
+
     // Cell 3: mid-turn swap (V2 -> V3) during held WAITEND turn completes same turn and acks once.
     if (!activeControl) {
       notReached("mid-turn-swap-completes-same-turn-and-acks-once", "no live control endpoint");
@@ -1058,6 +1098,7 @@ try {
         && sampleFinal?.status === "waiting" && sampleFinal.activity === "permission recovery required"
         && sampleFinal.condition?.code === "failed" && sampleFinal.condition.source === "permission-write-unresolved",
         `held=${held} swapOk=${swap?.ok === true} latched=${swap?.latched === true} beforeVer=${beforeVersion ?? "none"} swapVer=${String(swap?.version ?? "none")} afterVer=${afterVersion ?? "none"} before=${before?.status ?? "none"}/${before?.condition?.source ?? "none"} sample500=${sample500?.status ?? "none"}/${sample500?.condition?.source ?? "none"} rollback=${JSON.stringify(rollback)} rollbackVer=${rollbackVersion ?? "none"} final=${sampleFinal?.status ?? "none"}/${sampleFinal?.condition?.source ?? "none"}`);
+    }
     }
 
     await second.stopWithAgents();

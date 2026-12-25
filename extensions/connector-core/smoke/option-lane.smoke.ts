@@ -14,11 +14,12 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import {
   OPTION_READ_MS, OPTION_RECORDS_MAX, OPTION_UNSETTLED_DETAIL, OPTION_WRITE_MIN_BUDGET_MS, OPTION_WRITE_MS,
   OptionLane, OptionRefused, OptionView, listFault, optionFlags,
-  type OptionAnswer, type OptionDispatcher, type OptionRead, type OptionsOutput, type OptionWriteLifecycle, type SessionOption,
+  trackedWriteNotExecuted, type OptionAnswer, type OptionDispatcher, type OptionRead, type OptionsOutput, type OptionWriteLifecycle, type SessionOption,
 } from "../src/option-lane.js";
 import { optionLaneFor } from "../src/agent-options.js";
 
 const { check, finish } = createSuite();
+const observeQueuedUnsupported = process.env.COTAL_OBSERVE_TRACKED_UNSUPPORTED === "1";
 mock.timers.enable({ apis: ["setTimeout", "Date"] });
 const now = () => Date.now();
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
@@ -211,6 +212,23 @@ const unsettled = async (l: OptionLane, id: string, value: string | boolean) => 
   const over = await l.runTrackedWrite("over-cap", "x", async () => {}).then(() => "admitted", (error) => (error as { code?: string }).code ?? "error");
   check("tracked write: unsupported admission wins before same-setting and record-limit answers",
     same === "unimplemented" && over === "unimplemented", { same, over });
+}
+if (observeQueuedUnsupported) {
+  let cause: string | undefined;
+  const h = { ...harness(), unsupported: () => cause };
+  const { l } = lane(h);
+  const g = gate();
+  const occupied = l.runExclusive(() => g.p);
+  await flush();
+  let ran = false;
+  const waiting = l.runTrackedWrite("mode", "y", async () => { ran = true; }).then(
+    () => ({ class: "resolved", code: "none", notExecuted: false }),
+    (error: unknown) => ({ class: (error as Error).constructor.name, code: (error as { code?: string }).code ?? "none", notExecuted: trackedWriteNotExecuted(error) }),
+  );
+  cause = "adapter paused";
+  g.open();
+  await occupied;
+  console.log(`OBS F4-queued-unsupported ${JSON.stringify({ ...(await waiting), ran })}`);
 }
 {
   const { l } = lane(harness());
