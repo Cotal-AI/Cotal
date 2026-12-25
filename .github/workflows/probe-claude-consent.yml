@@ -1,0 +1,38 @@
+name: What Claude records about a folder (reading only)
+on:
+  push:
+    branches: ['lane/probe-claude-consent']
+permissions:
+  contents: read
+jobs:
+  read:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Claude Code
+        shell: bash
+        run: |
+          npm install -g @anthropic-ai/claude-code@2.1.358 --allow-scripts=@anthropic-ai/claude-code || npm install -g @anthropic-ai/claude-code@2.1.358
+          claude --version
+      - name: Read (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:CLAUDE_BIN = (Get-ChildItem -Recurse -Filter claude.exe (Join-Path (npm root -g) '@anthropic-ai') | Sort-Object Length -Descending | Select-Object -First 1).FullName
+          node probe-consent.mjs
+      - name: Read (Linux)
+        if: runner.os == 'Linux'
+        run: node probe-consent.mjs
