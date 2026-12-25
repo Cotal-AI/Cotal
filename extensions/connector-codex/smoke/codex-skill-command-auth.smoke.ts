@@ -694,9 +694,19 @@ try {
     writeFileSync(`${fakeLog}.refuse-permission`, "");
     const sentRefusalAt = updates().length;
     const sentRefusal = await run({ target: "command", name: "permissions", args: "approval-policy never" });
-    check("a permissions command Codex refuses after the send ends unknown rather than not-executed",
-      sentRefusal.label === "unknown/internal" && updates().length === sentRefusalAt + 1
+    check("a permissions request Codex rejects as invalid parameters ends refused without an effect",
+      sentRefusal.label === "refused/failed-precondition" && updates().length === sentRefusalAt + 1
       && updates().at(-1)?.approvalPolicy === "never", [sentRefusal, updates().slice(sentRefusalAt)]);
+    writeFileSync(`${fakeLog}.ambiguous-permission-error`, "");
+    const ambiguousAt = updates().length;
+    const ambiguous = await run({ target: "command", name: "permissions", args: "approval-policy never" });
+    const ambiguousOptions = await optionsNow();
+    check("a permissions failure after Codex applies the write stays unknown and unsettled",
+      ambiguous.label === "unknown/internal" && updates().length === ambiguousAt + 1
+      && updates().at(-1)?.approvalPolicy === "never"
+      && opt(ambiguousOptions, "approval-policy")?.value === "never"
+      && opt(ambiguousOptions, "approval-policy")?.unsettled === "never",
+      [ambiguous, ambiguousOptions, updates().slice(ambiguousAt)]);
     const permissionsOptions = await optionsNow();
     check("Codex's settings event proves the permissions command changed approvals and sandbox",
       opt(permissionsOptions, "approval-policy")?.value === "on-request" && opt(permissionsOptions, "sandbox")?.value === "read-only", permissionsOptions);

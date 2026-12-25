@@ -90,7 +90,7 @@ writeFileSync(BIN, `#!/bin/sh\nexec "${process.execPath}" "${fileURLToPath(new U
 chmodSync(BIN, 0o755);
 const LOG = join(dir, "fake.log.jsonl");
 process.env.FAKE_CODEX_LOG = LOG;
-type Entry = { ev: string; method?: string; id?: number; answer?: "result" | "error"; params?: Record<string, unknown>; turnId?: string };
+type Entry = { ev: string; method?: string; id?: number; answer?: "result" | "rejected" | "ambiguous"; params?: Record<string, unknown>; turnId?: string };
 const journal = (): Entry[] => readFileSync(LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Entry);
 const updates = () => journal().filter((e) => e.ev === "recv" && e.method === "thread/settings/update").map((e) => e.params);
 const answers = () => journal().filter((e) => e.ev === "answer");
@@ -300,7 +300,7 @@ try {
       }
     } finally { await driver.stop(); }
   }
-  for (const outcome of ["result", "error", "none"] as const) {
+  for (const outcome of ["result", "rejected", "ambiguous", "none"] as const) {
     const policy = { fixed: { "approval-policy": ["untrusted", "on-request"] } } satisfies FixedPolicy;
     const { driver } = await seat(policy);
     const lane = new OptionLane({ runtime: { id: `fixed-options-late-${outcome}`, startedAt: 1 } });
@@ -334,22 +334,27 @@ try {
           [held, answers(), updates().slice(before)]);
         continue;
       }
-      if (outcome === "error") writeFileSync(`${LOG}.refuse-settings`, "");
+      if (outcome === "rejected") writeFileSync(`${LOG}.refuse-settings`, "");
+      if (outcome === "ambiguous") writeFileSync(`${LOG}.ambiguous-settings`, "");
       rmSync(holdPath, { force: true });
       const answered = firstId !== undefined && await until(() => answers().some((entry) => entry.id === firstId && entry.answer === outcome));
       if (answered) await driver.listSkills();
       rmSync(`${LOG}.refuse-settings`, { force: true });
+      rmSync(`${LOG}.ambiguous-settings`, { force: true });
       const after = await lane.options({ deadlineMs: 30_000, receivedAt: performance.now() });
       const fresh = await lane.setOption("approval-policy", "untrusted", { deadlineMs: 30_000, receivedAt: performance.now() });
-      check(`a set-option late ${outcome} clears only its record and permits one fresh send`,
-        after.ok && after.data.supported
-        && received && firstId !== undefined && answered
-        && after.data.options.find((option) => option.id === "approval-policy")?.unsettled === undefined
-        && after.data.options.find((option) => option.id === "approval-policy")?.value === (outcome === "result" ? "on-request" : "untrusted")
-        && fresh.ok && updates().length === before + 2, [after, fresh, answers(), updates().slice(before)]);
+      const approval = after.ok && after.data.supported ? after.data.options.find((option) => option.id === "approval-policy") : undefined;
+      check(`a set-option late ${outcome} classifies its own answer`, outcome === "ambiguous"
+        ? received && firstId !== undefined && answered && approval?.value === "on-request" && approval.unsettled === "on-request"
+          && !fresh.ok && fresh.code === "failed-precondition" && fresh.outcome === "not-executed" && updates().length === before + 1
+        : after.ok && after.data.supported && received && firstId !== undefined && answered
+          && approval?.unsettled === undefined && approval?.value === (outcome === "result" ? "on-request" : "untrusted")
+          && fresh.ok && updates().length === before + 2,
+        [after, fresh, answers(), updates().slice(before)]);
     } finally {
       rmSync(holdPath, { force: true });
       rmSync(`${LOG}.refuse-settings`, { force: true });
+      rmSync(`${LOG}.ambiguous-settings`, { force: true });
       detach?.();
       await driver.stop();
     }

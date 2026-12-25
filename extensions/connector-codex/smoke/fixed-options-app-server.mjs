@@ -68,12 +68,14 @@ function onMessage(msg) {
       return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `Invalid request: unknown variant \`${p.approvalPolicy}\`` } });
     const answer = () => {
       const refused = logPath && existsSync(`${logPath}.refuse-settings`);
-      journal({ ev: "answer", id: msg.id, answer: refused ? "error" : "result" });
+      const ambiguous = logPath && existsSync(`${logPath}.ambiguous-settings`);
+      journal({ ev: "answer", id: msg.id, answer: refused ? "rejected" : ambiguous ? "ambiguous" : "result" });
       if (refused) write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "observed late refusal" } });
       else {
         if (p.approvalPolicy !== undefined) thread.approval = p.approvalPolicy;
         if (p.sandboxPolicy?.type !== undefined) thread.sandbox = p.sandboxPolicy.type;
-        reply(msg.id, {});
+        if (ambiguous) write({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "failed after apply" } });
+        else reply(msg.id, {});
         report();
       }
     };

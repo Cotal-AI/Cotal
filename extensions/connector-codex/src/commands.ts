@@ -16,7 +16,7 @@
  */
 import { CommandRefused, OptionRefused, trackedWriteNotExecuted, type CommandDispatcher, type OptionWriteLifecycle } from "@cotal-ai/connector-core";
 import type { CommandEntry } from "@cotal-ai/core";
-import { AppServerNotRunningError, AppServerRpcError, CompactRefused, type AppServerDriver, type CodexSkill } from "./app-server.js";
+import { AppServerNotRunningError, AppServerRpcError, CompactRefused, isRpcRequestRejection, type AppServerDriver, type CodexSkill } from "./app-server.js";
 import { listModelChoices } from "./model-choices.js";
 import { switchModel } from "./model-switch.js";
 import { codexNative, type NativeHost } from "./native.js";
@@ -68,6 +68,7 @@ async function setPermissions(host: ThreadHost, setting: CodexWideningId, value:
     await host.writeSettings(fields, { id: setting, fields }, lifecycle);
   } catch (e) {
     if (e instanceof AppServerNotRunningError) throw new OptionRefused(`the Codex ${host.thread ? "app-server is not running" : "thread is not ready"}`, "unimplemented");
+    if (e instanceof AppServerRpcError && isRpcRequestRejection(e)) throw new OptionRefused(`Codex refused the ${setting} write: ${e.message}`);
     throw e;
   }
   return `${setting} ${value}`;
