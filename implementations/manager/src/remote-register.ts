@@ -23,13 +23,14 @@ import {
   registerServingInstance,
   serveIssuanceGateKv,
   standaloneConnectOpts,
+  unansweredDial,
   type EpServeGrant,
 } from "@cotal-ai/core";
 import { MANAGER_ENDPOINT, managerAuthorityContractSource, managerClusterArtifacts } from "./manager-service-contract.js";
 import { registrationProgress, watchFamilyRead } from "./registration-progress.js";
 
 function brokerDialFailed(error: unknown, server: string): boolean {
-  if (error instanceof TimeoutError) return true;
+  if (unansweredDial(error)) return true;
   const cause = error instanceof ConnectionError ? error.cause : error;
   const code = (cause as NodeJS.ErrnoException | undefined)?.code;
   return /^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|ENOTFOUND|EAI_AGAIN)$/.test(code ?? "") ||
