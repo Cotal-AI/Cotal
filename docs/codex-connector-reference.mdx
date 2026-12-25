@@ -219,6 +219,8 @@ definitive answer arrives or a different runtime starts. Restarting only the app
 it or send another write for that setting. A write Codex still has not answered after 10 seconds reads
 `unknown` while its unsettled record remains. A write that provably was never sent because the Codex
 thread is not ready or the app-server is not running is refused and is not replayed after a restart.
+The same record rule applies to connector-native permission commands: only a typed refusal proves no
+send, while any other error leaves the setting unsettled.
 If the app-server exits with such a sent write unresolved, this runtime remains online
 in a failed recovery-required state and runs no more turns. Stop and relaunch it deliberately to recover.
 The hold lasts only for this runtime. Host loss, ordinary managed continuation, or supervised Manager

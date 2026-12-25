@@ -383,8 +383,14 @@ export class OptionLane {
     });
   }
 
-  /** Run one connector-native write with the same per-setting record as `set-option`. */
+  /** Run one connector-native write with the same per-setting record as `set-option`. The callback
+   *  rejects with {@link OptionRefused} only when it proves nothing was sent. It calls
+   *  `lifecycle.unknown()` when the outcome becomes unknown before it settles; every other
+   *  rejection also means the lane cannot know whether the write was sent and leaves the record
+   *  unsettled. A later definitive success, refusal or `lifecycle.settled()` ends that record. */
   runTrackedWrite<T>(id: string, value: OptionValue, fn: (lifecycle: OptionWriteLifecycle) => Promise<T>): Promise<T> {
+    const early = this.refusalNow();
+    if (early) return Promise.reject(new EpEnvelopeError(early.code, early.message, undefined, "not-executed"));
     const held = this.records.get(id);
     if (held) return Promise.reject(new EpEnvelopeError("failed-precondition", "an earlier write to this option is not settled yet", undefined, "not-executed"));
     if (this.records.size >= OPTION_RECORDS_MAX)
@@ -440,7 +446,10 @@ export class OptionLane {
     catch (error) { call = Promise.reject(error); }
     call.then(
       (value) => { settled(); resolve(value); },
-      (error) => { if (record.phase === "active") settled(); reject(error); },
+      (error) => {
+        if (error instanceof OptionRefused) settled(); else unknown();
+        reject(error);
+      },
     ).finally(() => clearTimeout(bound)).catch(() => {});
   }
 

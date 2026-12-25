@@ -14,7 +14,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import {
   OPTION_READ_MS, OPTION_RECORDS_MAX, OPTION_UNSETTLED_DETAIL, OPTION_WRITE_MIN_BUDGET_MS, OPTION_WRITE_MS,
   OptionLane, OptionRefused, OptionView, listFault, optionFlags,
-  type OptionAnswer, type OptionDispatcher, type OptionRead, type OptionsOutput, type SessionOption,
+  type OptionAnswer, type OptionDispatcher, type OptionRead, type OptionsOutput, type OptionWriteLifecycle, type SessionOption,
 } from "../src/option-lane.js";
 import { optionLaneFor } from "../src/agent-options.js";
 
@@ -55,6 +55,10 @@ function harness(): Harness {
   return h;
 }
 const lane = (d?: OptionDispatcher) => { const l = new OptionLane({ runtime: RT, now }); const detach = l.attach(d); return { l, detach }; };
+const unsettled = async (l: OptionLane, id: string, value: string | boolean) => {
+  const read = await l.options(budget());
+  return read.ok && read.data.supported && read.data.options.some((entry) => entry.id === id && entry.unsettled === value);
+};
 
 // ── serving and flags (finding 1: the capability matrix) ──
 {
@@ -160,6 +164,77 @@ const lane = (d?: OptionDispatcher) => { const l = new OptionLane({ runtime: RT,
   const { l } = lane(h);
   const w = await l.setOption("mode", "y", budget());
   check("a confirmed write whose option the read-back no longer lists: internal/executed", code(w) === "internal/executed", w);
+}
+
+// ── exported tracked native writes: admission and explicit settlement ──
+{
+  const { l } = lane(harness());
+  const first = await l.runTrackedWrite("mode", "y", async () => { throw new Error("plain failure"); }).then(() => "ok", () => "error");
+  let secondRan = false;
+  const second = await l.runTrackedWrite("mode", "x", async () => { secondRan = true; }).then(() => "admitted", () => "refused");
+  check("tracked write: a generic immediate rejection stays unsettled and reserves its setting",
+    first === "error" && await unsettled(l, "mode", "y") && second === "refused" && !secondRan,
+    { first, second, secondRan });
+}
+{
+  const { l } = lane(harness());
+  const g = gate();
+  const first = l.runTrackedWrite("mode", "y", () => g.p).then(() => "ok", () => "error");
+  await tick(OPTION_WRITE_MS);
+  g.shut(new OptionRefused("late refusal"));
+  await flush();
+  await first;
+  check("tracked write: a typed late refusal after the bound ends its record", !await unsettled(l, "mode", "y"));
+  check("tracked write: the refused setting is admitted again", await l.runTrackedWrite("mode", "x", async () => {}).then(() => true, () => false));
+}
+{
+  const l = new OptionLane({ runtime: RT, now });
+  const detach = l.attach(harness());
+  detach();
+  let ran = false;
+  const first = await l.runTrackedWrite("mode", "y", async () => { ran = true; }).then(() => "admitted", (error) => (error as { code?: string }).code ?? "error");
+  const second = await l.runTrackedWrite("mode", "x", async () => { ran = true; }).then(() => "admitted", (error) => (error as { code?: string }).code ?? "error");
+  l.attach(harness());
+  check("tracked write: detached admission wins before same-setting reservation and never runs after reattach",
+    first === "unavailable" && second === "unavailable" && !ran, { first, second, ran });
+  check("tracked write: detached refusal leaves no record", await l.runTrackedWrite("mode", "x", async () => {}).then(() => true, () => false));
+}
+{
+  let cause: string | undefined;
+  const h = { ...harness(), unsupported: () => cause };
+  const { l } = lane(h);
+  for (let i = 0; i < OPTION_RECORDS_MAX; i++) {
+    await l.runTrackedWrite(`held-${i}`, "y", async () => { throw new Error("unknown"); }).catch(() => {});
+  }
+  cause = "adapter paused";
+  const same = await l.runTrackedWrite("held-0", "x", async () => {}).then(() => "admitted", (error) => (error as { code?: string }).code ?? "error");
+  const over = await l.runTrackedWrite("over-cap", "x", async () => {}).then(() => "admitted", (error) => (error as { code?: string }).code ?? "error");
+  check("tracked write: unsupported admission wins before same-setting and record-limit answers",
+    same === "unimplemented" && over === "unimplemented", { same, over });
+}
+{
+  const { l } = lane(harness());
+  const refused = await l.runTrackedWrite("mode", "y", async () => { throw new OptionRefused("nothing sent"); }).then(() => false, () => true);
+  check("tracked write: an immediate typed refusal is definite no-send and ends its record",
+    refused && !await unsettled(l, "mode", "y") && await l.runTrackedWrite("mode", "x", async () => {}).then(() => true, () => false));
+}
+{
+  const { l } = lane(harness());
+  let lifecycle!: OptionWriteLifecycle;
+  const g = gate();
+  const first = l.runTrackedWrite("mode", "y", async (state) => { lifecycle = state; await g.p; });
+  await flush();
+  lifecycle.unknown();
+  g.shut(new Error("unknown outcome"));
+  await first.catch(() => {});
+  check("tracked write: explicit lifecycle unknown remains unsettled", await unsettled(l, "mode", "y"));
+  lifecycle.settled();
+  check("tracked write: that lifecycle's later definitive settlement ends its record", !await unsettled(l, "mode", "y"));
+}
+{
+  const { l } = lane(harness());
+  const ok = await l.runTrackedWrite("mode", "y", async () => "written");
+  check("tracked write: success ends its record", ok === "written" && !await unsettled(l, "mode", "y"));
 }
 
 // ── overlays and the cap (finding 5) ──
