@@ -5,7 +5,6 @@ import {
   RUN_LAUNCH_DEADLINE_MS,
   isConcreteChannel,
   assertValidChannel,
-  channelInAllow,
   assertLifecycleToken,
   isPublishPermissionDenied,
   EP_UNANSWERED,
@@ -21,6 +20,7 @@ import {
 import type { MeshAgent } from "./agent.js";
 import type { LogicPort } from "./agent-port.js";
 import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
+import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
 
 /** Client-side floor for a spawn action's submit + follow. The manager acceptance carries the exact
  *  connector-selected readiness budget, and core extends the follow through that budget plus
@@ -39,6 +39,7 @@ export interface AgentSupervisionDeps {
   listManagerEndpoints: (...args: Parameters<MeshAgent["listManagerEndpoints"]>) => ReturnType<MeshAgent["listManagerEndpoints"]>;
   managerInvoke: (...args: Parameters<MeshAgent["managerInvoke"]>) => ReturnType<MeshAgent["managerInvoke"]>;
   requireConnected: (...args: Parameters<MeshAgent["requireConnected"]>) => ReturnType<MeshAgent["requireConnected"]>;
+  settledChannelAccess: () => ReturnType<MeshAgent["settledChannelAccess"]>;
   send: (...args: Parameters<MeshAgent["send"]>) => ReturnType<MeshAgent["send"]>;
 }
 
@@ -81,7 +82,7 @@ export class AgentSupervision {
    *  `opts.persona` defines the helper inline, with `name` as its name: the manager validates and
    *  bounds it as it does a catalog file. Its `model` is audited like the `opts.model` override. */
   async spawn(name: string, role?: string, opts?: { agent?: string; model?: string; variant?: string; launchOptions?: Record<string, unknown>; cwd?: string; prompt?: string; events?: boolean; runtime?: string; instance?: string; join?: string[]; persona?: InlinePersona; once?: { deadlineMs?: number } }): Promise<ControlReply & { instanceId?: string }> {
-    await this.requireConnected();
+    const access = await this.deps.settledChannelAccess();
     const raw = opts?.model;
     if (raw !== undefined && !raw.trim())
       return { ok: false, error: "model: must not be empty" };
@@ -95,8 +96,8 @@ export class AgentSupervision {
       if (!isConcreteChannel(ch)) return { ok: false, error: `join: "${ch}" must be a concrete channel (no wildcard)` };
       const route = hasPluginRoot(ch) ? this.port.read.channelRoutingMode() : "legacy";
       if (route === undefined) return { ok: false, error: ROUTING_UNKNOWN };
-      if (!channelInAllow(this.config.allowSubscribe, ch, route === "isolated"))
-        return { ok: false, error: `join: "${ch}" is not within your read ACL (allowSubscribe) [${this.config.allowSubscribe.join(", ")}]; a spawn can only hand on channels you may read yourself` };
+      if (!access.canRead(ch, route === "isolated"))
+        return { ok: false, error: `join: #${ch}: ${outsideChannelAccess("read", access)}; a spawn can only hand on channels you may read yourself.${channelAccessNotice(access)}` };
     }
     let instance: string | undefined;
     try {
@@ -107,7 +108,13 @@ export class AgentSupervision {
     }
     if (this.config.userAuth && instance !== undefined && this.config.managerInstanceId !== undefined && instance !== this.config.managerInstanceId)
       return { ok: false, error: `The requested manager instance differs from this credential's instance authority. This seat can only start helpers on its ${this.config.turnRelay === false ? "" : "launching "}Manager (${this.config.managerInstanceId}). For another computer, select it in Cotal Cloud or use the CLI on the target computer.` };
-    const args = { name, role, agent: opts?.agent, model: requested || undefined, variant: opts?.variant, launchOptions: opts?.launchOptions, cwd: opts?.cwd, prompt: opts?.prompt, events: opts?.events, runtime: opts?.runtime, join: opts?.join, persona: opts?.persona, callerAcl: { allowSubscribe: this.config.allowSubscribe, allowPublish: this.config.allowPublish }, once: opts?.once };
+    const isolated = this.port.read.channelRoutingMode() === "isolated";
+    // A family this agent may use only partly is not handed on.
+    const callerAcl = {
+      allowSubscribe: access.read.filter((channel) => access.canRead(channel, isolated)),
+      allowPublish: access.post.filter((channel) => access.canPost(channel, isolated)),
+    };
+    const args = { name, role, agent: opts?.agent, model: requested || undefined, variant: opts?.variant, launchOptions: opts?.launchOptions, cwd: opts?.cwd, prompt: opts?.prompt, events: opts?.events, runtime: opts?.runtime, join: opts?.join, persona: opts?.persona, callerAcl, once: opts?.once };
     // P2 item 2 (2b): spawn is an ACTION — follow the acceptance to the terminal so cotal_spawn
     // stays synchronous (the MCP reply carries the live outcome, not the pre-launch acceptance).
     const key = canonicalJson(JSON.parse(JSON.stringify({ ...args, instance, caller: this.port.read.principal(), lifecycleUid: this.config.lifecycleUid })));

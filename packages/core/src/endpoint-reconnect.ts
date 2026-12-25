@@ -132,7 +132,7 @@ export class EndpointReconnect {
       // bearer expiry would ask for the old listing generation under a different ceiling (§13.15).
       this.deps.rotateUserInbox();
       try {
-        await this.parts.connection.connectAndBind();
+        await this.parts.connection.connectAndBind(drainRequests);
       } catch (error) {
         if (!this.lifecycle.stopped) throw error;
       }

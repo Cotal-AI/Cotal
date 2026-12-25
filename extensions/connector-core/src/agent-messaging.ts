@@ -8,6 +8,7 @@ import {
   resolvePeer as resolvePeerInRoster,
   shownPeerName,
   type AnycastStatus,
+  type ChannelAccess,
   assertValidRole,
   type Part,
   type Presence,
@@ -18,6 +19,8 @@ import type { MeshAgentOptions } from "./agent-support.js";
 import type { InboxItem } from "./agent-inbox.js";
 import type { Correlation, MeshAgent } from "./agent.js";
 import type { LogicPort } from "./agent-port.js";
+import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
+import { channelAccessNotice, defaultPostChannel, outsideChannelAccess } from "./channel-access.js";
 
 /** How many unanswered directed messages, asked questions, and DM or anycast senders one session
  *  remembers for reply correlation. */
@@ -81,6 +84,7 @@ export interface AgentMessagingDeps {
   id: () => MeshAgent["id"];
   readRoster: (...args: Parameters<MeshAgent["readRoster"]>) => ReturnType<MeshAgent["readRoster"]>;
   requireConnected: (...args: Parameters<MeshAgent["requireConnected"]>) => ReturnType<MeshAgent["requireConnected"]>;
+  settledChannelAccess: () => ReturnType<MeshAgent["settledChannelAccess"]>;
   roleHolders: (...args: Parameters<MeshAgent["roleHolders"]>) => ReturnType<MeshAgent["roleHolders"]>;
   unanswered: () => MeshAgent["unanswered"];
 }
@@ -236,9 +240,9 @@ export class AgentMessaging {
 
   // ---- sending -------------------------------------------------------------
 
-  private async requireSendConnection(): Promise<void> {
+  private async requireSendConnection(): Promise<ChannelAccess> {
     try {
-      await this.requireConnected();
+      return await this.deps.settledChannelAccess();
     } catch (error) {
       throw new Error(`${(error as Error).message}. The message was not sent.`, { cause: error });
     }
@@ -248,16 +252,34 @@ export class AgentMessaging {
     await this.requireSendConnection();
     const clean = normalizeMentions(mentions);
     if (clean) await this.assertKnownMentions(clean);
-    const msg = await this.port.publish.multicast(text, { channel, mentions: clean, ...this.stamp().stamp });
+    const access = await this.requireSendConnection();
+    const target = channel ?? this.defaultSendTarget(access);
+    if (target !== undefined) this.requirePostChannel(target, access);
+    const msg = await this.port.publish.multicast(text, { channel: target, mentions: clean, ...this.stamp().stamp });
     this.recordSentExcerpt(msg, text);
     return msg;
   }
 
   async sendChatParts(channel: string, text: string, parts: Part[]): Promise<number> {
-    await this.requireSendConnection();
+    this.requirePostChannel(channel, await this.requireSendConnection());
     const { msg, seq } = await this.port.publish.multicastWithAck(text, { channel, parts, chatOnly: true, ...this.stamp().stamp });
     this.recordSentExcerpt(msg, text);
     return seq;
+  }
+
+  private defaultSendTarget(access: ChannelAccess): string | undefined {
+    const target = defaultPostChannel(access, this.port.read.joinedChannels(), this.port.read.channelRoutingMode());
+    if (target === undefined && access.state !== "open")
+      throw new Error(`no default channel you may post to; name a channel explicitly.${channelAccessNotice(access)}`);
+    return target;
+  }
+
+  private requirePostChannel(channel: string, access: ChannelAccess): void {
+    if (access.state === "open") return;
+    const route = this.port.read.channelRoutingMode();
+    if (hasPluginRoot(channel) && route === undefined) throw new Error(ROUTING_UNKNOWN);
+    if (!access.canPost(channel, route === "isolated"))
+      throw new Error(`you may not post to #${channel}: ${outsideChannelAccess("post", access)}.${channelAccessNotice(access)}`);
   }
 
   /**

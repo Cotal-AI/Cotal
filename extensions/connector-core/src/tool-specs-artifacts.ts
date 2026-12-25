@@ -32,11 +32,14 @@ import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import {
-  AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, assertValidChannel, channelInAllow,
+  AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, assertValidChannel,
   confirmAttach, createPrivateFileParts, createPrivateRecord, ensureDirNoSymlink, fetchArtifactTo, hardenPrivate, isConcreteChannel,
   putArtifact, type ArtifactsCaller, type ArtifactSource, type Part,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
+import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
+import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
+import { logicPortOf } from "./agent-port-held.js";
 import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
 /** The largest image `cotal_artifact_fetch` also returns as image content; a larger one is saved only. Its
@@ -284,9 +287,18 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
       try {
         assertValidChannel(channel);
         if (!isConcreteChannel(channel)) throw new Error("choose one concrete channel to post to");
-        if (!channelInAllow(config.allowPublish, channel)) throw new Error(`you may not post to #${channel} (outside allowPublish)`);
+        const checkPost = async () => {
+          const access = await agent.settledChannelAccess();
+          if (hasPluginRoot(channel) && access.state !== "open") {
+            const route = logicPortOf(agent).read.channelRoutingMode();
+            if (route === undefined) throw new Error(ROUTING_UNKNOWN);
+            if (route === "isolated") throw new Error("attachments must be posted to chat channels");
+          }
+          if (!access.canPost(channel)) throw new Error(`you may not post to #${channel}: ${outsideChannelAccess("post", access)}.${channelAccessNotice(access)}`);
+        };
+        await checkPost();
         file = await openWorkspaceFile({ workspace, seat, home: folders?.save }, path);
-        await agent.whenConnected();
+        await checkPost();
         upload = await putArtifact(endpoint, file, { name, mediaType });
       } catch (e) {
         return err(`cotal_artifact_send: no post attempted: ${(e as Error).message}`);
