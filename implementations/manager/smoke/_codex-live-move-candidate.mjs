@@ -42,6 +42,11 @@ process.on("message", async (msg) => {
     }
     return;
   }
+  if (msg.kind === "seat-facts") {
+    const adopted = manager.agents.get(seat);
+    process.send?.({ kind: "seat-facts", hostPid: adopted?.handle.pid, lifecycleUid: adopted?.lifecycleUid });
+    return;
+  }
   if (msg.kind === "stop") {
     try {
       await manager.stop({ withAgents: true });

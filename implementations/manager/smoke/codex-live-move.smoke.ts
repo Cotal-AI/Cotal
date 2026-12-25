@@ -363,6 +363,8 @@ type JournalRow = {
   thread?: string;
   cotalLeak?: string[];
   params?: { threadId?: string; input?: Array<{ text?: string }> };
+  startupHold?: boolean;
+  crashNow?: boolean;
 };
 const journal = (): JournalRow[] =>
   existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as JournalRow) : [];
@@ -604,6 +606,7 @@ type CandidateChild = {
   adoptedControl?: ControlEndpoint;
   getStatus(): Promise<ManagerStatus>;
   getScreen(): Promise<string>;
+  getSeatFacts(): Promise<{ hostPid?: number; lifecycleUid?: string }>;
   stopWithAgents(): Promise<void>;
   forceKill(): void;
 };
@@ -667,6 +670,11 @@ async function startCandidateManagerProcess(opts: {
       const p = waitMsg<{ kind: "screen"; text: string }>("screen", 15_000);
       proc.send!({ kind: "screen" });
       return (await p).text;
+    },
+    async getSeatFacts(): Promise<{ hostPid?: number; lifecycleUid?: string }> {
+      const p = waitMsg<{ kind: "seat-facts"; hostPid?: number; lifecycleUid?: string }>("seat-facts", 15_000);
+      proc.send!({ kind: "seat-facts" });
+      return p;
     },
     async stopWithAgents(): Promise<void> {
       if (proc.exitCode !== null || proc.signalCode !== null) return;
@@ -908,6 +916,7 @@ try {
 
     if (observePermissionGap === "2" && activeControl) {
       const row = rosterRow(mesh, seat);
+      const beforeSetFacts = await second.getSeatFacts();
       writeFileSync(settingsHold, "hold");
       rmSync(settingsApplied, { force: true });
       const settingsAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
@@ -918,12 +927,39 @@ try {
       const setHeldVersion = await sendControl(activeControl, { op: "version" });
       rmSync(settingsHold, { force: true });
       const setAdvanced = await until(async () => (await sendControl(activeControl, { op: "version" }))?.version === V8, 20_000);
+      const afterSetUpgrade = rosterRow(mesh, seat);
+      const afterSetFacts = await second.getSeatFacts();
       const setWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(settingsAt)
         .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.sandboxPolicy !== undefined);
       check("permission set-option late settlement automatically completes its latched upgrade without a duplicate write",
         setSent && setFirst === "internal/unknown" && setUpgrade?.latched === true && setHeldVersion?.version === V2
         && setAdvanced && setWrites.length === 1,
         `sent=${setSent} first=${setFirst} latched=${String(setUpgrade?.latched)} held=${String(setHeldVersion?.version)} advanced=${setAdvanced} writes=${setWrites.length}`);
+
+      const beforeRollback = rosterRow(mesh, seat);
+      const beforeRollbackFacts = await second.getSeatFacts();
+      const rollback = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V9, workerSha256: setV9Fail.workerSha256 }, 25_000);
+      const afterRollback = rosterRow(mesh, seat);
+      const afterRollbackFacts = await second.getSeatFacts();
+      console.log(`OBS F2-runtime-continuity ${JSON.stringify({
+        commit: {
+          beforeIdDefined: row?.runtime?.id !== undefined, afterIdDefined: afterSetUpgrade?.runtime?.id !== undefined,
+          idsEqual: row?.runtime?.id === afterSetUpgrade?.runtime?.id,
+          startsEqual: row?.runtime?.startedAt === afterSetUpgrade?.runtime?.startedAt,
+          beforeHostPidDefined: beforeSetFacts.hostPid !== undefined, afterHostPidDefined: afterSetFacts.hostPid !== undefined,
+          hostPidsEqual: beforeSetFacts.hostPid === afterSetFacts.hostPid,
+          lifecyclesEqual: row?.lifecycleUid === afterSetUpgrade?.lifecycleUid && beforeSetFacts.lifecycleUid === afterSetFacts.lifecycleUid,
+        },
+        rollback: {
+          replyOk: rollback?.ok === false,
+          beforeIdDefined: beforeRollback?.runtime?.id !== undefined, afterIdDefined: afterRollback?.runtime?.id !== undefined,
+          idsEqual: beforeRollback?.runtime?.id === afterRollback?.runtime?.id,
+          startsEqual: beforeRollback?.runtime?.startedAt === afterRollback?.runtime?.startedAt,
+          beforeHostPidDefined: beforeRollbackFacts.hostPid !== undefined, afterHostPidDefined: afterRollbackFacts.hostPid !== undefined,
+          hostPidsEqual: beforeRollbackFacts.hostPid === afterRollbackFacts.hostPid,
+          lifecyclesEqual: beforeRollback?.lifecycleUid === afterRollback?.lifecycleUid && beforeRollbackFacts.lifecycleUid === afterRollbackFacts.lifecycleUid,
+        },
+      })}`);
 
       writeFileSync(settingsHold, "hold");
       rmSync(settingsApplied, { force: true });
@@ -961,6 +997,7 @@ try {
         `sent=${neverSent} first=${neverFirst} latched=${String(neverUpgrade?.latched)} held=${String(neverHeldVersion?.version)} writes=${neverWrites.length}`);
       rmSync(settingsHold, { force: true });
     } else if (observePermissionGap === "1" && activeControl) {
+      const switches = journal().findLast((entry) => entry.ev === "observationSwitches");
       const observeClosed = async (route: "set-option" | "permissions") => {
         const beforeCrash = rosterRow(mesh, seat);
         const crashes = journal().filter((entry) => entry.ev === "crashNow").length;
@@ -989,8 +1026,11 @@ try {
       const setOptionResult = await observeClosed("set-option");
       await until(() => rosterRow(mesh, seat)?.status === "idle", 20_000);
       const permissionsResult = await observeClosed("permissions");
-      console.log(`OBS F1-bundled-closed-socket ${JSON.stringify({ setOptionResult, permissionsResult })}`);
+      console.log(`OBS F1-bundled-closed-socket ${JSON.stringify({ consumerSwitches: {
+        startupHold: switches?.startupHold === true, crashNow: switches?.crashNow === true,
+      }, setOptionResult, permissionsResult })}`);
     } else if (observePermissionGap === "3" && activeControl) {
+      const switches = journal().findLast((entry) => entry.ev === "observationSwitches");
       const observedAt = Date.now();
       const step = (ok: boolean) => ({ ok, atMs: Date.now() - observedAt });
       const row = rosterRow(mesh, seat);
@@ -1021,7 +1061,9 @@ try {
       const turnMarker = `handoff-crash-${randomUUID().slice(0, 8)}`;
       if (after) await mesh.peer.unicastAttributed(after.card.id, turnMarker);
       await wait(500);
-      console.log(`OBS F3-crash-during-handoff ${JSON.stringify({ applied, unknown, entered, crashed, recoveryHeld, released,
+      console.log(`OBS F3-crash-during-handoff ${JSON.stringify({ consumerSwitches: {
+        startupHold: switches?.startupHold === true, crashNow: switches?.crashNow === true,
+      }, applied, unknown, entered, crashed, recoveryHeld, released,
         writeResult, upgradeReply, hostCloseLog,
         status: after?.status, activity: after?.activity, condition: after?.condition,
         endpoint: after?.agentEndpoint, presenceOptions: after?.options !== undefined,

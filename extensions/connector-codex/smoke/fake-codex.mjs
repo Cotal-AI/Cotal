@@ -270,6 +270,7 @@ const SETTINGS_HOLD = process.env.FAKE_CODEX_SETTINGS_HOLD;
 const SETTINGS_APPLIED = process.env.FAKE_CODEX_SETTINGS_APPLIED;
 const STARTUP_HOLD = process.env.FAKE_CODEX_STARTUP_HOLD;
 const CRASH_NOW = process.env.FAKE_CODEX_CRASH_NOW;
+journal({ ev: "observationSwitches", startupHold: STARTUP_HOLD !== undefined, crashNow: CRASH_NOW !== undefined });
 if (STARTUP_HOLD) writeFileSync(`${STARTUP_HOLD}.entered`, "");
 while (STARTUP_HOLD && existsSync(STARTUP_HOLD)) await new Promise((resolve) => setTimeout(resolve, 25));
 if (CRASH_NOW) setInterval(() => {
