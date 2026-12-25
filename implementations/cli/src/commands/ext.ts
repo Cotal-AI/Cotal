@@ -418,6 +418,18 @@ function dropForeignLockEntries(lock: { packages?: Record<string, { extraneous?:
   }
 }
 
+/** Why an installed package without its entry file is refused. For a package added from a local path (`operand`), it
+ *  also names the commands that check the package and add it again. */
+function missingEntryReason(pkg: string, entry: string, operand: string | undefined): string {
+  const path = codeSpan(`./${oneLine(entry.split(sep).join("/"))}`);
+  const message = `the installed npm package ${oneLine(pkg)} is missing its entry ${path}.`;
+  if (operand === undefined) return message;
+  const word = oneLine(operand) !== operand ? undefined : process.platform === "win32" ? windowsShellWord(operand) : shellWord(operand);
+  const pack = codeSpan(`npm pack --dry-run ${word ?? "<local-path>"}`);
+  const retry = codeSpan(`${displayCmd()} ext add ${word ?? "<local-path>"}`);
+  return `${message} Check the package with ${pack}, then include the entry in \`files\` or generate it before rerunning ${retry}.`;
+}
+
 interface ExtensionSetOptions {
   readonly isolate?: boolean;
   readonly localOperand?: string;
@@ -532,16 +544,7 @@ async function installExtensionSetOnCopy(
       if (opts?.checkCorePeer) assertExtensionCorePeer(request.pkg, meta.peerDependencies?.["@cotal-ai/core"]);
       const dir = extensionPackageDir(request.pkg);
       const entry = resolveExtensionEntry(dir, meta);
-      if (!existsSync(entry)) {
-        const path = codeSpan(`./${oneLine(relative(dir, entry).split(sep).join("/"))}`);
-        const message = `the installed npm package ${oneLine(request.pkg)} is missing its entry ${path}.`;
-        const operand = opts?.localOperand;
-        if (operand === undefined) throw new Error(message);
-        const word = oneLine(operand) !== operand ? undefined : process.platform === "win32" ? windowsShellWord(operand) : shellWord(operand);
-        const pack = codeSpan(`npm pack --dry-run ${word ?? "<local-path>"}`);
-        const retry = codeSpan(`${displayCmd()} ext add ${word ?? "<local-path>"}`);
-        throw new Error(`${message} Check the package with ${pack}, then include the entry in \`files\` or generate it before rerunning ${retry}.`);
-      }
+      if (!existsSync(entry)) throw new Error(missingEntryReason(request.pkg, relative(dir, entry), opts?.localOperand));
     }
     const invocation = requests.length > 1 || opts?.isolate ? selfArgv() : undefined;
     endVerify = startUpdatePart("reconcile-verify");
