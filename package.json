@@ -108,7 +108,7 @@
     "test:release-cold": "node scripts/release-cold-setup.mjs",
     "smoke:release-cold-contract": "node --test scripts/publication-budget.test.mjs scripts/release-promotion.test.mjs scripts/publication-identity.test.mjs && node scripts/release-cold.smoke.mjs && node scripts/release-cold-publish.smoke.mjs",
     "smoke:release-notes-detail": "node scripts/release-notes-detail.smoke.mjs",
-    "smoke:desktop-linux-split": "node --test --test-reporter=tap --test-concurrency=1 scripts/desktop-linux-split.test.mjs scripts/linux-package-update-grade.test.mjs scripts/linux-package-update-rule.test.mjs scripts/linux-repository-trust.test.mjs scripts/linux-repository-signing.test.mjs",
+    "smoke:desktop-linux-split": "node --test --test-reporter=tap --test-concurrency=1 scripts/desktop-linux-split.test.mjs scripts/linux-package-update-grade.test.mjs scripts/linux-package-update-rule.test.mjs scripts/linux-repository-trust.test.mjs scripts/linux-repository-release.test.mjs scripts/linux-repository-signing.test.mjs",
     "smoke:release-tag-early": "node --test --test-reporter=tap --test-concurrency=1 scripts/release-tag-early.test.mjs",
     "smoke:schema-remaining15-diagnostic": "pnpm --dir packages/core exec node --test --test-concurrency=1 smoke/schema-remaining15-diagnostic.test.mjs",
     "smoke:schema-remaining15-schemasafe-comparison": "node --test --test-concurrency=1 packages/core/smoke/schema-remaining15-schemasafe-comparison.test.mjs",
