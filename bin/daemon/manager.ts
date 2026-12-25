@@ -45,7 +45,7 @@ import { hostedManagerChildren, HostedWorkflowsActive } from "./manager-children
 import { generationRetries } from "./generation-retry.js";
 import { appendManagerLog, managerExitReason, managerLogLines, managerStartupLine, managerStderrTail, observeChildExit, safeDiagnostic } from "./manager-unit-log.js";
 import { nextExitRun, type ExitRun } from "./manager-exits.js";
-import { isManagerStartFailureCode, isManagerStatusScopeRefused, ManagerStartupError, managerStartupCode, managerStatusScopeRefusal, repairConnectorGeneration, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { connectorRefusal, isManagerStartFailureCode, isManagerStatusScopeRefused, ManagerStartupError, managerStartupCode, managerStatusScopeRefusal, repairConnectorGeneration, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import {
   observeGenerationWork,
   holdGenerationWorkflows,
@@ -945,7 +945,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         if (deferred) return refuse(l, deferred.reason, deferred.next, "update-pending", error.installed);
         return refuse(l, reason, replacedGenerationNext(error.installed, space, home, daemonHome), "update-pending");
       }
-      refuse(l, reason, "correct the connector failure and retry setup; the daemon will also retry automatically", managerStartupCode(error, "connector-setup-failed"));
+      refuse(l, ...connectorRefusal(error, reason), managerStartupCode(error, "connector-setup-failed"));
       if (!closed && !l.stopping && !generationPending) {
         const delay = Math.min(300_000, 5000 * 2 ** Math.min(l.failures++, 6));
         l.timer = setTimeout(() => {
