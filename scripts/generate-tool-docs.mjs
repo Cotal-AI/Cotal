@@ -242,13 +242,11 @@ lines.push(
 );
 lines.push("");
 lines.push(
-  "The conversation MCP gateway, including the personal Codex plugin, declares `openWorldHint: false` for every tool it lists. The annotations below apply when the gateway offers the tool.",
+  "These annotations apply when the conversation MCP gateway offers the tool, including in the personal Codex plugin. The gateway marks `cotal_docs`, `cotal_spawn`, `cotal_run` and `cotal_invoke` with `openWorldHint: true`. Docs refresh reaches the public documentation site, spawned agents and workflow runs can act with the access their host allows, and endpoint commands can act outside the mesh.",
   "",
-  "| Tools | `readOnlyHint` | `destructiveHint` |",
-  "|---|---|---|",
-  "| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas` | `true` | `false` |",
-  "| `cotal_connect`, `cotal_join`, `cotal_reconnect` | `false` | `false` |",
-  "| `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` | `false` | `true` |",
+  "* Read-only: `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas`, `cotal_endpoints` and `cotal_describe`.",
+  "* Non-destructive writes: `cotal_join` and `cotal_reconnect`.",
+  "* Destructive writes: `cotal_connect`, `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` and `cotal_invoke`.",
   "",
   "With default Codex MCP approval mode (`auto`), the last group requires a Codex prompt unless an approval already applies. Channel posts and direct messages cannot be unsent, and spawning starts a process on the person's behalf. A signed-in space still asks the person to approve its Cotal connection separately.",
 );

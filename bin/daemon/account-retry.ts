@@ -122,6 +122,7 @@ interface AccountPollHooks {
   beginRetry: (context: AccountPollContext, reason: AccountCloudReason, retryAfterMs?: number, failure?: AccountReadFailure) => void;
   finishRetry: (context: AccountPollContext) => void;
   requireSignIn: (context: AccountPollContext, reason?: "computer-removed") => void;
+  log: (line: string) => void;
 }
 
 /** Ask the token route whether this cached session still stands. The call carries a cancel signal, so the answer is not a JWT held from an earlier call. A rejection is final. A transport problem is not. */
@@ -180,6 +181,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     if (result.status !== 200 && result.status !== 201) throw new Error("computer registration unavailable");
     const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
     if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
+    if (result.repairOmitted && ackKey !== context.sentAck) hooks.log(`daemon: the answer to Repair request ${ack!.revision} does not fit in this computer's report to the account, so the account cannot show it`);
     context.lastHeartbeat = Date.now(); context.sentName = name; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
   }
   context.abort.signal.throwIfAborted();

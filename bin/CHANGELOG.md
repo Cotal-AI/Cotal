@@ -1,5 +1,44 @@
 # cotal-ai
 
+## 0.230.0
+
+### Minor Changes
+
+- cbc641c: Claude Code agents without a terminal, which is how they run on Windows, now start in a folder you never opened in Claude Code yourself. Until Cotal can verify that you accepted the folder there, Claude uses only your own settings and leaves out what the folder brings: its `CLAUDE.md`, rules, skills, hooks, MCP servers and permission rules, also its `deny` and `ask` rules. The agent is told, and its settings show it. A folder in a repository you accepted, and a worktree of it, starts with everything.
+
+### Patch Changes
+
+- 5bb3c1d: `cotal up` on a computer that has only Cotal Desktop now says that the app does not include `nats-server` and to put one on PATH. It blamed an old Node version and told the person to reinstall with npm.
+- 965d9fd: `cotal doctor` without `--space` now asks which space to check when a folder holds the signing trust of one space and is also the registered folder of an open one. Before, it checked the first and did not mention the other.
+  
+  In a folder that still keeps one space's signing trust in the older single file `auth.json`, `cotal doctor --space <name>` for another space no longer says that the trust is damaged.
+- 35571ae: A manager that cannot read its note of interrupted workflow runs now leaves the file in place and logs why. Before, it took the file for an empty one: the next start deleted it, or the next interrupted run replaced it, and the runs it named were no longer continued on their own.
+- 7e2ac3e: `cotal service start <preset> --help` and `cotal manager start --help` show the range each numeric option takes, for example `0 to 65535` for `--console-port`. Before, a port outside the range was refused and the help that refusal pointed to did not say what the range is.
+- d50e974: A computer that hosts about a hundred spaces for one account keeps following that account after a Repair request. Before, a long Repair answer could make the computer's report to the account too large to send, and the computer then stopped reading the account's spaces, also after a restart. Now it leaves the answer out and says so in its log.
+- 5a54b0d: `cotal status` is about a quarter of a second faster once the connectors are installed. The CLI and the Manager load a connector's entry without the tool code that only a running agent uses.
+- 0d40c8e: `cotal status` starts a third faster. It no longer loads the CLI's other commands or the code that runs the daemons.
+- b142e67: When a Cotal update stopped before it finished, a hosted Manager that cannot start now says so and names the command that finishes the update. It used to say "an update is in progress, retry in a minute" for as long as that state lasted.
+- Updated dependencies [4937159]
+- Updated dependencies [5bb3c1d]
+- Updated dependencies [1575ff8]
+- Updated dependencies [965d9fd]
+- Updated dependencies [35571ae]
+- Updated dependencies [7e2ac3e]
+- Updated dependencies [d50e974]
+- Updated dependencies [5a54b0d]
+- Updated dependencies [0d40c8e]
+  - @cotal-ai/connector-core@0.230.0
+  - @cotal-ai/cli@0.230.0
+  - @cotal-ai/workspace@0.230.0
+  - @cotal-ai/manager@0.230.0
+  - @cotal-ai/auth@0.230.0
+  - @cotal-ai/delivery@0.230.0
+  - @cotal-ai/runtime@0.230.0
+  - @cotal-ai/registry@0.230.0
+  - @cotal-ai/core@0.230.0
+  - @cotal-ai/owner-session@0.230.0
+  - @cotal-ai/seat@0.230.0
+
 ## 0.229.1
 
 ### Patch Changes

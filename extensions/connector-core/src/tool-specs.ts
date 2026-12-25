@@ -376,13 +376,16 @@ function sendChannelRefusal(channel: string): string | undefined {
 
 /** The three generic endpoint-calling tools (list / describe / invoke). Each acts only on the
  *  endpoint name and command a caller passes, so unlike the rest of {@link cotalToolSpecs} they
- *  need none of the config this factory is built for. */
-const ENDPOINT_TOOL_SPECS: CotalToolSpecDecl[] = [
+ *  need none of the config this factory is built for. `tools` is the set a host offers; help names
+ *  another of the three only when the set has it. */
+const endpointToolSpecs = (tools?: ReadonlySet<string>): CotalToolSpecDecl[] => [
   {
     name: "cotal_endpoints",
     title: "Cotal: list the endpoints you can call",
     description:
-      "List the endpoints registered in this space that this session can call, and for each one the commands its grants cover and the request forms they allow. The space's registry answers from the grants recorded when this session's credential was issued, so the broker or the endpoint can still refuse a listed command. Endpoints where this session holds no command are left out, and so are endpoints whose command declarations cannot be read. A command whose grants are too many to list form by form is named under `unprojected`. On a user-auth mesh manager commands ride a separate manager-call credential; pass view=\"manager\" to list what that credential can call. Call cotal_describe for a command's input schema. A page holds up to 100 endpoints; pass the previous page's `next` as `after` for the next one.",
+      "List the endpoints registered in this space that this session can call, and for each one the commands its grants cover and the request forms they allow. The space's registry answers from the grants recorded when this session's credential was issued, so the broker or the endpoint can still refuse a listed command. Endpoints where this session holds no command are left out, and so are endpoints whose command declarations cannot be read. A command whose grants are too many to list form by form is named under `unprojected`. On a user-auth mesh manager commands ride a separate manager-call credential; pass view=\"manager\" to list what that credential can call. " +
+      (tools?.has("cotal_describe") ?? true ? "Call cotal_describe for a command's input schema. " : "") +
+      "A page holds up to 100 endpoints; pass the previous page's `next` as `after` for the next one.",
     schema: {
       after: z.string().min(1).max(128).optional().describe("The `next` value from the previous page."),
       limit: z.number().int().min(1).max(REGISTRY_PAGE_LIMIT).optional().describe(`Endpoints per page (default ${REGISTRY_PAGE_LIMIT}).`),
@@ -416,7 +419,8 @@ const ENDPOINT_TOOL_SPECS: CotalToolSpecDecl[] = [
     name: "cotal_describe",
     title: "Cotal: describe an endpoint",
     description:
-      "List the commands a registered endpoint serves, as this session's credential sees them: each command's capability, whether it is targeted, and its input schema. Core resolves the endpoint through describe or the space registry and verifies the schemas against their contract digests. Read this before cotal_invoke, with the same instance if you pass one.",
+      "List the commands a registered endpoint serves, as this session's credential sees them: each command's capability, whether it is targeted, and its input schema. Core resolves the endpoint through describe or the space registry and verifies the schemas against their contract digests." +
+      (tools?.has("cotal_invoke") ?? true ? " Read this before cotal_invoke, with the same instance if you pass one." : ""),
     schema: {
       endpoint: z.string().min(1).max(200).describe("The endpoint name, e.g. com.example.orders."),
       instance: endpointInstanceArg,
@@ -453,7 +457,7 @@ const ENDPOINT_TOOL_SPECS: CotalToolSpecDecl[] = [
     schema: {
       endpoint: z.string().min(1).max(200).describe("The endpoint name, e.g. com.example.orders."),
       instance: endpointInstanceArg,
-      command: z.string().min(1).max(128).describe("The command name from cotal_describe."),
+      command: z.string().min(1).max(128).describe(tools?.has("cotal_describe") ?? true ? "The command name from cotal_describe." : "The command name, as the endpoint declares it."),
       args: z.record(z.string(), z.unknown()).optional().describe("The command's arguments as a JSON object."),
       self: z.boolean().optional().describe("Targeted commands only: act on this session itself."),
       timeoutMs: z.number().int().min(1).max(120000).optional().describe("Reply deadline in milliseconds (default 30000)."),
@@ -655,10 +659,15 @@ export function cotalToolSpecs(
         'Pass "spec", "schema", or a guide slug from the index like "architecture" or ' +
         '"channels-and-permissions"; (3) `query` runs a keyword search and returns the most relevant ' +
         "sections with a pointer to each full page. Read the full page before writing code against it. " +
-        "Read-only, offline, instant. Optionally set " +
-        "`refresh: true` when reading a page to also pull a version-pinned copy from docs.cotal.ai " +
-        "(post-release patches); being version-pinned it can never return docs for a different version, and " +
-        "it falls back to the bundled copy when none is published.",
+        // A gateway passes the tools it offers; its listing states when a read leaves the machine.
+        (offered
+          ? "Read-only. By default, the index, search and page reads use the bundled docs without a network request. " +
+            "With `refresh: true`, a page read tries to fetch a version-pinned copy from the public docs.cotal.ai site for post-release patches. " +
+            "If no copy is published or the site is unreachable, the tool serves the bundled page."
+          : "Read-only, offline, instant. Optionally set " +
+            "`refresh: true` when reading a page to also pull a version-pinned copy from docs.cotal.ai " +
+            "(post-release patches); being version-pinned it can never return docs for a different version, and " +
+            "it falls back to the bundled copy when none is published."),
       schema: {
         page: z
           .string()
@@ -1141,8 +1150,8 @@ export function cotalToolSpecs(
         }
       },
     },
-    ...managerToolSpecs(config, source, env),
-    ...ENDPOINT_TOOL_SPECS,
+    ...managerToolSpecs(config, source, env, offered),
+    ...endpointToolSpecs(offered),
     {
       name: "cotal_reconnect",
       title: "Cotal: reconnect to the mesh",

@@ -1419,7 +1419,12 @@ export class RunHosting {
     if (dir === undefined) return [];
     const now = Date.now();
     const live = (read: InterruptedRunRecoveryRead) => read.notes.filter((row) => row.until > now);
-    const first = readInterruptedRunRecovery(dir);
+    let first: InterruptedRunRecoveryRead;
+    try { first = readInterruptedRunRecovery(dir); }
+    catch (error) {
+      this.ctx.log(`! automatic recovery could not read its note of released runs and left the file as it is: ${rejectionText(error)}. Resume a run that is still released with \`cotal run resume <runId>\``);
+      return [];
+    }
     const read = !first.corrupt && first.dropped === 0 && live(first).length === first.notes.length
       ? first
       : await updateInterruptedRunRecovery(dir, (current) => live(current)).catch((error: unknown) => {
