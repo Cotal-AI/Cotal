@@ -26,6 +26,9 @@ export interface SettingsHost {
   on(event: "settingsChanged", listener: () => void): unknown;
 }
 
+/** Whether this host supports tracked permission-write lifecycle callbacks. */
+const trackedPermissionLifecycle = (host: SettingsHost): boolean => host.writeSettings.length >= 3;
+
 export interface CodexOptionDispatcher extends OptionDispatcher {
   exclusive<T>(fn: () => Promise<T>): Promise<T>;
   trackedWrite<T>(id: string, value: string, fn: (lifecycle: OptionWriteLifecycle) => Promise<T>): Promise<T>;
@@ -145,8 +148,16 @@ async function writeWidening(host: SettingsHost, policy: FixedPolicy, id: CodexW
   const why = writeRefusal(policy, id, value);
   if (why) throw new OptionRefused(`Codex's ${id} cannot be set to ${value}: ${why}`);
   const fields = settingsWrite(id, value);
-  try { await host.writeSettings(fields, { id, fields }, lifecycle); }
+  const lifecycleSupported = trackedPermissionLifecycle(host);
+  try {
+    await host.writeSettings(fields, { id, fields }, lifecycle);
+    if (!lifecycleSupported) lifecycle?.settled();
+  }
   catch (error) {
+    if (!lifecycleSupported) {
+      lifecycle?.settled();
+      if (error instanceof AppServerRpcError) throw new OptionRefused(`Codex refused the ${id}: ${error.message}`);
+    }
     if (error instanceof AppServerNotRunningError) throw new OptionRefused(`the Codex ${host.thread ? "app-server is not running" : "thread is not ready"}`, "unimplemented");
     throw error;
   }

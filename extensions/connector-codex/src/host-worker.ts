@@ -220,9 +220,8 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
   const sentRuns = new CodexSentRuns((id, run) => agent.reportSentRun(id, run));
   if (handoff) sentRuns.restoreHandoff(handoff.sentRuns);
   let events: ReturnType<typeof createEventController> | undefined;
-  // A current host exposes its close-time decision. An older host has no reader, so a replacement
-  // worker cannot recover an earlier decision; at the close callback it can still take the same
-  // driver fact the older host just used to decide whether it will restart.
+  // A current host exposes its close-time decision. An older host has no reader, so its worker
+  // retains the pre-decision behavior and does not infer a hold from driver state.
   let permissionRecoveryHeld = surface.isPermissionRecoveryHeld?.() === true;
 
   const commands = codexCommands(
@@ -328,7 +327,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
       else if (agent.pendingWake() > 0 || agent.queuedCommands > 0) void turnLoop.drive();
     },
     onAppServerClosed(): void {
-      permissionRecoveryHeld = surface.isPermissionRecoveryHeld?.() ?? driver.hasUnansweredPermissionWrite;
+      permissionRecoveryHeld = surface.isPermissionRecoveryHeld?.() === true;
       refreshCommands?.();
       turnLoop.resetForCrash();
       events.abandonForCrash();

@@ -667,14 +667,27 @@ try {
       afterVersion = originalControl ? await sendControl(originalControl, { op: "version" }) : undefined;
       return afterVersion?.version === V2 && rosterRow(mesh, seat)?.status === "idle";
     }, 20_000);
+    const permissionRow = rosterRow(mesh, seat);
+    const firstPermission = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
+    const firstPermissionState = permissionRow !== undefined && firstPermission.id !== undefined
+      ? await until(async () => await commandState(mesh, permissionRow, firstPermission.id) === "started", 15_000)
+      : false;
+    const permissionRead = await askStandIn(["cotal_connection_status"]);
+    const secondPermission = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy never") : { label: "unaddressable" };
+    const secondPermissionState = permissionRow !== undefined && secondPermission.id !== undefined
+      ? await until(async () => await commandState(mesh, permissionRow, secondPermission.id) === "started", 15_000)
+      : false;
     const facts = { swap, beforeVersion, afterVersion, status: rosterRow(mesh, seat)?.status ?? "none",
-      sourceHostSha256, launchedHostSha256, sourceWorkerSha256, launchedWorkerSha256, marker, turnStarted };
+      sourceHostSha256, launchedHostSha256, sourceWorkerSha256, launchedWorkerSha256, marker, turnStarted,
+      firstPermission: firstPermission.label, firstPermissionState, settingsRead: permissionRead !== undefined,
+      secondPermission: secondPermission.label, secondPermissionState };
     if (observeOlderHost) console.log(`OBS G1 ${JSON.stringify(facts)}`);
     else check("published-older-host-upgrades-to-current-worker",
       swap?.ok === true && swap.version === V2 && beforeVersion?.version === V1
       && afterVersion?.version === V2 && facts.status === "idle"
       && sourceHostSha256 === launchedHostSha256 && sourceWorkerSha256 === launchedWorkerSha256
-      && turnStarted, JSON.stringify(facts));
+      && turnStarted && firstPermission.label === "queued" && firstPermissionState && permissionRead !== undefined
+      && secondPermission.label === "queued" && secondPermissionState, JSON.stringify(facts));
     console.log("OLDER HOST MODE: cells 1-8 NOT RUN");
   } else {
     // Release custody from V1 Manager and start the real V2 CandidateManager in its own Node process.

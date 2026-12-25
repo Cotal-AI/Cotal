@@ -64,9 +64,15 @@ function permissionArgs(policy: FixedPolicy, args: string): { setting: CodexWide
 
 async function setPermissions(host: ThreadHost, setting: CodexWideningId, value: string, lifecycle: OptionWriteLifecycle): Promise<string> {
   const fields = settingsWrite(setting, value);
+  const lifecycleSupported = host.writeSettings.length >= 3;
   try {
     await host.writeSettings(fields, { id: setting, fields }, lifecycle);
+    if (!lifecycleSupported) lifecycle.settled();
   } catch (e) {
+    if (!lifecycleSupported) {
+      lifecycle.settled();
+      if (e instanceof AppServerRpcError) throw new OptionRefused(`Codex refused the ${setting}: ${e.message}`);
+    }
     if (e instanceof AppServerNotRunningError) throw new OptionRefused(`the Codex ${host.thread ? "app-server is not running" : "thread is not ready"}`, "unimplemented");
     throw e;
   }
