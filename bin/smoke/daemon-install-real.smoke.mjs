@@ -486,6 +486,11 @@ try {
     ok("install");
     await statusUntil(true);
     ok("uninstall", "--dry-run");
+    // Its trigger fires every minute, so an enabled task could start the daemon again before its registration is gone.
+    const disabled = spawnSync(join(process.env.SystemRoot, "System32", "schtasks.exe"), ["/Change", "/TN", plan.unit, "/DISABLE"], {
+      encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+    });
+    check("owned installed task can be disabled before uninstall", disabled.status === 0 && !disabled.error && !disabled.signal);
     const ended = spawnSync(join(process.env.SystemRoot, "System32", "schtasks.exe"), ["/End", "/TN", plan.unit], {
       encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
     });

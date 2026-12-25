@@ -1,5 +1,32 @@
 # cotal-ai
 
+## 0.229.0
+
+### Minor Changes
+
+- 7d19386: Claude Code agents start on Windows. Cotal used to launch Claude's terminal there and wait for a startup question that Claude draws differently on Windows, so no agent started in a folder that was new to Claude. A managed agent now runs without that terminal, can start in Ask, Auto-approve edits, Auto or Plan, and sends its permission requests to its owner. It starts in a folder you have trusted in Claude Code. For any other folder the launch says what to do. `--opt seat-mode=interactive` keeps the terminal.
+  
+  A structured Claude Code session, on Linux too, can now start with a prompt, a once task or a copy of an earlier conversation, and takes turns from workflows. On Linux it can also start with a first command. Its permission mode is read from Claude Code each time you look, and a mode Claude Code does not confirm is no longer shown as set. It joins without the wait of about half a minute that it used to add.
+
+### Patch Changes
+
+- fee27b9: Agent apps with a large download install much faster on Windows. Windows PowerShell kept redrawing a progress bar that nobody sees, which slowed the download itself: Jcode took almost four minutes and now takes a few seconds.
+- 028dfe6: On Windows, uninstalling the Cotal app no longer stops with "process … of this installation did not end" when one of the app's own processes was already closing at that moment.
+- Updated dependencies [5f0024f]
+- Updated dependencies [7d19386]
+- Updated dependencies [e6a4673]
+  - @cotal-ai/cli@0.229.0
+  - @cotal-ai/manager@0.229.0
+  - @cotal-ai/seat@0.229.0
+  - @cotal-ai/connector-core@0.229.0
+  - @cotal-ai/auth@0.229.0
+  - @cotal-ai/delivery@0.229.0
+  - @cotal-ai/registry@0.229.0
+  - @cotal-ai/runtime@0.229.0
+  - @cotal-ai/core@0.229.0
+  - @cotal-ai/owner-session@0.229.0
+  - @cotal-ai/workspace@0.229.0
+
 ## 0.228.1
 
 ### Patch Changes
