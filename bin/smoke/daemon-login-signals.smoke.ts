@@ -35,7 +35,9 @@ for (const name of ["systemctl", "loginctl", "launchctl", "schtasks"]) {
 
 let polls = 0, approved = false, holdPrompt = false;
 let releasePrompt: (() => void) | undefined;
-let codeRequests = 0, endedStatus = 401, computerStatus = 404, computerDelay = 0, computerAnswers = 0;
+let codeRequests = 0, endedStatus = 401, computerStatus = 404, computerAsked = 0;
+/** While set, the account host has received the computer's question and not answered it. */
+let computerHeld: Promise<void> | undefined;
 const token = "signal-smoke-session-marker", endedToken = "signal-smoke-ended-session";
 const idp = createServer(async (req, res) => {
   const route = new URL(req.url!, "http://127.0.0.1").pathname;
@@ -56,8 +58,8 @@ const idp = createServer(async (req, res) => {
     return void send(200, { token: jwt });
   }
   if (route.startsWith("/api/cli/machines/") && req.method === "PUT") {
-    await sleep(computerDelay);
-    computerAnswers++;
+    computerAsked++;
+    await computerHeld;
     return void send(computerStatus, computerStatus === 200 ? { v: 1, machine: { id: route.split("/").at(-1), lastSeenAt: new Date().toISOString() } } : {});
   }
   send(404, {});
@@ -220,7 +222,15 @@ try {
     assert.equal(codeRequests, before);
     assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
   });
-  // A service that just started answers setup before the account host has answered it.
+  // A service that just started answers setup before the account host has answered it. The host holds its answer
+  // back until setup has asked the service eight times. A host that answered at once takes four or five.
+  const asks = join(root, "asks.mjs");
+  writeFileSync(asks, `import { Socket } from "node:net";
+const connect = Socket.prototype.connect;
+Socket.prototype.connect = function (...args) {
+  if ([args[0]].flat()[0]?.path) process.stderr.write("asks the service\\n");
+  return connect.apply(this, args);
+};\n`);
   for (const { status, code, message } of [
     { status: 404, code: undefined, message: /./ },
     { status: 200, code: "UNSUPPORTED", message: /an account manages this computer's spaces/ },
@@ -231,18 +241,23 @@ try {
       installService(home);
       saveIdpSession(home, url, { token, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "signal-smoke-user" });
       computerStatus = status;
-      computerDelay = 2_000;
-      const answered = computerAnswers;
+      let answer = () => {};
+      computerHeld = new Promise((resolve) => { answer = resolve; });
+      const before = computerAsked;
       const service = run(["serve"], home);
       try {
-        await until(() => service.stdout().includes("daemon ready at "), "the service answers");
-        const result = await run(["setup", "--no-manager", "--space", "signal-smoke", "--idp", url, "--wait", "0", "--json"], home).done;
+        await until(() => service.stdout().includes("daemon ready at ") && computerAsked > before, "the service answers and has asked the account host");
+        const setup = run(["setup", "--no-manager", "--space", "signal-smoke", "--idp", url, "--wait", "0", "--json"], home, [`--import=${asks}`]);
+        const asked = () => setup.stderr().split("asks the service").length - 1;
+        await until(() => asked() >= 8 || setup.child.exitCode !== null, "setup asks the service again");
+        assert.equal(setup.child.exitCode, null, `setup waits while the account host has not answered: ${setup.stdout()}`);
+        answer();
+        const result = await setup.done;
         const { error } = JSON.parse(result.out);
-        assert.ok(computerAnswers > answered, `setup waited for the account host: ${result.out}`);
         if (code) assert.equal(error.code, code, result.out);
         else assert.doesNotMatch(error.message, /account host|an account manages/, "a host without account computers is not refused as one");
         assert.match(error.message, message, result.out);
-      } finally { computerStatus = 404; computerDelay = 0; service.child.kill("SIGTERM"); await service.done; }
+      } finally { answer(); computerStatus = 404; computerHeld = undefined; service.child.kill("SIGTERM"); await service.done; }
     });
   }
   // A discovery document may spell its provider address with a final slash. A saved sign-in is kept without it.
