@@ -389,7 +389,7 @@ try {
     // More output than one protocol frame carries, in characters that an even part length would cut in half.
     const text = `x${"\u{1f642}".repeat(1_800_000)}`;
     const want = Buffer.from(`${text}\r\nBIG_MARK=1\r\n`);
-    const rounds: Array<{ exited: boolean; length: number; whole: boolean }> = [];
+    const rounds: Array<{ late: boolean; exited: boolean; length: number; whole: boolean }> = [];
     for (const exits of [true, false]) {
       const rec = launchSeat({
         root,
@@ -401,7 +401,8 @@ try {
         },
         cwd: process.cwd(),
       });
-      await until(() => exits ? ["Z", "gone"].includes(state(rec.childPid)) : existsSync(join(root, "big-written")), 60_000);
+      // Everything is printed before the attach, so what arrives is what the custodian kept.
+      const late = await until(() => exits ? ["Z", "gone"].includes(state(rec.childPid)) : existsSync(join(root, "big-written")), 60_000);
       const h = adoptSeatSync(rec);
       handles.push(h);
       const sess = h.attach();
@@ -415,12 +416,12 @@ try {
       });
       sess.onExit(() => { exited = true; });
       await until(() => exits ? exited : length >= want.length, 20_000);
-      rounds.push({ exited, length, whole: Buffer.concat(parts).equals(want) });
+      rounds.push({ late, exited, length, whole: Buffer.concat(parts).equals(want) });
       if (!exits) h.stop({ graceful: false });
       await h.waitForExit();
     }
-    check("a late attach gets output too long for one frame, before the exit", rounds[0]!.exited && rounds[0]!.whole, rounds);
-    check("a late attach to a running child gets output too long for one frame", !rounds[1]!.exited && rounds[1]!.whole, rounds);
+    check("a late attach gets output too long for one frame, before the exit", rounds[0]!.late && rounds[0]!.exited && rounds[0]!.whole, rounds);
+    check("a late attach to a running child gets output too long for one frame", rounds[1]!.late && !rounds[1]!.exited && rounds[1]!.whole, rounds);
   }
 
   {
