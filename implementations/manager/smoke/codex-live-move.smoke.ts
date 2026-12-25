@@ -158,17 +158,23 @@ async function bundleCodexWorkerForVersion(version: string, outfile: string, pau
       ...(pauseHandoff ? [{
         name: "pause-handoff-observation",
         setup(build: { onLoad(opts: { filter: RegExp }, cb: (args: { path: string }) => { contents: string; loader: string }): void }) {
-          build.onLoad({ filter: /host-worker\.ts$/ }, (args) => ({
-            contents: readFileSync(args.path, "utf8").replace(
-              pauseHandoff === "entry" ? "async startFromHandoff(): Promise<void> {" : "      await agent.waitUntilAgentEndpoint(MESH_READY_TIMEOUT_MS);",
-              pauseHandoff === "entry" ? `async startFromHandoff(): Promise<void> {
+          build.onLoad({ filter: /host-worker\.ts$/ }, (args) => {
+            const source = readFileSync(args.path, "utf8");
+            const anchor = pauseHandoff === "entry" ? "async startFromHandoff(): Promise<void> {" : "      await agent.waitUntilAgentEndpoint(MESH_READY_TIMEOUT_MS);";
+            const matches = source.split(anchor).length - 1;
+            if (matches !== 1) throw new Error(`pause-handoff anchor ${JSON.stringify(anchor)} matched ${matches} times for mode ${pauseHandoff}`);
+            return {
+              contents: source.replace(
+                anchor,
+                pauseHandoff === "entry" ? `async startFromHandoff(): Promise<void> {
       const entered = ${JSON.stringify(handoffEntered)}, release = ${JSON.stringify(handoffRelease)};
       if (entered && release) { const fs = await import("node:fs"); fs.writeFileSync(entered, ""); while (!fs.existsSync(release)) await new Promise(done => setTimeout(done, 25)); }`
-                : `      await agent.waitUntilAgentEndpoint(MESH_READY_TIMEOUT_MS);
+                  : `      await agent.waitUntilAgentEndpoint(MESH_READY_TIMEOUT_MS);
       { const entered = ${JSON.stringify(handoffEntered)}, release = ${JSON.stringify(handoffRelease)}; const fs = await import("node:fs"); fs.writeFileSync(entered, ""); while (!fs.existsSync(release)) await new Promise(done => setTimeout(done, 25)); }`,
-            ),
-            loader: "ts",
-          }));
+              ),
+              loader: "ts",
+            };
+          });
         },
       }] : []),
     ],
