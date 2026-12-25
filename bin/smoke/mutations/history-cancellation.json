@@ -39,12 +39,12 @@
     },
     {
       "name": "an aborted history window asks the broker for its entire pending backlog in one pull",
-      "file": "packages/core/src/pull-window.ts",
+      "file": "packages/core/src/endpoint-history.ts",
       "command": "pnpm smoke:web-activity-read-cost",
       "afterRestore": "pnpm --filter @cotal-ai/core build",
       "completionMarker": "activity-read-cost smoke:",
-      "find": "  const iter = await consumer.fetch({ max_bytes: pullBytes(nc), expires: opts.expires });",
-      "replace": "  const iter = await consumer.fetch({ max_messages: pending, expires: opts.expires });",
+      "find": "      const iter = await consumer.consume({ max_messages: Math.min(pending, 32) });\n      const stop = () => iter.stop(abortReason(signal));\n      signal?.addEventListener(\"abort\", stop, { once: true });",
+      "replace": "      const iter = await consumer.fetch({ max_messages: pending });\n      const stop = () => iter.stop(abortReason(signal));\n      signal?.addEventListener(\"abort\", stop, { once: true });",
       "expectRed": "7.3 and the whole aborted read moves far less than the backlog it was reading",
       "cell": "7.3 and the whole aborted read moves far less than the backlog it was reading"
     },

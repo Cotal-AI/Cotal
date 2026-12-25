@@ -246,8 +246,8 @@ try {
     last: { ...last.trace, error: String(last.error) },
     drain: { ...drain.trace, error: String(drain.error) },
   }));
-  check("window drain: real consumer bound, its pulls ended cleanly after three deliveries",
-    drain.trace.bound === 1 && drain.trace.pending > 3 && drain.trace.fetch === 2 && drain.trace.consume === 0
+  check("window drain: real consumer bound, consume entered and ended cleanly after three deliveries",
+    drain.trace.bound === 1 && drain.trace.pending > 3 && drain.trace.consume === 1 && drain.trace.fetch === 0
       && drain.trace.truncated && drain.trace.yielded === 3 && drain.trace.stopped > 0, drain.trace);
   check("window drain: a partial batch ending cleanly RAISES the incomplete-read error (not a TypeError)",
     drain.error instanceof Error && !(drain.error instanceof TypeError)

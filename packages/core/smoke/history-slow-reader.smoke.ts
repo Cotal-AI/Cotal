@@ -110,23 +110,31 @@ const allowSub = ["log", "incident"], uid = mintLifecycleUid(), ident = newIdent
 const creds = await provisionAgent(mgr, auth, ident, { subscribe: ["log"], allowSubscribe: allowSub, lifecycleUid: uid });
 const owner = principalKey(DEV_OWNER, ident.id).key;
 await dlv.startPlane3((who) => (who === owner ? allowSub : undefined));
-const seen: Record<string, number[]> = { log: [], incident: [] };
+const seen: Record<string, number[]> = { log: [], incident: [] }, short: number[] = [], down: string[] = [];
 const agent = new CotalEndpoint({ space, servers: `nats://127.0.0.1:${linkPort}`, creds, card: { name: "ag1", kind: "agent", id: ident.id }, channels: ["log"], lifecycleUid: uid });
 agent.on("error", (e: Error) => console.log("agent err:", e.message));
-agent.on("message", (m: CotalMessage, d: Delivery) => { if (m.channel) seen[m.channel]?.push(Number(textOf(m).split(" ")[0])); d.ack(); });
+agent.on("message", (m: CotalMessage, d: Delivery) => { 
+  const [n, body] = textOf(m).split(" ");
+  if (m.channel) seen[m.channel]?.push(Number(n));
+  if (m.channel === "incident" && body?.length !== SIZE) short.push(Number(n));
+  d.ack();
+});
+agent.on("connection", (e: { connected: boolean }) => { if (!e.connected) down.push("disconnected"); });
 await agent.start();
 const order = (n: number) => Array.from({ length: n }, (_, i) => i);
 assert.deepEqual(seen.log, order(250), "a history of small messages longer than one pull arrives whole and in order");
 
 let joined = false;
 const joining = agent.joinChannel("incident").finally(() => { joined = true; });
-await sleep(1_000);
-const asked = Date.now(); await agent.listChannels(); const answered = Date.now() - asked;
-assert.equal(joined, false, "control: the other request was made while the join was still reading");
+while (!joined && seen.incident.length === 0) await sleep(20);
+const had = seen.incident.length, asked = Date.now(); await agent.listChannels(); const answered = Date.now() - asked;
+assert.ok(had > 0 && !joined && seen.incident.length < POSTS, `control: history was arriving before and after the other request (${had}, then ${seen.incident.length} of ${POSTS})`);
 assert.ok(answered < 5_000, `another request on the connection is answered while the join reads (${answered} ms)`);
 const result = await joining;
 assert.deepEqual(result, { joined: true, backfilled: POSTS, durable: true }, "the join replays every retained post");
 assert.deepEqual(seen.incident, order(POSTS), "every large post arrives once and in order");
+assert.deepEqual(short, [], "and with its whole text");
+assert.deepEqual(down, [], "the connection stays up");
 
 for (const e of [agent, dlv, sup, poster, mgr]) await e.stop().catch(() => {});
 link.close();
