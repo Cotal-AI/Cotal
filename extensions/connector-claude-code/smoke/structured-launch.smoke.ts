@@ -1,10 +1,11 @@
 /**
  * What a Claude Code seat without a terminal starts with (`seat-mode=structured`, and every managed seat
- * on Windows): whether it may start in a folder, the arguments and private files of its launch, and the
- * checks on Claude's first answers. It builds launches and starts no Claude. Linux and Windows run it.
+ * on Windows): whose settings it uses in a folder, the arguments and private files of its launch, and the
+ * checks on Claude's first answers. It builds launches and starts no Claude, only Git. Linux and Windows run it.
  *
  * Run: pnpm smoke:claude-structured-launch
  */
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,7 +46,7 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
       try { claudeConnector.buildLaunch({ ...structured, ...extra, validateOnly: true }); return ""; }
       catch (e) { return (e as Error).message; }
     };
-    type Plan = { args: string[]; permissionMode: string; permissionFallback?: string; prompt?: string; sessionId?: string; model?: string };
+    type Plan = { folderSettings?: boolean; args: string[]; permissionMode: string; permissionFallback?: string; prompt?: string; sessionId?: string; model?: string };
     const planOf = (extra: object): { plan: Plan; env: Record<string, string | undefined>; first?: unknown } => {
       const built = claudeConnector.buildLaunch({ ...structured, ...extra });
       const first = built.env!.COTAL_FIRST_COMMAND_FILE;
@@ -54,71 +55,83 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
     };
     const valueOf = (plan: Plan, flag: string): string | undefined => plan.args.includes(flag) ? plan.args[plan.args.indexOf(flag) + 1] : undefined;
     // The folder's trust, by Claude Code's own record.
-    const project = join(cwd, "Project"), inner = join(project, "inner");
-    mkdirSync(inner, { recursive: true }); mkdirSync(join(project, ".git"));
+    const git = (...args: string[]): string => {
+      const ran = spawnSync("git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "protocol.file.allow=always", ...args], { encoding: "utf8" });
+      if (ran.status !== 0) throw new Error(`git ${args.join(" ")}: ${ran.stderr || String(ran.error)}`);
+      return ran.stdout;
+    };
+    const repository = (folder: string): string => { git("init", "-q", folder); git("-C", folder, "commit", "-q", "--allow-empty", "-m", "first"); return folder; };
+    const project = repository(join(cwd, "Project")), inner = join(project, "inner"), linked = join(cwd, "linked"), plain = join(cwd, "plain"), deep = join(plain, "a", "b");
+    for (const folder of [inner, deep]) mkdirSync(folder, { recursive: true });
+    git("-C", project, "worktree", "add", "-q", linked);
     const record = (value: string): void => writeFileSync(join(cwd, ".claude.json"), value);
     const answers = (path: string, accepted = true): string => JSON.stringify({ projects: { [path]: { hasTrustDialogAccepted: accepted } } });
-    const untrusted = (folder: string): boolean => refusal({ cwd: folder }) ===
-      `Trust this working directory in Claude Code before launching a structured seat. Open Claude Code in ${folder} once, choose "Yes, I trust this folder", then launch again.`;
-    const unread = (): boolean => /^Cotal could not read which folders you trust in Claude Code\. Open Claude Code in .+ once/.test(refusal({ cwd: project }));
-    check("a folder is refused, with what to do, where Claude Code has no record at all", untrusted(project), refusal({ cwd: project }));
+    /** Whose settings a seat in this folder starts with, by the arguments Claude gets and by what the plan tells the seat. */
+    const settings = (folder: string): string => {
+      const { plan } = planOf({ cwd: folder }), sources = valueOf(plan, "--setting-sources");
+      if (sources === undefined && plan.folderSettings === undefined) return "all";
+      return sources === "user" && plan.folderSettings === false ? "own" : JSON.stringify([sources, plan.folderSettings]);
+    };
+    const own = (...folders: string[]): boolean => folders.every((folder) => settings(folder) === "own"), all = (...folders: string[]): boolean => folders.every((folder) => settings(folder) === "all");
+    const unread = (): boolean => refusal({ cwd: project }) ===
+      `Cotal could not read which folders you trust in Claude Code. Check that ${join(cwd, ".claude.json")} can be opened and holds valid JSON, then launch again.`;
+    check("where Claude Code has no record at all, a seat starts with the person's own settings and without the folder's", own(project), settings(project));
     record("{}");
-    check("and where its record does not name the folder", untrusted(project));
+    check("and where its record does not name the folder", own(project), settings(project));
     record(answers(project, false));
-    check("and where the person did not accept it", untrusted(project));
+    check("and where its record holds no yes for it", own(project), settings(project));
     record("{ not json");
     check("a record that cannot be read is refused as such", unread(), refusal({ cwd: project }));
     record(JSON.stringify({ projects: ["odd"] }));
     check("and so is one of another shape", unread(), refusal({ cwd: project }));
     record(answers(project));
-    const accepted = planOf({ cwd: project }).plan;
-    check("a folder the person accepted starts with every setting", refusal({ cwd: project }) === "" && !accepted.args.includes("--setting-sources"));
-    check("the answer is not for a folder around it", untrusted(cwd));
-    // Claude Code does not ask in a folder that another one answers for, so the refusal names the one that starts.
-    const useInstead = (folder: string, at: string): boolean => refusal({ cwd: folder }) ===
-      `You trust ${at} in Claude Code, not ${folder} itself. A structured seat starts only in the folder you trusted. Use ${at} as its working directory.`;
-    const answerAt = (folder: string, at: string): boolean => refusal({ cwd: folder }) ===
-      `Trust this working directory in Claude Code before launching a structured seat. Claude Code asks for it at ${at}: open Claude Code there once, choose "Yes, I trust this folder", then launch with ${at} as the working directory.`;
-    const worktree = join(cwd, "worktree"), submodule = join(project, "module"), plain = join(cwd, "plain"), deep = join(plain, "a", "b");
-    for (const folder of [worktree, submodule, deep]) mkdirSync(folder, { recursive: true });
-    writeFileSync(join(worktree, ".git"), `gitdir: ${join(project, ".git", "worktrees", "worktree")}\n`);
-    writeFileSync(join(submodule, ".git"), "gitdir: ../.git/modules/module\n");
-    check("a folder inside an accepted repository is refused and told to use its root", useInstead(inner, project), refusal({ cwd: inner }));
-    check("and so is a worktree of it, with the main checkout", useInstead(worktree, project), refusal({ cwd: worktree }));
-    check("a repository inside it needs its own answer", untrusted(submodule), refusal({ cwd: submodule }));
-    record("{}");
-    check("a folder inside a repository nobody accepted is told where Claude Code asks", answerAt(inner, project) && answerAt(worktree, project), refusal({ cwd: inner }));
+    check("a folder the person accepted starts with every setting", all(project), settings(project));
+    check("the answer is not for a folder around it", own(cwd), settings(cwd));
+    check("it is for every folder of that repository and for a worktree Git lists", all(inner, linked), [settings(inner), settings(linked)]);
+    // Each of these has the accepted repository around it, or names it in its own files.
+    const nested = repository(join(project, "nested")), module = join(project, "module"), away = repository(join(cwd, "away")), named = join(cwd, "named"), copied = join(cwd, "copied");
+    git("-C", project, "submodule", "add", "-q", away, "module");
+    git("-C", away, "config", "core.worktree", project);
+    for (const [folder, target] of [[named, join(project, ".git")], [copied, join(project, ".git", "worktrees", "linked")]] as const) { mkdirSync(folder); writeFileSync(join(folder, ".git"), `gitdir: ${target}\n`); }
+    check("a repository inside it and a submodule need their own answer", own(nested, module), [settings(nested), settings(module)]);
+    check("a folder that only names it in a .git file or a Git setting does not get its answer", own(named, copied, away), [settings(named), settings(copied), settings(away)]);
+    {
+      const found = Object.keys(process.env).filter((name) => name.toUpperCase() === "PATH"), kept = found.map((name) => process.env[name]);
+      for (const name of found) process.env[name] = cwd;
+      try { check("without Git, only the folder that was accepted itself starts with every setting", all(project) && own(inner, linked), [settings(project), settings(inner), settings(linked)]); }
+      finally { found.forEach((name, i) => { process.env[name] = kept[i]; }); }
+    }
     record(answers(inner));
-    check("a folder inside a repository starts where Claude Code recorded an answer for that folder itself", refusal({ cwd: inner }) === "" && untrusted(project), refusal({ cwd: inner }));
+    check("an answer for a folder inside a repository is for that folder only", all(inner) && own(project, linked), [settings(inner), settings(project), settings(linked)]);
     record(answers(plain));
-    check("outside a repository, a folder inside an accepted one is told to use that one", useInstead(deep, plain), refusal({ cwd: deep }));
+    check("outside a repository, an accepted folder does not answer for one inside it", all(plain) && own(deep), [settings(plain), settings(deep)]);
     record(answers(project.toUpperCase()));
-    check(windows ? "a folder Claude Code recorded in other letters is the same one on Windows" : "a folder of another name in other letters is another one", windows ? refusal({ cwd: project }) === "" : untrusted(project), refusal({ cwd: project }));
+    check(windows ? "a folder Claude Code recorded in other letters is the same one on Windows" : "a folder of another name in other letters is another one", windows ? all(project) : own(project), settings(project));
     if (windows) {
       record(answers(project.replaceAll("\\", "/")));
-      check("and so is one it recorded with forward slashes", refusal({ cwd: project }) === "", refusal({ cwd: project }));
+      check("and so is one it recorded with forward slashes", all(project, inner, linked), [settings(project), settings(inner), settings(linked)]);
       const here = process.cwd();
       process.chdir(cwd);
       try {
         for (const partial of ["Project", project.slice(2), `${project.slice(0, 2)}Project`]) {
           record(answers(partial));
-          check(`a recorded path without its drive or its folders accepts nothing: ${partial === "Project" ? "relative" : partial.startsWith("\\") ? "no drive" : "drive only"}`, untrusted(project), refusal({ cwd: project }));
+          check(`a recorded path without its drive or its folders accepts nothing: ${partial === "Project" ? "relative" : partial.startsWith("\\") ? "no drive" : "drive only"}`, own(project), settings(project));
         }
       } finally { process.chdir(here); }
     }
     record(answers(cwd));
     // Claude Code completes a profile without its full path from the seat's folder, and Cotal runs in another one.
     {
-      const here = process.cwd(), away = join(cwd, "away"), home = join(cwd, "home"), said = "Set CLAUDE_CONFIG_DIR to a full path before launching";
+      const here = process.cwd(), other = join(cwd, "other"), home = join(cwd, "home"), said = "Set CLAUDE_CONFIG_DIR to a full path before launching";
       const names = windows ? ["USERPROFILE"] : ["HOME"], kept = names.map((name) => process.env[name]);
-      for (const folder of [join(away, "profile"), home]) { mkdirSync(folder, { recursive: true }); writeFileSync(join(folder, ".claude.json"), answers(project)); }
-      process.chdir(away);
+      for (const folder of [join(other, "profile"), home]) { mkdirSync(folder, { recursive: true }); writeFileSync(join(folder, ".claude.json"), answers(project)); }
+      process.chdir(other);
       try {
         process.env.CLAUDE_CONFIG_DIR = "profile";
         check("a profile named without its full path is refused, though Cotal would find an answer in it from its own folder", refusal({ cwd: project }).startsWith(said), refusal({ cwd: project }));
         for (const name of names) process.env[name] = home;
         process.env.CLAUDE_CONFIG_DIR = "";
-        check("an empty CLAUDE_CONFIG_DIR is none, so the record in the person's home counts", refusal({ cwd: project }) === "", refusal({ cwd: project }));
+        check("an empty CLAUDE_CONFIG_DIR is none, so the record in the person's home counts", refusal({ cwd: project }) === "" && all(project), refusal({ cwd: project }));
       } finally {
         process.chdir(here);
         process.env.CLAUDE_CONFIG_DIR = cwd;
