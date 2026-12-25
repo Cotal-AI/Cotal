@@ -94,14 +94,11 @@ const zero = "0000000000000000000000000000000000000000";
 const git = (...args: string[]): string => execFileSync("git", ["--no-replace-objects", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 const head = process.env.HEAD;
 let base = process.env.BASE;
-if (head && base !== undefined) {
-  // A push that creates the branch names no commit before it, and one that rewrites it can name a commit this checkout
-  // does not have. Both are compared with the first parent.
-  try { if (!base || base === zero) throw new Error("no commit"); git("cat-file", "-e", `${base}^{commit}`); }
-  catch {
-    try { base = git("rev-parse", "--verify", `${head}^1`).trim(); console.log(`  .. BASE names no commit here, so the list is compared with the first parent ${base}`); }
-    catch { /* no first parent either, so the cell below is red */ }
-  }
+if (head && (base === "" || base === zero)) {
+  // A push that creates the branch names no commit before it, so its list is compared with the first parent. A commit
+  // that is named and missing from this checkout is not replaced: the cell below is red and names it.
+  try { base = git("rev-parse", "--verify", `${head}^1`).trim(); console.log(`  .. BASE names no commit, so the list is compared with the first parent ${base}`); }
+  catch { /* no first parent either, so the cell below is red */ }
 }
 if (!base || !head || base === zero || head === zero) {
   check(

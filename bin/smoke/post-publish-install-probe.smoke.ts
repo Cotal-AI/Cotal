@@ -8,7 +8,7 @@
  * Run: pnpm smoke:post-publish-install-probe
  * Prove: pnpm mutation-proof --config bin/smoke/mutations/post-publish-install-probe.json
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -176,19 +176,17 @@ try {
 
 // ---------------------------------------------------------------- integration: the tarball's own entry
 // runBinary links the workspace's node_modules into the extracted package, so `--version` names the
-// workspace's @cotal-ai/cli whatever the tarball's package.json says. A mark in the extracted entry
-// file shows that runBinary starts the file it is given and not the workspace's. The probe gives it the
-// entry verifyBinEntry finds in the extracted tarball.
+// workspace's @cotal-ai/cli whatever the tarball's package.json says, and it cannot tell which entry
+// file ran. An entry that prints one line of its own can: only that line may come out.
 console.log("\nC. runBinary starts the entry file of an extracted tarball");
 const entryTmp = mkdtempSync(join(tmpdir(), "probe-entry-"));
 try {
   const pkgDir = extractTarball(packPackage(join(ROOT, "bin"), entryTmp), join(entryTmp, "out"));
   const entry = verifyBinEntry(pkgDir).binPath!;
   const mark = "the extracted entry file";
-  writeFileSync(entry, readFileSync(entry, "utf8").replace("\n", `\nconsole.log(${JSON.stringify(mark)});\n`));
+  writeFileSync(entry, `console.log(${JSON.stringify(mark)});\n`);
   const marked = runBinary(entry, ["--version"]);
-  check("runBinary starts the extracted entry file it is given, which prints the version",
-    marked.exitCode === 0 && marked.stdout.startsWith(`${mark}\n`) && marked.stdout.split(/\r?\n/).includes(`cotal-ai ${version}`), marked);
+  check("runBinary starts the extracted entry file it is given, not the workspace's", marked.exitCode === 0 && marked.stdout === mark, marked);
 } finally {
   rmSync(entryTmp, { recursive: true, force: true });
 }
