@@ -30,6 +30,7 @@ import { answersAsLeftover } from "./install-leftover.js";
 import { withServiceChange } from "./agent-app-admission.js";
 import { pause, stopIfCancelled } from "./cancelled.js";
 import { claimSuspendableDaemonClosure } from "./startup-recovery.js";
+import { refuseTemporaryEntry } from "./temporary-copy.js";
 import { fromRegister } from "./service.js";
 import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import { daemonCommandCopy, missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
@@ -387,6 +388,8 @@ export function listSavedSetupAccounts(dir: string, expired: "with-expired" | "u
 async function signInBeforeInstall(opts: Omit<SetupOptions, "space" | "waitSeconds"> & { idp: string }, needed: (sessionDir: string) => boolean, steps: SetupStep[]): Promise<boolean> {
   if (installedUnitForSetup(opts.paths, opts.daemonHome) !== undefined) return false;
   await refuseUnsupervisedDaemon(opts);
+  // The install refuses a temporary copy of the app, so do that before a person approves anything.
+  refuseTemporaryEntry();
   planInstall(opts.paths, opts.daemonHome);
   const sessionDir = opts.daemonHome ?? homeCotalDir();
   if (!needed(sessionDir)) return false;
@@ -470,6 +473,10 @@ async function signInForSpace(opts: SetupOptions & { idp: string }, recorded: st
   return signInBeforeInstall(opts, dir => !listSavedSetupAccounts(dir, "with-expired").some(account => sameProvider(account.idp)), steps);
 }
 
+/** The refusal for a space that is pinned to another provider than `--idp`. */
+const otherProviderMessage = (signedHere: boolean): string =>
+  `--idp does not match the space's pinned sign-in provider; ${signedHere ? "" : "no sign-in was started and "}nothing was registered`;
+
 /** Sign in when needed. Keep a failed prerequisite for the independent Manager's service report. After a sign-in in this
  *  run, `signedHere`, only the check is left: a second approval would leave a service behind when it is declined. */
 async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], signedHere: boolean): Promise<RegisterResult | undefined> {
@@ -505,21 +512,21 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], signedHere
       native: { code: "NOT_SIGNED_IN" },
     });
   }
-  if (signedHere) {
-    throw new CommandFailure("refused", "AUTH_REQUIRED", "the background service is installed and running, but it finds no usable sign-in, although this setup just signed in; no second approval was requested and nothing was registered", {
-      remedy: "run the same command again to sign in", native: { code: "NOT_SIGNED_IN" },
-    });
-  }
   const listed = await exchangeDesktopRequest(opts, { op: "spaces" });
   const provider = listed.ok && !("event" in listed) && "spaces" in listed.result
     ? listed.result.spaces.find((entry) => entry.space === opts.space)?.idp : undefined;
-  if (provider === undefined) {
+  if (provider === undefined && !signedHere) {
     throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon did not identify the space's sign-in provider; no sign-in was started and nothing was registered");
   }
-  if (normalizeIdpUrl(opts.idp) !== normalizeIdpUrl(provider)) {
-    throw new CommandFailure("refused", "USAGE_INVALID", "--idp does not match the space's pinned sign-in provider; no sign-in was started and nothing was registered", {
+  if (provider !== undefined && normalizeIdpUrl(opts.idp) !== normalizeIdpUrl(provider)) {
+    throw new CommandFailure("refused", "USAGE_INVALID", otherProviderMessage(signedHere), {
       remedy: `run ${codeSpan(daemonCommandCopy("setup", opts.daemonHome, [["--space", opts.space], ["--idp", provider], ...(opts.noManager ? ["--no-manager" as const] : [])]))}`,
       native: { code: "IDP_MISMATCH" },
+    });
+  }
+  if (signedHere) {
+    throw new CommandFailure("refused", "AUTH_REQUIRED", "the background service is installed and running, but it finds no usable sign-in, although this setup just signed in; no second approval was requested and nothing was registered", {
+      remedy: "run the same command again to sign in", native: { code: "NOT_SIGNED_IN" },
     });
   }
   refuseSignInWithoutInput();
@@ -643,7 +650,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     const provider = listed.ok && !("event" in listed) && "spaces" in listed.result
       ? listed.result.spaces.find(entry => entry.space === opts.space)?.idp : undefined;
     if (provider !== undefined && normalizeIdpUrl(provider) !== normalizeIdpUrl(opts.discoveryPins.url)) {
-      throw new CommandFailure("refused", "USAGE_INVALID", "--idp does not match the space's pinned sign-in provider; no sign-in was started and nothing was registered", { native: { code: "IDP_MISMATCH" } });
+      throw new CommandFailure("refused", "USAGE_INVALID", otherProviderMessage(signedHere), { native: { code: "IDP_MISMATCH" } });
     }
   }
   if (!opts.noManager) {
