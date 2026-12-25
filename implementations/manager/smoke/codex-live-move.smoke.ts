@@ -710,8 +710,10 @@ try {
     const ambiguousSetting = await ambiguousSettingPromise;
     const ambiguousSettingRead = permissionRow ? await readOption(mesh, permissionRow, "sandbox") : { verdict: "unaddressable" };
     rmSync(settingsHold, { force: true });
-    const ambiguousSettingAnswered = await until(() => {
-      try { return (JSON.parse(readFileSync(settingsApplied, "utf8")) as { answered?: unknown }).answered === true; } catch { return false; }
+    let ambiguousSettingAfterAnswer = { verdict: "unaddressable" } as Awaited<ReturnType<typeof readOption>>;
+    const ambiguousSettingAnswered = permissionRow !== undefined && await until(async () => {
+      ambiguousSettingAfterAnswer = await readOption(mesh, permissionRow, "sandbox");
+      return ambiguousSettingAfterAnswer.value === "read-only" && ambiguousSettingAfterAnswer.unsettled === "read-only";
     }, 5_000);
     const ambiguousSettingSecond = permissionRow ? await setOption(mesh, permissionRow, "sandbox", "workspace-write") : "unaddressable";
     writeFileSync(settingsHold, "hold");
@@ -721,8 +723,10 @@ try {
     const ambiguousPermissionState = permissionRow ? await finalCommandState(mesh, permissionRow, ambiguousPermission.id) : "unaddressable";
     const ambiguousPermissionRead = permissionRow ? await readOption(mesh, permissionRow, "approval-policy") : { verdict: "unaddressable" };
     rmSync(settingsHold, { force: true });
-    const ambiguousPermissionAnswered = await until(() => {
-      try { return (JSON.parse(readFileSync(settingsApplied, "utf8")) as { answered?: unknown }).answered === true; } catch { return false; }
+    let ambiguousPermissionAfterAnswer = { verdict: "unaddressable" } as Awaited<ReturnType<typeof readOption>>;
+    const ambiguousPermissionAnswered = permissionRow !== undefined && await until(async () => {
+      ambiguousPermissionAfterAnswer = await readOption(mesh, permissionRow, "approval-policy");
+      return ambiguousPermissionAfterAnswer.value === "on-request" && ambiguousPermissionAfterAnswer.unsettled === "on-request";
     }, 5_000);
     const ambiguousPermissionSecond = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy never") : { label: "unaddressable" };
     const ambiguousPermissionSecondState = permissionRow ? await finalCommandState(mesh, permissionRow, ambiguousPermissionSecond.id) : "unaddressable";
@@ -734,9 +738,9 @@ try {
       descriptorCore: "current (not a fully stock installation)", sourceHostSha256, launchedHostSha256, sourceWorkerSha256, launchedWorkerSha256, marker, turnStarted,
       firstSetting, secondSetting, settingsRead, firstPermission: firstPermission.label, firstPermissionState,
       secondPermission: secondPermission.label, secondPermissionState, permissionRead,
-      ambiguousSettingApplied, ambiguousSetting, ambiguousSettingRead, ambiguousSettingAnswered, ambiguousSettingSecond,
+      ambiguousSettingApplied, ambiguousSetting, ambiguousSettingRead, ambiguousSettingAnswered, ambiguousSettingAfterAnswer, ambiguousSettingSecond,
       ambiguousPermission: ambiguousPermission.label, ambiguousPermissionApplied, ambiguousPermissionState,
-      ambiguousPermissionRead, ambiguousPermissionAnswered,
+      ambiguousPermissionRead, ambiguousPermissionAnswered, ambiguousPermissionAfterAnswer,
       ambiguousPermissionSecond: ambiguousPermissionSecond.label, ambiguousPermissionSecondState,
       noHoldCondition: afterAmbiguous?.condition?.source !== "permission-write-unresolved", afterMarker, afterTurnStarted };
     if (observeOlderHost) console.log(`OBS G1 ${JSON.stringify(facts)}`);
@@ -751,10 +755,11 @@ try {
       && permissionRead.verdict === "ok" && permissionRead.value === "never" && permissionRead.unsettled === undefined
       && ambiguousSettingApplied && ambiguousSetting === "internal/unknown"
       && ambiguousSettingRead.verdict === "ok" && ambiguousSettingRead.unsettled === "read-only"
-      && ambiguousSettingAnswered && ambiguousSettingSecond === "failed-precondition/not-executed"
+      && ambiguousSettingAnswered && ambiguousSettingAfterAnswer.value === "read-only" && ambiguousSettingAfterAnswer.unsettled === "read-only"
+      && ambiguousSettingSecond === "failed-precondition/not-executed"
       && ambiguousPermission.label === "queued" && ambiguousPermissionApplied && ambiguousPermissionState === "unknown/internal"
       && ambiguousPermissionRead.verdict === "ok" && ambiguousPermissionRead.unsettled === "on-request"
-      && ambiguousPermissionAnswered
+      && ambiguousPermissionAnswered && ambiguousPermissionAfterAnswer.value === "on-request" && ambiguousPermissionAfterAnswer.unsettled === "on-request"
       && ambiguousPermissionSecond.label === "queued" && ambiguousPermissionSecondState === "refused/failed-precondition"
       && facts.noHoldCondition && afterTurnStarted, JSON.stringify(facts));
     console.log("OLDER HOST MODE: cells 1-8 NOT RUN");
