@@ -491,8 +491,9 @@ export function cotalToolSpecs(
         "`connectorVersion`, the version of the connector this session runs. In Claude Code, `commandIssue` " +
         "explains a confirmed plugin version mismatch even when the mesh is ready. `eventChannelIssue` says since " +
         "when and why this conversation's activity is not being published, so people who follow it see nothing " +
-        "new. Messages still arrive, and the connector keeps trying to restore it. Read-only and local: it " +
-        "reads this session's MeshAgent directly and does not call the manager or the broker.",
+        "new. A reason longer than 300 characters is cut there and ends in `…`. Messages still arrive, and the " +
+        "connector keeps trying to restore it. Read-only and local: it reads this session's MeshAgent directly " +
+        "and does not call the manager or the broker.",
       run(agent) {
         const state = agent.connectionState;
         const issue = agent.connectionIssue;
@@ -559,7 +560,7 @@ export function cotalToolSpecs(
               ...(agent.channelDeliveryIssue ? { channelDeliveryIssue: agent.channelDeliveryIssue } : {}),
               ...issueField,
               ...presenceField,
-              ...(outage ? { eventChannelIssue: { since: new Date(outage.since).toISOString(), reason: outage.error.message.slice(0, 300) } } : {}),
+              ...(outage ? { eventChannelIssue: { since: new Date(outage.since).toISOString(), reason: outage.error.message.replace(/^(.{300}).+$/su, "$1…") } } : {}),
               ...(lastDrainedAt !== undefined ? { lastDrainedAt: new Date(lastDrainedAt).toISOString() } : {}),
               ...(lastAutomaticAt !== undefined ? { lastAutomaticDrainedAt: new Date(lastAutomaticAt).toISOString() } : {}),
               ...(lastHeadAt !== undefined ? { lastAutomaticHeadDrainedAt: new Date(lastHeadAt).toISOString() } : {}),

@@ -218,8 +218,8 @@ check(
   await channel.settled();
   const down = await status();
   const issue = down.eventChannelIssue as { since?: string; reason?: string } | undefined;
-  check("a stopped event channel is reported with its start and a short reason while the mesh stays ready",
-    down.state === "ready" && Date.parse(issue?.since ?? "") >= from && issue?.reason === refusals[0]!.slice(0, 300), down);
+  check("a stopped event channel is reported with its start and a reason marked as cut at 300 characters while the mesh stays ready",
+    down.state === "ready" && Date.parse(issue?.since ?? "") >= from && issue?.reason === `${refusals[0]!.slice(0, 300)}…`, down);
   refusals.shift();
   const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise((r) => setTimeout(r, 10)); };
   await until(() => channel.outage?.error.message === refusals[0]);
