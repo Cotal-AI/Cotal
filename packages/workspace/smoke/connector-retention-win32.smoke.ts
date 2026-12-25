@@ -50,7 +50,7 @@ try {
           return { token: start, exited: () => false, close() {} };
         },
         userSid: () => "self",
-        securityInfo: (path: string) => ({ owner: "self", directory: true, reparse: false, dacl: path === writable ? [{ sid: "other", type: 0, flags: 0, mask: 2 }] : [] }),
+        securityInfo: (path: string) => ({ owner: "self", directory: true, reparse: false, dacl: path === writable ? [{ sid: "S-1-5-32-545", type: 0, flags: 0, mask: 2 }] : [] }),
         processTree() {}, accountPath() {}, systemId() {}, accounting() {}, drain() {}, launch() {}, rootExit() {}, jobProcesses() {}, inJob() {}, terminate() {},
       };
     };
@@ -338,6 +338,26 @@ try {
         assert.equal(workspace.connectorConfigDir(), selected);
         assert.equal(contents(selected), "original");
       }
+    });
+    await cell("W19 a config folder open to Users is refused with the way out, and staging passes once it is closed", () => {
+      const previous = process.env.XDG_CONFIG_HOME!;
+      const shared = join(root, "shared"), config = join(shared, "config", "cotal"), users = "*S-1-5-32-545";
+      mkdirSync(config, { recursive: true });
+      process.env.XDG_CONFIG_HOME = dirname(config);
+      if (native) execFileSync("icacls", [shared, "/grant", `${users}:(OI)(CI)(M)`]);
+      else writable = config;
+      try {
+        assert.throws(() => stageExtensions().discard(), (error: unknown) => {
+          assert.ok(workspace.isCommandFailure(error));
+          assert.match(error.message, /is not private: .*cotal lets another account write.*: Users \(S-1-5-32-545\)$/);
+          assert.equal(error.remedy, "take that right away from Users (S-1-5-32-545), there and on the folders above it, or set XDG_CONFIG_HOME to a folder that only you can change");
+          return true;
+        });
+        assert.deepEqual(readdirSync(config).filter(name => name === "extensions" || name.startsWith(".s-")), [], "nothing is staged or installed");
+        if (native) execFileSync("icacls", [shared, "/remove:g", users]);
+        else writable = undefined;
+        stageExtensions().discard();
+      } finally { writable = undefined; process.env.XDG_CONFIG_HOME = previous; }
     });
     await cell("W11 an explicitly writable descendant refuses the copy", async () => {
       const selected = seed();

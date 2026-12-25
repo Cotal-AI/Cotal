@@ -23,6 +23,9 @@ export interface WindowsSecurity {
   readonly reparse: boolean;
 }
 
+/** A path another account could write or replace, why, and the account's SID when one is known. */
+export interface WindowsWriterGap { path: string; reason: string; account?: string }
+
 const ALLOWED = 0;
 const DENIED = 1;
 const INHERIT_ONLY = 0x8;
@@ -46,6 +49,7 @@ const FILE_GENERIC_WRITE = 0x00120116;
 const SYSTEM = "S-1-5-18";
 const ADMINISTRATORS = "S-1-5-32-544";
 const TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+const EVERYONE = "S-1-1-0";
 /** CREATOR OWNER applies only to entries created later, as their new owner; never to this entry. */
 const CREATOR_OWNER = "S-1-3-0";
 
@@ -90,7 +94,7 @@ function names(mask: number): string {
  *  can still grant the right, and proving otherwise needs the account's tokens. An ACE type this
  *  check does not understand (object, callback, conditional) is reported as `unknown`. */
 function untrustedRights(security: WindowsSecurity, self: string, rights: number): { sid: string; mask: number; unknown?: true } | undefined {
-  if (security.dacl === null) return { sid: "everyone (no access list)", mask: rights };
+  if (security.dacl === null) return { sid: EVERYONE, mask: rights };
   for (const ace of security.dacl) {
     if (ace.flags & INHERIT_ONLY) continue;
     if (ace.sid === CREATOR_OWNER) continue;
@@ -125,24 +129,24 @@ function untrustedRights(security: WindowsSecurity, self: string, rights: number
  *  - Every reparse tag is refused, not only links. That includes WOF/CompactOS-compressed files,
  *    OneDrive placeholders, dedup files, and app-execution aliases such as WinGet `Links` and Store
  *    `WindowsApps` entries, so those always report a gap. */
-export function windowsWriterGap(chain: readonly { path: string; security: WindowsSecurity }[], self: string, requireEntryOwner = false): { path: string; reason: string } | undefined {
+export function windowsWriterGap(chain: readonly { path: string; security: WindowsSecurity }[], self: string, requireEntryOwner = false): WindowsWriterGap | undefined {
   if (!chain.length) return { path: "", reason: "could not be read" };
   for (const [index, { path, security }] of chain.entries()) {
     const entry = index === 0;
     const privateEntry = entry && requireEntryOwner;
     if (security.reparse) return { path, reason: "is a link, junction or other reparse point" };
     const ownerAllowed = privateEntry ? privateOwner(security.owner, self) : trusted(security.owner, self);
-    if (!ownerAllowed) return { path, reason: "is owned by another account" };
+    if (!ownerAllowed) return { path, reason: "is owned by another account", account: security.owner };
     const entryRights = privateEntry && security.directory ? ENTRY_RIGHTS | FILE_DELETE_CHILD : ENTRY_RIGHTS;
     const own = untrustedRights(security, self, entry ? entryRights : ANCESTOR_RIGHTS);
     if (own?.unknown) return { path, reason: "has an access entry this check does not understand" };
-    if (own) return { path, reason: `lets another account ${names(own.mask)}` };
+    if (own) return { path, reason: `lets another account ${names(own.mask)}`, account: own.sid };
     // The folder above can let an account delete this entry and put another in its place.
     const above = chain[index + 1];
     if (above) {
       const child = untrustedRights(above.security, self, FILE_DELETE_CHILD);
       if (child?.unknown) return { path: above.path, reason: "has an access entry this check does not understand" };
-      if (child) return { path: above.path, reason: "lets another account delete its contents" };
+      if (child) return { path: above.path, reason: "lets another account delete its contents", account: child.sid };
     }
   }
   return undefined;
