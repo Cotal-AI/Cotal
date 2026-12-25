@@ -27,6 +27,7 @@ import { reportWhileWaiting } from "./setup-wait.js";
 import type { PeerPid, PeerUid } from "./endpoint.js";
 import type { HostedManager, LoginPrompt, LoginResult, RegisterResult, ServiceConnectionState } from "./protocol.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, planInstall, planUninstall, planInstalledPathRefresh, resumeInterruptedServiceChange, startInstalled, restartInstalled, unitReceiptFile } from "./install.js";
+import { answersAsLeftover } from "./install-leftover.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { claimSuspendableDaemonClosure } from "./startup-recovery.js";
 import { fromRegister } from "./service.js";
@@ -199,7 +200,9 @@ export function installedUnitForSetup(paths: DaemonPaths, home?: string): string
 }
 
 async function refuseUnsupervisedDaemon(opts: InstallOptions): Promise<void> {
-  if (!await daemonAnswers(opts)) return;
+  const answer = await queryDaemon({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid }).catch(() => undefined);
+  // A service that lost its record answers here too. The install takes it over.
+  if (!answer?.ok || answersAsLeftover(opts.paths, opts.daemonHome, answer.result.pid)) return;
   throw new CommandFailure("refused", "CONFLICT", `a daemon already answers ${opts.paths.socket} and no installed unit is recorded for it, so this would install a second one that its lifetime lock refuses; nothing was installed`, {
     remedy: opts.space ? `stop that daemon and run this again, or keep it and run ${codeSpan(daemonCommandCopy("register", opts.daemonHome, [["--space", opts.space]]))} and ${codeSpan(daemonCommandCopy("service-connect", opts.daemonHome, [["--space", opts.space]]))} by hand` : "stop that daemon and run this again to install its persistent service",
     native: { code: "RUNNING_WITHOUT_UNIT" },
