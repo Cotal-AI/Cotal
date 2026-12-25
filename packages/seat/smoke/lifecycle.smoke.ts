@@ -339,8 +339,10 @@ try {
   {
     // The child prints and exits while its custodian is not running, as on a busy machine, so the
     // custodian's first read comes after the exit. One read of a Linux pty returns 4095 bytes at most.
+    // That cuts a four-byte character here, so a reader that decodes each part alone damages the text.
     // Several rounds, because the exit overtook the output in about one of four.
-    const rounds: Array<{ child: string; exited: boolean; bytes: number; mark: boolean; code?: number }> = [];
+    const text = "\u{1f642}".repeat(2100);
+    const rounds: Array<{ child: string; exited: boolean; length: number; whole: boolean; code?: number }> = [];
     for (let round = 0; round < 8; round++) {
       const go = join(root, `late-read-go-${round}`);
       const rec = launchSeat({
@@ -348,7 +350,7 @@ try {
         name: `late-read-${round}`,
         spec: {
           command: process.execPath,
-          args: ["-e", `const t = setInterval(() => { if (!require("node:fs").existsSync(${JSON.stringify(go)})) return; clearInterval(t); process.stdout.write("x".repeat(9000) + "\\nLATE_MARK=1\\n", () => process.exit(3)); }, 10)`],
+          args: ["-e", `const t = setInterval(() => { if (!require("node:fs").existsSync(${JSON.stringify(go)})) return; clearInterval(t); process.stdout.write(${JSON.stringify(`${text}\nLATE_MARK=1\n`)}, () => process.exit(3)); }, 10)`],
           env: { PATH: process.env.PATH ?? "" },
         },
         cwd: process.cwd(),
@@ -356,13 +358,14 @@ try {
       const h = adoptSeatSync(rec);
       handles.push(h);
       process.kill(rec.custodianPid, "SIGSTOP");
+      let child: string;
       try {
         writeFileSync(go, "");
         await until(() => state(rec.childPid) === "Z", 5_000);
+        child = state(rec.childPid);
       } finally {
         process.kill(rec.custodianPid, "SIGCONT");
       }
-      const child = state(rec.childPid);
       const sess = h.attach();
       let buf = "";
       sess.onData((b) => {
@@ -375,9 +378,9 @@ try {
           resolve(buf);
         });
       });
-      rounds.push({ child, exited: atExit !== undefined, bytes: atExit?.length ?? 0, mark: atExit?.includes("LATE_MARK=1") ?? false, code: h.exitInfo()?.code });
+      rounds.push({ child, exited: atExit !== undefined, length: atExit?.length ?? 0, whole: atExit === `${text}\r\nLATE_MARK=1\r\n`, code: h.exitInfo()?.code });
     }
-    check("output an exited child left behind reaches onData before onExit", rounds.every((r) => r.exited && r.mark && r.code === 3), rounds);
+    check("output an exited child left behind reaches onData before onExit", rounds.every((r) => r.child === "Z" && r.exited && r.whole && r.code === 3), rounds);
   }
 
   {

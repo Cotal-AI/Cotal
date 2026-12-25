@@ -152,10 +152,7 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
             try {
               const u = await c.subscribeOutput(fn);
               unsub = u;
-              if (cancelled) {
-                u();
-                return;
-              }
+              if (cancelled) return u();
               sessionUnsubs.add(u);
               liveUnsubs.add(u);
               // The custodian sends the output of an exited child after its reply to the subscription.
