@@ -6,8 +6,9 @@
  * answers with one of the closed typed refusals (revoked, retired, superseded, unknown-lifecycle), the seat
  * can never come back: the Manager claims it, stops it gracefully and retires it as a despawn does, and its
  * seat record and released reference are removed. Any other failure, a read error or timeout included, is
- * never typed: the seat stays held, untouched, for a later start. No process is started: the runtime and the
- * Manager's hooks are fakes, and the records live under a temporary workspace root.
+ * never typed: the seat stays held, untouched, for a later start. The lines below start no process: the runtime
+ * and the Manager's hooks are fakes, and the records live under a temporary workspace root. The cases of
+ * `_released-seat-retries.ts` run first, through a real Manager; one of them starts two seats that end at once.
  *
  * Lines (T1 to T4 one per typed reason, P1, U1 and U2 guards):
  *  - Tn a typed refusal: the seat is claimed, stopped, deprovisioned, and its record and reference removed;
