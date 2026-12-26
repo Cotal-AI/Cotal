@@ -121,6 +121,20 @@ test('pinned installer guard precedes the old uninstaller without changing updat
   assert.ok(source.indexOf('StrCpy $CotalCopying 1') > source.indexOf('!insertmacro CheckIfAppIsRunning', pre));
   assert.ok(pre < source.indexOf('File "${MAINBINARYSRCPATH}"'));
 });
+test('the installed app carries the last step of setup, and gives it as long as setup does', () => {
+  const { resources } = JSON.parse(readText('../tauri.windows.conf.json')).bundle;
+  assert.equal(resources['installers/service-update.mjs'], 'setup/service-update.mjs');
+  assert.equal(resources['installers/service-task.ps1'], 'setup/service-task.ps1', 'the helper looks for it beside itself');
+  const finish = readText('../src/setup_finish.rs');
+  assert.match(finish, /directory\.join\("setup"\)\.join\("service-update\.mjs"\)\)\n\s*\.args\(\["finish", folder, version\]\)/);
+  const limit = /const LIMIT: Duration = Duration::from_secs\((\d+)\)/.exec(finish);
+  const setups = /TIMEOUT=(\d+) '"\$PLUGINSDIR\\node\.exe" "\$PLUGINSDIR\\service-update\.mjs" finish/.exec(readText('hooks.nsh'));
+  assert.ok(limit && setups, 'both limits are found');
+  assert.equal(Number(limit[1]) * 1000, Number(setups[1]));
+  assert.ok(finish.includes('w!("Local\\\\CotalDesktopSetup")') && readText('hooks.nsh').includes('w "Local\\CotalDesktopSetup"'), 'both hold the same mutex');
+  const app = readText('../src/app.rs'), setup = app.indexOf('.setup(|app| {'), begin = app.indexOf('crate::setup_finish::begin(', setup);
+  assert.ok(setup > 0 && begin > setup && begin < app.indexOf('crate::updater::load(', setup), 'before the updater reads the result');
+});
 test('setup owns task suppression without task termination and persists caller-readable results', () => {
   const hooks = readText('hooks.nsh');
   const task = readText('service-task.ps1');
@@ -132,6 +146,8 @@ test('setup owns task suppression without task termination and persists caller-r
   assert.ok(task.indexOf("Write-SetupStep 'start'") < task.indexOf("$ErrorActionPreference = 'Stop'"));
   assert.ok(task.indexOf("Write-SetupStep 'scheduler-connect'") < task.indexOf('$scheduler.Connect()'));
   assert.ok(task.indexOf("Write-SetupStep 'module-management'") < task.indexOf('  Import-Module'));
+  const start = task.slice(0, task.indexOf("Write-SetupStep 'module-management'")).replace(/^function [\s\S]*?^\}/gm, '').replace(/^#.*$/gm, '');
+  assert.deepEqual([...new Set(start.match(/\b[A-Z][a-z]+-[A-Z]\w+/g))], ['Write-SetupStep'], 'PowerShell searches every module for a command that runs before its module is loaded');
   assert.match(hooks, /TIMEOUT=120000[^\n]*-Action recover/);
   assert.match(hooks, /Function CotalSetupMessage\n  ClearErrors\n  FileOpen/);
   assert.match(task, /parent \$\(\$row\.ParentProcessId\), created \$created/);

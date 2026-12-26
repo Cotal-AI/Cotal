@@ -28,7 +28,7 @@ struct ActiveWatch(std::sync::Mutex<Option<(u32, tauri_plugin_shell::process::Co
 /// General requests allow service launchers to survive. Codex replacement keeps its children in a
 /// request-owned job so they also stop if the app drops the bridge before its normal cleanup.
 #[cfg(windows)]
-mod bridge_job {
+pub(crate) mod bridge_job {
     use std::sync::OnceLock;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -50,7 +50,7 @@ mod bridge_job {
         }
     }
 
-    pub(super) struct Job(HANDLE);
+    pub(crate) struct Job(HANDLE);
     impl Drop for Job {
         fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
     }
@@ -90,7 +90,7 @@ mod bridge_job {
         if let Some(job) = BRIDGE_JOB.get_or_init(|| new_job(true)) { assign(job, pid); }
     }
 
-    pub(super) fn installer(pid: u32) -> Option<Job> {
+    pub(crate) fn installer(pid: u32) -> Option<Job> {
         let job = new_job(false)?;
         assign(&job, pid).then_some(job)
     }
@@ -543,7 +543,7 @@ fn set_connection_state(app: AppHandle, connected: bool, label: String) -> Resul
     .map_err(|_| "The tray status could not be updated.".into())
 }
 
-fn show(app: &AppHandle) {
+pub(crate) fn show(app: &AppHandle) {
     let action = app.state::<PaintState>().0.lock().expect("first paint state poisoned").request();
     match action {
         ShowAction::Show => show_now(app),
@@ -656,11 +656,18 @@ pub fn run() {
             crate::announcement::say_to_screen_reader
         ])
         .setup(|app| {
+            // First, because the updater reads setup's result next. An update asked for in a terminal leaves it out: the updater refuses to
+            // work while a setup runs. Where it finds nothing newer, the next ordinary start finishes setup.
+            #[cfg(windows)]
+            #[cfg_attr(not(cotal_updater), allow(unused_variables))]
+            let finishing = !std::env::args().any(|arg| arg == "--update") && crate::setup_finish::begin(app.handle());
             #[cfg(all(cotal_updater, not(target_os = "linux")))]
             {
                 app.handle().plugin(tauri_plugin_updater::Builder::new()
                     .pubkey(env!("COTAL_UPDATER_PUBLIC_KEY")).build())?;
                 app.manage(crate::updater::load(app.handle()));
+                #[cfg(windows)]
+                if finishing { crate::updater::read_ahead(app.handle()); }
                 crate::updater::watch_service(app.handle().clone());
             }
             let window = app.get_webview_window("main").ok_or("The main window is unavailable.")?;

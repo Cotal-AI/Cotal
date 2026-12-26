@@ -282,6 +282,8 @@ Without a certificate, macOS packages are signed ad hoc over the whole bundle, a
 
 After you replace the app in the same installation directory, reopen it. Read-only saved-space listing works across compatible daemon versions. Stock setup can restart the recorded owned service under its existing Manager seat fence to load the new bundled runtime. Other mismatched-version mutations remain refused. If the old service pins another installation directory or an incompatible protocol, setup refuses with its next step. **Use this app** then moves the service to the new app. Native installer replacement and active-seat acceptance still need testing on macOS and Windows.
 
+On Windows, setup turns the background service off, copies the files, and in its last step checks them and turns the service on again. If something ended that last step, the app does it when it opens: it runs the same `service-update.mjs finish` that setup runs, from its own `setup` folder, and holds setup's mutex meanwhile. The window opens only where it would have opened after the update. If a file isn't complete, nothing starts, and the window opens and asks for the installer. If the step fails for another reason, the window opens too.
+
 ## Local boundary
 
 The main window reports a decoded mark and prepared header layout through the no-argument, idempotent `first_paint` command without waiting for a hidden-page frame clock; native show requests wait for that report, with a two-second limit, while background starts stay hidden. A tiny same-origin `paper.css` loads before the bundle to keep the initial background paper under the unchanged CSP, matching the native window and supported webview backgrounds.

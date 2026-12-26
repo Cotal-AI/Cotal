@@ -26,9 +26,9 @@ on:
         type: boolean
         default: false
       updater_windows_install_again:
-        description: 'Verify Windows interrupted update automatic recovery and manual retry'
+        description: 'Verify Windows interrupted update automatic recovery and manual retry, or that Cotal finishes a setup whose last step was ended'
         type: choice
-        options: ['off', 'automatic', 'manual']
+        options: ['off', 'automatic', 'manual', 'finish']
         default: 'off'
       updater_windows_idle_manager:
         description: 'Verify Windows setup preserves an idle hosted Manager through update'
@@ -1581,10 +1581,15 @@ jobs:
       mode: closed-window-preference
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-windows:
-    if: inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager || inputs.updater_windows_automatic_agent_retry || inputs.updater_windows_install_again == 'automatic' || inputs.updater_windows_install_again == 'manual'
+    if: inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager || inputs.updater_windows_automatic_agent_retry || inputs.updater_windows_install_again == 'automatic' || inputs.updater_windows_install_again == 'manual' || inputs.updater_windows_install_again == 'finish'
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
+      - name: Refuse a choice that would not run
+        if: inputs.updater_windows_install_again == 'finish' && (inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager || inputs.updater_windows_automatic_agent_retry)
+        run: |
+          echo "::error::updater_windows_install_again=finish runs alone. Start the other Windows choices in a run of their own."
+          exit 1
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
