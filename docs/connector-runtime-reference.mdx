@@ -221,7 +221,7 @@ An unknown name after a successful read receives the ordinary unknown-peer refus
 ## Send receipts [#send-receipts]
 
 A stored sequence proves broker acceptance, without confirming receipt or completed work.
-`cotal_dm` names the recipient, says other agents can't read the DM, and points what others could use at the task's channel.
+`cotal_dm` names the recipient and says that other agents can't read the DM.
 It reads the recipient's roster status immediately before publication.
 It uses that observation for offline and unrostered warnings; the success text does not include the stored sequence or a full roster-status report.
 When that status is `offline`, `cotal_dm`, `cotal send -t`, `cotal chat`, `cotal join`, and the console report that the DM was stored but delivery is not confirmed.

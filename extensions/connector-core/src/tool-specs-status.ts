@@ -86,8 +86,8 @@ export const anycastToolSpec: CotalToolSpecDecl = {
   name: "cotal_anycast",
   title: "Cotal: ask any agent of a role",
   description:
-    "Ask whoever holds a role. Use it only when the team was built for it, with agents that hold the role to take requests, such as a pool of reviewers started with cotal_spawn and role. " +
-    "The request waits on the role's queue until one of them takes it, which can take a while if they are all busy, and one sent while no agent holds the role is kept for the next that does. Without such a pool, mention a named agent on the task's channel, send a DM, or spawn a helper. " +
+    "Ask whoever holds a role, such as one of a pool of reviewers started with cotal_spawn and role. " +
+    "The request waits on the role's queue until one of them takes it, which can take a while if they are all busy, and one sent while no agent holds the role is kept for the next that does. To reach one named agent instead, mention it on a channel or send a DM. " +
     "The result gives the request's seq and the holders online at send. Except on an open mesh, you get a notice naming the holder that takes it, seq alone reads the request's status, and seq with cancel: true cancels it while it still waits. A cancel is refused once a holder took the request. " +
     "Anycast does not follow the work after someone takes it. To follow work to the end, use cotal_run. " +
     'Example: `{role: "review-frontend", text: "Review issue #812, the checkout button. Post your findings on #review.checkout."}`',

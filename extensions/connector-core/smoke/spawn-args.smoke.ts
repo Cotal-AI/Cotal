@@ -535,13 +535,13 @@ const startedWith = async (args: Record<string, unknown>, data: Record<string, u
 const onChannel = await startedWith({ name: "helper", join: ["review"] }, { name: "helper", mode: "tmux" });
 check(
   "a spawn with join names the channel, where the brief goes, when to mention it and to despawn it",
-  onChannel.text === "Started helper on #review (tmux). Post the brief there, and mention it only when it must act. Despawn it when its job is done.",
+  onChannel.text === "Started helper on #review (tmux). A mention there wakes it. Despawn it when its job is done.",
   onChannel.text,
 );
 const noJoin = await startedWith({ name: "helper" }, { name: "helper", mode: "tmux" });
 check(
   "a spawn without join says the seat has only its persona's channels and names join",
-  noJoin.text === "Started helper (tmux) without join, so it starts only on the channels its persona lists, which may be none. Pass join to put it on the task's channel.",
+  noJoin.text === "Started helper (tmux) without join, so it starts only on the channels its persona lists, which may be none. Pass join to put it on a channel.",
   noJoin.text,
 );
 const renamed = await startedWith({ name: "helper", join: ["review"] }, { name: "helper_2", mode: "tmux" });
@@ -555,7 +555,7 @@ check(
 const onceOn = await startedWith({ name: "helper", join: ["review"], prompt: "Do one thing.", once: true }, { name: "helper", mode: "tmux", once: { goalId: "g1" } });
 check(
   "a once seat is not told to be despawned, since its manager stops it",
-  onceOn.text.startsWith('Started helper on #review (tmux). Post the brief there, and mention it only when it must act. Its task is goal "g1"') && !onceOn.text.includes("Despawn it"),
+  onceOn.text.startsWith('Started helper on #review (tmux). A mention there wakes it. Its task is goal "g1"') && !onceOn.text.includes("Despawn it"),
   onceOn.text,
 );
 
@@ -564,13 +564,13 @@ check(
 const asked = await startedWith({ name: "helper", agent: "opencode", join: ["review"] }, { name: "helper", agent: "opencode", mode: "tmux" });
 check(
   "a spawn that asks for a harness names the harness it started",
-  asked.text === "Started helper on #review (harness opencode, tmux). Post the brief there, and mention it only when it must act. Despawn it when its job is done.",
+  asked.text === "Started helper on #review (harness opencode, tmux). A mention there wakes it. Despawn it when its job is done.",
   asked.text,
 );
 const resolved = await startedWith({ name: "helper", join: ["review"] }, { name: "helper", agent: "claude", mode: "tmux" });
 check(
   "a spawn that names no harness shows the one the manager resolved",
-  resolved.text === "Started helper on #review (harness claude, tmux). Post the brief there, and mention it only when it must act. Despawn it when its job is done.",
+  resolved.text === "Started helper on #review (harness claude, tmux). A mention there wakes it. Despawn it when its job is done.",
   resolved.text,
 );
 check(
