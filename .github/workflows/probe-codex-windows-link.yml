@@ -1,0 +1,63 @@
+name: Probe symbolic links on Windows
+on:
+  push:
+    branches: ['lane/probe-codex-windows-link']
+permissions:
+  contents: read
+jobs:
+  link:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: Seven cases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Appx'
+          $name = 'AllowDevelopmentWithoutDevLicense'
+          New-Item -ItemType Directory C:\trial | Out-Null
+          Copy-Item .github\look.mjs C:\trial\look.mjs
+          Copy-Item (Get-Command node).Source C:\trial\node.exe
+          icacls C:\trial /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+          $chars = -join ((1..24) | ForEach-Object { [char](Get-Random -Minimum 97 -Maximum 123) })
+          $pw = "Aa1!$chars"
+          Write-Output "::add-mask::$pw"
+          $secure = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name cotaltrial -Password $secure | Out-Null
+          Add-LocalGroupMember -SID S-1-5-32-545 -Member cotaltrial
+          $cred = New-Object pscredential("$env:COMPUTERNAME\cotaltrial", $secure)
+          function AsPerson([string]$phase) {
+            $out = "C:\trial\$phase.out"; $err = "C:\trial\$phase.err"
+            Start-Process C:\trial\node.exe -Credential $cred -LoadUserProfile -WorkingDirectory C:\trial -ArgumentList @('C:\trial\look.mjs', $phase) -RedirectStandardOutput $out -RedirectStandardError $err -Wait
+            Get-Content $out; Get-Content $err
+          }
+          Get-ItemProperty -Path $key -ErrorAction SilentlyContinue | Format-List
+          Set-ItemProperty -Path $key -Name $name -Value 1 -Type DWord
+          AsPerson 'mode-on'
+          Set-ItemProperty -Path $key -Name $name -Value 0 -Type DWord
+          AsPerson 'mode-off'
+          C:\trial\node.exe C:\trial\look.mjs administrator-mode-off
+          Remove-ItemProperty -Path $key -Name $name
+          AsPerson 'value-missing'
+          reg.exe delete 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' /f
+          AsPerson 'key-missing'
+          reg.exe add 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Appx' /v $name /t REG_DWORD /d 1 /f
+          AsPerson 'policy-on'
+          reg.exe delete 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Appx' /f
+          secedit /export /cfg C:\trial\rights.inf /areas USER_RIGHTS | Out-Null
+          $sid = (Get-LocalUser cotaltrial).SID.Value
+          (Get-Content C:\trial\rights.inf) -replace '^(SeCreateSymbolicLinkPrivilege = .*)$', "`$1,*$sid" | Set-Content C:\trial\rights2.inf -Encoding Unicode
+          Select-String SeCreateSymbolicLink C:\trial\rights2.inf
+          secedit /configure /db C:\trial\rights.sdb /cfg C:\trial\rights2.inf /areas USER_RIGHTS | Out-Null
+          AsPerson 'right-granted'
