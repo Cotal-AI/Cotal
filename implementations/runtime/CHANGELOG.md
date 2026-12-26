@@ -1,5 +1,18 @@
 # @cotal-ai/runtime
 
+## 0.234.0
+
+### Patch Changes
+
+- 0dfd0fd: A workflow run whose journal has lost a record gets that as the reason in more cases. When a journal read has waited 20 seconds without a new record, it asks the broker what it has delivered. If at least one record arrived and none is outstanding, the read ends with an error about missing records, which names the first one where it can tell, and not with a client timeout. If reading the journal times out before a resume is activated, the attempt is reported as released and not as failed: nothing was written, and the program did not run in it. A read that failed keeps its own reason when its consumer cannot be removed afterwards.
+- Updated dependencies [fd4f16e]
+- Updated dependencies [026ce86]
+- Updated dependencies [0dfd0fd]
+- Updated dependencies [d5f1bfd]
+  - @cotal-ai/workspace@0.234.0
+  - @cotal-ai/core@0.234.0
+  - @cotal-ai/lang@0.234.0
+
 ## 0.233.0
 
 ### Patch Changes

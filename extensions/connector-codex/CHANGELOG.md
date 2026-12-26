@@ -1,5 +1,15 @@
 # @cotal-ai/connector-codex
 
+## 0.234.0
+
+### Patch Changes
+
+- 58f4b73: On Windows, a Codex agent gets your saved Codex sign-in through a link, and for most accounts Windows allows one only when Developer Mode is on. When Windows confirms that it won't allow the link, Cotal now refuses the agent and says why. A start through the Manager is refused before the agent is created. Before, the agent was created and then ended with `EPERM: operation not permitted, symlink`. Cotal changes no Windows setting. The Codex plugin for your own conversations needs no such link.
+  
+  A Manager whose agents start on another computer no longer asks its own computer whether Windows allows the sign-in link there. The other computer checks that itself.
+- b6c8e19: Starting a Codex agent no longer removes the sign-in in the agent's own Codex folder when `CODEX_HOME` leads to that folder over a link. Before, Cotal compared the two names as text, took them for two folders and deleted `auth.json`.
+- fd4f16e: Takes in the published security fixes of the npm packages Cotal uses: MCP SDK 1.32.3, `zod` 4.6.7, `ws` 8.23.4 and `semver` 7.8.6. In Claude Code and Codex, arguments that don't fit the input schema of a `cotal_*` tool are now refused in plain words, such as `Unrecognized key: "owner"`, instead of a JSON list. An agent that was already running shows this after its next start.
+
 ## 0.233.0
 
 No changes in this release.

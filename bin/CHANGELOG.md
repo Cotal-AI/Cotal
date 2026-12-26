@@ -1,5 +1,63 @@
 # cotal-ai
 
+## 0.234.0
+
+### Minor Changes
+
+- a8f2cc5: The desktop app has a new window, built from the ground up. Nothing you start blocks it any more. Every install, sign-in, download and new space runs in the background on its own row, with its progress and a way out beside it. Several can run at once, and every page stays usable. Approvals for Cotal itself in the browser take turns.
+  
+  - Repair is gone. When something is wrong with the background service, the app looks for the cause by itself and offers one button that says what it changes.
+  - You can connect a computer before any agent app is installed.
+  - You can choose Stop, Restart and Remove for the background service also when Cotal can't read which agents are running. Stop doesn't depend on them, and a service that doesn't end by itself has its process ended.
+  - If another run of the background service takes the place of the one you were asked about before Restart or Remove reaches it, nothing happens and the app asks again. The same goes for a run that Cotal can't tell apart any more. If the service gave no answer when you were asked, your yes counts for the one that is there when it arrives and still gives none. If it answers by then, the app asks again, because now it can say which agents run.
+  - When a move of a space is asked about again because something changed, the question names the account the space goes to.
+  - When the background service hangs or stops for good, Home notices it and offers one button to restart or start it. Before this, a service that hung looked connected.
+  - On Windows, looking for your agent apps no longer holds up a start of the background service for as long as the search takes, which could be a minute.
+  - When Cotal can't tell whether a change went through, the button on that row only checks. It never repeats the change without asking you.
+  - After an install, an agent app that needs a sign-in starts it at once. After **Update Codex**, and where another copy of Cotal runs the background service, **Sign in** stays a button of its own.
+  - After **Set up chats** for a space, the row tells you to open a new chat to see whether it reaches that space. Before this, it said that the chats could use the space without having checked.
+  - Home names a space that can't be reached even while another one works, and lists every space that runs on this computer.
+  - Settings can remove all spaces of one account from this computer and keep the sign-in.
+  - Settings shows the log of the background service and of each space's agents, with Copy log.
+
+### Patch Changes
+
+- fb8eeae: If a connection interruption causes an access record scan to miss records, Cotal now reports an error instead of returning an incomplete list.
+- 58f4b73: On Windows, a Codex agent gets your saved Codex sign-in through a link, and for most accounts Windows allows one only when Developer Mode is on. When Windows confirms that it won't allow the link, Cotal now refuses the agent and says why. A start through the Manager is refused before the agent is created. Before, the agent was created and then ended with `EPERM: operation not permitted, symlink`. Cotal changes no Windows setting. The Codex plugin for your own conversations needs no such link.
+  
+  A Manager whose agents start on another computer no longer asks its own computer whether Windows allows the sign-in link there. The other computer checks that itself.
+- b6c8e19: Starting a Codex agent no longer removes the sign-in in the agent's own Codex folder when `CODEX_HOME` leads to that folder over a link. Before, Cotal compared the two names as text, took them for two folders and deleted `auth.json`.
+- fd4f16e: Takes in the published security fixes of the npm packages Cotal uses: MCP SDK 1.32.3, `zod` 4.6.7, `ws` 8.23.4 and `semver` 7.8.6. In Claude Code and Codex, arguments that don't fit the input schema of a `cotal_*` tool are now refused in plain words, such as `Unrecognized key: "owner"`, instead of a JSON list. An agent that was already running shows this after its next start.
+- 026ce86: Agents now read waiting messages in smaller batches. This helps them start reliably on slower connections when many messages are waiting. A message too large for a batch is read on its own.
+- 0dfd0fd: A workflow run whose journal has lost a record gets that as the reason in more cases. When a journal read has waited 20 seconds without a new record, it asks the broker what it has delivered. If at least one record arrived and none is outstanding, the read ends with an error about missing records, which names the first one where it can tell, and not with a client timeout. If reading the journal times out before a resume is activated, the attempt is reported as released and not as failed: nothing was written, and the program did not run in it. A read that failed keeps its own reason when its consumer cannot be removed afterwards.
+- 50a1e11: `cotal login` now says that the sign-in was saved when only the refresh of the account's spaces failed, for example because the provider's space list answered 503 or another `cotal` command was refreshing it. It gives the reason, exits 4 instead of 1, and names `cotal sync` as the next step, which needs no new approval.
+- a5da701: `cotal auth mint --replace` now also gives its warnings about the replaced credential when the new file is in place and confirmed but a later step failed. Before, that partial result did not say that the key of an old credential with no expiry was not revoked, or which key it is.
+- e94d9d0: A space that was removed on this computer and is turned on again in Cotal Cloud is now tried again when its first registration fails, for example because the folder of registered spaces can't be written. Before, it stayed off until the account's list changed or the background service restarted.
+- d5f1bfd: One damaged workflow journal no longer keeps a restarted manager from taking back the other runs. The manager reads each run's journal before it takes any run back. A run with a record missing before the last one, or with a record that is not a journal record in a format the manager knows, now stays parked and is named in the manager's log. Before, the first such journal ended the whole scan on every start, and none of the running workflows continued.
+- da69294: The background service no longer ends when the folder of registered spaces can't be read while it runs. It refuses `status` with the folder's name, as before, and goes on with the spaces already registered here once the folder is back. An answer from Cotal Cloud that can't be applied because of this is no longer shown as "Cotal Cloud refused this computer".
+- 5362ba6: In the desktop app, a double click on Install, or Enter held down on it, no longer cancels the install it just started. Agent apps now says so when it can't tell whether setting up your chats worked, keeps **Update Codex** on the row when another Codex turns up after an update failed, and no longer drops a new app from the list for a moment. When the background service can't read the accounts saved on this computer, Home names the file, and Settings hides **Add account** and the **Sign in** button of the accounts. On Windows and macOS, a copy of the app that can't update itself offers a new version only once its installer is out. On Windows, the offer to pin Cotal to the taskbar stays until Windows has asked you, and Settings no longer puts an old failed install in place of what the last check found. The sidebar of a narrow window has no scrollbar any more.
+- Updated dependencies [fb8eeae]
+- Updated dependencies [58f4b73]
+- Updated dependencies [fd4f16e]
+- Updated dependencies [026ce86]
+- Updated dependencies [0dfd0fd]
+- Updated dependencies [50a1e11]
+- Updated dependencies [b6db026]
+- Updated dependencies [a8f2cc5]
+- Updated dependencies [a5da701]
+- Updated dependencies [d5f1bfd]
+  - @cotal-ai/auth@0.234.0
+  - @cotal-ai/manager@0.234.0
+  - @cotal-ai/cli@0.234.0
+  - @cotal-ai/connector-core@0.234.0
+  - @cotal-ai/workspace@0.234.0
+  - @cotal-ai/core@0.234.0
+  - @cotal-ai/runtime@0.234.0
+  - @cotal-ai/delivery@0.234.0
+  - @cotal-ai/registry@0.234.0
+  - @cotal-ai/owner-session@0.234.0
+  - @cotal-ai/seat@0.234.0
+
 ## 0.233.0
 
 ### Minor Changes
