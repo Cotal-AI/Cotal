@@ -637,7 +637,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     generationPending = handoffPending || generationOwners.size !== 0 || generationPrepared || retries.serviceWide() || generationAcquisitions !== 0 || serviceHoldOwner !== undefined;
     if (!generationPending) for (const l of live.values()) {
       if (!l.child && !l.starting && !l.timer && l.view.state === "restarting") schedule(l);
-      else if (l.child) observe(l);
+      else if (l.child && !l.healthTimer && !l.healthTask) observe(l); // Another space's Manager settling must not put off a check that is due.
     }
   };
   const abortGenerationRestart = (owner: string): Promise<void> => queueGeneration(async () => {
@@ -840,7 +840,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     mismatch: () => repairMismatch(), prerequisites: space => movePrerequisites(home, writer, space), probeReplacementBoot: space => probeReplacementManagerBoot(home, version, space),
     reason: error => plainManagerReason(safeDiagnostic(error instanceof Error ? error.message : String(error)), "the replacement could not be prepared").slice(0, 1500) });
   const observe = (l: Live) => {
-    if (l.healthTimer) clearTimeout(l.healthTimer);
+    if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
     if (closed || handoffPending || l.stopping || !l.child) return;
     l.healthTimer = setTimeout(() => {
       l.healthTimer = undefined;
@@ -1385,7 +1385,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       if (l) {
         l.stopping = true;
         if (l.timer) clearTimeout(l.timer);
-        if (l.healthTimer) clearTimeout(l.healthTimer);
+        if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
         await stopChild(l);
         await l.healthTask;
         await l.starting;
@@ -1485,7 +1485,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         l.stopping = true;
         closeProbeSession(l);
         if (l.timer) clearTimeout(l.timer);
-        if (l.healthTimer) clearTimeout(l.healthTimer);
+        if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
         if (retain() && l.child instanceof ManagerUnit) l.child.release();
         else await stopChild(l);
         await l.healthTask;
