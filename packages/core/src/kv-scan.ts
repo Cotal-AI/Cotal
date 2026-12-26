@@ -180,6 +180,28 @@ export async function kvScanPosition(kv: Bucket, filter: string, policy: Deliver
   return policy === DeliverPolicy.New ? delivered.stream_seq : num_pending;
 }
 
+/**
+ * Record every consumer that one scan creates. nats.js rebuilds the consumer after a stall or a sequence gap as
+ * `<prefix>_<serial + 1>` and sends that create without awaiting it, so a delete the broker answers first lets the
+ * consumer land after cleanup. The client's consumer API is shared by every scan, so this consumer gets its own view of
+ * it. `answered` holds only for the broker's own reply: a timeout or a closed connection rejects the request without
+ * saying whether the create landed.
+ */
+function recordCreates(oc: object): { own: { readonly name: string }; owned: { name: string; answered: Promise<boolean> }[] } {
+  // The client sets `api` and `name` on every push consumer it returns; the cast only hides them from the type.
+  const own = oc as { api: ConsumerAPI; name: string };
+  const api = own.api;
+  const owned = [{ name: own.name, answered: Promise.resolve(true) }];
+  own.api = Object.assign(Object.create(api) as ConsumerAPI, {
+    add: (...args: Parameters<ConsumerAPI["add"]>) => {
+      const created = api.add(...args);
+      owned.push({ name: args[1].name!, answered: created.then(() => true, (e) => e instanceof JetStreamApiError) });
+      return created;
+    },
+  });
+  return { own, owned };
+}
+
 /** Complete ordered KV pass including deletion markers, optionally starting at a stream revision. */
 export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: LiveKvEntriesOptions, from?: number): Promise<{ entries: KvEntry[]; lastDelivered: number }> {
   if (opts?.signal?.aborted) {
@@ -209,22 +231,7 @@ export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: L
   // an interrupted pass still has to prove completeness or throw before returning any result.
   cc.mem_storage = true;
   const oc = await bucket.js.consumers.getPushConsumer(bucket.stream, cc);
-  // nats.js rebuilds the consumer after a stall or a sequence gap as `<prefix>_<serial + 1>` and sends
-  // that create without awaiting it, so a delete the broker answers first lets the consumer land after
-  // cleanup. The client's consumer API is shared by every scan, so this consumer gets its own view of
-  // it that records each create. `answered` holds only for the broker's own reply: a timeout or a closed
-  // connection rejects the request without saying whether the create landed.
-  // The client sets `api` and `name` on every push consumer it returns; the cast only hides them from the type.
-  const own = oc as unknown as { api: ConsumerAPI; name: string };
-  const api = own.api;
-  const owned = [{ name: own.name, answered: Promise.resolve(true) }];
-  own.api = Object.assign(Object.create(api) as ConsumerAPI, {
-    add: (...args: Parameters<ConsumerAPI["add"]>) => {
-      const created = api.add(...args);
-      owned.push({ name: args[1].name!, answered: created.then(() => true, (e) => e instanceof JetStreamApiError) });
-      return created;
-    },
-  });
+  const { own, owned } = recordCreates(oc);
 
   // THE BIND-TIME PROOF: `num_pending` is how many messages this consumer will deliver, read before
   // a single one arrives. Zero means the bucket (or the filtered subset) really is empty; it is
