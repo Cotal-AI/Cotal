@@ -73,6 +73,7 @@ export class Apps extends Store<AppsState> {
    *  While the list says that it is checking, it is read again by itself. */
   async load(pickUp = false, signal?: AbortSignal): Promise<void> {
     const mine = ++this.asked;
+    let read = false;
     try {
       const result = await this.app.bridge.request({ op: "agent-apps", ...(pickUp ? { refresh: true } : {}) }, { signal });
       const management = result.management as AppManagement;
@@ -92,7 +93,8 @@ export class Apps extends Store<AppsState> {
         this.take(apps.map(app => (this.changed.get(app.name) ?? 0) > mine ? before.find(({ name }) => name === app.name) ?? app : app));
       }
       this.hear(result, mine);
-    } finally { this.next(); }
+      read = true;
+    } finally { this.next(read); }
   }
 
   /** Who runs the service. What another copy's service can find is not for this app to follow, whatever an older answer still says of it. */
@@ -139,20 +141,26 @@ export class Apps extends Store<AppsState> {
     return offered === last.change;
   }
 
-  /** What follows an answer by itself. */
-  private next(): void {
+  /** What follows an answer by itself. After a read that brought none the list is only read again, before the service may find new apps. */
+  private next(read = true): void {
     clearTimeout(this.again);
-    const { apps, management } = this.get();
-    if (!apps || management === "checking") this.again = setTimeout(() => void this.open(), apps ? CHECKING_MS : AGAIN_MS);
-    this.pickUp();
+    const { apps, management, wait } = this.get(), checking = apps !== undefined && management === "checking";
+    if (!apps || checking || !read && wait) this.again = setTimeout(() => void this.open(), checking ? CHECKING_MS : AGAIN_MS);
+    if (read) this.pickUp(); else clearTimeout(this.later);
   }
 
   /** Let the service find the new apps as soon as nothing is in the way: no agent runs that would lose its service, neither an app nor the
-   *  service is being changed, and nobody is unsure how a change ended. */
+   *  service is being changed, nobody is looking, and nobody is unsure how a change ended. */
   private pickUp(): void {
     clearTimeout(this.later);
-    const { wait, management } = this.get();
-    if (!wait || management !== "service" || this.unsure() || this.changing()) return;
+    const { wait, management } = this.get(), runs = this.rows().filter(({ state }) => state !== "failed");
+    if (!wait || management !== "service" || this.unsure()) return;
+    if (runs.length) {
+      // A repair reads the list right before its own end.
+      const repair = runs.find(({ key }) => key === "fix");
+      if (repair) void this.app.operations.over([repair.id]).then(() => this.pickUp());
+      return;
+    }
     if (wait === "agents-running" ? this.agents !== 0 : wait === "unconfirmed" && !this.returned) return;
     const left = this.pickedUpAt + AGAIN_MS - Date.now();
     if (left > 0) { this.later = setTimeout(() => this.pickUp(), left); return; }
@@ -169,10 +177,10 @@ export class Apps extends Store<AppsState> {
     this.pickUp();
   }
 
-  private rows(): Operation[] { return Object.values(this.app.operations.get().all).filter(({ key }) => key === "apps" || key === "service" || key.startsWith("app:")); }
+  private rows(): Operation[] { return Object.values(this.app.operations.get().all).filter(({ key }) => ["apps", "service", "fix"].includes(key) || key.startsWith("app:")); }
   private changing(): boolean { return this.rows().some(({ key, state }) => key !== "apps" && state !== "failed"); }
   /** Nobody saw how something ended. Until the person has looked, nothing here changes anything by itself. */
-  private unsure(): boolean { return this.rows().some(({ state, error }) => state === "failed" && uncertain(error)); }
+  private unsure(): boolean { return this.rows().some(({ unseen }) => unseen === true); }
 
   /** Read the list for the page. One that is already on its way will do, and a list that is already there stays when a read fails. */
   open(): Promise<void> {
@@ -184,19 +192,23 @@ export class Apps extends Store<AppsState> {
     if (!this.changing() && (seen || Date.now() - this.readAt > AGAIN_MS)) void this.open();
   }
 
-  /** The person wants a fresh look at every app, so what failed before gives way to it. It lets the service find new apps too, but not
-   *  while nobody saw how something ended: then this button only looks, to its end. */
-  check(): Promise<void> {
-    const pickUp = !this.unsure(), before = this.rows().filter(({ key }) => key.startsWith("app:"));
-    return this.app.operations.run("apps", { label: "Checking your agent apps…", failure: "Your agent apps couldn't be checked", again: () => void this.check() }, async ({ signal }) => {
-      await this.load(pickUp, signal);
+  /** The person wants a fresh look at every app, so what had failed by then gives way to it. It lets the service find new apps too, but not
+   *  while nobody saw how something ended: then this button only looks, to its end. The button on the row of `one` app leaves what failed
+   *  for the others where it is. */
+  async check(one?: string): Promise<void> {
+    const looks = this.unsure(), before = this.rows().filter(({ key, state }) => (one === undefined ? key.startsWith("app:") : key === appKey(one)) && state === "failed");
+    let asked = false;
+    await this.app.operations.run("apps", { label: "Checking your agent apps…", failure: "Your agent apps couldn't be checked", again: () => void this.check(one), ...(looks ? { look: true as const } : {}) }, async ({ signal }) => {
+      await this.load(!looks, signal);
       for (const { key, id } of before) if (this.app.operations.of(key)?.id === id) this.app.operations.dismiss(key);
+      asked = !looks;
     });
+    if (asked) this.next();
   }
 
   /** The same for one app, whose last change ended in a way that only a look can settle. It changes nothing. */
   private recheck({ name, title }: AgentApp): Promise<void> {
-    return this.app.operations.run(appKey(name), { label: `Checking ${title}…`, failure: `${title} couldn't be checked` }, async ({ signal }) => {
+    return this.app.operations.run(appKey(name), { label: `Checking ${title}…`, failure: `${title} couldn't be checked`, look: true }, async ({ signal }) => {
       await this.load(false, signal);
       this.clear(name);
     });

@@ -60,6 +60,27 @@ test("checking again works while an install runs, and the install goes on", asyn
   assert.equal(it.state("apps"), undefined);
 });
 
+test("a check clears only what had failed when it began, and the one on an app's own row nothing of another app", async context => {
+  const unsure = { ...claude, state: "auth-unknown" as const }, it = await open(context, unsure, codex), { apps, operations } = it.app;
+  it.replies["agent-app-install"] = it.replies["agent-apps"] = undefined;
+  void apps.install(codex);
+  void apps.check();
+  await settle();
+  const page = it.last("agent-apps");
+  installing(it, "codex").answer(refused("OPERATION_FAILED", { message: "the installer stopped with exit code 1" }));
+  await settle();
+  page.answer(list(unsure, codex));
+  it.last("agent-apps").answer(list(unsure, codex));
+  await settle();
+  assert.deepEqual([it.state("apps"), it.state("app:codex"), (operations.of("app:codex")?.error as Error | undefined)?.message], [undefined, "failed", "the installer stopped with exit code 1"], "it failed while the list was read");
+  it.replies["agent-apps"] = list(unsure, codex);
+  assert.equal(appStatus(row(it, "claude")!, "darwin").action?.kind, "check");
+  await apps.check("claude");
+  assert.equal(it.state("app:codex"), "failed", "the button on the row of Claude Code");
+  await apps.check();
+  assert.equal(it.state("app:codex"), undefined, "the page's own");
+});
+
 test("a stopped install shows what it had already done, and one whose end nobody saw says so", async context => {
   const it = await open(context, claude), { apps, operations } = it.app;
   it.replies["agent-app-install"] = undefined;
@@ -166,6 +187,68 @@ test("nothing is picked up by itself while another app is changed, or while nobo
   await apps.check();
   assert.deepEqual([lists(it, before), apps.notice()], [["read", "pick up"], undefined], "the next one finds the apps");
   assert.ok(operations.running().length === 0);
+});
+
+test("a look for what nobody saw the end of never lets the service find new apps, however the look ends", async context => {
+  const installed = { ...codex, state: "signed-in" as const }, it = await open(context, claude, installed), { apps, operations } = it.app, waits = { ...list(claude, installed), serviceRefresh: { state: "pending", reason: "apps-changing" } };
+  it.replies["agent-apps"] = undefined;
+  void apps.check();
+  await settle();
+  it.last("agent-apps").answer(waits);
+  await settle();
+  // The service may still find them by itself, and nobody sees how that ends either.
+  it.last("agent-apps").answer(refused("OPERATION_UNKNOWN", { message: "No answer." }));
+  await settle();
+  void apps.check();
+  await settle();
+  it.last("agent-apps").answer(refused("OPERATION_UNKNOWN", { message: "No answer." }));
+  await settle();
+  assert.deepEqual([it.state("apps"), apps.notice()], ["failed", "Your spaces can use the new apps once Cotal is done with the other agent apps."]);
+  const before = it.sent("agent-apps").length;
+  it.replies["agent-apps"] = refused("OPERATION_FAILED", { message: "no" });
+  await it.pass(120_000);
+  operations.again("apps");
+  await settle();
+  await it.pass(120_000);
+  assert.deepEqual([it.state("apps"), new Set(lists(it, before))], ["failed", new Set(["read"])], "a look that failed");
+  it.replies["agent-apps"] = undefined;
+  operations.again("apps");
+  await settle();
+  operations.end("apps");
+  await settle();
+  it.replies["agent-apps"] = list(claude, installed);
+  await it.pass(120_000);
+  assert.deepEqual([it.state("apps"), new Set(lists(it, before))], ["failed", new Set(["read"])], "one that was cancelled, and lists that were read by themselves since");
+  operations.again("apps");
+  await settle();
+  assert.deepEqual([it.state("apps"), lists(it).at(-1)], [undefined, "read"], "one that came back only looked as well");
+  it.replies["agent-apps"] = { ...list(claude, installed), serviceRefresh: { state: "refreshed" } };
+  await apps.check();
+  assert.deepEqual([lists(it).at(-1), apps.notice()], ["pick up", undefined], "the next one finds the apps");
+});
+
+test("new apps are not picked up while a repair runs or nobody saw how it ended, nor right after a list that couldn't be read", async context => {
+  const installed = { ...codex, state: "signed-in" as const }, it = await open(context, claude, codex), { apps, fixes, operations } = it.app;
+  it.replies["agent-apps"] = list(claude, installed);
+  it.replies["repair-plan"] = undefined;
+  void fixes.check();
+  await settle();
+  it.replies["agent-app-install"] = { app: installed, serviceRefresh: { state: "pending", reason: "apps-changing" } };
+  await apps.install(codex);
+  await it.pass(120_000);
+  assert.deepEqual([it.state("fix"), lists(it).includes("pick up")], ["running", false]);
+  it.last("repair-plan").answer(refused("OPERATION_UNKNOWN", { message: "No answer." }));
+  await it.pass(120_000);
+  assert.deepEqual([it.state("fix"), lists(it).includes("pick up")], ["failed", false]);
+  operations.dismiss("fix");
+  const before = it.sent("agent-apps").length;
+  it.replies["agent-apps"] = refused("OPERATION_FAILED", { message: "no" });
+  await apps.load().catch(() => undefined);
+  await it.pass(30_000);
+  assert.deepEqual(lists(it, before), ["read", "read"], "the list is read again first");
+  it.replies["agent-apps"] = list(claude, installed);
+  await it.pass(30_000);
+  assert.deepEqual(lists(it, before), ["read", "read", "read", "pick up"]);
 });
 
 test("only the service's own next word changes what is said about finding the apps", async context => {

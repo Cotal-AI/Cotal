@@ -1,5 +1,6 @@
 /** Windows: a background service that never ends by itself. It answers, or takes the connection and says nothing. With a file named
- *  instead of `true` or `false` it says nothing until that file is there. Once the file named after it is there, the next question how it
+ *  instead of `true` or `false` it says nothing until that file is there. With `refuses` it answers everything but how it is: it refuses
+ *  that, and a watch of it hears nothing. Once the file named after it is there, the next question how it
  *  is changes the record it keeps, still without an answer: where the file says `unreadable` it leaves one that nobody can read and lives
  *  on, otherwise it gives up its place and ends at the next connection. */
 import { existsSync, readFileSync } from "node:fs";
@@ -8,6 +9,7 @@ import { adoptPipe, daemonPathsFor, DAEMON_PROTOCOL_VERSION } from "../../daemon
 import { holdLifetime } from "../../daemon/lifetime.js";
 
 const paths = daemonPathsFor(process.argv[2]!);
+const refuses = process.argv[3] === "refuses";
 const answers = () => process.argv[3] === "true" || process.argv[3] !== "false" && existsSync(process.argv[3]!);
 const startedAt = new Date().toISOString();
 const held = holdLifetime(paths.lock);
@@ -31,7 +33,8 @@ for (;;) {
         if (readFileSync(process.argv[4], "utf8") === "unreadable") held.publishing({ path: 1 } as never);
         else { held.release(); left = true; }
       }
-      if (answers()) socket.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id, ok: true, ...(op === "status-watch" ? { event: "status" } : {}), result })}\n`);
+      if (refuses && op === "status") socket.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id, ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: "The space registrations could not be read." } })}\n`);
+      if (refuses ? !op.startsWith("status") : answers()) socket.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id, ok: true, ...(op === "status-watch" ? { event: "status" } : {}), result })}\n`);
     }
   });
 }

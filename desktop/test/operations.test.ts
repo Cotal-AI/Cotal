@@ -94,6 +94,31 @@ test("any other end after Cancel stays on its row: nobody saw the end, or the wo
   }
 });
 
+test("what nobody saw the end of stays so until a look comes back, however often one fails or is stopped", async () => {
+  const operations = new Operations(), unseen = () => operations.of("app:claude")?.unseen, look = { label: "Checking…", failure: "It couldn't be checked", look: true as const };
+  let reads = work();
+  const looks = () => void operations.run("app:claude", look, handle => { reads = work(); return reads.run(handle); });
+  await operations.run("app:claude", { ...start, again: looks }, async () => { throw new DaemonRefusal("OPERATION_UNKNOWN", "Cotal stopped waiting."); });
+  const first = operations.of("app:claude")!;
+  assert.equal(first.unseen, true);
+  operations.again("app:claude");
+  assert.deepEqual([operations.of("app:claude")?.state, unseen()], ["running", true]);
+  operations.end("app:claude");
+  reads.fail(reads.handle.signal.reason);
+  await settle();
+  assert.equal(operations.of("app:claude"), first, "a look that was stopped leaves the failure where it was");
+  operations.again("app:claude");
+  reads.fail(new Error("no network"));
+  await settle();
+  assert.deepEqual([operations.of("app:claude")?.failure, unseen()], [look.failure, true]);
+  operations.again("app:claude");
+  reads.answer();
+  await settle();
+  assert.equal(operations.of("app:claude"), undefined);
+  await operations.run("app:claude", start, async () => { throw new Error("no network"); });
+  assert.equal(unseen(), undefined, "an end that somebody saw");
+});
+
 test("a stop is said once, for a person who can't see the row change, and no other end is", async () => {
   const operations = new Operations(), said = () => operations.get().said;
   await operations.run("app:codex", start, async () => {});

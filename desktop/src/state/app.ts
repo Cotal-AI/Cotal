@@ -177,9 +177,16 @@ export class App implements Context {
     const using = rows.filter(item => item.group !== "other");
     return { why: using.some(item => item.works) ? "Cotal doesn't know a dashboard page for this space."
       : using.length ? `Cotal can't open the dashboard until ${using.length === 1 ? "this space is connected. Its row says" : "one of these spaces is connected. Their rows say"} what it's waiting for.`
-      : accounts.some(holdsSignIn) ? rows.length ? "Connect this computer to a space first, then open the dashboard." : `You have no spaces yet. ${this.whoGives()}`
+      : accounts.some(holdsSignIn) ? rows.length ? "Connect this computer to a space first, then open the dashboard." : this.noSpaces()
       : account && phase !== "ready" ? "Cotal can't tell where your dashboard is while the background service isn't running."
       : "Sign in first. The dashboard opens with your account." };
+  }
+  private noSpaces(): string {
+    switch (this.spaces.empty()) {
+      case "none": return `You have no spaces yet. ${this.whoGives()}`;
+      case "unread": return "Your spaces couldn't be read. Choose Refresh, then open the dashboard.";
+      case "reading": return "Cotal is still reading your spaces. Open the dashboard once they are listed.";
+    }
   }
   /** How a person comes to their first space where no dashboard is known that could make one. */
   whoGives(): string {

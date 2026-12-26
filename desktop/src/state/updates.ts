@@ -412,11 +412,13 @@ export class Updates extends Store<UpdatesState> {
     }));
   }
 
-  /** Ends what the person cancelled. A download that was complete before the stop reached it is here, and the row says so instead. */
+  /** Ends what the person cancelled. The app offers the update again where the stop reached it. A download that was complete before is here,
+   *  and one that failed by itself is no stop: the row says either. */
   private cancelled({ signal }: Handle, version: string): void {
-    if (!signal.aborted || this.get().app?.phase === "ready") return;
+    const phase = this.get().app?.phase;
+    if (!signal.aborted || phase === "ready") return;
     this.declined = version;
-    throw signal.reason;
+    if (phase === "available") throw signal.reason;
   }
 
   /** The download can be stopped at any time. What follows it replaces the app and goes on by itself, also where Cancel came too late. */

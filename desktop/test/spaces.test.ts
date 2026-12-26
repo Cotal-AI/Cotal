@@ -425,8 +425,52 @@ test("a question closes when its row doesn't offer that any more, and an answer 
   });
 });
 
-// Moving ----------------------------------------------------------------------------------------------------------------------------
+test("a question about an add nobody saw the end of closes as soon as something says how the space stands", async context => {
+  const both = (more: Record<string, unknown>, ...hosts: Record<string, unknown>[]) => working({ account: account([connected("acme"), connected("launch", more)]), managers: [host("acme"), ...hosts] });
+  for (const [name, status] of [
+    ["it starts", both({ observed: "starting" }, host("launch", { state: "starting" }))],
+    ["it was refused", both({ observed: "not-requested", lastRefusal: "space connection refused; inspect daemon status" })],
+    ["it is being removed", both({ desired: false, removal: { state: "running" } }, host("launch"))],
+    ["nobody says what runs here", working({ managers: undefined })],
+  ] as const) await context.test(name, async each => {
+    const it = await open(each), { spaces, operations } = it.app;
+    it.replies.setup = refused("OPERATION_UNKNOWN", { message: "No answer." });
+    await spaces.add(row(it, "launch"));
+    operations.again("space:launch");
+    await settle();
+    const { questions: { launch: asked } } = spaces.get();
+    assert.equal(asked?.kind, "add");
+    await it.say(status);
+    assert.deepEqual([spaces.get().questions, spaces.get().attempts.launch?.kind], [{}, "add"]);
+    // The press may already be on its way when the question closes.
+    spaces.set({ questions: { launch: asked! } });
+    await spaces.addAgain(row(it, "launch"));
+    assert.deepEqual([it.sent("setup").length, spaces.get().questions], [1, {}]);
+  });
+});
 
+test("a space that is on its way out is not asked about again, though nobody saw how its removal ended", async context => {
+  const it = await started(context, perSpace(host("lab")), given => { given.replies.spaces = { spaces: [listed("acme"), listed("lab", "The lab", SELF)] }; }), { spaces, operations } = it.app;
+  it.replies["service-disconnect-review"] = { ...review("writer"), space: "lab" };
+  it.replies["service-disconnect"] = refused("OPERATION_UNKNOWN", { message: "No answer." });
+  await spaces.askRemove(row(it, "lab"));
+  await spaces.remove(row(it, "lab"));
+  operations.again("space:lab");
+  await settle();
+  assert.deepEqual([spaces.get().questions.lab?.kind, spaces.of(SELF).map(item => item.space)], ["remove", ["lab"]], "it still runs here");
+  for (const state of ["answering", "stopping"]) {
+    await it.say(perSpace(host("lab", { state, hostingIntent: false })));
+    assert.deepEqual([row(it, "lab").text, spaces.get().questions, spaces.of(SELF)], ["This space is being removed from this computer.", {}, []], state);
+    await spaces.fix(row(it, "lab"));
+    assert.deepEqual([spaces.get().questions, it.state("space:lab"), it.sent("service-disconnect").length], [{}, undefined, 1], "the button only looks");
+  }
+  await it.say(perSpace());
+  it.replies["service-status"] = { state: "connected" };
+  await spaces.fix(row(it, "lab"));
+  assert.equal(spaces.get().questions.lab?.kind, "remove", "nothing says that it is leaving any more");
+});
+
+// Moving ----------------------------------------------------------------------------------------------------------------------------
 const held = (holder = "https://old.example/api/auth", candidate = "b".repeat(64)) => working({ account: account([connected("acme", { observed: "not-requested", custodyRecovery: { holder, candidate } })]), managers: [host("acme")] });
 
 test("moving a space is asked about before anything is sent, and Cancel sends nothing", async context => {
