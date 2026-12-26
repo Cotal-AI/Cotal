@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
@@ -166,6 +166,20 @@ async function claudeDesktopApp(): Promise<void> {
     rmSync(command); symlinkSync(elsewhere, command);
     const followed = last(await request(target, "agent-app-update"));
     assert.deepEqual([followed.ok, existsSync(elsewhereTouched), existsSync(touched)], [true, true, false], `an update through a link to another copy runs there: ${JSON.stringify(followed)}`); checks++;
+    // The app's own folder can't be read: it is a link to itself, which stops everybody, root included. What the command leads to may be the app's.
+    const store = join(target.env.XDG_CONFIG_HOME!, "Claude", "claude-code"), moved = join(target.dir, "moved"), linked = join(moved, "2.1.340", "0123456789ab", "claude"), before = recorded();
+    renameSync(store, moved); symlinkSync(store, store);
+    rmSync(command); symlinkSync(linked, command);
+    for (const op of ["agent-app-update", "agent-app-remove"]) {
+      const refused = last(await request(target, op));
+      assert.deepEqual([refused.error?.code, refused.error?.message, existsSync(touched), readlinkSync(command), existsSync(linked), recorded()],
+        ["DEPENDENCY_UNAVAILABLE", "Cotal can't tell whether this copy of Claude Code belongs to the Claude desktop app, because a folder can't be read. Nothing was changed.", false, linked, true, before],
+        `${op} changes nothing while Cotal can't tell whose copy it is: ${JSON.stringify(refused)}`); checks++;
+    }
+    // The control: the same link, once the folder is gone.
+    rmSync(store);
+    const known = last(await request(target, "agent-app-update"));
+    assert.deepEqual([known.ok, existsSync(touched)], [true, true], `with nothing of the app there, the link is followed: ${JSON.stringify(known)}`); checks++;
   } finally { await target.stop(); }
 }
 

@@ -79,13 +79,14 @@ function newestCopy(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string |
 }
 
 /** Whether `program`, which PATH found, is a copy of the Claude app's, as where a person linked to it. Agents run it like any installed
- *  command. Only the app changes it. */
-export function inClaudeApp(program: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
-  return stores(env, platform).some(store => {
-    try { return within(program, store); }
-    // Nothing that PATH finds is in a folder that can't be read.
-    catch (error) { if (error instanceof Unread) return false; throw error; }
-  });
+ *  command. Only the app changes it. `unread` is what kept Cotal from telling, so the program may be the app's. */
+export function inClaudeApp(program: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean | { readonly unread: string } {
+  let unread: string | undefined;
+  for (const store of stores(env, platform)) {
+    try { if (within(program, store)) return true; }
+    catch (error) { if (!(error instanceof Unread)) throw error; unread ??= error.message; }
+  }
+  return unread === undefined ? false : { unread };
 }
 
 /** The Claude Code inside the Claude desktop app, for `command` of a connector whose PATH finds none: an installed command always comes

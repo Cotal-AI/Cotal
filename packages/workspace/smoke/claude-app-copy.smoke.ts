@@ -127,12 +127,17 @@ try {
   cell("a command is the app's where it is in the app's folder, whatever link leads to it", () => {
     const { home, env, copy, store } = computer(host), program = copy(["2.1.340", A]), standalone = put(join(home, "bin", host === "win32" ? "claude.exe" : "claude"));
     assert.deepEqual([inClaudeApp(program, env), inClaudeApp(standalone, env)], [true, false]);
-    assert.equal(failing("realpathSync", store, "EIO", () => inClaudeApp(standalone, env)), false, "a folder that can't be read doesn't make an installed command the app's");
+    const unread = { unread: `${store} can't be read (EIO)` };
+    assert.deepEqual([program, standalone].map(path => failing("realpathSync", store, "EIO", () => inClaudeApp(path, env))), [unread, unread], "with the app's folder unread, either may be the app's");
+    assert.equal(failing("realpathSync", store, "ENOENT", () => inClaudeApp(standalone, env)), false, "without the app's folder, none is");
+    const windows = computer("win32"), roaming = windows.copy(["2.1.340", A], { under: join(windows.home, "Roaming", "Claude") });
+    assert.equal(failing("realpathSync", windows.store, "EIO", () => inClaudeApp(roaming, windows.env, "win32")), true, "one that is seen in another of the app's folders is the app's");
     if (host === "win32") return;
     const linked = join(home, "linked"), other = join(home, "other");
     symlinkSync(program, linked);
     symlinkSync(standalone, other);
     assert.deepEqual([inClaudeApp(linked, env), inClaudeApp(other, env)], [true, false], "links");
+    assert.deepEqual(failing("realpathSync", store, "EIO", () => inClaudeApp(linked, env)), unread, "a link, with the app's folder unread");
   });
   cell("a look that fails for another reason than that nothing is there ends the search, and no older copy stands in", () => {
     const { copy, store, found } = computer(host), older = copy(["2.1.339", A]), newest = copy(["2.1.340", A]), folder = join(store, "2.1.340");

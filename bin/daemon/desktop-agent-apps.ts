@@ -843,9 +843,13 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     // As with an install: nothing here can use the newer copy.
     if (req.op === "agent-app-update" && unmanagedLimit(app)) throw new CommandFailure("refused", "UNSUPPORTED", `Cotal doesn't update ${app.install?.title ?? app.name} on this operating system`);
     const path = await accountPath();
-    const programs = app.requires.map(command => resolveOnPath(command, { ...process.env, PATH: path }));
-    if (programs.some(program => program && inClaudeApp(program))) throw new CommandFailure("refused", "UNSUPPORTED",
-      `This copy of ${app.install?.title ?? app.name} belongs to the Claude desktop app, which updates it itself. Cotal doesn't change it.`);
+    for (const command of app.requires) {
+      const program = resolveOnPath(command, { ...process.env, PATH: path }), owned = program !== undefined && inClaudeApp(program), title = app.install?.title ?? app.name;
+      if (owned === true) throw new CommandFailure("refused", "UNSUPPORTED", `This copy of ${title} belongs to the Claude desktop app, which updates it itself. Cotal doesn't change it.`);
+      // The app has a `claude` and no other program for agents, so nothing else has to wait for its folder.
+      if (owned && command === "claude") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE",
+        `Cotal can't tell whether this copy of ${title} belongs to the Claude desktop app, because a folder can't be read. Nothing was changed.`);
+    }
     let started = false;
     const fresh = await maintainAgentApp(app, req.op === "agent-app-update" ? "update" : "remove", {
       paths: mutation.paths, path, signal: mutation.signal,

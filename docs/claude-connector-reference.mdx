@@ -1798,8 +1798,8 @@ one in Cotal's background service, run the copy that Claude Desktop downloads wh
   holds a program that can run, so a download that hasn't finished is passed over.
 - If Cotal can't read Desktop's folder, it doesn't take an older copy instead. **Agent apps** then says that
   Cotal can't tell whether Claude Code is installed, and gives the reason.
-- Desktop replaces its copy when it updates, so the Manager looks it up again for each start. If the copy is
-  gone when the start of a new agent fails, the error says so. Start the agent again, and it runs the new copy.
+- Desktop replaces its copy when it updates, so the Manager looks it up again for each start. If the copy
+  goes away in the moment a new agent's program starts, the error says so. Start the agent again, and it runs the new copy.
 - The Manager takes a `claude` command that you install later, and then keeps it until it restarts. If you
   remove that command, the Manager refuses to start Claude Code agents until it restarts. It doesn't
   change to Desktop's copy by itself.
@@ -1807,7 +1807,8 @@ one in Cotal's background service, run the copy that Claude Desktop downloads wh
   Desktop replaces the copy, the link leads nowhere, and the Manager refuses starts until you fix the link or
   restart the Manager.
 - Desktop's folder goes into no agent's `PATH`. Desktop updates its copy itself, so Cotal refuses to update or
-  remove it, also when a link on your `PATH` leads to it.
+  remove it, also when a link on your `PATH` leads to it. If Cotal can't read Desktop's folder, it can't tell whose copy
+  a `claude` command is, and it changes nothing.
 - The plugin setup for your own sessions has a separate search. It runs the copy to check it, and on
   Windows it looks only in `%APPDATA%\Claude`.
 

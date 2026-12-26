@@ -8,4 +8,4 @@ If Claude Code isn't installed, agents in your spaces now run the copy inside th
 
 - An installed `claude` command always comes first.
 - `cotal spawn` without `--detach` or `--on`, `cotal up -f` and `cotal status` still look for the installed command only.
-- The Claude app replaces its copy when it updates. If the copy is gone when the start of a new agent fails, the error says so, and starting the agent again runs the new one.
+- The Claude app replaces its copy when it updates. If that happens in the moment a new agent's program starts, the error says so, and starting the agent again runs the new one.
