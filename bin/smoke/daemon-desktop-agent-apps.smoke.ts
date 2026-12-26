@@ -252,7 +252,7 @@
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpsServer } from "node:https";
 import { createConnection, createServer, type Socket } from "node:net";
 import { once } from "node:events";
@@ -1618,6 +1618,27 @@ async function installsAnyway(target: Isolated, management: string) {
   return { listed, installed };
 }
 
+/** A computer without Cotal's folder, on which that folder appears while the list asks the system, as it does when somebody starts the
+ *  service by hand. The folder alone is what the list goes by: it doesn't look for the service in it. */
+async function startedByHand() {
+  const target = isolated("by-hand"), paths = daemonPaths(target.env, target.env.COTAL_HOME);
+  const slow = join(target.dir, "native-slow"), asked = join(target.dir, "native-asked"), systemctl = join(target.dir, "native", "systemctl");
+  renameSync(systemctl, `${systemctl}.real`);
+  writeFileSync(systemctl, `#!/bin/sh\ncase "$*" in *LoadState*) : > "${asked}"; while [ -e "${slow}" ]; do sleep 0.05; done ;; esac\nexec "$0.real" "$@"\n`, { mode: 0o700 });
+  writeFileSync(slow, "");
+  const listing = request(target, { op: "agent-apps" });
+  await waitFor(() => existsSync(asked), "the list to ask the system about the service");
+  check(!existsSync(paths.state), "the list makes no folder while it asks");
+  mkdirSync(paths.state, { recursive: true, mode: 0o700 });
+  const starting = holdLifetime(paths.lock);
+  rmSync(slow);
+  const listed = resultOf(await listing);
+  starting.release();
+  check(listed.ok && listed.result?.management === "checking", `where the service's folder appears meanwhile, the list doesn't say that there is no service: ${JSON.stringify(listed).slice(0, 300)}`);
+  const after = resultOf(await request(target, { op: "agent-apps" }));
+  check(after.ok && after.result?.management === "local", `the next look finds the folder without a service in it: ${JSON.stringify(after).slice(0, 300)}`);
+}
+
 async function foreignOwnerCells() {
   const target = isolated("other-copy");
   const root = join(target.dir, "other");
@@ -2223,6 +2244,8 @@ async function standardCells() {
     const end = resultOf(frames);
     check(end.ok === true, `agent-apps answers: ${JSON.stringify(end)}`);
     check(end.result?.management === "local", `an unseeded profile with no service has local management (management=${String(end.result?.management)}${end.error?.native ? `, native=${end.error.native.code}` : ""})`);
+    // The app asks for the list when it opens, so looking must not leave Cotal's folder on a computer it was never set up on.
+    if (process.platform !== "win32") check(!existsSync(daemonPaths(target.env, target.env.COTAL_HOME).state), "listing the apps leaves no background service folder behind");
     const apps = appsOf(frames);
     assert.deepEqual(apps.map(app => app.name).sort(), ["claude", "codex", "hermes", "jcode", "opencode", "pi"]); checks++;
     const claude = apps.find(app => app.name === "claude")!;
@@ -2328,6 +2351,7 @@ async function standardCells() {
     await stopBeforeExitSeen();
     await stopDecidedWhenItComes();
     await foreignOwnerCells();
+    await startedByHand();
     await ownedInstall();
     await checkAgainAfterSeat();
     await startupDuringInstall();
@@ -2345,13 +2369,23 @@ async function routingCells(target: Isolated) {
     const systemctlCalls = join(target.dir, "systemctl.calls");
     const nativeState = join(target.dir, "native-state");
     writeFileSync(nativeState, "activating\n");
-    writeFileSync(join(target.dir, "native", "systemctl"), `#!/bin/sh\nif [ "$*" = "--user show-environment" ]; then printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME"; exit 0; fi\nif [ "$*" = "--user show --no-pager --property=ActiveState --value cotal-daemon.service" ]; then cat "${nativeState}"; exit $?; fi\nprintf '%s\\n' "$*" >> "${systemctlCalls}"\nexit 99\n`, { mode: 0o700 });
+    const slow = join(target.dir, "native-slow"), asked = join(target.dir, "native-asked");
+    writeFileSync(join(target.dir, "native", "systemctl"), `#!/bin/sh\nif [ "$*" = "--user show-environment" ]; then printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME"; exit 0; fi\nif [ "$*" = "--user show --no-pager --property=ActiveState --value cotal-daemon.service" ]; then if [ -e "${slow}" ]; then : > "${asked}"; while [ -e "${slow}" ]; do sleep 0.05; done; fi; cat "${nativeState}"; exit $?; fi\nprintf '%s\\n' "$*" >> "${systemctlCalls}"\nexit 99\n`, { mode: 0o700 });
     const identity = spawnSync(node, ["--input-type=module", "-e", `import { installedDaemonIdentity } from ${JSON.stringify(new URL("../dist/daemon/install.js", import.meta.url).href)}; installedDaemonIdentity({ state: process.argv[1] }, undefined, process.argv.slice(2));`, paths.state, node, cli, "daemon", "serve"], { env: smokeTelemetryEnv(target.env), encoding: "utf8" });
     check(identity.status === 0, `fixture identity is readable: ${identity.stderr}`);
     await installsAnyway(target, "checking");
     writeFileSync(nativeState, "inactive\n");
     const stopped = resultOf(await request(target, { op: "agent-apps" }));
     check(stopped.ok && stopped.result?.management === "local", "a verified stopped service permits local discovery without starting it");
+    // The system takes its time to say that the service is stopped, and the service starts meanwhile.
+    writeFileSync(slow, "");
+    const listing = request(target, { op: "agent-apps" });
+    await waitFor(() => existsSync(asked), "the list to ask the system about the service");
+    const starting = holdLifetime(paths.lock);
+    rmSync(slow);
+    const meanwhile = resultOf(await listing);
+    starting.release();
+    check(meanwhile.ok && meanwhile.result?.management === "checking", `the list leaves the lock to a service that starts, and sees that it did: ${JSON.stringify(meanwhile).slice(0, 300)}`);
     // While the service is being changed, an install and a second service change wait for it, and both can be stopped.
     const downloaded = () => readFileSync(target.env.CURL_CALLS!, "utf8").trim().split("\n").length;
     const before = downloaded();

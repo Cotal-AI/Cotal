@@ -35,7 +35,7 @@ import { desktopAppRequest } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
 import type { DaemonStatus, HostedAgents, HostedManager } from "./protocol.js";
 import { repairLockHeld, withServiceChange } from "./agent-app-admission.js";
-import { StaleCleanupRefusal, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
+import { StaleCleanupRefusal, type AfterRemoval, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
 import { finishLogoutCleanup, pendingLogoutCleanups, planLogoutCleanupAccess } from "./logout-cleanup.js";
 import type { FileAccessTarget, PlannedFileAccess } from "./logout-entry-permissions.js";
 import { readDesktopHandover } from "./desktop-handover.js";
@@ -89,7 +89,9 @@ export type AppliedStep = RepairStep & {
   /** The step did not finish, in plain words. Steps after it did not run. */
   readonly failed?: string;
   readonly failureReason?: StaleCleanupReason;
-  /** What the service said, for Details. */
+  /** The old registration was removed, and this is what didn't finish after it. */
+  readonly afterRemoval?: AfterRemoval;
+  /** What the service said about it. */
   readonly detail?: string;
 };
 
@@ -121,9 +123,9 @@ export interface RepairOptions {
 }
 
 export interface RepairHandover { readonly target: string; readonly until: number }
-export const HANDOVER_PENDING_WORDS = "Cotal is finishing an update and restarts the background service itself. Repair leaves the service alone until the update is done.";
+export const HANDOVER_PENDING_WORDS = "Cotal is finishing an update and restarts the background service itself. Nothing else changes it until the update is done.";
 
-export const SERVICE_CHANGE_WORDS = "Another change to the background service is still running. Repair leaves the service alone until it finishes.";
+export const SERVICE_CHANGE_WORDS = "Another change to the background service is still running. Nothing else changes it until that finishes.";
 const SERVICE_CHANGE_WAIT_MS = 10_000;
 
 /** Whether Repair must leave the service alone: the app reported a hand-over to this version, its deadline has not
@@ -305,23 +307,23 @@ function runningAgents(rows: readonly HostedAgents[] | null | undefined): NonNul
 
 /** This app runs from a disk image or App Translocation, so its service would stop working once the
  *  copy is gone. Moving the app is the fix; Repair changes nothing. */
-const temporaryHere: RepairStep = { step: "service-owner", outcome: "cannot", action: "move", found: "This copy is running from a disk image or a temporary App Translocation folder, so Repair won't set up its background service. Move Cotal to Applications, then repair again from there." };
+const temporaryHere: RepairStep = { step: "service-owner", outcome: "cannot", action: "move", found: "This copy is running from a disk image or a temporary App Translocation folder, so Cotal won't set up its background service here. Move Cotal to Applications, then open it from there." };
 
 /** The service step: is the background service installed by this installation? */
 function ownerStep(probe: RepairProbe, version: string): RepairStep {
   const { status, service } = probe;
   if (service.kind === "lifetime") return { step: "service-owner", outcome: "fix", found: "The running background service lost its local record.", change: "Restore the record without stopping the background service or its agents." };
-  if (service.kind === "socket-in-use") return { step: "service-owner", outcome: "cannot", found: service.foreignOwner ? "Another user account owns the background service's place on this computer. Repair leaves it in place." : "A program answers where the background service should run, but Repair cannot verify it. Repair leaves it running." };
+  if (service.kind === "socket-in-use") return { step: "service-owner", outcome: "cannot", found: service.foreignOwner ? "Another user account owns the background service's place on this computer. Cotal leaves it in place." : "A program answers where the background service should run, but Cotal can't verify it, so it leaves it running." };
   if (service.kind === "source-edit") return { step: "service-owner", outcome: "fix", found: "A change to the background service did not finish.",
     ...(service.retained ? { consent: "takeover" as const, keepsAgents: true as const, resumesMove: true as const } : {}),
     change: service.retained ? "Check which installation runs the background service. Finish or undo the move without stopping agents." : "Finish the change without stopping the background service." };
   if (service.kind === "service-removal") return probe.thisTemporary ? temporaryHere : { step: "service-owner", outcome: "fix", found: "Removal of the background service did not finish.", change: "Finish removing it and set up the background service again." };
   if (service.kind === "service-install") return probe.thisTemporary ? temporaryHere : { step: "service-owner", outcome: "fix", found: "Setup of the background service did not finish.", change: "Finish setting up the background service." };
   if (service.kind === "record") return { step: "service-owner", outcome: "fix", found: "Cotal couldn't read its background service record.", change: "Restore the record without stopping the background service." };
-  if (service.kind === "unverified") return { step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so Repair won't change it. Download Cotal and install it again to replace the service." };
+  if (service.kind === "unverified") return { step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so it won't change it. Download Cotal and install it again to replace the service." };
   if (service.kind === "none") {
     // Started by hand or by a container, with no unit to stop: nothing here can stop it safely.
-    if (status) return { step: "service-owner", outcome: "cannot", found: "A background service is running that Cotal did not set up, so Repair can't change it. Restart this computer to stop it, then choose Repair." };
+    if (status) return { step: "service-owner", outcome: "cannot", found: "A background service is running that Cotal did not set up, so Cotal can't change it. Restart this computer to stop it, then check again." };
     if (probe.thisTemporary) return temporaryHere;
     return { step: "service-owner", outcome: "fix", found: "The background service is not set up.", change: "Set up the background service." };
   }
@@ -335,9 +337,9 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
   const stranded = service.missing === true || service.temporary === true;
   // A move never replaces a newer service with this older app, nor one whose version it can't tell.
   const order = stranded ? -1 : service.version === undefined ? undefined : compareVersions(service.version, version);
-  if (order === undefined) return { step: "service-owner", outcome: "cannot", owner, action: "update", found: "Cotal can't tell which version the other copy is, so it won't replace it with this one. Update this app, then repair again." };
+  if (order === undefined) return { step: "service-owner", outcome: "cannot", owner, action: "update", found: "Cotal can't tell which version the other copy is, so it won't replace it with this one. Update this app, then check again." };
   if (order > 0)
-    return { step: "service-owner", outcome: "cannot", owner, action: "update", found: "A newer copy of Cotal runs the background service. Update this app, then repair again." };
+    return { step: "service-owner", outcome: "cannot", owner, action: "update", found: "A newer copy of Cotal runs the background service. Update this app, then check again." };
   const agents = runningAgents(status?.agents ?? probe.offlineAgents);
   const unknown = agentsUnknown(probe);
   return {
@@ -559,7 +561,7 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
     if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;
     steps.push({ step: "service-registration", outcome: "fix", consent: "replace-service-registration", space,
       ...(damaged ? { damagedServiceIdentity: true as const } : {}),
-      found: damaged ? "This computer's registration in this space is damaged. Repair registers it again." : `This computer needs a new registration in ${space}.`,
+      found: damaged ? "This computer's registration in this space is damaged. Cotal can register it again." : `This computer needs a new registration in ${space}.`,
       change: "Close the old request and send a new one. The space owner will be asked to approve this computer again." });
   }
   return recordConnectorFailures({ digest: digestOf(steps), steps }, status);
@@ -596,21 +598,21 @@ function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
 
 /** Why a step did not finish, in words the window can show, and what the person can do next. */
 export function failedCopy(error: unknown, step?: RepairStepName): string {
-  if (step === "sign-out-cleanup") return "Repair couldn't finish. Cotal couldn't clean up after some of your spaces.";
+  if (step === "sign-out-cleanup") return "Cotal couldn't clean up after some of your spaces.";
   const code = (error as { native?: { code?: unknown } } | undefined)?.native?.code;
   if (code === "MOVE_ROLLED_BACK") return "This app's service didn't start, so the other copy of Cotal runs the background service again. The agents it ran stopped and don't start again by themselves. Keep using the other copy for now, and update this app before trying again.";
-  if (code === "MOVE_RESTORE_FAILED") return "This app's service didn't start, and the other copy's service didn't start again either, so no background service runs on this computer. Choose Repair to set up this app's service.";
-  if (code === "MOVE_UNCONFIRMED") return "Repair could not confirm the other copy's service stopped. Choose Repair again to check this computer.";
+  if (code === "MOVE_RESTORE_FAILED") return "This app's service didn't start, and the other copy's service didn't start again either, so no background service runs on this computer. This app's service can be set up again.";
+  if (code === "MOVE_UNCONFIRMED") return "Cotal couldn't confirm that the other copy's service stopped. Check this computer again.";
   if (code === "HANDOFF_BUSY" || code === "RETAINED_MOVE_RESTORED" || code === "RETAINED_MOVE_UNCONFIRMED" || code === "RETAINED_MOVE_INCOMPLETE") return (error as Error).message;
-  if (code === "SPACE_NOT_STARTED") return "A space's agent host didn't start. Details shows what it said. If it names a permission, ask the space owner.";
-  if (error instanceof StaleCleanupRefusal) return error.reason === "unfinished" ? "Repair could not finish this step." : "Repair could not remove the old registration.";
-  if (step === "stale-registration" && code === "MANAGER_UNAVAILABLE") return "Repair could not remove the old registration.";
+  if (code === "SPACE_NOT_STARTED") return "A space's agent host didn't start. If its message names a permission, ask the space owner.";
+  if (error instanceof StaleCleanupRefusal) return error.reason === "unfinished" ? "Cotal couldn't finish this step." : "Cotal couldn't remove the old registration.";
+  if (step === "stale-registration" && code === "MANAGER_UNAVAILABLE") return "Cotal couldn't remove the old registration.";
   if (code === "SERVICE_REGISTRATION_REPAIR") return (error as Error).message;
   if (code === "LIFETIME_RESTORE_UNAVAILABLE") return "Cotal couldn't verify the running background service again. The service and its agents were left running.";
   // The daemon's own refusal of a connector repair carries its code; only a bare lifecycle block is another change.
-  if (step === "connectors" && code !== undefined) return "Cotal couldn't set up the agent app connectors. Details shows what the background service said.";
-  if ((error as { code?: unknown } | undefined)?.code === "LIFECYCLE_BLOCKED") return "Another change is running on this computer. Wait for it to finish, then choose Repair again.";
-  return "Repair could not finish this step. Details shows what the background service said.";
+  if (step === "connectors" && code !== undefined) return "Cotal couldn't set up the agent app connectors.";
+  if ((error as { code?: unknown } | undefined)?.code === "LIFECYCLE_BLOCKED") return "Another change is running on this computer. Wait for it to finish, then try again.";
+  return "Cotal couldn't finish this step.";
 }
 
 /** Run each fix step of an approved plan in order. A step that fails ends the run: it and the steps
@@ -627,7 +629,7 @@ export async function runSteps(steps: readonly RepairStep[], fix: (step: RepairS
     catch (error) {
       stopped = true;
       onError?.(error);
-      done.push({ ...step, failed: failedCopy(error, step.step), ...(error instanceof StaleCleanupRefusal ? { failureReason: error.reason } : {}), detail: (error instanceof Error ? error.message : String(error)).slice(0, 1500) });
+      done.push({ ...step, failed: failedCopy(error, step.step), ...(error instanceof StaleCleanupRefusal ? { failureReason: error.reason, ...(error.left ? { afterRemoval: error.left } : {}) } : {}), detail: (error instanceof Error ? error.message : String(error)).slice(0, 1500) });
     }
   };
   for (let i = 0; i < steps.length;) {
@@ -686,9 +688,9 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   if (probe.changeRunning) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${SERVICE_CHANGE_WORDS} Nothing was changed.`, { native: { code: "SERVICE_CHANGE_RUNNING" } });
   if (probe.retainedMoveBusy) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${probe.retainedMoveBusy} Nothing was changed.`, { native: { code: "HANDOFF_BUSY" } });
   const plan = scoped(repairPlanFor(opts, probe));
-  if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
+  if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since it was checked; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
-  if (missing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Repair needs your approval for this step; nothing was changed", { native: { code: "CONSENT_REQUIRED", detail: { step: missing.step } } });
+  if (missing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "this step needs your approval; nothing was changed", { native: { code: "CONSENT_REQUIRED", detail: { step: missing.step } } });
   // A repaired service starts with its unit's environment, so an opt-out here reaches it only through the file.
   recordEnvironmentOptOut(process.env);
   let failure: unknown;
@@ -778,7 +780,7 @@ async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, sc
     if (!step.keepsAgents && movesInPlace && service.kind === "other" && !service.missing && !service.temporary) {
       const current = await planRetainedMove(opts.paths, opts.daemonHome);
       if (current && "busy" in current && !current.stopped) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${current.busy} Nothing was changed.`, { native: { code: "HANDOFF_BUSY" } });
-      if (current && !("busy" in current)) throw new CommandFailure("refused", "CONFLICT", "Repair can now keep running agents. Review the new plan. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
+      if (current && !("busy" in current)) throw new CommandFailure("refused", "CONFLICT", "Cotal can now keep running agents. Review the new plan. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
       stopped ||= current?.stopped === true;
     }
     const moved = await applyMove(opts.paths, opts.daemonHome, { from: identity.installed, version: opts.version, stopped, ...(step.keepsAgents ? { retain } : {}) }, line => opts.report?.(line));
@@ -819,14 +821,14 @@ async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, sc
   if (step.step === "stale-registration") {
     const { repair } = await managerViaDaemon(opts, { op: "manager-repair-cleanup", space: step.space!, ...(step.disconnected ? { withdrawnOnly: true as const } : {}) }) as HostedManager & { repair?: StaleCleanupOutcome };
     if (!repair) throw new StaleCleanupRefusal("unconfirmed", "The background service did not confirm a removal result.");
-    if (repair.state === "removed-unfinished") throw new StaleCleanupRefusal("unfinished", repair.detail);
+    if (repair.state === "removed-unfinished") throw new StaleCleanupRefusal("unfinished", repair.detail, repair.left);
     if ("reason" in repair && repair.reason) throw new StaleCleanupRefusal(repair.reason, repair.message);
     return step.finishDisconnect && repair.state === "removed" ? `${step.space} is removed from this computer.` : repair.message;
   }
   if (step.step === "service-registration") {
     const reply = await registerViaDaemon({ ...opts, space: step.space!, repair: true });
     const result = reply.ok ? reply.result : undefined;
-    if (result?.outcome === "approval-required") return step.damagedServiceIdentity ? "Repair set the damaged registration aside and asked the space owner to approve this computer again." : "A new registration request was sent. The space owner still needs to approve it.";
+    if (result?.outcome === "approval-required") return step.damagedServiceIdentity ? "Cotal set the damaged registration aside and asked the space owner to approve this computer again." : "A new registration request was sent. The space owner still needs to approve it.";
     if (result?.outcome === "registered" || result?.outcome === "pending") return "The space accepted the new registration request.";
     const reason = result?.message === SERVICE_REGISTRATION_ACTIVE ? "The old registration is still active, so nothing changed. Try again in a moment."
       : result?.message === SERVICE_REGISTRATION_UNCONFIRMED ? SERVICE_REGISTRATION_UNCONFIRMED

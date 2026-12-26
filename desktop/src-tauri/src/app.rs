@@ -159,7 +159,8 @@ async fn cancel_request(running: tauri::State<'_, RunningRequests>, id: u32) -> 
 pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event: Option<Channel<Value>>, _activity: Option<crate::app_activity::Request>, mut stop: Stop) -> Result<Value, String> {
     let is_watch = request.is_watch();
     request.validate()?;
-    let given_up: fn() -> Value = if request.changes_nothing() { running_requests::stopped } else { running_requests::unconfirmed };
+    let changes_nothing = request.changes_nothing();
+    let given_up: fn() -> Value = if changes_nothing { running_requests::stopped } else { running_requests::unconfirmed };
     #[cfg(target_os = "linux")]
     if crate::linux_update::packaged() {
         if let DesktopRequest::UpdatePolicy { auto, .. } = &request {
@@ -443,7 +444,7 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
     }
     #[cfg(windows)]
     if read.as_ref().is_some_and(|read| read.while_live(|| ()).is_none()) { return Ok(cancelled_read()); }
-    let mut frame = frame?;
+    let mut frame = frame.map_err(|error| running_requests::unseen(changes_nothing, error))?;
     if frame.get("ok").and_then(Value::as_bool) == Some(true) {
         #[cfg(target_os = "linux")]
         if operation == "about" && crate::linux_update::packaged() { frame["result"]["version"] = Value::String(app.package_info().version.to_string()); }
@@ -517,7 +518,7 @@ fn set_update_notice(app: AppHandle, version: Option<String>) -> Result<(), Stri
 }
 
 fn write_tray(app: &AppHandle, frame: &Value) -> Result<(), String> {
-    app.state::<TrayStop>().0.set_enabled(frame["ok"] == true && frame["result"]["state"] == "ready")
+    app.state::<TrayStop>().0.set_enabled(crate::presence::can_stop(frame))
         .map_err(|error| error.to_string())?;
     let agents = crate::presence::agent_count(frame);
     *app.state::<AgentCount>().0.lock().map_err(|_| "The tray state was poisoned.")? = agents.clone();
@@ -646,6 +647,7 @@ pub fn run() {
             crate::native_presence::pin_to_taskbar,
             crate::updater::app_update_check,
             crate::updater::app_update_download,
+            crate::updater::app_update_cancel,
             crate::updater::app_update_apply,
             crate::updater::app_update_resolve,
             crate::updater::app_update_receipt,
@@ -668,7 +670,6 @@ pub fn run() {
             app.manage(native_presence::load(app.handle())?);
             let status = MenuItem::with_id(app, "status", "Reconnecting", false, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
-            let repair = MenuItem::with_id(app, "repair", "Repair…", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop-service", "Stop background service", false, None::<&str>)?;
             let dashboard = MenuItem::with_id(app, "dashboard", "Open dashboard", true, None::<&str>)?;
             let quit = MenuItem::with_id(
@@ -679,7 +680,7 @@ pub fn run() {
                 None::<&str>,
             )?;
             let update = MenuItem::with_id(app, "update", "No desktop update", false, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&status, &update, &settings, &repair, &stop, &dashboard, &quit])?;
+            let menu = Menu::with_items(app, &[&status, &update, &settings, &stop, &dashboard, &quit])?;
             app.manage(TrayStop(stop));
             app.manage(TrayUpdate(update));
             app.manage(TrayStatus(status));
@@ -706,7 +707,6 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "update" => { show(app); let _ = app.emit("desktop-open-settings", ()); }
                     "settings" => { show(app); let _ = app.emit("desktop-open-settings", ()); }
-                    "repair" => { show(app); let _ = app.emit("desktop-open-repair", ()); }
                     "stop-service" => { show(app); let _ = app.emit("desktop-stop-service", ()); }
                     "dashboard" => { show(app); let _ = app.emit("desktop-open-dashboard", ()); }
                     "quit" => { if app.state::<crate::app_activity::Activity>().request_exit() { stop_watch(app); app.exit(0); } },

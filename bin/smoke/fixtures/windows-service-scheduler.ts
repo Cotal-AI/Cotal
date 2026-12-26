@@ -63,6 +63,7 @@ export async function withTaskScheduler<T>(task: ServiceTask, run: (state: Sched
           state.onRun?.();
         }
         else if (action === "/Delete") state.present = false;
+        else if (action === "/Create") { state.present = true; state.enabled = true; state.instances = 0; }
         else if (action === "/End" && state.end) state.end();
         else if (action === "/End") throw new Error("fixture kept the old lifetime alive at Task Scheduler End");
         else assert.fail("unexpected daemon task mutation");

@@ -11,7 +11,7 @@ import { readReceipt, writeReceipt } from "./install-receipt.js";
 import { assertServiceRepairPair, sourceDigest, validServiceRepairPair, type ServiceRepairPair } from "./service-repair.js";
 
 export const sourceEditFile = (state: string) => join(state, "service-source-edit.json");
-export const UNFINISHED_MOVE = "A move of the background service to another copy of Cotal didn't finish. Run Repair to finish or undo it.";
+export const UNFINISHED_MOVE = "A move of the background service to another copy of Cotal didn't finish. Cotal can finish or undo it.";
 export interface RetainedManagerIdentity {
   readonly space: string;
   readonly unit: string;
@@ -97,7 +97,7 @@ export function publishSourceEdit(paths: State, receipt: UnitReceipt, previousSo
 export function finishSourceEdit(paths: State, home: string | undefined, expected: string | undefined, confirmSource: (receipt: UnitReceipt) => void, confirmRegistration: (receipt: UnitReceipt) => void, platform = process.platform): void {
   const intent = readSourceEdit(paths.state, platform);
   if (expected !== undefined && (!intent || sourceEditKey(intent) !== expected))
-    throw new CommandFailure("refused", "CONFLICT", "The background service changed since Repair checked it. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
+    throw new CommandFailure("refused", "CONFLICT", "The background service changed since it was checked. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
   if (!intent) return;
   if (intent.retainedMove) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", UNFINISHED_MOVE);
   if (intent.receipt.daemonHome !== home || (intent.receipt.mechanism ?? "systemd-user") !== (platform === "darwin" ? "launchd-agent" : "systemd-user"))
