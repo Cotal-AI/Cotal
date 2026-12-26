@@ -85,7 +85,7 @@ function machineSection(m: StatusResult["machine"]): Section {
   if (m.connectors === null) rows.push(["Connectors", cell("unreadable - see the warning below", "failed")]);
   else if (!m.connectors.length) rows.push(["Connectors", cell(`none installed · \`${displayCmd()} setup\``, "hint")]);
   for (const h of m.connectors ?? [])
-    rows.push([h.name, h.missing.length ? cell(`${h.missing.join(", ")} not on PATH`, "hint") : cell(h.requires.length ? `${h.requires.join(", ")} on PATH` : "in-process", "ok")]);
+    rows.push([h.name, h.missing.length ? cell(`${h.missing.join(", ")} not on PATH`, "hint") : cell(h.desktopApp ? `${h.name} from the ${h.desktopApp} app` : h.requires.length ? `${h.requires.join(", ")} on PATH` : "in-process", "ok")]);
   rows.push(["Skills (.agents)", skillsCell(m.skills)]);
   rows.push(["Web extension", m.web.installed === null ? cell(m.web.installedError ?? "unreadable", "failed") : m.web.installed ? cell("installed", "ok") : cell("not installed", "hint")]);
   // An install state that could not be read reads `down`, since only a known absence is `not installed`.
@@ -301,8 +301,8 @@ function machineOverview(r: StatusResult, wide: boolean, interactive: boolean, s
   rows.unshift(["Agent applications", applicationsCell(m, interactive, beyondService)]);
   if (wide)
     for (const connector of m.connectors ?? []) {
-      if (m.integrations.some((item) => item.name.toLowerCase().includes(connector.name.toLowerCase()))) continue;
-      rows.push([connector.name, stateCell(connector.missing.length ? `${connector.missing.join(", ")} not on PATH` : connector.requires.length ? "available on PATH" : "in-process", connector.missing.length ? "waiting" : "ok")]);
+      if (!connector.desktopApp && m.integrations.some((item) => item.name.toLowerCase().includes(connector.name.toLowerCase()))) continue;
+      rows.push([connector.name, stateCell(connector.missing.length ? `${connector.missing.join(", ")} not on PATH` : connector.desktopApp ? `from the ${connector.desktopApp} app` : connector.requires.length ? "available on PATH" : "in-process", connector.missing.length ? "waiting" : "ok")]);
     }
   // A remote registration uses the broker elsewhere. Keep executable readiness in the full
   // diagnostics, without making a hosted client repair a binary it does not need to run.

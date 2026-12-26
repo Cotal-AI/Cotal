@@ -119,8 +119,8 @@ try {
     check("a launch that labels itself carries COTAL_AUTO_NAME, its prompt and the resolved claude",
       on.env?.COTAL_AUTO_NAME === "1" && on.env?.COTAL_CLAUDE_PROMPT === "triage issue 42" && on.env?.COTAL_CLAUDE_RESOLVED_BIN === "/opt/claude/bin/claude",
       on.env && { a: on.env.COTAL_AUTO_NAME, p: on.env.COTAL_CLAUDE_PROMPT, b: on.env.COTAL_CLAUDE_RESOLVED_BIN });
-    check("any other launch carries none of them",
-      off.env !== undefined && !("COTAL_AUTO_NAME" in off.env) && !("COTAL_CLAUDE_PROMPT" in off.env) && !("COTAL_CLAUDE_RESOLVED_BIN" in off.env));
+    check("any other launch carries only the resolved claude",
+      off.env !== undefined && !("COTAL_AUTO_NAME" in off.env) && !("COTAL_CLAUDE_PROMPT" in off.env) && off.env.COTAL_CLAUDE_RESOLVED_BIN === "/opt/claude/bin/claude", off.env?.COTAL_CLAUDE_RESOLVED_BIN);
   }
 } catch (e) {
   check(`the suite threw: ${(e as Error).stack ?? (e as Error).message}`, false);

@@ -12,7 +12,7 @@ import { stripVTControlCharacters } from "node:util";
 import { registry, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
 import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
-import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
+import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findAgentProgram, findMesh, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection, type AgentProgram } from "@cotal-ai/workspace";
 import { installedVersion, statusReading } from "./agent-app-status.js";
 import { maintainAgentApp, recordAgentAppInstall } from "./agent-app-maintenance.js";
 import { withPathChange } from "./agent-app-admission.js";
@@ -63,6 +63,24 @@ export function desktopAppBinary(app: Pick<Declared, "name" | "pkg">, command: s
 
 function codexSelection(app: Pick<Declared, "name" | "pkg">, command: string) {
   if (app.name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex && command === "codex") return windowsCodexSelection();
+}
+
+/** The program one of the app's commands runs on `path`, as a launch by this computer's Manager finds it: the Codex that Cotal
+ *  recorded on Windows, the installed command, or the copy inside the maker's desktop app. */
+function programOf(app: Declared, command: string, path: string): AgentProgram | undefined {
+  const env = { ...process.env, PATH: path }, selected = codexSelection(app, command);
+  if (!selected) return findAgentProgram(app, command, env);
+  const executable = resolveOnPath(selected.executable, env);
+  return executable ? { executable } : undefined;
+}
+
+/** What starts one of the app's commands. One that is not found keeps its name, so that starting it fails. */
+const binaryOf = (app: Declared, command: string, path: string): string => programOf(app, command, path)?.executable ?? desktopAppBinary(app, command);
+
+/** The same without the desktop app's copy. Only an installed command is Cotal's to install, update or remove. */
+function installedProgram(app: Declared, command: string, path: string): string | undefined {
+  const program = programOf(app, command, path);
+  return program?.desktopApp ? undefined : program?.executable;
 }
 
 /** The Windows system directory, from which PowerShell and taskkill run. Never a PATH lookup. */
@@ -239,7 +257,7 @@ async function signedIn(app: Declared, path: string): Promise<boolean | undefine
   const status = app.install?.signIn?.status;
   if (!status) return undefined;
   try {
-    const { reading } = await statusReading(status, desktopAppBinary(app, status[0]!), path);
+    const { reading } = await statusReading(status, binaryOf(app, status[0]!, path), path);
     return reading === "in" ? true : reading === "out" ? false : undefined;
   } catch { return undefined; }
 }
@@ -268,7 +286,7 @@ async function chatsOf(app: Declared, resolvedPath: string): Promise<AgentApp["c
 async function row(app: Declared, path: string, verifiedCodexVersion?: string): Promise<AgentApp> {
   const env = { ...process.env, PATH: path };
   const selected = codexSelection(app, app.requires[0]!);
-  const missing = app.requires.filter(command => !resolveOnPath(desktopAppBinary(app, command), env));
+  const missing = app.requires.filter(command => !programOf(app, command, path));
   const installer = system ? app.install?.installers[system] : undefined;
   const pending = !selected?.updated && canReplaceCodex(app, installer) && win32.isAbsolute(process.env.LOCALAPPDATA ?? "")
     ? pendingCodexReplacement(folder(installer.binDir)) : undefined;
@@ -283,7 +301,7 @@ async function row(app: Declared, path: string, verifiedCodexVersion?: string): 
   };
   if (missing.length) return { ...base, state: "missing", missing };
   const [version, signed] = await Promise.all([
-    selected?.updated && verifiedCodexVersion ? verifiedCodexVersion : versionOf(desktopAppBinary(app, app.requires[0]!), path),
+    selected?.updated && verifiedCodexVersion ? verifiedCodexVersion : versionOf(binaryOf(app, app.requires[0]!, path), path),
     signedIn(app, path),
   ]);
   const chats = await chatsOf(app, path);
@@ -314,7 +332,7 @@ export async function agentAppVersions(checkTarget: () => void): Promise<import(
     const { name } = app;
     // Hermes is provisioned at launch. Its required binary is uv, whose version says nothing about Hermes.
     if (name === "hermes" || app.requires[0] !== name) return { name, state: "unreported" as const };
-    const executable = resolveOnPath(desktopAppBinary(app, name), { ...process.env, PATH: path });
+    const executable = programOf(app, name, path)?.executable;
     if (!executable) return { name, state: "missing" as const };
     const version = await installedVersion(name, executable, path);
     return version ? { name, state: "installed" as const, version } : { name, state: "unreported" as const };
@@ -597,10 +615,11 @@ async function installAgentApp(app: Declared, download: Emit, { emit, replace, s
   }
   let path = await accountPath();
   let pathAdded: string | undefined;
-  const unresolved = () => app.requires.filter(command => !resolveOnPath(command, { ...process.env, PATH: path }));
+  const onPath = (command: string, where: string) => { const program = findAgentProgram(app, command, { ...process.env, PATH: where }); return !!program && !program.desktopApp; };
+  const unresolved = () => app.requires.filter(command => !onPath(command, path));
   if (unresolved().length) {
     const dir = folder(installer.binDir);
-    const inFolder = unresolved().every(command => resolveOnPath(command, { ...process.env, PATH: dir }));
+    const inFolder = unresolved().every(command => onPath(command, dir));
     if (!inFolder) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer finished, but ${unresolved().join(" and ")} is not on PATH or in ${dir}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
     // Two installers can finish at the same moment, and each change of PATH reads it before it writes it.
     pathAdded = await (paths ? withPathChange(paths, () => addToAccountPath(dir)) : addToAccountPath(dir));
@@ -671,7 +690,7 @@ async function signInAgentAppElsewhere(name: string, attempt: SignInAttempt | un
     throw new ElsewhereSignInFailure("refused", "UNSUPPORTED", "This agent app does not support signing in on another device through the background service.");
   const path = await accountPath();
   const [command, ...args] = declaration.argv;
-  if (!(await signInCodexElsewhere(desktopAppBinary(app, command!), args, path, attempt, approve))) {
+  if (!(await signInCodexElsewhere(binaryOf(app, command!, path), args, path, attempt, approve))) {
     attempt.stoppedByCancel();
     throw new CommandFailure("refused", "USAGE_INVALID", SIGN_IN_CANCELLED, { native: { code: "CANCELLED" } });
   }
@@ -691,7 +710,7 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean, attemp
   const login = app.install?.signIn?.login;
   if (!login) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no sign-in the app can start`);
   const path = await accountPath();
-  const ran = signal?.aborted ? undefined : await runFound(desktopAppBinary(app, login[0]!), login.slice(1), path,
+  const ran = signal?.aborted ? undefined : await runFound(binaryOf(app, login[0]!, path), login.slice(1), path,
     AGENT_APP_SIGN_IN_TIMEOUT_MS, emit, { url: line => daemonAppApproval(name, line), local: !service }, signal);
   if (!ran || ran.cancelled) {
     attempt?.stoppedByCancel();
@@ -809,9 +828,14 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     const app = declared(req.name);
     const path = await accountPath();
     let started = false;
-    const fresh = await maintainAgentApp(app, req.op === "agent-app-update" ? "update" : "remove", {
+    await maintainAgentApp(app, req.op === "agent-app-update" ? "update" : "remove", {
       paths: mutation.paths, path, signal: mutation.signal,
-      run: (argv, runPath) => { started = true; return runFound(desktopAppBinary(app, argv[0]!), argv.slice(1), runPath, installerTimeoutMs, undefined, undefined, mutation.signal); },
+      run: (argv, runPath) => {
+        started = true;
+        const program = installedProgram(app, argv[0]!, runPath);
+        if (!program) throw new Error(`${argv[0]} is not installed any more`);
+        return runFound(program, argv.slice(1), runPath, installerTimeoutMs, undefined, undefined, mutation.signal);
+      },
       rerunInstaller: async (target, runPath) => {
         const installer = system ? target.install?.installers[system] : undefined;
         if (!installer) throw new CommandFailure("refused", "UNSUPPORTED", `${target.install?.title ?? target.name} has no installer for this operating system`);
@@ -819,13 +843,15 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
         return runInstaller(installer, runPath, { ...(management === "local" ? { emit: progress } : {}), signal: mutation.signal });
       },
       fresh: async (_target, runPath) => {
-        const current = await row(app, runPath);
-        if (current.state !== "missing" && !current.version) throw new Error(started ? "installed version unavailable after change" : "installed version unavailable");
-        return current;
+        if (app.requires.some(command => !installedProgram(app, command, runPath))) return { state: "missing" };
+        const version = await versionOf(installedProgram(app, app.requires[0]!, runPath)!, runPath);
+        if (!version) throw new Error(started ? "installed version unavailable after change" : "installed version unavailable");
+        return { state: "installed", version };
       },
       runningAgents: mutation.runningAgents ?? (async () => undefined),
     });
-    return { app: fresh as AgentApp };
+    // The change is confirmed by now. What is shown is read by itself, and may be the desktop app's copy.
+    return { app: await row(app, path) };
   }
   try {
     const replace = req.op === "agent-app-install" ? req.replace : undefined;

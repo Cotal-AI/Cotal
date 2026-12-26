@@ -73,7 +73,7 @@ import {
   retireTerminalSeat,
   seatExpiryAt,
 } from "@cotal-ai/workspace";
-import { resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
+import { agentProgramInput, installedProviderPackage, resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
 import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
@@ -639,7 +639,8 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   }
   const unavailable = connector.launchUnavailable?.({ resume: values.resume });
   if (unavailable) throw new CommandFailure("refused", "UNSUPPORTED", unavailable, { target: { space, path } });
-  const missing = missingHarnessExecutables(connector.requires ?? []);
+  const source = { name: connector.name, pkg: installedProviderPackage(connector) };
+  const missing = missingHarnessExecutables(source, connector.requires ?? []);
   if (missing.length) {
     const binaries = missing.join(", ");
     const guide = ["claude", "codex", "opencode", "jcode", "hermes", "pi"].includes(agentType) ? `https://docs.cotal.ai/docs/connect-${agentType}/` : "https://docs.cotal.ai/docs/connectors/";
@@ -728,6 +729,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     process.exit(1);
   }
   const launchOpts: LaunchOpts = {
+    ...agentProgramInput(source),
     ...(connector.name === "codex" ? resolvedWindowsCodex() : {}),
     space, name, role, servers: server, configPath: path,
     model, variant, modes, stacks: resolveSkillStacks(connector.name, def.stacks), launchOptions, subscribe, allowSubscribe, allowPublish,

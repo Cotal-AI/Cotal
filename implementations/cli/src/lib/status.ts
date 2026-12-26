@@ -4,8 +4,8 @@ import { extensionNames, materializeExtension } from "../ext-loader.js";
 import { findNatsServer, natsServerProblem } from "./nats-bin.js";
 import { displayCmd } from "./self-exec.js";
 import { serviceInstanceStore, serviceInstances } from "./service-instances.js";
-import { missingHarnessExecutables } from "./spawn-defaults.js";
-import { resolvedWindowsCodex } from "@cotal-ai/workspace";
+import { harnessProgram, missingHarnessExecutables } from "./spawn-defaults.js";
+import { installedProviderPackage, resolvedWindowsCodex, type AgentDesktopApp } from "@cotal-ai/workspace";
 import { cliVersion } from "./version.js";
 
 // Moved into `@cotal-ai/workspace` (stage 4); re-exported for the CLI's many importers.
@@ -83,12 +83,14 @@ export interface MachineStatus {
 }
 
 /** One installed connector's harness readiness: the executables it declares (`requires`), the ones
- *  of those not on PATH, and its declared setup provider (`undefined` when a manifest cached before
- *  setup refs were cannot say). */
+ *  of those this computer doesn't have, the desktop app whose own copy serves where the command is not
+ *  installed, and its declared setup provider (`undefined` when a manifest cached before setup refs
+ *  were cannot say). */
 export interface HarnessStatus {
   name: string;
   requires: readonly string[];
   missing: string[];
+  desktopApp?: AgentDesktopApp;
   setup: ExtensionRef | null | undefined;
 }
 
@@ -106,14 +108,17 @@ export async function machineStatus(): Promise<MachineStatus> {
  *  of harness names: the live registry plus the installed extension manifest's cached requirements, so
  *  status never imports connector code. A manifest that cannot answer throws, like every other reader. */
 export function connectorHarnesses(): HarnessStatus[] {
-  const declared = new Map<string, { requires: readonly string[]; setup: ExtensionRef | null | undefined }>();
+  const declared = new Map<string, { requires: readonly string[]; setup: ExtensionRef | null | undefined; pkg?: string }>();
   for (const ext of loadExtensionsManifest().extensions)
-    for (const connector of extensionConnectors(ext)) declared.set(connector.name, { requires: connector.requires, setup: connector.setup });
+    for (const connector of extensionConnectors(ext)) declared.set(connector.name, { requires: connector.requires, setup: connector.setup, pkg: ext.pkg });
   for (const connector of registry.all<Connector>("connector"))
-    declared.set(connector.name, { requires: connector.requires ?? [], setup: connector.setup ?? null });
+    declared.set(connector.name, { requires: connector.requires ?? [], setup: connector.setup ?? null, pkg: installedProviderPackage(connector) });
   return [...declared]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([name, { requires, setup }]) => ({ name, requires, missing: missingHarnessExecutables(requires), setup }));
+    .map(([name, { requires, setup, pkg }]) => {
+      const desktopApp = requires.includes(name) ? harnessProgram({ name, pkg }, name)?.desktopApp : undefined;
+      return { name, requires, missing: missingHarnessExecutables({ name, pkg }, requires), ...(desktopApp ? { desktopApp } : {}), setup };
+    });
 }
 
 /** The local prerequisite that blocks a bare spawn, for human Next sections. */

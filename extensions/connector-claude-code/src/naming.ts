@@ -14,18 +14,19 @@ import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 
 const NAME_ARGS = ["-p", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--settings", '{"disableAllHooks":true}', "--no-session-persistence"];
 
-/** The launcher's absolute `claude`, carried for a seat that labels itself, so the request runs the
- *  binary the seat runs rather than resolving PATH again. */
+/** The launcher's absolute `claude`, carried for what the seat's MCP server asks Claude Code outside
+ *  its conversation, a label or the models, so that runs the binary the seat runs rather than
+ *  resolving PATH again. */
 export const CLAUDE_RESOLVED_BIN_ENV = "COTAL_CLAUDE_RESOLVED_BIN";
 /** A seat's launch prompt, carried for a seat that labels itself: the MCP server is not told the
  *  first turn `claude` was started with. */
 export const CLAUDE_PROMPT_ENV = "COTAL_CLAUDE_PROMPT";
 
-/** What a seat that labels itself carries to its MCP server, which sees only its env: the
- *  launcher's `claude` and the launch prompt. Empty for a seat that does not label itself. */
+/** What a seat carries to its MCP server, which sees only its env: the launcher's `claude`, and the
+ *  launch prompt for a seat that labels itself. */
 export function claudeNamingLaunchEnv(opts: LaunchOpts, prompt: string | undefined): Record<string, string> {
   const env: Record<string, string> = {};
-  if (opts.autoName && opts.resolvedBinaries?.claude) env[CLAUDE_RESOLVED_BIN_ENV] = opts.resolvedBinaries.claude;
+  if (opts.resolvedBinaries?.claude) env[CLAUDE_RESOLVED_BIN_ENV] = opts.resolvedBinaries.claude;
   if (prompt && opts.autoName) env[CLAUDE_PROMPT_ENV] = prompt;
   return env;
 }

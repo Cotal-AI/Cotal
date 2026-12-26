@@ -1714,8 +1714,10 @@ cotal up         # brings up the mesh + delivery daemon + a detached manager
 this machine gets the `cotal_*` tools, in any project. That covers the terminal, the IDE extensions
 and the Desktop app's local Code sessions. Setup can use Desktop's bundled Code executable when no
 terminal `claude` command is installed. Desktop-only users should open a local Code session once so
-Desktop downloads that executable. Setup checks it through the connector's own readiness probe;
-managed `spawn` still requires the terminal `claude` command. On a mesh you run with `cotal up`,
+Desktop downloads that executable. Setup checks it through the connector's own readiness probe.
+Without a terminal `claude` command, agents that Cotal starts run the newest Claude Code that Desktop
+has finished downloading. Cotal looks it up again for each start, because Desktop replaces it when it
+updates. A manager that found a terminal `claude` keeps that one until it restarts. On a mesh you run with `cotal up`,
 sessions join through `cotal spawn`. A session you open yourself can join only a remote signed-in
 mesh whose authority offers connection approval: run setup once, reopen Claude and ask it to
 connect (see [personal sessions](#personal-sessions)). No MCP

@@ -137,7 +137,7 @@ See [Message delivery](claude-connector-reference.mdx#message-delivery) for ackn
 ## Set up the plugin [#set-up]
 
 Install and sign in to [Claude Code](https://code.claude.com/docs/en/setup).
-Managed launches need the terminal `claude` executable on the manager host.
+Managed launches need the terminal `claude` executable on the manager host, or the Claude Code that Claude Desktop downloads.
 
 For a container or CI host without a saved login, provide Claude credentials in the host environment.
 The connector forwards `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and supported cloud-provider credentials.
@@ -163,8 +163,8 @@ It also installs Cotal's coordination skills.
 You can repeat setup to refresh an existing installation.
 
 For local Code sessions in Claude Desktop, open the Code tab once to download its bundled executable.
-Setup can use that executable when no terminal `claude` command is installed.
-This covers plugin setup, but does not satisfy the executable requirement for managed launches.
+Setup and managed launches can use that executable when no terminal `claude` command is installed.
+Claude Desktop keeps its own sign-in, so managed agents need one more. Choose **Sign in** for Claude Code under **Agent apps** in the Cotal desktop app.
 
 ### Check the installation
 

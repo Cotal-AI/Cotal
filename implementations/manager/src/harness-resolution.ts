@@ -1,7 +1,8 @@
+import { statSync } from "node:fs";
 import { delimiter, resolve } from "node:path";
 import { catalogChoiceRefusal, connectorServers, readModelCatalog, spawnEnvAllow } from "@cotal-ai/core";
 import type { CommandInput, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
-import { openFolderWriterGap, preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
+import { findAgentProgram, installedProviderPackage, openFolderWriterGap, preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
 import { resolveExecutionConnector, type ExecutionConnector } from "./execution-connector.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -25,10 +26,16 @@ export function launchFixedOptions(launch: { fixedOptions?: FixedOptions }): { f
   return launch.fixedOptions && Object.keys(launch.fixedOptions).length ? { fixedOptions: launch.fixedOptions } : {};
 }
 
+/** What tells a file from another one that was put at its path, as an update does. */
+function fileIdentity(path: string): readonly number[] | null {
+  try { const { dev, ino, size, mtimeMs } = statSync(path); return [dev, ino, size, mtimeMs]; }
+  catch { return null; }
+}
+
 /** The harness files and spawn.env names a catalog was read with, so a kept catalog serves only a
  *  launch that would read the same one. */
 const catalogKey = (binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, path: string | undefined): string =>
-  JSON.stringify([binaries ?? {}, envAllow ?? [], path ?? null]);
+  JSON.stringify([Object.entries(binaries ?? {}).map(([bin, file]) => [bin, file, fileIdentity(file)]), envAllow ?? [], path ?? null]);
 
 function recordedOnPath(bin: string, recorded: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
   if (!recorded || (!recorded.includes("/") && !recorded.includes("\\")) || resolveOnPath(recorded, env) !== recorded)
@@ -44,49 +51,52 @@ function recordedOnPath(bin: string, recorded: string | undefined, env: NodeJS.P
  *  whether another copy is now on PATH so the refusal can tell the operator to restart this manager
  *  instead of restoring a missing program. The refusal sentence is built only here, so boot, status
  *  and launch checks never word it apart. `notInstalled` is set when every reason is a program no
- *  copy of which is on PATH, so a reader can tell that case apart without matching the sentence. */
+ *  copy of which is on PATH, so a reader can tell that case apart without matching the sentence.
+ *
+ *  `pkg` is the installed package the connector comes from. Cotal's own connector may also run the copy
+ *  of its command inside the maker's desktop app. `moving` names each command whose program may change
+ *  between two launches: that copy, which the app replaces when it updates, and the Codex that Cotal
+ *  recorded on Windows. The caller never records a path for those, so each launch takes the current one. */
 export function resolveHarness(
   name: string,
   requires: readonly string[],
   recorded?: Readonly<Record<string, string>>,
   env: NodeJS.ProcessEnv = process.env,
-): { binaries: Record<string, string>; reason?: string; notInstalled?: true; selectedCodex?: true } {
+  pkg?: string,
+): { binaries: Record<string, string>; reason?: string; notInstalled?: true; moving?: readonly string[] } {
   const binaries: Record<string, string> = {};
   const missing: string[] = [];
   const unpinned: string[] = [];
   const moved: string[] = [];
-  let selectedCodex = false;
+  const moving: string[] = [];
   for (const bin of requires) {
     const codex = name === "codex" && bin === "codex" ? preferredWindowsCodex(env) : undefined;
     if (codex) {
-      selectedCodex = true;
+      moving.push(bin);
       const selected = resolveOnPath(codex, env);
       if (selected) binaries[bin] = selected;
       else missing.push(codex);
       continue;
     }
     const pinned = recorded?.[bin];
+    if (pinned !== undefined && recordedOnPath(bin, pinned, env)) { binaries[bin] = pinned; continue; }
+    const program = findAgentProgram({ name, pkg }, bin, env);
     if (pinned !== undefined) {
-      if (recordedOnPath(bin, pinned, env)) {
-        binaries[bin] = pinned;
-      } else {
-        const current = resolveOnPath(bin, env);
-        if (current)
-          moved.push(`${name} harness needs pinned ${bin} (${pinned}) on PATH - found ${current} instead (restart this Manager to use it)`);
-        else unpinned.push(`${bin} (${pinned})`);
-      }
+      if (program)
+        moved.push(`${name} harness needs pinned ${bin} (${pinned}) on PATH - found ${program.executable} instead (restart this Manager to use it)`);
+      else unpinned.push(`${bin} (${pinned})`);
       continue;
     }
-    const path = resolveOnPath(bin, env);
-    if (path) binaries[bin] = path;
-    else missing.push(bin);
+    if (!program) { missing.push(bin); continue; }
+    binaries[bin] = program.executable;
+    if (program.desktopApp) moving.push(bin);
   }
   const reasons = [
     ...moved,
     ...(unpinned.length ? [`${name} harness needs pinned ${unpinned.join(", ")} on PATH - not found (no fallback to another copy on PATH)`] : []),
     ...(missing.length ? [`${name} harness needs ${missing.join(", ")} on PATH - not found`] : []),
   ];
-  if (!reasons.length) return { binaries, ...(selectedCodex ? { selectedCodex: true } : {}) };
+  if (!reasons.length) return { binaries, ...(moving.length ? { moving } : {}) };
   return { binaries: {}, reason: reasons.join("; "), ...(moved.length ? {} : { notInstalled: true as const }) };
 }
 
@@ -124,8 +134,8 @@ export class HarnessResolution {
 
   /** The harness binaries a managed launch runs, or the refusal naming what is missing. Spawn, resume,
    *  command listing and the model catalog refresh the named connector row first and read its outcome
-   *  here, so each path checks once. A connector registered after boot has no inventory row and is
-   *  checked on PATH now. */
+   *  here, so each path checks once. A connector registered after boot has no inventory row, so its
+   *  programs are looked for now. */
   launchHarness(connector: ExecutionConnector): { binaries?: Readonly<Record<string, string>>; path?: string } | { refusal: string; notInstalled?: true } {
     const inventory = this.parts.connectorInventory;
     const row = inventory.connectorStatuses.find((status) => status.agent === connector.name);
@@ -133,8 +143,8 @@ export class HarnessResolution {
       return { refusal: row.reason ?? `${connector.name} harness is unavailable`, ...(inventory.isNotInstalled(connector.name) ? { notInstalled: true as const } : {}) };
     // The PATH the row's programs were found on travels with them, from the same inventory read.
     if (row) return { binaries: row.binaries, ...(inventory.launchPath !== undefined ? { path: inventory.launchPath } : {}) };
-    const { reason, notInstalled } = resolveHarness(connector.name, connector.requires ?? []);
-    return reason ? { refusal: reason, ...(notInstalled ? { notInstalled } : {}) } : {};
+    const { binaries, reason, notInstalled } = resolveHarness(connector.name, connector.requires ?? [], undefined, process.env, installedProviderPackage(connector));
+    return reason ? { refusal: reason, ...(notInstalled ? { notInstalled } : {}) } : { binaries };
   }
 
   /** Drop any kept model catalog for a connector whose harness became unavailable. */

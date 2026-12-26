@@ -110,7 +110,8 @@ export interface StatusResult {
     natsProblem: MachineStatus["natsProblem"];
     /** One row per piece a connector or client provider installed. `client` marks an ACP client's row. */
     integrations: { name: string; state: "ok" | "warn" | "error" | "off"; text: string; client?: true }[];
-    connectors: { name: string; requires: string[]; missing: string[] }[] | null;
+    /** `desktopApp` names the desktop app whose own copy of the application serves, because its command is not installed. */
+    connectors: { name: string; requires: string[]; missing: string[]; desktopApp?: string }[] | null;
     /** For a resolved space, the bare direct launch's persona and effective harness, including its pin. */
     defaults: { harness: string | null; persona: string | null } | null;
     skills: { state: "current" | "not-installed" | "behind" | "unreadable"; total: number; behind: number; retired: number; error: string | null };

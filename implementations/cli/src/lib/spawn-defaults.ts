@@ -2,7 +2,7 @@ import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:f
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { agentFilePath, oneLine, personaDir, personaLinkTarget } from "@cotal-ai/core";
 import { cachedPreferences, canonicalRoot, codeSpan, CommandFailure, describeLayer, isWorkspaceTargetError, loadLaunchPersonaFile, OFFICIAL_CONNECTORS, preparedNeverStarted, pruneStaleMeshes, resolveMeshTarget, resolveOnPath, resolvePreference, resolveReadsLiveness, shellPath, type MeshTarget, type PreferenceContext, type Presentation } from "@cotal-ai/workspace";
-import { preferredWindowsCodex } from "@cotal-ai/workspace";
+import { findAgentProgram, preferredWindowsCodex, type AgentProgram, type ConnectorSource } from "@cotal-ai/workspace";
 import { localDiagnostic } from "../telemetry.js";
 import { defaultPersonaFix } from "./default-persona.js";
 import { displayCmd } from "./self-exec.js";
@@ -58,9 +58,17 @@ export function defaultPersonaPin(path: string, implicit: boolean): string | und
   }
 }
 
-export function missingHarnessExecutables(requires: readonly string[]): string[] {
-  const pins: Record<string, string | undefined> = { opencode: process.env.COTAL_OPENCODE_BIN, codex: requires.includes("codex") ? preferredWindowsCodex() ?? process.env.COTAL_CODEX_BIN : undefined };
-  return requires.filter((bin) => !resolveOnPath(pins[bin]?.trim() || bin));
+/** The program that a launch from this terminal runs for one of a connector's executables: the one that is recorded or named for
+ *  this computer, or the one found for that connector. */
+export function harnessProgram(connector: ConnectorSource, bin: string): AgentProgram | undefined {
+  const pin = (bin === "opencode" ? process.env.COTAL_OPENCODE_BIN : bin === "codex" ? preferredWindowsCodex() ?? process.env.COTAL_CODEX_BIN : undefined)?.trim();
+  if (!pin) return findAgentProgram(connector, bin);
+  const executable = resolveOnPath(pin);
+  return executable ? { executable } : undefined;
+}
+
+export function missingHarnessExecutables(connector: ConnectorSource, requires: readonly string[]): string[] {
+  return requires.filter((bin) => !harnessProgram(connector, bin));
 }
 
 /** The harness a launch falls back to when neither `--agent` nor the persona names one, as this
