@@ -2,6 +2,7 @@
  *  fixtures follow Windows' documented defaults but were written by hand, not recorded from a
  *  machine; the real-ACL cells are win32-writer-native.smoke.ts, which runs only on Windows. */
 import { strict as assert } from "node:assert";
+import { isDeepStrictEqual } from "node:util";
 import { mapGeneric, windowsWriterGap, type WindowsAce, type WindowsSecurity } from "../src/windows-writer-gap.js";
 import { writerGapThrough } from "../src/windows-writer-check.js";
 
@@ -306,6 +307,25 @@ red("p3 a private file owned by another account is refused", fileChain(adminFile
 red("p4 a private file owned by TrustedInstaller is refused", fileChain(adminFile(TRUSTED_INSTALLER))?.reason === "is owned by another account", fileChain(adminFile(TRUSTED_INSTALLER)));
 red("p5 Users with write on a private file owned by Administrators is refused for the write, not for the owner",
   fileChain(adminFile(ADMINS, [allow(USERS, MODIFY)]))?.reason?.startsWith("lets another account write") === true, fileChain(adminFile(ADMINS, [allow(USERS, MODIFY)])));
+
+// What a refusal says after the reason: whose right to take away, on which path, or that there is no list to take it from.
+const found = (entry: WindowsSecurity, ...above: WindowsSecurity[]) => windowsWriterGap(chain(entry, ...above), SELF);
+const entryPath = chain(inherited())[0]!.path, takeFrom = (who: string) => `. Take that right away from ${who} there and on the folders above it, then try again`;
+const noList = ". It has no access list: give it one that lets only your account change it, then try again";
+for (const [what, gap, expected] of [
+  ["t1 Users on the entry", found(dir(SELF, [allow(USERS, MODIFY)]), ...defaults()), { path: entryPath, reason: "lets another account write, delete", wayOut: takeFrom(`Users (${USERS})`) }],
+  ["t2 another account on a folder above", found(inherited(), inherited(), dir(SELF, [allow(OTHER, WRITE_DAC)]), profile, users, root), { path: "ancestor-1", reason: "lets another account change its permissions", wayOut: takeFrom(OTHER) }],
+  ["t3 Authenticated Users deleting what the folder above holds", found(inherited(), dir(SELF, [allow(AUTH_USERS, DELETE_CHILD)]), profile, users, root), { path: "ancestor-0", reason: "lets another account delete its contents", wayOut: takeFrom(`Authenticated Users (${AUTH_USERS})`) }],
+  ["t4 Everyone by an entry in the list", found(dir(SELF, [allow(EVERYONE, ADD_FILE)]), ...defaults()), { path: entryPath, reason: "lets another account write", wayOut: takeFrom(`Everyone (${EVERYONE})`) }],
+  ["t5 no access list on the entry", found(dir(SELF, null), ...defaults()), { path: entryPath, reason: "lets another account write, delete, change its permissions, take ownership", wayOut: noList }],
+  ["t6 no access list on the folder above", found(inherited(), dir(SELF, null), profile, users, root), { path: "ancestor-0", reason: "lets another account delete its contents", wayOut: noList }],
+  ["t6b a link above that Users may delete in", found(inherited(), dir(SELF, [allow(USERS, FULL)], true), profile, users, root), { path: "ancestor-0", reason: "lets another account delete its contents" }],
+  ["t6c a folder above that another account owns and Users may delete in", found(inherited(), dir(OTHER, [allow(USERS, FULL)]), profile, users, root), { path: "ancestor-0", reason: "lets another account delete its contents" }],
+  ["t6d a folder above that another account owns, with no access list", found(inherited(), dir(OTHER, null), profile, users, root), { path: "ancestor-0", reason: "lets another account delete its contents" }],
+  ["t7 a foreign owner", found(dir(OTHER, []), ...defaults()), { path: entryPath, reason: "is owned by another account" }],
+  ["t8 a link", found(dir(SELF, [], true), ...defaults()), { path: entryPath, reason: "is a link, junction or other reparse point" }],
+  ["t9 an entry the check does not understand", found(dir(SELF, [{ sid: "", type: 9, mask: 0, flags: 0 }]), ...defaults()), { path: entryPath, reason: "has an access entry this check does not understand" }],
+] as const) red(`${what} is refused with what to do next, or with none where no right can be taken away`, isDeepStrictEqual(gap, expected), gap);
 
 if (redFailures.length) {
   console.error(`windows-writer-gap: ${checks} checks passed, ${redFailures.length} red: ${redFailures.map(name => name.split(" ")[0]).join(", ")}`);
