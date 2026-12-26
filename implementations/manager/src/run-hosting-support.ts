@@ -1,11 +1,21 @@
 import type { NatsConnection } from "@nats-io/transport-node";
-import { rejectionText, type RunHostOutcome } from "@cotal-ai/core";
+import { rejectionText, RunJournalPrefixTruncated, RunJournalRecordMalformed, RunJournalReplayIncomplete, type RunHostOutcome } from "@cotal-ai/core";
 
 /** Close the scan's dedicated operator connection to end an outstanding broker read. */
 export function stopRunScanOnAbort(nc: NatsConnection, signal: AbortSignal, log: (line: string) => void): () => void {
   const stop = () => { void nc.close().catch((e) => log(`! workflow-run scan connection close failed: ${rejectionText(e)}`)); };
   signal.addEventListener("abort", stop, { once: true });
   return () => signal.removeEventListener("abort", stop);
+}
+
+/** Whether a journal read failed over what the journal holds. Any other failure is about the way to it, and a
+ *  later read may succeed. */
+export function journalDamaged(error: unknown): boolean {
+  try {
+    return error instanceof RunJournalPrefixTruncated || error instanceof RunJournalReplayIncomplete || error instanceof RunJournalRecordMalformed;
+  } catch {
+    return false; // An error that cannot be inspected is none of these, and the caller reports it as it came.
+  }
 }
 
 /** A validation problem without its rendered source frame (the caller holds the source). */

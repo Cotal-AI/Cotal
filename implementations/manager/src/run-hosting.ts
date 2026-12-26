@@ -42,7 +42,7 @@ import { drainAndClose } from "@cotal-ai/core";
  */
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { describeOutcome, stopRunScanOnAbort, withoutFrame } from "./run-hosting-support.js";
+import { describeOutcome, journalDamaged, stopRunScanOnAbort, withoutFrame } from "./run-hosting-support.js";
 import { WorkflowHandoverGate, type WorkflowReleaseOutcome } from "./run-hosting-gate.js";
 import { readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery, type InterruptedRunRecovery, type InterruptedRunRecoveryRead } from "./interrupted-run-recovery.js";
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
@@ -951,8 +951,16 @@ export class RunHosting {
           // Every manager of the space records its runs on this endpoint. The issuing host gives a signerless manager authority only over
           // runs admitted on its own instance, so asking for another manager's run would refuse and end the scan before this one's runs.
           if (this.remote && admission.admission.instanceId !== this.ctx.instanceId) { elsewhere++; continue; }
-          const activation = await this.withOperator({ runId }, async (reader, _kv, takeoverId) =>
-            lastActivation((await replayRunJournal(reader.js, reader.jsm, this.ctx.space, runId, takeoverId)).records), this.stopSignal);
+          // A damaged journal keeps its own run parked and no other. The run stays recorded running, so the next boot tries it again.
+          let activation: RunJournalActivation | undefined;
+          try {
+            activation = await this.withOperator({ runId }, async (reader, _kv, takeoverId) =>
+              lastActivation((await replayRunJournal(reader.js, reader.jsm, this.ctx.space, runId, takeoverId)).records), this.stopSignal);
+          } catch (e) {
+            if (!journalDamaged(e)) throw e;
+            this.ctx.log(`! run ${runId} stays parked, its journal cannot be read: ${rejectionText(e)}`);
+            continue;
+          }
           out.push({ runId, revision: note.revision, epoch: Math.max(status.epoch, activation?.epoch ?? 0) + 1, fencingToken: Math.max(status.fencingToken, activation?.fencingToken ?? 0) + 1, source: program.source, ...(program.file !== undefined ? { file: program.file } : {}), admission });
         }
         return out;
