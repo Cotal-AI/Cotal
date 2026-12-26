@@ -927,6 +927,9 @@ export class PreservedResume {
     await this.parts.connectorInventory.refreshConnectors(connector.name, true);
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) return harness.refusal;
+    // The Claude app replaces its copy of Claude Code when it updates, also while earlier seats of the batch start.
+    prepared.launchOpts.resolvedBinaries = harness.binaries;
+    prepared.launchOpts.resolvedPath = harness.path;
     try {
       return await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries, harness.path) ?? connector;
     } catch (e) {

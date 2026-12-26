@@ -38,7 +38,7 @@ export function AgentApps() {
         <h1 id="apps-title" tabIndex={-1} className="font-display text-title font-bold">Agent apps</h1>
         {check?.state === "failed" || !check ? <Button id="check-apps" size="sm" variant="outline" onClick={() => void app.apps.check()}>Check again</Button> : null}
       </header>
-      <p className="mt-2 max-w-[60ch] text-muted-foreground">Your spaces run agents in these command-line apps. Cotal doesn't use the Claude and ChatGPT desktop apps yet.</p>
+      <p className="mt-2 max-w-[60ch] text-muted-foreground">Your spaces run agents in these command-line apps. If Claude Code isn't installed, Cotal uses the one inside the Claude desktop app. It doesn't use the ChatGPT desktop app yet.</p>
       {check && <Group label="Checking"><Row name="Agent apps" title="Looking at this computer" operation={check} /></Group>}
       {notice && (
         <div className="mt-5 rounded-xl border bg-card px-4 py-3">
@@ -96,7 +96,7 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
         <Mark tone={TONES[tone]!} className="mt-0.5" />
         <div className="min-w-0">
           {finished && <p className="text-foreground">{finished}</p>}
-          {[text, copy, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line}>{line}</p>)}
+          {[text, copy, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line} className="break-words">{line}</p>)}
         </div>
       </div>
     </Row>

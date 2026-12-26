@@ -78,6 +78,21 @@ test("a row says where each app stands and offers the one next step", () => {
   assert.equal(appStatus(app("pi", "missing", { install: { source: "pi.dev", needs: ["npm"] } }), "linux").note, "Install npm first.");
 });
 
+test("a row says when Cotal uses the desktop app's copy, and when it can't tell whether there is one", () => {
+  const unread = "/x/claude-code can't be read (EACCES)", why = "The Claude desktop app may bring it, but /x/claude-code can't be read (EACCES).", unknown = "Cotal can't tell whether it's installed.";
+  for (const [row, tone, text, copy, action] of [
+    [app("claude", "signed-out", { version: "2.1.340", desktopApp: "Claude" }), "warn", "Installed, version 2.1.340, not signed in", "Cotal uses the copy inside the Claude desktop app.", "sign-in"],
+    [app("claude", "missing", { unread }), "warn", unknown, why, "install"],
+    [app("claude", "missing", { unread, install: undefined }), "warn", unknown, why, "download"],
+    [app("claude", "missing", { unread, install: { source: "claude.ai", needs: ["curl"] } }), "warn", unknown, why, undefined],
+    [app("claude", "missing"), "missing", "Not installed", undefined, "install"],
+    [app("claude", "signed-in"), "ready", "Signed in", undefined, undefined],
+  ] as const) {
+    const shown = appStatus(row, "linux");
+    assert.deepEqual([shown.tone, shown.text, shown.copy, shown.action?.kind], [tone, text, copy, action], JSON.stringify(row));
+  }
+});
+
 test("an app whose agents can't start on this system offers nothing, installed or not", () => {
   const jcode = app("jcode", "missing", { title: "Jcode", unmanaged: "never" }), hermes = app("hermes", "missing", { title: "Hermes", unmanaged: "terminal" });
   for (const [row, text] of [[jcode, "Cotal can't run Jcode agents on Windows."], [{ ...jcode, state: "installed", version: "1.11.7" }, "Cotal can't run Jcode agents on Windows."], [hermes, "On Windows, Hermes agents run only in a terminal."]] as [AgentApp, string][])
