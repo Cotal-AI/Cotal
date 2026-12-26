@@ -96,7 +96,7 @@ function Accounts() {
       {accounts.map(account => <Account key={account.idpUrl} account={account} />)}
       {others.map(provider => <Account key={provider} account={{ idpUrl: provider, mode: "none", hostSupport: "", spaces: [] }} />)}
       {!unread && !accounts.length && !others.length && !adding && <Row name="Accounts" title="No account" actions={<Button size="sm" onClick={() => app.signIn(COTAL_CLOUD_IDP)}>Sign in</Button>}>Sign in, and your spaces can run agents on this computer.</Row>}
-      {adding && <Row name="Add account" title="Another Cotal host" below={<HostForm onClose={() => setAdding(false)} />} />}
+      {adding && !unread && <Row name="Add account" title="Another Cotal host" below={<HostForm onClose={() => setAdding(false)} />} />}
     </Group>
   );
 }
@@ -133,7 +133,7 @@ function Account({ account }: { account: ComputerAccount }) {
     ) : undefined;
   return (
     <Row name={host} title={label ?? host} operation={operation} provider={provider} actions={actions} below={below}>
-      {signedIn ? label ? host : "Signed in" : unread ? account.message ?? "Cotal can't check this account right now." : account.mode === "none" ? "Not signed in" : account.message ?? "Sign in again to use its spaces."}
+      {signedIn ? label ? host : "Signed in" : unread ? account.message === unread ? unread : "Cotal can't check this account right now." : account.mode === "none" ? "Not signed in" : account.message ?? "Sign in again to use its spaces."}
       {signedIn && account.message && <span className="block">{account.message}</span>}
     </Row>
   );

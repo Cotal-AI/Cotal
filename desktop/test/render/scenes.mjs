@@ -19,6 +19,8 @@ const installed = [apps[0], ...none.slice(1)];
 const working = { status: { state: "ready", pid: 4242, startedAt: "2026-12-25T08:00:00.000Z", account: account([connected]), managers: [host("acme")], agents, agentTerminal: true }, spaces: catalog, apps };
 const fresh = { status: { agents: [] }, spaces: [], apps: none, refusals: { status: { code: "NOT_RUNNING", message: "No service.", detail: { installed: false } } } };
 const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json, so it can't check the accounts saved on this computer.";
+/** An account that needed a sign-in before that, with the words the service has for it. */
+const lapsed = account([connected], { mode: "sign-in-required", message: "sign in again" });
 const accountsUnread = { ...working, spaces: [], status: { ...working.status, account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [], agents: [] } };
 const silent = (code, detail) => ({ ...working, status: undefined, refusals: { status: { code, message: "The background service did not answer.", detail } } });
 const takeover = { space: "acme", desired: true, observed: "not-requested", provider: SELF, custodyRecovery: { holder: SELF, candidate: "b".repeat(64) } };
@@ -120,9 +122,12 @@ export const scenes = [
     await waitForText("Cotal can't read your saved accounts")(page);
     if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");
   } },
-  { name: "settings-accounts-unread-remembered", native: { ...accountsUnread, status: { ...working.status, account: account([connected], { mode: "sign-in-required", unread: UNREAD }) } }, act: settings, expect: async page => {
+  // The form for another host is open when the file can't be read any more.
+  { name: "settings-accounts-unread-remembered", native: working, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Cotal host sign-in URL").waitFor(), page => page.evaluate(account => window.__status({ account }), { ...lapsed, unread: UNREAD, accounts: [lapsed] })), expect: async page => {
     await waitForText("Cotal can't check this account right now.")(page);
+    await waitForText("Cotal can't read your saved accounts")(page);
     if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");
+    if (await page.locator("main").getByText("sign in again").count()) throw new Error("the account still asks for a sign-in");
   } },
   { name: "settings-login-error", native: { ...working, platform: "win32", presence: { loginError: "An older entry still opens Cotal for everyone on this computer. Remove it as an administrator." } }, act: settings, expect: async page => {
     await waitForText("Remove it as an administrator.")(page);
