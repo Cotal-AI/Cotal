@@ -241,8 +241,8 @@
     {
       "name": "free() does not serve the pure primitives or the event constructors",
       "file": "packages/lang/src/engine/ctx.ts",
-      "find": "    freeNames.set(name, ((_frame, a) => impl(a)) as Callable);",
-      "replace": "    if (name === \"\") freeNames.set(name, ((_frame, a) => impl(a)) as Callable);",
+      "find": "    freeNames.set(name, (async (_frame, a) => impl(a)) as Callable);",
+      "replace": "    if (name === \"\") freeNames.set(name, (async (_frame, a) => impl(a)) as Callable);",
       "expectRed": "free() serves the pure primitives and the event constructors",
       "completionMarker": "ok the step COUNTS differ, which is the declared v2 pin-unit divergence",
       "cell": "free() serves the pure primitives and the event constructors",

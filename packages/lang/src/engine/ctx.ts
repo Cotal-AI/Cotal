@@ -304,9 +304,10 @@ function buildCtx(run: EngineRun): CtxWithSteps {
   // The two pure primitives and the four event constructors are free VALUES, not journalled effects
   // (design §3A). They come from the SAME table the walker declares them from (perform.ts), wrapped
   // into the internal `(frame, args)` convention here so one `free` serves every name: a second copy
-  // of the shapes is a second answer to what a handle or an event descriptor IS on the wire.
+  // of the shapes is a second answer to what a handle or an event descriptor IS on the wire. The
+  // wrapper is async because a scope that is given one of them as its function attaches to the promise.
   for (const [name, impl] of freeConstructors({ runId: run.runId, programHash: run.programHash, startedAt: run.pins.startedAt })) {
-    freeNames.set(name, ((_frame, a) => impl(a)) as Callable);
+    freeNames.set(name, (async (_frame, a) => impl(a)) as Callable);
   }
 
   // ---- the calling-convention adapter, both directions ----------------------------------------
