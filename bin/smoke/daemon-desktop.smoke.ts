@@ -13,7 +13,8 @@ import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { homeCotalDir, recordMesh, spaceSegment } from "@cotal-ai/workspace";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { daemonAnswers, openVerified, readLine } from "../daemon/client.js";
-import { installableApplications, withoutAgentApp } from "../daemon/manager-status.js";
+import { agentAppRows } from "../daemon/command.js";
+import { installableApplications, noAgentAppYet, withoutAgentApp } from "../daemon/manager-status.js";
 import { agentAppFailure } from "../daemon/account-state.js";
 import { unmanagedReason } from "../../implementations/manager/src/connector-inventory.js";
 import { exchangeDesktopRequest, parseDesktopRequest, readDesktopRequest, runDesktopBridge } from "../daemon/desktop.js";
@@ -59,6 +60,11 @@ check("status admits only its closed shape", parseDesktopRequest({ op: "status" 
     && notHere.every(connector => withoutAgentApp(host({ connectors: [down(path), connector] })) && agentAppFailure([connector]) === undefined && names(down(path), connector) === "Claude Code")
     && names(...["jcode", "hermes"].map(agent => down(unmanagedReason(agent, { win32: "never" }, "win32")!, agent))) === "Claude Code, Codex, OpenCode, pi"
     && agentAppFailure([...notHere, down("the manifest is damaged", "(inventory)")]) === "the manifest is damaged");
+  const next = (connectors: unknown[]) => agentAppRows({ ...host({ connectors }), space: "acme" } as unknown as Parameters<typeof agentAppRows>[0], undefined)[0]?.[1].split(", then run")[0];
+  const none = ["claude", "codex", "hermes", "jcode", "opencode", "pi"].map(agent => down(unmanagedReason(agent, { linux: "never" }, "linux")!, agent));
+  check("where none of the known apps can run here, nobody is told to install one by name",
+    JSON.stringify([next(none), noAgentAppYet(installableApplications({ connectors: none } as unknown as Parameters<typeof installableApplications>[0])).split(" and make sure")[0]]) === JSON.stringify(["Install an agent application", "no agent app runs here yet; install one"])
+    && JSON.stringify([next([down(path), none[1]]), noAgentAppYet(["Claude Code", "pi"]).split(" and make sure")[0]]) === JSON.stringify(["Install an agent application (Claude Code)", "no agent app runs here yet; install Claude Code or pi"]));
 }
 {
   const run = { version: "0.231.0", pid: 7, startedAt: "2026-12-25T20:00:00.000Z" }, yes = { confirm: true, agents: ["host:s"] };

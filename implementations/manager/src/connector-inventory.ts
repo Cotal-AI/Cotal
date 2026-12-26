@@ -168,7 +168,7 @@ export class ConnectorInventory {
     }
   }
 
-  applicationEnv(): NodeJS.ProcessEnv {
+  private applicationEnv(): NodeJS.ProcessEnv {
     return this.applicationPath === undefined ? process.env : { ...process.env, PATH: this.applicationPath };
   }
 
@@ -195,7 +195,11 @@ export class ConnectorInventory {
 
   private resolveApplication(name: string, requires: readonly string[], pinned: Readonly<Record<string, string>> | undefined, env: NodeJS.ProcessEnv): ReturnType<typeof resolveHarness> {
     const unmanaged = this.connectorRequirements.get(name)?.unmanaged;
-    if (unmanaged) return { binaries: {}, reason: unmanaged };
+    return unmanaged ? { binaries: {}, reason: unmanaged } : this.findPrograms(name, requires, pinned, env);
+  }
+
+  /** The programs a type needs, on the PATH the last application read gave. */
+  findPrograms(name: string, requires: readonly string[], pinned?: Readonly<Record<string, string>>, env: NodeJS.ProcessEnv = this.applicationEnv()): ReturnType<typeof resolveHarness> {
     const result = resolveHarness(name, requires, pinned, env);
     if (!result.reason || !this.applicationPathFailure) return result;
     // Setup and the terminal's hidden-app hint still read the original harness reason. A PATH that

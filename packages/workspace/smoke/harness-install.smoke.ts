@@ -3,7 +3,7 @@
  *  official connectors' real declarations. */
 import assert from "node:assert/strict";
 import { registry, type Connector } from "@cotal-ai/core";
-import { cacheConnector, checkedHarnessInstall } from "../src/index.js";
+import { cacheConnector, checkedHarnessInstall, unmanagedLimit } from "../src/index.js";
 
 let checks = 0;
 const valid = {
@@ -66,6 +66,8 @@ for (const connector of official) {
 const limits = Object.fromEntries(official.map(connector => [connector.name, cacheConnector(connector).unmanagedOn]));
 assert.deepEqual(limits, { claude: undefined, codex: undefined, hermes: { win32: "terminal" }, jcode: { win32: "never" }, opencode: undefined, pi: undefined }); checks++;
 assert.equal("unmanagedOn" in cacheConnector(base), false); checks++;
+const named = { linux: "never", freebsd: "never" } as Connector["unmanagedOn"];
+assert.deepEqual(["linux", "freebsd", "win32"].map(system => unmanagedLimit({ unmanagedOn: named }, system)), ["never", undefined, undefined], "a system Cotal doesn't name has no limit"); checks++;
 const { platform } = process;
 for (const connector of official) {
   if (!connector.unmanagedOn) continue;

@@ -317,9 +317,9 @@ export function cacheConnector(connector: Connector): CachedConnector {
 }
 
 /** What a connector declares about its agents on `platform`: a Manager never starts them there, or they run only in a terminal. Any value
- *  but these two declares nothing. */
+ *  but these two declares nothing, and neither does a row for a system that Cotal doesn't name. */
 export function unmanagedLimit(connector: Pick<CachedConnector, "unmanagedOn">, platform: string = process.platform): "never" | "terminal" | undefined {
-  const limit = (connector.unmanagedOn as Record<string, unknown> | undefined)?.[platform];
+  const limit = platform === "darwin" || platform === "linux" || platform === "win32" ? connector.unmanagedOn?.[platform] : undefined;
   return limit === "never" || limit === "terminal" ? limit : undefined;
 }
 

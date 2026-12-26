@@ -167,8 +167,9 @@ function managerStartupRows(startup: NonNullable<DaemonStatus["managers"]>[numbe
 }
 /** What puts right that a space can run no agent here: the apps it can run and the setup that looks for them again, or what is wrong
  *  with the ones it has. Setup for the space itself works whichever account lists it. */
-function agentAppRows(manager: NonNullable<DaemonStatus["managers"]>[number], home: string | undefined): [string, string][] {
-  if (withoutAgentApp(manager)) return [["Next", `Install an agent application (${new Intl.ListFormat("en", { type: "disjunction" }).format(installableApplications(manager))}), then run ${codeSpan(daemonCommandCopy("setup", home, [["--space", manager.space]]))} in a terminal that finds it.`]];
+export function agentAppRows(manager: NonNullable<DaemonStatus["managers"]>[number], home: string | undefined): [string, string][] {
+  const apps = new Intl.ListFormat("en", { type: "disjunction" }).format(installableApplications(manager));
+  if (withoutAgentApp(manager)) return [["Next", `Install an agent application${apps ? ` (${apps})` : ""}, then run ${codeSpan(daemonCommandCopy("setup", home, [["--space", manager.space]]))} in a terminal that finds it.`]];
   const failure = manager.state === "answering" ? agentAppFailure(manager.connectors) : undefined;
   return failure ? [["Agent applications", failure]] : [];
 }

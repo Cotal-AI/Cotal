@@ -817,6 +817,8 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
   if (req.op === "agent-app-update" || req.op === "agent-app-remove") {
     if (!mutation) throw new CommandFailure("refused", "UNSUPPORTED", "This agent app operation requires the background service.");
     const app = declared(req.name);
+    // As with an install: nothing here can use the newer copy.
+    if (req.op === "agent-app-update" && unmanagedLimit(app)) throw new CommandFailure("refused", "UNSUPPORTED", `Cotal doesn't update ${app.install?.title ?? app.name} on this operating system`);
     const path = await accountPath();
     let started = false;
     const fresh = await maintainAgentApp(app, req.op === "agent-app-update" ? "update" : "remove", {

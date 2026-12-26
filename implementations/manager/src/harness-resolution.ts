@@ -136,7 +136,8 @@ export class HarnessResolution {
     // The PATH the row's programs were found on travels with them, from the same inventory read.
     const path = inventory.launchPath !== undefined ? { path: inventory.launchPath } : {};
     if (row) return { binaries: row.binaries, ...path };
-    const { binaries, reason, notInstalled } = resolveHarness(connector.name, connector.requires ?? [], undefined, delegated ? inventory.applicationEnv() : process.env);
+    const requires = connector.requires ?? [];
+    const { binaries, reason, notInstalled } = delegated ? inventory.findPrograms(connector.name, requires) : resolveHarness(connector.name, requires);
     if (reason) return { refusal: reason, ...(notInstalled ? { notInstalled } : {}) };
     return delegated ? { binaries, ...path } : {};
   }

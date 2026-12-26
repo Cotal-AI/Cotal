@@ -20,7 +20,8 @@ export function withoutAgentApp(manager: Pick<HostedManager, "state" | "connecto
 
 const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
 
-/** The agent apps that an agent host can run here once they are installed, by the names people know them by. */
+/** The agent apps that an agent host can run here once they are installed, by the names people know them by. Empty where every one that
+ *  Cotal knows is said not to run here. */
 export function installableApplications({ connectors = [] }: Pick<HostedManager, "connectors">): string[] {
   const named = [...new Set(connectors.flatMap(({ agent, reason }) => {
     if (cannotRunHere(reason)) return [];
@@ -31,6 +32,9 @@ export function installableApplications({ connectors = [] }: Pick<HostedManager,
   const notHere = connectors.filter(({ reason }) => cannotRunHere(reason)).map(({ agent }) => APPLICATIONS[agent]);
   return named.length ? named : Object.values(APPLICATIONS).filter(name => !notHere.includes(name));
 }
+
+/** What setup says last on a computer where no agent app runs yet. */
+export const noAgentAppYet = (apps: readonly string[]): string => `no agent app runs here yet; install ${apps.join(" or ") || "one"} and make sure it runs in this terminal, then run the same setup command again`;
 
 export function accessUnconfirmed(local: Live | undefined): boolean {
   return local?.view.state === "starting" && !local.stopping && childIsLive(local.child) && local.accessObservation?.child === local.child && local.accessObservation?.observedAt === local.view.observedAt;

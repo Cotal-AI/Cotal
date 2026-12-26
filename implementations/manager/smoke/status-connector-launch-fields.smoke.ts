@@ -92,15 +92,21 @@ const root = mkdtempSync(join(tmpdir(), "status-connector-launch-fields-"));
   writeFileSync(join(apps, windows ? "limit-probe-app.cmd" : "limit-probe-app"), windows ? "@exit /b 0\r\n" : "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   const limited = connector("limit-probe-path", { requires: ["limit-probe-app"], unmanagedOn: { linux: "never", darwin: "never", win32: "never" } });
   registry.register(limited);
-  const seen: { here?: unknown; away?: ReturnType<HarnessResolution["launchHarness"]> } = {};
+  type Launch = ReturnType<HarnessResolution["launchHarness"]>;
+  const seen: { here?: unknown; away?: Launch; unread?: Launch; absent?: Launch } = {};
+  const resolution = (connectorInventory: ConnectorInventory) => new HarnessResolution({} as ConstructorParameters<typeof HarnessResolution>[0], { installedExtensions: () => false }, { connectorInventory });
   await inspect(false, undefined, (connectorInventory) => {
-    const harness = new HarnessResolution({} as ConstructorParameters<typeof HarnessResolution>[0], { installedExtensions: () => false }, { connectorInventory });
+    const harness = resolution(connectorInventory);
     seen.here = harness.launchHarness(limited);
     seen.away = harness.launchHarness(limited, true);
   }, () => ({ path: apps }));
   const { here, away } = seen;
   check("a runtime that starts the agent on another computer finds its program there, and one here is refused",
     JSON.stringify(here).includes("Cotal can't run limit-probe-path agents") && away !== undefined && !("refusal" in away) && away.binaries?.["limit-probe-app"]?.startsWith(apps) === true && away.path?.split(delimiter).includes(apps) === true, { here, away });
+  await inspect(false, undefined, (inventory) => { seen.unread = resolution(inventory).launchHarness(limited, true); }, () => ({ unavailableReason: "the login shell did not answer" }));
+  await inspect(false, undefined, (inventory) => { seen.absent = resolution(inventory).launchHarness(limited, true); }, () => ({ path: join(root, "empty") }));
+  const { unread, absent } = seen, missing = "limit-probe-path harness needs limit-probe-app on PATH - not found";
+  check("a PATH that couldn't be read is no evidence that the program is absent", JSON.stringify([unread, absent]) === JSON.stringify([{ refusal: `${missing}; the login shell did not answer` }, { refusal: missing, notInstalled: true }]), { unread, absent });
 }
 
 const oldConfig = process.env.XDG_CONFIG_HOME;
