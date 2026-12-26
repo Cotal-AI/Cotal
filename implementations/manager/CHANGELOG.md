@@ -1,5 +1,23 @@
 # @cotal-ai/manager
 
+## 0.237.0
+
+### Patch Changes
+
+- 91197f6: `cotal spawn` in a terminal now runs the Claude Code inside the Claude desktop app, or the Codex inside the ChatGPT desktop app, when no command is installed. `cotal up -f` starts such agents too, and `cotal status` counts the program as there. An installed command always comes first. On Windows, the ChatGPT app isn't used.
+- 4758407: When an agent can't take a `once` task because its startup did not show channels on, the error now says that the agent does not keep running. The `role` parameter of `cotal_spawn` says which roles you can hand on.
+- dcdffee: A Manager that takes back the agents of an earlier Manager now stops an agent whose sign-in service answers that it is revoked, retired, superseded or unknown. It kept such an agent running and asked again about it, at most once an hour. The agent's record stays until its exit is proved, so a failed stop is tried again.
+- Updated dependencies [e7b2833]
+- Updated dependencies [fbc869c]
+- Updated dependencies [91197f6]
+- Updated dependencies [d2c72bd]
+- Updated dependencies [760c568]
+- Updated dependencies [e910333]
+- Updated dependencies [039c4e5]
+  - @cotal-ai/core@0.237.0
+  - @cotal-ai/workspace@0.237.0
+  - @cotal-ai/seat@0.237.0
+
 ## 0.236.1
 
 ### Patch Changes
