@@ -41,6 +41,11 @@ for (const changed of [
 ]) await assert.rejects(pendingEnrollment({ ...args, authority: changed }), /earlier enrollment with different launch authority/);
 assert.equal(await store.get(first.key), await workspaceSecretStore(root).get(first.key));
 
+// A label grants nothing, and another release may label the same start differently. Such an enrollment is
+// replayed as it was sent, because the host holds its request id to the same request.
+const relabelled = await pendingEnrollment({ ...args, input: { ...input, target: { ...target, label: "other" } }, authority: { ...authority, target: { ...target, label: "other" } } });
+assert.deepEqual(request(relabelled), request(first));
+
 // Another instance and another space cannot acquire this instance's token.
 const otherInstance = await pendingEnrollment({ ...args, instanceId: mintLifecycleUid() });
 const otherSpace = await pendingEnrollment({ ...args, space: "other-space" });

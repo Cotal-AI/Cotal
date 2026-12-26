@@ -674,6 +674,7 @@
     "smoke:static-helper-control": "tsx implementations/manager/smoke/static-helper-control.smoke.ts",
     "smoke:spawn-grant-bound": "tsx implementations/manager/smoke/spawn-grant-bound.smoke.ts",
     "smoke:spawn-grant-door": "tsx implementations/manager/smoke/spawn-grant-door.smoke.ts",
+    "smoke:agent-file-label": "tsx implementations/manager/smoke/agent-file-label.smoke.ts",
     "smoke:spawn-inline-persona": "tsx implementations/manager/smoke/spawn-inline-persona.smoke.ts",
     "smoke:persona-definer-bound": "tsx implementations/manager/smoke/persona-definer-bound.smoke.ts",
     "smoke:manager-plugin-mode": "tsx implementations/manager/smoke/manager-plugin-mode.smoke.ts",

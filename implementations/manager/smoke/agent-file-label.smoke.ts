@@ -1,0 +1,44 @@
+/**
+ * An agent started from a file is listed by its name. The manager and its start are the shipped ones; the host
+ * only records the enrollment it is sent and refuses it. Run with: pnpm smoke:agent-file-label
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { EpEnvelopeError, mintLifecycleUid, principalKey, registry, type Connector } from "@cotal-ai/core";
+import { Manager } from "../src/manager.js";
+
+const root = mkdtempSync(join(tmpdir(), "agent-file-label-")), agents = join(root, ".cotal", "agents"), outside = join(root, "elsewhere");
+for (const dir of [agents, outside]) mkdirSync(dir, { recursive: true });
+const persona = (path: string, name: string) => writeFileSync(path, `---\nname: ${name}\nsubscribe: [general]\nallowSubscribe: [general]\n---\nbody\n`);
+persona(join(outside, "notes.md"), "ada");
+persona(join(agents, "critic.md"), "socrates");
+
+const connector: Connector = { kind: "connector", name: "label-smoke", requires: ["node"], buildLaunch: () => ({ command: "true", args: [], env: {} }) };
+registry.register(connector);
+registry.register({ kind: "auth-provider", name: "label-smoke", agentBearerCommand: "bearer" } as never);
+const owner = "u_smokeownersmokeownersmokeo";
+type Sent = { target: { actor: string; label?: string }; requestId?: string };
+const sent: Sent[] = [];
+const manager = new Manager({ space: "labels", runtime: "pty", workspaceRoot: root });
+const inner = manager as unknown as { userMode: boolean; managerInstanceId: string; ep: unknown; runtime: unknown; config: { remoteAuthority?: unknown } };
+Object.assign(inner, { userMode: true, managerInstanceId: mintLifecycleUid(),
+  runtime: { kind: "pty", supportsWorkClosure: true, spawn: () => { throw new Error("no seat may start"); } },
+  ep: { ref: () => ({ id: `${owner}.manager` }), on: () => {}, off: () => {}, waitForPresenceSnapshot: async () => {}, getRoster: () => [] } });
+inner.config.remoteAuthority = { owner, lifecycleUid: mintLifecycleUid(), enrollManagedAgent: async (request: Sent) => { sent.push(structuredClone(request)); throw new EpEnvelopeError("unavailable", "the smoke host enrolls nobody", undefined, "not-executed"); } };
+const start = (name: string, config?: string) => manager.startAgent({ name, agent: "label-smoke", events: false, ...(config ? { config } : {}) }, principalKey(owner, "cli").key);
+
+let cells = 0, failed = 0;
+const check = (name: string, ok: boolean, detail: unknown) => { cells++; console.log(`  ${ok ? "✓" : "✗ FAIL:"} ${name}${ok ? "" : ` ${JSON.stringify(detail)}`}`); if (!ok) failed++; };
+try {
+  const file = join(outside, "notes.md");
+  const byPath = await start(file, file);
+  assert.equal(sent.length, 1, JSON.stringify(byPath));
+  check("an agent started from a file is enrolled under its name", sent[0]!.target.actor === "ada" && sent[0]!.target.label === "ada", sent[0]);
+  check("and the enrollment names the agent only", !/elsewhere|notes/.test(JSON.stringify(sent[0])), sent[0]);
+  await start("critic");
+  check("an agent started from the catalog keeps the persona's name as its label", sent[1]?.target.actor === "socrates" && sent[1].target.label === "critic", sent[1]);
+} finally { rmSync(root, { recursive: true, force: true }); }
+console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells - failed} failed=${failed}`);
+process.exit(failed ? 1 : 0);

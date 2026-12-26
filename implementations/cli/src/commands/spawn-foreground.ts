@@ -1,5 +1,6 @@
 import { rmSync } from "node:fs";
 import {
+  agentEnrollmentLabel,
   AgentGrantConflictError,
   deprovisionAgent,
   firstFreeName,
@@ -322,7 +323,7 @@ export async function provisionUserForeground(
       ...(opts.eventPayloads === false ? { eventPayloads: false as const } : {}),
       role: opts.role,
       parent: `${owner}.cli`,
-      label: ref,
+      label: agentEnrollmentLabel(ref, name),
       lifecycleUid: opts.lifecycleUid,
       fresh: true,
       // A foreground launch has no manager; its row says so.
