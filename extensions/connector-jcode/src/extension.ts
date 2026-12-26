@@ -43,6 +43,8 @@ const HOST_ARGS = FROM_BUILD ? [HOST_ENTRY] : ["--import", import.meta.resolve("
 
 export { listJcodeModels } from "./model-catalog.js";
 
+const ON_WINDOWS = "jcode connector is not supported on Windows — Jcode's released Harness API bridge is a Unix-socket surface";
+
 /**
  * Jcode's stable Harness API is the supported integration seam: the host creates one private
  * `JcodeClient.launch()` instance and drives its one session. The managed JCODE_HOME also contains
@@ -60,9 +62,10 @@ export const jcodeConnector: Connector = {
     installers: {
       darwin: { script: "https://jcode.sh/install", shell: "bash", binDir: "~/.local/bin" },
       linux: { script: "https://jcode.sh/install", shell: "bash", binDir: "~/.local/bin" },
-      win32: { script: "https://jcode.sh/install.ps1", binDir: "%LOCALAPPDATA%\\jcode\\bin" },
     },
   },
+  unmanagedOn: { win32: "never" },
+  launchUnavailable: () => process.platform === "win32" ? ON_WINDOWS : undefined,
   // Jcode may download model material, bring up its MCP bridge, then run a provider-backed
   // cotal_orientation turn before it joins. A generic 30s presence window is therefore not a
   // verdict for this connector; keep the manager's wait bounded but long enough for that required
@@ -97,8 +100,7 @@ export const jcodeConnector: Connector = {
 
   supportsLaunchValidation: true,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
-    if (process.platform === "win32")
-      throw new Error("jcode connector is not supported on Windows — Jcode's released Harness API bridge is a Unix-socket surface");
+    if (process.platform === "win32") throw new Error(ON_WINDOWS);
     // buildLaunch spawns process.execPath on dist/host.js (lines 38-41, 204-205), which links node:sqlite.
     assertJcodeNode();
     if (opts.continueSession)

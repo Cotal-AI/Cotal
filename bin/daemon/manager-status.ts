@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { agentAppFailure, SPACE_ACCESS_UNCONFIRMED } from "./account-state.js";
+import { agentAppFailure, cannotRunHere, SPACE_ACCESS_UNCONFIRMED } from "./account-state.js";
 import { hasDeferredWindowsManagerStart } from "./generation.js";
 import type { Live } from "./manager.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
@@ -19,16 +19,25 @@ export function withoutAgentApp(manager: Pick<HostedManager, "state" | "connecto
 }
 
 const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
+// An extension names its own agent, so a name such as "constructor" must not find what every object has.
+const applicationName = (agent: string): string | undefined => Object.hasOwn(APPLICATIONS, agent) ? APPLICATIONS[agent] : undefined;
 
-/** The agent apps that an agent host can run here once they are installed, by the names people know them by. */
+/** The agent apps that an agent host can run here once they are installed, by the names people know them by. Empty where every one that
+ *  Cotal knows is said not to run here. */
 export function installableApplications({ connectors = [] }: Pick<HostedManager, "connectors">): string[] {
   const named = [...new Set(connectors.flatMap(({ agent, reason }) => {
-    if (APPLICATIONS[agent]) return [APPLICATIONS[agent]!];
+    if (cannotRunHere(reason)) return [];
+    const known = applicationName(agent);
+    if (known) return [known];
     const missing = / harness needs (.+) on PATH/.exec(reason ?? "");
     return missing ? missing[1]!.split(", ") : agent === "(inventory)" ? [] : [agent];
   }))];
-  return named.length ? named : Object.values(APPLICATIONS);
+  const notHere = connectors.filter(({ reason }) => cannotRunHere(reason)).map(({ agent }) => applicationName(agent));
+  return named.length ? named : Object.values(APPLICATIONS).filter(name => !notHere.includes(name));
 }
+
+/** What setup says last on a computer where no agent app runs yet. */
+export const noAgentAppYet = (apps: readonly string[]): string => `no agent app runs here yet; install ${apps.join(" or ") || "one"} and make sure it runs in this terminal, then run the same setup command again`;
 
 export function accessUnconfirmed(local: Live | undefined): boolean {
   return local?.view.state === "starting" && !local.stopping && childIsLive(local.child) && local.accessObservation?.child === local.child && local.accessObservation?.observedAt === local.view.observedAt;

@@ -75,6 +75,9 @@ export interface CachedConnector {
   /** How a person installs what `requires` names, from its maker. Absent when the connector declares
    *  none, and in a manifest written before this was cached: no app offers an install on a guess. */
   readonly install?: HarnessInstall;
+  /** The systems on which a Manager can't start this type. Absent when there is none, and in a manifest written before this was cached:
+   *  the launch then refuses by itself. */
+  readonly unmanagedOn?: Connector["unmanagedOn"];
 }
 
 export interface InstalledExtension {
@@ -309,7 +312,15 @@ export function cacheConnector(connector: Connector): CachedConnector {
     reasoningEvents: connector.supportsReasoningEvents === true,
     setup: connector.setup ? { kind: connector.setup.kind, name: connector.setup.name } : null,
     ...(connector.install === undefined ? {} : { install: checkedHarnessInstall(connector.name, connector.requires ?? [], connector.install) }),
+    ...(connector.unmanagedOn === undefined ? {} : { unmanagedOn: { ...connector.unmanagedOn } }),
   };
+}
+
+/** What a connector declares about its agents on `platform`: a Manager never starts them there, or they run only in a terminal. Any value
+ *  but these two declares nothing, and neither does a row for a system that Cotal doesn't name. */
+export function unmanagedLimit(connector: Pick<CachedConnector, "unmanagedOn">, platform: string = process.platform): "never" | "terminal" | undefined {
+  const limit = platform === "darwin" || platform === "linux" || platform === "win32" ? connector.unmanagedOn?.[platform] : undefined;
+  return limit === "never" || limit === "terminal" ? limit : undefined;
 }
 
 /** True when an entry's connector metadata predates what `cacheConnector` records now: an advertised

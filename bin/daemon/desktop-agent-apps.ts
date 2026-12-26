@@ -9,10 +9,10 @@ import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
-import { registry, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
+import { registry, type Connector, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
 import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
-import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
+import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, unmanagedLimit, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
 import { installedVersion, statusReading } from "./agent-app-status.js";
 import { maintainAgentApp, recordAgentAppInstall } from "./agent-app-maintenance.js";
 import { withPathChange } from "./agent-app-admission.js";
@@ -39,6 +39,8 @@ export interface AgentApp {
   readonly pendingCodexUpdate?: string;
   /** Required executables this account's PATH does not find. */
   readonly missing?: readonly string[];
+  /** No agent of this kind can start in a space on this system: never, or only in a terminal that the person starts it in. */
+  readonly unmanaged?: "never" | "terminal";
   /** The maker's installer for this system: where it downloads from, and the executables it needs
    *  that PATH does not find yet. */
   readonly install?: { readonly source: string; readonly needs?: readonly string[] };
@@ -51,7 +53,7 @@ export interface AgentApp {
   readonly chats?: { readonly title: string; readonly explain?: string; readonly rows?: readonly ConnectorStatusRow[]; readonly setup?: true };
 }
 
-interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall; readonly setup?: ExtensionRef | null }
+interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall; readonly unmanagedOn?: Connector["unmanagedOn"]; readonly setup?: ExtensionRef | null }
 type Emit = (line: string) => void;
 type ApprovalOutput = { url: (line: string) => string | undefined; local: boolean };
 const installerTimeoutMs = 15 * 60_000;
@@ -73,22 +75,28 @@ function systemRoot(): string | undefined {
 
 const system = process.platform === "darwin" || process.platform === "linux" || process.platform === "win32" ? process.platform : undefined;
 
+/** The maker's installer for this system, for an app whose agents can start in a space here. */
+const installerHere = (app: Declared): HarnessInstaller | undefined => system && !unmanagedLimit(app) ? app.install?.installers[system] : undefined;
+
 /** Every installed connector that runs an external harness, with its checked install declaration. The list on disk is renewed when
- *  a space connects. One written before it recorded installers has none, so Cotal's own connectors then take the installer that
- *  this version ships. */
+ *  a space connects. Until then an older version wrote it, so for Cotal's own connectors this version's list says where their agents
+ *  can't start, and gives the installer that is missing from the one on disk. */
 function declaredApps(): readonly Declared[] {
   if (!existsSync(extensionsManifestPath())) return shippedInstallers()?.apps ?? [];
   const apps = recordedApps();
-  const unrecorded = (app: Declared) => !app.install && Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg;
-  if (!apps.some(unrecorded)) return apps;
+  const official = (app: Declared) => Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg;
+  if (!apps.some(official)) return apps;
   const shipped = shippedInstallers()?.apps ?? [];
-  return apps.map(app => unrecorded(app) ? { ...app, install: shipped.find(({ name, pkg }) => name === app.name && pkg === app.pkg)?.install } : app);
+  return apps.map(app => {
+    const ours = official(app) ? shipped.find(({ name, pkg }) => name === app.name && pkg === app.pkg) : undefined;
+    return ours ? { ...app, install: app.install ?? ours.install, unmanagedOn: ours.unmanagedOn } : app;
+  });
 }
 
 function recordedApps(): readonly Declared[] {
   return loadExtensionsManifest().extensions.flatMap(ext => extensionConnectors(ext).map(connector => ({ connector, pkg: ext.pkg })))
     .filter(({ connector }) => connector.requires.length > 0)
-    .map(({ connector, pkg }) => ({ name: connector.name, pkg, requires: connector.requires, ...(connector.setup ? { setup: connector.setup } : {}), ...(connector.install === undefined ? {} : { install: checkedHarnessInstall(connector.name, connector.requires, connector.install) }) }));
+    .map(({ connector, pkg }) => ({ name: connector.name, pkg, requires: connector.requires, ...(connector.setup ? { setup: connector.setup } : {}), ...(connector.unmanagedOn ? { unmanagedOn: connector.unmanagedOn } : {}), ...(connector.install === undefined ? {} : { install: checkedHarnessInstall(connector.name, connector.requires, connector.install) }) }));
 }
 
 function declared(name: string): Declared {
@@ -269,11 +277,13 @@ async function row(app: Declared, path: string, verifiedCodexVersion?: string): 
   const env = { ...process.env, PATH: path };
   const selected = codexSelection(app, app.requires[0]!);
   const missing = app.requires.filter(command => !resolveOnPath(desktopAppBinary(app, command), env));
-  const installer = system ? app.install?.installers[system] : undefined;
+  const installer = installerHere(app);
   const pending = !selected?.updated && canReplaceCodex(app, installer) && win32.isAbsolute(process.env.LOCALAPPDATA ?? "")
     ? pendingCodexReplacement(folder(installer.binDir)) : undefined;
   const needs = installer?.needs?.filter(command => !resolveOnPath(command, env));
+  const unmanaged = unmanagedLimit(app);
   const base = {
+    ...(unmanaged ? { unmanaged } : {}),
     name: app.name, title: app.install?.title ?? app.name, ...(app.install ? { maker: app.install.maker } : {}),
     ...(selected?.updated ? { selectedByUpdate: true as const } : {}),
     ...(pending ? { pendingCodexUpdate: pending.folder } : {}),
@@ -549,10 +559,10 @@ async function addToAccountPath(dir: string): Promise<string> {
 /** Install one application with its maker's installer, then make sure this account's PATH finds it. */
 async function installAgentApp(app: Declared, download: Emit, { emit, replace, signal, paths }: { emit?: Emit; replace?: true; signal?: AbortSignal; paths?: DaemonPaths } = {}) {
   const { name } = app;
-  const installer = system ? app.install?.installers[system] : undefined;
+  const installer = installerHere(app);
   const canReplace = canReplaceCodex(app, installer);
   if (replace && !canReplace) throw codexReplacementFailure("This installation of Cotal cannot replace the older Codex. Choose Check again.", "", "check-again");
-  if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
+  if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `Cotal doesn't install ${app.install?.title ?? name} on this operating system`);
   if (canReplace) {
     const dir = folder(installer.binDir);
     const alternate = ownedAlternateWindowsCodexFolder();
@@ -796,7 +806,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     const declared = declaredApps();
     const path = await accountPath();
     const apps = await Promise.all(declared.map(app => row(app, path)));
-    const dirs = declared.flatMap((app, i) => apps[i]!.state === "missing" ? [] : serviceAppDirs(app, path));
+    const dirs = declared.flatMap((app, i) => apps[i]!.state === "missing" || apps[i]!.unmanaged ? [] : serviceAppDirs(app, path));
     return { apps, management, serviceAppPickup: true, ...servicePickup(dirs) };
   }
   if (req.op === "agent-app-sign-in") return { app: req.elsewhere
@@ -807,6 +817,8 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
   if (req.op === "agent-app-update" || req.op === "agent-app-remove") {
     if (!mutation) throw new CommandFailure("refused", "UNSUPPORTED", "This agent app operation requires the background service.");
     const app = declared(req.name);
+    // As with an install: nothing here can use the newer copy.
+    if (req.op === "agent-app-update" && unmanagedLimit(app)) throw new CommandFailure("refused", "UNSUPPORTED", `Cotal doesn't update ${app.install?.title ?? app.name} on this operating system`);
     const path = await accountPath();
     let started = false;
     const fresh = await maintainAgentApp(app, req.op === "agent-app-update" ? "update" : "remove", {
