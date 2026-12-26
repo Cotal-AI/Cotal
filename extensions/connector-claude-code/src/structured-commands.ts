@@ -1,13 +1,13 @@
 import { AGENT_CONTRACTS, AGENT_MODEL_CHOICE_VARIANTS_MAX, type CommandEntry, type FixedOptions, type ModelChoice, type SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, OptionRefused, type AgentUsage, type OptionDispatcher, type OptionValue } from "@cotal-ai/connector-core";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
-import { PERMISSION_MODE_ID, STRUCTURED_PERMISSION_MODES, readMode, type ClaudePermissionMode } from "./structured-launch.js";
+import { FULL_ACCESS_MODE, PERMISSION_MODE_ID, STRUCTURED_PERMISSION_MODES, readMode, type ClaudePermissionMode } from "./structured-launch.js";
 import { ClaudeControlRefused, record } from "./structured-transport.js";
 import type { AskClaude } from "./claude-initialize.js";
 
 // Only the named operations the structured dispatcher implements, never arbitrary slash input.
 const NATIVE_COMMANDS = new Set(["compact", "context", "cost", "reload-plugins", "usage"]);
-const MODE_NAMES: Readonly<Record<ClaudePermissionMode, string>> = { default: "Default", acceptEdits: "Accept edits", auto: "Auto", plan: "Plan" };
+const MODE_NAMES: Readonly<Record<ClaudePermissionMode, string>> = { default: "Default", acceptEdits: "Accept edits", auto: "Auto", plan: "Plan", [FULL_ACCESS_MODE]: "Full access" };
 
 export function structuredCommands(value: unknown): CommandEntry[] {
   if (!Array.isArray(value)) return [];
@@ -21,6 +21,8 @@ export function structuredCommands(value: unknown): CommandEntry[] {
   }
   return entries;
 }
+
+const LOCKED = "The launcher fixed this seat's permission mode.";
 
 export class StructuredOptions implements OptionDispatcher {
   private changed?: () => void;
@@ -47,24 +49,34 @@ export class StructuredOptions implements OptionDispatcher {
     return this.observe(reply?.current_permission_mode);
   }
 
+  /** The modes to choose from while Claude Code is in `mode`. A single one is locked. Full access is only
+   *  among them while the seat is in it: a seat that left it cannot go back. */
+  private choices(mode: ClaudePermissionMode): ClaudePermissionMode[] {
+    const allowed = this.fixed?.[PERMISSION_MODE_ID] ?? [mode];
+    return [...STRUCTURED_PERMISSION_MODES.filter((value) => allowed.includes(value)), ...(mode === FULL_ACCESS_MODE ? [mode] : [])];
+  }
+
   async options() {
     const mode = await this.permissionMode();
     if (!mode) return { supported: false as const };
-    const allowed = this.fixed?.[PERMISSION_MODE_ID] ?? [mode];
+    const choices = this.choices(mode);
     return { supported: true as const, options: [{
       id: PERMISSION_MODE_ID, type: "select" as const, name: "Permission mode", value: mode, applies: "now" as const,
-      choices: STRUCTURED_PERMISSION_MODES.filter((value) => allowed.includes(value)).map((value) => ({ value, name: MODE_NAMES[value] })),
-      ...(allowed.length <= 1 ? { locked: "The launcher fixed this seat's permission mode." } : {}),
+      choices: choices.map((value) => ({ value, name: MODE_NAMES[value] })),
+      ...(choices.length <= 1 ? { locked: LOCKED } : {}),
     }] };
   }
 
   async setOption(id: string, value: OptionValue): Promise<void> {
     if (id !== PERMISSION_MODE_ID) throw new OptionRefused("Claude Code does not serve that option.", "not-found");
     const mode = readMode(value);
+    if (mode === FULL_ACCESS_MODE) throw new OptionRefused("Claude Code only gets Full access when the agent starts.");
     if (!mode || !this.fixed?.[PERMISSION_MODE_ID]?.includes(mode)) {
       throw new OptionRefused("The launch does not allow that Claude Code permission mode.");
     }
-    if (!await this.permissionMode()) throw new OptionRefused("Claude Code does not say which permission mode it is in, so it was not changed.", "unavailable");
+    const now = await this.permissionMode();
+    if (!now) throw new OptionRefused("Claude Code does not say which permission mode it is in, so it was not changed.", "unavailable");
+    if (this.choices(now).length <= 1) throw new OptionRefused(LOCKED);
     try { await this.ask({ subtype: "set_permission_mode", mode }); }
     catch (error) {
       if (error instanceof ClaudeControlRefused) throw new OptionRefused("Claude Code refused the permission mode.");

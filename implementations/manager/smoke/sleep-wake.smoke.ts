@@ -24,6 +24,8 @@
  *    notice + queued DM.
  *  - Cell 18: Sleep a seat that spawned a child refuses `LIFECYCLE_BLOCKED` without ending the child;
  *    stop the child and sleep the parent -> succeeds.
+ *  - Cell 22: An agent that needs Full access, started by a parent that keeps running: a person's wake
+ *    and one nobody asks for refuse until this computer allows it, and the parent's own wake goes ahead.
  *  - Cell 19: Sleep a Pi seat on an open mesh refuses `UNSUPPORTED` before any effect.
  *  - Cell 20: Static auth: sleep, expire seat credential while Manager is stopped, start Manager,
  *    wake -> Manager renews seat credential before probe and wakes cleanly.
@@ -79,6 +81,7 @@ import {
   staticSlotKey,
   type AgentHandle,
   type Connector,
+  type EpCaller,
   type LaunchSpec,
   type LifecycleStateTransport,
   type Presence,
@@ -97,6 +100,7 @@ import {
   readUpdateRecovery,
   retainConnectorConfig,
   saveSpaceAuth,
+  setFullAccess,
   workspaceSecretStore,
   writeUpdateRecovery,
 } from "@cotal-ai/workspace";
@@ -1630,6 +1634,55 @@ function writePersona(workspaceRoot: string, name: string, extraFrontmatter = ""
   );
 }
 
+/** Full access is decided at every wake, by who asks for that wake. `parentName` started the agent and
+ *  still runs, which says nothing about a wake that somebody else asks for. */
+async function checkFullAccessWake(manager: Manager, peer: CotalEndpoint, provider: LocalPiProvider, parentName: string, name: string): Promise<void> {
+  const agents = (manager as unknown as { agents: Map<string, { id: string; lifecycleUid: string; issued?: { generation: string }; handle: AgentHandle }> }).agents;
+  const parent = agents.get(parentName)!;
+  const parentCaller = { owner: DEV_OWNER, actor: parent.id, uid: parent.lifecycleUid, generation: parent.issued!.generation } as EpCaller;
+  const person: EpCaller = { owner: DEV_OWNER, actor: newIdentity().id, uid: mintLifecycleUid() };
+  const asks = (epCaller: EpCaller, admin: boolean) => ({ caller: principalKey(epCaller.owner, epCaller.actor).key, admin, epCaller });
+  const idle = () => until(() => peer.getRoster().find((p) => p.card.name === name && p.status === "idle"), 25_000);
+  const pi = registry.resolve<Connector>("connector", "pi"), buildLaunch = pi.buildLaunch, given: unknown[] = [];
+  try {
+    pi.needsFullAccess = () => true;
+    pi.buildLaunch = (opts) => { if (!opts.validateOnly) given.push(opts.fullAccess); return buildLaunch.call(pi, opts); };
+    const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false }, principalKey(DEV_OWNER, parent.id).key, undefined, parentCaller);
+    check("Cell 22a: while nobody decided, an agent of this computer starts one with Full access", started.ok && given.join() === "true", { started, given });
+    await idle();
+    const turns = provider.turns.length;
+    await sendPeerDm(peer, name, "Persist this session before sleep");
+    await until(() => provider.turns.slice(turns).find((t) => t.allText.includes("Persist this session before sleep")), 25_000);
+    await idle();
+    const slept = await manager.sleep(name);
+    assert.equal(slept.ok, true, JSON.stringify(slept));
+
+    const refused = async (label: string, reason: RegExp, caller?: ReturnType<typeof asks>): Promise<void> => {
+      const before = given.length, reply = await manager.wake(name, caller);
+      check(`${label}, and starts nothing`, !reply.ok && reason.test(String(reply.error)) && given.length === before && !agents.has(name) && parent.handle.status() === "running", { reply, given });
+    };
+    await refused("Cell 22b: a person's wake is refused while the parent that started it runs", /Nobody has allowed Full access/, asks(person, true));
+    await refused("Cell 22c: so is a wake that nobody asks for", /Nobody has allowed Full access/);
+    const byParent = await manager.wake(name, asks(parentCaller, false));
+    check("Cell 22d: the parent's own wake goes ahead", byParent.ok && given.join() === "true,true", { byParent, given });
+    await idle();
+    const again = await manager.sleep(name);
+    assert.equal(again.ok, true, JSON.stringify(again));
+
+    setFullAccess("never");
+    await refused("Cell 22e: Never also refuses the parent's wake", /set to Never/, asks(parentCaller, false));
+    setFullAccess("allowed");
+    const byPerson = await manager.wake(name, asks(person, true));
+    check("Cell 22f: once this computer allows it, a person's wake goes ahead", byPerson.ok && given.join() === "true,true,true", { byPerson, given });
+  } finally {
+    setFullAccess("undecided");
+    delete pi.needsFullAccess;
+    pi.buildLaunch = buildLaunch;
+    await manager["opStop"]({ name, graceful: true }, "operator", true);
+    await until(() => !agents.has(name), 15_000);
+  }
+}
+
 async function wakeCrashHost(): Promise<void> {
   const [workspaceRoot, space, servers, custodyRoot] = process.argv.slice(2);
   const manager = new Manager({ workspaceRoot: workspaceRoot!, space: space!, servers, runtime: "pty" });
@@ -1710,7 +1763,7 @@ try {
   const staticBroker = await bootBroker(staticAuth);
   const staticWs = realpathSync(mkdtempSync(join(scratch, "ws-static-")));
   saveSpaceAuth(authDir(staticWs), staticAuth);
-  for (const alias of ["sleeper-a", "claude-seat", "parent-seat", "child-seat", "stopper-seat", "fresh-seat", "cap-seat", "blocker-seat", "expired-cred-seat", "timeout-seat", "timeout-exit-seat", "timeout-despawn-seat", "crash-seat", "fail-start-seat", "ambiguous-seat"]) {
+  for (const alias of ["sleeper-a", "claude-seat", "parent-seat", "child-seat", "full-seat", "stopper-seat", "fresh-seat", "cap-seat", "blocker-seat", "expired-cred-seat", "timeout-seat", "timeout-exit-seat", "timeout-despawn-seat", "crash-seat", "fail-start-seat", "ambiguous-seat"]) {
     writePersona(staticWs, alias, alias === "parent-seat" ? "capabilities: [spawn]\n" : "");
   }
   writeFileSync(
@@ -2080,6 +2133,8 @@ try {
     const stopChild = await ask("stop", { name: "child-seat", graceful: true });
     check("Cell 18d: Stopping child-seat succeeds", stopChild.ok, stopChild);
     await until(() => !(mgr as unknown as { agents: Map<string, unknown> }).agents.has("child-seat"), 15_000);
+
+    await checkFullAccessWake(mgr, peerA, provider, "parent-seat", "full-seat");
 
     const parentSleepOk = await mgr.sleep("parent-seat");
     check("Cell 18e: After child stops, parent-seat sleeps cleanly", parentSleepOk?.ok === true, parentSleepOk);
@@ -2975,7 +3030,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 125;
+const EXPECTED_CHECKS = 131;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
