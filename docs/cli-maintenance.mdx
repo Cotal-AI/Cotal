@@ -327,9 +327,9 @@ stop or `--with-agents` would request. In-process PTYs without a release hook st
 releasable seats lose manager custody. A released seat that is still running keeps running and is
 recorded; the next manager started on that workspace adopts it, or retires it once its runtime
 proves the seat gone. When the service answers that the agent's lifecycle is revoked, retired, superseded or unknown, the
-Manager stops the seat. Once the seat's exit is proved, it asks the service to retire the agent and removes
-the seat's record. When the stop fails, the exit is not proved in time or the service refuses to prepare the
-retirement, the record stays and the Manager tries again. While the service answers that check with an HTTP refusal such as 403, the Manager leaves the
+Manager stops the seat. Once the seat's exit is proved, it removes the seat's record and asks the service once
+to retire the agent. When the stop fails or the exit is not proved in time, the record stays and the Manager
+tries again. While the service answers that check with an HTTP refusal such as 403, the Manager leaves the
 process and record in place and checks again at longer intervals, eventually once an hour. A rate limit
 pauses checks for all released seats. Preservation or pending resume uses the native retained-state
 policy instead. None of these labels confirms seat exit, authority retirement or cleanup. From

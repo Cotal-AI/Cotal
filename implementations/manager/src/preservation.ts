@@ -1085,24 +1085,25 @@ export class Preservation {
     return "done";
   }
 
-  /** Stop a seat whose lifecycle the service refused for good, then ask the service to retire it. The seat is
-   *  never listed as an agent of this Manager. Until its exit is proved and the service has accepted the
-   *  cleanup, both of its records stay, so the next check finds the same seat again. */
+  /** Stop a seat whose lifecycle the service refused for good. It is never listed as an agent of this Manager.
+   *  Until its exit is proved both of its records stay, so the next check finds the same seat again. After that
+   *  they go, and the service is asked once to retire a lifecycle it has already called over. */
   private async endRefusedSeat(a: ManagedAgent): Promise<ReleasedAdoptionOutcome> {
+    const unstopped = this.stopHandle(a, true, { kind: "stopped-shutdown" });
     try {
-      const unstopped = this.stopHandle(a, true, { kind: "stopped-shutdown" });
       if (unstopped !== undefined) throw new Error(unstopped);
       await this.awaitHandleExit(a.handle);
-      this.logSeatReaped(a, { kind: "stopped-shutdown" });
-      await this.deprovision(this.parts.seatStop.teardownTarget(a));
     } catch (e) {
       a.handle.release?.();
-      console.error(`! ${a.name}: the refused seat was not ended (${rejectionText(e)}); its record stays and the Manager tries again`);
+      console.error(`! ${a.name}: the refused seat's exit is not proved (${rejectionText(e)}); its record stays and the Manager tries again`);
       return "retry";
     }
     this.dropSeatRecord(a);
+    this.logSeatReaped(a, { kind: "stopped-shutdown" });
     if (a.launch.source.kind === "inline") this.dropInlineSnapshot(a.name, a.lifecycleUid);
     removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
+    await this.deprovision(this.parts.seatStop.teardownTarget(a)).catch((e) =>
+      console.error(`! ${a.name}: the refused seat ended, but the cleanup of its lifecycle ${a.lifecycleUid} did not finish and is not tried again: ${rejectionText(e)}`));
     return "done";
   }
 }

@@ -209,17 +209,17 @@ async function measure(mode: Mode) {
       await manager.reclaimReleasedSeats();
       const unbound = seen(), atStart = requests.length;
       manager.bindService(7);
-      const unproved = await next(1_000, 5_000), unprepared = await next(2_000), ended = await next(5_000);
+      const unproved = await next(1_000, 5_000), ended = await next(2_000);
       const after = requests.length;
       for (let minute = 1; minute <= 60; minute++) { mock.timers.tick(60_000); await Promise.all(scans.splice(0)); }
       console.log(`${mode}: ${atStart} at start, ${after} until both ended, ${requests.length} after another hour; runtime claims=${claims}`);
-      assert.deepEqual({ unbound, unproved, unprepared, ended, listed: [...manager.listed().values()] }, {
+      assert.deepEqual({ unbound, unproved, ended, unfinished: logs.filter((line) => line.includes("the service is restarting")).length, listed: [...manager.listed().values()] }, {
         unbound: { stops: [0, 0], releases: [0, 0], kept: ["one", "two"], prepared: [], asked: [] },
         unproved: { stops: [1, 1], releases: [1, 1], kept: ["one", "two"], prepared: [], asked: [] },
-        unprepared: { stops: [2, 2], releases: [2, 1], kept: ["one"], prepared: ["one", "two"], asked: ["two its lifecycle 7"] },
-        ended: { stops: [3, 2], releases: [2, 1], kept: [], prepared: ["one", "two", "one"], asked: ["two its lifecycle 7", "one its lifecycle 7"] },
+        ended: { stops: [2, 2], releases: [1, 1], kept: [], prepared: ["one", "two"], asked: ["two its lifecycle 7"] },
+        unfinished: 1,
         listed: [newer],
-      }, "a refused agent keeps its record until its exit is proved and the service accepted its cleanup");
+      }, "a refused agent keeps its record until its exit is proved, and its retirement is asked for once");
       return { counts: [atStart, after, requests.length], claims };
     }
     const first = manager.reclaimReleasedSeats();
@@ -295,7 +295,7 @@ export async function releasedSeatRetries(): Promise<void> {
     ["no answer", 2, 12, 18, 0],
     ["sign-in 403", 2, 2, 4, 0],
     ["sign-in 429 until a date", 1, 1, 2, 0],
-    ["refused for good", 2, 7, 7, 5],
+    ["refused for good", 2, 6, 6, 4],
   ];
   for (const [retryAfterSeconds, limitedMs] of [[399.568, 399_568], [1e307, 0], [-1, 0], ["120", 0], [undefined, 0]])
     assert.deepEqual(retainedRetry(new Error("refused", { cause: { status: 429, retryAfterSeconds } }), space), { limitedMs });
