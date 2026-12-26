@@ -97,17 +97,21 @@ Both are optional. Without a choice, an agent gets only the facts about Cotal.
 - An **Operating Model** is a complete way of working for one agent or a group: roles, decisions, handoffs,
   review and how work is finished.
 
-Neither gives an agent more access. Whether a change reaches an agent that is already running depends on its
-tool:
+Neither gives an agent more access. On the computer that runs the agent:
 
-| Tool | Add a skill | New version, or switch off |
-| --- | --- | --- |
-| Claude Code, Codex, OpenCode 2, Hermes, pi | while it runs | while it runs |
-| Jcode | while it runs | after a restart of the agent |
-| OpenCode 1 | after a restart of the agent | after a restart of the agent |
+```sh
+cotal library                                          # the packages on this computer
+cotal agent selection <agent>                          # what is chosen, and what the agent's tool reports
+cotal agent selection <agent> --add general-skills     # add a package
+cotal agent selection <agent> --remove general-skills  # switch it off
+```
 
-A skill is removed only when the agent's own list no longer shows it. Text that the agent has already read
-stays in its conversation.
+- A change never interrupts a turn. Many tools take it while the agent runs. Some need a restart of the agent.
+  Which tool and version can do what: <https://docs.cotal.ai/skills-and-operating-models>.
+- A skill is gone only when the agent's tool no longer lists it. A personal copy with the same name stays, and
+  is shown as personal.
+- A new Operating Model or role starts with the next conversation.
+- Text that the agent has already read stays in its conversation.
 
 ## More
 
