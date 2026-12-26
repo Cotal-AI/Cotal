@@ -144,6 +144,63 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
     act.holder === "d1" && act.fencingToken === 1 && act.epoch === 1, act);
 }
 
+// ── 1b) a journal larger than what the broker holds for one connection ────────────────────────
+// 120 results of 900 KB are 108 MB, and the broker cuts off a connection that has 64 MB waiting. A replay
+// that asked for all of it in one pull lost its connection, so the run could not be resumed. The link
+// takes nothing for a second after the first pull, so what the replay asked for does pile up there.
+{
+  const a = await activateRun(js, jsm, startRun("r-large", "d1", 1));
+  const result = "x".repeat(900_000);
+  for (let i = 0; i < 120; i++) await a.append({ step: i, result }, 1);
+  let connections = 0, held = false;
+  const link = createServer((near) => {
+    connections++;
+    const far = connectSocket(PORT, "127.0.0.1");
+    near.on("error", () => {}); far.on("error", () => {});
+    far.pipe(near);
+    near.on("data", (bytes: Buffer) => {
+      if (!held && bytes.includes("CONSUMER.MSG.NEXT")) { held = true; far.unpipe(near); far.pause(); setTimeout(() => far.pipe(near), 1_000); }
+      far.write(bytes);
+    });
+    near.on("close", () => far.destroy()); far.on("close", () => near.destroy());
+  });
+  await new Promise<void>((ready) => link.listen(0, "127.0.0.1", ready));
+  const slow = await connect({ servers: `127.0.0.1:${(link.address() as { port: number }).port}` });
+  const { records } = await replayRunJournal(jetstream(slow), await jetstreamManager(slow), SPACE, "r-large", tid());
+  await slow.close();
+  link.close();
+  c("the link was held once, and the replay kept its connection", held && connections === 1, { held, connections });
+  c("a journal of 120 large results reads back whole and in order",
+    records.length === 121 && records.every((r, i) => r.record.n === i && (i === 0 || r.seq > records[i - 1]!.seq)), records.length);
+  c("with every result as it was recorded",
+    records.slice(1).every((r, i) => { const { entry } = r.record as unknown as { entry: { step: number; result: string } }; return entry.step === i && entry.result === result; }));
+}
+// More records than the pulls of one replay hold together, which is 400.
+{
+  const a = await activateRun(js, jsm, startRun("r-long", "d1", 1));
+  for (let i = 0; i < 1000; i++) await a.append({ step: i }, 1);
+  const began = Date.now(), { records } = await replayRunJournal(js, jsm, SPACE, "r-long", tid()), took = Date.now() - began;
+  c("a journal of 1,000 short records reads back whole and in order", records.length === 1001 && records.every((r, i) => r.record.n === i), records.length);
+  c("and does not wait for a pull that has nothing left to bring", took < 5_000, took);
+}
+
+// ── 1c) records appended while a replay reads ─────────────────────────────────────────────────
+// Several pulls are open at once, so a record appended after the replay began can reach one of them
+// before another has read its last. It belongs to the next replay, not to this one.
+{
+  const a = await activateRun(js, jsm, startRun("r-growing", "d1", 1));
+  const wrong: string[] = [];
+  let n = 0;
+  for (let round = 0; round < 60; round++) {
+    const [read] = await Promise.all([
+      replayRunJournal(js, jsm, SPACE, "r-growing", tid()).then((r) => r.records.length, (e: Error) => e.name),
+      (async () => { for (let i = 0; i < 3; i++) await a.append({ step: n++ }, 1); })(),
+    ]);
+    if (typeof read === "string" || read < 1 + round * 3) wrong.push(`${round}: ${read}`);
+  }
+  c("60 replays of a journal that grows meanwhile each read a whole one", wrong.length === 0, wrong.slice(0, 5).join(", "));
+}
+
 // ── 2) THE HANDOFF, ordering A: the activation wins ───────────────────────────────────────────
 {
   const first = await activateRun(js, jsm, startRun("r-2", "d1", 1));

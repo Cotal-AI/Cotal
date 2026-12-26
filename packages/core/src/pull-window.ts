@@ -1,5 +1,5 @@
 import type { NatsConnection } from "@nats-io/transport-node";
-import { JetStreamError, type Consumer, type JsMsg } from "@nats-io/jetstream";
+import { JetStreamError, type Consumer, type ConsumerMessages, type JsMsg } from "@nats-io/jetstream";
 
 /** The bytes one pull may ask for. The broker queues what a pull asked for on the connection at once,
  *  and cuts off a connection that takes too long to read its queue. A pull bounded only by a message
@@ -22,18 +22,24 @@ const tooLarge = (error: unknown): boolean =>
  *  The client takes a byte limit or a count, not both, so the broker may send up to 100 messages where
  *  `pending` is less. On a consumer without acknowledgements those are gone: a caller cannot go on with
  *  the same consumer after a window that ended at `pending` or that it left early. A pull the client
- *  repeats after a reconnect keeps its first byte limit, also when the payload limit changed. */
-export async function* pullWindow(nc: NatsConnection, consumer: Consumer, pending: number, expires: number): AsyncGenerator<JsMsg, void, void> {
+ *  repeats after a reconnect keeps its first byte limit, also when the payload limit changed.
+ *
+ *  `opened` gets each reader of the client before it is read, for a caller that has to stop it. */
+export async function* pullWindow(
+  nc: Pick<NatsConnection, "info">, consumer: Consumer, pending: number, expires: number,
+  opened: (iter: ConsumerMessages) => void = () => {}, bytes = PULL_BYTES,
+): AsyncGenerator<JsMsg, void, void> {
   if (pending <= 0) return;
   let got = 0;
   // A stored message may be larger than the payload limit of today, so only a single one goes by count.
   if (pending > 1) {
-    const iter = await consumer.fetch({ max_bytes: Math.max(PULL_BYTES, 2 * (nc.info?.max_payload ?? 0)), expires });
+    const iter = await consumer.fetch({ max_bytes: Math.max(bytes, 2 * (nc.info?.max_payload ?? 0)), expires });
     // The broker ends a full batch without a word, so it is counted here, from the client's last request:
     // after a reconnect the client asks for a full pull again, once it has yielded what it had.
     let sinceAsked = 0;
     void (async () => { for await (const status of iter.status()) if (status.type === "next") sinceAsked = 0; })();
     try {
+      opened(iter);
       for await (const m of iter) {
         got++; sinceAsked++;
         yield m;
@@ -48,5 +54,11 @@ export async function* pullWindow(nc: NatsConnection, consumer: Consumer, pendin
       iter.stop();
     }
   }
-  yield* await consumer.fetch({ max_messages: 1, expires });
+  const alone = await consumer.fetch({ max_messages: 1, expires });
+  try {
+    opened(alone);
+    yield* alone;
+  } finally {
+    alone.stop();
+  }
 }
