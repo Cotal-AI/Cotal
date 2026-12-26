@@ -334,11 +334,11 @@ test("a space where no agent runs is turned off without a question, and an agent
 
 for (const [way, ...agents] of [["Cancel"], ["the switch"], ["Cancel", "writer"]] as const) test(`a space stays on when the person takes it back while Cotal checks for ${agents.length} running agents, also when the answer is there already: ${way}`, async context => {
   const it = await open(context), { spaces, operations } = it.app;
-  it.replies["service-disconnect-review"] = () => {
-    if (way === "Cancel") operations.end("space:acme"); else spaces.turn(row(it, "acme"), true);
-    return review(...agents);
-  };
   spaces.turn(row(it, "acme"), false);
+  await settle();
+  // The answer has arrived, and the window hasn't come to it yet.
+  it.last("service-disconnect-review").answer(review(...agents));
+  if (way === "Cancel") operations.end("space:acme"); else spaces.turn(row(it, "acme"), true);
   await settle();
   assert.deepEqual([it.sent("service-disconnect-review").length, it.sent("service-disconnect"), spaces.get().questions, it.state("space:acme"), row(it, "acme").word], [1, [], {}, undefined, "Working"]);
 });
@@ -420,11 +420,28 @@ test("after a removal nobody saw the end of, the switch asks as well, also when 
   assert.equal(it.sent("service-disconnect").length, 2);
 });
 
-test("a space that was turned off while Try now was on its way is not a failure", async context => {
-  const it = await open(context), { spaces } = it.app;
-  it.replies["manager-start"] = () => { it.status = working({ account: account([connected("acme", OFF)]), managers: [] }); return { space: "acme", state: "stopped", restarts: 0 }; };
-  await spaces.start(row(it, "acme"));
-  assert.deepEqual([it.state("space:acme"), row(it, "acme").text], [undefined, "Off. No agent can run here."]);
+/** A space that no list has. Only its agent host shows that it is here. */
+const unlisted = (more?: Record<string, unknown>) => working({ managers: [host("acme"), ...(more ? [host("mine", more)] : [])] });
+for (const [name, space, before, after, text] of [
+  ["its account says that it is off", "acme", working(), working({ account: account([connected("acme", OFF)]), managers: [] }), "Off. No agent can run here."],
+  ["its account is taking it off", "acme", working(), working({ account: account([connected("acme", { desired: false, removal: { state: "running" } })]) }), "Turning this space off…"],
+  ["it is in no list, and nothing is left of it", "mine", unlisted({ state: "refused", hostingIntent: true }), unlisted(), undefined],
+  ["it is in no list, and its agent host is on its way out", "mine", unlisted({ state: "refused", hostingIntent: true }), unlisted({ hostingIntent: false }), "Cotal is turning this space off."],
+] as const) test(`a space that was turned off while Try now was on its way is not a failure: ${name}`, async context => {
+  const it = await open(context, before);
+  it.replies["manager-start"] = () => { it.status = after; return { space, state: "stopped", restarts: 0 }; };
+  await it.app.spaces.start(row(it, space));
+  assert.deepEqual([it.sent("manager-start").length, it.state(`space:${space}`), it.app.home.get().rows.find(item => item.space === space)?.text], [1, undefined, text]);
+});
+
+test("a start that was refused keeps its reason when the service doesn't answer afterwards", async context => {
+  for (const [name, status] of [["it was stopped", stoppedByYou()], ["it is silent", silent()]] as const) await context.test(name, async each => {
+    const it = await open(each);
+    it.replies["manager-start"] = () => { it.status = status; return { space: "acme", state: "refused", reason: "The agent host needs a newer version of Cotal." }; };
+    await it.app.spaces.start(row(it, "acme"));
+    const { state, error } = it.app.operations.of("space:acme") ?? {};
+    assert.deepEqual([state, (error as Error | undefined)?.message], ["failed", "The agent host needs a newer version of Cotal."]);
+  });
 });
 
 test("a removal that wasn't confirmed stays in review until the service shows that nothing is left", async context => {

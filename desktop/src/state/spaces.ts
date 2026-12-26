@@ -387,9 +387,10 @@ export class Spaces extends Store<SpacesState> {
       const { state, reason, startupFailure } = await Promise.race([answer, seen()]);
       await this.service.read();
       if (runs({ state })) return;
-      // It was turned off meanwhile, or the row has a button of its own, as for most of what can be missing.
-      const now = this.now(space), fix = now?.fix;
-      if (!now || now.group === "other" || fix && fix.action !== "start" && fix.action !== "check") return;
+      // As the service sees it, without what runs in this window: it was turned off meanwhile or is on its way out, or the row has a button of
+      // its own, as for most of what can be missing.
+      const { status } = this.service.get(), now = status && spaceRows(status, this.get().catalog).find(item => item.space === space), fix = now?.fix;
+      if (status && now?.group !== "using" || fix && fix.action !== "start" && fix.action !== "check") return;
       throw startupFailure === "sign-in-required" ? new DaemonRefusal("NOT_SIGNED_IN", "This computer is not signed in.") : new DaemonRefusal("OPERATION_FAILED", typeof reason === "string" ? reason : "");
     });
   }
