@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "coding-skills",
+  "version": "1.0.0",
+  "description": "Skills for software work in any project: build, fix, design, trace, review, verify and split up changes.",
+  "author": { "name": "Cotal", "url": "https://cotal.ai" },
+  "homepage": "https://cotal.ai",
+  "repository": "https://github.com/Cotal-AI/Cotal",
+  "license": "Apache-2.0",
+  "keywords": ["coding", "review", "testing"],
+  "extensions": { "ai.cotal": { "displayName": "Coding skills" } }
+}

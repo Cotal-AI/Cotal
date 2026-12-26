@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "shared-board",
+  "version": "1.0.0",
+  "description": "An Operating Model for Cotal: equal agents claim open questions on one shared board and post their evidence there.",
+  "author": { "name": "Cotal", "url": "https://cotal.ai" },
+  "homepage": "https://cotal.ai",
+  "repository": "https://github.com/Cotal-AI/Cotal",
+  "license": "Apache-2.0",
+  "keywords": ["operating-model", "peers", "research"],
+  "extensions": {
+    "ai.cotal": {
+      "displayName": "Shared board",
+      "operatingModel": "ai.cotal/operating-model.json"
+    }
+  }
+}
