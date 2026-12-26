@@ -2,7 +2,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { measureComputerVitals, type ComputerVitals } from "@cotal-ai/manager/vitals";
 import { defaultComputerName, readComputerName, saveComputerName } from "./computer-name.js";
-import { codeSpan, findMesh, isCommandFailure, oneLine } from "@cotal-ai/workspace";
+import { codeSpan, findMesh, isCommandFailure, isMeshRegistryError, oneLine } from "@cotal-ai/workspace";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { daemonCommandCopy } from "./guidance.js";
 import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountReadFailure, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, writeAccountSpaceIntent, type AccountCloud, type AccountCloudReason, type AccountRead, type AccountReadFailure } from "./account-retry.js";
@@ -195,6 +195,18 @@ function computerStatus(state: AccountComputerStatus, contexts: ReadonlyMap<stri
   return { ...(ordered[0]?.state ?? (unread ? { mode: "unavailable", hostSupport: "unknown", message: unread } : state)), ...(unread ? { unread } : {}), accounts: distinctComputers(ordered).map(context => ({ ...context.state, spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })), spaces: reconciler.view() };
 }
 
+/** For the notice beside a Cloud retry, which says nothing about agents while the list of spaces can't be read. */
+function agentsRunHere(reconciler: ReturnType<typeof createAccountReconciler>): boolean {
+  try { return reconciler.view().some(row => row.observed === "connected"); } catch { return false; }
+}
+
+/** An answer from the host counts for the account's health, and what fails here after it is logged again. */
+function pollEnded(context: AccountContext, reconciler: ReturnType<typeof createAccountReconciler>, owner: string, transient: boolean): void {
+  const answered = !transient && context.state.mode !== "sign-in-required";
+  if (answered) context.logged = undefined;
+  reconciler.accountHealth(owner, answered);
+}
+
 /** Poll account intent without interpreting transport failure as an empty desired set. `repair`
  *  answers Cloud's repair requests from each account's spaces document, in that account's heartbeat. */
 export function createAccountComputer(home: string, version: string, reconciler: ReturnType<typeof createAccountReconciler>, onChange?: () => void, repair?: CloudRepair, observe?: ObserveWrite, log: (line: string) => void = () => {}) {
@@ -228,7 +240,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     context.logged = next;
     log(`daemon: account computer ${next}`);
   };
-  const runningAgents = () => reconciler.view().some(row => row.observed === "connected");
+  const runningAgents = () => agentsRunHere(reconciler);
   const beginRetry = (context: AccountContext, reason: AccountCloudReason, retryAfterMs?: number, failure?: AccountReadFailure) => {
     const next = noteAccountRetry(context.cloud, context.failures, Date.now(), reason, runningAgents(), retryAfterMs, failure);
     context.cloud = next.cloud;
@@ -283,8 +295,10 @@ export function createAccountComputer(home: string, version: string, reconciler:
       const now = Date.now();
       if (context.retryAt > now || (scheduled && !context.retryAt && (context.pollAt ?? 0) > now)) return;
       const hooks = { beginRetry, finishRetry, requireSignIn, log };
-      context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { reconciler.accountHealth(account.ownerKey, !polled.transient && context.state.mode !== "sign-in-required"); }).catch((error: unknown) => {
+      context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { pollEnded(context, reconciler, account.ownerKey, polled.transient); }).catch((error: unknown) => {
         if (context.abort.signal.aborted || abort.signal.aborted || saved.threw(error)) return;
+        // An unreadable list of spaces is not the host's refusal: its answer stands.
+        if (isMeshRegistryError(error)) { if (context.reading?.status !== undefined) { finishRetry(context); reconciler.accountHealth(account.ownerKey, true); } context.retryAt = 0; noteCloud(context, `can't apply its spaces: ${oneLine(error.message)}`); return; }
         if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }
         reconciler.accountHealth(account.ownerKey, false);
         if (error instanceof Error && error.message.startsWith("invalid computer")) {

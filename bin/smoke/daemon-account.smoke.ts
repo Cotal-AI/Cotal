@@ -4,9 +4,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import assert from "node:assert/strict";
-import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
+import { createServer as createNetServer } from "node:net";
 import { dirname, join } from "node:path";
 import { createServer } from "node:http";
 import { deleteIdpSession, saveIdpSession, requestAccountMachine, signedInMachineAccounts } from "@cotal-ai/auth";
@@ -28,7 +29,10 @@ import { captureNativeDaemonOutput } from "../daemon/native-log.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { createHostedManagers } from "../daemon/manager.js";
 import { createDaemonWorker } from "../daemon/worker.js";
-import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
+import { workerCalls, workerChannel } from "../daemon/worker-channel.js";
+import { serveWorkerProcess } from "../daemon/worker-process.js";
+import { holdLifetime } from "../daemon/lifetime.js";
+import { DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_PROTOCOLS, workerSocketPath } from "../daemon/worker-protocol.js";
 import { routeRequests } from "../daemon/worker-owner.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE } from "../daemon/protocol.js";
 import { accountSteps, resultOf, scopePlan } from "../daemon/repair.js";
@@ -160,6 +164,7 @@ await checkQueuedIntent();
 isolatedHosts.clear();
 await checkUnreadableSavedAccounts();
 isolatedHosts.clear();
+await checkWorkerStatusFrames();
 if (process.argv.includes("--account-record-isolation")) {
   fixture.closeAllConnections(); await new Promise<void>(resolve => fixture.close(() => resolve()));
   process.exit(0);
@@ -328,6 +333,23 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
     assert.equal((await status()).account?.unread, undefined);
     writeFileSync(catalogs, original);
 
+    // The folder of registered spaces can't be read, while the host refuses and then while it answers.
+    const retries = () => logs.filter(line => line.includes("is retrying")).length, folder = meshesDir(), aside = `${folder}.aside`;
+    let refusals = 0;
+    renameSync(folder, aside); writeFileSync(folder, "");
+    host.refuse = () => { refusals++; return 503; };
+    await waitFor(() => refusals >= 2, "a host that refused is asked again");
+    const asked = await queryDaemon({ paths: scopedPaths });
+    assert.ok(!asked.ok && asked.error.code === "DEPENDENCY_UNAVAILABLE" && asked.error.file === folder, JSON.stringify(asked));
+    const { gets } = host, before = retries();
+    host.revision++; host.refuse = undefined;
+    await waitFor(() => host.gets >= gets + 3, "a host that answers is asked at the usual pace");
+    assert.equal(retries(), before, "its answer is no refusal");
+    assert.equal(logs.filter(line => line.includes("can't apply its spaces") && line.includes(folder)).length, 1, "the log names the folder once");
+    unlinkSync(folder); renameSync(aside, folder);
+    await waitFor(current, "the account's next revision arrives once the folder is back");
+    console.log("ok a folder of spaces that can't be read leaves the service running, and the host's answer counts");
+
     await scoped.close();
     const saved = readFileSync(sessions);
     writeFileSync(sessions, "{");
@@ -344,6 +366,51 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
     assert.equal(account().reason, "computer-removed");
     console.log("ok a saved file that can't be read leaves the service running, and its status names the file");
   } finally { await scoped.close(); process.env.COTAL_HOME = previous; }
+}
+
+/** On Linux timers and file watches in the worker process send its status, here with a stand-in for the process that owns it. */
+async function checkWorkerStatusFrames(): Promise<void> {
+  if (process.platform !== "linux") return;
+  const previous = { home: process.env.COTAL_HOME, invocation: process.env.INVOCATION_ID };
+  const home = mkdtempSync(join(root, "worker-")), scopedPaths = daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime });
+  Object.assign(process.env, { COTAL_HOME: home, INVOCATION_ID: "fixture" });
+  for (const dir of [join(home, "daemon"), dirname(scopedPaths.socket)]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lock = holdLifetime(scopedPaths.lock);
+  recordMesh({ space: "kept", server: "nats://127.0.0.1:4222", root: home, mode: "open", ts: new Date().toISOString() });
+  const version = Math.max(...DAEMON_WORKER_PROTOCOLS), frames: unknown[] = [];
+  let calls!: ReturnType<typeof workerCalls>, worker!: Awaited<ReturnType<typeof createDaemonWorker>>, ready!: () => void, hangUp = (): void => {};
+  const initialized = new Promise<void>(resolve => { ready = resolve; });
+  const owner = createNetServer(socket => {
+    const channel = workerChannel(socket, message => {
+      if (message.kind === "hello") { calls = workerCalls(channel.send, version); channel.send({ kind: "welcome", version, services: [] }); }
+      else if (message.kind === "status") frames.push(message.status);
+      else if (message.kind === "call" || message.kind === "return") calls.receive(message, method => { if (method === "initialized") ready(); return method === "owned"; });
+    }, () => {});
+    hangUp = channel.close;
+    channel.send({ kind: "offer", protocols: DAEMON_WORKER_PROTOCOLS });
+  });
+  await new Promise<void>(resolve => owner.listen(workerSocketPath(scopedPaths.socket), resolve));
+  chmodSync(workerSocketPath(scopedPaths.socket), 0o600);
+  const served = serveWorkerProcess({ paths: scopedPaths, version: "0.157.2", sessionDir: home }, home, { unit: "cotal-daemon-worker-a-b.service", version: "0.157.2", nonce: "0".repeat(64) },
+    { start: started => { worker = started; }, pause: async () => {} });
+  try {
+    await Promise.race([initialized, served]);
+    await calls.call("activate", ["fixture"]);
+    const sent = async () => { const before = frames.length; worker.generationPending(undefined); await new Promise(resolve => setTimeout(resolve, 200)); return frames.length > before; };
+    assert.equal(await sent(), true);
+    const folder = meshesDir(), aside = `${folder}.aside`;
+    renameSync(folder, aside); writeFileSync(folder, "");
+    assert.equal(await sent(), false, "a status that can't be built isn't sent, and the worker goes on");
+    unlinkSync(folder); renameSync(aside, folder);
+    assert.equal(await sent(), true, "the next one is sent again");
+    console.log("ok a worker goes on while it can't build the status it sends by itself");
+    await calls.call("close", [false]);
+    hangUp();
+    await served;
+  } finally {
+    hangUp(); owner.close(); lock.release();
+    for (const [key, value] of [["COTAL_HOME", previous.home], ["INVOCATION_ID", previous.invocation]] as const) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
 }
 
 async function checkRecordIsolation(): Promise<void> {
