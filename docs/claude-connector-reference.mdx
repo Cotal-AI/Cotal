@@ -133,7 +133,9 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   the login method choice, its Auto preference, its Bypass Permissions warning and its one-time question about how early to compact long sessions are screens Cotal never answers. The same holds for
   its questions about MCP servers that the folder's `.mcp.json` declares and about an extra folder passed with `--add-dir`. When
   the bound ends on one of them, the error names it and the step that clears it, such as running
-  `claude` once in a terminal as that user to finish setup and log in. Claude shows the compaction question once, so there the step is another launch. For an MCP server that step is `claude` in the agent's folder,
+  `claude` once in a terminal as that user to finish setup and log in. Claude shows the compaction question once, so there the step is another launch. A Manager
+  on its PTY runtime takes that step itself: it ends the start as soon as the question stands on the screen, starts the agent once more, and reports the error above only when the question
+  comes back or the second start fails. It does not do this for an agent that continues a copy of a conversation, because the first start uses that copy up. For an MCP server that step is `claude` in the agent's folder,
   and for an extra folder it is `claude` in that folder. A pane narrower than about 45 columns wraps the rows of those questions, and the error then names the unmatched prompt instead. The PTY runtime writes that error to the seat's output and
   stops the child as a graceful stop does, so a child that ignores SIGTERM is killed 3 seconds
   later. Confirmation ends before the stop begins, so later child output receives no startup

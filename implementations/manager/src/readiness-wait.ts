@@ -20,6 +20,22 @@ const OPERATOR_READINESS_MS = 3_000;
 /** Room for a refusal paragraph that names a full filesystem path, while a runaway line stays bounded. */
 const TAIL_MAX = 4096;
 
+/** The exit's diagnostic, to stand beside the screen's last row `tail`, which can be a dialog footer: it
+ *  carries the runtime's own reason when it stopped the seat. A connector that ends on its diagnostic
+ *  already shows it as the last row, and it is not repeated. Never throws, so a launch still settles. */
+function exitDetail(handle: ManagedAgent["handle"], tail: string): string {
+  let detail = "";
+  try {
+    const diagnostic = handle.exitInfo?.()?.diagnostic;
+    if (diagnostic && diagnostic !== tail) detail = `; diagnostic: ${diagnostic}`;
+  } catch (e) {
+    detail = `; exit detail unreadable from runtime "${handle.kind}": ${rejectionText(e)}`;
+  }
+  // A runtime's text can carry a lone surrogate, which is not I-JSON, and the failed terminal
+  // this detail becomes is refused with it.
+  return detail.replace(/\p{Cs}/gu, "\uFFFD");
+}
+
 /** What {@link ReadinessWait} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface ReadinessWaitDeps {
@@ -70,8 +86,9 @@ export class ReadinessWait {
    *  A launch that waits for the operator at `opts.operator`, a screen its connector names, is ready once a
    *  process this runtime owns has run for {@link OPERATOR_READINESS_MS} without exiting. An uncertain verdict
    *  says whether a process this runtime owns is still running. `opts.appCopy` is the program inside a desktop
-   *  app that this launch runs, and an exit says when it is gone ({@link goneAppCopy}). */
-  async awaitReadiness(a: ManagedAgent, readinessTimeoutMs: number, opts: { reapOnExit?: boolean; joinedAfter?: number; operator?: string; appCopy?: AppCopy } = {}): Promise<{ ok: true; operator?: string } | { ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; detail: string }> {
+   *  app that this launch runs, and an exit says when it is gone ({@link goneAppCopy}). An exit that
+   *  `opts.repeats` accepts is not reaped: it answers `again`, and the caller starts the seat once more. */
+  async awaitReadiness(a: ManagedAgent, readinessTimeoutMs: number, opts: { reapOnExit?: boolean; joinedAfter?: number; operator?: string; appCopy?: AppCopy; repeats?: () => boolean } = {}): Promise<{ ok: true; operator?: string } | { ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; again?: boolean; detail: string }> {
     let session: AttachSession | undefined;
     try {
       session = a.handle.attach();
@@ -108,7 +125,7 @@ export class ReadinessWait {
       let unsubExit = (): void => {};
       let joinedPoll: ReturnType<typeof setInterval> | undefined;
       let operatorTimer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (r: { ok: true; operator?: string } | { ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; detail: string }): void => {
+      const finish = (r: { ok: true; operator?: string } | { ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; again?: boolean; detail: string }): void => {
         if (done) return;
         done = true;
         if (!r.ok && r.uncertain) {
@@ -155,6 +172,10 @@ export class ReadinessWait {
           } catch (error) {
             console.error(`! ${a.name}: last output unavailable: ${rejectionText(error)}`);
           }
+          if (a.terminalizing !== true && opts.repeats?.()) {
+            finish({ ok: false, again: true, detail: `${a.name} stopped at a question its harness shows once` });
+            return;
+          }
           if (opts.reapOnExit !== false) this.onAgentExit(a);
           // The despawn path owns this goal's terminal (`cancel`), and this promise still settles
           // as the `deliberate` variant so the caller commits none: the readiness timer is already
@@ -163,21 +184,7 @@ export class ReadinessWait {
             finish({ ok: false, deliberate: true, detail: `${a.name} was stopped before it reported ready` });
             return;
           }
-          // The screen's last row can be a dialog footer, so the exit's diagnostic is named beside it:
-          // it carries the runtime's own reason when it stopped the seat. A connector that ends on its
-          // diagnostic already shows it as the last row, and it is not repeated.
-          let exitDetail = "";
-          try {
-            const diagnostic = a.handle.exitInfo?.()?.diagnostic;
-            if (diagnostic && diagnostic !== tail) exitDetail = `; diagnostic: ${diagnostic}`;
-          } catch (e) {
-            // The backstop is already cleared, so a reader that throws must still let this settle.
-            exitDetail = `; exit detail unreadable from runtime "${a.handle.kind}": ${rejectionText(e)}`;
-          }
-          // A runtime's text can carry a lone surrogate, which is not I-JSON, and the failed terminal
-          // this detail becomes is refused with it.
-          exitDetail = exitDetail.replace(/\p{Cs}/gu, "\uFFFD");
-          finish({ ok: false, detail: `${goneAppCopy(opts.appCopy)}${a.name} exited on launch${tail ? ` - last output: ${tail}` : ""}${exitDetail}` });
+          finish({ ok: false, detail: `${goneAppCopy(opts.appCopy)}${a.name} exited on launch${tail ? ` - last output: ${tail}` : ""}${exitDetail(a.handle, tail)}` });
         })();
       };
       // A process this runtime owns reports its own exit, so one still running here is running.

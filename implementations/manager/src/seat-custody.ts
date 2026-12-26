@@ -142,7 +142,7 @@ export class SeatCustody {
   /** Spawn under a reserved reference and prove the runtime honoured it. A runtime that minted its
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
-  async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false, connector?: string, once = false): Promise<AgentHandle> {
+  async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false, connector?: string, once = false, repeats = false): Promise<AgentHandle> {
     let holder: Awaited<ReturnType<typeof retainConnectorSeat>>;
     try {
       holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
@@ -151,6 +151,9 @@ export class SeatCustody {
       throw new SpawnRefused(rejectionText(error));
     }
     if (connector !== undefined && pinsSession(connector)) recordLaunchPin(spec);
+    // Only a start that is run once more ends early at a screen shown once. On any other the screen
+    // stays until the startup bound, so a person at the terminal can still answer it.
+    if (!repeats && spec.confirmBlockers) spec = { ...spec, confirmBlockers: spec.confirmBlockers.map(({ shownOnce: _, ...blocker }) => blocker) };
     // A program runs with the PATH it was found on, so what it starts by name from its own folder is there too.
     const path = this.deps.launchPath();
     if (path !== undefined && spec.env?.PATH !== undefined) spec = { ...spec, env: { ...spec.env, PATH: path } };

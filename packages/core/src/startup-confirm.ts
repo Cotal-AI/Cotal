@@ -28,6 +28,10 @@ export interface StartupReply {
 export interface StartupBlocker {
   prompt: string;
   reason: string;
+  /** The harness counts this screen as asked once it was shown, so the next start gets past it. A
+   * Manager on its pty runtime then ends the start when two consecutive reads show the screen and
+   * starts the seat once more. Everywhere else it is a screen like the others. */
+  shownOnce?: boolean;
 }
 
 /** How a watch ended, from the screen read that ended it: `confirmed` answered the final prompt
@@ -72,7 +76,8 @@ export class StartupConfirmSequence {
     if (!Array.isArray(blockers) || blockers.length > 8) throw new Error("invalid startup blockers");
     this.#blockers = blockers.map((blocker) => {
       if (!blocker || typeof blocker.prompt !== "string" || blocker.prompt.length > 1024
-        || typeof blocker.reason !== "string" || !blocker.reason.trim() || blocker.reason.length > 1024) throw new Error("invalid startup blocker");
+        || typeof blocker.reason !== "string" || !blocker.reason.trim() || blocker.reason.length > 1024
+        || (blocker.shownOnce !== undefined && typeof blocker.shownOnce !== "boolean")) throw new Error("invalid startup blocker");
       const normalized = blocker.prompt.split(/\r?\n/).map(normalizeConfirmText).filter(Boolean).join("\n");
       if (!normalized) throw new Error("startup blocker prompt is empty after normalization");
       return { prompt: normalized, reason: blocker.reason };

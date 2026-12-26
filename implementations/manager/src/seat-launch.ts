@@ -194,7 +194,9 @@ export interface SeatLaunchDeps {
   launchOwner: (...args: Parameters<Manager["launchOwner"]>) => ReturnType<Manager["launchOwner"]>;
   leaseStopping: () => Manager["leaseStopping"];
   loadSeatRuntime: (...args: Parameters<Manager["loadSeatRuntime"]>) => ReturnType<Manager["loadSeatRuntime"]>;
+  managedPrincipal: (...args: Parameters<Manager["managedPrincipal"]>) => ReturnType<Manager["managedPrincipal"]>;
   namesCapacity: () => Manager["namesCapacity"];
+  onAgentExit: (...args: Parameters<Manager["onAgentExit"]>) => ReturnType<Manager["onAgentExit"]>;
   openOnceDelivery: (...args: Parameters<Manager["openOnceDelivery"]>) => ReturnType<Manager["openOnceDelivery"]>;
   place: (...args: Parameters<Manager["place"]>) => ReturnType<Manager["place"]>;
   provisionUserAgent: (...args: Parameters<Manager["provisionUserAgent"]>) => ReturnType<Manager["provisionUserAgent"]>;
@@ -246,7 +248,9 @@ export function seatLaunchDeps(m: Manager): SeatLaunchDeps {
     launchOwner: (...args) => m["launchOwner"](...args),
     leaseStopping: () => m["leaseStopping"],
     loadSeatRuntime: (...args) => m["loadSeatRuntime"](...args),
+    managedPrincipal: (...args) => m["managedPrincipal"](...args),
     namesCapacity: () => m["namesCapacity"],
+    onAgentExit: (...args) => m["onAgentExit"](...args),
     openOnceDelivery: (...args) => m["openOnceDelivery"](...args),
     place: (...args) => m["place"](...args),
     provisionUserAgent: (...args) => m["provisionUserAgent"](...args),

@@ -43,7 +43,7 @@ export class StartupConfirmMatcher {
 
 export interface StartupReply { prompt: string; key: "Down" | "Enter"; optional?: boolean }
 /** A native startup screen the watch never answers; see core's StartupBlocker. */
-export interface StartupBlocker { prompt: string; reason: string }
+export interface StartupBlocker { prompt: string; reason: string; shownOnce?: boolean }
 
 /** How a watch ended; see core's StartupWatchOutcome. */
 export type StartupWatchOutcome = "confirmed" | "ready";
@@ -56,9 +56,10 @@ export class StartupConfirmSequence {
   readonly #final: string;
   readonly #before: { prompt: string; key: "Down" | "Enter"; optional: boolean }[];
   readonly #ready: string[];
-  readonly #blockers: { prompt: string; reason: string }[];
+  readonly #blockers: StartupBlocker[];
   readonly #notice: string | undefined;
-  #blocked: string | undefined;
+  #blocker: StartupBlocker | undefined;
+  #stopsHere = false;
   #step = 0;
   #seen: number | undefined;
   #readySeen = false;
@@ -85,10 +86,11 @@ export class StartupConfirmSequence {
     if (!Array.isArray(blockers) || blockers.length > 8) throw new Error("invalid startup blockers");
     this.#blockers = blockers.map((blocker) => {
       if (!blocker || typeof blocker.prompt !== "string" || blocker.prompt.length > 1024
-        || typeof blocker.reason !== "string" || !blocker.reason.trim() || blocker.reason.length > 1024) throw new Error("invalid startup blocker");
+        || typeof blocker.reason !== "string" || !blocker.reason.trim() || blocker.reason.length > 1024
+        || (blocker.shownOnce !== undefined && typeof blocker.shownOnce !== "boolean")) throw new Error("invalid startup blocker");
       const normalized = blocker.prompt.split(/\r?\n/).map(normalizeConfirmText).filter(Boolean).join("\n");
       if (!normalized) throw new Error("startup blocker prompt is empty after normalization");
-      return { prompt: normalized, reason: blocker.reason };
+      return { prompt: normalized, reason: blocker.reason, shownOnce: blocker.shownOnce === true };
     });
     if (notice !== undefined) {
       this.#notice = typeof notice === "string" && notice.length <= 1024 ? normalizeConfirmText(notice) : "";
@@ -97,7 +99,11 @@ export class StartupConfirmSequence {
   }
   /** The reason of the declared blocker on the last screen read, if one was there. */
   get blocked(): string | undefined {
-    return this.#blocked;
+    return this.#blocker?.reason;
+  }
+  /** True once two consecutive reads showed the same `shownOnce` screen. */
+  get stopsAtShownOnce(): boolean {
+    return this.#stopsHere;
   }
   /** True after the final prompt was answered while the declared notice has not been seen yet. */
   get awaitingNotice(): boolean {
@@ -115,8 +121,10 @@ export class StartupConfirmSequence {
       const expected = prompt.split("\n");
       return lines.some((_, start) => expected.every((line, offset) => lines[start + offset] === line));
     };
-    this.#blocked = this.#blockers.find((blocker) => matches(blocker.prompt))?.reason;
-    if (this.#blocked !== undefined) { this.#seen = undefined; this.#readySeen = false; return undefined; }
+    const blocker = this.#blockers.find((entry) => matches(entry.prompt));
+    this.#stopsHere = blocker?.shownOnce === true && blocker === this.#blocker;
+    this.#blocker = blocker;
+    if (blocker !== undefined) { this.#seen = undefined; this.#readySeen = false; return undefined; }
     if (this.#awaitingNotice) {
       if (!lines.map((line) => line.replace(EDGE_MARKS, "")).join("").includes(this.#notice!)) return undefined;
       this.#awaitingNotice = false;
@@ -156,6 +164,11 @@ export function unmatchedConfirmMessage(prompt: string, timeoutMs: number, block
   return notice === undefined
     ? `Cotal startup confirmation failed: prompt ${JSON.stringify(prompt)} did not appear within ${timeoutMs}ms.`
     : `Cotal startup confirmation failed: notice ${JSON.stringify(notice)} did not appear within ${timeoutMs}ms of answering ${JSON.stringify(prompt)}.`;
+}
+
+/** True when `diagnostic` is the text of a gate that ended at one of the `shownOnce` screens. */
+export function endedAtShownOnce(diagnostic: string | undefined, blockers: readonly StartupBlocker[] = []): boolean {
+  return blockers.some((blocker) => blocker.shownOnce === true && diagnostic === unmatchedConfirmMessage("", 0, blocker.reason));
 }
 
 function startupScreenContext(screen: string): string {
@@ -232,6 +245,7 @@ export class StartupConfirmGate {
           lastScreen = screen;
           const awaiting = this.sequence!.awaitingNotice;
           const action = this.sequence!.observe(screen);
+          if (this.sequence!.stopsAtShownOnce) { fail(unmatchedConfirmMessage(this.matcher.prompt, CONFIRM_TIMEOUT_MS, this.sequence!.blocked)); return; }
           if (action?.key) pane.key(action.key);
           // The notice gets a bound of its own, from the Enter that answered the prompt.
           if (!awaiting && this.sequence!.awaitingNotice) { deadline = Date.now() + CONFIRM_TIMEOUT_MS; bound(this.notice); }

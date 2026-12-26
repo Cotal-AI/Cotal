@@ -11,6 +11,7 @@ import { attestLaunchOwner } from "./launch-owner-match.js";
 import { writeRetainedControlRecord } from "./control-custody.js";
 import { removeSeatStore } from "@cotal-ai/core/seat-store";
 import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
+import { ProcessStart } from "./process-start.js";
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
@@ -1120,7 +1121,7 @@ export class SeatStart {
       // A delegated seat gets no local launch at all: no launch-material file, control token or
       // manager path is produced for it, only the handoff its runtime writes into the child.
       let spec: LaunchSpec | undefined;
-      let handle: AgentHandle;
+      let handle: AgentHandle, start: ProcessStart | undefined;
       if (runtime.spawnDelegated) {
         const handoff = this.userProvision.composeManagedHandoff(enrolled!.material, enrolled!.actorToken);
         if (this.delegatedLaunched.has(lifecycleUid))
@@ -1142,11 +1143,13 @@ export class SeatStart {
         const consent = decideLaunchConsent(launchOpts);
         launchOpts.mcpFromCloud = consent.opts.mcpFromCloud;
         launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, { caller: authenticatedCaller });
-        spec = await connector.buildLaunch(launchOpts);
-        clearStagedForkSource(launchOpts, hostFields, opts);
-        if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
-        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role), ...consent.env };
-        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent, opts.once !== undefined);
+        start = new ProcessStart(this.config, this.deps, { runtime, connector, name, agent, cwd, localLaunch, once: opts.once !== undefined, launchOpts,
+          env: { COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role), ...consent.env },
+          built: () => { clearStagedForkSource(launchOpts, hostFields, opts); if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!); },
+          // The first launch uses up a carried or copied conversation.
+          repeatable: !carried && launchOpts.resumeSource?.snapshot === undefined,
+          retainControl: (seat, control) => void this.retainControlRecord(seat.name, seat.lifecycleUid, control) });
+        ({ spec, handle } = await start.run(custody));
       }
       if (onceTask && !handle.waitForExit)
         throw new Error(`once: runtime "${handle.kind}" cannot prove the seat's exit, which is what ends its task when the seat goes first`);
@@ -1245,7 +1248,7 @@ export class SeatStart {
         });
       }
       this.place(name, managed);
-      if (managed.once) this.watchOnceExit(managed);
+      if (managed.once && !start?.repeats) this.watchOnceExit(managed);
       // The live slot now owns teardown — freeSlot deprovisions this identity on exit — so the
       // orphan-rollback in `finally` no longer applies to it.
       provisioned = undefined;
@@ -1258,7 +1261,8 @@ export class SeatStart {
       // launched", except for a launch whose options make the harness wait for the operator first: that
       // one is ready once its process runs, and its reply names the screen it waits at.
       const operator = await connector.waitsForOperator?.(launchOptions);
-      const readiness = await this.awaitReadiness(managed, readinessTimeoutMs, { operator, appCopy: harness.appCopy });
+      const proof = { operator, appCopy: harness.appCopy };
+      const readiness = await (start ? start.awaitReadiness(managed, launchedAt, readinessTimeoutMs, proof) : this.awaitReadiness(managed, readinessTimeoutMs, proof));
       // Deliberately stopped mid-launch: reaped by onExit, and the despawn/stop path owns the
       // goal terminal. Return BEFORE the failed/uncertain arms so this emits no competing
       // outcome and does not re-arm an exit watcher on an agent already gone.

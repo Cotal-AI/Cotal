@@ -1,0 +1,2 @@
+# A start that ends at a question its harness shows once is run once more by the Manager.
+smoke:one-time-question

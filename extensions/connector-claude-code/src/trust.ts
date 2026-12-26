@@ -52,9 +52,9 @@ export const CLAUDE_STARTUP_BLOCKERS: readonly StartupBlocker[] = Object.freeze(
     reason: "Claude Code asks whether this agent may also work in the extra folder it was launched with (`--add-dir`). Cotal never answers that for you. Run `claude` once in that folder and trust it there, then launch again, or launch without the extra folder.",
   }),
   // The one row of this question that names neither a size nor a model. Enter on it changes the user's own setting.
-  // Claude Code asks once: it counts the question as asked when it has shown it.
   Object.freeze({
     prompt: "❯ Apply (all models)",
+    shownOnce: true,
     reason: "Claude Code asked its one-time question about how early to compact long sessions. Cotal did not answer it, so your own setting is unchanged. Launch again. If the question comes back, run `claude` once in a terminal as this user and choose.",
   }),
 ]);
