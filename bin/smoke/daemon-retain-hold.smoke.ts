@@ -313,7 +313,7 @@ function managerStandIn() {
   check("d3: a hold-service with an unknown reason word is still accepted, without the word", unknown !== undefined && !("reason" in unknown) && unknown.op === "hold-service", { unknown });
 }
 
-const UNFINISHED = "Cotal is being updated or moved on this computer. New agents can start once that finishes. If it stopped partway, run the Cotal installer or Repair again.";
+const UNFINISHED = "Cotal is being updated or moved on this computer. New agents can start once that finishes. If it stopped partway, open the Cotal app or run `cotal daemon repair`.";
 {
   const m = managerStandIn();
   await m.call("r1", "hold-service", "update");

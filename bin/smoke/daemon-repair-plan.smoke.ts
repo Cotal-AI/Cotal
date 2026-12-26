@@ -10,7 +10,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, w
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { parseDesktopRequest } from "../daemon/desktop.js";
-import { repairStaleCleanup } from "../daemon/manager-stale-cleanup.js";
+import { repairStaleCleanup, StaleCleanupRefusal } from "../daemon/manager-stale-cleanup.js";
 import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
 import { parseDarwinMounts, readMounts, temporaryCopy } from "../daemon/temporary-copy.js";
 import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
@@ -92,7 +92,7 @@ await cell("only an explicit start caller opts into Windows registration recover
   assert.equal(restart.length, 1);
   assert.equal(restart[0]!.length, 4, "the update/version restart cannot restore registration");
   assert.deepEqual(calls("service-stop.ts", "restartWindowsInstalled").map(args => args[6]), ["restoreRegistration"]);
-  assert.deepEqual(calls("service-manage.ts", "restartWindowsInstalled").map(args => args.length), [6], "Settings Restart does not opt in");
+  assert.deepEqual(calls("service-manage.ts", "restartWindowsInstalled").map(args => args.length), [6, 6], "Settings Restart does not opt in, also where the service hangs");
   assert.equal(calls("repair.ts", "restartInstalled").length, 1, "version mismatch uses the restart entry");
   assert.equal(calls("update-entry.ts", "restartInstalled").length, 2, "updates use the restart entry");
   assert.equal(calls("update-deferred-activation.ts", "restartInstalled").length, 1);
@@ -102,7 +102,7 @@ await cell("finding 5: a move refuses a newer service and allows an older or equ
   const newer = step({ status: status({ version: "2.5.0" }), statusUnknown: false, service: other("2.5.0") }, "service-owner");
   assert.equal(newer.outcome, "cannot", "a newer copy is not replaced by an older one");
   assert.equal(newer.consent, undefined);
-  assert.equal(newer.found, "A newer copy of Cotal runs the background service. Update this app, then repair again.");
+  assert.equal(newer.found, "A newer copy of Cotal runs the background service. Update this app, then check again.");
   const prerelease = step({ status: undefined, statusUnknown: false, service: other("2.4.0-beta.1") }, "service-owner");
   assert.equal(prerelease.outcome, "fix", "a prerelease of this version is older and can be moved");
   const same = step({ status: status(), statusUnknown: false, service: other(VERSION) }, "service-owner");
@@ -141,10 +141,20 @@ await cell("finding 9: a failed step returns the partial result and runs nothing
   assert.equal(calls, 2, "the step after a failure does not run");
   assert.deepEqual(done.map(item => [item.step, item.changed, item.failed]), [
     ["service-running", "changed", undefined],
-    ["agent-apps", undefined, "Repair could not finish this step. Details shows what the background service said."],
+    ["agent-apps", undefined, "Cotal couldn't finish this step."],
     ["spaces", undefined, undefined],
   ]);
-  assert.equal(done[1]!.detail, "raw daemon text", "Details keeps what the service said");
+  assert.equal(done[1]!.detail, "raw daemon text", "what the service said is kept");
+});
+
+await cell("an old registration that went while the rest of its step did not says what is left, and any other failure says nothing of that", async () => {
+  const removal: RepairStep = { step: "stale-registration", outcome: "fix", found: "f", space: "team", change: "Remove the old registration and start the agent host again." };
+  const ended = async (error: Error) => { const [done] = await runSteps([removal], async () => { throw error; }); return [done!.changed, done!.failureReason, done!.afterRemoval]; };
+  assert.deepEqual([
+    await ended(new StaleCleanupRefusal("unfinished", "the agent host did not start", "start")),
+    await ended(new StaleCleanupRefusal("unfinished", "the removal of the space was not recorded", "disconnect")),
+    await ended(new StaleCleanupRefusal("still-running", "it still answers")), await ended(new Error("raw daemon text")),
+  ], [[undefined, "unfinished", "start"], [undefined, "unfinished", "disconnect"], [undefined, "still-running", undefined], [undefined, undefined, undefined]]);
 });
 
 await cell("agent apps: only a confirmed pickup is fixed; agents running is waiting; no confirmation fails the step", () => {
@@ -259,7 +269,7 @@ await cell("W3: a service record Repair cannot verify is a cannot step, never Re
   const owner = planFrom(probe!, VERSION).steps.find(item => item.step === "service-owner")!;
   assert.equal(owner.outcome, "cannot");
   assert.equal(owner.action, "reinstall");
-  assert.equal(owner.found, "Cotal can't confirm the background service on this computer is the one it set up, so Repair won't change it. Download Cotal and install it again to replace the service.");
+  assert.equal(owner.found, "Cotal can't confirm the background service on this computer is the one it set up, so it won't change it. Download Cotal and install it again to replace the service.");
   assert.equal(probeFailure(new Error("EACCES")), undefined, "anything that is not a refusal still throws");
 });
 
@@ -278,7 +288,7 @@ await cell("W5: a move refuses when the other copy's version cannot be read or c
     const owner = step({ status: undefined, statusUnknown: false, service: other(version) }, "service-owner");
     assert.equal(owner.outcome, "cannot", `version ${version}`);
     assert.equal(owner.action, "update");
-    assert.equal(owner.found, "Cotal can't tell which version the other copy is, so it won't replace it with this one. Update this app, then repair again.");
+    assert.equal(owner.found, "Cotal can't tell which version the other copy is, so it won't replace it with this one. Update this app, then check again.");
   }
 });
 
@@ -304,7 +314,7 @@ await cell("W7: every step that changes the service runs inside the admission ga
   const blocked = await runSteps([fix("service-running"), fix("spaces")], async () => "ok", undefined, undefined,
     async () => { throw Object.assign(new Error("Wait for the current change to finish, then try again."), { code: "LIFECYCLE_BLOCKED" }); });
   assert.deepEqual(blocked.map(item => [item.step, item.changed, item.failed]), [
-    ["service-running", undefined, "Another change is running on this computer. Wait for it to finish, then choose Repair again."],
+    ["service-running", undefined, "Another change is running on this computer. Wait for it to finish, then try again."],
     ["spaces", undefined, undefined],
   ], "a held gate fails the first step and changes nothing");
 });
@@ -314,7 +324,7 @@ await cell("W8: a rolled-back move and a failed restore each get their own next 
   assert.match(rolled, /Keep using the other copy for now, and update this app before trying again\./);
   assert.match(rolled, /don't start again by themselves/);
   const restore = failedCopy({ native: { code: "MOVE_RESTORE_FAILED" } });
-  assert.equal(restore, "This app's service didn't start, and the other copy's service didn't start again either, so no background service runs on this computer. Choose Repair to set up this app's service.");
+  assert.equal(restore, "This app's service didn't start, and the other copy's service didn't start again either, so no background service runs on this computer. This app's service can be set up again.");
 });
 
 await cell("a recorded service that can't run (gone, under App Translocation or on a read-only disk image) is moved whatever its version; a Downloads or writable-disk copy keeps the version guard", () => {
@@ -378,7 +388,7 @@ await cell("one table for a temporary copy: translocation and a read-only volume
 
 // While an installed update hands the background service over, the app tells the plan so with a deadline (its native code
 // owns the number) and the version. Until that deadline, or until the service answers on that version, Repair leaves it alone.
-const PENDING_WORDS = "Cotal is finishing an update and restarts the background service itself. Repair leaves the service alone until the update is done.";
+const PENDING_WORDS = "Cotal is finishing an update and restarts the background service itself. Nothing else changes it until the update is done.";
 const guard = repairModule as unknown as { handoverPending(handover: { until: number; target: string } | undefined, version: string, status: DaemonStatus | undefined, now: number): boolean; handoverRefusal(probe: RepairProbe): string | undefined };
 const NOW = 1_800_000_000_000;
 const waiting = (extra: Partial<RepairProbe> = {}) => ({ statusUnknown: false, service: { kind: "this" }, handoverPending: true, ...extra }) as RepairProbe;
