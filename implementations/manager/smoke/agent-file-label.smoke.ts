@@ -55,6 +55,9 @@ try {
     "a relative root": [".", join(".cotal", "agents", "critic.md")], "a relative root and a full path": [".", join(agents, "critic.md")],
     "a linked root": [linked, join(agents, "critic.md")], "a link in the path": [root, join(linked, ".cotal", "agents", "critic.md")] };
   const read = Object.fromEntries(Object.entries(spellings).map(([name, [from, path]]) => [name, agentEnrollmentLabel(from!, path!, "socrates")]));
+  process.chdir(join(linked, ".cotal", "agents"));
+  read["the bare name, from inside the linked catalog"] = agentEnrollmentLabel(root, "critic.md", "socrates");
+  process.chdir(root);
   const outsiders = [join(outside, "critic.md"), join("elsewhere", "critic.md"), join(linked, "elsewhere", "critic.md")].flatMap((path) => [root, ".", linked].map((from) => agentEnrollmentLabel(from, path, "ada")));
   process.chdir(cwd);
   check("a catalog persona is found however its path is written", Object.values(read).every((label) => label === "critic"), read);
@@ -62,7 +65,7 @@ try {
   symlinkSync(join(outside, "notes.md"), join(agents, "pointer.md"));
   check("a link in the catalog is an entry of it, wherever it points", await labelled("pointer") === "ada pointer", sent[0]);
   check("a catalog persona given by a path with a dot is enrolled as socrates critic", await labelled("helper", `${agents}/./critic.md`) === "socrates critic", sent[0]);
-  const others = [join(agents, "sub", "critic.md"), join(root, ".cotal", "critic.md"), join(agents, "critic"), join(agents, ".md"), join(agents, "   .md")].map((path) => agentEnrollmentLabel(root, path, "ada"));
+  const others = [join(agents, "sub", "critic.md"), `${agents}/no-such-folder/../critic.md`, join(root, ".cotal", "critic.md"), join(agents, "critic"), join(agents, ".md"), join(agents, "   .md")].map((path) => agentEnrollmentLabel(root, path, "ada"));
   check("a file that is no catalog entry never names the agent", others.every((label) => label === "ada"), others);
 } finally { rmSync(root, { recursive: true, force: true }); }
 console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells - failed} failed=${failed}`);
