@@ -213,7 +213,10 @@ reply does not prove that the operation did not run. A liveness probe interrupte
 classification.
 
 A restart verify-evicts every holder in the manager's credential family, and the family keeps a
-ledger row for every credential an earlier incarnation was issued. The manager keeps its serve,
+ledger row for every credential an earlier incarnation was issued. On the same computer, the
+Manager can reuse a verified local copy of older rows and download only the newer entries. If it
+cannot verify the copy against the broker, it reads the full family. The startup log reports how
+many credential rows came from the copy and how many came from the broker. The manager keeps its serve,
 goal-writer and session-ledger identities across restarts, so restarts add no holders; each attach
 session adds one serving holder. The manager sends those holders
 as one `evictPrincipals` request per 256, and the daemon answers each request with one shared sweep

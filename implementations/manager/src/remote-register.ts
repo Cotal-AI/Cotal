@@ -28,7 +28,8 @@ import {
   type EpServeGrant,
 } from "@cotal-ai/core";
 import { MANAGER_ENDPOINT, managerAuthorityContractSource, managerClusterArtifacts } from "./manager-service-contract.js";
-import { registrationProgress, watchFamilyRead } from "./registration-progress.js";
+import { logCredentialHistory, registrationProgress, watchFamilyRead } from "./registration-progress.js";
+import { managerFamilyCopyFile } from "./family-copy-file.js";
 
 function brokerDialFailed(error: unknown, server: string): boolean {
   if (unansweredDial(error)) return true;
@@ -158,6 +159,7 @@ export async function registerRemoteManagerAuthority(args: {
   reconcileForeignRegistration?: (instanceId: string) => Promise<void>;
   /** Fields the registration's first status carries, such as the session anchors. */
   status?: Parameters<typeof registerServingInstance>[1]["status"];
+  workspaceRoot?: string;
 }): Promise<{ registrationRevision: number; processEpoch: number; serveGrant: EpServeGrant }> {
   let prepareCreds = args.prepareCreds;
   const identity = credsClaims(prepareCreds).sub;
@@ -220,6 +222,10 @@ export async function registerRemoteManagerAuthority(args: {
         endpoint: MANAGER_ENDPOINT,
         instanceId: args.instanceId,
         opId: args.instanceId,
+        onFamilyReadComplete: logCredentialHistory,
+        ...(args.workspaceRoot !== undefined ? { familyCopy: managerFamilyCopyFile(args.workspaceRoot, {
+          space: args.space, endpoint: MANAGER_ENDPOINT, instanceId: args.instanceId,
+        }, true) } : {}),
         evict: hostEviction(args.evict, verifiedHolders, error => { maintenanceFailure = { error }; }),
       });
       const register = () => registerServingInstance(recordsKv, {

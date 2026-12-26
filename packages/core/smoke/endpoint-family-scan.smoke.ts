@@ -10,7 +10,7 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
-import { jetstreamManager, type PushConsumer } from "@nats-io/jetstream";
+import { DeliverPolicy, jetstreamManager, type PushConsumer } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import { PermissionViolationError } from "@nats-io/nats-core";
 import { openPublishDenialWatch } from "../src/endpoint-publish-denial.js";
@@ -20,7 +20,8 @@ import {
   createBrokerAuth, createSpaceAccountAuth, mintCreds, mintPublicUserJwt, credsFromJwt, remoteManagerActors, newIdentity, serverConfig, setupSpaceStreams,
   isReachable, standaloneConnectOpts, mintLifecycleUid, principalKey, DEV_OWNER, epAuthBucket, recordsBucket,
   epgateKey, epcredRowKey, provisionEndpointGateOpen, serveIssuanceGateKv, endpointRegistrationBarrier,
-  IncompleteKvScan, type EpServeLedgerRow,
+  downloadStreamSnapshot, finalizeStreamRestore, uploadStreamRestoreChunk,
+  IncompleteKvScan, rawDigest, type EndpointFamilyCopy, type EpServeLedgerRow,
 } from "@cotal-ai/core";
 import { pickFreePort } from "./_free-port.js";
 
@@ -40,6 +41,259 @@ const connections: NatsConnection[] = [];
 let passed = 0;
 const check = (name: string, ok: boolean): void => { assert.ok(ok, name); passed++; console.log(`  ✓ ${name}`); };
 const record = (data: object): void => { if (evidence) appendFileSync(join(dir, "measurements.jsonl"), JSON.stringify(data) + "\n", { mode: 0o600 }); };
+
+async function restoreCases(instanceId: string, rowFor: (id: string) => EpServeLedgerRow) {
+  // Use a throwaway bucket on an open connection. The production grant is tested separately;
+  // restoring the test stream here does not require adding privileges to a Manager executor.
+  const port = await pickFreePort(), server = `nats://127.0.0.1:${port}`;
+  const root = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+  const broker = spawn("nats-server", ["-js", "-sd", root, "-p", String(port)], { stdio: "ignore" });
+  const release = teardownOnSignal(broker, root);
+  let connection: NatsConnection | undefined;
+  try {
+    for (let i = 0; i < 100 && !(await isReachable(server)); i++) await new Promise(resolve => setTimeout(resolve, 50));
+    const nc = connection = await connect({ servers: server });
+    const kvm = new Kvm(nc), jsm = await jetstreamManager(nc);
+    const kv = await kvm.create("restore_family_copy", { allow_direct: false });
+    const { stream } = kv as Bucket;
+    const args = { endpoint, instanceId, opId: mintLifecycleUid() };
+    const issuance = serveIssuanceGateKv(kv, space, args);
+    const old = rowFor(instanceId), lapsed = rowFor(instanceId), row = rowFor(instanceId);
+    const drop = (of: EpServeLedgerRow) => jsm.streams.purge(stream, { filter: `${(kv as Bucket).prefix}.${epcredRowKey(endpoint, instanceId, of.credentialId)}` });
+    const ids = (rows: EpServeLedgerRow[]) => rows.map(entry => entry.credentialId).sort();
+    await provisionEndpointGateOpen(kv, { ...args, principal: row.holderPrincipal });
+    for (const next of [old, lapsed, row]) await issuance.stage(next);
+    const chunks: Uint8Array[] = [];
+    const snapshot = await downloadStreamSnapshot(nc, stream, {
+      deliverSubject: `_INBOX.family.${instanceId}`, onChunk: chunk => { chunks.push(chunk); },
+    });
+    let note: EndpointFamilyCopy | undefined, loads = 0;
+    const barrier = endpointRegistrationBarrier(kv, space, { ...args, familyCopy: { load: () => { loads++; return note; }, save: copy => { note = copy; } } });
+    const freeze = async () => {
+      const token = await barrier.freeze((await barrier.observe())!.revision);
+      assert.ok(token);
+      return token;
+    };
+    const successor = { generation: 1, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0 };
+    // The copy never sees the first row, which leaves without a marker after the snapshot.
+    await drop(old);
+    const token = await freeze();
+    assert.deepEqual(ids(await barrier.enumerate()), ids([lapsed, row]));
+    await barrier.revoke(row);
+    assert.ok(await barrier.reopen(token, successor));
+    const saved = note!, stored = saved.witness;
+    await freeze();
+    const warmReads: number[] = [];
+    assert.deepEqual(ids(await barrier.enumerate(progress => warmReads.push(progress.received))), ids([lapsed, row]));
+    assert.deepEqual(warmReads, [1]);
+    await drop(lapsed);
+    const afterPurge: number[] = [];
+    const remaining = await barrier.enumerate(progress => afterPurge.push(progress.received));
+    check("a marker-free stream purge forces a full family read", afterPurge.length === 2 && ids(remaining).join() === row.credentialId);
+    await jsm.streams.delete(stream);
+    const response = (await nc.request(`$JS.API.STREAM.RESTORE.${stream}`, JSON.stringify(snapshot))).json<{ deliver_subject: string }>();
+    const session = { stream, deliverSubject: response.deliver_subject };
+    for (const chunk of chunks) await uploadStreamRestoreChunk(nc, session, chunk);
+    await finalizeStreamRestore(nc, session);
+    // Repeat the same writes on the restored stream of the same broker run: every revision, byte and count
+    // the copy knows comes out the same, and only the row it never saw differs.
+    await drop(lapsed);
+    await freeze();
+    await barrier.revoke(row);
+    const again = (await kv.get(epcredRowKey(endpoint, instanceId, row.credentialId)))!;
+    assert.equal(again.revision, stored.revision);
+    assert.equal(rawDigest(again.value), stored.digest);
+    loads = 0;
+    const restored = await barrier.enumerate();
+    check("an older snapshot restored in the same broker run cannot hide a row the copy never saw", loads === 1
+      && restored.find(entry => entry.credentialId === old.credentialId)?.state === "active" && ids(restored).join() === ids([old, row]).join());
+
+    await jsm.streams.delete(stream);
+    await kvm.create("restore_family_copy", { allow_direct: false });
+    await provisionEndpointGateOpen(kv, { ...args, principal: row.holderPrincipal });
+    await freeze();
+    note = saved;
+    check("a recreated stream cannot resurrect the copied family", (await barrier.enumerate()).length === 0);
+  } finally {
+    await connection?.close();
+    if (broker.exitCode === null && broker.signalCode === null) {
+      const exit = once(broker, "exit");
+      broker.kill("SIGKILL");
+      await exit;
+    }
+    release();
+    rmSync(root, { force: true, recursive: true });
+  }
+}
+
+async function copyCases(execFor: (id: string) => Promise<{ nc: NatsConnection; kv: KV }>,
+  rowFor: (id: string) => EpServeLedgerRow, principal: string) {
+  const instanceId = mintLifecycleUid(), { nc, kv } = await execFor(instanceId);
+  const opId = mintLifecycleUid(), args = { endpoint, instanceId, opId };
+  const cold = endpointRegistrationBarrier(kv, space, args);
+  const keyOf = (row: EpServeLedgerRow) => epcredRowKey(endpoint, instanceId, row.credentialId);
+  let note: EndpointFamilyCopy | undefined, saves = 0;
+  const familyCopy = { load: () => note, save: (copy: EndpointFamilyCopy) => { note = copy; saves++; } };
+  const cached = endpointRegistrationBarrier(kv, space, { ...args, familyCopy });
+  const freeze = async () => {
+    const gate = (await cached.observe())!;
+    const token = await cached.freeze(gate.revision);
+    assert.ok(token);
+    return { token, successor: { generation: gate.generation + 1, processEpoch: gate.processEpoch,
+      registrationRevision: gate.registrationRevision, nameAuthorityRevision: gate.nameAuthorityRevision } };
+  };
+  await provisionEndpointGateOpen(kv, { endpoint, instanceId, principal });
+  const issuance = serveIssuanceGateKv(kv, space, args);
+  const active = rowFor(instanceId), unkeyed = rowFor(instanceId), deleted = rowFor(instanceId);
+  const purged = rowFor(instanceId), expired = rowFor(instanceId), bare = rowFor(instanceId);
+  for (const row of [active, unkeyed, deleted, purged, expired, bare]) await issuance.stage(row);
+  await cold.revoke(unkeyed);
+  const historical = Number(process.env.FAMILY_COPY_ROWS ?? 512);
+  assert.ok(Number.isInteger(historical) && historical > 0);
+  const witness = rowFor(instanceId);
+  for (let offset = 0; offset < historical; offset += 32) {
+    await Promise.all(Array.from({ length: Math.min(32, historical - offset) }, async () => {
+      const row = rowFor(instanceId);
+      await issuance.stage(row);
+      await cold.revoke(row);
+    }));
+  }
+  await issuance.stage(witness);
+  const first = await freeze();
+  await cached.enumerate();
+  await cached.revoke(witness);
+  assert.equal(saves, 0);
+  assert.equal(await cached.reopen(first.token - 1, first.successor), false);
+  assert.equal(saves, 0);
+  assert.equal(await cached.reopen(first.token, first.successor), true);
+  assert.equal(saves, 1);
+  assert.equal(note!.witness.key, keyOf(witness));
+  assert.ok(note!.witness.revision > note!.through);
+  const fresh = rowFor(instanceId);
+  await issuance.stage(fresh);
+  await cold.revoke(active);
+  await cold.recordRecoveredKey!(unkeyed.credentialId, newIdentity().id, 1);
+  await kv.delete(keyOf(deleted));
+  await kv.purge(keyOf(purged));
+  const second = await freeze();
+  const read = async (barrier: typeof cached) => {
+    let rowsRead = 0;
+    const { inMsgs, inBytes } = nc.stats(), before = performance.now();
+    const rows = await barrier.enumerate(() => { rowsRead++; });
+    const after = nc.stats();
+    return { rows, rowsRead, inMsgs: after.inMsgs - inMsgs, inBytes: after.inBytes - inBytes, ms: performance.now() - before };
+  };
+  const full = await read(cold), warm = await read(cached);
+  assert.deepEqual(warm.rows, full.rows);
+  check("copy reads only six tail entries while retaining the whole updated family", full.rowsRead === historical + 8 && warm.rowsRead === 6
+    && full.inMsgs > warm.inMsgs && full.inBytes > warm.inBytes);
+  const counts = ({ rows, ...counts }: typeof full) => ({ ...counts, rows: rows.length });
+  console.log(JSON.stringify({ historical, full: counts(full), warm: counts(warm) }));
+
+  const compare = async (label: string, barrier = cached) => {
+    const actual = await read(barrier), expected = await read(cold);
+    assert.deepEqual(actual.rows, expected.rows, label);
+    check(label, actual.rowsRead >= expected.rowsRead);
+  };
+  const original = note!;
+  note = { ...original, serverId: `${original.serverId}-other` };
+  await compare("another broker run reads the whole family");
+  note = { ...original, through: original.witness.revision };
+  await compare("a witness that is not newer than the copied read reads the whole family");
+  note = undefined;
+  await compare("missing or unreadable copy reads the whole family");
+  const copied = original.entries.find(entry => entry.key === keyOf(bare));
+  assert.ok(copied);
+  note = { ...original, entries: original.entries.filter(entry => entry !== copied) };
+  await compare("incomplete prefix reads the whole family");
+  for (const damaged of [{ exp: undefined }, { state: "unknown" }]) {
+    note = { ...original, entries: original.entries.map(entry => entry !== copied ? entry : {
+      key: entry.key, operation: entry.operation, revision: entry.revision,
+      value: new TextEncoder().encode(JSON.stringify({ ...JSON.parse(new TextDecoder().decode(entry.value)), ...damaged })),
+    }) };
+    await assert.rejects(async () => cached.enumerate(), /does not validate \(id\/holder\/uid\/state\/exp\)/, JSON.stringify(damaged));
+  }
+  check("copied rows go through the same required expiry and state validation", saves === 1);
+  note = original;
+  await kv.purge(keyOf(expired), { ttl: "1s" });
+  for (let i = 0; i < 40 && await kv.get(keyOf(expired)); i++) await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(await kv.get(keyOf(expired)), null);
+  await compare("expired purge marker forces a complete read");
+
+  const native = kv as Bucket;
+  const realGet = native.js.consumers.getPushConsumer.bind(native.js.consumers);
+  const interrupted = Object.create(native) as KV;
+  let interrupt = false;
+  Object.defineProperty(interrupted, "update", { value: kv.update.bind(kv) });
+  Object.defineProperty(interrupted, "js", { value: { ...native.js, consumers: { ...native.js.consumers,
+    getPushConsumer: async (...args: Parameters<typeof realGet>) => {
+      const consumer = await realGet(...args);
+      const options = args[1];
+      if (!interrupt || (note && (typeof options !== "object" || options.deliver_policy !== DeliverPolicy.StartSequence))) return consumer;
+      return Object.assign(Object.create(consumer), { consume: async () => Object.assign((async function* () {})(), { close: async () => {} }) });
+    },
+  } } });
+  // Each barrier has read the whole family once and revokes a row at the end, so it would save any copy left behind.
+  const refuseCopy = async (read: string, frozen: typeof second, copy: EndpointFamilyCopy | undefined, row: EpServeLedgerRow) => {
+    const cut = endpointRegistrationBarrier(interrupted, space, { ...args, familyCopy });
+    interrupt = false;
+    await cut.enumerate();
+    interrupt = true;
+    note = copy;
+    await assert.rejects(async () => cut.enumerate(), IncompleteKvScan);
+    await cut.revoke(row);
+    check(`an interrupted ${read} read saves no copy`, await cut.reopen(frozen.token, frozen.successor) && saves === 1);
+  };
+  await refuseCopy("tail", second, original, fresh);
+  const later = rowFor(instanceId);
+  await issuance.stage(later);
+  await refuseCopy("full", await freeze(), undefined, later);
+
+  const renewed = rowFor(instanceId);
+  await issuance.stage(renewed);
+  const third = await freeze();
+  await cached.enumerate();
+  await cached.revoke(renewed);
+  assert.equal(await cached.reopen(third.token, third.successor), true);
+  const copy = note!;
+  assert.equal(copy.witness.key, keyOf(renewed));
+  const fourth = await freeze();
+  assert.equal(await cold.reopen(fourth.token, fourth.successor), true);
+  await issuance.stage(rowFor(instanceId));
+  const fifth = await freeze();
+  const kept = await read(cached), whole = await read(cold);
+  assert.deepEqual(kept.rows, whole.rows);
+  check("a gate that an older version reopened in between keeps the copy exact", kept.rowsRead === 2 && whole.rowsRead > 2);
+  assert.equal(await cached.reopen(fifth.token, fifth.successor), true);
+  check("a registration that revokes nothing leaves the earlier copy as it is", note === copy);
+  const unsaved = rowFor(instanceId);
+  await issuance.stage(unsaved);
+  const sixth = await freeze();
+  let attempts = 0;
+  const failing = endpointRegistrationBarrier(kv, space, { ...args,
+    familyCopy: { load: () => undefined, save: () => { attempts++; throw new Error("no space left"); } } });
+  await failing.enumerate();
+  await failing.revoke(unsaved);
+  check("a copy that cannot be saved does not stop the reopen", await failing.reopen(sixth.token, sixth.successor) && attempts === 1);
+  await freeze();
+  const racing = Object.create(native) as KV;
+  const originalDecode = native.jmToWatchEntry.bind(native);
+  let purge: Promise<unknown> | undefined;
+  Object.defineProperty(racing, "jmToWatchEntry", { value: (...args: Parameters<typeof originalDecode>) => {
+    purge ??= kv.purge(keyOf(bare));
+    return originalDecode(...args);
+  } });
+  const raced = endpointRegistrationBarrier(racing, space, { ...args, familyCopy });
+  const got = await read(raced);
+  await purge;
+  const expected = await read(cold);
+  assert.deepEqual(got.rows, expected.rows);
+  check("a purge while the tail is delivered forces a complete read", !!purge && got.rowsRead > expected.rowsRead);
+  const witnessKey = copy.witness.key;
+  const witnessed = (await kv.get(witnessKey))!;
+  await kv.update(witnessKey, witnessed.value, witnessed.revision);
+  await compare("rewritten witness forces a complete read");
+}
 try {
   for (let i = 0; i < 100 && !(await isReachable(servers)); i++) await new Promise(resolve => setTimeout(resolve, 50));
   check("owned loopback broker answers", await isReachable(servers));
@@ -176,6 +430,8 @@ try {
   try { await barrier.enumerate(); } catch (error) { malformed = error; }
   check("malformed family evidence still refuses", malformed instanceof Error);
   check("parsing refusal leaves no scan consumer", (await jsm.streams.info(`KV_${epAuthBucket(space)}`)).state.consumer_count === beforeCut);
+  await copyCases(remoteFor, rowFor, principal);
+  await restoreCases(mintLifecycleUid(), rowFor);
 } finally {
   for (const nc of connections) await nc.close().catch(() => {});
   const exited = broker.exitCode === null && broker.signalCode === null ? once(broker, "exit") : Promise.resolve();
@@ -183,7 +439,7 @@ try {
   if (evidence) writeFileSync(join(dir, "OUTCOME.json"), JSON.stringify({ passed, port, brokerExited: true }) + "\n", { mode: 0o600 });
   else rmSync(dir, { recursive: true, force: true });
 }
-assert.equal(passed, 46, "all family scan cells ran");
+assert.equal(passed, 63, "all family scan cells ran");
 // A tally the shard runner reads, so `smoke:ep-serve-gate`, which runs this after its own tally,
 // does not end on check rows that no tally covers.
 console.log(`ENDPOINT FAMILY SCAN: ${passed} checks passed`);
