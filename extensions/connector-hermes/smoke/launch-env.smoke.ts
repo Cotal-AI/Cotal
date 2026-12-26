@@ -54,7 +54,7 @@ const assert: typeof nodeAssert = new Proxy(nodeAssert, {
  * guarantee is the false-green shape this package keeps being bitten by. Pinning the floor turns a
  * smaller green into a red. Raise it deliberately when you add a cell; a drop means one vanished.
  */
-const EXPECTED_CELLS = process.platform === "linux" ? 215 : 205;
+const EXPECTED_CELLS = process.platform === "linux" ? 217 : 207;
 const EXPECTED_WINDOWS_CELLS = 29;
 
 if (process.platform === "win32") {
@@ -526,6 +526,11 @@ const soul = readFileSync(join(mgdPersona, "SOUL.md"), "utf8");
 assert.equal(soul, `I review changes.\n\n${briefing(mgdConfig, "hermes")}\n`, "a managed persona's SOUL.md is the persona followed by the shared briefing for Hermes");
 setupProfile(mgdPersona, { model: "vendor/some-model", config: { ...mgdConfig, guidance: "Ask Ada before you publish." } });
 assert.match(readFileSync(join(mgdPersona, "SOUL.md"), "utf8"), /^You are connected to the Cotal mesh[\s\S]*Ask Ada before you publish\.\n$/, "standing guidance reaches an agent without a persona");
+setupProfile(mgdPersona, { model: "vendor/some-model", config: mgdConfig });
+assert.equal(existsSync(join(mgdPersona, "SOUL.md")), false, "a kept profile whose persona and guidance were taken away does not start with the old ones");
+writeFileSync(join(mgdPersona, "SOUL.md"), OP_SOUL);
+setupProfile(mgdPersona, { model: "vendor/some-model", config: mgdConfig });
+assert.equal(readFileSync(join(mgdPersona, "SOUL.md"), "utf8"), OP_SOUL, "a SOUL.md this connector did not write stays");
 rmSync(mgdPersona, { recursive: true, force: true });
 rmSync(mgdNone, { recursive: true, force: true });
 rmSync(mgdSet, { recursive: true, force: true });

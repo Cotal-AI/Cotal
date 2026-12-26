@@ -117,7 +117,6 @@ export class SkillSync {
   private async pass(): Promise<void> {
     const view = readSkillView(this.dir);
     if (!view) return;
-    for (const { name } of view.skills) this.given.add(name);
     if (view.revision === this.applied) {
       if (this.readBacks > 0 && this.harness.idle()) await this.readBack(view);
       return;
@@ -148,10 +147,11 @@ export class SkillSync {
     return reportSkills(view, listed, (path) => managedSkillPath(path, view.store, this.dir, this.harness.links), (actual, wanted) => folder(actual) === folder(wanted), this.given);
   }
 
-  /** Read the harness's list and say whether it shows the view. A list that does not is read again on
-   *  the next passes, because a harness that watches a folder needs a moment. */
+  /** Read the harness's list and say whether it shows the view it took. A list that does not is read
+   *  again on the next passes, because a harness that watches a folder needs a moment. */
   private async readBack(view: SkillView): Promise<void> {
     this.readBacks -= 1;
+    for (const { name } of view.skills) this.given.add(name);
     let listed: Awaited<ReturnType<SkillHarness["list"]>>;
     try { listed = await this.harness.list(); }
     catch (error) { return this.report(view, "unconfirmed", { skills: this.last, reason: `${this.harness.harness} did not give its skill list: ${rejectionText(error)}` }); }

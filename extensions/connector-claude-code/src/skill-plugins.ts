@@ -45,7 +45,11 @@ function stagePlugins(dir: string, view: SkillView) {
   const staging = mkdtempSync(join(dir, ".plugins-"));
   const next = join(staging, "next");
   const previous = join(staging, "previous");
-  const commit = () => rmSync(staging, { recursive: true, force: true });
+  // Claude Code reads nothing in here, so a folder that cannot be removed, as one in use on Windows, fails no change.
+  const commit = () => {
+    try { rmSync(staging, { recursive: true, force: true }); }
+    catch (error) { console.error(`could not remove ${staging}: ${rejectionText(error)}`); }
+  };
   const restore = () => { if (existsSync(previous)) renameSync(previous, root); };
   try {
     writeSkillPlugins(next, view);

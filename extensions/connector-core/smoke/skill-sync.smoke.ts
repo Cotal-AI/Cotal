@@ -68,6 +68,18 @@ try {
   assert.equal(report().state, "unconfirmed");
   assert.equal(report().reason, "still listed: launched");
 
+  // A skill that was taken off again before the harness could take it was never ours. One of that name is the harness's own.
+  let free = false;
+  const untaken = new SkillSync(dir, { harness: "Scripted application 1.0", idle: () => free, async apply() {}, async list() { return [{ name: "chosen" }]; } }, 0, 60_000);
+  request(view(8, [one]));
+  await untaken.settle();
+  assert.equal(report().state, "waiting");
+  free = true;
+  request(view(9));
+  await untaken.settle();
+  assert.deepEqual([report().state, report().reason], ["listed", undefined]);
+  request(view(0));
+
   // A link that is gone is still ours by its place, also below a folder that is reached through a link.
   const alias = join(root, "alias");
   symlinkSync(root, alias, "junction");
@@ -144,7 +156,7 @@ try {
   assert.deepEqual(report().skills, [{ name: "chosen", from: "other", path: realpathSync(personal) }]);
   assert.deepEqual(readdirSync(links), []);
   console.log("skill sync smoke: waits, verifies versions and removals, and preserves personal copies");
-  emitSentinel({ passed: 9, failed: 0 });
+  emitSentinel({ passed: 10, failed: 0 });
 } finally {
   sync.stop();
   rmSync(root, { force: true, recursive: true });

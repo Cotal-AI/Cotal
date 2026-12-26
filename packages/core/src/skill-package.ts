@@ -182,7 +182,7 @@ function readManifest(texts: Map<string, string>, problems: Problems): Pick<Skil
   const extensions = manifest.extensions === undefined ? {} : record(manifest.extensions);
   const block = extensions?.[OPERATING_MODEL_DIR];
   const own = record(block) ?? {};
-  const displayName = manifest.displayName ?? own.displayName;
+  const displayName = manifest.displayName === undefined ? own.displayName : manifest.displayName;
   const { replaces } = own;
   const bad = problems.list.length;
   for (const key of Object.keys(manifest)) if (!MANIFEST_KEYS.has(key)) problems.add("plugin.json", `${JSON.stringify(key)} is not accepted`);
