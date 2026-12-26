@@ -479,22 +479,21 @@ test("a look that was cancelled leaves the row that says nobody saw the end, and
   });
 });
 
-test("Cancel ends a check also while it reads who runs the service", async context => {
+test("a check is over once the service has answered, and Settings reads by itself who runs it", async context => {
   const it = await started(context), { app } = it, { service } = app;
   await service.look();
   it.replies.restart = refused("OPERATION_UNKNOWN", { message: "No answer." });
   app.ask("restart");
   app.answer();
   await settle();
-  const { portrait } = service.get();
-  assert.equal(portrait?.availability, "running");
+  assert.deepEqual([it.state("service"), code(it)], ["failed", "OPERATION_UNKNOWN"]);
   it.replies.service = undefined;
   app.operations.again("service");
   await settle();
-  assert.deepEqual([it.state("service"), service.get().looking], ["running", true]);
-  app.operations.end("service");
+  assert.deepEqual([it.state("service"), service.get().looking], [undefined, true]);
+  it.last("service").answer({ availability: "running", version: VERSION, kind: "app", own: true, identityKnown: true, agents: [], lines: [] });
   await settle();
-  assert.deepEqual([it.last("service").stopped, it.state("service"), code(it), service.get().looking, service.get().portrait], [true, "failed", "OPERATION_UNKNOWN", false, portrait]);
+  assert.deepEqual([service.get().portrait?.availability, service.get().looking], ["running", false]);
 });
 
 test("the button on a start that didn't finish looks first", async context => {

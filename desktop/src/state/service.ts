@@ -280,11 +280,11 @@ export class Service extends Store<ServiceState> {
     }
   }
 
-  /** Look how it is, and who runs it. The page says it. While the service says neither, nobody knows more than before. */
+  /** Look how it is. The page says it, and reads by itself who runs it. While the service doesn't say, nobody knows more than before. */
   private check(): Promise<void> {
     return this.app.operations.run("service", { label: "Checking the background service…", failure: "Cotal couldn't check the background service", look: true }, async ({ signal }) => {
       const ready = await this.read({ signal });
-      if (this.looks) await this.look(signal);
+      if (this.looks) void this.look();
       if (!ready && !notRunning(this.get().error)) throw unheard("how this ended");
     });
   }
@@ -372,12 +372,11 @@ export class Service extends Store<ServiceState> {
     }
   }
 
-  /** Read what set the service up, for Settings. After Cancel what was read before stays. */
-  async look(signal?: AbortSignal): Promise<void> {
+  /** Read what set the service up, for Settings. */
+  async look(): Promise<void> {
     const n = ++this.looks;
     this.set({ looking: true });
-    const portrait = await this.app.bridge.request({ op: "service" }, { signal }).then(readPortrait).catch(() => signal?.aborted ? this.get().portrait : undefined);
+    const portrait = await this.app.bridge.request({ op: "service" }).then(readPortrait).catch(() => undefined);
     if (n === this.looks) this.set({ portrait, looking: false });
-    signal?.throwIfAborted();
   }
 }

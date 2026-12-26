@@ -90,6 +90,14 @@ test("a sign-in nobody saw the end of is looked at and not started again", async
   operations.again(KEY);
   await settle();
   assert.deepEqual([it.state(KEY), it.sent("login").length], [undefined, 1]);
+  it.replies.login = refused("OPERATION_UNKNOWN", { message: "No answer." });
+  await accounts.signIn(CLOUD);
+  it.replies.spaces = undefined;
+  operations.again(KEY);
+  await settle();
+  operations.end(KEY);
+  await settle();
+  assert.deepEqual([it.last("spaces").body, it.last("spaces").stopped, it.state(KEY), it.sent("login").length], [{ op: "spaces", refresh: false }, true, undefined, 2], "Cancel ends its look at the spaces too");
 });
 
 test("a browser that does not open is said, and its page stays to open again", async context => {
