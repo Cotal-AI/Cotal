@@ -455,7 +455,7 @@ export class ManagerSessionPlane {
     if (this.#live.size + this.#reserved >= this.#maxSessions)
       throw new EpEnvelopeError(
         "resource-exhausted",
-        `the manager is already serving its maximum of ${this.#maxSessions} concurrent sessions (raise --max-sessions, or try again in a minute: a session that has lost its viewer ends by then); no session was established and no credential was minted (SPEC 13.6)`,
+        `the manager is already serving its maximum of ${this.#maxSessions} concurrent sessions (raise --max-sessions, or try again in a minute: a session that has lost its viewer may have ended by then); no session was established and no credential was minted (SPEC 13.6)`,
       );
     this.#reserved++;
     let released = false;

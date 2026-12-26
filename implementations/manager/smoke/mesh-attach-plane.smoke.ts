@@ -428,7 +428,7 @@ const view = async (grant: SessionGrant) => {
   const a = await opens(), sender = await connect({ servers: `nats://127.0.0.1:${PORT}` });
   const beat = setInterval(() => sender.publish(a.grant.subjects.in, encodeSessionFrame({ t: "credit", ack: 0 })), CHECK_MS / 5);
   c("fixture: the broker reported nobody in four looks", await within(20_000, () => a.answered >= 4));
-  c("a single credit frame between two looks keeps a session", await stateOf(a) === "active" && planeK.liveSessions === 2, await stateOf(a));
+  c("credit traffic between two looks keeps a session", await stateOf(a) === "active" && planeK.liveSessions === 2, await stateOf(a));
   clearInterval(beat);
   c("…and without one it ends", await closes(a));
   await sender.close();

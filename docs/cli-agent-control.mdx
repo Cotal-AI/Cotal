@@ -492,7 +492,7 @@ before a credential is minted and names `--max-sessions`.
 A viewer that loses its connection for good cannot tell the Manager. While a slot is free, its session
 stays open. While every slot is taken, the Manager asks the broker every 30 seconds whether each session
 still has a viewer. A session ends when nobody was there twice in a row and nothing came from the viewer
-in between, so an attach that was refused can be tried again after about a minute. The agent keeps
+in between, so it is worth trying a refused attach again after about a minute. The agent keeps
 running, and a connected viewer that types nothing keeps its session. If the broker cannot say whether
 anybody is there, the session stays.
 
