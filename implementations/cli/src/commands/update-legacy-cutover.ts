@@ -484,11 +484,11 @@ export async function runLocalLegacyBoundaryCutover(
     await holdLoop.close();
     return lift;
   };
-  /** Take the attempt back. A Manager that keeps it refuses every new agent. */
+  /** Take the attempt back. A Manager that keeps it refuses every new agent. A request that fails confirms nothing. */
   const dropAttempt = async (attemptId: string): Promise<boolean> => {
     for (const giveUpAt = clock() + DROP_WAIT_MS; ; await pause(DROP_POLL_MS)) {
       abortCalls++;
-      if (await opts.deps.abortPreservation(attemptId)) return true;
+      if (await opts.deps.abortPreservation(attemptId).catch(() => false)) return true;
       if (clock() >= giveUpAt) return false;
     }
   };
@@ -534,11 +534,11 @@ export async function runLocalLegacyBoundaryCutover(
       releaseDelivery = undefined;
       await abortRelease();
       deliveryRestarted = true;
-      const abandonLift = await holdLoop.abandon();
+      lift = await holdLoop.abandon();
       await holdLoop.close();
       const rawReason = prepared.reason ?? "post-prepare-turn-opened";
       const detail = rawReason.includes(attemptId) ? "prepare-preservation-refused" : rawReason;
-      return stayed("aborted-post-prepare", abandonLift, { detail, attemptId, kept: !(await dropAttempt(attemptId)) });
+      return stayed("aborted-post-prepare", lift, { detail, attemptId, kept: !(await dropAttempt(attemptId)) });
     }
 
     // The handle is cleared before the call so no path can run it twice, and `deliveryRestarted` is
