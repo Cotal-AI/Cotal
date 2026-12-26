@@ -365,7 +365,7 @@ for (const [label, config, expected] of [
   const composed = await unknown(fromCore!);
   check("core unknown-submission guidance in cotal_spawn stays neutral beside goal-result",
     composed.result.text.includes("do NOT retry without first checking the goal's result or whether the requested change took effect (SPEC 13.6) Next: cotal_invoke")
-      && !composed.result.text.includes("without inspecting 'ps'/'inspect' first"), composed);
+      && !composed.result.text.includes("'ps'/'inspect'"), composed);
   for (const [label, error] of [
     ["describe deadline", new EpEnvelopeError("deadline-exceeded", "no describe reply", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", requestId: goalId }])],
     ["broker no responder", new EpEnvelopeError("unavailable", "no responder", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "spawn", requestId: goalId }], "not-executed")],

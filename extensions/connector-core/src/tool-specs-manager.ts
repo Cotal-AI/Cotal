@@ -191,7 +191,7 @@ const CHECK_SPAWN = "Check the roster for the seat or ask the operator to check 
 
 function unknownSpawnSubmission(name: string, goalId: string, reason: string | undefined, canInvoke: boolean): ToolResult {
   const next = canInvoke ? goalResultCall(goalId) : CHECK_SPAWN;
-  const followUp = canInvoke ? `Next: ${next} as this same caller, or inspect 'ps'/'inspect'.` : next;
+  const followUp = canInvoke ? `Next: ${next} as this same caller.` : next;
   const message = `Spawn submission for ${name} has an unknown outcome for goal "${goalId}". Acceptance has not been confirmed; the seat may appear later. Do NOT retry: another submission could create a second lifecycle. ${reason ?? "The submission wait ended."} ${followUp} A missing result does not prove the submission failed.`;
   return { text: message, structured: { status: "unknown", name, goalId, next, message } };
 }
@@ -368,7 +368,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           const accepted = reply.data as { goalId?: string; submissionUnknown?: boolean } | undefined;
           if (!reply.ok && !pending && reply.outcome === "unknown" && accepted?.goalId && !accepted.submissionUnknown) {
             const goalId = accepted.goalId;
-            const followUp = canInvoke ? "Inspect 'ps'/'inspect' or read manager goal-result for this goal as the same caller." : CHECK_SPAWN;
+            const followUp = canInvoke ? `Read the outcome with ${goalResultCall(goalId)} as this same caller.` : CHECK_SPAWN;
             const message = `Spawn for ${name} was accepted as goal "${goalId}", but its outcome is not known yet. It may still be starting or may already have succeeded. An identical retry in this session returns the same goal instead of submitting another spawn. ${followUp}`;
             return { text: message, structured: { status: "unknown", name, goalId, manager: reply.instanceId, message } };
           }
