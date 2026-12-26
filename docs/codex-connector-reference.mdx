@@ -81,7 +81,8 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   per space+name under `.cotal/codex/`, rooted at the manager's workspace): your `~/.codex`
   config.toml, hooks, and MCP servers never load into a managed agent, and Codex's per-project
   trust records never touch your real config. Your `auth.json` is symlinked in (re-linked each
-  launch), so ChatGPT-plan token refreshes never fork. Without a sign-in the launch fails with that
+  launch), so ChatGPT-plan token refreshes never fork. When `CODEX_HOME` leads to the agent's own
+  folder over a link, the sign-in in it stays. Without a sign-in the launch fails with that
   reason once Codex reports it, unless the model provider needs no OpenAI sign-in.
   `OPENAI_API_KEY` in the environment does not count, because Codex's app-server does not read it.
   When Cotal can't tell whether `auth.json` is there, the launch stops and says so. Keyring-stored credentials are not wired through the isolated

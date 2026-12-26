@@ -8,18 +8,23 @@
  *
  * The answers below are the ones `reg.exe` and `whoami.exe` gave on Windows Server 2022 and 2025 to an
  * ordinary account and to an administrator, each beside a real try to make a link. On other systems the
- * suite puts them in place of the two programs. The last check asks the real system.
+ * suite puts them in place of the two programs. One check asks the real system.
+ *
+ * `CODEX_HOME` can lead to the agent's own folder. The last part starts the agent's real host with such
+ * a name and looks at the sign-in in that folder afterwards.
  *
  * Run: pnpm smoke:codex-sign-in-link
  */
 import childProcess from "node:child_process";
-import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, type LaunchOpts } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { codexConnector } from "../src/index.js";
+import { codexSeatHome } from "../src/session.js";
 import { linkSignIn, operatorCodexHome, signInLinkRefusal } from "../src/sign-in-link.js";
 
 const { check, finish } = createSuite();
@@ -157,6 +162,43 @@ try {
   const linked = thrown(() => linkSignIn(signedIn, agent));
   if (!tried) check("the agent's folder has a link to the sign-in", !linked && readlinkSync(join(agent, "auth.json")) === join(signedIn, "auth.json") && existsSync(join(agent, "auth.json")));
   else check("the agent's link fails for the same reason", denied ? linked?.message === REFUSAL : !!linked?.message.includes(`own Codex folder: ${tried.code}:`), linked?.message);
+
+  // The agent's real host. It ends by itself right after it prepared the folder: the file it is to keep its conversation in is not this agent's.
+  const names = { space: "s", name: "Seat" }, seat = codexSeatHome(root, names.space, names.name), seatFile = join(seat, "auth.json");
+  mkdirSync(seat, { recursive: true });
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "CODEX_HOME"));
+  const PREPARED = "Codex session state path does not match this lifecycle";
+  /** The last line the host wrote before it ended. */
+  const host = (codexHome: string): string => childProcess.spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), fileURLToPath(new URL("../src/host-main.ts", import.meta.url))], {
+    cwd: root, encoding: "utf8", timeout: 120_000, windowsHide: true,
+    env: { ...clean, CODEX_HOME: codexHome, COTAL_HOME: join(root, "cotal"), COTAL_SPACE: names.space, COTAL_NAME: names.name, COTAL_LIFECYCLE_UID: "l".repeat(30), COTAL_CODEX_HOME: root, COTAL_CODEX_SESSION_STATE: join(root, "another-agent.json") },
+  }).stderr.trimEnd().split(/\r?\n/).at(-1)!;
+  /** Whether the agent's own sign-in is there as it was, after a host that got as far as `end`. */
+  const keeps = (codexHome: string, end: string): boolean => {
+    writeFileSync(seatFile, "mine");
+    const said = host(codexHome), kept = existsSync(seatFile) && readFileSync(seatFile, "utf8") === "mine";
+    if (!said.includes(end) || !kept) console.log(`  the host said: ${said}`);
+    return said.includes(end) && kept;
+  };
+  check("the host leaves the sign-in in the agent's own folder when CODEX_HOME names that folder", keeps(seat, PREPARED));
+  symlinkSync(root, join(root, "way"), "junction");
+  check("also when CODEX_HOME leads there over a link", keeps(codexSeatHome(join(root, "way"), names.space, names.name), PREPARED));
+  const upper = join(root, ".cotal", "CODEX", seat.slice(join(root, ".cotal", "codex").length + 1).toUpperCase());
+  if (existsSync(upper)) check("also when CODEX_HOME writes it in other letters, which this disk takes for the same", keeps(upper, PREPARED));
+  else console.log("  - not tried: other letters are another folder on this disk");
+  if (process.platform !== "win32") {
+    symlinkSync("around", join(root, "around"));
+    check("it stops before it removes anything when it can't tell where CODEX_HOME leads", keeps(join(root, "around"), "Cotal can't tell whether CODEX_HOME leads to this agent's own Codex folder: ELOOP"));
+  }
+  if (!tried) {
+    const elsewhere = join(folder("elsewhere", true), "auth.json");
+    rmSync(seatFile);
+    symlinkSync(elsewhere, seatFile);
+    check("with another CODEX_HOME the host links the sign-in in there, in place of an older link", host(signedIn).includes(PREPARED) && readlinkSync(seatFile) === join(signedIn, "auth.json") && existsSync(elsewhere));
+  }
+  rmSync(seatFile, { force: true });
+  writeFileSync(seatFile, "old");
+  check("with one that isn't there, the agent has no sign-in", host(join(root, "gone")).includes(PREPARED) && !existsSync(seatFile));
 } finally {
   if (before === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = before;
   rmSync(root, { recursive: true, force: true });
