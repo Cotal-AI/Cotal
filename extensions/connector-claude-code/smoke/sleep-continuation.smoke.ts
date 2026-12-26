@@ -221,9 +221,9 @@ async function child(): Promise<void> {
     const later = await Promise.all(["2.1.358", "2.2.0", "3.0.0"].map((v) => qualified(`claude-${v}`, "", `${v} (Claude Code)`)));
     check("2f-0c with a later Claude Code release the same store lists the same conversation", later.every((answer) => JSON.stringify(answer) === JSON.stringify([SESSION])), later);
     const older = await Promise.all(["2.1.331 (Claude Code)", "2.1.358-rc.1 (Claude Code)", "2.1.358", "another program 9.9.9"].map((v, i) => qualified(`claude-old-${i}`, "", v)));
-    const unread = "the program did not report a Claude Code release";
+    const notClaude = "the program did not report a Claude Code release";
     check("2f-0d an older release, a prerelease and a program that does not say it is Claude Code are answered as unsupported, with that reason",
-      JSON.stringify(older) === JSON.stringify(["Claude Code 2.1.331 is older than 2.1.332", "Claude Code reported version 2.1.358-rc.1, which is not an exact release", unread, unread]
+      JSON.stringify(older) === JSON.stringify(["Claude Code 2.1.331 is older than 2.1.332", "Claude Code reported version 2.1.358-rc.1, which is not an exact release", notClaude, notClaude]
         .map((why) => ({ unsupported: `Saved sessions need Claude Code 2.1.332 or later: ${why}` }))), older);
     // Why each path refuses the folder as it is now; an empty reason is a path that took it. For the list
     // that is its folder check alone: it reads the folder first and ends at the version this stand-in reports.
