@@ -32,27 +32,38 @@ export interface OpenCodeAsk {
 export interface OpenCodePrompts {
   /** Whether this ask has a prompt here now. */
   serves(id: string): boolean;
-  /** OpenCode raised an ask that has no prompt here. One the desk refuses stays with OpenCode's own dialog. */
-  asked(ask: OpenCodeAsk): void;
+  /** OpenCode raised an ask that has no prompt here, at position `at` in its session's log where there is one.
+   *  One the desk refuses stays with OpenCode's own dialog. */
+  asked(ask: OpenCodeAsk, at?: number): void;
   /** OpenCode announced the reply to an ask, with what the reply did. */
   replied(id: string, effect: PromptEffect): void;
-  /** The turn ended, so OpenCode waits on no ask of it any more. */
-  turnEnded(): void;
+  /** A turn of the agent, or of the subagent session `scope` names, ended. OpenCode waits on nothing
+   *  that session had asked, before position `at` in its log where there is one. */
+  turnEnded(scope?: string, at?: number): void;
 }
 
 export function createOpenCodePrompts(opts: { desk(): PromptDesk | undefined; warn(msg: string): void }): OpenCodePrompts {
-  const live = new Map<string, { hold: PromptHold; answered: boolean }>();
+  /** `answer` is set once an answer was given here: its reply is on its way, or came to nothing. `over`
+   *  says that the turn ended meanwhile. */
+  type Entry = { hold: PromptHold; answer?: "sent" | "lost"; over?: true; at: number; scope: string | undefined };
+  const live = new Map<string, Entry>();
   return {
     serves: (id) => live.has(id),
-    asked(ask) {
+    asked(ask, at = -1) {
       const desk = opts.desk();
       if (!desk) return;
-      const entry = { answered: false } as { hold: PromptHold; answered: boolean };
+      const entry = { at, scope: ask.content.source?.scope } as Entry;
       try {
         entry.hold = desk.open({ content: ask.content, openMs: OPEN_MS, settleMs: SETTLE_MS }, {
           deliver: async (verdict) => {
-            entry.answered = true;
-            return (await ask.reply(verdict)) ? { kind: "confirmed" } : { kind: "gone" };
+            entry.answer = "sent";
+            try {
+              return (await ask.reply(verdict)) ? { kind: "confirmed" } : { kind: "gone" };
+            } catch (e) {
+              entry.answer = "lost";
+              if (entry.over) entry.hold.settle({ kind: "withdrawn" });
+              throw e;
+            }
           },
           end: () => {
             live.delete(ask.id);
@@ -67,10 +78,15 @@ export function createOpenCodePrompts(opts: { desk(): PromptDesk | undefined; wa
     replied(id, effect) {
       const entry = live.get(id);
       // The reply to an answer given here is reported by `deliver`, from OpenCode's own answer.
-      if (entry && !entry.answered) entry.hold.settle({ kind: "local", seen: { tie: "prompt", effect } });
+      if (entry && !entry.answer) entry.hold.settle({ kind: "local", seen: { tie: "prompt", effect } });
     },
-    turnEnded() {
-      for (const entry of live.values()) if (!entry.answered) entry.hold.settle({ kind: "withdrawn" });
+    turnEnded(scope, at = Infinity) {
+      for (const entry of live.values()) {
+        if (entry.scope !== scope || entry.at >= at) continue;
+        // An answer can itself end the turn, as dismissing a question does. Its reply says whether it arrived.
+        if (entry.answer === "sent") entry.over = true;
+        else entry.hold.settle({ kind: "withdrawn" });
+      }
     },
   };
 }
@@ -96,8 +112,8 @@ const ONCE: PromptOption = { id: "once", label: "Allow once", effect: "proceed" 
 const REJECT: PromptOption = { id: "reject", label: "Reject", effect: "refuse", note: "optional" };
 
 /** The prompt for a permission ask. Its subject is the gated tool call; with no call seen, it is what
- *  the call would touch. A content over the desk's limit leaves the input out, or says how large the
- *  patterns are, and then offers only Reject: the desk lets nobody approve an input it cannot show. */
+ *  the call would touch. A content over the desk's limit leaves out the input, what the call would touch
+ *  or both, each with its size, and offers only Reject: nobody approves what they cannot see. */
 export function permissionContent(p: PermissionAsk): PromptContent {
   const options = [ONCE, ...(p.always ? [{ id: "always", label: "Allow always", effect: "proceed" as const, persists: p.always }] : []), REJECT];
   const content = (subject: PromptSubject, opts: PromptOption[], body?: string): PromptContent => ({
@@ -113,8 +129,12 @@ export function permissionContent(p: PermissionAsk): PromptContent {
   const tool = p.tool;
   const shown = content(tool ? { type: "tool", name: tool.name, input: { kind: "shown", value: tool.input } } : { type: "ai.cotal.opencode.permission", data: { action: p.action, patterns: p.patterns } }, options, body);
   if (fits(shown)) return shown;
-  const omitted = tool && content({ type: "tool", name: tool.name, input: { kind: "omitted", bytes: Buffer.byteLength(canonicalJson(tool.input)) } }, [REJECT], body);
-  if (omitted && fits(omitted)) return omitted;
+  if (tool) {
+    const omitted: PromptSubject = { type: "tool", name: tool.name, input: { kind: "omitted", bytes: Buffer.byteLength(canonicalJson(tool.input)) } };
+    const touches = `What this call would touch is too large to show here (${Buffer.byteLength(body)} bytes).`;
+    const smaller = [content(omitted, [REJECT], body), content(shown.subject!, [REJECT], touches), content(omitted, [REJECT], touches)].find(fits);
+    if (smaller) return smaller;
+  }
   return content({ type: "ai.cotal.opencode.permission", data: { action: p.action, omittedBytes: Buffer.byteLength(canonicalJson(p.patterns)) } }, [REJECT]);
 }
 

@@ -15,6 +15,8 @@ import { isDeepStrictEqual } from "node:util";
 import { AGENT_PROMPT_CONTENT_MAX_BYTES, canonicalJson, type AgentPrompt, type CotalEndpoint, type EpPrincipalServeContext, type PromptState, type PromptsOutput } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { createPromptDesk, type ServedPromptDesk } from "../../connector-core/src/prompt-desk.js";
+import type { OpenCode2Context, OpenCode2Event } from "../src/opencode2-types.js";
+import { runOpencode2Events } from "../src/plugin2.js";
 import { opencode1Asks, opencode2Asks, type OpenCodeAsks } from "../src/prompt-asks.js";
 import { opencodeConnector } from "../src/extension.js";
 
@@ -24,7 +26,7 @@ const flush = async (): Promise<void> => {
 };
 
 const SESSION = "ses_main";
-interface World { desk: ServedPromptDesk; asks: OpenCodeAsks; sent: { path: string; method: string; body?: unknown }[]; holds: boolean; warnings: string[] }
+interface World { desk: ServedPromptDesk; asks: OpenCodeAsks; sent: { path: string; method: string; body?: unknown }[]; holds: boolean | (() => Promise<boolean>); warnings: string[] }
 
 function world(line: 1 | 2, opts: { served?: boolean } = {}): World {
   let seq = 0;
@@ -38,7 +40,7 @@ function world(line: 1 | 2, opts: { served?: boolean } = {}): World {
     session: () => SESSION,
     send: async (path, init) => {
       w.sent.push({ path, method: String(init.method), ...(init.body ? { body: JSON.parse(String(init.body)) } : {}) });
-      return w.holds;
+      return typeof w.holds === "function" ? w.holds() : w.holds;
     },
   });
   return w;
@@ -148,12 +150,150 @@ console.log("\nOpenCode 2.x: a permission ask");
     isDeepStrictEqual(p.content.source, { harness: "opencode", scope: "ses_child", toolCallId: "call_1" }), p.content.source);
 }
 
+console.log("\nA subagent in the background goes on after the agent's own turn");
+/** One line's subagents: their tool calls, their asks and the events of their sessions. 2.x events go
+ *  through the plugin's event loop, which is still reading when `emit` returns. */
+function subagents(line: 1 | 2, ...sessions: string[]) {
+  const w = world(line);
+  const queue: OpenCode2Event[] = [];
+  let wake = (): void => {};
+  const stream = async function* () { for (;;) { const ev = queue.shift(); if (ev) yield ev; else await new Promise<void>((r) => { wake = r; }); } };
+  const nothing = { event() {} }, done = async () => {};
+  if (line === 2) void runOpencode2Events({ event: { subscribe: stream } } as unknown as OpenCode2Context, new AbortController().signal,
+    { agent: { noteActivity() {} } as never, asks: w.asks, commands: nothing, native: nothing, sessionSteer: nothing, safeStatus: done, completeTurn: done, ack() {}, abandon() {}, state: { sessionID: SESSION } },
+    { owns: () => true, shutdown() {}, ended() {} });
+  const emit = async (type: string, data: Record<string, unknown>, durable?: OpenCode2Event["durable"]): Promise<void> => {
+    if (line === 1) w.asks.event(type, data);
+    else { queue.push({ type, data, ...(durable ? { durable } : {}) }); wake(); }
+    await flush();
+  };
+  const created = (id: string): void => w.asks.event("session.created", line === 1 ? { info: { id, parentID: SESSION } } : { sessionID: id, parentID: SESSION });
+  for (const id of ["ses_child", ...sessions]) created(id);
+  return {
+    w,
+    created,
+    ends: line === 1 ? ["session.idle"] : ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"],
+    emit,
+    /** An event of a session's life, at position `seq` of its log when given. 1.x names a deleted session in `info`. */
+    event: (type: string, session: string, seq?: number) => emit(type, line === 1 && type === "session.deleted" ? { info: { id: session, parentID: SESSION } } : { sessionID: session },
+      seq === undefined ? undefined : { aggregateID: session, seq }),
+    started: (id: string, session: string, command: string) => w.asks.toolStarted(id, { name: "bash", input: () => ({ command }) }, session),
+    /** Raises an ask that names the call `call`, and answers the id of its prompt. */
+    async ask(id: string, session: string, call: string): Promise<string> {
+      const before = new Set(list(w).open.map((s) => s.id));
+      await emit("permission.asked", line === 1
+        ? { id, sessionID: session, permission: "bash", patterns: ["git push"], always: [], tool: { messageID: "msg_1", callID: call } }
+        : { ...permission2(id, session), source: { type: "tool", messageID: "msg_1", id: call } });
+      return list(w).open.find((s) => !before.has(s.id))?.id ?? "none";
+    },
+    subject: (id: string) => id === "none" ? undefined : read(w, id).content.subject,
+  };
+}
+const shownInput = (command: string) => ({ type: "tool", name: "bash", input: { kind: "shown", value: { command } } });
+const isOpen = (w: World, id: string) => stateOf(w, id)?.kind === "open";
+const isWithdrawn = (w: World, id: string) => closedAs(stateOf(w, id), { kind: "withdrawn" });
+for (const line of [1, 2] as const) {
+  {
+    const { ask, created } = subagents(line);
+    created("");
+    check(`${line}.x: a session without an id is no subagent, and its ask opens no prompt`, (await ask("per_none", "", "call_1")) === "none");
+  }
+  {
+    const { w, ask, started, subject } = subagents(line);
+    started("call_c", "ses_child", "git push");
+    const own = await ask("per_own", SESSION, "call_o"), child = await ask("per_child", "ses_child", "call_c");
+    w.asks.turnEnded();
+    await flush();
+    check(`${line}.x: \`turnEnded\`, for the agent's own turn, withdraws its own ask and leaves a subagent's open`, isWithdrawn(w, own) && isOpen(w, child), [stateOf(w, own), stateOf(w, child)]);
+    await answer(w, child, "once");
+    check(`${line}.x: the subagent's ask can still be answered, and the answer goes out for its request`,
+      closedAs(stateOf(w, child), { kind: "answered" }) && isDeepStrictEqual(w.sent, [line === 1
+        ? { path: "/permission/per_child/reply", method: "POST", body: { reply: "once" } }
+        : { path: "/api/session/ses_child/permission/per_child/reply", method: "POST", body: { decision: "once" } }]), [stateOf(w, child), w.sent]);
+    check(`${line}.x: a call the subagent started before that is still shown with its input`, isDeepStrictEqual(subject(await ask("per_later", "ses_child", "call_c")), shownInput("git push")));
+  }
+  for (const type of [...subagents(line).ends, "session.deleted"]) {
+    const { w, ask, created, event, started, subject } = subagents(line, "ses_sibling");
+    for (const session of [SESSION, "ses_child", "ses_sibling"]) started("call_1", session, `echo ${session}`);
+    const own = await ask("per_own", SESSION, "call_1"), mine = await ask("per_child", "ses_child", "call_1"), sibling = await ask("per_sibling", "ses_sibling", "call_1");
+    const shown = [own, mine, sibling].map(subject);
+    await event(type, "ses_other", 9);
+    const before = isOpen(w, mine);
+    await event(type, "ses_child", 9);
+    check(`${line}.x: \`${type}\` of a subagent's session withdraws its ask and no other`, before && isWithdrawn(w, mine) && isOpen(w, own) && isOpen(w, sibling), [before, stateOf(w, mine), stateOf(w, own), stateOf(w, sibling)]);
+    const deleted = type === "session.deleted", patterns = "ai.cotal.opencode.permission";
+    let next = subject(await ask("per_child2", "ses_child", "call_1"));
+    check(`${line}.x: after \`${type}\` ${deleted ? "no ask of that session opens a prompt" : "the session's next ask opens a prompt"}`, deleted ? next === undefined : next?.type === patterns, next);
+    if (deleted) {
+      // Only a session created under the same id could still show a call that was kept.
+      created("ses_child");
+      next = subject(await ask("per_child3", "ses_child", "call_1"));
+    }
+    const others = [await ask("per_own2", SESSION, "call_1"), await ask("per_sibling2", "ses_sibling", "call_1")].map(subject);
+    const inputs = [SESSION, "ses_child", "ses_sibling"].map((session) => shownInput(`echo ${session}`));
+    check(`${line}.x: a call id used in three sessions shows each its own input, and \`${type}\` forgets only that session's call`,
+      isDeepStrictEqual(shown, inputs) && next?.type === patterns && isDeepStrictEqual(others, [inputs[0], inputs[2]]), [shown, next, others]);
+  }
+  for (const type of [...subagents(line).ends, "session.deleted"]) for (const arrives of [true, false]) {
+    const { w, ask, event } = subagents(line);
+    const mine = await ask("per_child", "ses_child", "call_1");
+    let settle = (_arrived: boolean): void => {};
+    w.holds = () => new Promise<boolean>((resolve, reject) => { settle = (arrived) => arrived ? resolve(true) : reject(new Error("no reply")); });
+    const answered = answer(w, mine, "once");
+    await event(type, "ses_child", 9);
+    const meanwhile = stateOf(w, mine);
+    settle(arrives);
+    await answered;
+    await flush();
+    check(`${line}.x: an answer on its way at \`${type}\` closes as ${arrives ? "answered once OpenCode confirms it" : "unconfirmed once its reply fails"}`,
+      meanwhile?.kind === "sent" && closedAs(stateOf(w, mine), { kind: arrives ? "answered" : "unconfirmed" }), [meanwhile, stateOf(w, mine)]);
+  }
+}
+{
+  const { w, ask, emit } = subagents(1);
+  const mine = await ask("per_child", "ses_child", "call_1");
+  await emit("session.error", { sessionID: "ses_child" });
+  check("1.x: an error in a subagent's session, as for a command OpenCode refused, leaves its ask open", isOpen(w, mine), stateOf(w, mine));
+}
+for (const type of subagents(2).ends) {
+  {
+    const { w, ask, event, started, subject } = subagents(2);
+    await event("session.execution.started", "ses_child", 1);
+    const first = await ask("per_first", "ses_child", "call_0");
+    await event("session.execution.started", "ses_child", 3);
+    started("call_1", "ses_child", "git push");
+    const second = await ask("per_second", "ses_child", "call_1");
+    await event(type, "ses_child", 2);
+    await event(type, "ses_child", 2);
+    check(`2.x: \`${type}\` withdraws what was asked before its position in the session's log, and leaves an ask and a call from after it`,
+      isWithdrawn(w, first) && isOpen(w, second) && isDeepStrictEqual(subject(await ask("per_more", "ses_child", "call_1")), shownInput("git push")), [stateOf(w, first), stateOf(w, second), list(w)]);
+    await event(type, "ses_child", 4);
+    check(`2.x: the next \`${type}\` withdraws those too`, isWithdrawn(w, second) && list(w).open.length === 0, list(w));
+  }
+  for (const [what, durable] of [["no position", undefined], ["a position in another session's log", { aggregateID: "ses_other", seq: 1 }], ...["12", Infinity, NaN].map((seq) => [`the position ${String(seq)}`, { aggregateID: "ses_child", seq: seq as number }] as const)] as const) {
+    const { w, ask, event, emit } = subagents(2);
+    await event("session.execution.started", "ses_child", 3);
+    const mine = await ask("per_child", "ses_child", "call_1");
+    await emit(type, { sessionID: "ses_child" }, durable);
+    const next = await ask("per_next", "ses_child", "call_2");
+    const open = isOpen(w, next);
+    await event(type, "ses_child", 4);
+    check(`2.x: \`${type}\` with ${what} withdraws the session's open asks, and its later events still count`, isWithdrawn(w, mine) && open && isWithdrawn(w, next), list(w));
+  }
+}
+{
+  const { w, ask, event } = subagents(2);
+  const mine = await ask("per_child", "ses_child", "call_1");
+  await event("session.deleted", "ses_child");
+  check("2.x: a deletion without a position withdraws the session's ask, and no later one opens a prompt", isWithdrawn(w, mine) && await ask("per_next", "ses_child", "call_2") === "none", list(w));
+}
+
 console.log("\nThe gated tool call as the subject");
 {
   const w = world(2);
   // The hook's event as 2.x hands it over; a later hook may replace its input before the tool runs.
   const started = { tool: "shell", id: "call_1", input: { command: "echo perm-check" } as Record<string, unknown> };
-  w.asks.toolStarted(started.id, { name: started.tool, input: () => started.input });
+  w.asks.toolStarted(started.id, { name: started.tool, input: () => started.input }, SESSION);
   started.input = { command: "echo perm-check", timeout: 120 };
   w.asks.event("permission.asked", permission2());
   const p = read(w, only(w).id);
@@ -164,7 +304,7 @@ console.log("\nThe gated tool call as the subject");
 {
   const w = world(2);
   const input = { path: "big.txt", content: "x".repeat(AGENT_PROMPT_CONTENT_MAX_BYTES) };
-  w.asks.toolStarted("call_1", { name: "write", input: () => input });
+  w.asks.toolStarted("call_1", { name: "write", input: () => input }, SESSION);
   w.asks.event("permission.asked", { ...permission2(), action: "edit", resources: ["big.txt"], save: [] });
   const p = read(w, only(w).id);
   check("an input over the content limit is left out with its size, and only Reject is offered, since nobody may approve an input they cannot see",
@@ -172,8 +312,30 @@ console.log("\nThe gated tool call as the subject");
       && isDeepStrictEqual(p.content.options.map((o) => o.id), ["reject"]) && p.content.body?.text === "big.txt", p.content);
 }
 {
+  // Two bytes a character, so a size in characters is a wrong one.
+  const long = `echo ${"é".repeat(AGENT_PROMPT_CONTENT_MAX_BYTES)}`, touches = `What this call would touch is too large to show here (${Buffer.byteLength(long)} bytes).`;
+  const omitted = (command: string) => ({ kind: "omitted", bytes: Buffer.byteLength(canonicalJson({ command })) });
+  const prompt = (line: 1 | 2, pattern: string, tool?: { name: string; command: string }) => {
+    const w = world(line);
+    if (tool) w.asks.toolStarted("call_1", { name: tool.name, input: () => ({ command: tool.command }) }, SESSION);
+    w.asks.event("permission.asked", line === 2 ? { ...permission2(), resources: [pattern] } : { id: "per_1", sessionID: SESSION, permission: "shell", patterns: [pattern], metadata: {}, always: [], tool: { messageID: "msg_1", callID: "call_1" } });
+    const { content } = read(w, only(w).id);
+    return { subject: content.subject, body: content.body?.text, options: content.options.map((o) => o.id) };
+  };
+  for (const line of [1, 2] as const) {
+    const p = prompt(line, long, { name: "shell", command: long });
+    check(`${line}.x: a command too long to show still names its tool and the size of its input`, isDeepStrictEqual(p, { subject: { type: "tool", name: "shell", input: omitted(long) }, body: touches, options: ["reject"] }), p);
+  }
+  const short = prompt(2, long, { name: "shell", command: "ls" });
+  check("a short input is shown when only what the call would touch is too long",
+    isDeepStrictEqual(short, { subject: { type: "tool", name: "shell", input: { kind: "shown", value: { command: "ls" } } }, body: touches, options: ["reject"] }), short);
+  const unnamed = { subject: { type: "ai.cotal.opencode.permission", data: { action: "shell", omittedBytes: Buffer.byteLength(canonicalJson([long])) } }, body: undefined, options: ["reject"] };
+  const name = prompt(2, long, { name: "x".repeat(AGENT_PROMPT_CONTENT_MAX_BYTES), command: "ls" }), unseen = prompt(2, long);
+  check("a tool whose name alone is too long, or a call that was not seen, is asked about by its action", isDeepStrictEqual([name, unseen], [unnamed, unnamed]), [name, unseen]);
+}
+{
   const w = world(2);
-  w.asks.toolStarted("call_1", { name: "shell", input: () => ({ command: "echo perm-check" }) });
+  w.asks.toolStarted("call_1", { name: "shell", input: () => ({ command: "echo perm-check" }) }, SESSION);
   w.asks.turnEnded();
   w.asks.event("permission.asked", permission2());
   const p = read(w, only(w).id);
@@ -183,7 +345,7 @@ console.log("\nThe gated tool call as the subject");
 {
   const w = world(1);
   const output = { args: { command: "git push" } };
-  w.asks.toolStarted("call_1", { name: "bash", input: () => output.args });
+  w.asks.toolStarted("call_1", { name: "bash", input: () => output.args }, SESSION);
   w.asks.event("permission.asked", { id: "per_1", sessionID: SESSION, permission: "bash", patterns: ["git push"], metadata: {}, always: [], tool: { messageID: "msg_1", callID: "call_1" } });
   check("on 1.x the subject is the call `tool.execute.before` saw, its arguments shown",
     isDeepStrictEqual(read(w, only(w).id).content.subject, { type: "tool", name: "bash", input: { kind: "shown", value: { command: "git push" } } }), read(w, only(w).id).content);
@@ -198,7 +360,7 @@ const UNBUILT: [string, () => unknown, string][] = [
 const permissionOn = (line: 1 | 2) => line === 2 ? permission2() : { id: "per_1", sessionID: SESSION, permission: "bash", patterns: ["echo"], metadata: {}, always: [], tool: { messageID: "msg_1", callID: "call_1" } };
 for (const line of [1, 2] as const) for (const [what, input, reason] of UNBUILT) {
   const w = world(line);
-  w.asks.toolStarted("call_1", { name: "shell", input });
+  w.asks.toolStarted("call_1", { name: "shell", input }, SESSION);
   w.asks.event("permission.asked", permissionOn(line));
   await flush();
   check(`on ${line}.x an ask whose input ${what} opens no prompt and sends OpenCode no reply, and the log says why`,
@@ -207,7 +369,7 @@ for (const line of [1, 2] as const) for (const [what, input, reason] of UNBUILT)
 for (const line of [1, 2] as const) {
   const w = world(line);
   let broken = false;
-  w.asks.toolStarted("call_1", { name: "shell", input: () => { if (broken) throw new Error("no input"); return { command: "echo" }; } });
+  w.asks.toolStarted("call_1", { name: "shell", input: () => { if (broken) throw new Error("no input"); return { command: "echo" }; } }, SESSION);
   w.asks.event("permission.asked", permissionOn(line));
   const { id } = only(w);
   broken = true;

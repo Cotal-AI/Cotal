@@ -258,9 +258,20 @@ export interface RunLease {
  */
 export class PauseToken {
   private why: string | undefined;
+  private moving = false;
 
   pause(reason: string): void {
     this.why ??= reason;
+  }
+
+  /** Pause for a move to another Manager, which takes back the runs it finds recorded `running`. */
+  handOver(reason: string): void {
+    this.moving = true;
+    this.pause(reason);
+  }
+
+  get handover(): boolean {
+    return this.moving;
   }
 
   get reason(): string | undefined {
@@ -879,6 +890,13 @@ function isBrokerInterruption(e: unknown): boolean {
   return e instanceof TimeoutError || e instanceof ConnectionError || requestError?.isNoResponders() === true;
 }
 
+/** The status to write now. A run that is being handed over stays `running` where its attempt would record
+ *  it `released`, or the next Manager would not take it back. A cancelled run is released all the same. */
+function statusNow(req: DriveRequest, state: RunStatusValue["state"]): RunStatusValue["state"] {
+  const cancelled = req.cancellation?.reason !== undefined || req.cancellationObserved?.() !== undefined;
+  return state === "released" && req.pause?.handover === true && !cancelled ? "running" : state;
+}
+
 /**
  * Persist the terminal projection without replacing the engine's answer with a store error.
  * A hosted attempt retains its connection while transport failures are retried. Every retry
@@ -903,15 +921,20 @@ async function noteFinal(
         if (current?.spec.revision !== observedSpecRevision || status === undefined
           || status.value.holder !== req.lease.holder || status.value.epoch !== req.lease.epoch
           || status.value.fencingToken !== req.lease.fencingToken) return false;
-        // An acknowledged-late terminal write needs no second write. A terminal record is
-        // never reopened, and a higher tail anchor must not be rolled back by this attempt.
-        if (status.value.state !== "running") return status.value.state === state;
+        // An acknowledged-late terminal write needs no second write, unless a move was accepted since
+        // its run was released. A terminal record is never reopened, and a higher tail anchor must
+        // not be rolled back by this attempt.
+        const moved = status.value.state === "released" && statusNow(req, state) === "running";
+        if (status.value.state !== "running" && !moved) return status.value.state === state;
         expectedRevision = status.revision;
         journalHigh = Math.max(journalHigh, status.value.journalHigh);
       }
-      await note(req, state, journalHigh, observedSpecRevision, expectedRevision, failure);
-      if (recovering) console.error(`run ${req.runId}: the "${state}" status was recorded after the broker became available`);
-      return true;
+      const written = statusNow(req, state);
+      expectedRevision = await note(req, written, journalHigh, observedSpecRevision, expectedRevision, failure);
+      if (recovering) console.error(`run ${req.runId}: the "${written}" status was recorded after the broker became available`);
+      // A move that was accepted while this write was on its way needs one more.
+      if (statusNow(req, state) === written) return true;
+      recovering = false;
     } catch (e) {
       const retry = req.statusConnection !== undefined && !req.statusConnection.isClosed()
         && (isBrokerInterruption(e) || isStatusConflict(e));

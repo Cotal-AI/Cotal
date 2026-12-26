@@ -377,8 +377,9 @@ separately without a shell. No broker, manager or other dependency is started im
 
 A background service outlives the terminal or app that started it. On Linux and macOS its process
 leads a session and process group of its own, so a signal to the starting command's group does not
-reach it. On Linux, when the systemd user manager answers, `start` also runs it in a user scope of its own,
-`cotal-<space hash>-<instance>-<launch>-<nonce>.scope`, through `systemd-run --user --scope`. Each
+reach it. On Linux, when the systemd user manager answers, `start` also runs it in a user scope of its
+own, except from a login that outlives the user manager, as described below. The scope is
+`cotal-<space hash>-<instance>-<launch>-<nonce>.scope`, made with `systemd-run --user --scope`. Each
 launch draws its own nonce, so a retry under the same instance and launch IDs never meets an
 earlier attempt's scope that a process it left behind still holds. An app that
 runs each agent in a scope and stops that scope when the agent's session ends, as T3 Code does,
@@ -391,6 +392,17 @@ no user manager, as with no `XDG_RUNTIME_DIR`, no `systemd-run` or no user bus, 
 starting command either, and the service starts without a scope. Cotal queries the user manager
 only when the session bus address is set or the runtime directory contains a user bus or systemd
 socket.
+
+A login over SSH or on a console runs in a scope outside the user manager. After an account's last
+logout systemd stops the user manager and every scope in it, by default about ten seconds later,
+unless lingering is on for the account. It leaves the login's scope alone while a process runs in
+it, unless `logind.conf` sets `KillUserProcesses`, or names accounts in `KillOnlyUsers`. So a
+service started from such a login stays in the login's scope, and keeps running after the logout,
+when `loginctl` reports lingering off for the account and neither setting in use. If `loginctl`
+reports anything else, or gives no answer, the service gets the user scope described above and lasts
+as long as the user manager. The same holds for a program that itself runs under the user manager,
+as terminals do on many desktops. `loginctl enable-linger` keeps the user manager running after the
+last logout.
 
 On Windows each background instance runs under its own custodian. The custodian is a detached
 Cotal process that creates the program inside a new job object. The job ends every member when its

@@ -29,7 +29,7 @@ import { EffectResultTooLarge, Journal, JournalAppendRejected } from "../journal
 import { EngineUnavailable, messageOf, nameOf } from "../errors.js";
 import { assertCrossable } from "../values.js";
 import { Cancelled, EffectError, RootCancellation, RunHeld, RunReleased, type EffectHandler } from "../effects.js";
-import { bridgedSeam } from "./bridge.js";
+import { bridgedSeam, refusedAppendOf } from "./bridge.js";
 import { runOnEngine } from "./host.js";
 import { InspectionJournal, inspectionExit } from "./inspection.js";
 import type { EngineCtx } from "./ctx.js";
@@ -230,7 +230,10 @@ function failureOf(e: unknown): WorkerFailure {
   if (e instanceof EffectError) return { class: "effect", code: e.code, kind: e.kind, ...(e.detail !== undefined ? { detail: e.detail } : {}) };
   // Ahead of `JournalAppendRejected`, which it extends.
   if (e instanceof EffectResultTooLarge) return { class: "too-large", stepKey: e.stepKey, bytes: e.bytes, bound: e.bound };
-  if (e instanceof JournalAppendRejected) return { class: "rejected" };
+  if (e instanceof JournalAppendRejected) {
+    const append = refusedAppendOf(e);
+    return { class: "rejected", ...(append !== undefined ? { append } : {}) };
+  }
   const code = (e as { code?: unknown })?.code;
   return { class: "error", ...(typeof code === "string" ? { code } : {}) };
 }

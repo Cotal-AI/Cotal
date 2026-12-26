@@ -390,7 +390,7 @@ export const cotalLangRunHost: RunHost = {
       },
       releaseForHandover: (reason: string, attemptId: string) => {
         if (!handler.releaseForHandover(reason, attemptId)) return false;
-        pause.pause(reason);
+        pause.handOver(reason);
         return true;
       },
       handoverArmedAttempt: () => handler.handoverArmedAttempt(),

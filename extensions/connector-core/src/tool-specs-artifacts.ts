@@ -69,8 +69,8 @@ function absolute(path: string | undefined): string | undefined {
  *  `send` is the folder the conversation works in. */
 export interface AttachmentFolders { readonly save: string; readonly send: string }
 
-/** The longest saved file name, in code points, well inside every file system's name limit. */
-const NAME_MAX = 200;
+/** The longest saved file name, in code points, and in bytes. File systems allow 255 bytes, and a device name gets one more. */
+const NAME_MAX = 200, NAME_MAX_BYTES = 254;
 /** A file name Windows reserves for a device, whatever its case and extension. */
 const WINDOWS_DEVICE = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?$/i;
 /** An extension kept whole when a long name is cut. */
@@ -80,15 +80,18 @@ const TRAILING = /[. ]+$/;
 
 /** One safe file name from an artifact's recorded name: its last path segment, with control and path
  *  characters replaced, no trailing dot or space, never `.`, `..`, empty or a Windows device name, and
- *  at most {@link NAME_MAX} code points, cut before a short extension so the extension stays. */
+ *  at most {@link NAME_MAX} code points and {@link NAME_MAX_BYTES} bytes, cut before a short extension so
+ *  the extension stays. */
 export function attachmentFileName(name: string): string {
   const last = name.split(/[/\\]/).filter((part) => part !== "").pop() ?? "";
   let safe = last.replace(/[\u0000-\u001f\u007f<>:"|?*]/g, "_").trim().replace(TRAILING, "");
   if (safe === "") safe = "attachment";
   const points = Array.from(safe);
-  if (points.length > NAME_MAX) {
+  if (points.length > NAME_MAX || Buffer.byteLength(safe) > NAME_MAX_BYTES) {
     const ext = EXTENSION.exec(safe)?.[0] ?? "";
-    safe = (points.slice(0, NAME_MAX - ext.length).join("").replace(TRAILING, "") || "attachment") + ext;
+    const kept = points.slice(0, Math.min(NAME_MAX, points.length) - ext.length);
+    while (Buffer.byteLength(kept.join("")) + ext.length > NAME_MAX_BYTES) kept.pop();
+    safe = (kept.join("").replace(TRAILING, "") || "attachment") + ext;
   }
   return WINDOWS_DEVICE.test(safe) ? `_${safe}` : safe;
 }

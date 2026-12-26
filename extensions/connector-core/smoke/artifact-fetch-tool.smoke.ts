@@ -225,8 +225,15 @@ if (process.platform !== "win32") {
   assert.equal(Array.from(cut).length, 200, "a long name is cut to 200 code points");
   assert.ok(cut.endsWith(".png"), "and keeps its extension");
   assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(cut), "and splits no surrogate pair");
-  // And through the tool: a '../' name lands inside the digest's folder.
+  // File systems count a name in bytes, and a Chinese character has three.
   const root = freshRoot("names");
+  for (const [name, saved] of [["報".repeat(83) + ".pdf", "報".repeat(83) + ".pdf"], ["報".repeat(120) + ".pdf", "報".repeat(83) + ".pdf"], ["報".repeat(120), "報".repeat(84)], ["\u{1F600}".repeat(90) + ".png", "\u{1F600}".repeat(62) + ".png"], ["con." + "報".repeat(120), "_con." + "報".repeat(83)]] as const) {
+    const bytes = new TextEncoder().encode(name), digest = digestOf(bytes);
+    const r = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, agentServing({ bytes, name, mediaType: "application/pdf" }), { digest, channel: "general" });
+    assert.equal(r.isError, undefined, r.text);
+    assert.deepEqual(readdirSync(join(root, ".cotal", "attachments", hexOf(digest))), [saved], "a long name in any script is cut to what the disk takes, at a whole character and before the extension");
+  }
+  // And through the tool: a '../' name lands inside the digest's folder.
   const bytes = new TextEncoder().encode("escape?");
   const digest = digestOf(bytes);
   const r = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, agentServing({ bytes, name: "../../escape.txt", mediaType: "text/plain" }), { digest, channel: "general" });
