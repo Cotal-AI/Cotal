@@ -368,7 +368,7 @@ export class App implements Context {
     // The saved lists may not have been readable, or may be older than the space.
     if (!find()) await this.spaces.load(true);
     const row = find();
-    if (!row) this.tell("Cotal moved, but it couldn't find the space you chose. Refresh your spaces, then choose Add.", true);
+    if (!row) this.tell("Cotal moved, but it couldn't find the space you chose. Refresh your spaces, then turn it on.", true);
     else if (row.group === "other") await this.spaces.add(row);
   }
 
@@ -414,7 +414,6 @@ export class App implements Context {
     this.pace = undefined;
     if (!this.facts.get().details) await this.readFacts();
     await this.updates.tick().catch(() => undefined);
-    this.spaces.tick();
     this.home.refresh();
     this.schedule();
   }

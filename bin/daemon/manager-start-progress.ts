@@ -8,14 +8,28 @@ const completedWork = [
   /^manager startup: examined (\d+) of (\d+) predecessor goals$/,
 ];
 
+/** The part of its start that an agent host is in. The desktop app has a sentence for each. */
+export type ManagerStartStep = "asking" | "checking" | "clearing" | "joining" | "resuming";
+
+/** The lines that belong to each part. A line that counts also says how far that part is. */
+const steps: readonly (readonly [ManagerStartStep, RegExp])[] = [
+  ["asking", /^manager startup: requesting remote authority /],
+  ["checking", /^manager registration: verif(?:ying|ied) (?:(\d+) of )?(\d+) contract artifacts/],
+  ["clearing", /^manager registration: (?:read|revoked) (\d+) of (\d+) (?:retained|superseded) credential rows$/],
+  ["joining", /^manager startup: activating registered instance /],
+  ["resuming", /^manager startup: (?:reconciling|examined (\d+) of (\d+)) predecessor goals$/],
+];
+
 /** Observations are local to one launch, including the high-water mark of work that can retry. */
 export class ManagerStartProgress {
   private readonly started = performance.now();
+  private readonly startedAt = new Date().toISOString();
   private lastProgress = this.started;
   private readonly stages = new Set<string>();
   private readonly completed = new Map<number, number>();
   private progress = 0;
   private sealed = false;
+  private at?: { step: ManagerStartStep; done?: number; total?: number };
   lastLine?: string;
   lastEvidence?: string;
 
@@ -27,6 +41,10 @@ export class ManagerStartProgress {
 
   line(line: string): boolean {
     if (this.sealed) return false;
+    for (const [step, pattern] of steps) {
+      const match = pattern.exec(line);
+      if (match) this.at = { step, ...(match[1] === undefined ? {} : { done: Number(match[1]), total: Number(match[2]) }) };
+    }
     for (const [kind, pattern] of completedWork.entries()) {
       const match = pattern.exec(line);
       if (!match) continue;
@@ -53,6 +71,6 @@ export class ManagerStartProgress {
   seal(): void { this.sealed = true; }
 
   status() {
-    return { progress: this.progress, elapsedSeconds: Math.floor((performance.now() - this.started) / 1000), lastLine: this.lastLine };
+    return { progress: this.progress, elapsedSeconds: Math.floor((performance.now() - this.started) / 1000), lastLine: this.lastLine, startedAt: this.startedAt, ...this.at };
   }
 }

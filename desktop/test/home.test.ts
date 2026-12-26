@@ -6,12 +6,15 @@ import { account, CLOUD, connected, host, listed, nothingSetUp, refused, service
 const OWNER_MUST_ALLOW = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 const row = (space: string, lastRefusal: string, observed = "not-requested") => connected(space, { observed, lastRefusal });
 const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json, so it can't check the accounts saved on this computer.";
+/** The agent host behind a row that says this of its space, as the service has them side by side. */
+const hostFor = ({ space, observed }: ReturnType<typeof connected>) => observed === "connected" ? [host(String(space))] : observed === "starting" ? [host(String(space), { state: "starting" })]
+  : observed === "offline" || observed === "unreachable" ? [host(String(space), { state: "starting", connection: { state: observed } })] : [];
 const offline = (space: string) => connected(space, { observed: "offline" });
 /** The word, the sentence and the button at the top of Home. */
 const top = (it: Stage) => { const { word, title, action } = it.app.home.get().surface; return [word, title, action?.step, action?.label]; };
 
 test("each state of this computer has one word, one sentence and at most one button", async context => {
-  const spaces = (...rows: ReturnType<typeof connected>[]) => working({ account: account(rows), managers: rows.map(item => host(String(item.space))) });
+  const spaces = (...rows: ReturnType<typeof connected>[]) => working({ account: account(rows), managers: rows.flatMap(hostFor) });
   const cases: [string, Parameters<typeof started>[1], (string | undefined)[]][] = [
     ["a space works", working(), ["Working", "This computer is connected", "dashboard", "Open dashboard"]],
     ["nothing set up", nothingSetUp(), ["Needs you", "Connect this computer", "sign-in", "Sign in"]],
@@ -26,16 +29,16 @@ test("each state of this computer has one word, one sentence and at most one but
     ["the disk is full, says the service", working({ diskFull: true }), ["Needs you", "Your disk is full", undefined, undefined]],
     ["the sign-in ended", working({ account: account([connected("acme")], { mode: "sign-in-required" }) }), ["Needs you", "Sign in to keep this computer connected", "sign-in", "Sign in"]],
     ["the saved accounts can't be read", working({ account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [] }), ["Needs you", "Cotal can't read your saved accounts", undefined, undefined]],
-    ["they can't be read, and the account from before asks for a sign-in", working({ account: account([connected("acme", { observed: "unreachable" })], { mode: "sign-in-required", unread: UNREAD }) }), ["Needs you", "Cotal can't read your saved accounts", undefined, undefined]],
+    ["they can't be read, and the account from before asks for a sign-in", working({ account: account([connected("acme", { observed: "unreachable" })], { mode: "sign-in-required", unread: UNREAD }), managers: hostFor(connected("acme", { observed: "unreachable" })) }), ["Needs you", "Cotal can't read your saved accounts", undefined, undefined]],
     ["they can't be read, and the space from before works", working({ account: account([connected("acme")], { mode: "sign-in-required", unread: UNREAD }) }), ["Working", "This computer is connected", "dashboard", "Open dashboard"]],
     ["something to put right", working({ recovery: { state: "needed" } }), ["Needs you", "The background service needs you", undefined, undefined]],
     ["no internet", spaces(offline("acme")), ["Reconnecting", "No internet connection", undefined, undefined]],
     ["the space can't be reached", spaces(connected("acme", { observed: "unreachable" })), ["Reconnecting", "Can't reach your space", "dashboard", "Open dashboard"]],
-    ["a space still starts", spaces(connected("acme", { observed: "starting" })), ["Reconnecting", "This computer is starting", "dashboard", "Open dashboard"]],
-    ["a space still starts, and its host has no page for the account", working({ account: account([], { hostSupport: "unsupported" }), managers: [host("acme", { state: "starting" })] }), ["Reconnecting", "This computer is starting", undefined, undefined]],
+    ["a space still starts", spaces(connected("acme", { observed: "starting" })), ["Reconnecting", "Connecting your spaces", "dashboard", "Open dashboard"]],
+    ["a space still starts, and its host has no page for the account", working({ account: account([], { hostSupport: "unsupported" }), managers: [host("acme", { state: "starting" })] }), ["Reconnecting", "Connecting your spaces", undefined, undefined]],
     ["no agent app", working({ account: account([connected("acme")]), managers: [host("acme", { connectors: [] })] }), ["Needs you", "Install an agent app", "apps", "Set up agent apps"]],
     ["the agent apps couldn't be made ready", working({ account: account([connected("acme")]), managers: [host("acme", { connectors: [{ agent: "claude", state: "unavailable", reason: "Claude wake channel setup failed: no channel" }, { agent: "pi", state: "unavailable", reason: "pi harness needs pi on PATH - not found" }] })] }), ["Needs you", "Cotal couldn't get an agent app ready", undefined, undefined]],
-    ["an agent app is being set up", working({ account: account([connected("acme")]), managers: [host("acme", { connectors: [{ agent: "claude", state: "unavailable", reason: "Claude Code was found. Wake setup is running." }] })] }), ["Reconnecting", "This computer is starting", "dashboard", "Open dashboard"]],
+    ["an agent app is being set up", working({ account: account([connected("acme")]), managers: [host("acme", { connectors: [{ agent: "claude", state: "unavailable", reason: "Claude Code was found. Wake setup is running." }] })] }), ["Reconnecting", "Connecting your spaces", "dashboard", "Open dashboard"]],
     ["an older service without an agent app", spaces(row("acme", "no available application")), ["Needs you", "Install an agent app", "apps", "Set up agent apps"]],
     ["every space refused", spaces(row("acme", "not-signed-in"), row("lab", "The local space connection is held by https://old.example/api/auth.")), ["Needs you", "Can't connect to your spaces", undefined, undefined]],
     ["one space refused", spaces(connected("acme"), row("lab", "not-signed-in")), ["Needs you", "Can't connect to one of your spaces", undefined, undefined]],
@@ -61,7 +64,7 @@ test("Home names the file with the saved accounts that can't be read", async con
 
 test("the headline calls the spaces connected only where all of them are", async context => {
   const missing = { connectors: [] }, broken = { connectors: [{ agent: "claude", state: "unavailable", reason: "Claude wake channel setup failed: no channel" }] };
-  const both = (more: Record<string, unknown>, other: Record<string, unknown>) => working({ account: account([connected("acme"), connected("lab", other)]), managers: [host("acme", more), host("lab", more)] });
+  const both = (more: Record<string, unknown>, other: Record<string, unknown>) => working({ account: account([connected("acme"), connected("lab", other)]), managers: [host("acme", more), host("lab", { ...more, ...(other.observed ? { connection: { state: other.observed } } : {}) })] });
   const it = await started(context, both(missing, {})), said = () => { const { cause, description, openRow } = it.app.home.get().surface; return [cause, /spaces are connected/.test(description), openRow]; };
   assert.deepEqual(said(), ["no-app", true, undefined]);
   await it.say(both(missing, { observed: "unreachable" }));
@@ -88,15 +91,16 @@ test("where nobody can tell whether a service is set up, only what is sure is sa
 });
 
 test("what only the space's owner can change stays on its row while another space works", async context => {
-  const it = await started(context, working({ account: account([connected("acme"), row("lab", OWNER_MUST_ALLOW)]), managers: [host("acme"), host("lab")] }));
+  const lab = host("lab", { state: "refused", hostingIntent: true, lastRefusal: OWNER_MUST_ALLOW });
+  const it = await started(context, working({ account: account([connected("acme"), row("lab", OWNER_MUST_ALLOW, "refused")]), managers: [host("acme"), lab] }));
   assert.deepEqual(top(it).slice(0, 2), ["Working", "This computer is connected"]);
   assert.equal(it.app.home.get().rows.find(item => item.space === "lab")?.fix?.text, ROW_COPY.spaceOwnerMustAllow);
-  await it.say(working({ account: account([row("lab", OWNER_MUST_ALLOW)]), managers: [host("lab")] }));
+  await it.say(working({ account: account([row("lab", OWNER_MUST_ALLOW, "refused")]), managers: [lab] }));
   assert.equal(it.app.home.get().surface.word, "Needs you", "alone, it is what this computer waits for");
 });
 
 test("a short drop shows nothing, a long one shows after a minute, and Refresh shows it at once", async context => {
-  const down = working({ account: account([connected("acme", { observed: "unreachable" })]) });
+  const lost = connected("acme", { observed: "unreachable" }), down = working({ account: account([lost]), managers: hostFor(lost) });
   const it = await started(context);
   await it.say(down);
   assert.deepEqual([it.app.home.get().surface.word, it.app.home.get().rows[0]?.word], ["Working", "Working"]);
@@ -118,14 +122,15 @@ test("a short drop shows nothing, a long one shows after a minute, and Refresh s
 test("a space that drops keeps its word for a minute, and offers nothing that needs the connection meanwhile", async context => {
   const it = await started(context, undefined, it => { it.replies.spaces = { spaces: [listed("acme")] }; }), acme = () => { const { word, works, instanceId, group } = it.app.home.get().rows[0]!; return [word, works, instanceId, group]; };
   assert.deepEqual(acme(), ["Working", true, "host-acme", "using"]);
-  await it.say(working({ account: account([connected("acme", { observed: "unreachable" })]) }));
+  const lost = connected("acme", { observed: "unreachable" });
+  await it.say(working({ account: account([lost]), managers: hostFor(lost) }));
   assert.deepEqual(acme(), ["Working", false, undefined, "using"]);
   await it.say(working({ account: account([connected("acme", { desired: false, removal: { state: "running" } })]) }));
   assert.deepEqual(acme(), ["Reconnecting", false, undefined, "review"], "a removal is no short drop, so it shows at once");
 });
 
 test("the status leads to the space that needs the person", async context => {
-  const it = await started(context, working({ account: account([connected("acme"), row("lab", "not-signed-in")]), managers: [host("acme"), host("lab")] }));
+  const it = await started(context, working({ account: account([connected("acme"), row("lab", "not-signed-in")]), managers: [host("acme")] }));
   assert.deepEqual([it.app.home.get().surface.word, it.app.home.get().surface.openRow], ["Needs you", "lab"]);
   it.app.open("settings");
   it.app.showStatus();
