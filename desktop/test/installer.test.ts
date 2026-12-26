@@ -134,6 +134,8 @@ test('setup owns task suppression without task termination and persists caller-r
   assert.ok(task.indexOf("Write-SetupStep 'start'") < task.indexOf("$ErrorActionPreference = 'Stop'"));
   assert.ok(task.indexOf("Write-SetupStep 'scheduler-connect'") < task.indexOf('$scheduler.Connect()'));
   assert.ok(task.indexOf("Write-SetupStep 'module-management'") < task.indexOf('  Import-Module'));
+  const start = task.slice(0, task.indexOf("Write-SetupStep 'module-management'")).replace(/^function [\s\S]*?^\}/gm, '').replace(/^#.*$/gm, '');
+  assert.deepEqual([...new Set(start.match(/\b[A-Z][a-z]+-[A-Z]\w+/g))], ['Write-SetupStep'], 'PowerShell searches every module for a command that runs before its module is loaded');
   assert.match(hooks, /TIMEOUT=120000[^\n]*-Action recover/);
   assert.match(hooks, /Function CotalSetupMessage\n  ClearErrors\n  FileOpen/);
   assert.match(task, /parent \$\(\$row\.ParentProcessId\), created \$created/);
