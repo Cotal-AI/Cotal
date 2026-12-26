@@ -128,9 +128,11 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   within 15 seconds, the seat ends with a bounded error naming the unmatched prompt instead of
   hanging silently or answering another dialog. The PTY runtimes include a short excerpt from the
   last visible screen, or say that no text was visible. Claude's first-run screens, the text style picker and
-  the login method choice, its Auto preference and its Bypass Permissions warning are screens Cotal never answers. When
+  the login method choice, its Auto preference and its Bypass Permissions warning are screens Cotal never answers. The same holds for
+  its questions about MCP servers that the folder's `.mcp.json` declares and about an extra folder passed with `--add-dir`. When
   the bound ends on one of them, the error names it and the step that clears it, such as running
-  `claude` once in a terminal as that user to finish setup and log in. The PTY runtime writes that error to the seat's output and
+  `claude` once in a terminal as that user to finish setup and log in. For an MCP server that step is `claude` in the agent's folder,
+  and for an extra folder it is `claude` in that folder. A pane narrower than about 45 columns wraps the rows of those questions, and the error then names the unmatched prompt instead. The PTY runtime writes that error to the seat's output and
   stops the child as a graceful stop does, so a child that ignores SIGTERM is killed 3 seconds
   later. Confirmation ends before the stop begins, so later child output receives no startup
   response. The other runtimes write the error to the manager's log.

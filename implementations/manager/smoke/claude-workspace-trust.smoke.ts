@@ -81,11 +81,19 @@ const UNKNOWN_DIALOGS: [string, string][] = [
 const CLAUDE_THEME = CLEAR + " Let's get started.\r\n\r\n Choose the text style that looks best with your terminal\r\n To change this later, run /theme\r\n\r\n     Auto (match terminal)\r\n ❯ ✔ Dark mode\r\n     Light mode\r\n\r\n  Syntax theme: Monokai Extended (ctrl+t to disable)";
 const CLAUDE_LOGIN = CLEAR + " Claude Code can be used with your Claude subscription or billed based on API usage through your Console account.\r\n\r\n Select login method:\r\n\r\n ❯ 1. Claude account with subscription · Pro, Max, Team, or Enterprise\r\n   2. Anthropic Console account · API usage billing";
 const CLAUDE_BYPASS = CLEAR + "  WARNING: Claude Code running in Bypass Permissions mode\r\n\r\n  In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous commands.\r\n\r\n  ❯ No, exit\r\n    Yes, I accept\r\n\r\n  Enter to confirm · Esc to cancel";
+// Claude 2.1.358 as it first paints its questions about one MCP server that the folder's .mcp.json declares, about three of them, and about
+// an extra folder. Captured at 120 and at 80 columns.
+const FOLDER_QUESTIONS: [string, string, string, string][] = [
+  ["the question about one MCP server of the folder", "mcp-one", "❯ Continue without using this MCP server\nenter to confirm · esc to reject", "New MCP server found in this project: alpha"],
+  ["the question about several MCP servers of the folder", "mcp-several", "Enable selected\nspace to select · esc to reject all", "3 new MCP servers found in this project"],
+  ["the question about an extra folder", "add-dir", "Yes, add it\nenter to confirm · esc to exit", "Adding a new directory:"],
+];
 const BLOCKER_SCREENS: [string, string, string][] = [
   ["the first-run text style picker", CLAUDE_THEME, "Choose the text style that looks best with your terminal"],
   ["the login method choice", CLAUDE_LOGIN, "Select login method:"],
   ["the Bypass Permissions warning", CLAUDE_BYPASS, "WARNING: Claude Code running in Bypass Permissions mode"],
   ["the Auto preference", CLEAR + "Make auto mode your default permission mode", "Make auto mode your default permission mode"],
+  ...FOLDER_QUESTIONS.map(([what, name, prompt]): [string, string, string] => [`real Claude 2.1.358, ${what}`, fixture(`claude-2.1.358-${name}-120.bin`), prompt]),
 ];
 
 /** The pty runtime's screen mirror: @xterm/headless at that runtime's default size or a narrower pane, read as it reads. */
@@ -223,6 +231,23 @@ async function choiceCells(final: string, replies: readonly StartupReply[], read
         await screen.write(CLEAR + CLAUDE_CHANNELS);
         assert.deepEqual(sequence.observe(screen.read()), { key: "Enter", done: true });
         assert.equal(sequence.blocked, undefined, "a cleared blocker is no longer named");
+      });
+    }
+    for (const [what, name, prompt, title] of FOLDER_QUESTIONS) {
+      await cell(`${impl}: ${what} is named in a pane of 80 columns too`, async () => {
+        const screen = new Screen(80);
+        await screen.write(fixture(`claude-2.1.358-${name}-80.bin`));
+        assert.ok(screen.read().split("\n").some((line) => line.trim() === title), "the captured question is on screen");
+        const sequence = new Sequence(final, replies, ready, blockers);
+        for (let i = 0; i < 6; i++) assert.equal(sequence.observe(screen.read()), undefined);
+        assert.equal(sequence.blocked, blockers.find((blocker) => blocker.prompt === prompt)?.reason ?? assert.fail(`no blocker declared for ${prompt}`));
+      });
+      await cell(`${impl}: the title of ${what} in a conversation does not hold up the input screen`, async () => {
+        const screen = new Screen();
+        await screen.write(`${CLAUDE_READY}\x1b[2;1H\x1b[2K  ${title}`);
+        const sequence = new Sequence(final, replies, ready, blockers);
+        assert.equal(sequence.observe(screen.read()), undefined);
+        assert.deepEqual(sequence.observe(screen.read()), { done: true });
       });
     }
     await cell(`${impl}: real Claude 2.1.232 trust dialog, then the 2.1.301 ready screen, gets one Enter and completes`, async () => {
@@ -530,7 +555,7 @@ try {
     assert.deepEqual(spec.confirmReady, ["(shift+tab to cycle)", "? for shortcuts", "manual mode on"]);
     assert.deepEqual(foreground.confirmReady, spec.confirmReady, "a launch with no workspace also ends its watch on the input screen");
   });
-  await cell("every Claude launch declares the first-run screens Cotal never answers", () => {
+  await cell("every Claude launch declares the screens Cotal never answers", () => {
     assert.deepEqual(spec.confirmBlockers?.map((blocker) => blocker.prompt), BLOCKER_SCREENS.map(([, , prompt]) => prompt));
     assert.deepEqual(foreground.confirmBlockers, spec.confirmBlockers, "a launch with no workspace declares them too");
   });

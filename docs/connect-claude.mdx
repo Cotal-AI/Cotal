@@ -609,6 +609,8 @@ An update refreshes existing plugins but preserves disabled ones.
 Inspect the launch error and manager log before retrying.
 Managed startup accepts only recognized trust and development-channel dialogs.
 First-run style, login, and bypass warnings need your own foreground confirmation.
+If the folder declares MCP servers in its `.mcp.json`, run `claude` once in that folder and choose which ones to use.
+For an extra folder passed with `--add-dir`, run `claude` once in that folder and trust it.
 If the startup watch fails before Claude reaches the development-channels prompt or its input screen, `cotal spawn --detach` exits nonzero and reports the startup failure instead of offering an attach command for that seat. If the watch is still pending at the Manager's bound, the seat stays running with pending startup diagnostics.
 If Claude opens its input screen without the prompt, the launch waits inside the existing startup bound for the command reader. It succeeds when the reader attaches and otherwise fails with a remedy.
 Use `--foreground` to handle a native dialog yourself.
