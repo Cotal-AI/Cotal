@@ -8,13 +8,12 @@ import { renameSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { ensureDirNoSymlink, type ChannelConfig, type ChannelRegistryFile, type Connector, type MeshLaunchAgent, type MeshLaunchSpec } from "@cotal-ai/core";
-import { preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
+import { desktopAppPrograms, installedProviderPackage, preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
 import { materializeExtension } from "../../ext-loader.js";
 import type { PreparedManifest } from "./preflight.js";
 import type { PreparedAgent } from "./prepare.js";
 import type { ResolvedChannel } from "./model.js";
 import { seedBeforeLaunch } from "../../seed/launch.js";
-import { programsFromDesktopApps } from "../spawn-defaults.js";
 
 /** A path-safe run id naming the transient `.cotal/run/<runId>/` dir and tying to the ledger. */
 export function genRunId(): string {
@@ -143,7 +142,7 @@ export async function preflightConnectors(prepared: PreparedManifest): Promise<s
       continue;
     }
     const codex = connector.name === "codex" ? preferredWindowsCodex() : undefined;
-    const { missing, unread } = programsFromDesktopApps(connector.name, (connector.requires ?? []).filter((bin) => !resolveOnPath(bin === "codex" && codex ? codex : bin)));
+    const { missing, unread } = desktopAppPrograms({ name: connector.name, pkg: installedProviderPackage(connector) }, (connector.requires ?? []).filter((bin) => !resolveOnPath(bin === "codex" && codex ? codex : bin)));
     if (missing.length) problems.push(`${type} needs ${missing.join(", ")} on PATH`, ...unread);
     const variantUsers = prepared.agents.filter((a) => a.agentType === type && a.variant);
     if (variantUsers.length && !connector.supportsModelVariant)

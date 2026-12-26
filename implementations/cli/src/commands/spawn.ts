@@ -76,7 +76,7 @@ import {
   retireTerminalSeat,
   seatExpiryAt,
 } from "@cotal-ai/workspace";
-import { resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
+import { installedProviderPackage, resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
 import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
@@ -642,31 +642,25 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   }
   const unavailable = connector.launchUnavailable?.({ resume: values.resume });
   if (unavailable) throw new CommandFailure("refused", "UNSUPPORTED", unavailable, { target: { space, path } });
-  const { binaries: desktopPrograms, missing, unread } = harnessPrograms(connector.name, connector.requires ?? []);
+  const { binaries: desktopPrograms, missing, unread } = harnessPrograms(connector, installedProviderPackage(connector));
   if (missing.length) {
     const binaries = missing.join(", ");
     const guide = ["claude", "codex", "opencode", "jcode", "hermes", "pi"].includes(agentType) ? `https://docs.cotal.ai/docs/connect-${agentType}/` : "https://docs.cotal.ai/docs/connectors/";
     const message = `${[`${agentType} needs ${binaries} on PATH`, ...unread].join("; ")}; nothing was launched`;
     const install = `Follow ${guide} to install ${binaries}`;
+    const refusal = (text: string, remedy: string) => {
+      const failure = new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", text, { target: { space, path }, remedy });
+      // What couldn't be read is named by its folder on this computer.
+      return unread.length ? localDiagnostic(failure) : failure;
+    };
     if (agentType === "hermes") {
-      if (process.env.COTAL_HERMES_ADOPT_HOME?.trim()) {
-        throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", message, {
-          target: { space, path },
-          remedy: `${install} and check the adopted Hermes profile's requirements before retrying.`,
-        });
-      }
+      if (process.env.COTAL_HERMES_ADOPT_HOME?.trim()) throw refusal(message, `${install} and check the adopted Hermes profile's requirements before retrying.`);
       if (!model) {
         const example = codeSpan(`${displayCmd()} spawn --harness hermes --model <model>`);
-        throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${message}. A managed Hermes profile needs a model. Set one with --model or the agent file's model: field.`, {
-          target: { space, path },
-          remedy: `${install}. For a basic launch: ${example}`,
-        });
+        throw refusal(`${message}. A managed Hermes profile needs a model. Set one with --model or the agent file's model: field.`, `${install}. For a basic launch: ${example}`);
       }
     }
-    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", message, {
-      target: { space, path },
-      remedy: `${install}, then retry: \`${displayCmd()} spawn ${args.raw.map(shellWord).join(" ")}\``,
-    });
+    throw refusal(message, `${install}, then retry: \`${displayCmd()} spawn ${args.raw.map(shellWord).join(" ")}\``);
   }
   if (variant && !connector.supportsModelVariant) {
     throw new CommandFailure("refused", "USAGE_INVALID", `${agentType} connector does not support model variants (variant)`, {
