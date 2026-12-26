@@ -1,5 +1,11 @@
 # @cotal-ai/lang
 
+## 0.232.1
+
+### Patch Changes
+
+- c0c9f47: A Cotal Lang workflow can give `channel`, `run`, `replied`, `message`, `idle` or `down` straight to `fanOut`, `parallel` or `race`, as in `fanOut(names, channel, { name: "channels", key: (n) => n })`. In language version 2 such a run ended with `TypeError: fn(...).catch is not a function`.
+
 ## 0.232.0
 
 ### Patch Changes
