@@ -10,7 +10,7 @@ description: "Pick up your own longer work again from the notes and the real sta
 ## Steps
 
 1. **Read the notes:** the goal, decisions, last result, open points and next step. If there are none, ask
-   your person for the goal and create them.
+   your person for the goal and create them from the template `notes.md`.
 2. **Look at the real files, messages or bookings.** Do not trust the notes alone. Someone may have changed
    something.
 3. **If they differ,** write down the difference. If it changes the goal or the result, ask your person.

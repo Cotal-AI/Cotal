@@ -13,7 +13,7 @@ and ends the work.
 
 ## How work moves
 
-1. **The questions go on the board.** The person or the peers write them. Each one can be answered alone.
+1. **The questions go on the board,** as in the template `board.md`. The person or the peers write them. Each one can be answered alone.
 2. **Claim.** A peer claims one open question before starting. The earlier claim on the board counts.
 3. **Answer.** Only the owner of the claim works on the question. The answer goes on the board with its
    evidence.

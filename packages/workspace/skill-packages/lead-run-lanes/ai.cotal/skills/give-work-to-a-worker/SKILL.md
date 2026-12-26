@@ -16,7 +16,7 @@ description: "Give one part of your lane to one worker with a complete brief, an
 3. **Choose the worker.** Use one that is already there and free, or start one if you may. Pick a model
    that is good enough for this work. Keep the strongest ones for difficult design, diagnosis and
    review.
-4. **Write the brief** with the template "Worker brief": goal, included, not included, where to start,
+4. **Write the brief** with the template `worker-brief.md`: goal, included, not included, where to start,
    expected proof, limits, when to stop, next check. Name the lead and the record. Giving work gives no
    new access, so check that the worker can reach everything it needs.
 5. **Put the brief into the lane record,** then send it to the worker.
