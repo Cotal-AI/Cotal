@@ -142,7 +142,7 @@ function selectionReport({ selection, report, removals, guidanceChanged }: Selec
 
 async function run(args: ParsedArgs): Promise<void> {
   const [mode, name, ...extra] = args.positionals;
-  if (mode !== "selection" || !name?.trim() || extra.length) return usage("use cotal agent selection <agent>");
+  if (mode !== "selection" || !name?.trim() || extra.length) return usage("use `cotal agent selection <agent>`");
   const values = args.values as Values;
   const presentation = presentationOf(values);
   const from = values.from === undefined ? undefined : Number(values.from);
@@ -188,9 +188,15 @@ async function run(args: ParsedArgs): Promise<void> {
   }
 }
 
+const examples = [
+  { command: "cotal agent selection alice", note: "Show what alice uses and what its application reports" },
+  { command: "cotal agent selection alice --add review-skills", note: "Add a package" },
+  { command: "cotal agent selection alice --remove review-skills", note: "Take a package away" },
+];
+
 export const agentSelectionCommand: Command = {
   kind: "command", name: "agent", group: "Agents", summary: "Read or change an agent's skill selection",
-  prepareMeshTarget: false, reads: true, outputs: ["json", "plain"], flags, positionals: "selection <agent>",
-  subcommands: [{ name: "selection", flagNames: flags.map(({ name }) => name), summary: "Read or change a local agent's selection", usage: "cotal agent selection <agent> [options]", reads: true, outputs: ["json", "plain"] }],
+  prepareMeshTarget: false, reads: true, outputs: ["json", "plain"], flags, positionals: "selection <agent>", examples,
+  subcommands: [{ name: "selection", flagNames: flags.map(({ name }) => name), summary: "Read or change a local agent's selection", usage: "cotal agent selection <agent> [options]", examples, reads: true, outputs: ["json", "plain"] }],
   run,
 };

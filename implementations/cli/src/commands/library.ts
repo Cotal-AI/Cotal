@@ -6,19 +6,19 @@ import {
 } from "@cotal-ai/workspace";
 
 const modes = [
-  { name: "list", summary: "List packages on this computer" },
-  { name: "search", positionals: "<words>", summary: "Find packages by name, description or skill" },
-  { name: "check", positionals: "<folder>", summary: "Check a package folder" },
-  { name: "add", positionals: "<folder>", summary: "Copy a package into this library" },
-  { name: "remove", positionals: "<name[@version]>", summary: "Remove an added package from this library" },
-  { name: "export", positionals: "<name[@version]> <folder>", summary: "Copy a package out of this library" },
+  { name: "list", summary: "List packages on this computer", example: "cotal library list" },
+  { name: "search", positionals: "<words>", summary: "Find packages by name, description or skill", example: "cotal library search review" },
+  { name: "check", positionals: "<folder>", summary: "Check a package folder", example: "cotal library check ./review-skills" },
+  { name: "add", positionals: "<folder>", summary: "Copy a package into this library", example: "cotal library add ./review-skills" },
+  { name: "remove", positionals: "<name[@version]>", summary: "Remove an added package from this library", example: "cotal library remove review-skills" },
+  { name: "export", positionals: "<name[@version]> <folder>", summary: "Copy a package out of this library", example: "cotal library export review-skills ./copies" },
 ] as const;
 
 async function library(args: ParsedArgs): Promise<void> {
   const [mode = "list", ...words] = args.positionals;
   const modeExists = modes.some(({ name }) => name === mode);
   const valid = mode === "search" ? words.some((word) => word.trim()) : words.length === (mode === "list" ? 0 : mode === "export" ? 2 : 1);
-  if (!modeExists || !valid) throw new CommandFailure("refused", "USAGE_INVALID", "use cotal library --help for the package commands and their arguments");
+  if (!modeExists || !valid) throw new CommandFailure("refused", "USAGE_INVALID", "use `cotal library --help` for the package commands and their arguments");
   const presentation = presentationOf(args.values);
   try {
     const [first, second] = words;
@@ -52,6 +52,7 @@ async function library(args: ParsedArgs): Promise<void> {
 export const libraryCommand: Command = {
   kind: "command", name: "library", group: "Agents", summary: "Find and manage local skill packages",
   prepareMeshTarget: false, reads: true, outputs: ["json", "plain"], flags: [jsonFlag, plainFlag], positionals: "[<command> …]",
-  subcommands: modes.map(({ name, summary, ...mode }) => ({ name, summary, flagNames: [jsonFlag.name, plainFlag.name], usage: `cotal library ${name}${"positionals" in mode ? ` ${mode.positionals}` : ""}`, outputs: ["json", "plain"], reads: true })),
+  examples: ["list", "search", "add"].map((name) => modes.find((mode) => mode.name === name)!).map(({ example, summary }) => ({ command: example, note: summary })),
+  subcommands: modes.map(({ name, summary, example, ...mode }) => ({ name, summary, examples: [{ command: example, note: summary }], flagNames: [jsonFlag.name, plainFlag.name], usage: `cotal library ${name}${"positionals" in mode ? ` ${mode.positionals}` : ""}`, outputs: ["json", "plain"], reads: true })),
   run: library,
 };

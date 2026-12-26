@@ -231,7 +231,7 @@ export function pinPackage({ package: name, version }: PackageReference): { pin:
 /** Resolve a reference without copying a package into the store. */
 export function resolvePackage({ package: name, version }: PackageReference): LocalPackage {
   const named = libraryPackages().filter((item) => item.package.name === name);
-  if (!named.length) throw new Error(`no package called ${name} is in the library; cotal library lists the ones that are`);
+  if (!named.length) throw new Error(`no package called ${name} is in the library; \`cotal library\` lists the ones that are`);
   const best = semver.maxSatisfying(named.map((item) => item.package.version), version ?? "*", { includePrerelease: version === undefined });
   if (best === null) throw new Error(`the library has ${name} in ${named.map((item) => item.package.version).join(", ")}, not ${version}`);
   const candidates = named.filter((item) => item.package.version === best);
