@@ -1706,6 +1706,34 @@ let openInventory: ManagerResumeAgent;
     check(`a cut is refused, with the fence open, when the startup recovery ends early because ${how}`, outcome.includes(`did not bring back every agent the previous one left (${reason})`) && state === "active", { outcome, state });
     await Promise.all([sweeping, stopping]);
   }
+  {
+    const first = gate(), second = gate();
+    let reads = 0;
+    const { manager, sweep } = recovering({ read: async () => { if (++reads > 1) return second.wait(); await first.wait(); throw new Error("no answer"); } });
+    const failing = sweep().catch(() => {});
+    await first.reached;
+    const sweeping = sweep();
+    await second.reached;
+    first.open();
+    await failing;
+    const preserving = manager.preserveState({ attemptId: "recovering-again", persistInventory: async () => {} });
+    let settled = false;
+    void preserving.then(() => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const waited = !settled;
+    second.open();
+    await sweeping;
+    const recorded = (await preserving).inventory.agents.map((agent) => agent.name);
+    check("a cut waits for the later of two recoveries, also after the earlier one failed", waited && isDeepStrictEqual(recorded, seats.map(({ name }) => name)), { waited, recorded });
+  }
+  for (const end of ["complete", "cutShort"] as const) {
+    const { manager } = recovering({});
+    const inner = manager as unknown as { maintenanceState: string; staticLifecycle: { beginStartupRecovery: () => Record<typeof end, (reason?: unknown) => void> } };
+    inner.staticLifecycle.beginStartupRecovery()[end](new Error("no answer"));
+    const preparing = manager.preparePreservation(`recovered-${end}`), state = inner.maintenanceState;
+    check(`a cut right after the recovery ended (${end}) closes the fence at once`, state === "preserving", state);
+    await preparing;
+  }
   for (const { name } of seats) rmSync(seatRecordPath(root, "preserve-smoke", name), { force: true });
 }
 

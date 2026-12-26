@@ -874,15 +874,16 @@ export class ManagedStaticLifecycle {
     }
   }
 
-  /** Only the first call to `complete` or `cutShort` counts. */
+  /** Only the first call to `complete` or `cutShort` counts. Either takes the recovery away at once, but never one
+   *  that a later sweep began. */
   private beginStartupRecovery(): { complete: () => void; cutShort: (reason: unknown) => void } {
-    let complete!: () => void, cutShort!: (reason: unknown) => void;
-    const recovery = new Promise<void>((resolve, reject) => { complete = resolve; cutShort = reject; });
-    // First in line, so a stop that waited for the recovery finds it gone.
-    const ended = () => { this.startupRecovery = undefined; };
-    void recovery.then(ended, ended);
+    let resolve!: () => void, reject!: (reason: unknown) => void;
+    const recovery = new Promise<void>((done, failed) => { resolve = done; reject = failed; });
+    // Often no stop waits for it, and then nobody hears the rejection.
+    void recovery.catch(() => {});
     this.startupRecovery = recovery;
-    return { complete, cutShort };
+    const end = () => { if (this.startupRecovery === recovery) this.startupRecovery = undefined; };
+    return { complete: () => { end(); resolve(); }, cutShort: (reason) => { end(); reject(reason); } };
   }
 
   /** Every static slot of the space, read with a credential minted for this one read. */
