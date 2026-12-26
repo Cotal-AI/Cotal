@@ -887,6 +887,21 @@ try {
   let answeredSubs = 0;
   let aliveSamples = 0;
   let froze = false;
+  // The freeze is set before the wake: a loser can go quiet and exit within the lease read that follows it, and a hook
+  // set after that read never stops it. Then no reading shows how the overlap ends.
+  incumbent.onLine = (_chunk, d) => {
+    // BEST EFFORT, AND THAT IS ALL. The text here used to claim that because this handler is
+    // synchronous inside the parent's data event, "SIGSTOP lands before this process yields, so the
+    // daemon cannot get another slice". THAT IS FALSE, and it is the reasoning that made the race
+    // look impossible: synchronous in the PARENT says nothing about the CHILD, which has been
+    // running freely since it wrote those bytes. A pipe read is not an execution fence. Measured by
+    // two reviewers on the real suite and on an isolated primitive: the child had already decided in
+    // 3 of 8 and 6 of 8 trials respectively. Nothing asserts on `froze` any more, so losing this
+    // race now costs only the sampled context line below.
+    if (froze || !d.stderr.includes("stopped serving shard")) return;
+    signalGroup(d, "SIGSTOP");
+    froze = true;
+  };
   // Wake it only once the replacement is READY. Sol's boundary is stated exactly this way: the
   // replacement is already serving before the loser's create is refused.
   signalGroup(incumbent, "SIGCONT");
@@ -912,7 +927,7 @@ try {
   // re-armed mid-arbitration fails G7f.
   // (the sampler's state is declared above SIGCONT, because the sampler now starts there.)
 
-  // FREEZE THE LOSER WHEN IT SAYS IT WENT QUIET, and sample at leisure. This narrows the window;
+  // FREEZE THE LOSER WHEN IT SAYS IT WENT QUIET (set above SIGCONT), and sample at leisure. This narrows the window;
   // it does NOT close it, and the comment here used to claim that it did.
   //
   // WHAT THIS HOOK CANNOT DO, corrected after a CI red and confirmed by a reviewer's 8-trial control
@@ -931,19 +946,6 @@ try {
   // already gone or already there; freezing a process does not unbind it, and the broker's answer is
   // about the connection, not about whether the process is scheduled. What it buys is an arbitrarily
   // long interval in which the state is held still instead of chased.
-  incumbent.onLine = (chunk, d) => {
-    // BEST EFFORT, AND THAT IS ALL. The text here used to claim that because this handler is
-    // synchronous inside the parent's data event, "SIGSTOP lands before this process yields, so the
-    // daemon cannot get another slice". THAT IS FALSE, and it is the reasoning that made the race
-    // look impossible: synchronous in the PARENT says nothing about the CHILD, which has been
-    // running freely since it wrote those bytes. A pipe read is not an execution fence. Measured by
-    // two reviewers on the real suite and on an isolated primitive: the child had already decided in
-    // 3 of 8 and 6 of 8 trials respectively. Nothing asserts on `froze` any more, so losing this
-    // race now costs only the sampled context line below.
-    if (froze || !chunk.includes("stopped serving shard")) return;
-    signalGroup(d, "SIGSTOP");
-    froze = true;
-  };
   // Wait for the ANNOUNCEMENT, not for our own freeze to land. Waiting on `froze` alone burned the
   // full 30s deadline whenever the hook lost the race, which is the case this suite now tolerates.
   const quiesceSeen = Date.now() + 30_000;
@@ -1004,7 +1006,7 @@ try {
       }
     }
     // Three consistent readings of the held state is enough; it is frozen, not evolving.
-    if (overlapEndedUndecided && answeredSubs >= 3) break;
+    if ((overlapEndedUndecided || froze && overlapEndedAlive) && answeredSubs >= 3) break;
     await wait(100);
   }
   }
