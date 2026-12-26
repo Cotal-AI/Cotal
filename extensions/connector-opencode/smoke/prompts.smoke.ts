@@ -253,6 +253,15 @@ console.log("\nOpenCode 2.x: a question");
     list(w).open.length === 0 && w.warnings.some((m) => m.includes("frm_3") && m.includes("external")), w.warnings);
 }
 
+{
+  const w = world(2);
+  const emoji = questionForm();
+  emoji.form.title = `${"x".repeat(198)}\u{1F600} and more`;
+  w.asks.event("form.created", emoji);
+  check("a form with an emoji where a title ends opens a prompt, its title cut before the emoji",
+    list(w).open.length === 1 && read(w, only(w).id).content.title === `${"x".repeat(198)}…`, { prompts: list(w), warnings: w.warnings });
+}
+
 console.log("\nOpenCode 1.x");
 {
   const w = world(1);
