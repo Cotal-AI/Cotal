@@ -9,11 +9,13 @@ const release = join(native, 'target', 'release');
 const bundle = join(release, 'bundle');
 
 // The connectors share the docs data with the runtime, so the ceilings are back at their 0.206.0 values.
+// The app's own program grows with its features: 17.86 MB in 0.233.0, 17.97 MB in 0.235.0 and 18.25 MB in
+// 0.236.0 on Windows. Its ceiling catches something large that doesn't belong there, not that growth.
 const CEILINGS = {
   installedFileMB: 220,
   installed4kMB: 235,
   nodeBinaryMB: 112,
-  desktopBinaryMB: 18,
+  desktopBinaryMB: 20,
   downloadInstallerMB: 75,
 };
 // The Linux installed size is printed and never fails the check. The other platforms keep their ceilings.
