@@ -13,7 +13,7 @@ Install the [Codex CLI](https://developers.openai.com/codex/cli) on the computer
 
 Run `codex login` on that computer with [file-based sign-in storage](https://developers.openai.com/codex/auth/). To use an API key, save it with `printenv OPENAI_API_KEY | codex login --with-api-key`. Codex doesn't read `OPENAI_API_KEY` from the environment, so setting the variable alone doesn't sign it in. Cotal can't use credentials stored only in the system keychain.
 
-On Windows, a managed agent also needs [Developer Mode](https://learn.microsoft.com/windows/apps/get-started/enable-your-device-for-development). The agent gets your Codex sign-in through a link, and Windows lets an ordinary account make one only with that setting on. It applies to the whole computer, allows more than this link, and takes an administrator to change. Without it, Cotal refuses to start the agent and says why. The [Codex plugin](#personal) for your own conversations works without it.
+On Windows, a managed agent gets your Codex sign-in through a symbolic link. Windows must allow the launch process to create symbolic links. For most accounts that requires [Developer Mode](https://learn.microsoft.com/windows/apps/get-started/enable-your-device-for-development). That setting applies to the whole computer, allows more than this link, and takes an administrator to change. When Windows doesn't allow the link, Cotal refuses to start the agent and says why. The [Codex plugin](#personal) for your own conversations needs no link.
 
 A newer Codex release can still need a connector update.
 The Cotal CLI seeds `@cotal-ai/connector-codex` automatically.
