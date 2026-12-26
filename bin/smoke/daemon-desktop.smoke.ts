@@ -14,7 +14,7 @@ import { homeCotalDir, recordMesh, spaceSegment } from "@cotal-ai/workspace";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { daemonAnswers, openVerified, readLine } from "../daemon/client.js";
 import { agentAppRows } from "../daemon/command.js";
-import { installableApplications, noAgentAppYet, withoutAgentApp } from "../daemon/manager-status.js";
+import { hostedManagerStatus, installableApplications, noAgentAppYet, withoutAgentApp } from "../daemon/manager-status.js";
 import { agentAppFailure } from "../daemon/account-state.js";
 import { unmanagedReason } from "../../implementations/manager/src/connector-inventory.js";
 import { exchangeDesktopRequest, parseDesktopRequest, readDesktopRequest, runDesktopBridge } from "../daemon/desktop.js";
@@ -69,6 +69,16 @@ check("status admits only its closed shape", parseDesktopRequest({ op: "status" 
   check("an extension may give its agent a name that every object has, such as constructor",
     JSON.stringify([next([down(path), odd]), next([{ agent: "constructor", state: "available" }]) ?? "nothing to install", names(down(unmanagedReason("toString", { linux: "never" }, "linux")!, "toString"))])
       === JSON.stringify(["Install an agent application (Claude Code or constructor)", "nothing to install", "Claude Code, Codex, Hermes, Jcode, OpenCode, pi"]));
+  check("an agent without a name is none to install", names(down(path), { agent: " ", state: "missing" }) === "Claude Code");
+  const failed = [down("Claude wake channel setup failed: no channel")], rows = (more: Record<string, unknown>) => agentAppRows({ ...host({ connectors: failed, ...more }), space: "acme" } as unknown as Parameters<typeof agentAppRows>[0], undefined);
+  check("the status says what is wrong with an agent app while the agent host has its space, and not from before it lost it", rows({})[0]?.[0] === "Agent applications" && rows({ connection }).length === 0);
+}
+{
+  const waits = { space: "acme", state: "restarting" as const, restarts: 1 }, timer = setTimeout(() => {}, 60_000);
+  timer.unref();
+  const next = (stopping: boolean) => hostedManagerStatus("acme", waits, { view: waits, stopping, failures: 1, timer, retryAt: Date.now() + 60_000 }, "/nonexistent", () => undefined, text => text).nextTryAt;
+  check("a space that is being turned off names no next try", next(false) !== undefined && next(true) === undefined);
+  clearTimeout(timer);
 }
 {
   const run = { version: "0.231.0", pid: 7, startedAt: "2026-12-25T20:00:00.000Z" }, yes = { confirm: true, agents: ["host:s"] };

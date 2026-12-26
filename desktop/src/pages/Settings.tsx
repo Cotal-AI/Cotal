@@ -12,10 +12,10 @@ import { uncertain } from "../lib/bridge";
 import { useStore } from "../lib/react";
 import { useApp, useOperation } from "../lib/use-app";
 import { canonicalProvider, COTAL_CLOUD_IDP, holdsSignIn, hostOf, shownAccountLabel, type ComputerAccount } from "../model";
-import { servicePortraitLine, serviceQuestion, serviceRuns, setUpElsewhere, type ServiceAction } from "../service-manage";
+import { serviceQuestion, serviceRuns, setUpElsewhere, type ServiceAction } from "../service-manage";
 import { accountsHere, accountsUnread } from "../space-rows";
 import { accountKey } from "../state/accounts";
-import { unsureOf } from "../state/service";
+import { serviceTitle, unsureOf } from "../state/service";
 import { surfaceOf } from "../surface-copy";
 import { releaseUrl } from "../updates";
 import { Button } from "../ui/button";
@@ -212,9 +212,9 @@ const CONFIRM = { stop: "Stop", restart: "Restart", remove: "Remove" };
 const CHANGED = [{ text: "Nothing was done. Cotal has to ask you about the one that runs now." }];
 
 function BackgroundService() {
-  const app = useApp(), service = useStore(app.service), { phase, portrait, looking = false, notice, status } = service, { ask, expired } = useStore(app.window), operation = useOperation("service"), fixing = useOperation("fix");
+  const app = useApp(), service = useStore(app.service), { phase, portrait, looking = false, notice } = service, { ask, expired } = useStore(app.window), operation = useOperation("service"), fixing = useOperation("fix");
   const unsure = unsureOf(service), absent = phase === "not-set-up" && !unsure || portrait?.availability === "absent", stopped = phase === "stopped" || unsure || portrait?.availability === "stopped" && phase !== "ready";
-  const line = portrait ? servicePortraitLine(portrait) : phase === "ready" ? `Running · version ${String(status?.version ?? "unknown")}` : absent ? "No background service is set up." : unsure ? "It isn't running." : stopped ? "Stopped" : phase === "checking" ? "Reading the background service…" : "It isn't answering.";
+  const line = serviceTitle(service, operation !== undefined && operation.state !== "failed");
   const elsewhere = setUpElsewhere(portrait), runs = portrait && !ask ? serviceRuns(portrait) : [];
   const button = (what: ServiceAction, label: string, variant: "outline" | "ghost" = "outline") => <Button id={`service-${what}`} size="sm" variant={variant} aria-label={`${label} the background service`} onClick={() => app.ask(what)}>{label}</Button>;
   return (

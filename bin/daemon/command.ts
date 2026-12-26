@@ -172,7 +172,8 @@ export function agentAppRows(manager: NonNullable<DaemonStatus["managers"]>[numb
     const apps = new Intl.ListFormat("en", { type: "disjunction" }).format(installableApplications(manager));
     return [["Next", `Install an agent application${apps ? ` (${apps})` : ""}, then run ${codeSpan(daemonCommandCopy("setup", home, [["--space", manager.space]]))} in a terminal that finds it.`]];
   }
-  const failure = manager.state === "answering" ? agentAppFailure(manager.connectors) : undefined;
+  // While the space can't be reached, that is what is wrong, and the list of apps may be older.
+  const failure = manager.state === "answering" && manager.connection === undefined ? agentAppFailure(manager.connectors) : undefined;
   return failure ? [["Agent applications", failure]] : [];
 }
 function statusView(s: DaemonStatus & { heldAgents: HeldAgents }, home: string | undefined): Report {

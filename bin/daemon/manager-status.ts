@@ -30,7 +30,7 @@ export function installableApplications({ connectors = [] }: Pick<HostedManager,
     const known = applicationName(agent);
     if (known) return [known];
     const missing = / harness needs (.+) on PATH/.exec(reason ?? "");
-    return missing ? missing[1]!.split(", ") : agent === "(inventory)" ? [] : [agent];
+    return missing ? missing[1]!.split(", ") : agent === "(inventory)" || !agent.trim() ? [] : [agent];
   }))];
   const notHere = connectors.filter(({ reason }) => cannotRunHere(reason)).map(({ agent }) => applicationName(agent));
   return named.length ? named : Object.values(APPLICATIONS).filter(name => !notHere.includes(name));
@@ -66,12 +66,13 @@ export function accessUnconfirmed(local: Live | undefined): boolean {
   return local?.view.state === "starting" && !local.stopping && childIsLive(local.child) && local.accessObservation?.child === local.child && local.accessObservation?.observedAt === local.view.observedAt;
 }
 
-/** `held`: an update or another change of the service lets nothing start now, so nobody can say when the next try is. */
+/** `held`: an update or another change of the service lets nothing start now, so nobody can say when the next try is. A space that is
+ *  being turned off has none. */
 export function hostedManagerStatus(space: string, view: HostedManager, current: Live | undefined, home: string, startupFailure: (space: string) => ManagerStartFailureCode | undefined, command: (text: string) => string, held = false): HostedManager {
   const starting = view.state === "starting" || view.state === "restarting" ? current : undefined;
   const retried = starting?.exits;
   const wait = starting?.stopping ? undefined : starting?.unitUnconfirmedSince;
   const code = view.state === "refused" ? startupFailure(space) : retried?.code;
   const target = code === "update-pending" ? current?.deferredWindowsTarget : undefined;
-  return { ...view, ...(wait !== undefined ? { unitUnconfirmedSince: wait } : {}), ...(view.state === "starting" && accessUnconfirmed(current) ? { accessObservation: SPACE_ACCESS_UNCONFIRMED } : {}), hostingIntent: existsSync(daemonManagerIntentFile(space, home)), ...(retried ? { exitsInARow: retried.count } : {}), ...(!held && starting?.timer && starting.retryAt !== undefined ? { nextTryAt: new Date(starting.retryAt).toISOString() } : {}), ...(code ? { startupFailure: code } : {}), ...(target && hasDeferredWindowsManagerStart(target) ? { windowsActivationDeferred: true } : {}), ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
+  return { ...view, ...(wait !== undefined ? { unitUnconfirmedSince: wait } : {}), ...(view.state === "starting" && accessUnconfirmed(current) ? { accessObservation: SPACE_ACCESS_UNCONFIRMED } : {}), hostingIntent: existsSync(daemonManagerIntentFile(space, home)), ...(retried ? { exitsInARow: retried.count } : {}), ...(!held && !starting?.stopping && starting?.timer && starting.retryAt !== undefined ? { nextTryAt: new Date(starting.retryAt).toISOString() } : {}), ...(code ? { startupFailure: code } : {}), ...(target && hasDeferredWindowsManagerStart(target) ? { windowsActivationDeferred: true } : {}), ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
 }

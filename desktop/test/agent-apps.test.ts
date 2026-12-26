@@ -111,15 +111,17 @@ test("only Cotal's own Hermes row speaks of uv", () => {
   assert.equal(appStatus({ ...hermes, state: "missing" }, "linux").note, "Cotal installs uv from hermes.example.");
 });
 
-test("how the person's own chats stand is always said, and the setup is offered where it can run", () => {
+test("how the person's own chats stand is said where Cotal can tell or change it, and the setup is offered where it can run", () => {
   const chats = (states: readonly ("ok" | "warn" | "off")[], setup = true) => ({ title: "Your chats", ...(setup ? { setup: true as const } : {}), rows: states.map(state => ({ action: "connector" as const, label: "x", state, text: "" })) });
   for (const [states, note, action] of [
     [["ok", "ok"], "Cotal is set up in the chats you open yourself.", undefined], [["off", "off"], "Cotal isn't set up in the chats you open yourself.", "chats"], [["ok", "off"], "Cotal's setup in the chats you open yourself needs attention.", "chats"],
-    [["warn"], "Cotal's setup in the chats you open yourself needs attention.", "chats"], [[], "Cotal can't check its setup in the chats you open yourself.", "chats"],
+    [["warn"], "Cotal's setup in the chats you open yourself needs attention.", "chats"], [[], "Cotal can't tell whether it's set up in the chats you open yourself.", "chats"],
   ] as const) {
     const shown = appStatus(app("claude", "signed-in", { chats: chats(states) }), "linux"), without = appStatus(app("claude", "signed-in", { chats: chats(states, false) }), "linux");
-    assert.deepEqual([shown.note, shown.action?.kind, without.note, without.action], [note, action, note, undefined], states.join());
-    assert.deepEqual([appStatus(app("claude", "signed-out", { chats: chats(states) }), "linux").note, appStatus(app("claude", "signed-out", { chats: chats(states) }), "linux").action?.kind], [note, "sign-in"], "the sign-in comes first");
+    // That Cotal can't tell is said only beside the button that helps with it.
+    const told = states.length ? note : undefined, signedOut = appStatus(app("claude", "signed-out", { chats: chats(states) }), "linux");
+    assert.deepEqual([shown.note, shown.action?.kind, without.note, without.action], [note, action, told, undefined], states.join());
+    assert.deepEqual([signedOut.note, signedOut.action?.kind], [told, "sign-in"], "the sign-in comes first");
   }
   assert.equal(appStatus(app("claude", "signed-in"), "linux").note, undefined);
 });

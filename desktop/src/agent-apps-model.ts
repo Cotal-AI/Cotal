@@ -66,7 +66,7 @@ const OWN_CHATS = {
   "set-up": "Cotal is set up in the chats you open yourself.",
   "not-set-up": "Cotal isn't set up in the chats you open yourself.",
   "needs-attention": "Cotal's setup in the chats you open yourself needs attention.",
-  unknown: "Cotal can't check its setup in the chats you open yourself.",
+  unknown: "Cotal can't tell whether it's set up in the chats you open yourself.",
 } as const;
 
 export interface AppStatus {
@@ -92,8 +92,9 @@ export function appStatus(app: AgentApp, platform: string, replace?: string, agr
   const copy = app.selectedByUpdate === true ? { copy: "Cotal uses the standalone copy in the location chosen by Update Codex." }
     : app.desktopApp ? { copy: `Cotal uses the copy inside the ${app.desktopApp} desktop app.` } : {};
   // How the person's own chats stand is said for every app that has such a setup. The button is there only where the setup can run.
-  const chats = chatsState(app), own = chats ? { note: OWN_CHATS[chats] } : {};
-  const more: Pick<AppStatus, "note" | "action"> = { ...own, ...(app.chats?.setup === true && chats !== "set-up" && chats ? { action: { kind: "chats", label: "Set up chats" } } : {}) };
+  // That Cotal can't tell is worth a line only beside that button.
+  const chats = chatsState(app), own = chats && chats !== "unknown" ? { note: OWN_CHATS[chats] } : {};
+  const more: Pick<AppStatus, "note" | "action"> = app.chats?.setup === true && chats && chats !== "set-up" ? { note: OWN_CHATS[chats], action: { kind: "chats", label: "Set up chats" } } : own;
   switch (app.state) {
     case "signed-in": return { tone: "ready", text: `Signed in${version}`, ...copy, ...more };
     case "installed": return { tone: "installed", text: `${usesUv(app) ? "uv is installed" : "Installed"}${version}`, ...copy, ...more };

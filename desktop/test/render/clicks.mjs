@@ -95,7 +95,8 @@ async function pressOne(scene, name, position) {
       const began = await page.evaluate(() => [...document.querySelectorAll("main [data-operation]")].find(row => Number(row.dataset.started) >= window.__watched)?.dataset.operation);
       if (began === undefined) continue;
       const row = page.locator(`main [data-operation="${began}"]`).first(), out = row.getByRole("button", { name: /^(Cancel|Stop waiting)/ }).first();
-      await out.waitFor({ timeout: 3_600 }).catch(() => assert.fail(`${began} has no way out`));
+      // "Stop waiting" comes at the first full second after 3, counted by a row that a page change drew anew. A busy computer adds to that.
+      await out.waitFor({ timeout: 10_000 }).catch(() => assert.fail(`${began} has no way out`));
       const cancels = /^Cancel/.test(await out.getAttribute("aria-label") ?? await out.textContent());
       await out.click();
       await page.waitForTimeout(80);

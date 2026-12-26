@@ -35,7 +35,9 @@ export function runningAgentNamesInSpaces(status: Record<string, unknown>): stri
   } catch { return undefined; }
 }
 export function applicationName(value: string): string {
-  return ({ "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", jcode: "Jcode", opencode: "OpenCode", pi: "pi", hermes: "Hermes" } as Record<string, string>)[value] ?? value;
+  const names: Record<string, string> = { "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", jcode: "Jcode", opencode: "OpenCode", pi: "pi", hermes: "Hermes" };
+  // An extension names its own agent, so a name such as "constructor" must not find what every object has.
+  return Object.hasOwn(names, value) ? names[value]! : value;
 }
 /** Splits a folder so the last segment, which tells two agents apart, stays whole while the rest is cut first. */
 export function splitPath(path: string): [string, string] {
