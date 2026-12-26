@@ -3,11 +3,13 @@
  *  case; the check itself never runs it. */
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { win32ProcessBinding } from "../src/win32-process.js";
 import { localWriterGapWin32 } from "../src/windows-writer-check.js";
+import { hardenPrivate } from "@cotal-ai/core";
+import { exactlyPrivateDir, keepPrivateDir, lookBeforeHardening } from "../src/private-dir.js";
 
 assert.equal(process.platform, "win32", "this suite requires a native Windows runner");
 const USERS = "*S-1-5-32-545";
@@ -77,6 +79,91 @@ try {
   const missing = join(root, "missing", "agent.exe");
   const n8 = localWriterGapWin32(missing);
   check("N8 a missing entry is a gap", n8?.path === missing && n8.reason === "could not be read", n8);
+
+  // P: a folder that is written to often gets its access list once. A file moved in from a folder that Users may read brings that entry
+  // along, and Windows takes it off when the folder's list is set. So whether it is still there says whether the list was set.
+  const home = join(root, "home"), moved = "moved.txt", listed = (folder = home) => exactlyPrivateDir(binding.securityInfo(folder), self);
+  const open = join(root, "open");
+  mkdirSync(open);
+  icacls(open, "/grant", `${USERS}:(OI)(CI)(RX)`);
+  const arrive = (folder = home) => { rmSync(join(folder, moved), { force: true }); writeFileSync(join(open, "file.txt"), "x"); renameSync(join(open, "file.txt"), join(folder, moved)); };
+  const readable = (folder = home) => binding.securityInfo(join(folder, moved)).dacl?.some((ace) => ace.sid === USERS.slice(1)) === true;
+  keepPrivateDir(home);
+  check("P1 the folder is made and gets exactly the private list", listed(), binding.securityInfo(home));
+  arrive();
+  check("P1 the moved file brings the entry for Users along", readable());
+  keepPrivateDir(home);
+  check("P1 a process that didn't ask to look first sets the list each time", listed() && !readable());
+  lookBeforeHardening();
+  arrive();
+  keepPrivateDir(home);
+  check("P2 after that a list that is right is left as it is, and so is what was moved in", listed() && readable());
+  hardenPrivate(home, "dir");
+  check("P2 hardenPrivate sets it all the same, as a restore does", listed() && !readable());
+
+  const loosened: [string, () => void][] = [
+    ["Users may read it", () => icacls(home, "/grant", `${USERS}:(OI)(CI)(RX)`)],
+    ["it takes on what the folder above passes on", () => icacls(home, "/inheritance:e")],
+    ["this account has less than every right", () => icacls(home, "/grant:r", `*${self}:(OI)(CI)(M)`)],
+  ];
+  for (const [what, loosen] of loosened) {
+    loosen();
+    const before = listed();
+    keepPrivateDir(home);
+    check(`P3 the list is set again where ${what}`, !before && listed(), { before, now: binding.securityInfo(home) });
+  }
+  // `icacls` leaves an entry that passes on less beside the full one. The list says more than the private one then, so it is set each time,
+  // and ends as setting it directly does.
+  const more = join(root, "more"), direct = join(root, "direct");
+  for (const folder of [more, direct]) {
+    mkdirSync(folder);
+    hardenPrivate(folder, "dir");
+    icacls(folder, "/grant:r", "*S-1-5-32-544:(CI)(F)");
+  }
+  hardenPrivate(direct, "dir");
+  const wanted = binding.securityInfo(direct);
+  for (const time of ["once", "and again"]) {
+    arrive(more);
+    const before = [listed(more), readable(more)];
+    keepPrivateDir(more);
+    check(`P3 a list that says more than the private one is set, ${time}`, before[0] === false && before[1] === true && !readable(more), { before, now: binding.securityInfo(more) });
+  }
+  check("P3 and is what setting it directly gives", !exactlyPrivateDir(wanted, self) && JSON.stringify(binding.securityInfo(more)) === JSON.stringify(wanted), { wanted, now: binding.securityInfo(more) });
+  // The folder above has nothing to pass on, so only the folder's own mark says that it would take something on. It gets its list before that,
+  // because Windows gives a new folder other entries where nothing is passed on.
+  const bare = join(root, "bare"), quiet = join(bare, "home");
+  mkdirSync(bare);
+  keepPrivateDir(quiet);
+  icacls(bare, "/inheritance:r");
+  for (const sid of new Set(binding.securityInfo(bare).dacl?.map((ace) => ace.sid))) icacls(bare, "/remove:g", `*${sid}`);
+  icacls(bare, "/grant", `*${self}:(F)`);
+  const above = binding.securityInfo(bare);
+  check("P4 the folder above passes nothing on, and this one is right", above.dacl?.length === 1 && above.dacl[0]!.flags === 0 && listed(quiet), { above, now: binding.securityInfo(quiet) });
+  icacls(quiet, "/inheritance:e");
+  const marked = binding.securityInfo(quiet);
+  check("P4 a folder that would take entries on isn't right, also while there are none", marked.inherits === true && exactlyPrivateDir({ ...marked, inherits: false }, self) && !exactlyPrivateDir(marked, self), marked);
+  keepPrivateDir(quiet);
+  check("P4 it stops taking any on", binding.securityInfo(quiet).inherits === false);
+  const link = join(root, "home-link");
+  symlinkSync(home, link, "junction");
+  check("P5 a junction to a private folder isn't one", !exactlyPrivateDir(binding.securityInfo(link), self));
+
+  for (let index = 0; index < 3_000; index++) { if (index % 100 === 0) mkdirSync(join(home, `d${index / 100}`)); writeFileSync(join(home, `d${Math.floor(index / 100)}`, `f${index}`), "x"); }
+  const took = (run: () => void) => { const from = performance.now(); run(); return Math.round(performance.now() - from); };
+  const setMs = took(() => hardenPrivate(home, "dir")), lookMs = took(() => keepPrivateDir(home));
+  console.log(JSON.stringify({ files: 3_000, setMs, lookMs }));
+  check("P6 a look costs less than setting the list of a folder with 3000 files below it", lookMs < setMs, { setMs, lookMs });
+
+  // A self-update replaces the reader's file, so nothing it calls may load that file.
+  const loads = (body: string) => execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { keepPrivateDir, lookBeforeHardening } = await import(${JSON.stringify(new URL("../src/private-dir.ts", import.meta.url).href)});
+    const { withWindowsUpdateIdentity } = await import(${JSON.stringify(new URL("../src/win32-process.ts", import.meta.url).href)});
+    const home = ${JSON.stringify(home)};
+    ${body}
+    process.stdout.write(String(process.report.getReport().sharedObjects.some(name => name.endsWith("creation.node"))));`], { encoding: "utf8" });
+  check("P7 the look loads the reader", loads("lookBeforeHardening(); keepPrivateDir(home);") === "true");
+  check("P7 a process that didn't ask for it doesn't load the reader", loads("keepPrivateDir(home);") === "false");
+  check("P7 nor does a self-update", loads("lookBeforeHardening(); withWindowsUpdateIdentity(() => keepPrivateDir(home));") === "false");
   console.log("win32-writer-native: all checks passed");
 } finally {
   rmSync(root, { recursive: true, force: true });

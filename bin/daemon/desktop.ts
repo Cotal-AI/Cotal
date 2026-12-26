@@ -6,7 +6,7 @@ import { computerName } from "./name-validation.js";
 import { arch, homedir, platform, release, totalmem } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMeshRegistry, readUpdateChoices, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, isDiskFull, lookBeforeHardening, readLocalRecordSource, readMeshRegistry, readUpdateChoices, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
 import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonAnswers, daemonConnectionLost, loginViaDaemon, logoutRepairViaDaemon, logoutReviewViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
@@ -1008,6 +1008,7 @@ function desktopCommandLine(opts: DesktopBridgeOptions) {
 
 /** Run one app operation through the stock local client. Closing the UI never stops the service. `true`: the person stopped it. */
 export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<boolean> {
+  lookBeforeHardening();
   const output = opts.output ?? process.stdout;
   const emit = (frame: unknown) => output.write(`${JSON.stringify(frame)}\n`);
   const input = opts.input ?? process.stdin;

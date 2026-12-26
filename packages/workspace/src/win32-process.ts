@@ -52,6 +52,9 @@ export function withWindowsUpdateIdentity<T>(run: () => T): T {
   return process.platform === "win32" ? outsideInstall.run(true, run) : run();
 }
 
+/** Whether this call may load the installed binding: never while it may be about to be replaced. */
+export const installedBindingMayLoad = (): boolean => outsideInstall.getStore() === undefined;
+
 /** Load the shipped Node-API binding once. A broken installation is a loud failure, not an unreadable process. */
 export function win32ProcessBinding(): Win32ProcessBinding {
   if (process.platform !== "win32" || (process.arch !== "x64" && process.arch !== "arm64"))
