@@ -24,7 +24,7 @@ import { fetchIdpJwt, IdpRateLimitedError, IdpSessionRejectedError, IdpTokenServ
 import type { ConnectCheckResult, HostingCheckResult } from "./protocol.js";
 import { daemonCommandCopy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import { diskFullRefusal } from "./disk-state.js";
-import { DAEMON_ENDPOINT, daemonIdentityFile, hasDaemonServiceRegistrationRecords, parseDaemonServiceIdentity, serviceIdentityRepairState, SERVICE_IDENTITY_KIND, type DaemonServiceIdentity } from "./service-records.js";
+import { DAEMON_ENDPOINT, daemonIdentityFile, hasDaemonServiceRegistrationRecords, parseDaemonServiceIdentity, registeredAccount, serviceIdentityRepairState, SERVICE_IDENTITY_KIND, type DaemonServiceIdentity } from "./service-records.js";
 import type { ObserveWrite } from "./write-observation.js";
 
 /** Shared diagnosis when the live authority no longer matches the daemon's pinned account. */
@@ -112,13 +112,18 @@ async function answeringAccount(space: string, home: string, signal?: AbortSigna
 
 /** Whether this machine may run an agent host in `space`. An agent host needs no identity from here, so none is made. One that an
  *  earlier registration left still names the account that the space must answer with. One that is lost or damaged names none, and
- *  that holds up no agent. */
+ *  that holds up no agent. One that can't be read may name any, so Cotal can't tell whether this is still the same space. */
 export async function hostingCheck(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observeRefusal?: ObserveRefusal): Promise<HostingCheckResult> {
   const answer = await answeringAccount(space, home, signal, observeRefusal);
   if ("outcome" in answer) return answer;
   const { accountPublicKey } = answer;
   let pinned: string | undefined;
-  try { pinned = readDaemonServiceIdentity(space, home).accountPublicKey; } catch { /* None that can be read. */ }
+  try { pinned = registeredAccount(space, home); }
+  catch {
+    return { outcome: "local-state-error", space, reason: "saved-service-request",
+      message: "Cotal couldn't read this computer's earlier registration in this space, so it can't tell whether this is still the same space.",
+      remedy: `check that this account can read ${codeSpan(daemonIdentityFile(space, home))}` };
+  }
   if (pinned !== undefined && pinned !== accountPublicKey) return mismatch(space, pinned, accountPublicKey);
   return { outcome: "ready-to-host", space, accountPublicKey, message: "this machine can run agents for the space" };
 }

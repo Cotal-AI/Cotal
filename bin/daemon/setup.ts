@@ -465,10 +465,11 @@ function reportApproval(opts: SetupOptions, steps: readonly SetupStep[]): void {
 }
 
 /** The question whether this computer may connect, for its own service or for an agent host. */
-type SpaceCheck = (query: SpaceQuery) => Promise<CheckReply<ConnectCheckResult | HostingCheckResult>>;
+type SpaceAnswer = ConnectCheckResult | HostingCheckResult;
+type SpaceCheck = (query: SpaceQuery) => Promise<CheckReply<SpaceAnswer>>;
 
-/** Sign in when needed. Keep a failed prerequisite for the independent Manager's service report. */
-async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], ask: SpaceCheck): Promise<RegisterResult | undefined> {
+/** How the space answers this computer. What a sign-in here can't settle is refused. */
+async function askSpace(opts: SetupOptions, ask: SpaceCheck): Promise<SpaceAnswer> {
   const check = await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider",
     () => ask({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, space: opts.space }));
   if (!check.ok) throw new CommandFailure("refused", "USAGE_INVALID", `the daemon refused the connection check: ${check.code} ${check.message}`, { native: { code: check.code } });
@@ -481,22 +482,38 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], ask: Space
   if (check.result.outcome === "unreachable" || check.result.outcome === "refused") {
     throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", check.result.message, { native: { code: check.result.outcome.toUpperCase() } });
   }
-  if (check.result.outcome !== "not-signed-in") {
-    const prerequisite = check.result.outcome === "ready-to-register" || check.result.outcome === "ready-to-host" ? undefined : check.result;
+  return check.result;
+}
+
+/** Setup turns on no space that isn't the one this computer knew, and none where Cotal can't tell. */
+function refuseOtherSpace(opts: SetupOptions, answer: SpaceAnswer): void {
+  if (answer.outcome === "account-mismatch") {
+    throw new CommandFailure("refused", "CONFLICT", "This space isn't the one that this computer knew before, so Cotal didn't turn it on. If its owner set it up again, turn it off on this computer, then on again.", {
+      native: { code: "ACCOUNT_MISMATCH" }, remedy: `if its owner set it up again, run ${codeSpan(daemonCommandCopy("service-disconnect", opts.daemonHome, [["--space", opts.space]]))}, then run setup again` });
+  }
+  if (answer.outcome === "local-state-error" && answer.reason === "saved-service-request") {
+    throw new CommandFailure("refused", "CONFLICT", answer.message, { native: { code: "SAVED_SERVICE_REQUEST" }, ...(answer.remedy === undefined ? {} : { remedy: answer.remedy }) });
+  }
+}
+
+/** Sign in when needed. The answer is what the space said, or undefined where it was asked before the sign-in. */
+async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], ask: SpaceCheck): Promise<SpaceAnswer | undefined> {
+  const answer = await askSpace(opts, ask);
+  if (answer.outcome !== "not-signed-in") {
     // Service-only setup cannot proceed past a failed check. Use the registration refusal
     // mapping without sending a registration request or claiming a successful sign-in.
-    if (prerequisite && opts.noManager) registrationResult(opts, steps, prerequisite);
+    if (opts.noManager && answer.outcome !== "ready-to-register" && answer.outcome !== "ready-to-host") registrationResult(opts, steps, answer);
     // These outcomes occur only after connect-check has validated the daemon's provider session.
-    const signedIn = hostingPrerequisite(check.result.outcome);
-    steps.push({ step: "sign-in", outcome: signedIn ? "already-signed-in" : "not-needed-here", detail: `the connection check answered ${check.result.outcome}` });
+    const signedIn = hostingPrerequisite(answer.outcome);
+    steps.push({ step: "sign-in", outcome: signedIn ? "already-signed-in" : "not-needed-here", detail: `the connection check answered ${answer.outcome}` });
     opts.report(signedIn
       ? "sign-in: already signed in; no approval was needed"
-      : `sign-in: skipped; the connection check answered ${check.result.outcome}`, steps.at(-1));
-    return prerequisite;
+      : `sign-in: skipped; the connection check answered ${answer.outcome}`, steps.at(-1));
+    return answer;
   }
   if (opts.idp === undefined) {
     throw new CommandFailure("refused", "AUTH_REQUIRED", "this machine is not signed in to the space's provider; nothing was registered", {
-      remedy: check.result.remedy,
+      remedy: answer.remedy,
       native: { code: "NOT_SIGNED_IN" },
     });
   }
@@ -688,8 +705,10 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       });
     }
   }
-  const prerequisite = discoveredSignIn ? undefined : await step(() => ensureSignedIn(opts, steps, check));
+  const answer = discoveredSignIn ? undefined : await step(() => ensureSignedIn(opts, steps, check));
   if (!opts.noManager) {
+    // A space that was asked before the sign-in could not say yet which account it answers with.
+    refuseOtherSpace(opts, answer ?? await step(() => askSpace(opts, check)));
     opts.report("connect: checking this computer and turning on the space", { step: "connect", outcome: "running", detail: "Checking this computer and turning on the space." });
     const intent = await step(() => exchangeDesktopRequest(opts, { op: "space-intent", space: opts.space, enabled: true }));
     if (!intent.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", intent.error.message);
@@ -718,8 +737,6 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     const inventory: SetupStep = { step: "applications", outcome: available.length ? "available" : "unavailable", detail: missing ?? `${available.length} available`, applications: known };
     if (missing) steps.push(inventory);
     opts.report(`connectors: ${missing ?? `${available.length} available`}`, inventory);
-    // Setup says here that a registration of this computer belongs to another account than the space's. It holds up no agent.
-    if (prerequisite && prerequisite.outcome !== "unsupported-by-space") registrationResult(opts, steps, prerequisite);
     const state = lost ? "connecting" : "connected";
     steps.push({ step: "connect", outcome: state, detail: lost ?? "the agent host is connected to the space" });
     opts.report(`connect: ${state}`, steps.at(-1));

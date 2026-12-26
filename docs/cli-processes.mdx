@@ -1418,8 +1418,10 @@ connector still refreshes its inventory by restarting its idle child.
 Setup asks for no `ai.cotal.machine` registration, because no agent needs one. With an agent app installed, JSON reports
 `launchReady: true`, the registered Manager at `manager.instanceId` and its `manager` status. `state` is `connected`, or
 `connecting` while the Manager has lost its connection to the space. The human report prints `Manager instance: <id>`.
-If the space answers with another account than an earlier registration of this computer names, the `register` step reports
-`account-mismatch`.
+If the space answers with another account than an earlier registration of this computer names, setup refuses with `CONFLICT`
+(`ACCOUNT_MISMATCH`) before it turns the space on or starts a Manager. If that registration's file can't be read, setup
+refuses the same way (`SAVED_SERVICE_REQUEST`), because it can't tell. A file that is lost or damaged names no account and
+stops nothing.
 With `--no-manager`, a failed connection prerequisite stops setup before sign-in or registration.
 An unregistered space must be added first, and a space without service endpoints refuses as unsupported.
 Setup reports that check's refusal without repeating it through registration.

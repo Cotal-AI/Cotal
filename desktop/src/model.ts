@@ -85,6 +85,7 @@ function notBegun({ lastRefusal = "" }: ComputerSpace): SpaceView | undefined {
   const needs = (action: SpaceRowRefusal["action"], label: string, text: string): SpaceView => ({ word: "Needs you", text, fix: { action, label, text } });
   if (["not-signed-in", "credential-expired", "not-user-auth"].includes(lastRefusal)) return needs("sign-in", "Sign in", ROW_COPY.signIn);
   if (["unreachable", "account space is currently unavailable"].includes(lastRefusal)) return { word: "Reconnecting", text: ROW_COPY.unreachable };
+  if (lastRefusal === "account-mismatch") return needs("remove", "Turn off", ROW_COPY.otherSpace);
   // A service from before this version doesn't connect a space while no agent app is installed.
   if (lastRefusal === "no available application") return needs("apps", "Set up agent apps", "No agent app is installed.");
   if (["", "Manager is not answering", SPACE_ACCESS_UNCONFIRMED, "proposal-expired", "proposal-refused"].includes(lastRefusal)) return undefined;

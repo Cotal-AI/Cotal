@@ -4,8 +4,9 @@
  *  registrations and counts what it is asked for. The service connections are the real ones, except the one that is connected. */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveIdpSession } from "@cotal-ai/auth";
@@ -51,9 +52,9 @@ let checks = 0;
 const ok = (name: string) => { checks++; console.log(`ok   ${name}`); };
 const { createAccountReconciler } = await import("../daemon/account-reconcile.js");
 const { createServiceConnections } = await import("../daemon/service.js");
-const { connectCheck } = await import("../daemon/connect.js");
+const { connectCheck, hostingCheck } = await import("../daemon/connect.js");
 const { daemonIdentityFile, daemonRegisterFile } = await import("../daemon/service-records.js");
-const { serviceRequest } = await import("../daemon/service-request.js");
+const { serviceDisconnectReview, serviceRequest } = await import("../daemon/service-request.js");
 /** The records of a registration, by name and content. */
 const records = (space: string): Record<string, string> => {
   const folder = join(daemonIdentityFile(space, home), "..");
@@ -109,6 +110,39 @@ try {
   assert.deepEqual([started.length, seen(fourth.reconciler, "fresh").slice(1)], [before, ["not-requested" === fourth.services.status("fresh").state ? undefined : "disconnected", "account-mismatch"]]);
   ok("a space that answers with another account than this computer knew gets no agent host");
 
+  // What the window and setup say to do when the owner set the space up again.
+  const { agents } = await serviceDisconnectReview("fresh", managers, fourth.reconciler);
+  const off = await serviceRequest({ v: 1, id: "ask", op: "service-disconnect", space: "fresh", reviewed: { agents: agents && agents.map(agent => agent.id) } } as never,
+    { home, services: fourth.services, managers, reconciler: fourth.reconciler, account: { intent: async () => true } as never, observeDiskFull: () => {} });
+  assert.deepEqual([off.state, records("fresh")], ["disconnected", {}]);
+  fourth.reconciler.localAddition("fresh", account.ownerKey);
+  await apply(fourth.reconciler, "fresh", "waits");
+  assert.deepEqual([started.slice(before), seen(fourth.reconciler, "fresh")[0]], [["fresh"], "connected"]);
+  ok("turning that space off and on again connects it as the one it is now");
+
+  // The file is there and can't be read, so it may name any account.
+  answers.fresh = FIRST;
+  assert.equal((await connectCheck("fresh", home)).outcome, "ready-to-register");
+  const identity = daemonIdentityFile("fresh", home), read = fs.readFileSync, unreadable = (code: string) => {
+    replaced((path: unknown, ...rest: unknown[]) => { if (String(path) === identity) throw Object.assign(new Error(code), { code }); return Reflect.apply(read, fs, [path, ...rest]); });
+  };
+  const replaced = (value: unknown) => { Object.defineProperty(fs, "readFileSync", { value, configurable: true, writable: true, enumerable: true }); syncBuiltinESMExports(); };
+  answering.delete("fresh");
+  const untold = started.length;
+  try {
+    for (const code of ["EIO", "EACCES"]) {
+      unreadable(code);
+      const found = await hostingCheck("fresh", home);
+      assert.deepEqual([found.outcome, "reason" in found && found.reason], ["local-state-error", "saved-service-request"], code);
+      const unread = start();
+      await apply(unread.reconciler, "fresh", "waits");
+      assert.deepEqual([started.length, seen(unread.reconciler, "fresh")[2]], [untold, "local-state-error"], code);
+    }
+    unreadable("ENOENT");
+    assert.equal((await hostingCheck("fresh", home)).outcome, "ready-to-host", "a file that went away in the meantime names no account");
+  } finally { replaced(read); }
+  ok("a registration that can't be read is no lost one: the space gets no agent host, and the reason is its own");
+
   answers.fresh = FIRST; writeFileSync(daemonIdentityFile("waits", home), "{", { mode: 0o600 }); answering.delete("waits");
   const fifth = start();
   await apply(fifth.reconciler, "fresh", "waits");
@@ -126,7 +160,7 @@ try {
 
   const turnedOff = await request("service-disconnect", { reviewed: { agents: null } });
   assert.equal(turnedOff.state, "disconnected", JSON.stringify(turnedOff));
-  assert.deepEqual([stopped, records("waits")["service-connect.json"], records("waits")["register-request.json"], seen(fifth.reconciler, "waits")[0]], [["waits"], undefined, undefined, "removed on this computer"]);
+  assert.deepEqual([stopped, records("waits")["service-connect.json"], records("waits")["register-request.json"], seen(fifth.reconciler, "waits")[0]], [["fresh", "waits"], undefined, undefined, "removed on this computer"]);
   ok("turning the space off closes the registration that was left there too");
 
   // The one that a person connected by hand, in a space that no account has turned on here.

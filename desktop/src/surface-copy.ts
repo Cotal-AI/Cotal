@@ -116,6 +116,7 @@ export const ROW_COPY = {
   removeRefused: `Couldn't turn this space off. ${KEEPS_TRYING}`,
   removeStopFailed: "Couldn't turn this space off.",
   oldRegistration: "An old registration of this computer is still in this space. Turn the space off to clear it.",
+  otherSpace: "This space isn't the one that this computer knew before. If its owner set it up again, turn it off, then on again.",
   notSaved: "This space won't connect by itself after a restart, because Cotal couldn't save that.",
   updatingConnected: "Cotal is updating. This space is connected.",
   updatingSpace: "Cotal is updating this space. It connects again by itself.",
