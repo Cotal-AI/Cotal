@@ -5,6 +5,7 @@ import fs, { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSyn
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fullWindowsPath } from "../src/bin-path.js";
 import { claudeAppCopy, inClaudeApp } from "../src/claude-app-copy.js";
 import { OFFICIAL_CONNECTORS } from "../src/official-connectors.js";
 
@@ -111,8 +112,16 @@ try {
       assert.deepEqual([mac.found(), mac.found({ HOME: "." })], [{ executable: onMac }, {}]);
       process.chdir(windows.home);
       assert.deepEqual([windows.found(), windows.found({ LOCALAPPDATA: "Local", APPDATA: "Roaming" })], [{ executable: onWindows }, {}]);
+      // Without its drive, the path leads to the copy only while the process runs on that drive.
+      if (process.platform === "win32") {
+        const local = join(windows.home, "Local").slice(2);
+        assert.deepEqual([windows.found({ LOCALAPPDATA: local }), windows.found({ LOCALAPPDATA: local.replaceAll("\\", "/") })], [{}, {}], local);
+      }
     } finally { process.chdir(before); }
+    assert.deepEqual(["C:\\Local", "c:/Local", "\\\\server\\share\\Local"].map(fullWindowsPath), [true, true, true]);
+    assert.deepEqual(["\\Local", "/Roaming", "C:Local", "C:", "Local", "\\\\server", ""].map(fullWindowsPath), [false, false, false, false, false, false, false]);
     assert.deepEqual(claudeAppCopy(claude, "claude", { LocalAppData: join(windows.home, "Local") }, "win32"), { executable: onWindows });
+    assert.deepEqual(claudeAppCopy(claude, "claude", { LocalAppdata: undefined, LocalAppData: join(windows.home, "Local") }, "win32"), { executable: onWindows }, "a name without a value hides no other");
     const roaming = windows.copy(["2.1.341", A], { under: join(windows.home, "Roaming", "Claude") });
     assert.deepEqual(claudeAppCopy(claude, "claude", { AppData: join(windows.home, "Roaming") }, "win32"), { executable: roaming });
   });

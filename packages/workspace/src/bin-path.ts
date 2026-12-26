@@ -13,12 +13,18 @@ const DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD";
 
 /** Read an env var by canonical name, case-insensitively. `env` may be a plain object (a launch
  *  `spec.env`), not Node's case-folding Windows `process.env` proxy, and on Windows `PATH`/`PATHEXT`
- *  can arrive under any casing (`Path`, `Pathext`). Exact hit wins; else first case-insensitive match. */
+ *  can arrive under any casing (`Path`, `Pathext`). Exact hit wins; else the first case-insensitive match that has a value. */
 export function envGet(env: NodeJS.ProcessEnv, name: string): string | undefined {
   if (env[name] !== undefined) return env[name];
   const lower = name.toLowerCase();
-  for (const key of Object.keys(env)) if (key.toLowerCase() === lower) return env[key];
+  for (const key of Object.keys(env)) if (key.toLowerCase() === lower && env[key] !== undefined) return env[key];
   return undefined;
+}
+
+/** Whether a Windows path says where it is by itself: it starts with its drive or with a share. Node calls `\\apps` absolute too, but it
+ *  names a folder on whichever drive the process happens to run on. */
+export function fullWindowsPath(path: string): boolean {
+  return /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/]+[^\\/])/i.test(path);
 }
 
 /**

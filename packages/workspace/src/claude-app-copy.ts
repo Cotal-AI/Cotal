@@ -1,7 +1,7 @@
 import { accessSync, constants, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
-import { envGet } from "./bin-path.js";
+import { envGet, fullWindowsPath } from "./bin-path.js";
 import { OFFICIAL_CONNECTORS } from "./official-connectors.js";
 
 /** What Cotal finds of the Claude Code that the Claude desktop app keeps for itself. Nothing in it: there is none. */
@@ -40,9 +40,9 @@ function within(file: string, folder: string): boolean {
 const PACKAGES = ["Claude_pzs8sxrjxfjjc", "AnthropicPBC.Claude_fnn82j28hfe8t"];
 
 /** The folders the app may keep its Claude Code in. On Windows a packaged app had its own copy of %APPDATA%, and moved from there to
- *  Claude-Data. A variable that holds a relative path names no folder of the app's. */
+ *  Claude-Data. A variable that holds a path relative to a folder or a drive names no folder of the app's. */
 function stores(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
-  const absolute = (path: string | undefined) => path && isAbsolute(path) ? path : undefined;
+  const absolute = (path: string | undefined) => path && (process.platform === "win32" ? fullWindowsPath : isAbsolute)(path) ? path : undefined;
   const home = absolute(env.HOME || homedir()), roaming = absolute(envGet(env, "APPDATA")), local = absolute(envGet(env, "LOCALAPPDATA"));
   const config = absolute(env.XDG_CONFIG_HOME) ?? (home && join(home, ".config"));
   const data = platform === "darwin" ? home ? [join(home, "Library", "Application Support", "Claude")] : []
