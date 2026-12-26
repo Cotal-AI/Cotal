@@ -173,7 +173,7 @@ function scopes(session: () => string | undefined) {
     typeof id !== "string" ? undefined : id === session() ? {} : children.has(id) ? { scope: id } : undefined;
   return {
     of,
-    child: (id: unknown, parent: unknown) => { if (typeof id === "string" && of(parent) && !children.has(id)) children.set(id, -1); },
+    child: (id: unknown, parent: unknown) => { if (id && typeof id === "string" && of(parent) && !children.has(id)) children.set(id, -1); },
     deleted: (id: string) => void children.delete(id),
     position: (id: string) => children.get(id) ?? -1,
     /** Note an event's position in the log of `child`, and answer it. */

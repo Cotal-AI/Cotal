@@ -167,9 +167,11 @@ function subagents(line: 1 | 2, ...sessions: string[]) {
     else { queue.push({ type, data, ...(durable ? { durable } : {}) }); wake(); }
     await flush();
   };
-  for (const id of ["ses_child", ...sessions]) w.asks.event("session.created", line === 1 ? { info: { id, parentID: SESSION } } : { sessionID: id, parentID: SESSION });
+  const created = (id: string): void => w.asks.event("session.created", line === 1 ? { info: { id, parentID: SESSION } } : { sessionID: id, parentID: SESSION });
+  for (const id of ["ses_child", ...sessions]) created(id);
   return {
     w,
+    created,
     ends: line === 1 ? ["session.idle"] : ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"],
     emit,
     /** An event of a session's life, at position `seq` of its log when given. 1.x names a deleted session in `info`. */
@@ -192,6 +194,11 @@ const isOpen = (w: World, id: string) => stateOf(w, id)?.kind === "open";
 const isWithdrawn = (w: World, id: string) => closedAs(stateOf(w, id), { kind: "withdrawn" });
 for (const line of [1, 2] as const) {
   {
+    const { ask, created } = subagents(line);
+    created("");
+    check(`${line}.x: a session without an id is no subagent, and its ask opens no prompt`, (await ask("per_none", "", "call_1")) === "none");
+  }
+  {
     const { w, ask, started, subject } = subagents(line);
     started("call_c", "ses_child", "git push");
     const own = await ask("per_own", SESSION, "call_o"), child = await ask("per_child", "ses_child", "call_c");
@@ -206,7 +213,7 @@ for (const line of [1, 2] as const) {
     check(`${line}.x: a call the subagent started before that is still shown with its input`, isDeepStrictEqual(subject(await ask("per_later", "ses_child", "call_c")), shownInput("git push")));
   }
   for (const type of [...subagents(line).ends, "session.deleted"]) {
-    const { w, ask, event, started, subject } = subagents(line, "ses_sibling");
+    const { w, ask, created, event, started, subject } = subagents(line, "ses_sibling");
     for (const session of [SESSION, "ses_child", "ses_sibling"]) started("call_1", session, `echo ${session}`);
     const own = await ask("per_own", SESSION, "call_1"), mine = await ask("per_child", "ses_child", "call_1"), sibling = await ask("per_sibling", "ses_sibling", "call_1");
     const shown = [own, mine, sibling].map(subject);
@@ -214,12 +221,18 @@ for (const line of [1, 2] as const) {
     const before = isOpen(w, mine);
     await event(type, "ses_child", 9);
     check(`${line}.x: \`${type}\` of a subagent's session withdraws its ask and no other`, before && isWithdrawn(w, mine) && isOpen(w, own) && isOpen(w, sibling), [before, stateOf(w, mine), stateOf(w, own), stateOf(w, sibling)]);
-    const again = [await ask("per_own2", SESSION, "call_1"), await ask("per_child2", "ses_child", "call_1"), await ask("per_sibling2", "ses_sibling", "call_1")].map(subject);
+    const deleted = type === "session.deleted", patterns = "ai.cotal.opencode.permission";
+    let next = subject(await ask("per_child2", "ses_child", "call_1"));
+    check(`${line}.x: after \`${type}\` ${deleted ? "no ask of that session opens a prompt" : "the session's next ask opens a prompt"}`, deleted ? next === undefined : next?.type === patterns, next);
+    if (deleted) {
+      // Only a session created under the same id could still show a call that was kept.
+      created("ses_child");
+      next = subject(await ask("per_child3", "ses_child", "call_1"));
+    }
+    const others = [await ask("per_own2", SESSION, "call_1"), await ask("per_sibling2", "ses_sibling", "call_1")].map(subject);
     const inputs = [SESSION, "ses_child", "ses_sibling"].map((session) => shownInput(`echo ${session}`));
     check(`${line}.x: a call id used in three sessions shows each its own input, and \`${type}\` forgets only that session's call`,
-      isDeepStrictEqual(shown, inputs) && isDeepStrictEqual([again[0], again[2]], [inputs[0], inputs[2]]) && !isDeepStrictEqual(again[1], inputs[1]), [shown, again]);
-    check(`${line}.x: after \`${type}\` ${type === "session.deleted" ? "no ask of that session opens a prompt" : "the session's next ask opens a prompt"}`,
-      type === "session.deleted" ? again[1] === undefined : again[1]?.type === "ai.cotal.opencode.permission", again[1]);
+      isDeepStrictEqual(shown, inputs) && next?.type === patterns && isDeepStrictEqual(others, [inputs[0], inputs[2]]), [shown, next, others]);
   }
   for (const type of [...subagents(line).ends, "session.deleted"]) for (const arrives of [true, false]) {
     const { w, ask, event } = subagents(line);
