@@ -513,6 +513,41 @@ try {
       [refused, String(reason)]);
   }
 
+  // The store refuses two rows of one step in the same state. The handler goes on after the first, or it passes the
+  // first on after a clean-up that lost the second.
+  for (const ended of ["second", "first"] as const) {
+    const runId = `d-two-binds-${ended}`, causes = { first: new Error("not written"), second: Object.assign(new Error("no answer"), { indeterminate: true }) };
+    class TwoBinds extends SimHandler {
+      override async sleep(...[, ctx]: Parameters<SimHandler["sleep"]>): Promise<never> {
+        const lost = { first: await ctx.bind({ row: "first" }).catch((e: unknown) => e), second: await ctx.bind({ row: "second" }).catch((e: unknown) => e) };
+        throw lost[ended];
+      }
+    }
+    const reason = await runOnHostedEngine({
+      source: 'await sleep("1s", { name: "a" });', runId, pins: resolvePins({ runId }, 0, ENGINE_LANGUAGE_VERSION), handler: new TwoBinds({}), entries: [], shouldStop: () => undefined,
+      store: { append: async (e) => { if (e.external !== undefined) throw causes[e.external.row as "first" | "second"]; } },
+    }).then(() => undefined, (e: Error) => e);
+    c(`of two refused rows of one step, a hosted run reports the ${ended} when that one ended it, with its cause`,
+      reason instanceof JournalAppendRejected && reason.stepKey.endsWith("/sleep:a#0") && reason.state === "pending" && reason.reason === causes[ended] && reason.indeterminate === (ended === "second"),
+      String(reason));
+  }
+
+  // The stop check of an append throws. The timer asks the same check, and is left out by its stack.
+  {
+    const runId = "d-append-stop";
+    let landed = false;
+    const reason = await runOnHostedEngine({
+      source: 'await sleep("1s", { name: "a" });', runId, pins: resolvePins({ runId }, 0, ENGINE_LANGUAGE_VERSION), handler: new SimHandler({}), entries: [],
+      store: { append: async () => { landed = true; } },
+      shouldStop: () => {
+        if (landed && !String(new Error().stack).includes("node:internal/timers")) throw new Error("the stop check exploded");
+        return undefined;
+      },
+    }).then(() => undefined, (e: Error) => e);
+    c("a stop check that throws at an append is a refused append, with the check's error as the cause",
+      reason instanceof JournalAppendRejected && reason.state === "settled" && reason.reason.message === "the stop check exploded", String(reason));
+  }
+
   // AND THE POLL ITSELF IS LOAD-BEARING, graded in the one window only it serves: an effect parked
   // in the host with NO append traffic, and a stop that is true only inside that window (the
   // handler raises it entering the park and lowers it leaving, so the append boundaries on either
@@ -1139,7 +1174,7 @@ console.log(`  (${seam.cells.length} cited cells checked against ${EXECUTED.leng
     changed.status !== "completed" && "code" in changed.reason && changed.reason.code === "L5009", why(changed));
 }
 
-const EXPECTED_CELLS = 98;
+const EXPECTED_CELLS = 101;
 console.log(`run-driver.smoke: ${ok} passed, ${fail} failed`);
 if (ok + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${ok + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

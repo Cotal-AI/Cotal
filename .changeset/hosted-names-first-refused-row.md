@@ -4,4 +4,4 @@
 "@cotal-ai/runtime": patch
 ---
 
-When a workflow run under a Manager ends because the journal refused rows in several branches, the error now names the row that ended the run. On language version 2 it could name another one.
+When the journal refuses more than one row before a workflow run under a Manager ends, the error now names the row that ended the run and carries that refusal's own cause. On language version 2 it could name another one.
