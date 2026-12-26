@@ -221,8 +221,23 @@ export function stepKeyEquals(a: StepKey, b: StepKey): boolean {
 export class KeyScope {
   private readonly effectCounts = new Map<string, number>();
   private readonly scopeCounts = new Map<string, number>();
+  private live = false;
+  private readonly liveListeners: (() => void)[] = [];
 
-  constructor(readonly path: readonly ScopeFrame[] = []) {}
+  constructor(readonly path: readonly ScopeFrame[] = [], private readonly parent?: KeyScope) {}
+
+  /** A step in this namespace is performed instead of replayed. The namespaces above hear it too. */
+  goLive(): void {
+    if (this.live) return;
+    this.live = true;
+    for (const tell of this.liveListeners) tell();
+    this.parent?.goLive();
+  }
+
+  /** Resolves at the first step that is performed here or below. Until then a branch only replays. */
+  whenLive(): Promise<void> {
+    return this.live ? Promise.resolve() : new Promise((tell) => { this.liveListeners.push(tell); });
+  }
 
   /** Allocate the next occurrence for an effect in this namespace, and build its key. */
   nextEffect(kind: EffectKind, name = ""): StepKey {
@@ -272,7 +287,7 @@ export class KeyScope {
     // a function over its items produces branch keys from DATA, so this is reachable without anyone
     // writing a suspicious literal anywhere in the program.
     assertKeySafe(branchKey, `the branch key of this \`${kind}\``);
-    return new KeyScope([...this.path, { kind, name, occurrence, branch: branchKey }]);
+    return new KeyScope([...this.path, { kind, name, occurrence, branch: branchKey }], this);
   }
 }
 

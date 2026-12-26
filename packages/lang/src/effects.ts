@@ -314,9 +314,10 @@ export class EffectError extends Error {
   }
 }
 
-/** Raised into a branch that a `race` loser or a run cancellation has cut short. */
+/** Raised into a branch that a `race` loser or a run cancellation has cut short. `replayed` marks one
+ *  that a recorded row raised: what cancelled the branch then is not known from the row. */
 export class Cancelled extends Error {
-  constructor(readonly reason: string) {
+  constructor(readonly reason: string, readonly replayed = false) {
     super(`cancelled: ${reason}`);
     this.name = "Cancelled";
   }

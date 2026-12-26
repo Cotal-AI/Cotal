@@ -12,12 +12,14 @@
  * concurrency works. Section 4 is the one that matters: it hands the interpreter a journal where
  * both arms succeeded and requires the same winner every time.
  */
-import { run, resume, RunDivergence } from "../src/interpret.js";
+import { run, resume, RunDivergence, type RunOptions } from "../src/interpret.js";
+import { runOnEngine } from "../src/engine/host.js";
+import { transform } from "../src/transform/index.js";
 import { validate } from "../src/grammar.js";
 import { SimHandler } from "../src/sim.js";
 import { Journal, type JournalEntry } from "../src/journal.js";
-import { resolvePins, WALKER_LANGUAGE_VERSION } from "../src/pins.js";
-import type { EffectHandler } from "../src/effects.js";
+import { ENGINE_LANGUAGE_VERSION, resolvePins, WALKER_LANGUAGE_VERSION } from "../src/pins.js";
+import { Cancelled, type EffectHandler } from "../src/effects.js";
 
 let pass = 0;
 const ok = (name: string, cond: boolean, extra?: unknown) => {
@@ -1466,6 +1468,61 @@ await notify([a], { decision: "d", outcome: seen.kind })
         threw === undefined && JSON.stringify(replayed) === JSON.stringify(live),
         { threw: (threw as Error)?.message?.slice(0, 120), replayed, live });
     }
+  }
+}
+
+// A failed branch leaves no row of its own: its siblings' rows say cancelled, and the scope's row says
+// why. A run that stops between the two has only the consequences on record. The next activation must
+// reach the failure again and give it to the program, while a step that was cancelled for its own
+// reason still cancels the scope and starts nothing new beside it.
+{
+  const SCOPES: Record<string, (a: string, b: string, c: string) => string> = {
+    parallel: (a, b, c) => `parallel({ c: async () => { ${c} }, b: async () => { ${b} }, a: async () => { ${a} } }, { name: "s" })`,
+    fanOut: (a, b, c) => `fanOut(["c", "b", "a"], async (x) => { if (x === "a") { ${a} } else if (x === "b") { ${b} } else { ${c} } }, { name: "s", key: (x) => x })`,
+  };
+  const nap = (name: string, length: string) => `await sleep("${length}", { name: "${name}" });`;
+  const engines = {
+    walker: run,
+    engine: (source: string, options: RunOptions) => runOnEngine(source, transform(source).module, { ...options, evaluate: (module: string) => new Function(`return (${module})`)() as never }),
+  };
+  for (const [engine, start] of Object.entries(engines)) for (const [scope, program] of Object.entries(SCOPES)) {
+    const what = `${engine}, ${scope}`, runId = `retry-${engine}-${scope}`;
+    const pins = resolvePins({ runId }, 0, engine === "walker" ? WALKER_LANGUAGE_VERSION : ENGINE_LANGUAGE_VERSION);
+    /** One activation: what it threw, its rows by step, what the program logged and what the handler performed. */
+    const activate = async (source: string, before: readonly JournalEntry[], stop?: { readonly cancels?: string }) => {
+      const performed: string[] = [], logs: unknown[] = [];
+      const handler = Object.create(new SimHandler({})) as EffectHandler;
+      handler.sleep = async (duration, ctx) => {
+        performed.push(ctx.key.name);
+        if (ctx.key.name === stop?.cancels) throw new Cancelled("its own reason");
+        return SimHandler.prototype.sleep.call(Object.getPrototypeOf(handler), duration, ctx);
+      };
+      const journal = new Journal({ run: runId, entries: before, store: { append: async (e) => {
+        if (stop !== undefined && e.name === "s" && e.state === "settled") throw new Error("the run stopped here");
+      } } });
+      let threw: unknown;
+      try { await start(source, { runId, pins, journal, handler, onLog: (line) => logs.push(...line.values) }); } catch (e) { threw = e; }
+      const entries = journal.entries();
+      return { threw: threw as Error | undefined, entries, rows: Object.fromEntries(entries.map((e) => [e.name, e.status ?? e.state])), performed, logs };
+    };
+
+    const failing = `try { await ${program(nap("a0", "1m") + 'throw { code: "broke", message: "a broke" };', nap("b0", "5m"), nap("c0", "9m"))} } catch (e) { log(e.message); }`;
+    const stopped = await activate(failing, [], {});
+    ok(`${what}: the run stops with the siblings cancelled and no word of the failure`, stopped.threw?.name === "JournalAppendRejected"
+      && ["s", "a0", "b0", "c0"].map((name) => stopped.rows[name]).join() === "pending,ok,cancelled,cancelled", [stopped.threw?.name, stopped.rows]);
+    const retried = await activate(failing, stopped.entries);
+    ok(`${what}: the next activation gives the program the failure and records it, performing nothing`,
+      retried.threw === undefined && retried.logs.join() === "a broke" && retried.rows.s === "failed" && retried.performed.length === 0, [retried.threw?.message, retried.logs, retried.rows, retried.performed]);
+    const inFlight = await activate(failing, stopped.entries.map((e) => e.name === "c0" ? { ...e, state: "pending", status: undefined, endedAt: undefined } as JournalEntry : e));
+    ok(`${what}: a sibling still in flight does not change that`, inFlight.threw === undefined && inFlight.logs.join() === "a broke" && inFlight.rows.s === "failed", [inFlight.threw?.message, inFlight.logs, inFlight.rows]);
+
+    const cancelling = `try { await ${program(nap("a0", "1m"), nap("b0", "5m"), nap("c0", "1m") + nap("c1", "9m") + nap("c2", "1m"))} } catch (e) { log(e.message); }`;
+    const own = await activate(cancelling, [], { cancels: "b0" });
+    ok(`${what}: a step cancelled for its own reason stops the run the same way`, own.threw?.name === "JournalAppendRejected" && own.rows.b0 === "cancelled" && own.rows.s === "pending", [own.threw?.name, own.rows]);
+    const kept = own.entries.filter((e) => ["s", "b0"].includes(e.name));
+    const again = await activate(cancelling, kept);
+    ok(`${what}: the next activation cancels the scope, and no sibling goes past the step it is in`,
+      again.threw?.name === "Cancelled" && again.logs.length === 0 && again.rows.s === "cancelled" && !("c1" in again.rows), [again.threw?.message, again.logs, again.rows, again.performed]);
   }
 }
 

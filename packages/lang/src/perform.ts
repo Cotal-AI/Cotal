@@ -167,6 +167,7 @@ export function policyReason(policy: NonNullable<RunOptions["beforeEffect"]>, ki
  * reach one path and miss another.
  */
 function admitDispatch(host: EffectHost, frame: EffectFrame, verdict: LookupVerdict, kind: EffectKind): void {
+  frame.keys.goLive();
   // A cancelled branch performs no NEW effects. That is the whole of the cancellation law on
   // this side: work already in flight is another matter, and the handler owns it.
   if (frame.signal.cancelled) {
@@ -233,7 +234,7 @@ export async function enterStep(
       throw new EffectError(e.code, e.kind, e.message, e.detail);
     }
     case "replay-cancelled":
-      throw new Cancelled("this branch was cancelled on the recorded run");
+      throw new Cancelled("this branch was cancelled on the recorded run", true);
     case "diverged":
       throw new RunDivergence(stepKeyString(key), verdict.recordedHash, verdict.programHash);
     // A REFUSED step was never attempted (§10.7): the entry records that no host could perform
@@ -816,7 +817,7 @@ export async function performScope(
     return (entry.result as { value: unknown }).value;
   }
   if (verdict.verdict === "replay-cancelled") {
-    throw new Cancelled("this scope was cancelled on the recorded run");
+    throw new Cancelled("this scope was cancelled on the recorded run", true);
   }
 
   // `miss`, `refused` and `pending` alike RE-ENTER the scope: there is no recorded outcome to
@@ -1036,6 +1037,18 @@ function throwIfStackExhausted(settled: readonly PromiseSettledResult<unknown>[]
   if (exhausted !== undefined) throw exhausted.reason as Error;
 }
 
+/** The branches of a `parallel` or a `fanOut`, rejecting in the order that decides the scope. When a
+ *  run stops after a failure cancelled the siblings and before the scope was recorded, the failure is
+ *  in no row, only its consequences are. The branch that failed reaches it again by replay alone, so a
+ *  replayed cancellation lets every branch that still replays go first (§7.2, §7.4). */
+function deciding(frames: readonly Frame[], running: readonly Promise<unknown>[], decided: (index: number) => void): Promise<unknown>[] {
+  const pastReplay = () => Promise.all(running.map((p, i) => Promise.race([p.then(() => undefined, () => undefined), (frames[i] as Frame).keys.whenLive()])));
+  return running.map((p, i) => p.catch((e: unknown) => {
+    const reject = (): never => { decided(i); throw e; };
+    return e instanceof Cancelled && e.replayed ? pastReplay().then(reject) : reject();
+  }));
+}
+
 export async function runScope(
   host: EffectHost,
   scopeKind: ScopeKind,
@@ -1101,12 +1114,7 @@ export async function runScope(
 
     if (scopeKind === "parallel") {
       let failed: string | null = null;
-      const tracked = running.map((p, i) =>
-        p.catch((e: unknown) => {
-          if (failed === null) failed = entries[i]?.[0] as string;
-          throw e;
-        }),
-      );
+      const tracked = deciding(frames, running, (i) => { failed ??= branches[i] as string; });
       try {
         const results = await Promise.all(tracked);
         frame.clock.join(frames.map((f) => f.clock));
@@ -1346,12 +1354,8 @@ export async function runScope(
     // of `Promise.all` alone, and every sibling went on performing effects against a scope whose
     // entry had already settled failed.
     let failed: string | null = null;
-    const launched = walk.map(([item, i]) =>
-      fn(frames[i] as Frame, [item, i]).catch((e: unknown) => {
-        if (failed === null) failed = branchKeys[i] as string;
-        throw e;
-      }),
-    );
+    const running = walk.map(([item, i]) => fn(frames[i] as Frame, [item, i]));
+    const launched = deciding(walk.map(([, i]) => frames[i] as Frame), running, (i) => { failed ??= branchKeys[walk[i]?.[1] as number] as string; });
     try {
       const results = await Promise.all(launched);
       frame.clock.join(frames.map((f) => f.clock));
