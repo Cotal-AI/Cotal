@@ -14,6 +14,8 @@ export interface AgentApp {
   desktopApp?: string;
   /** Why Cotal can't tell whether that copy is there: what of the desktop app's folder can't be read. */
   unread?: string;
+  /** What keeps its agents from starting on this computer. With `setting` that is certain, and without it nobody could tell. */
+  obstacle?: { reason: string; setting?: "windows-developer-mode" };
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
@@ -75,6 +77,8 @@ export interface AppStatus {
   text: string;
   /** Which copy Cotal uses, where that isn't plain, or why it can't tell whether there is one. */
   copy?: string;
+  /** What keeps its agents from starting on this computer, for sure or maybe. */
+  obstacle?: AgentApp["obstacle"];
   /** What else to know before choosing the button. */
   note?: string;
   action?: { kind: "install" | "replace" | "download" | "sign-in" | "check" | "chats"; label: string };
@@ -94,11 +98,13 @@ export function appStatus(app: AgentApp, platform: string, replace?: string, agr
   // How the person's own chats stand is said for every app that has such a setup. The button is there only where the setup can run.
   const chats = chatsState(app), own = chats ? { note: OWN_CHATS[chats] } : {};
   const more: Pick<AppStatus, "note" | "action"> = { ...own, ...(app.chats?.setup === true && chats !== "set-up" && chats ? { action: { kind: "chats", label: "Set up chats" } } : {}) };
+  const { obstacle } = app, stands = { ...copy, ...(obstacle ? { obstacle } : {}) };
   switch (app.state) {
-    case "signed-in": return { tone: "ready", text: `Signed in${version}`, ...copy, ...more };
-    case "installed": return { tone: "installed", text: `${usesUv(app) ? "uv is installed" : "Installed"}${version}`, ...copy, ...more };
-    case "auth-unknown": return { tone: "warn", text: `Installed${version}. Cotal couldn't check whether you're signed in.`, ...copy, ...own, action: { kind: "check", label: "Check again" } };
-    case "signed-out": return { tone: "warn", text: `Installed${version}, not signed in`, ...copy, ...own, action: { kind: "sign-in", label: "Sign in" } };
+    // A sign-in that its agents can't use, or that nobody could check for them, isn't ready.
+    case "signed-in": return { tone: obstacle?.setting ? "warn" : obstacle ? "installed" : "ready", text: `Signed in${version}`, ...stands, ...more };
+    case "installed": return { tone: obstacle?.setting ? "warn" : "installed", text: `${usesUv(app) ? "uv is installed" : "Installed"}${version}`, ...stands, ...more };
+    case "auth-unknown": return { tone: "warn", text: `Installed${version}. Cotal couldn't check whether you're signed in.`, ...stands, ...own, action: { kind: "check", label: "Check again" } };
+    case "signed-out": return { tone: "warn", text: `Installed${version}, not signed in`, ...stands, ...own, action: { kind: "sign-in", label: "Sign in" } };
   }
   // It may be there, so the row doesn't say that it isn't. Installing it helps all the same: an installed one is used first.
   const unread = app.unread ? { tone: "warn" as const, text: "Cotal can't tell whether it's installed.", copy: `The Claude desktop app may bring it, but ${app.unread}.` } : {};
@@ -167,6 +173,8 @@ export function finishedMessage(app: AgentApp, { did, pathAdded, space, found }:
   if (did === "chats") return `${title} is set up for your chats.${space ? ` Open a new chat to see whether it reaches ${space}.` : ""}`;
   if (did !== "signed in" && management === "other-copy" && owner) return otherCopyMessage(owner, { title, uv });
   const said = uv ? "uv is installed." : `${title} is ${did}.`, path = pathAdded ? ` Cotal added its folder to PATH in ${pathAdded}.` : "";
+  // Its row says what is in the way of its agents, so nothing is promised here.
+  if (app.obstacle) return `${said}${path}`;
   const waits = management === "service" ? wait : undefined;
   if (waits === "agents-running") return `${said} ${uv ? "The background service can’t pick it up while agents are running." : "Your spaces can use it once the running agents finish."}${path}`;
   if (waits === "apps-changing") return `${said} Your spaces can use it once Cotal is done with the other agent apps.${path}`;
