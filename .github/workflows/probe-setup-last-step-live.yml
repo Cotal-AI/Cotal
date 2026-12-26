@@ -1,0 +1,73 @@
+name: A setup that runs its last step again (trial)
+on:
+  push:
+    branches: ['lane/probe-setup-last-step-live']
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec node desktop/test/setup-candidate-version.mjs
+      - name: Build stock Windows native bindings
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+          node packages/seat/scripts/build-native.mjs --host
+          if errorlevel 1 exit /b 1
+      - run: pnpm --workspace-concurrency=3 --filter cotal-ai... build
+      - run: pnpm --filter cotal-ai seeded-connectors
+      - run: pnpm --dir desktop prepare:runtime
+      - run: pnpm --dir desktop check:runtime
+      - run: pnpm --dir desktop exec tauri build --bundles nsis
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: setup-candidate
+          path: desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 3
+  ended:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { code: 0, times: 1 }
+          - { code: 1, times: 1 }
+          - { code: 0, times: 2 }
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: setup-candidate
+          path: candidate
+      - shell: pwsh
+        run: |
+          gh release download v0.234.0 -R "$env:GITHUB_REPOSITORY" -p Cotal_0.234.0_x64-setup.exe -D "$env:RUNNER_TEMP/setups"
+          if ($LASTEXITCODE -ne 0) { throw 'download' }
+          $next = (Get-ChildItem candidate -Filter *-setup.exe -Recurse | Select-Object -First 1).FullName
+          ./ended.ps1 -First "$env:RUNNER_TEMP/setups/Cotal_0.234.0_x64-setup.exe" -Next $next -Code ${{ matrix.code }} -Times ${{ matrix.times }}
