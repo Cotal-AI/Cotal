@@ -168,6 +168,35 @@ function unreadAccounts(home: string, retained = false): string | undefined {
   return undefined;
 }
 
+/** The service log names a file that can't be read once, until a check passes. No host was asked, so no
+ *  account's state changes. */
+function unreadLog(home: string, log: (line: string) => void) {
+  let last: string | undefined;
+  return {
+    failing: () => last !== undefined,
+    clear: () => { last = undefined; },
+    note(error: unknown) {
+      const words = unreadAccounts(home) ?? `Cotal couldn't check the accounts saved on this computer (${(error as NodeJS.ErrnoException).code ?? (error as Error).name}).`;
+      if (words !== last) log(`daemon: ${words}`);
+      last = words;
+    },
+  };
+}
+
+/** Every followed account with the spaces this computer lists. An empty list didn't need the accounts
+ *  saved here, so the status then says when they can't be read. */
+function computerStatus(home: string, state: AccountComputerStatus, contexts: ReadonlyMap<string, AccountContext>, reconciler: ReturnType<typeof createAccountReconciler>): AccountComputerStatus {
+  const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
+  const spaces = reconciler.view();
+  const message = spaces.length ? undefined : unreadAccounts(home, true);
+  return {
+    ...(message ? { mode: "unavailable", hostSupport: "unknown", message } : ordered[0]?.state ?? state),
+    accounts: distinctComputers(ordered).map(context => ({ ...context.state, spaces: spaces.filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })),
+    sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })),
+    spaces,
+  };
+}
+
 /** Poll account intent without interpreting transport failure as an empty desired set. `repair`
  *  answers Cloud's repair requests from each account's spaces document, in that account's heartbeat. */
 export function createAccountComputer(home: string, version: string, reconciler: ReturnType<typeof createAccountReconciler>, onChange?: () => void, repair?: CloudRepair, observe?: ObserveWrite, log: (line: string) => void = () => {}) {
@@ -202,11 +231,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   };
   // The Cloud notice names running agents only when the list of spaces can be read.
   const runningAgents = () => { try { return reconciler.view().some(row => row.observed === "connected"); } catch { return false; } };
-  let unread: string | undefined;
-  /** The service log names an unreadable file once. No host was asked, so no account's state changes. */
-  const noteUnread = (error: unknown, words = unreadAccounts(home) ?? `Cotal couldn't check the accounts saved on this computer (${(error as NodeJS.ErrnoException).code ?? (error as Error).name}).`) => {
-    if (words !== unread) log(`daemon: ${unread = words}`);
-  };
+  const unread = unreadLog(home, log);
   const beginRetry = (context: AccountContext, reason: AccountCloudReason, retryAfterMs?: number, failure?: AccountReadFailure) => {
     const next = noteAccountRetry(context.cloud, context.failures, Date.now(), reason, runningAgents(), retryAfterMs, failure);
     context.cloud = next.cloud;
@@ -264,8 +289,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { reconciler.accountHealth(account.ownerKey, !polled.transient && context.state.mode !== "sign-in-required"); }).catch((error: unknown) => {
         if (context.abort.signal.aborted || abort.signal.aborted) return;
         if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }
-        const local = error instanceof IdpUnreachableError ? undefined : unreadAccounts(home);
-        if (local) { noteUnread(error, local); return; }
+        if (!(error instanceof IdpUnreachableError) && unreadAccounts(home)) { unread.note(error); return; }
         reconciler.accountHealth(account.ownerKey, false);
         if (error instanceof Error && error.message.startsWith("invalid computer")) {
           finishRetry(context);
@@ -282,7 +306,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     if (stopped || paused) return;
     if (timer) clearTimeout(timer);
     const now = Date.now();
-    const waits = unread ? [] : [...contexts.values()].flatMap(context => {
+    const waits = unread.failing() ? [] : [...contexts.values()].flatMap(context => {
       if (context.state.machineId === undefined || context.work || context.state.mode !== "account" || context.abort.signal.aborted) return [];
       const due = [(context.retryAt || context.pollAt || now + ACCOUNT_POLL_MS) - now];
       const since = context.cloud?.state === "retrying" && context.cloud.since ? Date.parse(context.cloud.since) : NaN;
@@ -294,7 +318,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   }
   function run() {
     if (stopped || paused || work) return;
-    work = tick(true).then(() => { unread = undefined; }, noteUnread).finally(() => {
+    work = tick(true).then(unread.clear, unread.note).finally(() => {
       work = undefined;
       notify();
       arm();
@@ -329,7 +353,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       }
       // Polling owns network work. Saving a local preference never waits for a host.
       notify();
-      void tick().catch(noteUnread);
+      void tick().catch(unread.note);
       return name;
     },
     beginLogout: (idpUrl: string) => pauseAccountLogout(idpUrl, pausedLogoutIdps, contexts, async () => { await work; await Promise.all([...tasks]); await reconciler.settled(); }, run),
@@ -346,13 +370,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       }
       if (timer) clearTimeout(timer); state = signedOutState(); notify(); run();
     },
-    status: (): AccountComputerStatus => {
-      const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
-      const spaces = reconciler.view();
-      // An empty list didn't need the accounts saved here, so the status says when they can't be read.
-      const message = spaces.length ? undefined : unreadAccounts(home, true);
-      return { ...(message ? { mode: "unavailable", hostSupport: "unknown", message } : ordered[0]?.state ?? state), accounts: distinctComputers(ordered).map(context => ({ ...context.state, spaces: spaces.filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })), spaces };
-    },
+    status: () => computerStatus(home, state, contexts, reconciler),
     async close() { stopped = true; if (timer) clearTimeout(timer); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
   };
 }
