@@ -1,5 +1,26 @@
 # cotal-ai
 
+## 0.236.0
+
+### Patch Changes
+
+- b6c9609: `cotal daemon status` says that a space's Manager is starting. Until it had answered, the status said that the agents of the space could not be read.
+- Updated dependencies [a647e3d]
+- Updated dependencies [3978317]
+- Updated dependencies [64f67a1]
+- Updated dependencies [b04ec7a]
+  - @cotal-ai/manager@0.236.0
+  - @cotal-ai/core@0.236.0
+  - @cotal-ai/connector-core@0.236.0
+  - @cotal-ai/auth@0.236.0
+  - @cotal-ai/cli@0.236.0
+  - @cotal-ai/delivery@0.236.0
+  - @cotal-ai/registry@0.236.0
+  - @cotal-ai/runtime@0.236.0
+  - @cotal-ai/owner-session@0.236.0
+  - @cotal-ai/workspace@0.236.0
+  - @cotal-ai/seat@0.236.0
+
 ## 0.235.0
 
 ### Minor Changes
