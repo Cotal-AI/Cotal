@@ -242,8 +242,10 @@ run before a particular kind of live effect, such as `spawn`, while other kinds 
 `RunOptions` takes the same hook.
 
 - Return a reason to release the run, or `undefined` to go on. After a reason no further effect is
-  admitted in this attempt, and the driver answers `status: "released"` with it. Engine version 2
-  carries a reason as UTF-8 and cuts it after 512 bytes.
+  admitted in this attempt, and the driver answers `status: "released"` with it. When that happens in one
+  branch of a `parallel` or a `fanOut` and the result of an effect in another branch can then not be
+  recorded, the driver answers with that journal error instead. Engine version 2 carries a reason as
+  UTF-8 and cuts it after 512 bytes.
 - A reason does not cancel an effect that was admitted before it. When an effect inside the callback of
   a `conclave` or a `waitUntil` is refused, that step stays unfinished and the next attempt continues
   it. A workflow that needs no other effect, for example because a branch that was already running wins

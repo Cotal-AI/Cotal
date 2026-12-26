@@ -9,8 +9,8 @@
     {
       "name": "a release inside parallel is treated as a branch failure and cancels siblings",
       "file": "packages/lang/src/perform.ts",
-      "find": "        if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {\n          await Promise.allSettled(running);\n          throw e;\n        }",
-      "replace": "        if (isStackExhaustion(e)) {\n          await Promise.allSettled(running);\n          throw e;\n        }",
+      "find": "        if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {\n          const settled = await Promise.allSettled(running);\n          if (e instanceof RunReleased || e instanceof RunHeld) throwIfRowRefused(settled);\n          throw e;\n        }",
+      "replace": "        if (isStackExhaustion(e)) {\n          const settled = await Promise.allSettled(running);\n          if (e instanceof RunReleased || e instanceof RunHeld) throwIfRowRefused(settled);\n          throw e;\n        }",
       "expectRed": "so a healthy driver resumes past a parallel it was stopped inside",
       "completionMarker": "ok a host stop inside parallel releases the run rather than failing it",
       "cell": "so a healthy driver resumes past a parallel it was stopped inside",
@@ -19,8 +19,8 @@
     {
       "name": "a release inside fanOut is treated as a branch failure and cancels siblings",
       "file": "packages/lang/src/perform.ts",
-      "find": "      if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {\n        await Promise.allSettled(launched);\n        throw e;\n      }",
-      "replace": "      if (isStackExhaustion(e)) {\n        await Promise.allSettled(launched);\n        throw e;\n      }",
+      "find": "      if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {\n        const settled = await Promise.allSettled(launched);\n        if (e instanceof RunReleased || e instanceof RunHeld) throwIfRowRefused(settled);\n        throw e;\n      }",
+      "replace": "      if (isStackExhaustion(e)) {\n        const settled = await Promise.allSettled(launched);\n        if (e instanceof RunReleased || e instanceof RunHeld) throwIfRowRefused(settled);\n        throw e;\n      }",
       "expectRed": "so a healthy driver resumes past a fanOut it was stopped inside",
       "completionMarker": "ok so a healthy driver resumes past a parallel it was stopped inside",
       "cell": "so a healthy driver resumes past a fanOut it was stopped inside",

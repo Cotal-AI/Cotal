@@ -532,6 +532,19 @@ try {
       String(reason));
   }
 
+  // The policy releases a while b's sleep runs, and the store refuses b's finished row.
+  {
+    const runId = "d-released-and-lost";
+    const reason = await runOnHostedEngine({
+      source: 'await parallel({ a: async () => { await sleep("1s", { name: "a" }); await spawn("x", { name: "a" }); }, b: async () => await sleep("2s", { name: "b" }) }, { name: "s" });',
+      runId, pins: resolvePins({ runId }, 0, ENGINE_LANGUAGE_VERSION), handler: new SimHandler({}), entries: [], shouldStop: () => undefined,
+      beforeEffect: (kind) => kind === "spawn" ? "budget spent" : undefined,
+      store: { append: async (e) => { if (e.name === "b" && e.state === "settled") throw new Error("not written"); } },
+    }).then(() => undefined, (e: Error) => e);
+    c("a finished step whose row is refused beside a released branch ends a hosted run, with that row and its outcome",
+      reason instanceof JournalAppendRejected && reason.stepKey.endsWith("/sleep:b#0") && reason.state === "settled" && reason.status === "ok" && reason.reason.message === "not written", String(reason));
+  }
+
   // The stop check of an append throws. The timer asks the same check, and is left out by its stack.
   {
     const runId = "d-append-stop";
@@ -1174,7 +1187,7 @@ console.log(`  (${seam.cells.length} cited cells checked against ${EXECUTED.leng
     changed.status !== "completed" && "code" in changed.reason && changed.reason.code === "L5009", why(changed));
 }
 
-const EXPECTED_CELLS = 101;
+const EXPECTED_CELLS = 102;
 console.log(`run-driver.smoke: ${ok} passed, ${fail} failed`);
 if (ok + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${ok + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
