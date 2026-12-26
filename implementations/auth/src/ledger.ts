@@ -486,6 +486,7 @@ export function assertWithinSpawnerGrant(
   row: Pick<ActorRow, "owner" | "actor" | "scope" | "allowSubscribe" | "allowPublish" | "parent" | "role">,
   boundary: "spawn" | "exchange",
   pluginChannelsEnabled = false,
+  observeParent?: (row: ActorRow) => void,
 ): void {
   // Walk the WHOLE delegation chain, not just the immediate link: per-link containment composes
   // transitively (child ⊆ parent at every hop ⇒ leaf ⊆ root), and every link must still EXIST — a
@@ -516,6 +517,7 @@ export function assertWithinSpawnerGrant(
           ? `spawner "${parentKey}"${deep ? ` (an ancestor of "${leaf}")` : ""} has no grant in this space - delegation flows from a granted spawner chain, so grant "${pActor}" under owner "${pOwner}" first, carrying "spawn" in its --scope. NO ready-to-run line is printed for it, deliberately: the row does not exist, so there is nothing to copy its read and post sets from, and any \`cotal actor grant\` short of all three flags widens the spawner on paste. Choose --allow-subscribe and --allow-publish yourself, because a flag left off is the WIDE default (\`>\` read, \`>\` post), and a spawner's own ACL is the ceiling every agent spawned under it is attenuated against`
           : `agent "${leaf}": spawner "${parentKey}"${deep ? ` (an ancestor)` : ""} is no longer granted. Renewal requires that spawner's grant.`,
       );
+    observeParent?.(parent);
     const admin = parent.scope.includes("admin");
     if (admin && !pluginChannelsEnabled) return;
     if (!admin && child.owner !== pOwner)
@@ -918,7 +920,9 @@ export function ledgerAuthorizeConnect(dir: string, links: LinkReader, readRouti
 
 /** A grant and a bearer are linked together or not at all, and a linked pair holds only while its
  *  link is the current one. */
-async function assertLinkedGrant(links: LinkReader, row: ActorRow, t: ValidatedUserToken): Promise<void> {
+async function assertLinkedGrant(links: LinkReader, row: ActorRow,
+  t: { owner: string; act: Pick<ValidatedUserToken["act"], "actor" | "agentUid"> },
+): Promise<void> {
   if (row.agentUid === undefined && t.act.agentUid === undefined) return;
   if (row.agentUid !== t.act.agentUid)
     throw new Error("callout: the bearer's permanent agent link is not its grant's");
@@ -932,24 +936,7 @@ async function assertLinkedGrant(links: LinkReader, row: ActorRow, t: ValidatedU
 export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
   return async (t, pluginChannelsEnabled = false) => {
     const occurrence = t.act.lifecycleUid && captureGrantOccurrence(dir, { owner: t.owner, actor: t.act.actor, uid: t.act.lifecycleUid });
-    const row = findActorUnified(dir, t.owner, t.act.actor);
-    if (!row) throw new Error(`actor "${t.act.actor}" has no ledger row - no channel ACL to mint`);
-    // The row's recorded lifecycle UID is what the callout mints the agent's lifecycle-keyed
-    // dm/dlv/chathist grants from (SPEC 13.1) — a row without one cannot mint an agent credential
-    // (core's permissionsFor("agent") refuses), the v0.4 hard cut for pre-cut rows: re-grant.
-    if (!row.lifecycleUid)
-      throw new Error(`actor "${t.act.actor}" has no lifecycleUid on its ledger row - re-grant (respawn) it; agent grants are lifecycle-keyed (SPEC 13.1)`);
-    // Mint from the VALIDATED BEARER CLAIM, never an independent current-row re-resolve: resolving
-    // the row's uid regardless of the bearer is exactly the stale-bearer crossover (a predecessor's
-    // bearer minted the successor's authority). ledgerAuthorizeConnect already enforced equality at
-    // the connect boundary; this re-assert keeps the resolver safe for any other composition.
-    if (t.act.lifecycleUid === undefined)
-      throw new Error("bearer carries no lifecycle claim - re-exchange for a fresh bearer (lifecycle-bound from v0.4)");
-    if (t.act.lifecycleUid !== row.lifecycleUid)
-      throw new Error(`bearer lifecycle ${t.act.lifecycleUid} is not the actor's current incarnation - re-exchange for a fresh bearer`);
-    // The link is read again here, at the mint, so a link that ended after the connect check mints nothing.
-    await assertLinkedGrant(links, row, t);
-    if (pluginChannelsEnabled) assertWithinSpawnerGrant(dir, row, "exchange", true);
+    const row = await readCurrentActorGrant(dir, links, t.act, t.owner, pluginChannelsEnabled);
     const scope = exchangeScope(dir, row, pluginChannelsEnabled);
     // Issuance eligibility is separate from envelope containment, which exempts an admin parent.
     // Read the direct parent at this mint, never the bearer's audit link or a cached spawn grant.
@@ -961,7 +948,7 @@ export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
       allowPublish: row.allowPublish,
       ...(row.eventPayloads === false ? { eventPayloads: false as const } : {}),
       ...(row.role ? { role: row.role } : {}),
-      lifecycleUid: t.act.lifecycleUid,
+      lifecycleUid: row.lifecycleUid,
       // The CURRENT grant's capabilities, so the mint re-contains the bearer against the row
       // as of THIS read (the callout's fresh-row re-check), not only as of the connect gate.
       scope,
@@ -974,6 +961,22 @@ export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
       ...(row.kind === "managed-agent" ? { parentHasRun } : {}),
     };
   };
+}
+
+/** Read the same current grant and permanent link the callout uses to mint channel rights. */
+export async function readCurrentActorGrant(dir: string, links: LinkReader,
+  claim: Pick<ValidatedUserToken["act"], "actor" | "lifecycleUid" | "agentUid">, owner: string, pluginChannelsEnabled: boolean,
+  observeParent?: (row: ActorRow) => void,
+): Promise<ActorRow & { kind: ActorKind; lifecycleUid: string }> {
+  const row = findActorUnified(dir, owner, claim.actor);
+  if (!row) throw new Error(`actor "${claim.actor}" has no ledger row - no channel ACL to mint`);
+  if (!row.lifecycleUid) throw new Error(`actor "${claim.actor}" has no lifecycleUid on its ledger row - re-grant (respawn) it; agent grants are lifecycle-keyed (SPEC 13.1)`);
+  if (claim.lifecycleUid === undefined) throw new Error("bearer carries no lifecycle claim - re-exchange for a fresh bearer (lifecycle-bound from v0.4)");
+  if (claim.lifecycleUid !== row.lifecycleUid)
+    throw new Error(`bearer lifecycle ${claim.lifecycleUid} is not the actor's current incarnation - re-exchange for a fresh bearer`);
+  await assertLinkedGrant(links, row, { owner, act: claim });
+  if (pluginChannelsEnabled) assertWithinSpawnerGrant(dir, row, "exchange", true, observeParent);
+  return { ...row, lifecycleUid: row.lifecycleUid };
 }
 
 /** Is an actor-ledger source live? True only when the ledger holds a row for the source's owner and
