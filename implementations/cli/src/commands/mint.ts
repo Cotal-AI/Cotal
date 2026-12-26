@@ -12,7 +12,7 @@ import {
   protectedCredentialReference, protectedLocalDirectory, readLocalRecordSource,
   validateCredentialMintArguments, workspaceErrorParts,
   writeResult, type MeshTarget, type OutputWarning, type Report,
-  recordOperationSpace, agentGrants, grantMintFlags, singleUseKeyKey, type AgentGrants, type AgentGrantSummary,
+  recordOperationSpace, recordOperationWarning, agentGrants, grantMintFlags, singleUseKeyKey, type AgentGrants, type AgentGrantSummary,
 } from "@cotal-ai/workspace";
 
 import { staticMintAuthority } from "../lib/credential-authority.js";
@@ -101,7 +101,7 @@ function replaceable(standing: string, name: string, target: object, revocations
   let claims: ReturnType<typeof credsClaims> | undefined;
   try { claims = credsClaims(standing); } catch { claims = undefined; }
   if (!claims?.sub) throw new CommandFailure("refused", "CONFLICT", `the standing credential "${name}" is not a native credential this command can read; it was not replaced`, { target });
-  const exp = claims.exp, publicKey = claims.sub, profile = claims.name ?? null;
+  const exp = claims.exp, publicKey = claims.sub, profile = typeof claims.name === "string" ? claims.name : null;
   // The broker refuses a revoked key whatever the expiry, and the replacement takes a new key.
   const revokedAt = revocations[publicKey];
   if (revokedAt !== undefined && (claims.iat === undefined || claims.iat <= revokedAt)) return { state: "revoked", expiresAt: exp ?? null, publicKey, revokedAt, profile };
@@ -240,7 +240,7 @@ export async function mint(args: ParsedArgs): Promise<void> {
     throw new CommandFailure("refused", "USAGE_INVALID", `--provision needs an --expires-in lifetime of at least ${MIN_PROVISIONED_LIFETIME_SECONDS} seconds; no credential or inbox was created`, {
       remedy: `use --expires-in ${MIN_PROVISIONED_LIFETIME_SECONDS} or longer, or omit --provision for a file-only mint`, selfContained: true,
     });
-  const changed: Record<string, unknown>[] = [];
+  const changed: Record<string, unknown>[] = [], replacedWarnings: OutputWarning[] = [];
   let mayHaveProvisioned = false, publicationStarted = false;
   let identity: Identity | undefined, lifecycleUid: string | undefined, carried: AgentGrants | undefined;
   let held: ReturnType<typeof acquireLock> | undefined, renewLock: typeof held, identitySource: string | undefined;
@@ -380,6 +380,11 @@ export async function mint(args: ParsedArgs): Promise<void> {
     changed.push({ kind: "private-credential-file", path: out, acknowledged: true });
     const exported = readLocalRecordSource(out, 1024 * 1024, true);
     if (!exported?.equals(Buffer.from(creds, "utf8"))) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "credential publication was acknowledged but the current private output could not be confirmed as this result; no issuance was retried", { target, changed });
+    const fromIdentity = carried ? ([["read", values["allow-subscribe"]], ["post", values["allow-publish"]], ["role", values.role]] as const).filter(([, flag]) => flag === undefined).map(([grant]) => grant) : [];
+    const grants = profile === "agent" ? { read: allowSubscribe ?? [], post: allowPublish ?? [], role: role ?? null, fromIdentity } : null;
+    // The file holds the replacement now, so a later step that fails reports these too.
+    replacedWarnings.push(...replacedStillValid(replaced, identity.id, space, name), ...(values.replace ? replaceNotes(replaced, standing !== undefined, profile, space, name, root) : []),
+      ...replacedGrantsChanged(replacedGrants, grants, missingDenyRows(standing === undefined ? {} : credsClaims(standing).nats ?? {}, claims.nats ?? {}), space, name));
     // The request sits beside the file, so doctor auth reports this unbounded credential as one asked for.
     let noExpiryRecord: string | null = null;
     // A replaced credential's no-expiry record names bytes that are gone.
@@ -406,20 +411,14 @@ export async function mint(args: ParsedArgs): Promise<void> {
       }
       changed.push({ kind: "credential-export-record", path: out, acknowledged: true });
     }
-    const fromIdentity = carried ? ([["read", values["allow-subscribe"]], ["post", values["allow-publish"]], ["role", values.role]] as const).filter(([, flag]) => flag === undefined).map(([grant]) => grant) : [];
-    const grants = profile === "agent" ? { read: allowSubscribe ?? [], post: allowPublish ?? [], role: role ?? null, fromIdentity } : null;
     const result = { kind: "credential-minted", name, space, profile, identity: identity.id, principal: principalKey(DEV_OWNER, identity.id).key, lifecycleUid: lifecycleUid ?? null, output: out, provisioned: values.provision === true, identityReused: requestedIdentity !== undefined, grants, lifecycleReused: false, expiresAt: claims.exp ?? null, defaultLifetime, noExpiryRecord, replaced: replaced ?? null, secretOnStdout: false, changed };
-    const warnings = [
-      ...(result.identityReused && profile === "agent" ? [{ code: "NEW_OUT_OF_BAND_LIFECYCLE", target: { space, name }, message: "The native out-of-band mint reuses the nkey, not the old lifecycle UID. Old inbox/DM footprints were not claimed as reused." }] : []),
-      ...replacedStillValid(replaced, identity.id, space, name),
-      ...(values.replace ? replaceNotes(replaced, standing !== undefined, profile, space, name, root) : []),
-      ...replacedGrantsChanged(replacedGrants, grants, missingDenyRows(standing === undefined ? {} : credsClaims(standing).nats ?? {}, claims.nats ?? {}), space, name),
-    ];
+    const warnings = [...(result.identityReused && profile === "agent" ? [{ code: "NEW_OUT_OF_BAND_LIFECYCLE", target: { space, name }, message: "The native out-of-band mint reuses the nkey, not the old lifecycle UID. Old inbox/DM footprints were not claimed as reused." }] : []), ...replacedWarnings];
     if (values.provision) assertProvisionedExpiry(creds, target);
     writeResult(presentationOf(values), { command: "auth mint", target: { space, name }, result, warnings }, (data): Report => ({ sections: [
       { title: "Private credential written", blocks: [{ kind: "fields", rows: [["Label", data.name], ["Space", data.space], ["Profile", data.profile], ["Principal", data.principal], ["Lifecycle", data.lifecycleUid ?? "not an agent lifecycle"], ...(data.grants ? grantRows(data.grants) : []), ["Private file", data.output], ...(data.replaced ? [["Replaced", `${data.replaced.state === "expired" ? `a credential that expired at ${expiry(data.replaced.expiresAt ?? undefined)}` : data.replaced.state === "revoked" ? `a credential whose key was revoked at ${expiry(data.replaced.revokedAt ?? undefined)}` : "a credential with no expiry claim"}, key ${data.replaced.publicKey}`]] as [string, string][] : []), ["Expiry", data.noExpiryRecord ? `no expiry claim, as --no-expiry asked; recorded in ${data.noExpiryRecord}` : `${expiry(data.expiresAt ?? undefined)}${data.defaultLifetime ? " (the 24-hour default)" : ""}`], ["Broker footprint", data.provisioned ? "native provisioning acknowledged" : "not provisioned by this command"]] }, { kind: "lines", lines: [{ text: "Credential contents were written privately, not printed. Provisioning is not presence, a joined agent or task completion. Fixed observer/admin profiles do not accept agent ACL overrides.", tone: "hint" }] }] },
     ] }));
   } catch (error) {
+    for (const warning of replacedWarnings) recordOperationWarning({ ...warning, message: oneLine(warning.message) }, { echo: values.json !== true });
     if (isCommandFailure(error)) {
       const confirmed = [...changed, ...(error.changed ?? [])];
       if (error.outcome === "unknown") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", error.message, { target, changed: confirmed, remedy: error.remedy });
