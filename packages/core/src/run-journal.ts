@@ -522,6 +522,10 @@ async function readReplay(
   if (pending === 0) return { records: [], lastSeq: 0 };
   // By stream position, so a record that the broker delivers again takes its own place and no other.
   const stored = new Map<number, StoredRunJournalRecord>();
+  // The delivery numbers that arrived ahead of a missing one, the last number before the first missing one,
+  // and the lowest number that proves a hole in the journal.
+  const arrived = new Set<number>();
+  let through = 0, proof = Infinity;
   const open = new Set<ConsumerMessages>();
   // A pull may still be opening when the reading ends, so it is stopped once it is open.
   let over: { error?: Error } | undefined;
@@ -539,18 +543,25 @@ async function readReplay(
           (iter) => { mine.push(iter); open.add(iter); if (over) iter.stop(over.error); }, REPLAY_PULL_BYTES);
         for await (const m of window) {
           m.ack();
-          if (stored.has(m.seq)) continue;
-          const record = parseRunJournalRecord(m.json(), subject);
-          // The records that were counted are the first ones the broker delivers, and in a whole journal they
-          // are numbered below the count. One numbered higher that comes later was appended since. One that
-          // comes among the first proves that a record before it is gone, and the numbering check below says
-          // which: what was delivered before it is here or waits in one of the pulls, and a stopped pull still
-          // yields that. Where deliveries were repeated, the proof can come too late to be told from an
-          // append. Then the silence ends this read, and the next one decides.
-          if (record.n >= pending && m.info.deliverySequence > pending) continue;
-          deadline.refresh();
-          stored.set(m.seq, { seq: m.seq, record });
-          if (record.n >= pending || stored.size >= pending) return stopAll();
+          const delivery = m.info.deliverySequence;
+          if (delivery <= pending) arrived.add(delivery);
+          while (arrived.delete(through + 1)) through++;
+          if (!stored.has(m.seq)) {
+            const record = parseRunJournalRecord(m.json(), subject);
+            // The records that were counted are the first ones the broker delivers, and in a whole journal they
+            // are numbered below the count. One numbered higher that comes later was appended since. One that
+            // comes among the first proves that a record before it is gone. The numbering check below says
+            // which, so the read goes on until every delivery before the proof has arrived. A delivery that
+            // went to another reader comes again under a later number, and then the read has all it counted.
+            // Where the proof itself was repeated, it can come too late to be told from an append. Then the
+            // silence ends this read, and the next one decides.
+            if (record.n < pending || delivery <= pending) {
+              deadline.refresh();
+              stored.set(m.seq, { seq: m.seq, record });
+              if (record.n >= pending) proof = Math.min(proof, delivery);
+            }
+          }
+          if (stored.size >= pending || through >= proof) return stopAll();
         }
       } finally {
         for (const iter of mine) open.delete(iter);

@@ -192,7 +192,7 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
 {
   const a = await activateRun(js, jsm, startRun("r-growing", "d1", 1));
   const readWith = async (hook: (consumer: Consumer) => Promise<void>, run = "r-growing") => {
-    let counted = -1;
+    let counted = -1, error: Error | undefined;
     const get = async (stream: string, name: string): Promise<Consumer> => {
       const consumer = await js.consumers.get(stream, name);
       counted = (await consumer.info(true)).num_pending;
@@ -200,8 +200,8 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
       return consumer;
     };
     const read = await replayRunJournal({ consumers: { get } } as unknown as typeof js, jsm, SPACE, run, tid())
-      .then(({ records }) => records.map((r) => r.record.n), (e: Error) => e.name);
-    return { counted, read };
+      .then(({ records }) => records.map((r) => r.record.n), (e: Error) => { error = e; return e.name; });
+    return { counted, read, error };
   };
   const whole = ({ counted, read }: { counted: number; read: number[] | string }) =>
     typeof read !== "string" && counted > 0 && read.length === counted && read.every((n, i) => n === i);
@@ -224,14 +224,18 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
   c("a read that misses a record ends after 20 seconds, although the run goes on appending",
     silent.read === "TimeoutError" && silentMs > 19_000 && silentMs < 30_000 && appended > 40, { read: silent.read, silentMs, appended });
 
-  // The first record is gone for good, and the next one is delivered twice.
+  // Record 3 is gone for good, and records 0 and 1 are taken back for two seconds.
   const torn = await activateRun(js, jsm, startRun("r-torn", "d1", 1));
   for (let i = 0; i < 6; i++) await torn.append({ i }, 1);
-  await jsm.streams.purge(STREAM, { filter: wfjSubject(SPACE, "r-torn"), keep: 6 });
+  await jsm.streams.deleteMessage(STREAM, (await replayRunJournal(js, jsm, SPACE, "r-torn", tid())).records[3]!.seq);
   const tornAt = Date.now();
-  const hole = await readWith(async (consumer) => { (await consumer.next())!.nak(2_000); }, "r-torn");
-  c("a journal without its first record is refused at once, also when another record comes twice",
-    hole.counted === 6 && hole.read === "RunJournalPrefixTruncated" && Date.now() - tornAt < 5_000, { ...hole, ms: Date.now() - tornAt });
+  const hole = await readWith(async (consumer) => { for (let i = 0; i < 2; i++) (await consumer.next())!.nak(2_000); }, "r-torn");
+  const gap = hole.error as RunJournalPrefixTruncated, tornMs = Date.now() - tornAt;
+  c("a journal without record 3 is refused for that record, once the two records that were taken back have come again",
+    hole.counted === 6 && gap instanceof RunJournalPrefixTruncated && gap.expectedN === 3 && gap.foundN === 4 && tornMs > 1_500 && tornMs < 10_000,
+    { counted: hole.counted, read: hole.read, expected: gap?.expectedN, found: gap?.foundN, tornMs });
+  const plainAt = Date.now(), plain = await readWith(async () => {}, "r-torn"), plainMs = Date.now() - plainAt;
+  c("and at once where nothing was taken back", plain.error instanceof RunJournalPrefixTruncated && plain.error.expectedN === 3 && plainMs < 1_500, { read: plain.read, plainMs });
 
   // One record is taken back for 17 seconds. Its next delivery has a number above the count, and it comes
   // after every pull that was open at the start has expired without it.
