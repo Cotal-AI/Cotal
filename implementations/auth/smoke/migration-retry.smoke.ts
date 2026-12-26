@@ -47,8 +47,9 @@ function checkMovedCatalogCleanup(cleanEnv: NodeJS.ProcessEnv): void {
         const dir = mkdtempSync(join(home, `${move}-${action}-`));
         if (action === "linked-catalog") symlinkSync(mkdtempSync(join(home, "catalog-target-")), join(dir, "catalog"));
         const run = (sub: string, ...args: string[]) => {
+          // The runtime folder is the fixture's own, so no command asks a Cotal service that runs on this computer.
           const child = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, "bin/dist/cotal.js", ...args], {
-            env: { ...cleanEnv, HOME: dir, COTAL_HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_ALLOW_CHECKOUT_SEED: "1", FIXTURE_ISSUER: issuer, FIXTURE_DESTINATION: destination, FIXTURE_SUBJECT: sub },
+            env: { ...cleanEnv, HOME: dir, COTAL_HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), XDG_RUNTIME_DIR: home, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_ALLOW_CHECKOUT_SEED: "1", FIXTURE_ISSUER: issuer, FIXTURE_DESTINATION: destination, FIXTURE_SUBJECT: sub },
             encoding: "utf8", timeout: 30_000,
           });
           assert.ifError(child.error);
