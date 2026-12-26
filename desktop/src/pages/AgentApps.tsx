@@ -27,8 +27,8 @@ const TONES: Record<string, Tone> = { ready: "ok", installed: "ok", warn: "probl
 export function AgentApps() {
   const app = useApp(), { apps, error, management } = useStore(app.apps), notice = app.apps.notice(), check = useOperation("apps"), fixing = useOperation("fix");
   const fix = useStore(app.fixes).all[""];
-  // The one to begin with, while there is none.
-  const first = apps?.every(item => item.state === "missing") ? suggestedApp(apps) : undefined;
+  // The one to begin with, while there is none that the spaces could use.
+  const first = apps?.every(item => item.state === "missing" || item.unmanaged) ? suggestedApp(apps) : undefined;
   const { title, text } = failureOf(error, "Your agent apps couldn't be read");
   // A check takes the place of its button, and a row can end with nothing to press or leave the list.
   useHeadingFocus("agent-apps", "#apps-title");
@@ -109,7 +109,7 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
         <Mark tone={TONES[tone]!} className="mt-0.5" />
         <div className="min-w-0">
           {finished && <p className="text-foreground">{finished}</p>}
-          {[text, copy, asks ? undefined : note, usesUv(item) && item.state !== "missing" ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line}>{line}</p>)}
+          {[text, copy, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line}>{line}</p>)}
           <OwnChats item={item} />
         </div>
       </div>
