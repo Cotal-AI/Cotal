@@ -32,13 +32,13 @@ export interface OpenCodeAsk {
 export interface OpenCodePrompts {
   /** Whether this ask has a prompt here now. */
   serves(id: string): boolean;
-  /** OpenCode raised an ask at `at` that has no prompt here. One the desk refuses stays with OpenCode's own dialog. */
-  asked(ask: OpenCodeAsk, at: number): void;
+  /** OpenCode raised an ask that has no prompt here, at `at` when it says so. One the desk refuses stays with OpenCode's own dialog. */
+  asked(ask: OpenCodeAsk, at?: number): void;
   /** OpenCode announced the reply to an ask, with what the reply did. */
   replied(id: string, effect: PromptEffect): void;
-  /** A turn of the agent, or of the subagent session `scope` names, ended at `at`. OpenCode waits on
-   *  nothing that session had asked by then. */
-  turnEnded(at: number, scope?: string): void;
+  /** A turn of the agent, or of the subagent session `scope` names, ended. OpenCode waits on nothing
+   *  that session had asked, up to the time `at` when OpenCode gives one. */
+  turnEnded(scope?: string, at?: number): void;
 }
 
 export function createOpenCodePrompts(opts: { desk(): PromptDesk | undefined; warn(msg: string): void }): OpenCodePrompts {
@@ -46,7 +46,7 @@ export function createOpenCodePrompts(opts: { desk(): PromptDesk | undefined; wa
   const live = new Map<string, Entry>();
   return {
     serves: (id) => live.has(id),
-    asked(ask, at) {
+    asked(ask, at = 0) {
       const desk = opts.desk();
       if (!desk) return;
       const entry = { answered: false, at, scope: ask.content.source?.scope } as Entry;
@@ -71,7 +71,7 @@ export function createOpenCodePrompts(opts: { desk(): PromptDesk | undefined; wa
       // The reply to an answer given here is reported by `deliver`, from OpenCode's own answer.
       if (entry && !entry.answered) entry.hold.settle({ kind: "local", seen: { tie: "prompt", effect } });
     },
-    turnEnded(at, scope) {
+    turnEnded(scope, at = Infinity) {
       for (const entry of live.values()) if (!entry.answered && entry.scope === scope && entry.at <= at) entry.hold.settle({ kind: "withdrawn" });
     },
   };
