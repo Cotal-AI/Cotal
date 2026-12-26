@@ -1,0 +1,36 @@
+name: Probe a starter for the Claude app's program on Windows
+on:
+  push:
+    branches: ['lane/probe-windows-app-starter']
+permissions:
+  contents: read
+jobs:
+  starter:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: An ordinary account
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory C:\trial | Out-Null
+          Copy-Item .github\trial.mjs C:\trial\trial.mjs
+          Copy-Item (Get-Command node).Source C:\trial\node.exe
+          icacls C:\trial /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+          $chars = -join ((1..24) | ForEach-Object { [char](Get-Random -Minimum 97 -Maximum 123) })
+          $pw = "Aa1!$chars"
+          Write-Output "::add-mask::$pw"
+          $secure = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name cotaltrial -Password $secure | Out-Null
+          Add-LocalGroupMember -SID S-1-5-32-545 -Member cotaltrial
+          $cred = New-Object pscredential("$env:COMPUTERNAME\cotaltrial", $secure)
+          $p = Start-Process C:\trial\node.exe -Credential $cred -LoadUserProfile -WorkingDirectory C:\trial -ArgumentList @('C:\trial\trial.mjs') -RedirectStandardOutput C:\trial\out.txt -RedirectStandardError C:\trial\err.txt -PassThru -Wait
+          Get-Content C:\trial\out.txt; Get-Content C:\trial\err.txt | Select-Object -Last 30
+          "exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "the trial failed" }
